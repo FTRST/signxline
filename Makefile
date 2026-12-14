@@ -21,7 +21,7 @@ test:
 test-pg:
 	@docker rm -f $(PG_CONTAINER) >/dev/null 2>&1 || true
 	docker run --rm -d --name $(PG_CONTAINER) -e POSTGRES_PASSWORD=signxline \
-		-p 127.0.0.1:$(PG_PORT):5432 postgres:15
+		-p 127.0.0.1:$(PG_PORT):5432 docker.io/library/postgres:15
 	@trap 'docker stop $(PG_CONTAINER) >/dev/null' EXIT; \
 	until docker exec $(PG_CONTAINER) pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	SIGNXLINE_TEST_PG_URL=$(PG_URL) cargo test --workspace

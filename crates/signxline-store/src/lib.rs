@@ -4,10 +4,13 @@
 mod error;
 mod migrate;
 mod model;
+pub mod postgres;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
 mod time_text;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use signxline_core::{AccountId, BlobId, UserId};
@@ -70,4 +73,15 @@ pub trait Tx: Send {
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
+}
+
+/// Opens the store `url` names: `sqlite:…`, `postgres:…` or `postgresql:…`.
+/// Errors never repeat the URL, which can hold a password.
+pub async fn store_from_url(url: &str) -> Result<Arc<dyn Store>, StoreError> {
+    let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+    match scheme.as_deref() {
+        Some("sqlite") => Ok(Arc::new(sqlite::SqliteStore::open(url).await?)),
+        Some("postgres" | "postgresql") => Ok(Arc::new(postgres::PgStore::open(url).await?)),
+        _ => Err(StoreError::Db("unsupported store url scheme".into())),
+    }
 }
