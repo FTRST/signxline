@@ -58,6 +58,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the other commands.
   behaviour is resolved.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
 
+## Security
+
+Report vulnerabilities privately, never in a public issue. See
+[SECURITY.md](SECURITY.md).
+
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
