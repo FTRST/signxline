@@ -1,0 +1,168 @@
+name: Desktop
+# The desktop app on the three platforms it is made for (spec §7.2 and §8). Runs on
+# pull_request, so fork PRs get a read-only token and no secrets. Nothing is uploaded.
+on:
+  pull_request:
+    paths:
+      - apps/desktop/**
+      - rust-toolchain.toml
+      - Makefile
+      # All workflows, also new ones, because a test reads them.
+      - .github/workflows/**
+  push:
+    branches: [main]
+    paths:
+      - apps/desktop/**
+      - rust-toolchain.toml
+      - Makefile
+      # All workflows, also new ones, because a test reads them.
+      - .github/workflows/**
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    # On Windows too, where the default is PowerShell.
+    shell: bash
+
+jobs:
+  checks:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - name: Install the system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+      - run: rustup show
+      # Otherwise the steps below would bring an outdated lock file up to date, and go on
+      # with versions that nobody has looked at.
+      - name: Check the lock file
+        run: cd apps/desktop/src-tauri && cargo fetch --locked
+      - run: make desktop-lint
+      - run: xvfb-run -a make desktop-test
+
+  deny:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - run: rustup show
+      # Otherwise the steps below would bring an outdated lock file up to date, and go on
+      # with versions that nobody has looked at.
+      - name: Check the lock file
+        run: cd apps/desktop/src-tauri && cargo fetch --locked
+      - run: cargo install --locked cargo-deny --version 0.22.3
+      - run: make desktop-deny
+
+  package:
+    strategy:
+      # Each platform can fail in its own way, so all of them are tried.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - name: Install the system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+      - run: rustup show
+      # Otherwise the steps below would bring an outdated lock file up to date, and go on
+      # with versions that nobody has looked at.
+      - name: Check the lock file
+        run: cd apps/desktop/src-tauri && cargo fetch --locked
+      - name: Add the other processor of macOS
+        if: runner.os == 'macOS'
+        # In the folder with rust-toolchain.toml, so that it is added to that toolchain.
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+
+      # `tests/security.rs` runs on Linux only, in the job `checks`.
+      - name: Run the unit tests
+        run: |
+          make desktop-page
+          cd apps/desktop/src-tauri && cargo test --locked --lib
+
+      - name: Make the packages
+        if: runner.os != 'macOS'
+        run: make desktop-package
+      - name: Make the packages
+        if: runner.os == 'macOS'
+        run: >
+          make desktop-package
+          DESKTOP_PACKAGE_ARGS="--target universal-apple-darwin
+          --config src-tauri/tauri.ad-hoc.conf.json"
+
+      # The app from the package, and not the one in the build folder. The start test
+      # doesn't read the licence texts, so they are looked for. On Linux, the script that
+      # cleans the package has compared all files.
+      - name: Start the installed app
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./apps/desktop/src-tauri/target/release/bundle/deb/*.deb
+          make desktop-start-test DESKTOP_EXECUTABLE=/usr/bin/signxline-desktop
+      - name: Start the app from the disk image
+        if: runner.os == 'macOS'
+        run: |
+          bundle=apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/image" "$bundle"/dmg/*.dmg
+          ditto "$RUNNER_TEMP/image/signxline.app" "$RUNNER_TEMP/signxline.app"
+          hdiutil detach "$RUNNER_TEMP/image"
+          test -s "$RUNNER_TEMP/signxline.app/Contents/Resources/THIRD-PARTY.txt"
+          test -s "$RUNNER_TEMP/signxline.app/Contents/Resources/RUST-STANDARD-LIBRARY.html"
+          make desktop-start-test \
+            DESKTOP_EXECUTABLE="$RUNNER_TEMP/signxline.app/Contents/MacOS/signxline-desktop"
+      - name: Start the installed app
+        if: runner.os == 'Windows'
+        run: |
+          # Git's shell would turn /S into a path.
+          MSYS_NO_PATHCONV=1 ./apps/desktop/src-tauri/target/release/bundle/nsis/*-setup.exe /S
+          app="$(cygpath -m "$LOCALAPPDATA")/signxline"
+          test -s "$app/THIRD-PARTY.txt"
+          test -s "$app/RUST-STANDARD-LIBRARY.html"
+          make desktop-start-test DESKTOP_EXECUTABLE="$app/signxline-desktop.exe"
+
+  update:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - name: Install the system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+      - run: rustup show
+      - name: Check the lock file
+        run: cd apps/desktop/src-tauri && cargo fetch --locked
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - run: make desktop-update-test

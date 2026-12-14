@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The page may call the app's own commands, and nothing of Tauri or of a plugin.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": [
+    "allow-app-info",
+    "allow-check-for-update",
+    "allow-get-settings",
+    "allow-get-update-state",
+    "allow-install-update",
+    "allow-licences",
+    "allow-open-download-page",
+    "allow-page-error",
+    "allow-page-ready",
+    "allow-set-auto-check"
+  ]
+}

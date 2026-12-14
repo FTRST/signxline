@@ -1,0 +1,9 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "bundle": {
+    "resources": {
+      "gen/THIRD-PARTY.txt": "THIRD-PARTY.txt",
+      "gen/RUST-STANDARD-LIBRARY.html": "RUST-STANDARD-LIBRARY.html"
+    }
+  }
+}

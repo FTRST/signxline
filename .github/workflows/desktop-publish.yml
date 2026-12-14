@@ -1,0 +1,44 @@
+name: Desktop publish
+# Makes a desktop release that was just published the one that installed apps find
+# (spec 7.3). No environment and no secrets, only this job's own token.
+#
+# GitHub takes this file from the commit of the release's tag. The checks are taken from
+# main, see below.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+# One run at a time. A newer run never stops one that has started, because it may just be
+# replacing a file. Releases of the server have a group of their own: GitHub keeps only one
+# waiting run per group, and theirs would push out that of a desktop release.
+concurrency:
+  group: desktop-publish-${{ startsWith(github.event.release.tag_name, 'desktop-v') }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: startsWith(github.event.release.tag_name, 'desktop-v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Not the commit of the tag, which would be used without this line. An old tag would
+          # bring old checks and perhaps an old public key.
+          ref: main
+          persist-credentials: false
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - name: Check the release and let the apps find it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: node apps/desktop/release/publish.mjs "$TAG"

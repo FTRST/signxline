@@ -1,0 +1,45 @@
+# A workspace of its own, so that the server's checks never build Tauri or need
+# its system packages.
+[workspace]
+
+[package]
+name = "signxline-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "signxline_desktop_lib"
+
+[features]
+# For `release/update-test.mjs` only: takes updates over HTTP, and installs them without
+# a click. No default feature, and a release is built without any. The release workflow
+# searches the finished app for the marker that this puts into it.
+update-test = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+semver = "1"
+serde_json = "1"
+tauri = { version = "2.13", features = [] }
+tauri-plugin-opener = "2"
+# The minor version is fixed because `configure_client` hands out the plugin's
+# own HTTP client. Without the default feature `zip`: it only unpacks zipped
+# installers on Windows and compressed AppImages, and the app has neither.
+tauri-plugin-updater = { version = "~2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
+thiserror = "2"
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+tokio = { version = "1", features = ["time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+url = "2"
+
+[dev-dependencies]
+tauri = { version = "2.13", features = ["test"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }

@@ -24,6 +24,11 @@ by plan:
   [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
   yet.
 
+The desktop app (sub-project 4) has begun too, in
+[`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
+Windows, shows what it is, and has the code for updates and packages. It
+can't open or sign documents yet, and there is no release of it.
+
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
 
@@ -46,6 +51,10 @@ make test
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the other commands.
 
+The desktop app also needs Node and, on Linux, some system packages. The
+server needs none of them. See
+[apps/desktop/README.md](apps/desktop/README.md).
+
 ## Documentation
 
 - [CLEAN_ROOM.md](CLEAN_ROOM.md): the clean-room policy every contribution
@@ -60,6 +69,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the other commands.
 - [docs/compat/decisions.md](docs/compat/decisions.md): how undocumented
   behaviour is resolved.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
+- [apps/desktop/README.md](apps/desktop/README.md): building and changing the
+  desktop app.
+- [docs/desktop-release.md](docs/desktop-release.md): how the maintainer
+  releases the desktop app.
 
 ## Security
 

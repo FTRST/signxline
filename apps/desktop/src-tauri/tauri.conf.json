@@ -1,0 +1,55 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "signxline",
+  "identifier": "io.github.occupysaas.signxline",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "app", "dmg", "nsis"],
+    "createUpdaterArtifacts": false,
+    "publisher": "signxline",
+    "copyright": "Copyright 2026 The signxline Authors",
+    "license": "Apache-2.0",
+    "homepage": "https://github.com/occupysaas/signxline",
+    "category": "Productivity",
+    "shortDescription": "Desktop app of the open-source project signxline",
+    "longDescription": "This early version starts, shows what it is and looks for updates. It can't open or sign documents yet.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "linux": {
+      "deb": {
+        "depends": ["libdbus-1-3"],
+        "section": "utils"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0",
+      "hardenedRuntime": true
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

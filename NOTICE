@@ -226,3 +226,15 @@ Third-party material
      CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
      ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
      POSSIBILITY OF SUCH DAMAGE.
+
+9. Rust and npm packages in the desktop app
+   The script apps/desktop/release/notices.mjs collects their licence texts,
+   which come with each package of the app. The files in
+   apps/desktop/release/licence-texts are texts that some packages leave
+   out. The script has the address of each:
+   - alloc-no-stdlib (Dropbox), BSD-3-Clause
+   - dlopen2, MIT
+   - webview2-rs, MIT
+   - Microsoft's WebView2 loader, which webview2-rs contains, BSD-3-Clause
+   - objc2, MIT; the project only names the licence, so this is its
+     standard text

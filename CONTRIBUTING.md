@@ -24,6 +24,11 @@ changes and what every contribution must agree to.
 - **Docker**, for the PostgreSQL tests (`make test-pg`).
 - **make**.
 
+Only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
+Linux the development packages of GTK and WebKitGTK, and `cargo-about` to make
+packages. [`apps/desktop/README.md`](apps/desktop/README.md) has the list for
+each platform. The server and its checks need none of it.
+
 ## Commands
 
 | Command | What it does |
@@ -35,6 +40,19 @@ changes and what every contribution must agree to.
 | `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
 | `make deny` | `cargo deny check` (licences, advisories, sources) |
+| `make desktop-dev` | Runs the desktop app, with live reload of its page |
+| `make desktop-lint` | Formatting, clippy and the type check of the desktop app |
+| `make desktop-test` | Runs the tests of the desktop app |
+| `make desktop-deny` | Checks the licences of its Rust and npm packages, and the advisories and sources of the Rust ones |
+| `make desktop-page` | Builds its page, which `cargo` needs in `apps/desktop/src-tauri` |
+| `make desktop-notices` | Collects the licence texts that come with a package |
+| `make desktop-package` | Makes the packages for this platform, unsigned |
+| `make desktop-start-test` | Starts the built app and checks that its page works |
+| `make desktop-update-test` | Builds two versions and tries an update; read [what it does on Windows](apps/desktop/README.md#the-update-test) first |
+
+The commands without `desktop-` never build the desktop app. When you change
+something in `apps/desktop`, also run `make desktop-lint`, `make desktop-test`
+and `make desktop-deny`.
 
 Test suites that run for more than a few minutes follow the etiquette in
 [`AGENTS.md`](AGENTS.md).

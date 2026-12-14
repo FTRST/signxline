@@ -1,0 +1,54 @@
+# Dependency policy (CLEAN_ROOM.md "Third-party licences"; roadmap §5.4).
+#
+# This is the root deny.toml plus `targets`. Everything else must stay equal to
+# the root file.
+
+[graph]
+all-features = true
+# The platforms the app is shipped for. Packages that only other platforms use
+# are never built.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[advisories]
+# Every advisory is an error. Exceptions go in `ignore` with a reason.
+ignore = []
+
+[licenses]
+# CI fails on any licence not listed here. Every licence must be free for
+# personal and commercial use without limitations; the list matches
+# "Approved licences" in CLEAN_ROOM.md. MPL-2.0 is file-level copyleft and
+# is allowed; other copyleft licences are not linked.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "NCSA",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "W3C",
+    "APAFML",
+    "MPL-2.0",
+]
+confidence-threshold = 0.93
+# Allow-list entries no dependency uses yet are expected, not a problem.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,4 +1,6 @@
-.PHONY: dev test test-pg test-corpus fuzz lint deny
+.PHONY: dev test test-pg test-corpus fuzz lint deny desktop-lint desktop-test desktop-deny \
+	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
+	desktop-update-test
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
@@ -45,3 +47,101 @@ lint:
 
 deny:
 	cargo deny check
+
+# The desktop app is a workspace of its own. Only the targets below need Node
+# and, on Linux, the development packages of GTK and WebKitGTK.
+DESKTOP := apps/desktop
+DESKTOP_NPM := $(DESKTOP)/node_modules/.package-lock.json
+DESKTOP_PAGE := $(DESKTOP)/dist/index.html
+DESKTOP_MODULES := $(DESKTOP)/src-tauri/gen/page-modules.json
+DESKTOP_PAGE_SOURCES := $(filter-out %.test.ts,$(wildcard $(DESKTOP)/src/*.* $(DESKTOP)/src/*/*.*)) \
+	$(addprefix $(DESKTOP)/,index.html package.json tsconfig.json vite.config.ts)
+
+# npm writes this file last, so an installation that broke off is repeated.
+# After a change of package.json, `npm ci` checks that the lock file still fits.
+$(DESKTOP_NPM): $(DESKTOP)/package-lock.json $(DESKTOP)/package.json
+	cd $(DESKTOP) && npm ci --ignore-scripts --no-audit --no-fund
+	touch $@
+
+# Tauri puts the built page into the app at compile time, so it must exist first.
+$(DESKTOP_PAGE): $(DESKTOP_NPM) $(DESKTOP_PAGE_SOURCES)
+	cd $(DESKTOP) && npm run build
+
+# The same build writes the list of the modules in the page. The page is built again
+# if only the list is missing, for example because `gen` was deleted.
+$(DESKTOP_MODULES): $(DESKTOP_PAGE)
+	test -f $@ || (cd $(DESKTOP) && npm run build)
+	touch $@
+
+# What `cargo test` and `cargo clippy` in src-tauri need.
+desktop-page: $(DESKTOP_MODULES)
+
+desktop-lint: $(DESKTOP_NPM) $(DESKTOP_PAGE)
+	cd $(DESKTOP)/src-tauri && cargo fmt --check
+	cd $(DESKTOP)/src-tauri && cargo clippy --all-targets -- -D warnings
+	cd $(DESKTOP)/src-tauri && cargo clippy --all-targets --features update-test -- -D warnings
+	cd $(DESKTOP) && npm run check
+
+# A test of the licence texts reads the list of the modules. With the feature, the Rust
+# tests show that the log has what `update-test.mjs` looks for.
+desktop-test: $(DESKTOP_NPM) $(DESKTOP_MODULES)
+	cd $(DESKTOP)/src-tauri && cargo test
+	cd $(DESKTOP)/src-tauri && cargo test --features update-test
+	cd $(DESKTOP) && npm run test
+	cd $(DESKTOP) && node --test release/*.test.mjs
+
+# All checks always run, so that one failure doesn't hide another.
+desktop-deny:
+	@status=0; \
+	(cd $(DESKTOP)/src-tauri && cargo deny check) || status=1; \
+	(cd $(DESKTOP) && node release/npm-licences.mjs package-lock.json) || status=1; \
+	(cd $(DESKTOP) && node release/npm-licences.mjs release/signer/package-lock.json) || status=1; \
+	exit $$status
+
+# Run the desktop app with live reload of the page.
+desktop-dev: $(DESKTOP_NPM)
+	cd $(DESKTOP) && npm run tauri -- dev
+
+# More arguments for `tauri build`, for example another --config.
+DESKTOP_PACKAGE_ARGS ?=
+# Emptied before each build, so that there is one package in it and no older one.
+DESKTOP_DEB := $(DESKTOP)/src-tauri/target/release/bundle/deb
+
+# Collect the licence texts that come with each package. cargo-about works offline, so
+# all crates must be there before, also those of the other platforms.
+#
+# The page is always built first. `tauri build` builds it again from the same files, so
+# the texts are those of the page in the package.
+desktop-notices: $(DESKTOP_NPM)
+	cd $(DESKTOP) && npm run build
+	cd $(DESKTOP)/src-tauri && cargo fetch --locked
+	cd $(DESKTOP) && node release/notices.mjs
+
+# Make the packages of this platform. The path after --config is relative to the folder
+# of the command.
+desktop-package: desktop-notices
+	rm -rf $(DESKTOP_DEB)
+	cd $(DESKTOP) && npm run tauri -- build --config src-tauri/tauri.package.conf.json $(DESKTOP_PACKAGE_ARGS)
+ifeq ($(shell uname -s),Linux)
+	cd $(DESKTOP) && node release/clean-deb.mjs $(DESKTOP_DEB:$(DESKTOP)/%=%)/*.deb \
+		|| { rm -rf ../../$(DESKTOP_DEB); exit 1; }
+endif
+
+# The app to start, relative to apps/desktop or absolute.
+DESKTOP_EXECUTABLE ?= src-tauri/target/release/signxline-desktop
+
+# On Linux, the app gets a screen of its own. Otherwise its window would open on the
+# desktop of whoever runs this. GTK prefers Wayland, so that is switched off.
+ifeq ($(shell uname -s),Linux)
+DESKTOP_SCREEN := env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a
+endif
+
+# Start the built app and check that its page works.
+desktop-start-test:
+	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/start-test.mjs "$(DESKTOP_EXECUTABLE)"
+
+# Build the app twice, install the first one, and let it update itself. On Linux it only
+# has to find the new version. On Windows this installs signxline for the current user
+# and removes it again, so it refuses to run if there is one.
+desktop-update-test: desktop-notices
+	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/update-test.mjs

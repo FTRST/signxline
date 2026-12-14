@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "apps/signxline"]
-exclude = ["spikes", "crates/signxline-pdf/fuzz"]
+exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
 version = "0.1.0"

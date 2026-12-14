@@ -1,0 +1,137 @@
+/*
+ * Contrast by the formula of WCAG 2.2, rounded down. Text needs 4.5, and the
+ * border of a control and the focus ring need 3. Calculate again after a change.
+ *
+ *                                              light    dark
+ *   --text on --background                     15.90   14.36
+ *   --accent on --background (focus ring,       7.29    9.87
+ *     and the main button against the page)
+ *   --background on --accent (main button)      7.29    9.87
+ *   --border on --background                    4.54    5.85
+ *
+ * There are no other pairs: the checkbox and the progress bar are drawn by the
+ * system. A disabled button has the colours of a normal one and a dashed border,
+ * so that its text can still be read.
+ */
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --text: #222222;
+  --accent: #0055aa;
+  --border: #767676;
+
+  background: var(--background);
+  color: var(--text);
+  /* Sizes are in rem, so that they grow with the size of the text. */
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1e1e1e;
+    --text: #eeeeee;
+    --accent: #99ccff;
+    --border: #999999;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  /* A long path or version must not make the page wider than the window. */
+  overflow-wrap: anywhere;
+}
+
+main {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+h1,
+h2,
+h3 {
+  margin: 1rem 0 0.5rem;
+  line-height: 1.25;
+}
+
+h1 {
+  margin-top: 0;
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.25rem;
+}
+
+h3 {
+  font-size: 1rem;
+}
+
+p {
+  margin: 0.5rem 0;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+}
+
+button {
+  max-width: 100%;
+  min-height: 2rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: var(--background);
+  color: var(--text);
+  font: inherit;
+}
+
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--background);
+}
+
+button:disabled,
+button[aria-disabled="true"] {
+  border: 1px dashed var(--border);
+  background: var(--background);
+  color: var(--text);
+}
+
+progress {
+  display: block;
+  width: 100%;
+  margin: 0.75rem 0;
+}
+
+.notes {
+  max-height: min(12rem, 50vh);
+  padding: 0.5rem;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  white-space: pre-wrap;
+}
+
+/* The only thing that moves is the system's bar for an unknown size. The text
+   above it says the same. */
+@media (prefers-reduced-motion: reduce) {
+  progress:indeterminate {
+    visibility: hidden;
+  }
+}
