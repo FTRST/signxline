@@ -136,7 +136,7 @@ it, copyleft must not pass its terms on to signxline's users either:
 The maintainer has approved these licences under the rule above:
 
 - Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT, BSD-2-Clause,
-  BSD-3-Clause, ISC, Zlib, 0BSD, NCSA, Unicode-3.0, CC0-1.0, W3C,
+  BSD-3-Clause, ISC, Zlib, 0BSD, NCSA, Unicode-3.0, CC0-1.0, CDLA-Permissive-2.0, W3C,
   APAFML (Adobe's licence for its font metric files), and file-level
   MPL-2.0;
 - as system libraries that signxline does not ship: LGPL-2.1 or later and
