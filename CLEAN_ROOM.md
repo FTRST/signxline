@@ -94,13 +94,59 @@ software, web app and signing pages remain off limits (see "Prohibited").
 - When public sources leave behaviour unspecified, resolve it using the
   relevant standard and log the decision in `docs/compat/decisions.md`.
 - Known differences from DocuSign are listed in `docs/compat/matrix.md`.
-- Dependencies must be licensed Apache-2.0, MIT, BSD-2/3, ISC, Zlib,
-  Unicode-3.0, or file-level MPL-2.0.
-- Copyleft code only ever runs as a separate sidecar process; it is never
-  linked into signxline binaries.
+- Third-party code and data follow "Third-party licences" below.
 - Every contract operation in `api/` carries an `x-source` extension listing
   the public URL(s), and the repository, file and version of any open-source
   DocuSign code, it was derived from.
+
+## Third-party licences
+
+Every open-source project that signxline includes must be **free for
+personal and commercial use, without limitations**. This covers everything:
+libraries, bundled data and fonts, build and test tools, and system
+libraries an app links to.
+
+A licence passes when anyone, including a company, may use, change and
+distribute the project at no cost. Conditions to keep a copyright notice, a
+licence text or a note of changes are fine. A licence fails when it:
+
+- asks for a fee, a paid commercial licence or a subscription, for any user
+  or any use;
+- limits who may use it or how, for example to non-commercial use, by
+  revenue or company size, or by forbidding a competing or hosted service;
+- turns free only after a delay, as the Business Source License does.
+
+Examples that fail: BUSL, SSPL, the Elastic License, Commons Clause,
+PolyForm licences, Creative Commons licences with NC or ND, and
+"free for personal use" terms. A project offered under several licences
+passes if one of them does.
+
+Because signxline is Apache-2.0 so that businesses can use, embed and resell
+it, copyleft must not pass its terms on to signxline's users either:
+
+- Strong copyleft (GPL, AGPL) is never linked into signxline binaries. It
+  only ever runs as a separate sidecar process.
+- File-level copyleft (MPL-2.0) may be linked.
+- LGPL, GPL or other copyleft system libraries that an app links to
+  dynamically are allowed when signxline does not ship a copy of them
+  (for example WebKitGTK and GTK, which a Linux package depends on).
+
+### Approved licences
+
+The maintainer has approved these licences under the rule above:
+
+- Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT, BSD-2-Clause,
+  BSD-3-Clause, ISC, Zlib, 0BSD, NCSA, Unicode-3.0, CC0-1.0, W3C,
+  APAFML (Adobe's licence for its font metric files), and file-level
+  MPL-2.0;
+- as system libraries that signxline does not ship: LGPL-2.1 or later and
+  AFL-2.1 (libdbus is AFL-2.1 OR GPL-2.0-or-later).
+
+`deny.toml` enforces this list for Rust crates, and CI fails on any other
+licence. To use a licence that isn't listed, ask the maintainer in the issue
+or pull request and say which project needs it. The maintainer adds it here
+and to `deny.toml` if it passes the rule. Keep the notices a licence asks
+for, and add them to `NOTICE`.
 
 ## Contributor attestation
 

@@ -155,5 +155,8 @@ run `git rebase --signoff main`.
 
 ## Dependencies
 
-New dependencies must use one of the licences listed under "Provenance" in
-`CLEAN_ROOM.md`. Copyleft code never links into signxline binaries.
+Everything signxline includes must be free for personal and commercial use,
+without limitations: no fees, no paid commercial licence, no limits on who
+may use it. New dependencies must use a licence listed under "Third-party
+licences" in `CLEAN_ROOM.md`, which also explains how to ask for another
+one. Strong copyleft code never links into signxline binaries.

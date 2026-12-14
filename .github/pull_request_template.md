@@ -11,6 +11,7 @@
 
 ## Licence
 
+- [ ] Every new dependency, bundled file and tool is free for personal and commercial use without limitations, under a licence listed in `CLEAN_ROOM.md`, "Third-party licences".
 - [ ] Every commit is signed off (`git commit -s`) under the Developer Certificate of Origin; see `CONTRIBUTING.md`.
 
 ## Testing
