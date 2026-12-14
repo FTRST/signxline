@@ -1,0 +1,20 @@
+[package]
+name = "signxline-pdf"
+description = "signxline PDF engine: text, anchors, rendering and form fields"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hayro.workspace = true
+hayro-font.workspace = true
+hayro-interpret.workspace = true
+hayro-syntax.workspace = true
+lopdf.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+sha2.workspace = true

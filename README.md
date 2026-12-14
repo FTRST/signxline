@@ -20,6 +20,9 @@ by plan:
   [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
 - Plan 1.1 (foundation) is in progress. The `signxline` binary only prints
   its version so far.
+- Plan 1.4a (the PDF engine library) is in progress, in
+  [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
+  yet.
 
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).

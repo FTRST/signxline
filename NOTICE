@@ -22,3 +22,207 @@ Third-party material
    They are used as test inputs: they are fetched at run time into a
    git-ignored cache at pinned commits, and their files are not committed to
    this repository or modified.
+
+3. Foxit fonts from PDFium, bundled in the hayro-font crate
+   https://github.com/LaurenzV/hayro (hayro-font, assets/*.pfb)
+   signxline-pdf uses them in place of the 14 standard PDF fonts when a
+   document doesn't embed them. They are compiled into binaries that include
+   that crate, and their files are not committed to this repository. The
+   crate's assets/README.md says that they were extracted from PDFium and
+   gives this original copyright notice:
+
+     Copyright 2014 PDFium Authors. All rights reserved.
+      Use of this source code is governed by a BSD-style license that can be
+      found in the LICENSE file.
+
+     Original code copyright 2014 Foxit Software Inc. http://www.foxitsoftware.com
+
+   Their licence, from the crate's assets/LICENSE_FOXIT:
+
+     Copyright 2014 PDFium Authors. All rights reserved.
+
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are
+     met:
+
+        * Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+        * Redistributions in binary form must reproduce the above
+     copyright notice, this list of conditions and the following disclaimer
+     in the documentation and/or other materials provided with the
+     distribution.
+        * Neither the name of Google Inc. nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+     A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+     OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+4. Adobe CMap resources, bundled in the hayro-cmap crate
+   https://github.com/LaurenzV/hayro (hayro-cmap, assets/cmaps.brotli)
+   signxline-pdf uses them to read text in fonts that name a predefined
+   CMap. They are compiled into binaries that include that crate, and are
+   not committed to this repository. Their licence, from the crate's
+   assets/LICENSE.txt:
+
+     Copyright 1990-2023 Adobe. All rights reserved.
+
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are
+     met:
+
+     Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+
+     Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+
+     Neither the name of Adobe nor the names of its contributors may be
+     used to endorse or promote products derived from this software without
+     specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+     "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+     LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+     A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+     HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+     LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+     DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+     THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+     (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+5. ICC colour profiles, bundled in the hayro-interpret and hayro-jpeg2000
+   crates
+   https://github.com/LaurenzV/hayro (assets/*.icc in both crates)
+   They are compiled into binaries that include those crates, and are not
+   committed to this repository. The README files in the two assets folders
+   say that the CMYK (CGATS001) and ProPhoto profiles come from
+   https://github.com/saucecontrol/Compact-ICC-Profiles, that the Lab
+   profile was made with LCMS, and that all of them are available under
+   CC0-1.0.
+
+6. Adobe Glyph List and ITC Zapf Dingbats Glyph List
+   https://github.com/adobe-type-tools/agl-aglfn
+   The hayro-font crate has tables made from both lists, and the lopdf crate
+   has a table with the names of the first. They are compiled into binaries
+   that include those crates. The notice of the Adobe Glyph List, as hayro's
+   repository has it in assets/glyphlist/glyphlist.txt:
+
+     Copyright 1997, 1998, 2002, 2007, 2010 Adobe Systems Incorporated.
+     All rights reserved.
+
+     Redistribution and use in source and binary forms, with or
+     without modification, are permitted provided that the
+     following conditions are met:
+
+     Redistributions of source code must retain the above
+     copyright notice, this list of conditions and the following
+     disclaimer.
+
+     Redistributions in binary form must reproduce the above
+     copyright notice, this list of conditions and the following
+     disclaimer in the documentation and/or other materials
+     provided with the distribution.
+
+     Neither the name of Adobe Systems Incorporated nor the names
+     of its contributors may be used to endorse or promote
+     products derived from this software without specific prior
+     written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+     CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+     INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+     MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+     DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+     CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+     SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+     NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+     LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+     HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+     CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+     OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+     SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+   The notice of the second list is the same, with the years 2002 and 2010.
+
+7. Widths of the 14 standard PDF fonts, from Adobe's Core 14 AFM files
+   https://github.com/LaurenzV/hayro (assets/font_metrics)
+   The hayro-font crate has tables of widths made from these files. They are
+   compiled into binaries that include that crate. The files are Copyright
+   (c) 1985, 1987, 1988, 1989, 1990, 1991, 1992, 1993, 1997 Adobe Systems
+   Incorporated. All Rights Reserved. Each file has some of these years. The
+   terms beside them:
+
+     This file and the 14 PostScript(R) AFM files it accompanies may be used,
+     copied, and distributed for any purpose and without charge, with or
+     without modification, provided that all copyright notices are retained;
+     that the AFM files are not distributed without this file; that all
+     modifications to this file or any of the AFM files are prominently noted
+     in the modified file(s); and that this paragraph is not modified. Adobe
+     Systems has no responsibility or obligation to support the use of the AFM
+     files.
+
+8. Code and tables from other projects, adapted in hayro's crates
+   hayro's own NOTICE.md, source comments and asset files point to these:
+   - Apache PDFBox, https://github.com/apache/pdfbox, Apache License 2.0:
+     encoding tables of standard fonts, additional glyph names and a list of
+     dictionary keys
+   - pdf.js, https://github.com/mozilla/pdf.js, Apache License 2.0: the CalRGB
+     and CalGray conversion, the flate decoder, and the implementations of AES,
+     MD5, SHA and RC4
+   - the png crate, https://github.com/image-rs/image-png, MIT OR Apache-2.0:
+     the PNG predictors
+   - OpenJPEG, https://github.com/uclouvain/openjpeg, BSD-2-Clause: a few lines
+     of the Lab conversion in hayro-jpeg2000
+
+   OpenJPEG's licence:
+
+     The copyright in this software is being made available under the 2-clauses
+     BSD License, included below. This software may be subject to other third
+     party and contributor rights, including patent rights, and no such rights
+     are granted under this license.
+
+     Copyright (c) 2002-2014, Universite catholique de Louvain (UCL), Belgium
+     Copyright (c) 2002-2014, Professor Benoit Macq
+     Copyright (c) 2003-2014, Antonin Descampe
+     Copyright (c) 2003-2009, Francois-Olivier Devaux
+     Copyright (c) 2005, Herve Drolon, FreeImage Team
+     Copyright (c) 2002-2003, Yannick Verschueren
+     Copyright (c) 2001-2003, David Janssens
+     Copyright (c) 2011-2012, Centre National d'Etudes Spatiales (CNES), France
+     Copyright (c) 2012, CS Systemes d'Information, France
+
+     All rights reserved.
+
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions
+     are met:
+     1. Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+     2. Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS `AS IS'
+     AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+     IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+     ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+     LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+     CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+     SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+     INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+     CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+     ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+     POSSIBILITY OF SUCH DAMAGE.

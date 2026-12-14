@@ -33,6 +33,18 @@ jobs:
       - run: rustup show
       - run: cargo test --workspace
 
+  # The PDFs of signxline-pdf that aren't in the repository: fetched at pinned
+  # commits, checked by SHA-256, and run.
+  pdf-corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: make test-corpus
+
   test-postgres:
     runs-on: ubuntu-latest
     services:
