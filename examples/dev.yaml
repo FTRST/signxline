@@ -1,2 +1,17 @@
-# Development configuration for `make dev`.
-# Plan 1.1 Task 7 fills this in (config loading doesn't exist yet).
+# Development configuration for `make dev`. Everything lives under ./data/,
+# which git ignores. Never use this in production.
+server:
+  listen: 127.0.0.1:8080
+  metrics_listen: 127.0.0.1:9090
+  mode: dev
+store:
+  url: sqlite://data/signxline.db?mode=rwc
+blobs:
+  kind: disk
+  path: ./data/blobs
+crypto:
+  # `make dev` creates this file with `signxline keys generate-master`.
+  master_key_file: ./data/master.key
+log:
+  format: pretty
+  level: info

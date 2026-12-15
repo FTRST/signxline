@@ -1,3 +1,3 @@
-fn main() {
-    println!("signxline {}", env!("CARGO_PKG_VERSION"));
+fn main() -> std::process::ExitCode {
+    signxline::cli::main()
 }
