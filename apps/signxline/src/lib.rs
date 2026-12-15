@@ -1,9 +1,11 @@
 //! The signxline server: configuration, start-up checks, the HTTP server,
 //! the job workers and the admin commands.
 
+pub mod admin;
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod seed;
 pub mod server;
 pub mod telemetry;
 pub mod worker;

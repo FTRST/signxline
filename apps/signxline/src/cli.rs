@@ -171,7 +171,66 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .await
                 .map_err(Failure::other)
             }
-            _ => Err(Failure::other("this command is not available yet")),
+            Command::Seed { file } => {
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| Failure::other(format!("cannot read {}: {e}", file.display())))?;
+                let seed = crate::seed::parse_seed(&text).map_err(Failure::other)?;
+                let report = crate::seed::apply_seed(&app, &seed)
+                    .await
+                    .map_err(Failure::other)?;
+                println!("{report}");
+                Ok(())
+            }
+            Command::Account {
+                command: AccountCommand::Create { name, id },
+            } => {
+                let id = crate::admin::create_account(&app, &name, id)
+                    .await
+                    .map_err(Failure::other)?;
+                println!("{id}");
+                Ok(())
+            }
+            Command::User {
+                command:
+                    UserCommand::Create {
+                        email,
+                        name,
+                        password_stdin,
+                        account,
+                        role,
+                    },
+            } => {
+                let password = if password_stdin {
+                    Some(read_password().map_err(Failure::other)?)
+                } else {
+                    None
+                };
+                let id = crate::admin::create_user_with_password(
+                    &app,
+                    &email,
+                    &name,
+                    password,
+                    account.zip(role),
+                )
+                .await
+                .map_err(Failure::other)?;
+                println!("{id}");
+                Ok(())
+            }
+            Command::Version | Command::Keys { .. } => Ok(()),
         }
     })
+}
+
+/// The first line of standard input, without its line ending.
+fn read_password() -> Result<signxline_core::Secret, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("cannot read the password from standard input: {e}"))?;
+    let password = line.trim_end_matches(['\n', '\r']);
+    if password.is_empty() {
+        return Err("the password on standard input is empty".into());
+    }
+    Ok(signxline_core::Secret(password.to_owned()))
 }
