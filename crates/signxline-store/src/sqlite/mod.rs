@@ -51,7 +51,20 @@ impl SqliteStore {
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
             .busy_timeout(Duration::from_millis(5000));
-        let pool = SqlitePoolOptions::new().connect_with(options).await?;
+        // Switching a new file to WAL needs an exclusive lock that
+        // busy_timeout doesn't wait for, so a second process opening the
+        // same new file at once gets SQLITE_BUSY: retry for up to 5 s.
+        let mut tries = 0;
+        let pool = loop {
+            match SqlitePoolOptions::new().connect_with(options.clone()).await {
+                Ok(pool) => break pool,
+                Err(e) if is_busy(&e) && tries < 50 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
         Ok(SqliteStore { pool })
     }
 
@@ -287,6 +300,12 @@ impl Store for SqliteStore {
         .map(job_row)
         .transpose()
     }
+}
+
+fn is_busy(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| c == "5" || c == "6")
 }
 
 const JOB_COLUMNS: &str = "id, kind, payload, attempts, max_attempts, status, run_at, last_error";
