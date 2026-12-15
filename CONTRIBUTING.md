@@ -21,7 +21,7 @@ changes and what every contribution must agree to.
   pinned in `rust-toolchain.toml`, and rustup installs it on first use.
 - **cargo-deny**, for the licence and advisory checks:
   `cargo install --locked cargo-deny`.
-- **Docker**, for the PostgreSQL tests (`make test-pg`).
+- **Docker** (or Podman), for the PostgreSQL and S3 tests (`make test-pg`, `make test-s3`).
 - **make**.
 
 Only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
@@ -36,6 +36,7 @@ each platform. The server and its checks need none of it.
 | `make dev` | Runs the server with `examples/dev.yaml` |
 | `make test` | Runs all tests; PostgreSQL tests are skipped |
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
+| `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
 | `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
@@ -121,8 +122,8 @@ Contributors work from a fork. Nobody pushes directly to this repository.
 1. Fork the repository and create a branch from `main`.
 2. Claim the item or bug (see [`docs/paths/README.md`](docs/paths/README.md#claiming)),
    then make your change. Keep each pull request focused on one thing.
-3. Run `make lint`, `make deny` and `make test` (and `make test-pg` when
-   you touch storage), plus the relevant spike tests (see
+3. Run `make lint`, `make deny` and `make test` (and `make test-pg` and
+   `make test-s3` when you touch storage), plus the relevant spike tests (see
    `spikes/README.md`), and note the commands and results in the pull
    request.
 4. Sign off every commit (see below).

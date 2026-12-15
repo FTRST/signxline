@@ -24,6 +24,11 @@ pub enum CryptoError {
     WrongKey { expected: String, found: String },
 }
 
+/// A fresh data key: 32 random bytes from the operating system.
+pub fn new_data_key() -> [u8; 32] {
+    random_key()
+}
+
 /// 32 random bytes from the operating system.
 fn random_key() -> [u8; 32] {
     Key::<Aes256Gcm>::generate().into()

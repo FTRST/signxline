@@ -1,6 +1,7 @@
 //! Storage for signxline: store traits, SQLite and PostgreSQL drivers,
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
+mod blobs;
 mod error;
 mod jobs;
 mod migrate;
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 use signxline_core::{AccountId, BlobId, JobId, UserId};
 
+pub use blobs::{BlobConfig, BlobError, Blobs};
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
