@@ -80,3 +80,20 @@ fn debug_redacts_secrets() {
         Ok(())
     });
 }
+
+#[test]
+fn debug_hides_store_url_password() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "store:\n  url: postgres://app:pg-hunter2@db.internal:5432/signxline?sslmode=require\n",
+        )?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("pg-hunter2"), "{shown}");
+        assert!(shown.contains("db.internal:5432/signxline"), "{shown}");
+        // The URL itself is unchanged.
+        assert!(cfg.store.url.contains("pg-hunter2"));
+        Ok(())
+    });
+}
