@@ -197,7 +197,7 @@ impl Store for SqliteStore {
         .execute(&mut *tx)
         .await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE job SET status = 'running', locked_by = ?, locked_until = ?,
+            "UPDATE job SET status = 'running', locked_by = ? || ':' || lower(hex(randomblob(16))), locked_until = ?,
                 attempts = attempts + 1
              WHERE id IN (
                 SELECT id FROM job
@@ -222,7 +222,7 @@ impl Store for SqliteStore {
         Ok(jobs)
     }
 
-    async fn heartbeat(&self, id: JobId, worker: &str, lease: Duration) -> Result<(), StoreError> {
+    async fn heartbeat(&self, id: JobId, token: &str, lease: Duration) -> Result<(), StoreError> {
         let until = millis(OffsetDateTime::now_utc()) + lease_millis(lease)?;
         let done = sqlx::query(
             "UPDATE job SET locked_until = ?
@@ -230,19 +230,19 @@ impl Store for SqliteStore {
         )
         .bind(until)
         .bind(id.to_string())
-        .bind(worker)
+        .bind(token)
         .execute(&self.pool)
         .await?;
         held(done.rows_affected())
     }
 
-    async fn complete_job(&self, id: JobId, worker: &str) -> Result<(), StoreError> {
+    async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
         let done = sqlx::query(
             "UPDATE job SET status = 'done', locked_by = NULL, locked_until = NULL
              WHERE id = ? AND locked_by = ? AND status = 'running'",
         )
         .bind(id.to_string())
-        .bind(worker)
+        .bind(token)
         .execute(&self.pool)
         .await?;
         held(done.rows_affected())
@@ -251,7 +251,7 @@ impl Store for SqliteStore {
     async fn fail_job(
         &self,
         id: JobId,
-        worker: &str,
+        token: &str,
         error: &str,
         permanent: bool,
     ) -> Result<(), StoreError> {
@@ -261,7 +261,7 @@ impl Store for SqliteStore {
              WHERE id = ? AND locked_by = ? AND status = 'running'",
         )
         .bind(id.to_string())
-        .bind(worker)
+        .bind(token)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::LeaseLost)?;
@@ -308,7 +308,8 @@ fn is_busy(e: &sqlx::Error) -> bool {
         .is_some_and(|c| c == "5" || c == "6")
 }
 
-const JOB_COLUMNS: &str = "id, kind, payload, attempts, max_attempts, status, run_at, last_error";
+const JOB_COLUMNS: &str =
+    "id, kind, payload, attempts, max_attempts, status, run_at, last_error, locked_by";
 
 fn millis(t: OffsetDateTime) -> i64 {
     (t.unix_timestamp_nanos() / 1_000_000) as i64
@@ -341,6 +342,7 @@ fn job_row(r: &SqliteRow) -> Result<Job, StoreError> {
         status: JobStatus::parse(&r.try_get::<String, _>("status")?)?,
         run_at: from_millis(r.try_get("run_at")?)?,
         last_error: r.try_get("last_error")?,
+        lease: r.try_get("locked_by")?,
     })
 }
 

@@ -55,6 +55,10 @@ pub struct Job {
     pub status: JobStatus,
     pub run_at: OffsetDateTime,
     pub last_error: Option<String>,
+    /// The claim's lease token while the job is running. Each claim gets a
+    /// new one; `heartbeat`, `complete_job` and `fail_job` take it, so a
+    /// claim that has lost its lease can't act on the next one.
+    pub lease: Option<String>,
 }
 
 /// How long to wait after failed attempt `attempt` (1-based):

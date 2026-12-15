@@ -54,7 +54,7 @@ pub trait Store: Send + Sync {
     async fn init_instance(&self, master_key_id: &str) -> Result<(), StoreError>;
 
     /// Claims up to `max` due jobs of the given kinds for `worker`, each
-    /// with a lease of `lease`. A job is due when it is queued with `run_at`
+    /// with a lease of `lease` and a lease token of its own (`Job::lease`). A job is due when it is queued with `run_at`
     /// in the past, or running with a lease that ran out. A running job
     /// whose lease ran out on its last attempt is failed instead.
     async fn claim_jobs(
@@ -65,20 +65,20 @@ pub trait Store: Send + Sync {
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError>;
 
-    /// Extends `worker`'s lease on job `id` to `lease` from now. `LeaseLost`
-    /// if the worker no longer holds it.
-    async fn heartbeat(&self, id: JobId, worker: &str, lease: Duration) -> Result<(), StoreError>;
+    /// Extends the claim `token` on job `id` to `lease` from now.
+    /// `LeaseLost` if that claim no longer holds the job.
+    async fn heartbeat(&self, id: JobId, token: &str, lease: Duration) -> Result<(), StoreError>;
 
-    /// Marks the job done. `LeaseLost` if `worker` no longer holds it.
-    async fn complete_job(&self, id: JobId, worker: &str) -> Result<(), StoreError>;
+    /// Marks the job done. `LeaseLost` if the claim `token` no longer holds it.
+    async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError>;
 
     /// Records `error` and queues the job again after [`backoff`], or fails
     /// it for good when `permanent` or on its last attempt. `LeaseLost` if
-    /// `worker` no longer holds it.
+    /// the claim `token` no longer holds it.
     async fn fail_job(
         &self,
         id: JobId,
-        worker: &str,
+        token: &str,
         error: &str,
         permanent: bool,
     ) -> Result<(), StoreError>;
