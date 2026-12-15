@@ -1,22 +1,26 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_core::{AccountId, BlobId, JobId, UserId};
+use signxline_core::{AccountId, BlobId, IntegrationKeyId, JobId, SealedSecret, UserId};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
+use crate::oauth::{check_new_signing_key, hash32, step_from_db, step_to_db};
 use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
-    Account, BlobMeta, Driver, InstanceInfo, Job, JobStatus, Membership, Migration, NewJob, Role,
-    SchemaState, Store, StoreError, Tx, User, UserStatus,
+    Account, BlobMeta, Consent, Driver, InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose,
+    Membership, Migration, NewJob, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError,
+    Tx, User, UserStatus,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -31,6 +35,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "jobs",
         sql: include_str!("../../migrations/sqlite/0002_jobs.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "oauth",
+        sql: include_str!("../../migrations/sqlite/0003_oauth.sql"),
     },
 ];
 
@@ -438,6 +447,94 @@ fn blob_row(r: &SqliteRow) -> Result<BlobMeta, StoreError> {
 
 const USER_COLUMNS: &str = "id, email, name, password_hash, status, created_at";
 
+const INTEGRATION_KEY_COLUMNS: &str =
+    "id, account_id, name, redirect_uris, allowed_scopes, created_at";
+
+const SIGNING_KEY_COLUMNS: &str =
+    "kid, purpose, alg, private_key, public_key, created_at, retired_at";
+
+/// `None` when TOTP is off.
+fn totp_row(r: &SqliteRow) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError> {
+    let secret: Option<String> = r.try_get("totp_secret")?;
+    let last: Option<i64> = r.try_get("totp_last_step")?;
+    match secret {
+        None => Ok(None),
+        Some(s) => Ok(Some((json(&s)?, last.map(step_from_db).transpose()?))),
+    }
+}
+
+fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
+    Ok(IntegrationKey {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        account_id: id(&r.try_get::<String, _>("account_id")?)?,
+        name: r.try_get("name")?,
+        redirect_uris: json(&r.try_get::<String, _>("redirect_uris")?)?,
+        allowed_scopes: json(&r.try_get::<String, _>("allowed_scopes")?)?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+    })
+}
+
+fn client_secret_row(r: &SqliteRow) -> Result<(Uuid, [u8; 32]), StoreError> {
+    Ok((
+        id(&r.try_get::<String, _>("id")?)?,
+        hash32(r.try_get("secret_hash")?)?,
+    ))
+}
+
+fn rsa_key_row(r: &SqliteRow) -> Result<RsaPublicKey, StoreError> {
+    Ok(RsaPublicKey {
+        kid: id(&r.try_get::<String, _>("kid")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        spki_der: r.try_get("public_key")?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+    })
+}
+
+fn consent_row(r: &SqliteRow) -> Result<Consent, StoreError> {
+    Ok(Consent {
+        user_id: id(&r.try_get::<String, _>("user_id")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        scopes: json(&r.try_get::<String, _>("scopes")?)?,
+        granted_at: from_millis(r.try_get("granted_at")?)?,
+    })
+}
+
+fn signing_key_row(r: &SqliteRow) -> Result<SigningKey, StoreError> {
+    Ok(SigningKey {
+        kid: id(&r.try_get::<String, _>("kid")?)?,
+        purpose: KeyPurpose::parse(&r.try_get::<String, _>("purpose")?)?,
+        alg: r.try_get("alg")?,
+        private_key: json(&r.try_get::<String, _>("private_key")?)?,
+        public_key: r.try_get("public_key")?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+        retired_at: r
+            .try_get::<Option<i64>, _>("retired_at")?
+            .map(from_millis)
+            .transpose()?,
+    })
+}
+
+/// Inserts `k` as a live key with `sql`, which names the columns in
+/// `SIGNING_KEY_COLUMNS` order and sets `retired_at` to NULL. Returns the
+/// rows inserted.
+async fn insert_signing_key(
+    conn: &mut SqliteConnection,
+    sql: &'static str,
+    k: &SigningKey,
+) -> Result<u64, StoreError> {
+    check_new_signing_key(k)?;
+    let done = sqlx::query(sql)
+        .bind(k.kid.to_string())
+        .bind(k.purpose.as_str())
+        .bind(&k.alg)
+        .bind(to_json(&k.private_key))
+        .bind(&k.public_key)
+        .bind(millis(k.created_at))
+        .execute(&mut *conn)
+        .await?;
+    Ok(done.rows_affected())
+}
+
 #[async_trait]
 impl Tx for SqliteTx {
     async fn upsert_account(&mut self, a: &Account) -> Result<(), StoreError> {
@@ -584,6 +681,311 @@ impl Tx for SqliteTx {
 
     async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
         enqueue(&mut self.tx, job).await
+    }
+
+    async fn delete_membership(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query("DELETE FROM membership WHERE user_id = ? AND account_id = ?")
+            .bind(user.to_string())
+            .bind(account.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn set_totp_secret(
+        &mut self,
+        user: UserId,
+        secret: Option<&SealedSecret>,
+    ) -> Result<bool, StoreError> {
+        let done =
+            sqlx::query("UPDATE app_user SET totp_secret = ?, totp_last_step = NULL WHERE id = ?")
+                .bind(secret.map(to_json))
+                .bind(user.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn get_totp(
+        &mut self,
+        user: UserId,
+    ) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError> {
+        sqlx::query("SELECT totp_secret, totp_last_step FROM app_user WHERE id = ?")
+            .bind(user.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(totp_row)
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    async fn accept_totp_step(&mut self, user: UserId, step: u64) -> Result<bool, StoreError> {
+        let step = step_to_db(step)?;
+        let done = sqlx::query(
+            "UPDATE app_user SET totp_last_step = ?
+             WHERE id = ? AND totp_secret IS NOT NULL
+               AND (totp_last_step IS NULL OR totp_last_step < ?)",
+        )
+        .bind(step)
+        .bind(user.to_string())
+        .bind(step)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn insert_integration_key(&mut self, k: &IntegrationKey) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(k.id.to_string())
+        .bind(k.account_id.to_string())
+        .bind(&k.name)
+        .bind(to_json(&k.redirect_uris))
+        .bind(to_json(&k.allowed_scopes))
+        .bind(millis(k.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTEGRATION_KEY_COLUMNS} FROM integration_key WHERE id = ?"
+        )))
+        .bind(key.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(integration_key_row)
+        .transpose()
+    }
+
+    async fn delete_integration_key(&mut self, key: IntegrationKeyId) -> Result<bool, StoreError> {
+        let done = sqlx::query("DELETE FROM integration_key WHERE id = ?")
+            .bind(key.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn add_client_secret(
+        &mut self,
+        key: IntegrationKeyId,
+        secret: Uuid,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO integration_key_secret (id, integration_key_id, secret_hash, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(secret.to_string())
+        .bind(key.to_string())
+        .bind(hash.to_vec())
+        .bind(millis(now))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_client_secret(
+        &mut self,
+        key: IntegrationKeyId,
+        secret: Uuid,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "DELETE FROM integration_key_secret WHERE id = ? AND integration_key_id = ?",
+        )
+        .bind(secret.to_string())
+        .bind(key.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn client_secret_hashes(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Vec<(Uuid, [u8; 32])>, StoreError> {
+        sqlx::query(
+            "SELECT id, secret_hash FROM integration_key_secret
+             WHERE integration_key_id = ?
+             ORDER BY created_at, id",
+        )
+        .bind(key.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(client_secret_row)
+        .collect()
+    }
+
+    async fn add_rsa_key(&mut self, k: &RsaPublicKey) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO integration_key_rsa (kid, integration_key_id, public_key, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(k.kid.to_string())
+        .bind(k.integration_key_id.to_string())
+        .bind(&k.spki_der)
+        .bind(millis(k.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_rsa_key(
+        &mut self,
+        key: IntegrationKeyId,
+        kid: Uuid,
+    ) -> Result<bool, StoreError> {
+        let done =
+            sqlx::query("DELETE FROM integration_key_rsa WHERE kid = ? AND integration_key_id = ?")
+                .bind(kid.to_string())
+                .bind(key.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn rsa_keys(&mut self, key: IntegrationKeyId) -> Result<Vec<RsaPublicKey>, StoreError> {
+        sqlx::query(
+            "SELECT kid, integration_key_id, public_key, created_at FROM integration_key_rsa
+             WHERE integration_key_id = ?
+             ORDER BY created_at, kid",
+        )
+        .bind(key.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(rsa_key_row)
+        .collect()
+    }
+
+    async fn get_consent(
+        &mut self,
+        user: UserId,
+        key: IntegrationKeyId,
+    ) -> Result<Option<Consent>, StoreError> {
+        sqlx::query(
+            "SELECT user_id, integration_key_id, scopes, granted_at FROM consent
+             WHERE user_id = ? AND integration_key_id = ?",
+        )
+        .bind(user.to_string())
+        .bind(key.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(consent_row)
+        .transpose()
+    }
+
+    async fn widen_consent(
+        &mut self,
+        user: UserId,
+        key: IntegrationKeyId,
+        scopes: &BTreeSet<String>,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        // One statement: two writers that widen at once each add their
+        // scopes, and neither can drop the other's.
+        let new = to_json(scopes);
+        sqlx::query(
+            "INSERT INTO consent (user_id, integration_key_id, scopes, granted_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT (user_id, integration_key_id) DO UPDATE SET
+                scopes = (
+                    SELECT json_group_array(value ORDER BY value) FROM (
+                        SELECT value FROM json_each(consent.scopes)
+                        UNION
+                        SELECT value FROM json_each(?)
+                        ORDER BY value)),
+                granted_at = excluded.granted_at",
+        )
+        .bind(user.to_string())
+        .bind(key.to_string())
+        .bind(&new)
+        .bind(millis(now))
+        .bind(&new)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn live_signing_key(
+        &mut self,
+        purpose: KeyPurpose,
+    ) -> Result<Option<SigningKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SIGNING_KEY_COLUMNS} FROM signing_key
+             WHERE purpose = ? AND retired_at IS NULL"
+        )))
+        .bind(purpose.as_str())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(signing_key_row)
+        .transpose()
+    }
+
+    async fn signing_keys(&mut self, purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SIGNING_KEY_COLUMNS} FROM signing_key
+             WHERE purpose = ?
+             ORDER BY created_at DESC, kid"
+        )))
+        .bind(purpose.as_str())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(signing_key_row)
+        .collect()
+    }
+
+    async fn insert_first_signing_key(&mut self, k: &SigningKey) -> Result<bool, StoreError> {
+        // The partial unique index on `purpose` makes a second live key a
+        // conflict, which DO NOTHING turns into no row.
+        let inserted = insert_signing_key(
+            &mut self.tx,
+            "INSERT INTO signing_key (kid, purpose, alg, private_key, public_key, created_at, retired_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL)
+             ON CONFLICT DO NOTHING",
+            k,
+        )
+        .await?;
+        Ok(inserted == 1)
+    }
+
+    async fn rotate_signing_key(
+        &mut self,
+        k: &SigningKey,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        check_new_signing_key(k)?;
+        sqlx::query(
+            "UPDATE signing_key SET retired_at = ? WHERE purpose = ? AND retired_at IS NULL",
+        )
+        .bind(millis(now))
+        .bind(k.purpose.as_str())
+        .execute(&mut *self.tx)
+        .await?;
+        insert_signing_key(
+            &mut self.tx,
+            "INSERT INTO signing_key (kid, purpose, alg, private_key, public_key, created_at, retired_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL)",
+            k,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError> {

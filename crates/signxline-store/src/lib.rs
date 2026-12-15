@@ -6,24 +6,29 @@ mod error;
 mod jobs;
 mod migrate;
 mod model;
+mod oauth;
 pub mod postgres;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
 mod time_text;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use std::time::Duration;
 
-use signxline_core::{AccountId, BlobId, JobId, UserId};
+use signxline_core::{AccountId, BlobId, IntegrationKeyId, JobId, SealedSecret, UserId};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 pub use blobs::{BlobConfig, BlobError, Blobs};
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
 pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User, UserStatus};
+pub use oauth::{Consent, IntegrationKey, KeyPurpose, RsaPublicKey, SigningKey};
 
 /// A database: SQLite or PostgreSQL.
 #[async_trait]
@@ -93,6 +98,7 @@ pub trait Tx: Send {
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
     /// Fails with `Conflict` if another user has the same email, ignoring case.
+    /// Leaves the user's TOTP secret and last step as they are.
     async fn upsert_user(&mut self, user: &User) -> Result<(), StoreError>;
     async fn get_user(&mut self, id: UserId) -> Result<Option<User>, StoreError>;
     async fn find_user_by_email(&mut self, email: &str) -> Result<Option<User>, StoreError>;
@@ -111,6 +117,120 @@ pub trait Tx: Send {
 
     /// Enqueues a job; it is claimable once this transaction commits.
     async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError>;
+
+    /// Removes the user's membership of the account. False if there was none.
+    async fn delete_membership(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+    ) -> Result<bool, StoreError>;
+
+    // ------------------------------------------------------------ TOTP
+
+    /// Sets the user's sealed TOTP secret, or turns TOTP off with `None`.
+    /// Either way it forgets the last accepted step. False if the user does
+    /// not exist.
+    async fn set_totp_secret(
+        &mut self,
+        user: UserId,
+        secret: Option<&SealedSecret>,
+    ) -> Result<bool, StoreError>;
+
+    /// The user's sealed TOTP secret and the last step accepted with it.
+    /// `None` if the user does not exist or has TOTP off.
+    async fn get_totp(
+        &mut self,
+        user: UserId,
+    ) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError>;
+
+    /// Records `step` as used, in one conditional statement, if the user has
+    /// TOTP on and `step` is above the last accepted one. True if it was
+    /// recorded; a step already used, or an earlier one, gives false. A step
+    /// above `i64::MAX` is a `Db` error.
+    async fn accept_totp_step(&mut self, user: UserId, step: u64) -> Result<bool, StoreError>;
+
+    // ------------------------------------------------------ integration keys
+
+    /// Fails with `Conflict` if the ID is taken.
+    async fn insert_integration_key(&mut self, key: &IntegrationKey) -> Result<(), StoreError>;
+    async fn get_integration_key(
+        &mut self,
+        id: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError>;
+    /// Deletes the key with its client secrets, RSA keys and consents.
+    /// False if there was none.
+    async fn delete_integration_key(&mut self, id: IntegrationKeyId) -> Result<bool, StoreError>;
+
+    /// Stores the SHA-256 `hash` of a client secret of `key`. Fails with
+    /// `Conflict` if any key already has a secret with that hash.
+    async fn add_client_secret(
+        &mut self,
+        key: IntegrationKeyId,
+        id: Uuid,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    /// Removes the secret `id` if it belongs to `key`. False otherwise.
+    async fn remove_client_secret(
+        &mut self,
+        key: IntegrationKeyId,
+        id: Uuid,
+    ) -> Result<bool, StoreError>;
+    /// The key's secret IDs and hashes, oldest first.
+    async fn client_secret_hashes(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Vec<(Uuid, [u8; 32])>, StoreError>;
+
+    /// Fails with `Conflict` if the `kid` is taken.
+    async fn add_rsa_key(&mut self, key: &RsaPublicKey) -> Result<(), StoreError>;
+    /// Removes the RSA key `kid` if it belongs to `key`. False otherwise.
+    async fn remove_rsa_key(
+        &mut self,
+        key: IntegrationKeyId,
+        kid: Uuid,
+    ) -> Result<bool, StoreError>;
+    /// The key's RSA public keys, oldest first.
+    async fn rsa_keys(&mut self, key: IntegrationKeyId) -> Result<Vec<RsaPublicKey>, StoreError>;
+
+    // -------------------------------------------------------------- consent
+
+    async fn get_consent(
+        &mut self,
+        user: UserId,
+        key: IntegrationKeyId,
+    ) -> Result<Option<Consent>, StoreError>;
+    /// Adds `scopes` to the user's consent for `key`, in one statement: the
+    /// stored scopes become the union of the old and the new ones, never
+    /// fewer, and `granted_at` becomes `now`.
+    async fn widen_consent(
+        &mut self,
+        user: UserId,
+        key: IntegrationKeyId,
+        scopes: &BTreeSet<String>,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+
+    // --------------------------------------------------------- signing keys
+
+    /// The purpose's live (unretired) key.
+    async fn live_signing_key(
+        &mut self,
+        purpose: KeyPurpose,
+    ) -> Result<Option<SigningKey>, StoreError>;
+    /// The purpose's keys, live and retired, newest first.
+    async fn signing_keys(&mut self, purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError>;
+    /// Inserts `key` as the purpose's first live key, in one statement. False
+    /// if a live key exists already (or the `kid` is taken). `key` must not
+    /// be retired.
+    async fn insert_first_signing_key(&mut self, key: &SigningKey) -> Result<bool, StoreError>;
+    /// Retires the purpose's live key at `now` and inserts `key` as the live
+    /// one, in this transaction. `key` must not be retired.
+    async fn rotate_signing_key(
+        &mut self,
+        key: &SigningKey,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
