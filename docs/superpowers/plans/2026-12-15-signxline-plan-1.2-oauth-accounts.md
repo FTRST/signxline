@@ -227,12 +227,15 @@ URL and the date read.
   - `pub fn totp_code(secret: &[u8], step: u64) -> u32` (RFC 6238, HMAC-SHA1,
     6 digits); `pub fn totp_step(now: OffsetDateTime) -> u64` (30 s);
     `pub fn totp_matching_step(secret: &[u8], code: &str, now: OffsetDateTime) -> Option<u64>`
-    (steps now−1, now, now+1; exactly 6 ASCII digits; the step that
-    matched); `pub fn base32_encode(bytes: &[u8]) -> String` (RFC 4648,
+    (steps now−1, now, now+1; exactly 6 ASCII digits; a secret under
+    16 bytes, RFC 4226 §4 R6, never matches; the step that matched); `pub fn base32_encode(bytes: &[u8]) -> String` (RFC 4648,
     no padding, for `otpauth://`).
   - `pub struct SealedSecret { pub kek_id: String, pub sealed: Vec<u8> }`
     (serde, `sealed` as base64; `Debug` shows only `kek_id`).
-    `KeyRing::seal_secret(&self, purpose: &str, owner: &str, plaintext: &[u8]) -> SealedSecret`
+    `pub enum SecretPurpose { Totp, SigningKey }` (`as_str`: `totp`,
+    `signing-key`; fixed names without NUL, so the associated data below
+    is unambiguous, which a free `&str` purpose was not);
+    `KeyRing::seal_secret(&self, purpose: SecretPurpose, owner: &str, plaintext: &[u8]) -> SealedSecret`
     and `open_secret(&self, purpose, owner, &SealedSecret) -> Result<Vec<u8>, CryptoError>`,
     built on `seal`/`open` with the master key and associated data
     `"signxline-secret\0" ‖ purpose ‖ "\0" ‖ owner` (D-0122). A `kek_id`
@@ -415,7 +418,7 @@ PostgreSQL with `TIMESTAMPTZ`, `JSONB`, `BYTEA`, `BOOLEAN`):
   - `random::token() -> Secret` (256-bit base64url) and `random::hash(&str) -> [u8; 32]`.
   - `pub struct TokenKeys`: `async fn ensure_first(store, ring, clock)`
     (generate a P-256 key with `aws_lc_rs::signature::EcdsaKeyPair`,
-    seal its PKCS#8 with `seal_secret("signing-key", kid)`, then
+    seal its PKCS#8 with `seal_secret(SecretPurpose::SigningKey, kid)`, then
     `insert_first_signing_key`); `async fn rotate(store, ring, clock) -> Uuid`;
     `async fn signer(&self) -> Signer` (the live key read from the store on
     each issue, so no process signs with a key another process has

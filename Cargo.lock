@@ -3013,12 +3013,14 @@ name = "signxline-core"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aws-lc-rs",
  "base64 0.23.1",
  "rand 0.10.4",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "time",
  "uuid",
 ]
 
