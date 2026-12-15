@@ -1,40 +1,97 @@
 #!/usr/bin/env bash
-# Usage: scripts/check-migrations.sh <base> <head>
-# Fails if a migration added in base..head is numbered at or below the highest
-# migration in the same driver folder at <base>. Migrations take their number
-# when the branch merges (CONTRIBUTING.md, "Migration numbers"): the store
-# applies only versions above the highest one a database has recorded, so a
-# lower number merged later would be skipped.
+# Usage: scripts/check-migrations.sh <base> <head> [<merged>]
+# Checks the database migrations of <head> against <base> (CONTRIBUTING.md,
+# "Migration numbers"). The store applies only versions above the highest one
+# a database has recorded, and a merged migration has already run on
+# databases in use, so this fails on:
+# - a migration added in base..head numbered at or below the highest one in
+#   the same driver folder at <base> (it would be skipped);
+# - a migration that exists where the branch left <merged> and is edited,
+#   deleted, renamed or changed in mode or type on the branch. <merged>
+#   (default <base>) is the branch whose migrations have run on databases in
+#   use, such as origin/main: a pull request stacked on another has that
+#   other branch as <base>, and its new migrations may still change;
+# - at <head>: a file in a driver folder that is not a regular file or not
+#   named NNNN_<name>.sql (<name> in lower case letters, digits and
+#   underscores), two migrations with the same number in one folder, a gap
+#   in a folder's numbering (it starts at 0001), or a number that is in one
+#   of sqlite/ and postgres/ but not the other.
 set -euo pipefail
+# [a-z] below means lower case ASCII only in the C locale.
+export LC_ALL=C
 
-base=${1:?usage: check-migrations.sh <base> <head>}
-head=${2:?usage: check-migrations.sh <base> <head>}
+usage='usage: check-migrations.sh <base> <head> [<merged>]'
+base=${1:?$usage}
+head=${2:?$usage}
+merged=${3:-$base}
 root=crates/signxline-store/migrations
+drivers=(sqlite postgres)
 
 # The pathspecs below are relative to the repository root, so run from there
 # whatever directory the script was called from.
 cd "$(git rev-parse --show-toplevel)"
 
-for ref in "$base" "$head"; do
+for ref in "$base" "$head" "$merged"; do
 	if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
 		echo "::error::$ref is not a commit in this clone; fetch it first (e.g. git fetch upstream)"
 		exit 2
 	fi
 done
 
+# Edits and deletions are those of the branch itself, counted from where it
+# left <merged>: a migration that <merged> gained later is not the branch's,
+# and one that is only on a stacked <base> has not run anywhere yet.
+if ! fork=$(git merge-base "$merged" "$head"); then
+	echo "::error::$merged and $head share no history; check them against a base they branch from"
+	exit 2
+fi
+
+# git_lines <git args...>: sets $lines to the command's output, or exits 2 if
+# git fails. It runs in this shell, not in a substitution, so that the exit
+# stops the script (a loop fed by a failed command would see no lines, and pass).
+git_lines() {
+	if ! lines=$(git "$@"); then
+		echo "::error::git $* failed"
+		exit 2
+	fi
+}
+
 bad=0
 added=0
-for driver in sqlite postgres; do
+err() {
+	# err <file or empty> <message>
+	if [ -n "$1" ]; then
+		printf '::error file=%s::%s\n' "$1" "$2"
+	else
+		printf '::error::%s\n' "$2"
+	fi
+	bad=$((bad + 1))
+}
+
+# A merged migration may not change: databases in use have already run it.
+git_lines diff --no-renames --diff-filter=DMT --name-status "$fork" "$head" -- "$root/sqlite/" "$root/postgres/"
+while IFS=$'\t' read -r status path; do
+	[ -n "$path" ] || continue
+	case $status in
+	D) err "$path" "merged migration $path was deleted; restore it, and undo its effect in a new migration instead" ;;
+	*) err "$path" "merged migration $path was changed; restore it as it was where the branch left $merged ($fork), and put the change in a new migration instead" ;;
+	esac
+done <<<"$lines"
+
+declare -A numbers # driver -> space-separated numbers at <head>
+for driver in "${drivers[@]}"; do
 	dir=$root/$driver
 
 	latest=0
+	git_lines ls-tree -r --name-only "$base" -- "$dir/"
 	while IFS= read -r path; do
 		name=${path##*/}
 		[[ $name =~ ^([0-9]{4})_ ]] || continue
 		n=$((10#${BASH_REMATCH[1]}))
 		((n > latest)) && latest=$n
-	done < <(git ls-tree -r --name-only "$base" -- "$dir/")
+	done <<<"$lines"
 
+	git_lines diff --no-renames --diff-filter=A --name-only "$base" "$head" -- "$dir/"
 	while IFS= read -r path; do
 		[ -n "$path" ] || continue
 		name=${path##*/}
@@ -42,15 +99,59 @@ for driver in sqlite postgres; do
 		added=$((added + 1))
 		n=$((10#${BASH_REMATCH[1]}))
 		if ((n <= latest)); then
-			printf '::error file=%s::migration %s is numbered at or below the base branch latest (%04d) in %s; renumber it to %04d or higher\n' \
-				"$path" "$name" "$latest" "$dir" "$((latest + 1))"
-			bad=$((bad + 1))
+			err "$path" "$(printf 'migration %s is numbered at or below the base branch latest (%04d) in %s; renumber it to %04d or higher' \
+				"$name" "$latest" "$dir" "$((latest + 1))")"
 		fi
-	done < <(git diff --diff-filter=A --name-only "$base" "$head" -- "$dir/")
+	done <<<"$lines"
+
+	# The folder as it is at <head>.
+	declare -A seen=()
+	max=0
+	git_lines ls-tree -r "$head" -- "$dir/"
+	while IFS=$'\t' read -r entry path; do
+		[ -n "$path" ] || continue
+		name=${path##*/}
+		# "<mode> <type> <object>": a symlink or submodule could hold SQL whose
+		# edits this check never sees.
+		if [[ $entry != "100644 blob "* && $entry != "100755 blob "* ]]; then
+			err "$path" "$path is not a regular file (${entry%% *}); commit the migration itself, not a link or submodule"
+			continue
+		fi
+		if [ "$path" != "$dir/$name" ] || ! [[ $name =~ ^([0-9]{4})_[a-z0-9_]+\.sql$ ]]; then
+			err "$path" "$path is not a migration file name; name it $dir/NNNN_<name>.sql (<name> in lower case letters, digits and underscores) or move it out of $dir"
+			continue
+		fi
+		n=$((10#${BASH_REMATCH[1]}))
+		if [ -n "${seen[$n]:-}" ]; then
+			err "$path" "$(printf 'migrations %s and %s share the number %04d in %s; give the newer one the next free number' "${seen[$n]}" "$name" "$n" "$dir")"
+			continue
+		fi
+		seen[$n]=$name
+		((n > max)) && max=$n
+	done <<<"$lines"
+	for ((n = 1; n <= max; n++)); do
+		if [ -z "${seen[$n]:-}" ]; then
+			err "" "$(printf 'migration %04d is missing from %s (numbers run from 0001 without gaps); renumber the migrations above it, or bring the branch up to date with %s first' "$n" "$dir" "$base")"
+		fi
+	done
+	numbers[$driver]=" ${!seen[*]} "
+	unset seen
+done
+
+# Each number is in both driver folders.
+for driver in "${drivers[@]}"; do
+	for other in "${drivers[@]}"; do
+		[ "$driver" != "$other" ] || continue
+		for n in ${numbers[$driver]}; do
+			if [[ ${numbers[$other]} != *" $n "* ]]; then
+				err "" "$(printf 'migration %04d is in %s/%s but not in %s/%s; add it to both, with the same number, and bring the branch up to date with %s first if it is behind' "$n" "$root" "$driver" "$root" "$other" "$base")"
+			fi
+		done
+	done
 done
 
 if [ "$bad" -gt 0 ]; then
-	echo "$bad of $added new migration(s) are out of order. See CONTRIBUTING.md, \"Migration numbers\"."
+	echo "$bad migration problem(s); $added new migration(s). See CONTRIBUTING.md, \"Migration numbers\"."
 	exit 1
 fi
 echo "Migration order ok: $added new migration(s)."

@@ -1,6 +1,8 @@
 name: migrations
 # A new database migration must be numbered above the base branch's latest in
-# its driver folder (CONTRIBUTING.md, "Migration numbers"). It also runs on
+# its driver folder, a merged one may not be edited or deleted, and the two
+# driver folders must hold the same numbers, named NNNN_<name>.sql with no
+# repeat or gap (CONTRIBUTING.md, "Migration numbers"). It also runs on
 # pushes to main as a backstop for a pull request that went stale after its
 # last check. Runs on pull_request, so fork PRs get a read-only token and no
 # secrets.
@@ -19,9 +21,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Test the migration-order check
+      - name: Test the migration check
         run: bash scripts/check-migrations_test.sh
-      - name: Check migration order
+      - name: Check migrations
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
@@ -31,4 +33,10 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ] && ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             BASE="$HEAD~1"
           fi
-          ./scripts/check-migrations.sh "$BASE" "$HEAD"
+          # Only main's migrations have run on databases in use: a pull
+          # request stacked on another may still change that one's new ones.
+          MERGED=$BASE
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            MERGED=origin/main
+          fi
+          ./scripts/check-migrations.sh "$BASE" "$HEAD" "$MERGED"
