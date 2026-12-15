@@ -5,16 +5,18 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
-use signxline_core::{AccountId, BlobId, KeyRing, MasterKey, Secret, UserId};
+use signxline_core::{AccountId, BlobId, JobId, KeyRing, MasterKey, Secret, UserId};
 use time::OffsetDateTime;
 
 use crate::{
-    Account, BlobMeta, Membership, Migration, MismatchReason, Role, SchemaState, Store, StoreError,
-    User, UserStatus, migration_checksum,
+    Account, BlobMeta, Job, JobStatus, Membership, Migration, MismatchReason, NewJob, Role,
+    SchemaState, Store, StoreError, User, UserStatus, migration_checksum,
 };
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -41,6 +43,17 @@ const CASES: &[(&str, Case)] = cases![
     checksum_ignores_crlf,
     concurrent_migrate_is_safe,
     init_instance_once,
+    enqueue_in_tx_visible_after_commit,
+    rolled_back_job_never_runs,
+    claim_respects_run_at_and_kind,
+    expired_lease_reclaimed,
+    heartbeat_after_reclaim_is_lease_lost,
+    fail_backoff_schedule,
+    permanent_failure_stops,
+    max_attempts_marks_failed,
+    expired_last_attempt_fails,
+    dedupe_key_collapses,
+    concurrent_claims_are_disjoint,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,
@@ -364,4 +377,266 @@ async fn init_instance_once(store: Arc<dyn Store>) {
         store.instance().await.unwrap().unwrap().master_key_id,
         "abc123"
     );
+}
+
+// ------------------------------------------------------------------- jobs
+
+const LEASE: Duration = Duration::from_secs(60);
+const SHORT: Duration = Duration::from_millis(100);
+
+fn job(kind: &str) -> NewJob {
+    NewJob {
+        kind: kind.to_owned(),
+        payload: json!({ "kind": kind }),
+        ..NewJob::default()
+    }
+}
+
+async fn enqueue(store: &Arc<dyn Store>, new: NewJob) -> JobId {
+    let mut tx = store.begin().await.unwrap();
+    let id = tx.enqueue_job(new).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn claim_one(store: &Arc<dyn Store>, worker: &str, lease: Duration) -> Option<Job> {
+    let mut jobs = store.claim_jobs(worker, &["k"], 1, lease).await.unwrap();
+    assert!(jobs.len() <= 1);
+    jobs.pop()
+}
+
+async fn get(store: &Arc<dyn Store>, id: JobId) -> Job {
+    store.get_job(id).await.unwrap().expect("job exists")
+}
+
+/// `t` is `secs` seconds from now, give or take two seconds.
+fn about(t: OffsetDateTime, secs: i64) {
+    let off = (t - OffsetDateTime::now_utc()).whole_milliseconds() as i64;
+    assert!(
+        (secs * 1000 - 2000..=secs * 1000 + 2000).contains(&off),
+        "expected about {secs}s ahead, got {off}ms"
+    );
+}
+
+async fn enqueue_in_tx_visible_after_commit(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let mut tx = store.begin().await.unwrap();
+    let id = tx.enqueue_job(job("k")).await.unwrap();
+    assert!(
+        store.get_job(id).await.unwrap().is_none(),
+        "seen before commit"
+    );
+    tx.commit().await.unwrap();
+    let j = get(&store, id).await;
+    assert_eq!(
+        (j.status, j.attempts, j.max_attempts),
+        (JobStatus::Queued, 0, 10)
+    );
+    assert_eq!(j.payload, json!({ "kind": "k" }));
+    let claimed = claim_one(&store, "w1", LEASE).await.expect("claimable");
+    assert_eq!(
+        (claimed.id, claimed.status, claimed.attempts),
+        (id, JobStatus::Running, 1)
+    );
+}
+
+async fn rolled_back_job_never_runs(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let mut tx = store.begin().await.unwrap();
+    let id = tx.enqueue_job(job("k")).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(store.get_job(id).await.unwrap().is_none());
+    assert!(claim_one(&store, "w1", LEASE).await.is_none());
+}
+
+async fn claim_respects_run_at_and_kind(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let later = enqueue(
+        &store,
+        NewJob {
+            run_at: Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            ..job("k")
+        },
+    )
+    .await;
+    let other = enqueue(&store, job("other")).await;
+    assert!(claim_one(&store, "w1", LEASE).await.is_none());
+    let both = store
+        .claim_jobs("w1", &["k", "other"], 5, LEASE)
+        .await
+        .unwrap();
+    assert_eq!(both.iter().map(|j| j.id).collect::<Vec<_>>(), vec![other]);
+    assert_eq!(get(&store, later).await.status, JobStatus::Queued);
+    assert!(
+        store
+            .claim_jobs("w1", &[], 5, LEASE)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn expired_lease_reclaimed(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let id = enqueue(&store, job("k")).await;
+    claim_one(&store, "w1", SHORT).await.unwrap();
+    assert!(
+        claim_one(&store, "w2", LEASE).await.is_none(),
+        "lease still held"
+    );
+    tokio::time::sleep(SHORT * 3).await;
+    let j = claim_one(&store, "w2", LEASE).await.expect("reclaimed");
+    assert_eq!((j.id, j.attempts), (id, 2));
+}
+
+async fn heartbeat_after_reclaim_is_lease_lost(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let id = enqueue(&store, job("k")).await;
+    claim_one(&store, "w1", SHORT).await.unwrap();
+    store.heartbeat(id, "w1", SHORT).await.unwrap();
+    tokio::time::sleep(SHORT * 3).await;
+    claim_one(&store, "w2", LEASE).await.expect("reclaimed");
+    assert!(matches!(
+        store.heartbeat(id, "w1", LEASE).await,
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(matches!(
+        store.complete_job(id, "w1").await,
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(matches!(
+        store.fail_job(id, "w1", "late", false).await,
+        Err(StoreError::LeaseLost)
+    ));
+    store.heartbeat(id, "w2", LEASE).await.unwrap();
+    store.complete_job(id, "w2").await.unwrap();
+    assert_eq!(get(&store, id).await.status, JobStatus::Done);
+}
+
+async fn fail_backoff_schedule(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let id = enqueue(&store, job("k")).await;
+    claim_one(&store, "w", LEASE).await.unwrap();
+    store.fail_job(id, "w", "first", false).await.unwrap();
+    let j = get(&store, id).await;
+    assert_eq!((j.status, j.attempts), (JobStatus::Queued, 1));
+    assert_eq!(j.last_error.as_deref(), Some("first"));
+    about(j.run_at, 5);
+    assert!(claim_one(&store, "w", LEASE).await.is_none(), "backing off");
+
+    // Attempts 2 and 3 come from leases that ran out.
+    let id = enqueue(&store, job("k")).await;
+    for _ in 0..3 {
+        claim_one(&store, "w", SHORT).await.unwrap();
+        tokio::time::sleep(SHORT * 3).await;
+    }
+    assert_eq!(get(&store, id).await.attempts, 3);
+    store.fail_job(id, "w", "third", false).await.unwrap();
+    about(get(&store, id).await.run_at, 20);
+}
+
+async fn permanent_failure_stops(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let id = enqueue(&store, job("k")).await;
+    claim_one(&store, "w", LEASE).await.unwrap();
+    store.fail_job(id, "w", "bad input", true).await.unwrap();
+    let j = get(&store, id).await;
+    assert_eq!((j.status, j.attempts), (JobStatus::Failed, 1));
+    assert_eq!(j.last_error.as_deref(), Some("bad input"));
+    tokio::time::sleep(SHORT).await;
+    assert!(claim_one(&store, "w", LEASE).await.is_none());
+}
+
+async fn max_attempts_marks_failed(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let id = enqueue(
+        &store,
+        NewJob {
+            max_attempts: 2,
+            ..job("k")
+        },
+    )
+    .await;
+    claim_one(&store, "w", SHORT).await.unwrap();
+    tokio::time::sleep(SHORT * 3).await;
+    claim_one(&store, "w", LEASE).await.expect("second attempt");
+    store.fail_job(id, "w", "again", false).await.unwrap();
+    let j = get(&store, id).await;
+    assert_eq!((j.status, j.attempts), (JobStatus::Failed, 2));
+}
+
+/// A worker that dies on the last attempt leaves a lease that runs out. The
+/// job is then failed, not run once more than `max_attempts` allows.
+async fn expired_last_attempt_fails(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let id = enqueue(
+        &store,
+        NewJob {
+            max_attempts: 1,
+            ..job("k")
+        },
+    )
+    .await;
+    claim_one(&store, "w1", SHORT).await.unwrap();
+    tokio::time::sleep(SHORT * 3).await;
+    assert!(claim_one(&store, "w2", LEASE).await.is_none());
+    let j = get(&store, id).await;
+    assert_eq!((j.status, j.attempts), (JobStatus::Failed, 1));
+    assert!(j.last_error.is_some());
+}
+
+async fn dedupe_key_collapses(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let keyed = || NewJob {
+        dedupe_key: Some("env-1".to_owned()),
+        ..job("k")
+    };
+    let a = enqueue(&store, keyed()).await;
+    let b = enqueue(&store, keyed()).await;
+    assert_eq!(a, b, "queued: same job");
+    claim_one(&store, "w", LEASE).await.unwrap();
+    assert_eq!(enqueue(&store, keyed()).await, a, "running: same job");
+    store.complete_job(a, "w").await.unwrap();
+    let c = enqueue(&store, keyed()).await;
+    assert_ne!(c, a, "done: a new job");
+    let d = enqueue(
+        &store,
+        NewJob {
+            dedupe_key: Some("env-2".to_owned()),
+            ..job("k")
+        },
+    )
+    .await;
+    assert_ne!(d, c);
+}
+
+async fn concurrent_claims_are_disjoint(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let mut tx = store.begin().await.unwrap();
+    for _ in 0..100 {
+        tx.enqueue_job(job("k")).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let mut tasks = Vec::new();
+    for w in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            let worker = format!("w{w}");
+            let mut mine = Vec::new();
+            loop {
+                let got = store.claim_jobs(&worker, &["k"], 5, LEASE).await.unwrap();
+                if got.is_empty() {
+                    return mine;
+                }
+                assert!(got.len() <= 5);
+                mine.extend(got.into_iter().map(|j| j.id));
+            }
+        }));
+    }
+    let mut all = Vec::new();
+    for t in tasks {
+        all.extend(t.await.unwrap());
+    }
+    let distinct: HashSet<_> = all.iter().collect();
+    assert_eq!((all.len(), distinct.len()), (100, 100));
 }
