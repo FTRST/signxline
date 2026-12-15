@@ -8,3 +8,25 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+signxline-core.workspace = true
+async-trait.workspace = true
+object_store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "postgres", "time", "json", "tls-rustls-ring-webpki"] }
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# The tests turn on `storetest` themselves, so plain `cargo test` runs them.
+signxline-store = { path = ".", features = ["storetest"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }
+
+[features]
+# The shared test suite, run against every driver.
+storetest = []
+

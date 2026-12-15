@@ -1,10 +1,19 @@
-.PHONY: dev test test-pg test-corpus fuzz lint deny desktop-lint desktop-test desktop-deny \
+.PHONY: dev test test-pg test-s3 test-corpus fuzz lint deny desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test
 
 PG_CONTAINER := signxline-test-pg
 PG_PORT ?= 55432
 PG_URL := postgres://postgres:signxline@127.0.0.1:$(PG_PORT)/postgres
+
+# SeaweedFS (Apache-2.0), pinned by digest. MinIO publishes no community
+# images since October 2025. Also in .github/workflows/ci.yml, job test-s3.
+S3_IMAGE := docker.io/chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+S3_CONTAINER := signxline-test-s3
+S3_PORT ?= 58333
+S3_KEY := signxline
+S3_SECRET := signxline-test-secret
+S3_BUCKET := signxline-test
 
 FUZZ_TOOLCHAIN := nightly-2026-11-30
 FUZZ_SECONDS ?= 60
@@ -21,10 +30,23 @@ test:
 test-pg:
 	@docker rm -f $(PG_CONTAINER) >/dev/null 2>&1 || true
 	docker run --rm -d --name $(PG_CONTAINER) -e POSTGRES_PASSWORD=signxline \
-		-p 127.0.0.1:$(PG_PORT):5432 postgres:15
+		-p 127.0.0.1:$(PG_PORT):5432 docker.io/library/postgres:15
 	@trap 'docker stop $(PG_CONTAINER) >/dev/null' EXIT; \
 	until docker exec $(PG_CONTAINER) pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done; \
 	SIGNXLINE_TEST_PG_URL=$(PG_URL) cargo test --workspace
+
+# Run the blob tests, including S3 ones, against a throwaway SeaweedFS.
+test-s3:
+	@docker rm -f $(S3_CONTAINER) >/dev/null 2>&1 || true
+	docker run --rm -d --name $(S3_CONTAINER) -e AWS_ACCESS_KEY_ID=$(S3_KEY) \
+		-e AWS_SECRET_ACCESS_KEY=$(S3_SECRET) -p 127.0.0.1:$(S3_PORT):8333 $(S3_IMAGE)
+	@trap 'docker rm -f $(S3_CONTAINER) >/dev/null' EXIT; \
+	until curl -sf -o /dev/null http://127.0.0.1:$(S3_PORT)/healthz; do sleep 1; done; \
+	curl -sf -o /dev/null --aws-sigv4 aws:amz:us-east-1:s3 --user $(S3_KEY):$(S3_SECRET) \
+		-X PUT http://127.0.0.1:$(S3_PORT)/$(S3_BUCKET); \
+	SIGNXLINE_TEST_S3_ENDPOINT=http://127.0.0.1:$(S3_PORT) SIGNXLINE_TEST_S3_BUCKET=$(S3_BUCKET) \
+	SIGNXLINE_TEST_S3_ACCESS_KEY_ID=$(S3_KEY) SIGNXLINE_TEST_S3_SECRET_ACCESS_KEY=$(S3_SECRET) \
+	cargo test -p signxline-store --test blobs
 
 # Fetch the PDFs of the corpus, check them and run them. Needs the network once.
 # The files that are made in code run in `make test`.
