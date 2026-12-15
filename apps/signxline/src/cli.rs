@@ -160,6 +160,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
                 Ok(())
             }
+            Command::Serve { role } => {
+                crate::telemetry::init_tracing(&app.config.log);
+                crate::server::serve(
+                    std::sync::Arc::new(app),
+                    role,
+                    std::collections::HashMap::new(),
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .map_err(Failure::other)
+            }
             _ => Err(Failure::other("this command is not available yet")),
         }
     })
