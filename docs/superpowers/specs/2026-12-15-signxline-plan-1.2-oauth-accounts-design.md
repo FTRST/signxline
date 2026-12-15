@@ -22,7 +22,7 @@ that turns a bearer token into a checked user and account:
   (the route the conformance harness uses);
 - the **authorization code grant**, with PKCE, the built-in login (password
   and optional TOTP) and a consent screen;
-- **refresh tokens**, `/oauth/userinfo` and `/oauth/logout`;
+- **refresh tokens**, `/oauth/userinfo` and logout (`/logout`, `/oauth/logout`);
 - **integration keys** with secrets, redirect URIs and RSA public keys;
 - the token-signing key and `keys rotate`; `consent grant`; `dev certs`;
 - TLS on the server, host routing for OAuth hosts, and rate limits;
@@ -160,16 +160,18 @@ limits:
   when `server.listen` is a loopback address. Other commands (`migrate`,
   `seed`, `user create`, `serve --role worker`) do not need these
   sections, so `load_config` does not check them.
-- Lifetimes are not configurable in this plan: access tokens 8 hours,
-  codes 2 minutes (design §5.3), refresh tokens 30 days from each one's
-  issue, so a family lives while it is used (D-0123), login sessions 8
-  hours.
+- Lifetimes are not configurable in this plan: access tokens 1 hour
+  from the JWT grant (D-0008) and 8 hours from the code and refresh
+  grants (design §5.3), codes 2 minutes (design §5.3), refresh tokens 30
+  days from the code exchange, each successor keeping its predecessor's
+  expiry unless the family holds `extended`, which renews it to 30 days
+  (D-0123), login sessions 8 hours.
 
 ## 7. Behaviour
 
 ### 7.1 Host routing
 
-`/oauth/*` answers only when the request's host (`Host`, or `:authority`
+`/oauth/*` and `/logout` answer only when the request's host (`Host`, or `:authority`
 on HTTP/2, port removed, compared without case) is a configured OAuth
 host; any other host gets `404` with no body detail (D-0120). The REST
 host check is the same shape and is wired in 1.3.
@@ -189,27 +191,33 @@ description never echoes a submitted value.
   SHA-256, public-key operations only (D-0009), keys of 2048 to 8192 bits.
 - `iss` is an integration key ID; `sub` an active user GUID; `aud`
   exactly a configured OAuth host (D-0001); `iat` and `exp` present, `exp`
-  after `iat` and at most 3600 s after it. With 60 s of leeway: refused
+  after `iat` and at most 7200 s after it (D-0008). With 60 s of leeway: refused
   when `exp` < now − 60, when `iat` > now + 60, or when an `nbf`, if
   present, is > now + 60. `scope` is required and space-separated.
 - **Scopes:** `signature`, `impersonation` and `extended` are recognised;
   others are accepted, dropped from the token and logged. Design §2.1 says
   each is "logged as a decision"; this spec reads that as one D-0124 entry
   covering the rule, plus a runtime log line per unrecognised scope, not a
-  `decisions.md` entry per scope name. `impersonation` is not required
+  `decisions.md` entry per scope name. `impersonation` is not required in the request
   (D-0008). A recognised scope outside the key's `allowed_scopes` is `invalid_scope`.
 - **Consent:** if no consent row of this user for this key covers every
-  recognised requested scope, the answer is `400
+  recognised requested scope and `impersonation` (also when the request
+  does not name it, D-0008), the answer is `400
   {"error":"consent_required"}` (design §5.2).
-- The response is `access_token`, `token_type` `Bearer` and `expires_in`,
-  with no refresh token.
+- The response is `access_token`, `token_type` `Bearer` and `expires_in`
+  (3600: the token lasts one hour, D-0008), with no refresh token.
 - D-0007 and D-0008 are binding for this plan (brief, "Decisions
   needed"). Both entries ask for a check against DocuSign's public JWT
   grant documentation in Plan 1.2, so the plan's first task reads it and
   adds the citations. If the documentation contradicts either one, that
-  goes to the maintainer on #3; it does not change this plan's behaviour.
-  The same task checks the userinfo fields (§7.4) and the refresh-token
-  lifetime (D-0123).
+  goes to the maintainer on #3; it does not change those two rules. The
+  same task checks the userinfo fields (§7.4) and the refresh-token
+  lifetime (D-0123). Done in Task 1 (2026-12-15): the scopes page calls
+  `impersonation` required for the JWT grant, which contradicts D-0008,
+  and the documentation is silent on the alias of D-0007; both go to the
+  maintainer on #3. The pages also led to corrections that are not D-0007
+  or D-0008 rules: the assertion lifetime, the JWT token's lifetime, the
+  consent that must cover `impersonation`, §7.4, §7.5 and D-0123.
 
 **Authorization code** (`grant_type=authorization_code`):
 
@@ -225,13 +233,16 @@ description never echoes a submitted value.
 - A code that is presented twice is refused, and the refresh-token family
   issued from it is revoked: `auth_code` records that family's ID (RFC
   6749 §4.1.2). Access tokens already issued from it stay valid until
-  they expire (at most 8 hours), since they are checked without a lookup.
+  they expire (at most 8 hours), since the bearer check keeps no list of
+  revoked tokens.
 - The response adds `refresh_token`.
 
 **Refresh** (`grant_type=refresh_token`): client authentication as above;
 the token must be live and belong to this key. It is marked used and a
 new one of the same family is issued. Presenting a used token revokes
-the whole family (design §5.3). `scope`, if sent, may only narrow.
+the whole family (design §5.3). `scope`, if sent, may only narrow. The
+new token keeps the used one's expiry, unless the family's scopes hold
+`extended`: then it lasts 30 days from this refresh (D-0123).
 
 The user's status and the key are checked again on every grant: a
 disabled user or a deleted key gets `invalid_grant`.
@@ -289,19 +300,26 @@ disabled user or a deleted key gets `invalid_grant`.
 ### 7.4 `GET /oauth/userinfo`
 
 With a valid access token: `sub`, `name`, `given_name`, `family_name`,
-`email`, and `accounts`, each with `account_id`, `account_name`,
+`created` (the user's creation time, RFC 3339 UTC), `email`, and
+`accounts`, each with `account_id`, `account_name`,
 `is_default` and `base_uri` = `https://` + the first REST host (design
 §5.1; `https://` also in `dev` mode, since the SDKs build URLs that way). `given_name` and
-`family_name` split the stored name at its last space (D-0126). The field set is checked against DocuSign's public
-userinfo documentation in the plan's first task.
+`family_name` split the stored name at its last space (D-0126). The field set was checked against DocuSign's public
+userinfo documentation in the plan's first task; its optional
+`organization` is left out, as sub-project 1 has no organisations.
 
-### 7.5 `GET /oauth/logout`
+### 7.5 `GET /logout`
 
-Deletes the login session and clears the cookie. It redirects to
-`redirect_uri` only when that is exactly a registered redirect URI of the
-integration key named by `client_id`; otherwise it shows a plain "signed
-out" page (D-0127). The parameter names are checked against the public
-documentation in the first task.
+The documented address is `/logout`; `/oauth/logout`, the name design §5
+gives, is the same handler. Both are on OAuth hosts only (§7.1). It
+deletes the login session and clears the cookie. It redirects to
+`redirect_uri`, with `error=logout_request` added to its query, only when
+`response_mode=logout_redirect` is sent and `redirect_uri` is exactly a
+registered redirect URI of the integration key named by `client_id`;
+otherwise it shows a plain "signed out" page (D-0127). `response_type`
+and `scope` are accepted and ignored. The documented variant without
+`response_mode`, which sends the browser on to the sign-in page, is not
+offered.
 
 ### 7.6 Signing keys
 
@@ -450,14 +468,14 @@ branches, each reviewable alone, the last saying `Closes #3`:
 
 | ID | Decision |
 |---|---|
-| D-0120 | `/oauth/*` on a host that is not a configured OAuth host is `404`. |
+| D-0120 | `/oauth/*` and `/logout` on a host that is not a configured OAuth host are `404`. |
 | D-0121 | The implicit and client credentials grants are refused (`unsupported_response_type`, `unsupported_grant_type`). |
 | D-0122 | TOTP secrets and signing keys are encrypted under the instance master key, with the purpose and the user ID or `kid` as associated data. |
-| D-0123 | Refresh tokens last 30 days from each one's issue and rotate on use; to be checked against the public documentation. |
+| D-0123 | Refresh tokens last 30 days from the code exchange and rotate on use; a successor keeps its predecessor's expiry unless the family holds `extended`. |
 | D-0124 | Unrecognised scopes are accepted, left out of the token and logged once per integration key. |
 | D-0125 | TOTP enrolment is by CLI in sub-project 1. |
-| D-0126 | `given_name` and `family_name` split `name` at its last space. |
-| D-0127 | Logout redirects only to a registered URI of the named integration key. |
+| D-0126 | `given_name` and `family_name` split `name` at its last space; `created` is added and `organization` left out. |
+| D-0127 | Logout (`/logout`, `/oauth/logout`) redirects only with `response_mode=logout_redirect` and only to a registered URI of the named integration key. |
 | D-0128 | Rate limits are per process in sub-project 1, keyed by the peer address. |
 | D-0129 | The bearer check reads memberships and user status from the store on each request, not from the token. |
 

@@ -89,9 +89,12 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0007: JWT header alg alias for RS256
 
-- **Status:** Proposed. Built for interop with a permitted test client
-  (CLEAN_ROOM: Open-source DocuSign code); confirm against
-  developers.docusign.com JWT grant docs in Plan 1.2.
+- **Status:** Binding for Plan 1.2 by its brief ("Decisions needed"),
+  not confirmed. The public documentation does not mention the alias, and
+  CLEAN_ROOM ("Confirm before building") asks for behaviour learned only
+  from SDK code to be confirmed before it is built. The maintainer is
+  asked on #3, and Task 8 of the plan waits for the answer or the
+  Director's ruling; the pull request says so.
 - **Context:** The C# SDK labels its RS256 JWT with the header
   `alg` `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (the
   System.IdentityModel URI). The signature verified as RSASSA-PKCS1-v1_5 with
@@ -101,30 +104,63 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   with `DocuSign.eSign.dll` 8.5.0. The alg URI is set inside the compiled
   package (no readable source, and the example repo has no occurrence of it),
   so: observed in stub log, Spike D (`spikes/.cache/logs/stub-csharp.log`,
-  `TOKEN jwt header (raw)` lines).
+  `TOKEN jwt header (raw)` lines). developers.docusign.com `/platform/auth/jwt-get-token`, read
+  2026-12-15: the JWT header names the type `JWT` and the algorithm
+  RS256, which a service integration should always use; the page says
+  nothing about any other value of `alg`.
 - **Decision:** The JWT grant accepts that URI as an alias for RS256. It
   never accepts `none`, and accepts no other algorithm.
 - **Rationale:** A verifier that accepts only `RS256` rejects every C#
   client. The alias is the same algorithm, so acceptance is only slightly
   broader than DocuSign's.
 
-## D-0008: JWT grant does not require the impersonation scope
+## D-0008: JWT grant: impersonation not required in the request; consent, assertion and token lifetimes
 
-- **Status:** Proposed. Built for interop with a permitted test client
-  (CLEAN_ROOM: Open-source DocuSign code); confirm against
-  developers.docusign.com JWT grant docs in Plan 1.2.
+- **Status:** The scope rule is binding for Plan 1.2 by its brief
+  ("Decisions needed") but contradicted by the public documentation (see
+  Sources); the maintainer is asked on #3, and Task 8 of the plan waits
+  for the answer or the Director's ruling. The lifetimes and the consent rule: decided
+  (Plan 1.2).
 - **Context:** The Java example's eSignature API type requests the scope
   `"signature"` only (`src/main/java/com/docusign/core/model/ApiType.java:8`,
   used by `src/test/java/tests/common/JWTLoginMethodTest.java:31` in
   `code-examples-java` @ `e9aa39ed`). The same test builds its consent URL
   with `impersonation` (`JWTLoginMethodTest.java:54`). Node, Python and C#
-  send `"signature impersonation"`.
+  send `"signature impersonation"`. Plan 1.2 also has to bound how long an
+  assertion may be valid (`exp` − `iat`) and choose how long the token it
+  yields lasts.
 - **Sources:** `docs/superpowers/spikes/2026-11-06-spike-d-sdk-hosts.md`
   (Results, Findings); Java example `code-examples-java` commit `e9aa39ed`
-  with `docusign-esign-java` 6.4.0.
+  with `docusign-esign-java` 6.4.0. developers.docusign.com `/platform/auth/jwt-get-token`, read
+  2026-12-15: for this grant the scope list *should* include
+  `impersonation`, every example sends `signature impersonation`, and the
+  advice for `consent_required` is to check that the scope is `signature
+  impersonation`; that error stands for missing consent to impersonation
+  or a missing scope. `/platform/auth/reference/scopes` (same date) calls
+  `impersonation` required for applications that act for users and ties
+  it to the JWT grant: a contradiction of this entry's scope rule. Neither
+  page says what happens to a request without it. `exp` is required and "defaults" to one hour
+  after `iat`, but the examples put it 4000, 6000 and 7000 seconds after
+  `iat`; no maximum is stated. The page and `/platform/auth/jwt` (same
+  date) say the access token of this grant expires after one hour, with no
+  refresh token. RFC 7523 §3 leaves such limits to the server.
 - **Decision:** The JWT grant does not require `impersonation` in the
-  requested scope.
-- **Rationale:** Requiring it would reject the Java example's JWT request.
+  requested scope. It does require the user's consent for the integration
+  key to cover `impersonation`, as well as every recognised scope the
+  request names; otherwise `consent_required`. An assertion whose `exp` lies more than 7200 seconds
+  after its `iat` is refused (`invalid_grant`). The access token it yields
+  lasts one hour (`expires_in` 3600).
+- **Rationale:** Requiring the scope in the request would reject the
+  Java example's JWT request. Requiring it in the consent keeps what the
+  documentation protects: a user who only consented to `signature`, for
+  example through the code grant, cannot be acted for by the JWT grant
+  without being present. The Java example asks for consent with
+  `impersonation`, so it still works. An integration key whose allowed
+  scopes leave out `impersonation` can then never use the JWT grant, which
+  is intended.
+  7200 seconds is the smallest round limit that accepts every documented
+  example, and it still bounds how long a captured assertion can be
+  replayed. The one-hour token follows the documentation.
 
 ## D-0009: Sub-project 1 key algorithms and RUSTSEC-2023-0071
 
@@ -141,6 +177,200 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   RUSTSEC-2023-0071 with that justification (Plan 1.1), and must avoid the
   `cms` "builder" RSA signing paths. Cost if wrong: operators holding
   RSA-only seal certificates wait for a later plan.
+
+## D-0120: OAuth addresses only on OAuth hosts
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** One listener may serve OAuth and REST hosts together
+  (design §5.1). Plan 1.2 decides what a REST host answers on the OAuth
+  addresses.
+- **Sources:** developers.docusign.com, read 2026-12-15:
+  `/platform/auth/jwt-get-token`, `/platform/auth/reference/user-info` and
+  `/platform/auth/reference/logout` put `/oauth/token`, `/oauth/userinfo`
+  and `/logout` on the account hosts (`account-d.docusign.com`,
+  `account.docusign.com`), which are not REST hosts; what a REST host
+  answers there is not documented. Spec §7.1.
+- **Decision:** `/oauth/*` and `/logout` answer only when the request's
+  host (the HTTP/2 authority, else `Host`, port removed, compared without
+  case) is a configured OAuth host. Any other host gets `404` with an
+  empty body.
+- **Rationale:** Login pages, cookies and token issue then live on one
+  kind of host only, and a client that sends OAuth calls to a REST host
+  fails plainly instead of half working.
+
+## D-0121: No implicit and no client credentials grant
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** RFC 6749 defines four grants. signxline offers the
+  authorization code grant (with PKCE), refresh and the JWT bearer grant
+  (RFC 7523).
+- **Sources:** developers.docusign.com, read 2026-12-15:
+  `/platform/auth/choose` and `/platform/auth/implicit` say the implicit
+  grant is supported for clients that cannot keep a secret but is not
+  recommended, and point such clients to the public authorization code
+  grant; the pages describe no client credentials grant for eSignature.
+  RFC 6749 §4.2 and §4.4.
+- **Decision:** `/oauth/auth` with `response_type=token`, once the client
+  and redirect URI are known, redirects with `unsupported_response_type`.
+  `/oauth/token` with `grant_type=client_credentials`, or any grant type
+  it does not offer, answers `400` `unsupported_grant_type`.
+- **Rationale:** The implicit grant hands the token over in the URL, where
+  browser history and logs can keep it; the documentation itself
+  recommends the public code grant instead, which signxline offers. A
+  known difference.
+
+## D-0122: TOTP secrets and signing keys are sealed
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** The store holds TOTP secrets and the private keys that sign
+  access tokens.
+- **Sources:** The public documentation is silent: it describes no server
+  storage. Design §5.3 (the instance master key); spec §5.
+- **Decision:** Both are encrypted under the instance master key, with
+  the purpose and the user ID (TOTP) or the `kid` (signing key) as
+  associated data. They are never logged or shown again after they are
+  made.
+- **Rationale:** A copy of the database alone reveals neither, and the
+  associated data stops a sealed value from being moved to another row.
+
+## D-0123: Refresh-token lifetime and rotation
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** The authorization code grant returns a refresh token.
+  Plan 1.2 decides how long it lasts and what each use does.
+- **Sources:** developers.docusign.com, read 2026-12-15: `/platform/auth/confidential-authcode-get-token` and `/platform/auth/public-authcode-get-token`
+  say a refresh token lasts "typically around 30 days" after the first
+  sign-in, and every use returns a new one: with the `extended` scope the
+  new token gets a full lifetime, without it the new token keeps the
+  expiry of the original. The public-client page adds that for an
+  application registered as a single-page app the new token lasts 24
+  hours and cannot be extended.
+  `/platform/auth/reference/scopes` (same date) ties `extended` to the
+  code grant. RFC 6749 §6 and §10.4.
+- **Decision:** A refresh token issued by the code exchange expires 30
+  days later. Each use marks it used and issues a successor of the same
+  family. The successor keeps the used token's expiry, unless the
+  family's scopes hold `extended`: then it expires 30 days after that
+  refresh. Presenting a used token revokes the whole family. Sub-project 1
+  has no single-page-app registration, so there is no 24-hour variant.
+- **Rationale:** This follows the documentation. Rotation with family
+  revocation shows a stolen refresh token as soon as two parties use it.
+
+## D-0124: Unrecognised scopes
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** Clients may ask for scopes of APIs signxline does not have.
+  Design §2.1 asks for each one to be logged as a decision; this entry is
+  that decision, for all of them.
+- **Sources:** developers.docusign.com `/platform/auth/reference/scopes`,
+  read 2026-12-15: `signature`, `extended` and `impersonation` serve the
+  eSignature API and the grants; `openid` and `cors` are also listed for
+  it; the other scopes belong to other DocuSign APIs (Click, CLM, Admin,
+  Rooms and more). The page does not say what a server does with a scope
+  it does not know.
+- **Decision:** `signature`, `impersonation` and `extended` are
+  recognised. Any other scope is accepted, left out of the token, and
+  logged once per integration key and scope name in each process (at
+  most 32 names per key, names over 64 characters cut, control characters
+  escaped). A recognised scope
+  outside the integration key's allowed scopes is `invalid_scope`.
+- **Rationale:** Refusing unknown scopes would break clients written for
+  a wider DocuSign set; the log line shows the operator what was asked.
+  `openid` and `cors` have no effect in sub-project 1, so they are treated
+  as unrecognised.
+
+## D-0125: TOTP enrolment by the command line
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** Built-in users may have a second factor (RFC 6238 codes).
+- **Sources:** The public documentation is silent: DocuSign's own sign-in
+  and its second factors are not part of the documented API. Spec §7.3.
+- **Decision:** `signxline user totp enable --user <id>` prints an
+  `otpauth://` URI once; `signxline user totp disable --user <id>` removes
+  it. Sub-project 1 has no self-service enrolment page.
+- **Rationale:** The smallest surface that is safe: no page can enrol a
+  factor for someone else. A page can follow with the console.
+
+## D-0126: User information fields
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** signxline stores one `name` per user.
+- **Sources:** developers.docusign.com `/platform/auth/reference/user-info`, read 2026-12-15: the
+  answer holds `sub`, `name`, `given_name`, `family_name`, `created`,
+  `email` and `accounts`; each account has `account_id`, `is_default`,
+  `account_name`, `base_uri` and, optionally, `organization`. It
+  describes `created` as an ISO 8601 time at which the account was
+  created, and its example has fractions of a second and no time zone.
+  The page does not say how `given_name` and `family_name` relate to
+  `name`.
+- **Decision:** `given_name` is `name` up to its last space and
+  `family_name` the rest; a name without a space is all `given_name`,
+  with an empty `family_name`. `created` is the user's creation time (the
+  page's "account holder" is read here as the user; signxline's accounts
+  are shared by several users) in RFC 3339 with `Z`, a form of ISO 8601 that
+  names its time zone, unlike the example. `base_uri` is `https://` and the first REST host.
+  `organization` is left out: sub-project 1 has no organisations.
+- **Rationale:** The same field set as the documentation. The split is a
+  simple rule, and `name` itself is returned unchanged.
+
+## D-0127: Logout
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** Design §5 names `GET /oauth/logout`, which ends the login
+  session and redirects to an allowed address.
+- **Sources:** developers.docusign.com `/platform/auth/reference/logout`,
+  read 2026-12-15: the address is `/logout` on the account host, with
+  `client_id` and, optionally, `redirect_uri`, `response_type`, `scope`
+  and `response_mode=logout_redirect`. The redirect URI must match one
+  registered for the client. With `logout_redirect` the browser goes
+  straight to it, with `error=logout_request` added, which means success;
+  without it the browser is sent to the sign-in page and the normal flow
+  follows later.
+- **Decision:** `GET /logout` and `GET /oauth/logout` are one handler, on
+  OAuth hosts only (D-0120). It deletes the login session and clears its
+  cookie. It redirects to `redirect_uri`, with `error=logout_request`
+  added to its query (after `?`, or `&` when it has a query already), only
+  when `response_mode` is `logout_redirect`, `client_id` names
+  an integration key and `redirect_uri` is exactly one of that key's
+  registered URIs. In every other case it shows a plain "signed out" page.
+  The variant that sends the browser on to the sign-in page is not
+  offered in sub-project 1.
+- **Rationale:** Documented clients that use `logout_redirect` work, and
+  logout can never redirect to an address the client did not register.
+
+## D-0128: Rate limits per process
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** The sign-in and token addresses need limits against
+  guessing (design §5.4).
+- **Sources:** The pages read on 2026-12-15 for D-0120 to D-0127 describe
+  no limit on the sign-in or token addresses. `/platform/auth/jwt-get-token`
+  and `/platform/auth/reference/user-info` mention hourly limits on
+  `/oauth/userinfo` per user and per integration key, without numbers on
+  those pages; sub-project 1 does not adopt them. Spec §8.3.
+- **Decision:** Token buckets live in each process: sign-in by user and by
+  client address, TOTP by user, the token address by integration key, by
+  its account and by client address. The client address is the
+  connection's peer. Over the limit is `429` with `Retry-After` on the
+  token address and a "try again later" page on the sign-in pages.
+- **Rationale:** No shared store is needed in sub-project 1. Several API
+  processes multiply the limit by their number, which the operations guide
+  says.
+
+## D-0129: The bearer check reads the store
+
+- **Status:** Decided (Plan 1.2).
+- **Context:** An access token carries the user's account IDs at issue
+  time and lasts up to 8 hours.
+- **Sources:** The pages read on 2026-12-15 for D-0120 to D-0127 do not
+  say whether disabling a user or removing them from an account takes
+  effect before a token already issued expires. Design §5.3.
+- **Decision:** On each request the bearer check verifies the token's
+  signature, expiry and signing key, then reads the user's status and
+  memberships from the store. The token's account IDs are informational.
+- **Rationale:** A disabled user or a removed membership stops working at
+  once instead of hours later, at the cost of one indexed read per
+  request.
 
 ## D-0140: Coordinates confirmed, and the top of an anchor
 
