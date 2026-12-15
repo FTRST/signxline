@@ -97,9 +97,23 @@ fn master_key(config: &Config) -> Result<MasterKey, BootError> {
 /// its master key don't match.
 pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
     let master = master_key(&config)?;
+    let found = master.id();
     let store = store_from_url(&config.store.url).await?;
+    let mismatch = |expected: String| BootError::MasterKeyMismatch {
+        expected,
+        found: found.clone(),
+    };
     match boot {
         Boot::Migrate => {
+            // Every refusal comes before the first change: a newer or
+            // altered schema (check_schema), then another instance's key.
+            let state = store.check_schema(store.migrations()).await?;
+            if !matches!(state, SchemaState::Empty { .. })
+                && let Some(info) = store.instance().await?
+                && info.master_key_id != found
+            {
+                return Err(mismatch(info.master_key_id));
+            }
             store.migrate().await?;
         }
         Boot::Use => match store.check_schema(store.migrations()).await? {
@@ -108,16 +122,20 @@ pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
             SchemaState::Empty { binary } => return Err(BootError::Pending { db: 0, binary }),
         },
     }
-    let found = master.id();
     match store.instance().await? {
-        Some(info) if info.master_key_id != found => {
-            return Err(BootError::MasterKeyMismatch {
-                expected: info.master_key_id,
-                found,
-            });
-        }
+        Some(info) if info.master_key_id != found => return Err(mismatch(info.master_key_id)),
         Some(_) => {}
-        None if boot == Boot::Migrate => store.init_instance(&found).await?,
+        None if boot == Boot::Migrate => match store.init_instance(&found).await {
+            Ok(()) => {}
+            // Another `migrate` recorded it first: fine if it is this key.
+            Err(StoreError::Conflict(_)) => match store.instance().await? {
+                Some(info) if info.master_key_id != found => {
+                    return Err(mismatch(info.master_key_id));
+                }
+                _ => {}
+            },
+            Err(e) => return Err(e.into()),
+        },
         None => return Err(BootError::NotInitialised),
     }
     let keys = KeyRing::new(master);

@@ -18,8 +18,12 @@ by plan:
 
 - Plan 1.0 (spikes) is complete; see `spikes/` and the
   [implementation record](docs/superpowers/2026-11-06-plan-1.0-implementation-record.md).
-- Plan 1.1 (foundation) is in progress. The `signxline` binary only prints
-  its version so far.
+- Plan 1.1 (foundation) is complete; see the
+  [implementation record](docs/superpowers/2026-12-14-plan-1.1-implementation-record.md).
+  The `signxline` binary loads its configuration, refuses to start on a
+  database it doesn't match, migrates SQLite or PostgreSQL, stores encrypted
+  blobs on disk or S3, runs a durable job queue, and serves `/healthz`,
+  `/readyz` and metrics. It has no DocuSign API yet.
 - Plan 1.4a (the PDF engine library) is in progress, in
   [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
   yet.
@@ -41,6 +45,15 @@ pinned in `rust-toolchain.toml`) and `make`.
 
 ```bash
 make dev
+```
+
+The first run creates a master key in `data/master.key` and a SQLite
+database in `data/`, then serves on `127.0.0.1:8080` (metrics on `:9090`).
+Check it with `curl -s localhost:8080/readyz`. To add a development account
+and user (`admin@example.test`, password `change-me-now`):
+
+```bash
+cargo run -p signxline -- --config examples/dev.yaml seed examples/seed.yaml
 ```
 
 Run the tests:

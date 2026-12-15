@@ -198,7 +198,7 @@ impl Store for PgStore {
         .await?;
         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE job SET status = 'running', locked_by = $1, locked_until = $2,
+            "UPDATE job SET status = 'running', locked_by = $1 || ':' || gen_random_uuid()::text, locked_until = $2,
                 attempts = attempts + 1
              WHERE id IN (
                 SELECT id FROM job
@@ -222,26 +222,26 @@ impl Store for PgStore {
         Ok(jobs)
     }
 
-    async fn heartbeat(&self, id: JobId, worker: &str, lease: Duration) -> Result<(), StoreError> {
+    async fn heartbeat(&self, id: JobId, token: &str, lease: Duration) -> Result<(), StoreError> {
         let done = sqlx::query(
             "UPDATE job SET locked_until = $1
              WHERE id = $2 AND locked_by = $3 AND status = 'running'",
         )
         .bind(OffsetDateTime::now_utc() + span(lease)?)
         .bind(id.to_string())
-        .bind(worker)
+        .bind(token)
         .execute(&self.pool)
         .await?;
         held(done.rows_affected())
     }
 
-    async fn complete_job(&self, id: JobId, worker: &str) -> Result<(), StoreError> {
+    async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
         let done = sqlx::query(
             "UPDATE job SET status = 'done', locked_by = NULL, locked_until = NULL
              WHERE id = $1 AND locked_by = $2 AND status = 'running'",
         )
         .bind(id.to_string())
-        .bind(worker)
+        .bind(token)
         .execute(&self.pool)
         .await?;
         held(done.rows_affected())
@@ -250,7 +250,7 @@ impl Store for PgStore {
     async fn fail_job(
         &self,
         id: JobId,
-        worker: &str,
+        token: &str,
         error: &str,
         permanent: bool,
     ) -> Result<(), StoreError> {
@@ -261,7 +261,7 @@ impl Store for PgStore {
              FOR UPDATE",
         )
         .bind(id.to_string())
-        .bind(worker)
+        .bind(token)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::LeaseLost)?;
@@ -302,7 +302,8 @@ impl Store for PgStore {
     }
 }
 
-const JOB_COLUMNS: &str = "id, kind, payload, attempts, max_attempts, status, run_at, last_error";
+const JOB_COLUMNS: &str =
+    "id, kind, payload, attempts, max_attempts, status, run_at, last_error, locked_by";
 
 fn span(d: Duration) -> Result<time::Duration, StoreError> {
     time::Duration::try_from(d).map_err(|_| StoreError::Db("duration too long".into()))
@@ -326,6 +327,7 @@ fn job_row(r: &PgRow) -> Result<Job, StoreError> {
         status: JobStatus::parse(&r.try_get::<String, _>("status")?)?,
         run_at: r.try_get("run_at")?,
         last_error: r.try_get("last_error")?,
+        lease: r.try_get("locked_by")?,
     })
 }
 

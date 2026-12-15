@@ -79,10 +79,7 @@ impl WorkerPool {
                             claimed += 1;
                             let handler = self.handlers[job.kind.as_str()].clone();
                             let span = tracing::info_span!("job", job_id = %job.id, kind = %job.kind, attempt = job.attempts);
-                            running.spawn(
-                                run_one(self.app.clone(), handler, job, self.id.clone())
-                                    .instrument(span),
-                            );
+                            running.spawn(run_one(self.app.clone(), handler, job).instrument(span));
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "claiming jobs failed"),
@@ -110,35 +107,46 @@ impl WorkerPool {
     }
 }
 
-async fn run_one(app: Arc<App>, handler: Arc<dyn JobHandler>, job: Job, worker: String) {
+async fn run_one(app: Arc<App>, handler: Arc<dyn JobHandler>, job: Job) {
+    let Some(lease) = job.lease.clone() else {
+        tracing::error!("a claimed job came back without a lease");
+        return;
+    };
+    // Renews the lease every 20 s, and ends only when the lease is lost.
     let heartbeat = async {
         loop {
             tokio::time::sleep(HEARTBEAT).await;
-            if let Err(e) = app.store.heartbeat(job.id, &worker, LEASE).await {
-                tracing::warn!(error = %e, "heartbeat failed");
+            match app.store.heartbeat(job.id, &lease, LEASE).await {
+                Ok(()) => {}
+                Err(StoreError::LeaseLost) => return,
+                Err(e) => tracing::warn!(error = %e, "heartbeat failed"),
             }
         }
     };
     let result = tokio::select! {
         r = handler.run(&app, &job) => r,
-        never = heartbeat => never,
+        () = heartbeat => {
+            // The job may already be running elsewhere: stop this run.
+            tracing::warn!("the lease ran out; stopped this run of the job");
+            return;
+        }
     };
     let (outcome, recorded) = match result {
-        Ok(()) => ("done", app.store.complete_job(job.id, &worker).await),
+        Ok(()) => ("done", app.store.complete_job(job.id, &lease).await),
         Err(JobError::Retry(error)) => {
             let last = job.attempts >= job.max_attempts;
             let outcome = if last { "failed" } else { "retry" };
             tracing::warn!(error = %error, outcome, "job failed");
             (
                 outcome,
-                app.store.fail_job(job.id, &worker, &error, false).await,
+                app.store.fail_job(job.id, &lease, &error, false).await,
             )
         }
         Err(JobError::Permanent(error)) => {
             tracing::warn!(error = %error, "job failed for good");
             (
                 "failed",
-                app.store.fail_job(job.id, &worker, &error, true).await,
+                app.store.fail_job(job.id, &lease, &error, true).await,
             )
         }
     };
@@ -148,7 +156,9 @@ async fn run_one(app: Arc<App>, handler: Arc<dyn JobHandler>, job: Job, worker: 
                 .increment(1);
         }
         Err(StoreError::LeaseLost) => {
-            tracing::warn!("the lease was lost; another worker has this job now");
+            tracing::warn!(
+                "the lease ran out before the job finished; its outcome was not recorded"
+            );
         }
         Err(e) => tracing::error!(error = %e, "could not record the job's outcome"),
     }
