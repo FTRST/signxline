@@ -1,0 +1,16 @@
+# Development seed: `signxline --config examples/dev.yaml seed examples/seed.yaml`.
+# Running it again changes nothing. DEVELOPMENT ONLY: the password below is
+# public; never seed it into a database anyone else can reach.
+accounts:
+  - id: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
+    name: Example Co
+users:
+  - id: 5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02
+    email: admin@example.test
+    name: Example Admin
+    password: change-me-now
+memberships:
+  - user: 5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02
+    account: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
+    default: true
+    role: admin

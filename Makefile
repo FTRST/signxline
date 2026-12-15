@@ -18,9 +18,15 @@ S3_BUCKET := signxline-test
 FUZZ_TOOLCHAIN := nightly-2026-11-30
 FUZZ_SECONDS ?= 60
 
-# Run the server with the development configuration.
+# Run the server with the development configuration. The first run creates a
+# master key in data/master.key; every run applies migrations, then serves.
 dev:
-	cargo run -p signxline -- serve --config examples/dev.yaml
+	@mkdir -p data
+	@if [ ! -f data/master.key ]; then \
+		(umask 077; cargo run -q -p signxline -- keys generate-master > data/master.key); \
+	fi
+	cargo run -q -p signxline -- --config examples/dev.yaml migrate
+	cargo run -q -p signxline -- --config examples/dev.yaml serve
 
 # Run all tests. PostgreSQL tests are skipped unless SIGNXLINE_TEST_PG_URL is set.
 test:

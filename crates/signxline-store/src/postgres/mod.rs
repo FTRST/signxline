@@ -18,7 +18,9 @@ use crate::{
     SchemaState, Store, StoreError, Tx, User, UserStatus,
 };
 
-static MIGRATIONS: &[Migration] = &[
+/// This driver's migrations, in order. `tests/migration_files.rs` checks them
+/// against `migrations/<driver>/`.
+pub static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         name: "foundation",
