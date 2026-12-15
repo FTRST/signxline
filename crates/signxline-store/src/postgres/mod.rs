@@ -1,26 +1,35 @@
 //! The PostgreSQL driver.
 
 use std::str::FromStr;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_core::{AccountId, BlobId, UserId};
+use signxline_core::{AccountId, BlobId, JobId, UserId};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
 use sqlx::{Connection, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 
+use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
 use crate::time_text::id;
 use crate::{
-    Account, BlobMeta, Driver, InstanceInfo, Membership, Migration, Role, SchemaState, Store,
-    StoreError, Tx, User, UserStatus,
+    Account, BlobMeta, Driver, InstanceInfo, Job, JobStatus, Membership, Migration, NewJob, Role,
+    SchemaState, Store, StoreError, Tx, User, UserStatus,
 };
 
-static MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "foundation",
-    sql: include_str!("../../migrations/postgres/0001_foundation.sql"),
-}];
+static MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "foundation",
+        sql: include_str!("../../migrations/postgres/0001_foundation.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "jobs",
+        sql: include_str!("../../migrations/postgres/0002_jobs.sql"),
+    },
+];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
 /// migrate the same database at once.
@@ -168,6 +177,193 @@ impl Store for PgStore {
             })?;
         Ok(())
     }
+    async fn claim_jobs(
+        &self,
+        worker: &str,
+        kinds: &[&str],
+        max: u32,
+        lease: Duration,
+    ) -> Result<Vec<Job>, StoreError> {
+        let now = OffsetDateTime::now_utc();
+        sqlx::query(
+            "UPDATE job SET status = 'failed', locked_by = NULL, locked_until = NULL,
+                last_error = $1
+             WHERE status = 'running' AND locked_until < $2 AND attempts >= max_attempts",
+        )
+        .bind(LAST_LEASE_EXPIRED)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE job SET status = 'running', locked_by = $1, locked_until = $2,
+                attempts = attempts + 1
+             WHERE id IN (
+                SELECT id FROM job
+                WHERE kind = ANY($3)
+                  AND ((status = 'queued' AND run_at <= $4)
+                    OR (status = 'running' AND locked_until < $4))
+                ORDER BY run_at, id
+                LIMIT $5
+                FOR UPDATE SKIP LOCKED)
+             RETURNING {JOB_COLUMNS}"
+        )))
+        .bind(worker)
+        .bind(now + span(lease)?)
+        .bind(kinds)
+        .bind(now)
+        .bind(i64::from(max))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut jobs = rows.iter().map(job_row).collect::<Result<Vec<_>, _>>()?;
+        jobs.sort_by_key(|j| (j.run_at, j.id));
+        Ok(jobs)
+    }
+
+    async fn heartbeat(&self, id: JobId, worker: &str, lease: Duration) -> Result<(), StoreError> {
+        let done = sqlx::query(
+            "UPDATE job SET locked_until = $1
+             WHERE id = $2 AND locked_by = $3 AND status = 'running'",
+        )
+        .bind(OffsetDateTime::now_utc() + span(lease)?)
+        .bind(id.to_string())
+        .bind(worker)
+        .execute(&self.pool)
+        .await?;
+        held(done.rows_affected())
+    }
+
+    async fn complete_job(&self, id: JobId, worker: &str) -> Result<(), StoreError> {
+        let done = sqlx::query(
+            "UPDATE job SET status = 'done', locked_by = NULL, locked_until = NULL
+             WHERE id = $1 AND locked_by = $2 AND status = 'running'",
+        )
+        .bind(id.to_string())
+        .bind(worker)
+        .execute(&self.pool)
+        .await?;
+        held(done.rows_affected())
+    }
+
+    async fn fail_job(
+        &self,
+        id: JobId,
+        worker: &str,
+        error: &str,
+        permanent: bool,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT attempts, max_attempts FROM job
+             WHERE id = $1 AND locked_by = $2 AND status = 'running'
+             FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .bind(worker)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::LeaseLost)?;
+        let attempts = jobs::count(i64::from(row.try_get::<i32, _>("attempts")?))?;
+        let max_attempts = jobs::count(i64::from(row.try_get::<i32, _>("max_attempts")?))?;
+        let (status, run_at) = match jobs::after_failure(attempts, max_attempts, permanent) {
+            Some(wait) => (
+                JobStatus::Queued,
+                Some(OffsetDateTime::now_utc() + span(wait)?),
+            ),
+            None => (JobStatus::Failed, None),
+        };
+        sqlx::query(
+            "UPDATE job SET status = $1, run_at = coalesce($2, run_at), last_error = $3,
+                locked_by = NULL, locked_until = NULL
+             WHERE id = $4",
+        )
+        .bind(status.as_str())
+        .bind(run_at)
+        .bind(jobs::clip(error))
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn get_job(&self, id: JobId) -> Result<Option<Job>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS} FROM job WHERE id = $1"
+        )))
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(job_row)
+        .transpose()
+    }
+}
+
+const JOB_COLUMNS: &str = "id, kind, payload, attempts, max_attempts, status, run_at, last_error";
+
+fn span(d: Duration) -> Result<time::Duration, StoreError> {
+    time::Duration::try_from(d).map_err(|_| StoreError::Db("duration too long".into()))
+}
+
+fn held(rows: u64) -> Result<(), StoreError> {
+    if rows == 0 {
+        Err(StoreError::LeaseLost)
+    } else {
+        Ok(())
+    }
+}
+
+fn job_row(r: &PgRow) -> Result<Job, StoreError> {
+    Ok(Job {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        kind: r.try_get("kind")?,
+        payload: r.try_get::<Json<serde_json::Value>, _>("payload")?.0,
+        attempts: jobs::count(i64::from(r.try_get::<i32, _>("attempts")?))?,
+        max_attempts: jobs::count(i64::from(r.try_get::<i32, _>("max_attempts")?))?,
+        status: JobStatus::parse(&r.try_get::<String, _>("status")?)?,
+        run_at: r.try_get("run_at")?,
+        last_error: r.try_get("last_error")?,
+    })
+}
+
+async fn enqueue(conn: &mut PgConnection, job: NewJob) -> Result<JobId, StoreError> {
+    let now = OffsetDateTime::now_utc();
+    let max_attempts = i32::try_from(job.max_attempts)
+        .map_err(|_| StoreError::Db("max_attempts too large".into()))?;
+    // A job that leaves `queued`/`running` between the two statements frees
+    // its key, so the insert is tried again.
+    for _ in 0..3 {
+        let new_id = JobId::new();
+        let inserted = sqlx::query(
+            "INSERT INTO job (id, kind, payload, status, attempts, max_attempts, run_at,
+                              dedupe_key, created_at)
+             VALUES ($1, $2, $3, 'queued', 0, $4, $5, $6, $7)
+             ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING",
+        )
+        .bind(new_id.to_string())
+        .bind(&job.kind)
+        .bind(Json(&job.payload))
+        .bind(max_attempts)
+        .bind(job.run_at.unwrap_or(now))
+        .bind(&job.dedupe_key)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            return Ok(new_id);
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM job WHERE dedupe_key = $1 AND status IN ('queued', 'running')",
+        )
+        .bind(&job.dedupe_key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(existing) = existing {
+            return id(&existing);
+        }
+    }
+    Err(StoreError::Conflict("job dedupe key".into()))
 }
 
 struct PgTx {
@@ -373,6 +569,10 @@ impl Tx for PgTx {
         .as_ref()
         .map(blob_row)
         .transpose()
+    }
+
+    async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
+        enqueue(&mut self.tx, job).await
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError> {
