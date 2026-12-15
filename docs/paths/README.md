@@ -13,20 +13,20 @@ labelled `path`. The design behind these rules is
 
 ## Free today
 
-Two items are free to claim:
+One item is free to claim:
 
-- **Plan 1.4a, the PDF engine library.** It needs only the merged workspace
-  and the Plan 1.0 spikes.
-- **Plan 4.1, the desktop shell and packaging.** It needs nothing from the
-  server.
+- **Plan 1.2, OAuth and accounts.** It needs only Plan 1.1, which has
+  merged.
 
-Plan 1.1 (foundation) is in progress; the maintainer took it over on
-2026-12-14. When it
-merges, Plan 1.2 is free; then 1.3; then 1.4b and 1.7 together; then 1.5.
+Plans 1.1, 1.4a and 4.1 have merged. Every other item still needs Plan 1.2
+or something after it.
+
+Plan 1.1 (foundation) merged on 2026-12-14, so Plan 1.2 is free; then 1.3;
+then 1.4b and 1.7 together; then 1.5.
 Once sub-project 1 is done, Plans 2.1, 2.2, 2.5 and all of 3.1 to 3.6 open
 together.
 
-This section is a snapshot from 2026-11-15. The live status is always the
+This section is a snapshot from 2026-12-14. The live status is always the
 issue list:
 
 ```bash

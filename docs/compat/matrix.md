@@ -6,3 +6,4 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 
 | Surface | Status | Notes |
 |---------|--------|-------|
+| Storage drivers: SQLite, PostgreSQL 15+ | Implemented | Plan 1.1. One shared test suite runs on both. Not an API surface: the storage behind every API. |

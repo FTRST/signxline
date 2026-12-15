@@ -46,10 +46,8 @@ Likely to touch:
 
 New entries in [`docs/compat/decisions.md`](../compat/decisions.md) from this item use D-0110 to D-0119. See [Decision IDs](README.md#decision-ids).
 
-## In progress
+## Done
 
-The maintainer took this item over on 2026-12-14, after the earlier claim had
-shown no work for a month (#2). Task 1 merged in #1. The rest follows the
-[design refresh](../superpowers/specs/2026-12-14-signxline-plan-1.1-foundation-design.md)
-and the plan written from it, in five pull requests. The last one says
-`Closes #2`.
+Merged on 2026-12-14 in #1, #39, #42, #43 and the pull request that closed
+#2. What was built, the decisions made on the way and the follow-ups are in
+the [implementation record](../superpowers/2026-12-14-plan-1.1-implementation-record.md).
