@@ -40,7 +40,7 @@ Likely to touch:
 
 ## Decisions needed
 
-- None open. The plan was reviewed before work started.
+- None open. The [design refresh](../superpowers/specs/2026-12-14-signxline-plan-1.1-foundation-design.md) records what changed since the first plan.
 
 ## Decision IDs
 
@@ -48,4 +48,8 @@ New entries in [`docs/compat/decisions.md`](../compat/decisions.md) from this it
 
 ## In progress
 
-This item is claimed by @klynicol and under way. The plan is [`2026-11-06-signxline-plan-1.1-foundation.md`](../superpowers/plans/2026-11-06-signxline-plan-1.1-foundation.md); Task 1 merged in #1. The pull request that finishes it says `Closes #2`.
+The maintainer took this item over on 2026-12-14, after the earlier claim had
+shown no work for a month (#2). Task 1 merged in #1. The rest follows the
+[design refresh](../superpowers/specs/2026-12-14-signxline-plan-1.1-foundation-design.md)
+and the plan written from it, in five pull requests. The last one says
+`Closes #2`.

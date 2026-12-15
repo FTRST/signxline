@@ -1,5 +1,11 @@
 # Plan 1.1 — Foundation Implementation Plan
 
+> **Replaced** on 2026-12-14 by
+> [`2026-12-14-signxline-plan-1.1-foundation.md`](2026-12-14-signxline-plan-1.1-foundation.md),
+> written from this plan and the
+> [design refresh](../specs/2026-12-14-signxline-plan-1.1-foundation-design.md).
+> Kept as the reviewed original. Its Task 1 merged in #1.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Produce a runnable `signxline` binary with the following:

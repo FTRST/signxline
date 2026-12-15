@@ -20,7 +20,8 @@ Two items are free to claim:
 - **Plan 4.1, the desktop shell and packaging.** It needs nothing from the
   server.
 
-Plan 1.1 (foundation) is claimed by @klynicol and in progress. When it
+Plan 1.1 (foundation) is in progress; the maintainer took it over on
+2026-12-14. When it
 merges, Plan 1.2 is free; then 1.3; then 1.4b and 1.7 together; then 1.5.
 Once sub-project 1 is done, Plans 2.1, 2.2, 2.5 and all of 3.1 to 3.6 open
 together.
