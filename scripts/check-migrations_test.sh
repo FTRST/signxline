@@ -52,12 +52,12 @@ run_case() {
 	expect "$name" "$base" "$want" "$has" "$hasnt"
 }
 
-# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain>:
+# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain> [<merged-ref>]:
 # runs the check of <branch> against <base-ref>, then returns to main.
 expect() {
 	local name=$1 base=$2 want=$3 has=$4 hasnt=$5
 	local out got=0
-	out=$("$script" "$base" "$name" 2>&1) || got=$?
+	out=$("$script" "$base" "$name" ${6:+"$6"} 2>&1) || got=$?
 	git checkout -q main
 	if [ "$got" -ne "$want" ]; then
 		echo "FAIL $name (exit $got, want $want)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
@@ -124,6 +124,23 @@ expect stale-behind main 1 "2 migration problem(s)" "share the number"
 git checkout -q --orphan unrelated
 git rm -rqf . && echo x > x.md && git add x.md && git commit -qm unrelated
 expect unrelated main 2 "share no history" ""
+# A pull request stacked on another (base "lower", not main) may change a
+# migration that only "lower" has: checked against main as <merged> it passes,
+# and an edit of one main has is still caught.
+git checkout -q -b lower main
+echo "-- lower" > "$mig/sqlite/0004_r.sql"
+echo "-- lower" > "$mig/postgres/0004_r.sql"
+git add -A && git commit -qm lower
+git checkout -q -b upper lower
+echo "-- fixed" >> "$mig/sqlite/0004_r.sql"
+git add -A && git commit -qm upper
+git checkout -q -b upper-edits-main upper
+echo "-- edited" >> "$mig/postgres/0001_foundation.sql"
+git add -A && git commit -qm upper-edits-main
+expect upper lower 0 "0 new migration(s)" "::error" main
+expect upper lower 1 "sqlite/0004_r.sql was changed" "" lower
+expect upper-edits-main lower 1 "postgres/0001_foundation.sql was changed" "sqlite/0004_r.sql" main
+expect upper lower 2 "nosuchmerged" "" nosuchmerged
 # A base that was never fetched must be an error, not "ok".
 run_case missing-ref nosuchref 2 "nosuchref" "" -- docs/y.md
 

@@ -33,4 +33,10 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = push ] && ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
             BASE="$HEAD~1"
           fi
-          ./scripts/check-migrations.sh "$BASE" "$HEAD"
+          # Only main's migrations have run on databases in use: a pull
+          # request stacked on another may still change that one's new ones.
+          MERGED=$BASE
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            MERGED=origin/main
+          fi
+          ./scripts/check-migrations.sh "$BASE" "$HEAD" "$MERGED"

@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Usage: scripts/check-migrations.sh <base> <head>
+# Usage: scripts/check-migrations.sh <base> <head> [<merged>]
 # Checks the database migrations of <head> against <base> (CONTRIBUTING.md,
 # "Migration numbers"). The store applies only versions above the highest one
 # a database has recorded, and a merged migration has already run on
 # databases in use, so this fails on:
 # - a migration added in base..head numbered at or below the highest one in
 #   the same driver folder at <base> (it would be skipped);
-# - a migration that exists where the branch left <base> and is edited,
-#   deleted, renamed or changed in mode or type on the branch;
+# - a migration that exists where the branch left <merged> and is edited,
+#   deleted, renamed or changed in mode or type on the branch. <merged>
+#   (default <base>) is the branch whose migrations have run on databases in
+#   use, such as origin/main: a pull request stacked on another has that
+#   other branch as <base>, and its new migrations may still change;
 # - at <head>: a file in a driver folder that is not a regular file or not
 #   named NNNN_<name>.sql (<name> in lower case letters, digits and
 #   underscores), two migrations with the same number in one folder, a gap
@@ -17,8 +20,10 @@ set -euo pipefail
 # [a-z] below means lower case ASCII only in the C locale.
 export LC_ALL=C
 
-base=${1:?usage: check-migrations.sh <base> <head>}
-head=${2:?usage: check-migrations.sh <base> <head>}
+usage='usage: check-migrations.sh <base> <head> [<merged>]'
+base=${1:?$usage}
+head=${2:?$usage}
+merged=${3:-$base}
 root=crates/signxline-store/migrations
 drivers=(sqlite postgres)
 
@@ -26,7 +31,7 @@ drivers=(sqlite postgres)
 # whatever directory the script was called from.
 cd "$(git rev-parse --show-toplevel)"
 
-for ref in "$base" "$head"; do
+for ref in "$base" "$head" "$merged"; do
 	if ! git rev-parse --verify --quiet "$ref^{commit}" >/dev/null; then
 		echo "::error::$ref is not a commit in this clone; fetch it first (e.g. git fetch upstream)"
 		exit 2
@@ -34,9 +39,10 @@ for ref in "$base" "$head"; do
 done
 
 # Edits and deletions are those of the branch itself, counted from where it
-# left <base>: a migration that <base> gained later is not the branch's.
-if ! fork=$(git merge-base "$base" "$head"); then
-	echo "::error::$base and $head share no history; check them against a base they branch from"
+# left <merged>: a migration that <merged> gained later is not the branch's,
+# and one that is only on a stacked <base> has not run anywhere yet.
+if ! fork=$(git merge-base "$merged" "$head"); then
+	echo "::error::$merged and $head share no history; check them against a base they branch from"
 	exit 2
 fi
 
@@ -68,7 +74,7 @@ while IFS=$'\t' read -r status path; do
 	[ -n "$path" ] || continue
 	case $status in
 	D) err "$path" "merged migration $path was deleted; restore it, and undo its effect in a new migration instead" ;;
-	*) err "$path" "merged migration $path was changed; restore it as it was where the branch left $base ($fork), and put the change in a new migration instead" ;;
+	*) err "$path" "merged migration $path was changed; restore it as it was where the branch left $merged ($fork), and put the change in a new migration instead" ;;
 	esac
 done <<<"$lines"
 
