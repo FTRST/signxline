@@ -12,22 +12,29 @@
 //!
 //! A parameter sent twice is invalid (RFC 6749 §3.1). No log line holds a
 //! cookie, a request ID or a parameter's value.
+//!
+//! Once the request is bound to a live login session, [`continue_request`]
+//! takes the flow on: the TOTP page, the consent page or the code. The TOTP
+//! and consent forms are checked as far as the flow by [`posted`].
 
 use std::sync::Arc;
 
-use axum::extract::rejection::QueryRejection;
-use axum::extract::{Query, State};
+use axum::extract::rejection::{FormRejection, QueryRejection};
+use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{AppendHeaders, IntoResponse, Response};
 use signxline_core::oauth::redirect_uri_registered;
-use signxline_core::{IntegrationKeyId, Secret};
-use signxline_store::{AuthRequest, IntegrationKey, Store, StoreError};
+use signxline_core::{IntegrationKeyId, SealedSecret, Secret};
+use signxline_store::{
+    AuthRequest, Consent, IntegrationKey, LoginSession, Store, StoreError, UserStatus,
+};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::code;
 use crate::csrf;
 use crate::error::OAuthError;
-use crate::pages::{LoginPage, PageError, server_error};
+use crate::pages::{ConsentPage, LoginPage, PageError, TotpPage, server_error};
 use crate::random;
 use crate::scopes::check_requested;
 use crate::session::CookieKind;
@@ -112,9 +119,7 @@ pub(crate) async fn authorize(
         .map_err(|e| server_error("store", &e))?;
 
     match bound {
-        Binding::Session(session_hash) => {
-            Ok(continue_request(&state, request_id.expose(), session_hash))
-        }
+        Binding::Session(live) => Ok(continue_request(&state, request_id.expose(), live).await),
         Binding::PreLogin => {
             let csrf = csrf::token(&state.keyring, pre.expose());
             let page = LoginPage {
@@ -131,21 +136,249 @@ pub(crate) async fn authorize(
     }
 }
 
-/// What a pending request is bound to once a live login session exists:
-/// the next step of the flow. Task 11 replaces this with the TOTP step, the
-/// consent page or the code; until then it answers `501` with an empty body,
-/// so that nothing half works. A "live" session here is any unexpired one:
-/// also one whose user has TOTP and has not passed it yet (every session
-/// `/oauth/login` makes starts so), and one whose user was disabled since.
-/// Task 11 must therefore check again here that the user is active, that
-/// `totp_passed` holds for a user with TOTP (else only the TOTP form, spec
-/// §7.3), and the key and the redirect URI.
-pub(crate) fn continue_request(
-    _state: &OAuthState,
-    _request_id: &str,
-    _session_hash: [u8; 32],
+/// The next step of the flow for the pending request `request_id`, bound
+/// to the login session whose cookie value is `session` (spec §7.3), in
+/// this order:
+///
+/// 1. the session must be live, else `Expired`;
+/// 2. its user must exist and be active, else the session is deleted and
+///    the answer is `Expired` with the session cookie deleted;
+/// 3. the request must be bound to that session and live, else `Expired`;
+/// 4. its integration key must exist and still hold its redirect URI, else
+///    an error page, never a redirect;
+/// 5. a user with TOTP whose session has not passed it gets the TOTP page
+///    only: such a session never reaches consent or a code;
+/// 6. consent that does not cover every scope of the request: the consent
+///    page;
+/// 7. else the code is issued ([`code::issue`], which checks the session,
+///    its user and TOTP again in the transaction that stores the code).
+///
+/// Every store transaction ends before a page is rendered.
+pub(crate) async fn continue_request(
+    state: &OAuthState,
+    request_id: &str,
+    session: &Secret,
 ) -> Response {
-    StatusCode::NOT_IMPLEMENTED.into_response()
+    let now = state.clock.now();
+    let session_hash = random::hash(session.expose());
+    let request_hash = random::hash(request_id);
+    let flow = match load_flow(&*state.store, session_hash, request_hash, now).await {
+        Err(e) => return server_error("store", &e).into_response(),
+        Ok(Err(refusal)) => return refusal.respond(state.dev_http),
+        Ok(Ok(flow)) => flow,
+    };
+
+    let csrf = csrf::token(&state.keyring, session.expose());
+    if flow.totp.is_some() && !flow.session.totp_passed {
+        return TotpPage {
+            request_id,
+            csrf: csrf.expose(),
+            failed: false,
+            redirect_uri: &flow.request.redirect_uri,
+        }
+        .render();
+    }
+    let covered = match &flow.consent {
+        Some(consent) => flow.request.scopes.is_subset(&consent.scopes),
+        None => false,
+    };
+    if !covered {
+        return ConsentPage {
+            key_name: &flow.key.name,
+            scopes: &flow.request.scopes,
+            request_id,
+            csrf: csrf.expose(),
+            redirect_uri: &flow.request.redirect_uri,
+        }
+        .render();
+    }
+    code::issue(state, flow.session.user_id, request_hash, session_hash, now).await
+}
+
+/// What the flow of one pending request stands on, read in one
+/// transaction: the live session, the request bound to it, its integration
+/// key (which still holds the request's redirect URI), and the user's TOTP
+/// secret and consent. The session's user was active when it was read. No
+/// `Debug`: it holds the sealed TOTP secret and the client's `state`.
+pub(crate) struct Flow {
+    pub session: LoginSession,
+    pub request: AuthRequest,
+    pub key: IntegrationKey,
+    /// The user's sealed TOTP secret; `None` when TOTP is off.
+    pub totp: Option<SealedSecret>,
+    /// The user's consent for the key, if any.
+    pub consent: Option<Consent>,
+}
+
+/// Why the flow of a pending request cannot go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlowError {
+    /// No live login session.
+    NoSession,
+    /// The session's user does not exist or is not active; the session has
+    /// been deleted.
+    Inactive,
+    /// The request is unknown, bound to another session, or expired.
+    NoRequest,
+    /// The request's integration key is gone or no longer holds its
+    /// redirect URI.
+    BadKey,
+}
+
+impl FlowError {
+    /// Logs the refusal by its kind and answers its error page; never a
+    /// redirect.
+    pub(crate) fn respond(self, dev_http: bool) -> Response {
+        let (error, reason) = match self {
+            FlowError::NoSession => (PageError::Expired, "no login session"),
+            FlowError::Inactive => (PageError::Expired, "user not active"),
+            FlowError::NoRequest => (PageError::Expired, "no pending request"),
+            FlowError::BadKey => (PageError::BadRequest, "integration key"),
+        };
+        let error = refused(error, reason);
+        if self == FlowError::Inactive {
+            let delete = CookieKind::Session.delete(dev_http);
+            return (AppendHeaders([(header::SET_COOKIE, delete)]), error).into_response();
+        }
+        error.into_response()
+    }
+}
+
+/// Reads the flow of the request `request_hash` bound to the session
+/// `session_hash`, checking steps 1 to 4 of [`continue_request`] in that
+/// order. A session whose user is missing or not active is deleted, in the
+/// same transaction, which is committed then; every other path rolls back.
+/// The transaction ends before this returns.
+pub(crate) async fn load_flow(
+    store: &dyn Store,
+    session_hash: [u8; 32],
+    request_hash: [u8; 32],
+    now: OffsetDateTime,
+) -> Result<Result<Flow, FlowError>, StoreError> {
+    let mut tx = store.begin().await?;
+    let Some(session) = tx.get_login_session(session_hash, now).await? else {
+        tx.rollback().await?;
+        return Ok(Err(FlowError::NoSession));
+    };
+    let active = tx
+        .get_user(session.user_id)
+        .await?
+        .is_some_and(|user| user.status == UserStatus::Active);
+    if !active {
+        tx.delete_login_session(session_hash).await?;
+        tx.commit().await?;
+        return Ok(Err(FlowError::Inactive));
+    }
+    let Some(request) = tx.get_auth_request(request_hash, session_hash, now).await? else {
+        tx.rollback().await?;
+        return Ok(Err(FlowError::NoRequest));
+    };
+    let key = tx
+        .get_integration_key(request.integration_key_id)
+        .await?
+        .filter(|key| redirect_uri_registered(&key.redirect_uris, &request.redirect_uri));
+    let Some(key) = key else {
+        tx.rollback().await?;
+        return Ok(Err(FlowError::BadKey));
+    };
+    let totp = tx
+        .get_totp(session.user_id)
+        .await?
+        .map(|(sealed, _)| sealed);
+    let consent = tx.get_consent(session.user_id, key.id).await?;
+    tx.rollback().await?;
+    Ok(Ok(Flow {
+        session,
+        request,
+        key,
+        totp,
+        consent,
+    }))
+}
+
+/// A form posted after the password (the TOTP form or the consent form),
+/// checked as far as its flow. No `Debug`: it holds the session cookie, the
+/// request ID and the form.
+pub(crate) struct Posted {
+    /// The session cookie's value.
+    pub session: Secret,
+    /// The form's parameters.
+    pub params: Vec<(String, String)>,
+    pub request_id: String,
+    pub flow: Flow,
+    pub now: OffsetDateTime,
+}
+
+/// Why a form posted after the password was refused before its own step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotPosted {
+    /// An error page, logged already.
+    Page(PageError),
+    /// The flow cannot go on.
+    Flow(FlowError),
+}
+
+impl NotPosted {
+    /// The answer: the error page, with the session cookie deleted where
+    /// [`FlowError::respond`] deletes it.
+    pub(crate) fn respond(self, dev_http: bool) -> Response {
+        match self {
+            NotPosted::Page(error) => error.into_response(),
+            NotPosted::Flow(error) => error.respond(dev_http),
+        }
+    }
+}
+
+/// Checks a form posted after the password, in this order: the session
+/// cookie (none: `Expired`); the form's CSRF token, bound to that cookie
+/// (missing, sent twice or wrong: `Forbidden`); then, through
+/// [`load_flow`], the live session, its active user, the request bound to
+/// it and the integration key with its redirect URI. Nothing else of the
+/// form is read before the token matches.
+pub(crate) async fn posted(
+    state: &OAuthState,
+    headers: &HeaderMap,
+    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+) -> Result<Posted, NotPosted> {
+    let page = |error: PageError, reason: &'static str| NotPosted::Page(refused(error, reason));
+    let Some(session) = CookieKind::Session.read(headers, state.dev_http) else {
+        return Err(page(PageError::Expired, "no session cookie"));
+    };
+    // A body that is not a form carries no token either.
+    let Ok(Form(params)) = form else {
+        return Err(page(PageError::Forbidden, "no CSRF token"));
+    };
+    let Param::One(given) = param(&params, "csrf") else {
+        return Err(page(PageError::Forbidden, "no CSRF token"));
+    };
+    if !csrf::verify(&state.keyring, session.expose(), given) {
+        return Err(page(PageError::Forbidden, "wrong CSRF token"));
+    }
+    let Param::One(request_id) = param(&params, "request_id") else {
+        return Err(page(PageError::Expired, "no pending request"));
+    };
+    let request_id = request_id.to_owned();
+    let now = state.clock.now();
+    let session_hash = random::hash(session.expose());
+    let request_hash = random::hash(&request_id);
+    let flow = match load_flow(&*state.store, session_hash, request_hash, now).await {
+        Err(e) => return Err(NotPosted::Page(server_error("store", &e))),
+        Ok(Err(refusal)) => return Err(NotPosted::Flow(refusal)),
+        Ok(Ok(flow)) => flow,
+    };
+    Ok(Posted {
+        session,
+        params,
+        request_id,
+        flow,
+        now,
+    })
+}
+
+/// Logs a refusal of a step of the flow by its kind only, and returns it.
+pub(crate) fn refused(error: PageError, reason: &'static str) -> PageError {
+    tracing::info!(reason, "sign-in refused");
+    error
 }
 
 /// A checked request, before it is stored.
@@ -285,32 +518,34 @@ struct Pending<'a> {
 }
 
 /// What the stored request was bound to.
-enum Binding {
-    /// The live login session with this hash.
-    Session([u8; 32]),
+enum Binding<'s> {
+    /// The live login session whose cookie value this is.
+    Session(&'s Secret),
     /// The new pre-login cookie.
     PreLogin,
 }
 
 /// Stores the request, in one transaction: bound to the session `session`
 /// names if that session is live, else to the pre-login cookie `pre`.
-async fn store_request(
+async fn store_request<'s>(
     store: &dyn Store,
     pending: &Pending<'_>,
-    session: Option<&Secret>,
+    session: Option<&'s Secret>,
     pre: &Secret,
     now: OffsetDateTime,
-) -> Result<Binding, StoreError> {
+) -> Result<Binding<'s>, StoreError> {
     let mut tx = store.begin().await?;
     let live = match session {
         Some(cookie) => {
             let hash = random::hash(cookie.expose());
-            tx.get_login_session(hash, now).await?.map(|_| hash)
+            tx.get_login_session(hash, now)
+                .await?
+                .map(|_| (hash, cookie))
         }
         None => None,
     };
     let (session_hash, binding) = match live {
-        Some(hash) => (hash, Binding::Session(hash)),
+        Some((hash, cookie)) => (hash, Binding::Session(cookie)),
         None => (random::hash(pre.expose()), Binding::PreLogin),
     };
     tx.insert_auth_request(&AuthRequest {
@@ -380,21 +615,36 @@ pub(crate) struct ErrorRedirect {
 
 impl IntoResponse for ErrorRedirect {
     fn into_response(self) -> Response {
-        let mut location = self.redirect_uri;
-        if !location.ends_with(['?', '&']) {
-            location.push(if location.contains('?') { '&' } else { '?' });
-        }
-        location.push_str("error=");
-        percent_encode(self.error, &mut location);
+        let mut params = vec![("error", self.error)];
         if let Some(state) = &self.state {
-            location.push_str("&state=");
-            percent_encode(state, &mut location);
+            params.push(("state", state.as_str()));
         }
+        let location = redirect_location(&self.redirect_uri, &params);
         match HeaderValue::from_str(&location) {
             Ok(value) => (StatusCode::FOUND, [(header::LOCATION, value)]).into_response(),
             Err(e) => server_error("redirect URI", &e).into_response(),
         }
     }
+}
+
+/// `redirect_uri` with `params` added to its query, in order: after `?`,
+/// or after `&` when the URI has a query already, which is kept. Each value
+/// is percent-encoded ([`percent_encode`]); the names are fixed texts of
+/// this crate.
+pub(crate) fn redirect_location(redirect_uri: &str, params: &[(&str, &str)]) -> String {
+    let mut location = redirect_uri.to_owned();
+    if !location.ends_with(['?', '&']) {
+        location.push(if location.contains('?') { '&' } else { '?' });
+    }
+    for (i, (name, value)) in params.iter().enumerate() {
+        if i > 0 {
+            location.push('&');
+        }
+        location.push_str(name);
+        location.push('=');
+        percent_encode(value, &mut location);
+    }
+    location
 }
 
 /// Appends `s` to `out` with every byte but RFC 3986 `unreserved`
@@ -414,7 +664,7 @@ fn percent_encode(s: &str, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Param, challenge_well_formed, param, percent_encode, pkce};
+    use super::{Param, challenge_well_formed, param, percent_encode, pkce, redirect_location};
 
     fn params(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -460,5 +710,34 @@ mod tests {
         let mut out = String::new();
         percent_encode("aZ09-._~ &=/?#%é", &mut out);
         assert_eq!(out, "aZ09-._~%20%26%3D%2F%3F%23%25%C3%A9");
+    }
+
+    #[test]
+    fn redirect_location_keeps_the_query() {
+        let params = [("code", "a-b_c"), ("state", "x y&z")];
+        for (uri, expected) in [
+            (
+                "https://app.example.test/cb",
+                "https://app.example.test/cb?code=a-b_c&state=x%20y%26z",
+            ),
+            (
+                "https://app.example.test/cb?t=1",
+                "https://app.example.test/cb?t=1&code=a-b_c&state=x%20y%26z",
+            ),
+            (
+                "https://app.example.test/cb?",
+                "https://app.example.test/cb?code=a-b_c&state=x%20y%26z",
+            ),
+            (
+                "https://app.example.test/cb?t=1&",
+                "https://app.example.test/cb?t=1&code=a-b_c&state=x%20y%26z",
+            ),
+        ] {
+            assert_eq!(redirect_location(uri, &params), expected, "{uri}");
+        }
+        assert_eq!(
+            redirect_location("https://app.example.test/cb", &params[..1]),
+            "https://app.example.test/cb?code=a-b_c"
+        );
     }
 }

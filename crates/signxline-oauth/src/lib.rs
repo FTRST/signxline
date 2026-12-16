@@ -4,12 +4,15 @@
 //! router for the OAuth addresses with its host routing, errors, the JWT
 //! bearer grant with its scope checks, `/oauth/userinfo`, and the
 //! authorization endpoint with its pending requests, login cookies, CSRF
-//! tokens, password login and pages. It depends on `signxline-core` and
-//! `signxline-store`, never on `apps/signxline` or `signxline-pdf`.
+//! tokens, password login, TOTP step, consent, authorization codes and
+//! pages. It depends on `signxline-core` and `signxline-store`, never on
+//! `apps/signxline` or `signxline-pdf`.
 
 mod authorize;
 pub mod bearer;
 pub mod clock;
+mod code;
+mod consent;
 mod csrf;
 pub mod error;
 pub mod host;
@@ -25,6 +28,7 @@ mod session;
 pub mod signing;
 pub mod state;
 pub mod token;
+mod totp_step;
 mod userinfo;
 
 pub use bearer::{AccountGuard, AuthError, Principal};

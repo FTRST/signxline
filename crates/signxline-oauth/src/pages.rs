@@ -8,7 +8,9 @@
 //! `Cache-Control: no-store`. The policy's `form-action` names the client's
 //! origin besides `'self'` only on a page whose POST can end in a redirect
 //! to the client (Chromium applies `form-action` to that redirect): the
-//! login page here; Task 11 adds the TOTP and consent pages.
+//! login page, the TOTP page and the consent page.
+
+use std::collections::BTreeSet;
 
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +27,9 @@ const CSP_SELF: &str = "default-src 'none'; style-src 'self'; form-action 'self'
 
 /// The one message of every failed sign-in, whatever failed.
 const LOGIN_FAILED: &str = "The email address or password is not correct.";
+
+/// The one message of every wrong TOTP code, whatever was wrong with it.
+const TOTP_FAILED: &str = "That code is not correct. Enter the code your app shows now.";
 
 /// `s` with `&`, `<`, `>`, `"` and `'` replaced by character references, so
 /// that it is text in an element and in a quoted attribute value alike.
@@ -68,12 +73,15 @@ pub(crate) enum PageError {
     /// The authorization request names no known integration key or no
     /// registered redirect URI, or cannot be read: `400`, never a redirect.
     BadRequest,
-    /// The form's CSRF token or its pre-login cookie is missing or wrong:
-    /// `403`.
+    /// The form's CSRF token or its cookie is missing or wrong, or the
+    /// session may not post this form yet: `403`.
     Forbidden,
-    /// The pending request is unknown, bound to another cookie, or expired:
-    /// `400`.
+    /// The pending request or the login session is unknown, bound to
+    /// another cookie, or expired: `400`.
     Expired,
+    /// Too many wrong TOTP codes: the login session has been deleted and
+    /// the sign-in must start again. `400`, no form.
+    TooManyCodes,
     /// The server could not complete the step: `500`.
     ServerError,
 }
@@ -81,7 +89,9 @@ pub(crate) enum PageError {
 impl PageError {
     fn status(self) -> StatusCode {
         match self {
-            PageError::BadRequest | PageError::Expired => StatusCode::BAD_REQUEST,
+            PageError::BadRequest | PageError::Expired | PageError::TooManyCodes => {
+                StatusCode::BAD_REQUEST
+            }
             PageError::Forbidden => StatusCode::FORBIDDEN,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -92,6 +102,7 @@ impl PageError {
             PageError::BadRequest => "Request not valid",
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
+            PageError::TooManyCodes => "Too many wrong codes",
             PageError::ServerError => "Something went wrong",
         }
     }
@@ -106,6 +117,10 @@ impl PageError {
             }
             PageError::Expired => {
                 "This sign-in request has run out or is no longer known. \
+                 Start again from the application."
+            }
+            PageError::TooManyCodes => {
+                "This sign-in has ended after too many wrong codes. \
                  Start again from the application."
             }
             PageError::ServerError => "The server could not finish this step. Try again later.",
@@ -125,9 +140,10 @@ impl IntoResponse for PageError {
 }
 
 /// Logs why a step could not be completed, by its kind and the error's
-/// text, then answers the `500` page. The error texts of the store and of a
-/// blocking task name database errors and panics, never a cookie, a token,
-/// a password, an email or a request ID.
+/// text, then answers the `500` page. The callers pass errors of the store
+/// and invalid header values (a cookie, a redirect `Location`): their texts
+/// name database errors or say that a header value was not valid, never a
+/// cookie, a token, a code, a password, an email or a request ID.
 pub(crate) fn server_error(what: &str, error: &dyn std::error::Error) -> PageError {
     tracing::error!(source = what, error = %error, "sign-in step failed");
     PageError::ServerError
@@ -179,19 +195,111 @@ impl LoginPage<'_> {
             csrf = escape(self.csrf),
             email = escape(self.email),
         );
-        let origin = form_origin(self.redirect_uri);
-        if origin.is_none() {
-            tracing::warn!(
-                "the redirect URI has no origin a policy can name; \
-                 the login page allows form-action 'self' only"
-            );
-        }
-        html(
-            StatusCode::OK,
-            document("Sign in", &main),
-            origin.as_deref(),
-        )
+        client_page("Sign in", &main, self.redirect_uri)
     }
+}
+
+/// The TOTP form of one pending request, for a session that has passed the
+/// password but not the TOTP step. Holds the request ID and the CSRF token,
+/// so it has no `Debug`.
+pub(crate) struct TotpPage<'a> {
+    pub request_id: &'a str,
+    pub csrf: &'a str,
+    /// Whether a code was just refused: shows the one fixed message.
+    pub failed: bool,
+    /// The stored request's redirect URI, whose origin the policy names.
+    pub redirect_uri: &'a str,
+}
+
+impl TotpPage<'_> {
+    /// `200` with the form, posting to `/oauth/login/totp`.
+    pub fn render(&self) -> Response {
+        let alert = if self.failed {
+            format!(
+                "<p class=\"alert\" role=\"alert\">{}</p>\n",
+                escape(TOTP_FAILED)
+            )
+        } else {
+            String::new()
+        };
+        let main = format!(
+            "<h1>Enter your code</h1>\n\
+             <p class=\"lead\">Open your authenticator app and enter the \
+             6-digit code it shows for signxline.</p>\n\
+             {alert}\
+             <form method=\"post\" action=\"/oauth/login/totp\">\n\
+             <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
+             <label for=\"code\">Code</label>\n\
+             <input id=\"code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             pattern=\"[0-9]{{6}}\" minlength=\"6\" maxlength=\"6\" \
+             autocomplete=\"one-time-code\" required autofocus>\n\
+             <button type=\"submit\">Continue</button>\n\
+             </form>\n",
+            request_id = escape(self.request_id),
+            csrf = escape(self.csrf),
+        );
+        client_page("Enter your code", &main, self.redirect_uri)
+    }
+}
+
+/// The consent form of one pending request: names the integration key and
+/// lists the scopes it asks for. Holds the request ID and the CSRF token, so
+/// it has no `Debug`.
+pub(crate) struct ConsentPage<'a> {
+    /// The integration key's name, shown to the user.
+    pub key_name: &'a str,
+    /// The request's recognised scopes.
+    pub scopes: &'a BTreeSet<String>,
+    pub request_id: &'a str,
+    pub csrf: &'a str,
+    /// The stored request's redirect URI, whose origin the policy names.
+    pub redirect_uri: &'a str,
+}
+
+impl ConsentPage<'_> {
+    /// `200` with the form, posting `decision=allow` or `decision=deny` to
+    /// `/oauth/consent`.
+    pub fn render(&self) -> Response {
+        let scopes: String = self
+            .scopes
+            .iter()
+            .map(|scope| format!("<li>{}</li>\n", escape(scope)))
+            .collect();
+        let main = format!(
+            "<h1>Allow access</h1>\n\
+             <p class=\"lead\"><strong>{key}</strong> asks to use your signxline \
+             account with these permissions:</p>\n\
+             <ul>\n\
+             {scopes}\
+             </ul>\n\
+             <form method=\"post\" action=\"/oauth/consent\">\n\
+             <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
+             <button type=\"submit\" name=\"decision\" value=\"allow\">Allow</button>\n\
+             <button type=\"submit\" name=\"decision\" value=\"deny\">Deny</button>\n\
+             </form>\n",
+            key = escape(self.key_name),
+            request_id = escape(self.request_id),
+            csrf = escape(self.csrf),
+        );
+        client_page("Allow access", &main, self.redirect_uri)
+    }
+}
+
+/// `200` with a page whose POST can end in a redirect to the client at
+/// `redirect_uri`: its policy's `form-action` names the client's origin
+/// besides `'self'`, or `'self'` only when the origin cannot be named
+/// safely.
+fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
+    let origin = form_origin(redirect_uri);
+    if origin.is_none() {
+        tracing::warn!(
+            "the redirect URI has no origin a policy can name; \
+             the page allows form-action 'self' only"
+        );
+    }
+    html(StatusCode::OK, document(title, main), origin.as_deref())
 }
 
 /// A whole page around `main`.

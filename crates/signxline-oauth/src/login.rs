@@ -11,7 +11,9 @@
 //!
 //! On success a new login session is made, with a new random ID (no session
 //! fixation), the pending request is rebound to it, an older session the
-//! browser sent is deleted, and the pre-login cookie is deleted.
+//! browser sent is deleted, and the pre-login cookie is deleted. The flow
+//! then goes on as `continue_request` decides: the TOTP page, the consent
+//! page or the code.
 //!
 //! No log line holds a cookie, a token, a password, an email or a request
 //! ID.
@@ -20,8 +22,8 @@ use std::sync::Arc;
 
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, State};
-use axum::http::{HeaderMap, header};
-use axum::response::{AppendHeaders, IntoResponse, Response};
+use axum::http::HeaderMap;
+use axum::response::Response;
 use signxline_core::Secret;
 use signxline_store::{
     AuthRequest, IntegrationKey, LoginSession, Store, StoreError, User, UserStatus,
@@ -33,7 +35,7 @@ use crate::csrf;
 use crate::pages::{LoginPage, PageError, server_error};
 use crate::password::{dummy_verify, verify_password};
 use crate::random;
-use crate::session::{CookieKind, SESSION_LIFETIME};
+use crate::session::{CookieKind, SESSION_LIFETIME, set_cookies_first};
 use crate::state::OAuthState;
 
 /// The longest email address checked (RFC 5321 §4.5.3.1: 64 + 1 + 255);
@@ -132,12 +134,11 @@ pub(crate) async fn login(
         return Err(refused(PageError::Expired, "pending request rebound"));
     }
 
-    let cookies = AppendHeaders([
-        (header::SET_COOKIE, set_session),
-        (header::SET_COOKIE, CookieKind::PreLogin.delete(dev_http)),
-    ]);
-    let next = continue_request(&state, request_id, session.session_hash);
-    Ok((cookies, next).into_response())
+    // The new session cookie and the pre-login cookie's deletion come before
+    // any cookie the next step sets, so that a deletion there wins.
+    let cookies = [set_session, CookieKind::PreLogin.delete(dev_http)];
+    let next = continue_request(&state, request_id, &session_id).await;
+    Ok(set_cookies_first(cookies, next))
 }
 
 /// Logs a refusal by its kind only, and returns it.

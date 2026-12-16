@@ -10,8 +10,31 @@
 
 use axum::http::header::{self, InvalidHeaderValue};
 use axum::http::{HeaderMap, HeaderValue};
+use axum::response::Response;
 use signxline_core::Secret;
 use time::Duration;
+
+/// `res` with `cookies` as `Set-Cookie` values placed BEFORE the
+/// response's own `Set-Cookie` values, in the order given. A browser
+/// applies `Set-Cookie` headers in order, so a cookie that `res` itself
+/// sets or deletes (a session cookie deleted because its session ended)
+/// comes last and wins over one set here (a new session cookie).
+pub fn set_cookies_first<I>(cookies: I, mut res: Response) -> Response
+where
+    I: IntoIterator<Item = HeaderValue>,
+{
+    let headers = res.headers_mut();
+    let own: Vec<HeaderValue> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    headers.remove(header::SET_COOKIE);
+    for cookie in cookies.into_iter().chain(own) {
+        headers.append(header::SET_COOKIE, cookie);
+    }
+    res
+}
 
 /// How long a login session lasts (spec §6).
 pub const SESSION_LIFETIME: Duration = Duration::hours(8);
@@ -132,9 +155,38 @@ fn attributes(dev_http: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, header};
+    use axum::response::IntoResponse;
     use signxline_core::Secret;
 
-    use super::CookieKind;
+    use super::{CookieKind, set_cookies_first};
+
+    /// The response's `Set-Cookie` values, in order.
+    fn set_cookie_values(res: &axum::response::Response) -> Vec<HeaderValue> {
+        let values = res.headers().get_all(header::SET_COOKIE);
+        values.iter().cloned().collect()
+    }
+
+    #[test]
+    fn given_cookies_come_before_the_response_own() {
+        let delete = CookieKind::Session.delete(true);
+        let res = ([(header::SET_COOKIE, delete.clone())], "page").into_response();
+        let value = Secret("abc".to_owned());
+        let set = CookieKind::Session.set(true, &value).unwrap();
+        let pre = CookieKind::PreLogin.delete(true);
+        let res = set_cookies_first([set.clone(), pre.clone()], res);
+        let all = set_cookie_values(&res);
+        // The session cookie's deletion comes last, so it wins.
+        assert_eq!(all, [set.clone(), pre.clone(), delete]);
+        // The new session cookie stays marked sensitive.
+        assert!(all[0].is_sensitive());
+        // A response without cookies of its own: the given ones, in order.
+        let res = set_cookies_first([set.clone(), pre.clone()], "page".into_response());
+        assert_eq!(set_cookie_values(&res), [set.clone(), pre]);
+        // Other headers stay.
+        let res = ([(header::LOCATION, "/x")], "page").into_response();
+        let res = set_cookies_first([set], res);
+        assert_eq!(res.headers().get(header::LOCATION).unwrap(), "/x");
+    }
 
     /// One `Cookie` header per value, in order.
     fn cookies(values: &[&str]) -> HeaderMap {

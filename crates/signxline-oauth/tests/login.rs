@@ -1,6 +1,7 @@
-//! The authorization endpoint, the pending request and password login
-//! (Plan 1.2 Task 10; spec §7.3). The store is a throwaway SQLite file, and
-//! every key, user, password and cookie is made by the test.
+//! The authorization endpoint, the pending request, password login, the
+//! TOTP step, consent and the code (Plan 1.2 Tasks 10 and 11; spec §7.3).
+//! The store is a throwaway SQLite file, and every key, user, password,
+//! TOTP secret and cookie is made by the test.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -9,14 +10,19 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::json;
-use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, Secret, UserId};
+use signxline_core::totp::{totp_code, totp_step};
+use signxline_core::{
+    AccountId, IntegrationKeyId, KeyRing, MasterKey, Secret, SecretPurpose, UserId,
+};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::random;
 use signxline_oauth::{
     Clock, FixedClock, HostsConfig, LimitsConfig, OAuthState, ScopeLog, TokenKeys, router,
 };
 use signxline_store::sqlite::SqliteStore;
-use signxline_store::{Account, IntegrationKey, LoginSession, Store, User, UserStatus};
+use signxline_store::{
+    Account, AuthCode, CodeUse, IntegrationKey, LoginSession, Store, User, UserStatus,
+};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -36,6 +42,21 @@ const FAILED: &str = "The email address or password is not correct.";
 /// The policy of the error pages: forms post to this server only.
 const CSP_SELF: &str = "default-src 'none'; style-src 'self'; form-action 'self'; \
                         frame-ancestors 'none'; base-uri 'none'";
+/// The form of the TOTP page.
+const TOTP_FORM: &str = "<form method=\"post\" action=\"/oauth/login/totp\">";
+/// The form of the consent page.
+const CONSENT_FORM: &str = "<form method=\"post\" action=\"/oauth/consent\">";
+/// The consent page's two buttons.
+const ALLOW_BUTTON: &str = "<button type=\"submit\" name=\"decision\" value=\"allow\">";
+const DENY_BUTTON: &str = "<button type=\"submit\" name=\"decision\" value=\"deny\">";
+/// The start of the one message of every wrong TOTP code.
+const WRONG_CODE: &str = "That code is not correct.";
+/// The title of the page after too many wrong TOTP codes.
+const RESTART: &str = "Too many wrong codes";
+/// The start of the message of the `Expired` page.
+const EXPIRED: &str = "This sign-in request has run out or is no longer known.";
+/// A second user's email, for flows beside `EMAIL`'s.
+const OTHER_EMAIL: &str = "grace@example.test";
 
 fn t0() -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
@@ -56,6 +77,8 @@ struct Env {
     app: Router,
     account: AccountId,
     dev_http: bool,
+    /// The router's key ring, to seal TOTP secrets with.
+    ring: KeyRing,
 }
 
 /// The router in `dev` mode (plain HTTP).
@@ -94,7 +117,7 @@ async fn env_with(dev_http: bool) -> Env {
     let state = OAuthState {
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
-        keyring: ring,
+        keyring: ring.clone(),
         clock,
         hosts: HostsConfig {
             oauth: vec![OAUTH_HOST.to_owned()],
@@ -111,6 +134,7 @@ async fn env_with(dev_http: bool) -> Env {
         app: router(Arc::new(state)),
         account,
         dev_http,
+        ring,
     }
 }
 
@@ -271,15 +295,7 @@ fn get_auth(p: &[(String, String)], cookies: &[&str]) -> Request<Body> {
 }
 
 fn post_login(form: &[(&str, &str)], cookies: &[&str]) -> Request<Body> {
-    let mut req = Request::builder()
-        .method(Method::POST)
-        .uri("/oauth/login")
-        .header(header::HOST, OAUTH_HOST)
-        .header(header::CONTENT_TYPE, FORM);
-    for c in cookies {
-        req = req.header(header::COOKIE, *c);
-    }
-    req.body(Body::from(urlencoded(form))).unwrap()
+    post_form("/oauth/login", form, cookies)
 }
 
 struct Res {
@@ -429,15 +445,242 @@ fn assert_failed(res: &Res, s: &Started, what: &str) {
     assert!(!res.body.contains(WRONG), "{what}");
 }
 
-/// The next step after a password (`501` until Task 11).
+/// The next step after a password, for a user without TOTP who has not
+/// consented to the key yet: the consent page, for the default redirect URI.
 fn assert_next_step(res: &Res, what: &str) {
+    assert_consent_page(res, what);
     assert_eq!(
-        res.status,
-        StatusCode::NOT_IMPLEMENTED,
-        "{what}: {}",
-        res.body
+        header_str(&res.headers, header::CONTENT_SECURITY_POLICY),
+        Some(csp_with("https://app.example.test").as_str()),
+        "{what}"
     );
+}
+
+/// The headers every page carries, and no redirect, no script.
+fn assert_page(res: &Res, what: &str) {
+    assert_eq!(res.status, StatusCode::OK, "{what}: {}", res.body);
+    assert!(res.headers.get(header::LOCATION).is_none(), "{what}");
+    let h = &res.headers;
+    assert_eq!(
+        header_str(h, header::CONTENT_TYPE),
+        Some("text/html; charset=utf-8"),
+        "{what}"
+    );
+    assert_eq!(
+        header_str(h, header::REFERRER_POLICY),
+        Some("no-referrer"),
+        "{what}"
+    );
+    assert_eq!(
+        header_str(h, header::X_CONTENT_TYPE_OPTIONS),
+        Some("nosniff"),
+        "{what}"
+    );
+    assert_eq!(
+        header_str(h, header::CACHE_CONTROL),
+        Some("no-store"),
+        "{what}"
+    );
+    let csp = header_str(h, header::CONTENT_SECURITY_POLICY).unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"), "{what}: {csp}");
+    assert!(!res.body.contains("<script"), "{what}");
+}
+
+/// The consent page: its form with both decisions, the request ID and a
+/// CSRF token; no TOTP form.
+fn assert_consent_page(res: &Res, what: &str) {
+    assert_page(res, what);
+    assert!(res.body.contains(CONSENT_FORM), "{what}: {}", res.body);
+    assert!(!res.body.contains(TOTP_FORM), "{what}");
+    assert!(res.body.contains(ALLOW_BUTTON), "{what}");
+    assert!(res.body.contains(DENY_BUTTON), "{what}");
+    assert!(!hidden(&res.body, "request_id").is_empty(), "{what}");
+    assert!(!hidden(&res.body, "csrf").is_empty(), "{what}");
+}
+
+/// The TOTP page, with the wrong-code message when `failed`; no consent
+/// form.
+fn assert_totp_page(res: &Res, failed: bool, what: &str) {
+    assert_page(res, what);
+    assert!(res.body.contains(TOTP_FORM), "{what}: {}", res.body);
+    assert!(!res.body.contains(CONSENT_FORM), "{what}");
+    assert!(res.body.contains("name=\"code\""), "{what}");
+    assert_eq!(res.body.contains(WRONG_CODE), failed, "{what}");
+    assert!(!hidden(&res.body, "request_id").is_empty(), "{what}");
+    assert!(!hidden(&res.body, "csrf").is_empty(), "{what}");
+}
+
+/// Turns TOTP on for `user` with a new throwaway secret, sealed the way
+/// `signxline user totp enable` seals it; returns the secret.
+async fn enable_totp(e: &Env, user: UserId) -> Vec<u8> {
+    let secret: [u8; 20] = random::bytes();
+    let owner = user.to_string();
+    let sealed = e.ring.seal_secret(SecretPurpose::Totp, &owner, &secret);
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.set_totp_secret(user, Some(&sealed)).await.unwrap());
+    tx.commit().await.unwrap();
+    secret.to_vec()
+}
+
+/// The RFC 6238 code of the step `offset` steps from the clock's.
+fn code_at(e: &Env, secret: &[u8], offset: i64) -> String {
+    let now = totp_step(e.clock.now());
+    let step = now.checked_add_signed(offset).unwrap();
+    format!("{:06}", totp_code(secret, step))
+}
+
+/// A six-digit code that is the code of none of the steps around the
+/// clock's.
+fn wrong_code(e: &Env, secret: &[u8]) -> String {
+    let near: Vec<String> = (-1..=1).map(|o| code_at(e, secret, o)).collect();
+    (0u32..)
+        .map(|n| format!("{n:06}"))
+        .find(|c| !near.contains(c))
+        .unwrap()
+}
+
+fn session_cookie(e: &Env, value: &str) -> String {
+    format!("{}={value}", session_name(e.dev_http))
+}
+
+fn post_form(path: &str, form: &[(&str, &str)], cookies: &[&str]) -> Request<Body> {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, OAUTH_HOST)
+        .header(header::CONTENT_TYPE, FORM);
+    for c in cookies {
+        req = req.header(header::COOKIE, *c);
+    }
+    req.body(Body::from(urlencoded(form))).unwrap()
+}
+
+/// A page of the flow after the password: the session cookie it belongs
+/// to, and the request ID and CSRF token it carries.
+struct Step {
+    session: String,
+    request_id: String,
+    csrf: String,
+    res: Res,
+}
+
+/// The page `res` of the session `session`.
+fn step_of(session: String, res: Res) -> Step {
+    Step {
+        session,
+        request_id: hidden(&res.body, "request_id"),
+        csrf: hidden(&res.body, "csrf"),
+        res,
+    }
+}
+
+/// Starts the request `p` and signs in as `email` with the right password:
+/// the page after the password, under the new session cookie.
+async fn password_step_as(e: &Env, p: &[(String, String)], email: &str) -> Step {
+    let s = start(e, p, &[]).await;
+    let res = login(e, &s, email, PASSWORD, &[]).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let session = cookie_value(&res, session_name(e.dev_http));
+    let step = step_of(session, res);
+    assert_eq!(step.request_id, s.request_id);
+    // The token is bound to the session cookie now, not the pre-login one.
+    assert_ne!(step.csrf, s.csrf);
+    step
+}
+
+async fn password_step(e: &Env, p: &[(String, String)]) -> Step {
+    password_step_as(e, p, EMAIL).await
+}
+
+/// Posts the TOTP form of `step` with `code`.
+async fn post_totp(e: &Env, step: &Step, code: &str) -> Res {
+    let cookie = session_cookie(e, &step.session);
+    let form = [
+        ("request_id", step.request_id.as_str()),
+        ("csrf", step.csrf.as_str()),
+        ("code", code),
+    ];
+    send(
+        &e.app,
+        post_form("/oauth/login/totp", &form, &[cookie.as_str()]),
+    )
+    .await
+}
+
+/// Posts the consent form of `step` with `decision`.
+async fn post_consent(e: &Env, step: &Step, decision: &str) -> Res {
+    let cookie = session_cookie(e, &step.session);
+    let form = [
+        ("request_id", step.request_id.as_str()),
+        ("csrf", step.csrf.as_str()),
+        ("decision", decision),
+    ];
+    send(
+        &e.app,
+        post_form("/oauth/consent", &form, &[cookie.as_str()]),
+    )
+    .await
+}
+
+/// The login session of the cookie value `session`, if it is live.
+async fn session_row(e: &Env, session: &str) -> Option<LoginSession> {
+    let mut tx = e.store.begin().await.unwrap();
+    let row = tx
+        .get_login_session(random::hash(session), e.clock.now())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    row
+}
+
+/// Whether the request `request_id` is pending, bound to `session`.
+async fn pending(e: &Env, request_id: &str, session: &str) -> bool {
+    let mut tx = e.store.begin().await.unwrap();
+    let found = tx
+        .get_auth_request(
+            random::hash(request_id),
+            random::hash(session),
+            e.clock.now(),
+        )
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    found.is_some()
+}
+
+/// The unused code `code` as stored, read by using it in a transaction
+/// that is rolled back, so that it stays unused.
+async fn stored_code(e: &Env, code: &str) -> Option<AuthCode> {
+    let mut tx = e.store.begin().await.unwrap();
+    let found = tx
+        .use_auth_code(random::hash(code), e.clock.now())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    match found {
+        CodeUse::Issued(stored) => Some(stored),
+        _ => None,
+    }
+}
+
+/// The code of a `303` to `REDIRECT` with `code` and `state=st-1`.
+fn code_from(res: &Res, what: &str) -> String {
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{what}: {}", res.body);
+    assert!(res.headers.get(header::SET_COOKIE).is_none(), "{what}");
     assert!(res.body.is_empty(), "{what}");
+    let loc = location(res);
+    let rest = loc
+        .strip_prefix(&format!("{REDIRECT}?code="))
+        .unwrap_or_else(|| panic!("{what}: {loc}"));
+    let (code, state) = rest
+        .split_once("&state=")
+        .unwrap_or_else(|| panic!("{what}: {loc}"));
+    assert_eq!(state, "st-1", "{what}");
+    // A random token: 43 characters of base64url.
+    assert_eq!(code.len(), 43, "{what}");
+    let b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    assert!(code.bytes().all(b64url), "{what}");
+    code.to_owned()
 }
 
 #[tokio::test]
@@ -1048,7 +1291,7 @@ async fn prompt_login_ignores_session() {
     let cookie = format!("{}={}", session_name(e.dev_http), session.expose());
     let cookies = [cookie.as_str()];
 
-    // A live session and no prompt: the next step (501 until Task 11).
+    // A live session and no prompt: the next step, the consent page.
     for (what, extra) in [
         ("no prompt", &[][..]),
         ("another prompt", &[("prompt", "consent")][..]),
@@ -1149,12 +1392,16 @@ async fn pages_headers() {
     );
 }
 
-/// The login page names the client's origin in `form-action`, as the POST
-/// can end in a redirect to the client. Task 11 adds the TOTP and consent
-/// pages to this test.
+/// The login, TOTP and consent pages name the client's origin in
+/// `form-action`, as their POST can end in a redirect to the client.
 #[tokio::test]
 async fn form_action_allows_client_origin() {
     let e = env().await;
+    // `EMAIL` without TOTP reaches the consent page, `OTHER_EMAIL` with
+    // TOTP the TOTP page.
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let totp_user = add_user(&e, OTHER_EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    enable_totp(&e, totp_user.id).await;
     let uris = [
         (
             "https://app.example.test:8443/oauth/cb?x=1",
@@ -1167,22 +1414,44 @@ async fn form_action_allows_client_origin() {
     let registered: Vec<&str> = uris.iter().map(|(uri, _)| *uri).collect();
     let key = add_key(&e, "Test app", &registered, true).await;
     for (uri, origin) in uris {
-        let s = start(&e, &with(params(key, &[]), "redirect_uri", uri), &[]).await;
+        let p = with(params(key, &[]), "redirect_uri", uri);
+        let s = start(&e, &p, &[]).await;
         assert_eq!(
             header_str(&s.page.headers, header::CONTENT_SECURITY_POLICY),
             Some(csp_with(origin).as_str()),
             "{uri}"
         );
+        let consent = password_step_as(&e, &p, EMAIL).await;
+        assert_consent_page(&consent.res, uri);
+        let totp = password_step_as(&e, &p, OTHER_EMAIL).await;
+        assert_totp_page(&totp.res, false, uri);
+        for (what, res) in [("consent", &consent.res), ("TOTP", &totp.res)] {
+            assert_eq!(
+                header_str(&res.headers, header::CONTENT_SECURITY_POLICY),
+                Some(csp_with(origin).as_str()),
+                "{what} {uri}"
+            );
+        }
     }
     // A registered URI whose origin a policy cannot name safely: 'self'
     // only, never the raw text.
     let odd = "https://app_example.test/cb";
     let key = add_key(&e, "Odd app", &[odd], true).await;
-    let s = start(&e, &with(params(key, &[]), "redirect_uri", odd), &[]).await;
+    let p = with(params(key, &[]), "redirect_uri", odd);
+    let s = start(&e, &p, &[]).await;
     assert_eq!(
         header_str(&s.page.headers, header::CONTENT_SECURITY_POLICY),
         Some(CSP_SELF)
     );
+    let consent = password_step_as(&e, &p, EMAIL).await;
+    let totp = password_step_as(&e, &p, OTHER_EMAIL).await;
+    for (what, res) in [("consent", &consent.res), ("TOTP", &totp.res)] {
+        assert_eq!(
+            header_str(&res.headers, header::CONTENT_SECURITY_POLICY),
+            Some(CSP_SELF),
+            "{what}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1294,6 +1563,10 @@ async fn new_routes_on_other_host_are_404() {
         ("GET", "/oauth/assets/pages.css"),
         ("POST", "/oauth/login"),
         ("GET", "/oauth/login"),
+        ("POST", "/oauth/login/totp"),
+        ("GET", "/oauth/login/totp"),
+        ("POST", "/oauth/consent"),
+        ("GET", "/oauth/consent"),
     ] {
         for host in [Some(REST_HOST), Some("other.example"), None] {
             let mut req = Request::builder()
@@ -1312,4 +1585,601 @@ async fn new_routes_on_other_host_are_404() {
             assert!(res.headers.get(header::ALLOW).is_none());
         }
     }
+}
+
+// ------------------------------------------ TOTP, consent and the code
+
+fn scopes(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The scopes `user` has consented to for `key`, if any.
+async fn consented(e: &Env, user: UserId, key: IntegrationKeyId) -> Option<BTreeSet<String>> {
+    let mut tx = e.store.begin().await.unwrap();
+    let consent = tx.get_consent(user, key).await.unwrap();
+    tx.rollback().await.unwrap();
+    consent.map(|c| c.scopes)
+}
+
+async fn delete_key(e: &Env, key: IntegrationKeyId) {
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_integration_key(key).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn totp_user_must_pass_totp() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    enable_totp(&e, user.id).await;
+
+    // After the password alone: the TOTP page.
+    let step = password_step(&e, &params(key, &[])).await;
+    assert_totp_page(&step.res, false, "after the password");
+    assert!(!session_row(&e, &step.session).await.unwrap().totp_passed);
+
+    // The consent form with this session and its own token: refused, for
+    // either decision, with no consent page and no redirect.
+    for decision in ["allow", "deny"] {
+        let res = post_consent(&e, &step, decision).await;
+        assert_error_page(&res, StatusCode::FORBIDDEN, decision);
+        assert!(!res.body.contains(CONSENT_FORM), "{decision}");
+    }
+    // A new authorization request with this session: the TOTP page again.
+    let cookie = session_cookie(&e, &step.session);
+    let res = send(&e.app, get_auth(&params(key, &[]), &[cookie.as_str()])).await;
+    assert_totp_page(&res, false, "a new request with the session");
+    assert!(set_cookies(&res).is_empty());
+
+    // No code: the request is still pending (issuing a code takes it), and
+    // no consent was stored.
+    assert!(pending(&e, &step.request_id, &step.session).await);
+    assert_eq!(consented(&e, user.id, key).await, None);
+}
+
+#[tokio::test]
+async fn totp_accepted_once() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, user.id).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    assert_totp_page(&step.res, false, "after the password");
+    assert_eq!(
+        header_str(&step.res.headers, header::CONTENT_SECURITY_POLICY),
+        Some(csp_with("https://app.example.test").as_str())
+    );
+    let old = session_row(&e, &step.session).await.unwrap();
+
+    let code = code_at(&e, &secret, 0);
+    let res = post_totp(&e, &step, &code).await;
+    assert_next_step(&res, "the right code");
+    // A new session cookie, and no other cookie.
+    let new = cookie_value(&res, session_name(e.dev_http));
+    assert_eq!(set_cookies(&res).len(), 1);
+    assert_ne!(new, step.session);
+    // The old session is gone. The new one has passed TOTP and ends when
+    // the old one would have.
+    assert!(session_row(&e, &step.session).await.is_none());
+    let row = session_row(&e, &new).await.unwrap();
+    assert_eq!(row.user_id, user.id);
+    assert!(row.totp_passed);
+    assert_eq!(row.totp_failures, 0);
+    assert_eq!(row.created_at, t0());
+    assert_eq!(row.expires_at, old.expires_at);
+    // The request moved to the new session.
+    assert!(pending(&e, &step.request_id, &new).await);
+    assert!(!pending(&e, &step.request_id, &step.session).await);
+
+    // The old session's form with the same code: nothing to accept.
+    let again = post_totp(&e, &step, &code).await;
+    assert_error_page(&again, StatusCode::BAD_REQUEST, "the old session again");
+    assert!(again.body.contains(EXPIRED));
+
+    // The new session goes on to the code.
+    let next = step_of(new, res);
+    assert_eq!(next.request_id, step.request_id);
+    assert_ne!(next.csrf, step.csrf);
+    let res = post_consent(&e, &next, "allow").await;
+    code_from(&res, "allow after the code");
+}
+
+#[tokio::test]
+async fn totp_replay_refused() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, user.id).await;
+    let code = code_at(&e, &secret, 0);
+
+    let first = password_step(&e, &params(key, &[])).await;
+    let res = post_totp(&e, &first, &code).await;
+    assert_next_step(&res, "the first use");
+
+    // A new flow of the same user, the same code in the same step: wrong.
+    let second = password_step(&e, &params(key, &[])).await;
+    assert_totp_page(&second.res, false, "the second flow");
+    let res = post_totp(&e, &second, &code).await;
+    assert_totp_page(&res, true, "the same code again");
+    assert!(set_cookies(&res).is_empty());
+    assert_eq!(hidden(&res.body, "request_id"), second.request_id);
+    assert_eq!(hidden(&res.body, "csrf"), second.csrf);
+    let row = session_row(&e, &second.session).await.unwrap();
+    assert!(!row.totp_passed);
+    assert_eq!(row.totp_failures, 1);
+    // The previous step's code, right but older than the step used: wrong.
+    let res = post_totp(&e, &second, &code_at(&e, &secret, -1)).await;
+    assert_totp_page(&res, true, "an earlier step");
+    // The next step's code is accepted.
+    let res = post_totp(&e, &second, &code_at(&e, &secret, 1)).await;
+    assert_next_step(&res, "the next step");
+}
+
+#[tokio::test]
+async fn totp_drift_accepted() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, user.id).await;
+    // The code of the previous 30 s step, then of the next one, each in a
+    // flow of its own (a step is accepted once).
+    for offset in [-1, 1] {
+        let step = password_step(&e, &params(key, &[])).await;
+        let res = post_totp(&e, &step, &code_at(&e, &secret, offset)).await;
+        assert_next_step(&res, &format!("offset {offset}"));
+    }
+    // Two steps ahead is outside the window: wrong.
+    let step = password_step(&e, &params(key, &[])).await;
+    let res = post_totp(&e, &step, &code_at(&e, &secret, 2)).await;
+    assert_totp_page(&res, true, "two steps ahead");
+}
+
+#[tokio::test]
+async fn five_wrong_totp_end_session() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, user.id).await;
+    let step = password_step(&e, &params(key, &[])).await;
+
+    // Four wrong ones: six digits of no step near the clock's, and values
+    // that are not six ASCII digits. Each is counted.
+    let wrong = wrong_code(&e, &secret);
+    let wrongs = [wrong.as_str(), "12345", "1234567", "12a456"];
+    for (n, code) in wrongs.into_iter().enumerate() {
+        let res = post_totp(&e, &step, code).await;
+        assert_totp_page(&res, true, code);
+        assert!(set_cookies(&res).is_empty(), "{code}");
+        let row = session_row(&e, &step.session).await.unwrap();
+        assert_eq!(row.totp_failures, u32::try_from(n).unwrap() + 1, "{code}");
+    }
+    // The fifth: the session and its cookie are deleted, and the page says
+    // to start again, with no form and no redirect.
+    let res = post_totp(&e, &step, &wrong).await;
+    assert_eq!(res.status, StatusCode::BAD_REQUEST, "{}", res.body);
+    assert!(res.body.contains(RESTART), "{}", res.body);
+    assert!(!res.body.contains("<form"));
+    assert!(res.headers.get(header::LOCATION).is_none());
+    assert_eq!(
+        set_cookies(&res),
+        ["signxline_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"]
+    );
+    assert!(session_row(&e, &step.session).await.is_none());
+
+    // A sixth, with the right code: the session is gone.
+    let res = post_totp(&e, &step, &code_at(&e, &secret, 0)).await;
+    assert_error_page(&res, StatusCode::BAD_REQUEST, "a sixth code");
+    assert!(res.body.contains(EXPIRED), "{}", res.body);
+    // No step was used up: the right code passes in a new flow.
+    let step = password_step(&e, &params(key, &[])).await;
+    let res = post_totp(&e, &step, &code_at(&e, &secret, 0)).await;
+    assert_next_step(&res, "a new flow");
+}
+
+#[tokio::test]
+async fn consent_page_lists_scopes() {
+    let e = env().await;
+    let name = r#"Acme <Sign> & "Co's""#;
+    let key = add_key(&e, name, &[REDIRECT], true).await;
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let p = with(params(key, &[]), "scope", "signature cors impersonation");
+    let step = password_step(&e, &p).await;
+    assert_next_step(&step.res, "the consent page");
+
+    let body = &step.res.body;
+    let shown = "<strong>Acme &lt;Sign&gt; &amp; &quot;Co&#39;s&quot;</strong>";
+    assert!(body.contains(shown), "{body}");
+    assert!(!body.contains(name));
+    // Each recognised scope of the request, and nothing else.
+    let listed = "<ul>\n<li>impersonation</li>\n<li>signature</li>\n</ul>";
+    assert!(body.contains(listed), "{body}");
+    assert_eq!(body.matches("<li>").count(), 2);
+    assert!(!body.contains("cors"));
+    assert_eq!(hidden(body, "request_id"), step.request_id);
+    assert_eq!(hidden(body, "csrf"), step.csrf);
+}
+
+#[tokio::test]
+async fn consent_deny_redirects_access_denied() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    let res = post_consent(&e, &step, "deny").await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        location(&res),
+        "https://app.example.test/cb?error=access_denied&state=st-1"
+    );
+    assert!(set_cookies(&res).is_empty());
+    assert!(res.body.is_empty());
+    // The request is spent and no consent is stored: the form gets nothing
+    // more.
+    assert!(!pending(&e, &step.request_id, &step.session).await);
+    assert_eq!(consented(&e, user.id, key).await, None);
+    for decision in ["allow", "deny"] {
+        let res = post_consent(&e, &step, decision).await;
+        assert_error_page(&res, StatusCode::BAD_REQUEST, decision);
+    }
+
+    // Without `state`, none is echoed.
+    let step = password_step(&e, &without(params(key, &[]), "state")).await;
+    let res = post_consent(&e, &step, "deny").await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    assert_eq!(
+        location(&res),
+        "https://app.example.test/cb?error=access_denied"
+    );
+
+    // Any other decision: an error page, and the request stays pending.
+    let step = password_step(&e, &params(key, &[])).await;
+    for decision in ["", "Allow", "DENY", "maybe"] {
+        let res = post_consent(&e, &step, decision).await;
+        assert_error_page(&res, StatusCode::BAD_REQUEST, decision);
+    }
+    assert!(pending(&e, &step.request_id, &step.session).await);
+}
+
+#[tokio::test]
+async fn consent_allow_widens() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    let res = post_consent(&e, &step, "allow").await;
+    code_from(&res, "allow");
+    assert_eq!(
+        consented(&e, user.id, key).await,
+        Some(scopes(&["signature"]))
+    );
+
+    // More scopes later, with the same session: the page again, and allow
+    // widens the consent.
+    let cookie = session_cookie(&e, &step.session);
+    let cookies = [cookie.as_str()];
+    let more = with(params(key, &[]), "scope", "impersonation signature");
+    let res = send(&e.app, get_auth(&more, &cookies)).await;
+    assert_next_step(&res, "more scopes");
+    assert!(res.body.contains("<li>impersonation</li>"));
+    let next = step_of(step.session.clone(), res);
+    assert_eq!(next.csrf, step.csrf);
+    let res = post_consent(&e, &next, "allow").await;
+    code_from(&res, "allow more");
+    assert_eq!(
+        consented(&e, user.id, key).await,
+        Some(scopes(&["impersonation", "signature"]))
+    );
+
+    // A request the consent covers: the code at once, with no page.
+    for scope in ["signature", "impersonation", "signature impersonation"] {
+        let p = with(params(key, &[]), "scope", scope);
+        let res = send(&e.app, get_auth(&p, &cookies)).await;
+        code_from(&res, scope);
+    }
+    // Consent is per key: another key asks again.
+    let other = add_key(&e, "Other app", &[REDIRECT], true).await;
+    let res = send(&e.app, get_auth(&params(other, &[]), &cookies)).await;
+    assert_next_step(&res, "another key");
+}
+
+#[tokio::test]
+async fn code_redirect_carries_state() {
+    let e = env().await;
+    // A public key, so with PKCE: the code keeps the challenge.
+    let key = add_key(&e, "Test app", &[REDIRECT], false).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    let res = post_consent(&e, &step, "allow").await;
+    assert_eq!(
+        header_str(&res.headers, header::CACHE_CONTROL),
+        Some("no-store")
+    );
+    let code = code_from(&res, "allow");
+    assert_ne!(code, step.request_id);
+    assert_ne!(code, step.session);
+    let stored = stored_code(&e, &code).await.expect("the code is stored");
+    assert_eq!(stored.integration_key_id, key);
+    assert_eq!(stored.user_id, user.id);
+    assert_eq!(stored.redirect_uri, REDIRECT);
+    assert_eq!(stored.scopes, scopes(&["signature"]));
+    assert_eq!(stored.code_challenge.as_deref(), Some(CHALLENGE));
+    assert_eq!(stored.expires_at, t0() + Duration::minutes(2));
+
+    // The request is spent: the same form again gets no code.
+    assert!(!pending(&e, &step.request_id, &step.session).await);
+    let again = post_consent(&e, &step, "allow").await;
+    assert_error_page(&again, StatusCode::BAD_REQUEST, "the form posted again");
+
+    // A registered URI with a query keeps it, `state` is percent-encoded,
+    // and each code has a refresh family of its own.
+    let with_query = "https://app.example.test/cb?tenant=a%20b";
+    let other = add_key(&e, "Other app", &[with_query], true).await;
+    let p = with(params(other, &[]), "redirect_uri", with_query);
+    let p = with(p, "state", "a b&c");
+    let step = password_step(&e, &p).await;
+    let res = post_consent(&e, &step, "allow").await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let loc = location(&res);
+    let prefix = "https://app.example.test/cb?tenant=a%20b&code=";
+    let rest = loc.strip_prefix(prefix).expect("the query is kept");
+    let (second, state) = rest.split_once("&state=").unwrap();
+    assert_eq!(state, "a%20b%26c");
+    let second = stored_code(&e, second).await.expect("the second code");
+    assert_eq!(second.redirect_uri, with_query);
+    assert_eq!(second.code_challenge.as_deref(), Some(CHALLENGE));
+    assert_ne!(second.refresh_family_id, stored.refresh_family_id);
+}
+
+#[tokio::test]
+async fn deleted_key_between_steps_refused() {
+    let e = env().await;
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let totp_user = add_user(&e, OTHER_EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, totp_user.id).await;
+
+    // Deleted between the consent page and its POST.
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    assert_next_step(&step.res, "the consent page");
+    delete_key(&e, key).await;
+    for decision in ["allow", "deny"] {
+        let res = post_consent(&e, &step, decision).await;
+        assert_error_page(&res, StatusCode::BAD_REQUEST, decision);
+    }
+
+    // Deleted between the TOTP page and its POST: the right code gets an
+    // error page, no redirect and no code.
+    let key = add_key(&e, "Second app", &[REDIRECT], true).await;
+    let step = password_step_as(&e, &params(key, &[]), OTHER_EMAIL).await;
+    assert_totp_page(&step.res, false, "the TOTP page");
+    delete_key(&e, key).await;
+    let res = post_totp(&e, &step, &code_at(&e, &secret, 0)).await;
+    assert_error_page(&res, StatusCode::BAD_REQUEST, "the TOTP step");
+    // A new request for the deleted key, with the live session: the
+    // unknown-client page.
+    let cookie = session_cookie(&e, &step.session);
+    let res = send(&e.app, get_auth(&params(key, &[]), &[cookie.as_str()])).await;
+    assert_error_page(&res, StatusCode::BAD_REQUEST, "a new request");
+}
+
+// ---------------------------- the checks of the TOTP and consent forms
+
+/// The CSRF cases of the form at `path`, posted with `a`'s session cookie
+/// and request ID and the extra `field`: no token, an empty one, a wrong
+/// one, `a`'s token twice, `b`'s token, and `a`'s token under `b`'s
+/// cookie. Each is refused with `403`.
+async fn assert_csrf_refused(e: &Env, path: &str, a: &Step, b: &Step, field: (&str, &str)) {
+    let cookie_a = session_cookie(e, &a.session);
+    let cookie_b = session_cookie(e, &b.session);
+    let (own, other) = (cookie_a.as_str(), cookie_b.as_str());
+    let (csrf_a, csrf_b) = (a.csrf.as_str(), b.csrf.as_str());
+    let wrong = "A".repeat(43);
+    let cases: [(&str, Vec<&str>, &str); 6] = [
+        ("no token", vec![], own),
+        ("an empty token", vec![""], own),
+        ("a wrong token", vec![wrong.as_str()], own),
+        ("the token twice", vec![csrf_a, csrf_a], own),
+        ("another session's token", vec![csrf_b], own),
+        ("the token under another cookie", vec![csrf_a], other),
+    ];
+    for (what, tokens, cookie) in cases {
+        let mut form = vec![("request_id", a.request_id.as_str())];
+        form.extend(tokens.into_iter().map(|t| ("csrf", t)));
+        form.push(field);
+        let res = send(&e.app, post_form(path, &form, &[cookie])).await;
+        assert_error_page(&res, StatusCode::FORBIDDEN, &format!("{path}: {what}"));
+    }
+    // A body that is not a form carries no token.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, OAUTH_HOST)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::COOKIE, cookie_a.as_str())
+        .body(Body::from(format!(r#"{{"csrf":"{}"}}"#, a.csrf)))
+        .unwrap();
+    let res = send(&e.app, req).await;
+    assert_error_page(&res, StatusCode::FORBIDDEN, &format!("{path}: JSON"));
+}
+
+/// Sets `user`'s status to disabled.
+async fn disable(e: &Env, user: &User) {
+    let disabled = User {
+        status: UserStatus::Disabled,
+        ..user.clone()
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_user(&disabled).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn totp_step_refuses_bad_csrf() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, user.id).await;
+    let a = password_step(&e, &params(key, &[])).await;
+    let b = password_step(&e, &params(key, &[])).await;
+    // With the right code each time: only the token is wrong.
+    let code = code_at(&e, &secret, 0);
+    let field = ("code", code.as_str());
+    assert_csrf_refused(&e, "/oauth/login/totp", &a, &b, field).await;
+
+    // Nothing changed: no failure counted, nothing passed, the request
+    // still bound to `a`, and the right token with the code goes on.
+    let row = session_row(&e, &a.session).await.unwrap();
+    assert_eq!(row.totp_failures, 0);
+    assert!(!row.totp_passed);
+    assert!(pending(&e, &a.request_id, &a.session).await);
+    let res = post_totp(&e, &a, &code).await;
+    assert_next_step(&res, "the right token");
+}
+
+#[tokio::test]
+async fn consent_refuses_bad_csrf() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let a = password_step(&e, &params(key, &[])).await;
+    let b = password_step(&e, &params(key, &[])).await;
+    assert_csrf_refused(&e, "/oauth/consent", &a, &b, ("decision", "allow")).await;
+    assert_csrf_refused(&e, "/oauth/consent", &a, &b, ("decision", "deny")).await;
+
+    // Nothing changed: no consent, the request still pending, and the right
+    // token goes on to the code.
+    assert_eq!(consented(&e, user.id, key).await, None);
+    assert!(pending(&e, &a.request_id, &a.session).await);
+    let res = post_consent(&e, &a, "allow").await;
+    code_from(&res, "the right token");
+}
+
+#[tokio::test]
+async fn steps_need_their_session_and_request() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let totp_user = add_user(&e, OTHER_EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, totp_user.id).await;
+    let consent_a = password_step(&e, &params(key, &[])).await;
+    let consent_b = password_step(&e, &params(key, &[])).await;
+    let totp_a = password_step_as(&e, &params(key, &[]), OTHER_EMAIL).await;
+    let totp_b = password_step_as(&e, &params(key, &[]), OTHER_EMAIL).await;
+    let code = code_at(&e, &secret, 0);
+
+    let cases = [
+        (
+            "/oauth/login/totp",
+            &totp_a,
+            &totp_b,
+            ("code", code.as_str()),
+        ),
+        (
+            "/oauth/consent",
+            &consent_a,
+            &consent_b,
+            ("decision", "allow"),
+        ),
+    ];
+    for (path, a, b, field) in cases {
+        let cookie = session_cookie(&e, &a.session);
+        let id_a = a.request_id.as_str();
+        let id_b = b.request_id.as_str();
+        let csrf = a.csrf.as_str();
+        for (what, form, cookies) in [
+            (
+                "no session cookie",
+                vec![("request_id", id_a), ("csrf", csrf), field],
+                vec![],
+            ),
+            (
+                "another session's request",
+                vec![("request_id", id_b), ("csrf", csrf), field],
+                vec![cookie.as_str()],
+            ),
+            (
+                "no request ID",
+                vec![("csrf", csrf), field],
+                vec![cookie.as_str()],
+            ),
+        ] {
+            let res = send(&e.app, post_form(path, &form, &cookies)).await;
+            let what = format!("{path}: {what}");
+            assert_error_page(&res, StatusCode::BAD_REQUEST, &what);
+            assert!(res.body.contains(EXPIRED), "{what}");
+        }
+        // Both requests stay pending, each bound to its own session.
+        assert!(pending(&e, &a.request_id, &a.session).await, "{path}");
+        assert!(pending(&e, &b.request_id, &b.session).await, "{path}");
+        assert!(!pending(&e, &b.request_id, &a.session).await, "{path}");
+    }
+    // No wrong code was counted.
+    for step in [&totp_a, &totp_b] {
+        let row = session_row(&e, &step.session).await.unwrap();
+        assert_eq!(row.totp_failures, 0);
+        assert!(!row.totp_passed);
+    }
+
+    // A session deleted in the store between the page and its POST: an
+    // error page, no code and no redirect.
+    let hash = random::hash(&consent_a.session);
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_login_session(hash).await.unwrap());
+    tx.commit().await.unwrap();
+    let res = post_consent(&e, &consent_a, "allow").await;
+    assert_error_page(&res, StatusCode::BAD_REQUEST, "a deleted session");
+    assert!(res.body.contains(EXPIRED));
+}
+
+#[tokio::test]
+async fn disabled_user_between_steps_refused() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let totp_user = add_user(&e, OTHER_EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let secret = enable_totp(&e, totp_user.id).await;
+    let consent = password_step(&e, &params(key, &[])).await;
+    let totp = password_step_as(&e, &params(key, &[]), OTHER_EMAIL).await;
+    disable(&e, &user).await;
+    disable(&e, &totp_user).await;
+
+    let code = code_at(&e, &secret, 0);
+    let answers = [
+        (
+            "consent",
+            &consent,
+            post_consent(&e, &consent, "allow").await,
+        ),
+        ("TOTP", &totp, post_totp(&e, &totp, &code).await),
+    ];
+    for (what, step, res) in answers {
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{what}: {}", res.body);
+        assert!(res.body.contains(EXPIRED), "{what}");
+        assert!(res.headers.get(header::LOCATION).is_none(), "{what}");
+        // The session row is deleted, and so is its cookie.
+        assert!(session_row(&e, &step.session).await.is_none(), "{what}");
+        assert_eq!(
+            set_cookies(&res),
+            ["signxline_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"],
+            "{what}"
+        );
+    }
+    assert_eq!(consented(&e, user.id, key).await, None);
+}
+
+#[tokio::test]
+async fn totp_step_refused_without_totp() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let step = password_step(&e, &params(key, &[])).await;
+    assert_next_step(&step.res, "the consent page");
+    let res = post_totp(&e, &step, "123456").await;
+    assert_error_page(&res, StatusCode::FORBIDDEN, "a user without TOTP");
+    // Nothing changed: nothing counted or passed, the request still pending.
+    let row = session_row(&e, &step.session).await.unwrap();
+    assert_eq!(row.totp_failures, 0);
+    assert!(!row.totp_passed);
+    assert!(pending(&e, &step.request_id, &step.session).await);
 }
