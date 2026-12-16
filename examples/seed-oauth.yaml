@@ -1,0 +1,54 @@
+# Development seed with an integration key (an OAuth client) and a consent:
+# `signxline --config examples/dev.yaml seed examples/seed-oauth.yaml`.
+# It repeats the account and user of `examples/seed.yaml`, so either file may
+# run first; running it again changes nothing. DEVELOPMENT ONLY: the
+# password below is public; never seed it into a database anyone else can
+# reach.
+#
+# The consent to `signature impersonation` is what the JWT grant needs
+# (D-0008). The JWT grant also needs an RSA public key on the integration
+# key. None is committed here: generate a throwaway pair yourself, keep the
+# private key out of the repository, and give signxline the public half only.
+#
+#   openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /tmp/dev-jwt.key
+#   openssl pkey -in /tmp/dev-jwt.key -pubout -out /tmp/dev-jwt.pub
+#
+# Then either add it after seeding, which prints its kid:
+#
+#   signxline --config examples/dev.yaml integration-key rsa add \
+#     --key 7c41e0a2-5d93-4b8f-a6e1-2f9d8c3b4a05 --pem /tmp/dev-jwt.pub
+#
+# or uncomment `rsa_keys` below in a local copy of this file and paste the
+# public key (the lines from BEGIN PUBLIC KEY to END PUBLIC KEY) under `pem`.
+# signxline refuses a private key. A seed never holds a client secret:
+# `integration-key secret add --key <id>` makes one and prints it once.
+accounts:
+  - id: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
+    name: Example Co
+users:
+  - id: 5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02
+    email: admin@example.test
+    name: Example Admin
+    password: change-me-now
+memberships:
+  - user: 5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02
+    account: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
+    default: true
+    role: admin
+integration_keys:
+  - id: 7c41e0a2-5d93-4b8f-a6e1-2f9d8c3b4a05
+    account: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
+    name: Example App
+    redirect_uris:
+      - http://localhost:8080/callback
+    scopes: [signature, impersonation]
+    # rsa_keys:
+    #   - kid: 3e8f1b6d-9a2c-4d7e-b5f0-1c4a7e9d2b06
+    #     pem: |
+    #       -----BEGIN PUBLIC KEY-----
+    #       (the base64 lines of your public key)
+    #       -----END PUBLIC KEY-----
+consents:
+  - user: 5d3c1a7e-8b2f-4e6d-a1c9-3f7b2e8d4a02
+    key: 7c41e0a2-5d93-4b8f-a6e1-2f9d8c3b4a05
+    scopes: [signature, impersonation]

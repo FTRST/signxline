@@ -4,10 +4,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use signxline_core::{AccountId, MasterKey};
+use signxline_core::{AccountId, IntegrationKeyId, MasterKey, UserId};
 use signxline_store::Role;
+use uuid::Uuid;
 
+use crate::App;
 use crate::ServeRole;
+use crate::admin;
 use crate::bootstrap::{Boot, bootstrap};
 use crate::config::load_config;
 
@@ -47,6 +50,16 @@ pub enum Command {
         #[command(subcommand)]
         command: KeysCommand,
     },
+    /// Manages integration keys (OAuth clients), their secrets and RSA keys.
+    IntegrationKey {
+        #[command(subcommand)]
+        command: IntegrationKeyCommand,
+    },
+    /// Records users' consent to integration keys.
+    Consent {
+        #[command(subcommand)]
+        command: ConsentCommand,
+    },
     /// Prints the version.
     Version,
 }
@@ -75,6 +88,107 @@ pub enum UserCommand {
         account: Option<AccountId>,
         #[arg(long, value_parser = parse_role, requires = "account")]
         role: Option<Role>,
+    },
+    /// Turns a user's second factor (TOTP) on or off.
+    Totp {
+        #[command(subcommand)]
+        command: TotpCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TotpCommand {
+    /// Enrols a new TOTP secret, prints its otpauth:// URI once and ends the
+    /// user's login sessions.
+    Enable {
+        #[arg(long)]
+        user: UserId,
+    },
+    /// Removes the user's TOTP secret and ends the user's login sessions.
+    Disable {
+        #[arg(long)]
+        user: UserId,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IntegrationKeyCommand {
+    /// Creates an integration key of an account; prints its ID (the
+    /// client_id).
+    Create {
+        #[arg(long)]
+        account: AccountId,
+        #[arg(long)]
+        name: String,
+        /// A redirect URI: https, or http on localhost, 127.0.0.1 or [::1];
+        /// no fragment. Repeat for more.
+        #[arg(long)]
+        redirect_uri: Vec<String>,
+        /// signature, impersonation or extended. Repeat for more. Without
+        /// it the key allows signature and impersonation.
+        #[arg(long)]
+        scope: Vec<String>,
+    },
+    /// Manages the key's client secrets.
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    /// Manages the key's RSA public keys for the JWT grant.
+    Rsa {
+        #[command(subcommand)]
+        command: RsaCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SecretCommand {
+    /// Makes a new client secret; prints its ID and the secret, once.
+    Add {
+        #[arg(long)]
+        key: IntegrationKeyId,
+    },
+    /// Removes a client secret.
+    Remove {
+        #[arg(long)]
+        key: IntegrationKeyId,
+        #[arg(long)]
+        secret: Uuid,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RsaCommand {
+    /// Adds an RSA public key from a PEM file; prints its kid.
+    Add {
+        #[arg(long)]
+        key: IntegrationKeyId,
+        /// A PEM file with the public key only ("BEGIN PUBLIC KEY" or
+        /// "BEGIN RSA PUBLIC KEY"), 2048 to 8192 bits.
+        #[arg(long)]
+        pem: PathBuf,
+    },
+    /// Removes an RSA public key.
+    Remove {
+        #[arg(long)]
+        key: IntegrationKeyId,
+        #[arg(long)]
+        kid: Uuid,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ConsentCommand {
+    /// Adds scopes to a user's consent for an integration key; it never
+    /// removes any.
+    Grant {
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        key: IntegrationKeyId,
+        /// One or more scopes the key allows.
+        #[arg(long, required = true, num_args = 1..)]
+        scope: Vec<String>,
     },
 }
 
@@ -230,6 +344,26 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 println!("{id}");
                 Ok(())
             }
+            Command::User {
+                command: UserCommand::Totp { command },
+            } => match command {
+                TotpCommand::Enable { user } => {
+                    let uri = crate::admin::enable_totp(&app, user)
+                        .await
+                        .map_err(Failure::other)?;
+                    println!("{}", uri.expose());
+                    Ok(())
+                }
+                TotpCommand::Disable { user } => crate::admin::disable_totp(&app, user)
+                    .await
+                    .map_err(Failure::other),
+            },
+            Command::IntegrationKey { command } => integration_key(&app, command).await,
+            Command::Consent {
+                command: ConsentCommand::Grant { user, key, scope },
+            } => crate::admin::grant_consent(&app, user, key, &scope)
+                .await
+                .map_err(Failure::other),
             Command::Keys {
                 command:
                     KeysCommand::Rotate {
@@ -252,6 +386,53 @@ fn run(cli: Cli) -> Result<(), Failure> {
             } => Ok(()),
         }
     })
+}
+
+/// Runs an `integration-key` command.
+async fn integration_key(app: &App, command: IntegrationKeyCommand) -> Result<(), Failure> {
+    match command {
+        IntegrationKeyCommand::Create {
+            account,
+            name,
+            redirect_uri,
+            scope,
+        } => {
+            let id = admin::create_integration_key(app, account, &name, &redirect_uri, &scope)
+                .await
+                .map_err(Failure::other)?;
+            println!("{id}");
+        }
+        IntegrationKeyCommand::Secret {
+            command: SecretCommand::Add { key },
+        } => {
+            let (id, secret) = admin::add_client_secret(app, key)
+                .await
+                .map_err(Failure::other)?;
+            println!("secret_id: {id}");
+            println!("secret: {}", secret.expose());
+        }
+        IntegrationKeyCommand::Secret {
+            command: SecretCommand::Remove { key, secret },
+        } => admin::remove_client_secret(app, key, secret)
+            .await
+            .map_err(Failure::other)?,
+        IntegrationKeyCommand::Rsa {
+            command: RsaCommand::Add { key, pem },
+        } => {
+            let text = std::fs::read_to_string(&pem)
+                .map_err(|e| Failure::other(format!("cannot read {}: {e}", pem.display())))?;
+            let kid = admin::add_rsa_key(app, key, &text)
+                .await
+                .map_err(Failure::other)?;
+            println!("{kid}");
+        }
+        IntegrationKeyCommand::Rsa {
+            command: RsaCommand::Remove { key, kid },
+        } => admin::remove_rsa_key(app, key, kid)
+            .await
+            .map_err(Failure::other)?,
+    }
+    Ok(())
 }
 
 /// The first line of standard input, without its line ending.

@@ -20,6 +20,18 @@ pub fn token() -> Secret {
     Secret(URL_SAFE_NO_PAD.encode(bytes))
 }
 
+/// `N` bytes from the operating system's generator
+/// (`aws_lc_rs::rand::fill`).
+///
+/// # Panics
+/// When the operating system's generator fails.
+pub fn bytes<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    aws_lc_rs::rand::fill(&mut bytes)
+        .expect("the operating system's random number generator failed");
+    bytes
+}
+
 /// SHA-256 of `s`'s UTF-8 bytes: the form in which a secret is stored.
 pub fn hash(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()

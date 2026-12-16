@@ -1308,6 +1308,14 @@ impl Tx for SqliteTx {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn delete_user_sessions(&mut self, user: UserId) -> Result<u64, StoreError> {
+        let done = sqlx::query("DELETE FROM login_session WHERE user_id = ?")
+            .bind(user.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
     async fn mark_totp_passed(&mut self, session: [u8; 32]) -> Result<Option<bool>, StoreError> {
         let done = sqlx::query(
             "UPDATE login_session SET totp_passed = 1 WHERE session_hash = ? AND totp_passed = 0",

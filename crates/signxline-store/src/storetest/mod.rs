@@ -92,6 +92,7 @@ const CASES: &[(&str, Case)] = cases![
     replay_during_first_rotation_leaves_no_live_token,
     login_session_expiry,
     login_session_delete,
+    delete_user_sessions_only_that_user,
     mark_totp_passed_once,
     totp_failures_count,
     delete_expired_oauth_keeps_live_rows,
@@ -2074,6 +2075,37 @@ async fn login_session_delete(store: Arc<dyn Store>) {
         tx.get_login_session(kept.session_hash, t).await.unwrap(),
         Some(kept.clone())
     );
+    tx.commit().await.unwrap();
+}
+
+async fn delete_user_sessions_only_that_user(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let other = user("other-sessions@example.com");
+    put_user(&store, &other).await;
+    let t = now();
+    let (a, b, expired, kept) = (
+        login_session(u.id, plus(t, 3600)),
+        login_session(u.id, plus(t, 3600)),
+        login_session(u.id, plus(t, -1)),
+        login_session(other.id, plus(t, 3600)),
+    );
+    let mut tx = store.begin().await.unwrap();
+    for s in [&a, &b, &expired, &kept] {
+        tx.insert_login_session(s).await.unwrap();
+    }
+    assert_eq!(tx.delete_user_sessions(u.id).await.unwrap(), 3);
+    for s in [&a, &b] {
+        assert_eq!(tx.get_login_session(s.session_hash, t).await.unwrap(), None);
+    }
+    assert!(
+        !tx.delete_login_session(expired.session_hash).await.unwrap(),
+        "the expired session must be deleted too"
+    );
+    assert_eq!(
+        tx.get_login_session(kept.session_hash, t).await.unwrap(),
+        Some(kept.clone())
+    );
+    assert_eq!(tx.delete_user_sessions(u.id).await.unwrap(), 0);
     tx.commit().await.unwrap();
 }
 

@@ -343,6 +343,9 @@ pub trait Tx: Send {
     ) -> Result<Option<LoginSession>, StoreError>;
     /// Deletes the session. False if there was none.
     async fn delete_login_session(&mut self, session: [u8; 32]) -> Result<bool, StoreError>;
+    /// Deletes every login session of the user, expired or not, in one
+    /// statement. Returns how many were deleted.
+    async fn delete_user_sessions(&mut self, user: UserId) -> Result<u64, StoreError>;
     /// Records that the session passed the TOTP step, in one conditional
     /// statement. `Some(true)` only the first time, `Some(false)` if it had
     /// passed already, `None` if there is no such session, so that a session
