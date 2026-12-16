@@ -8,7 +8,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -18,14 +18,14 @@ use crate::error::OAuthError;
 use crate::host::require_oauth_host;
 use crate::state::OAuthState;
 use crate::{
-    authorize, code_grant, consent, jwt_grant, login, pages, refresh_grant, totp_step, userinfo,
+    authorize, code_grant, consent, jwt_grant, login, logout, pages, refresh_grant, totp_step,
+    userinfo,
 };
 
 /// The OAuth addresses: `/oauth/token`, `/oauth/auth`, `/oauth/login`,
 /// `/oauth/login/totp`, `/oauth/consent`, the login pages' stylesheet
 /// `/oauth/assets/pages.css`, `/oauth/userinfo`, `/logout` and
-/// `/oauth/logout`. Plan 1.2's later tasks add their handlers to [`inner`]
-/// and their paths here.
+/// `/oauth/logout`.
 pub const PATHS: [&str; 9] = [
     "/oauth/token",
     "/oauth/auth",
@@ -66,17 +66,12 @@ fn inner(state: Arc<OAuthState>) -> Router {
         .route(pages::STYLESHEET_PATH, get(pages::stylesheet))
         // With a bearer token (spec §7.4, §9).
         .route("/oauth/userinfo", get(userinfo::userinfo))
-        // Task 13 replaces these with logout (spec §7.5).
-        .route("/logout", get(not_yet))
-        .route("/oauth/logout", get(not_yet))
+        // Logout, one handler on both addresses (spec §7.5, D-0127).
+        .route("/logout", get(logout::logout))
+        .route("/oauth/logout", get(logout::logout))
         // `layer`, not `route_layer`: a `405` on an OAuth host is no-store too.
         .layer(middleware::from_fn(no_store))
         .with_state(state)
-}
-
-/// Not built yet: `501` with an empty body, so that nothing half works.
-async fn not_yet() -> StatusCode {
-    StatusCode::NOT_IMPLEMENTED
 }
 
 async fn no_store(req: Request, next: Next) -> Response {

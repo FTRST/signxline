@@ -1,5 +1,6 @@
 //! The authorization endpoint, the pending request, password login, the
-//! TOTP step, consent and the code (Plan 1.2 Tasks 10 and 11; spec §7.3).
+//! TOTP step, consent and the code (Plan 1.2 Tasks 10 and 11; spec §7.3),
+//! and logout (Task 13; spec §7.5).
 //! The store is a throwaway SQLite file, and every key, user, password,
 //! TOTP secret and cookie is made by the test.
 
@@ -2166,6 +2167,306 @@ async fn disabled_user_between_steps_refused() {
         );
     }
     assert_eq!(consented(&e, user.id, key).await, None);
+}
+
+// ------------------------------------------------------------------ logout
+
+/// The heading of the signed-out page.
+const SIGNED_OUT: &str = "<h1>Signed out</h1>";
+
+/// `GET path`, with the query `p` when it is not empty, and `cookies`.
+fn get_logout(path: &str, p: &[(&str, &str)], cookies: &[&str]) -> Request<Body> {
+    let uri = if p.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", urlencoded(p))
+    };
+    let mut req = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header(header::HOST, OAUTH_HOST);
+    for c in cookies {
+        req = req.header(header::COOKIE, *c);
+    }
+    req.body(Body::empty()).unwrap()
+}
+
+/// The `Set-Cookie` that deletes the session cookie.
+fn session_deleted(dev_http: bool) -> String {
+    let attrs = if dev_http {
+        "; Path=/; HttpOnly; SameSite=Lax"
+    } else {
+        "; Path=/; Secure; HttpOnly; SameSite=Lax"
+    };
+    format!("{}=; Max-Age=0{attrs}", session_name(dev_http))
+}
+
+/// The signed-out page: `200`, the headers of every page under the policy
+/// that names no client, no redirect, and the session cookie deleted.
+fn assert_signed_out(e: &Env, res: &Res, what: &str) {
+    assert_page(res, what);
+    assert_eq!(
+        header_str(&res.headers, header::CONTENT_SECURITY_POLICY),
+        Some(CSP_SELF),
+        "{what}"
+    );
+    assert!(res.body.contains(SIGNED_OUT), "{what}: {}", res.body);
+    assert!(!res.body.contains("<form"), "{what}");
+    assert_eq!(set_cookies(res), [session_deleted(e.dev_http)], "{what}");
+}
+
+/// A logout redirect to `expected`: `302`, no body, no-store, and the
+/// session cookie deleted.
+fn assert_logout_redirect(e: &Env, res: &Res, expected: &str, what: &str) {
+    assert_eq!(res.status, StatusCode::FOUND, "{what}: {}", res.body);
+    assert_eq!(location(res), expected, "{what}");
+    assert!(res.body.is_empty(), "{what}");
+    assert_eq!(
+        header_str(&res.headers, header::CACHE_CONTROL),
+        Some("no-store"),
+        "{what}"
+    );
+    assert_eq!(set_cookies(res), [session_deleted(e.dev_http)], "{what}");
+}
+
+#[tokio::test]
+async fn logout_deletes_session() {
+    for dev_http in [true, false] {
+        let e = env_with(dev_http).await;
+        let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+        let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+        let session = live_session(&e, user.id).await;
+        let other = live_session(&e, user.id).await;
+        let cookie = session_cookie(&e, session.expose());
+        let cookies = [cookie.as_str()];
+
+        // Signed in: the next step, with no login form.
+        let res = send(&e.app, get_auth(&params(key, &[]), &cookies)).await;
+        assert_consent_page(&res, "before logout");
+
+        let res = send(&e.app, get_logout("/logout", &[], &cookies)).await;
+        assert_signed_out(&e, &res, "logout");
+        // The session row is gone; another session of the user is not.
+        assert!(session_row(&e, session.expose()).await.is_none());
+        assert!(session_row(&e, other.expose()).await.is_some());
+        // The next authorization request with the old cookie is back at the
+        // sign-in form.
+        let s = start(&e, &params(key, &[]), &cookies).await;
+        assert!(s.page.body.contains("action=\"/oauth/login\""));
+
+        // Without a cookie, or with an unknown one: the same page, and the
+        // cookie is deleted all the same.
+        let unknown = session_cookie(&e, random::token().expose());
+        for (what, cookies) in [("no cookie", vec![]), ("unknown", vec![unknown.as_str()])] {
+            let res = send(&e.app, get_logout("/logout", &[], &cookies)).await;
+            assert_signed_out(&e, &res, what);
+        }
+        assert!(session_row(&e, other.expose()).await.is_some());
+    }
+}
+
+#[tokio::test]
+async fn logout_redirects_only_to_registered_uri() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let other_uri = "https://other.example.test/cb";
+    let other = add_key(&e, "Other app", &[other_uri], true).await;
+    let key_id = key.to_string();
+    let other_id = other.to_string();
+    let unknown_id = IntegrationKeyId::new().to_string();
+    let (k, o, u) = (key_id.as_str(), other_id.as_str(), unknown_id.as_str());
+    let mode = ("response_mode", "logout_redirect");
+    let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "an unregistered URI",
+            vec![
+                ("client_id", k),
+                ("redirect_uri", "https://evil.example/cb"),
+                mode,
+            ],
+        ),
+        (
+            "a near miss",
+            vec![
+                ("client_id", k),
+                ("redirect_uri", "https://app.example.test/cb/"),
+                mode,
+            ],
+        ),
+        (
+            "another key's URI",
+            vec![("client_id", k), ("redirect_uri", other_uri), mode],
+        ),
+        (
+            "this key's URI under the other key",
+            vec![("client_id", o), ("redirect_uri", REDIRECT), mode],
+        ),
+        ("no client_id", vec![("redirect_uri", REDIRECT), mode]),
+        (
+            "an unknown client_id",
+            vec![("client_id", u), ("redirect_uri", REDIRECT), mode],
+        ),
+        (
+            "a client_id that is no key ID",
+            vec![
+                ("client_id", "not-a-guid"),
+                ("redirect_uri", REDIRECT),
+                mode,
+            ],
+        ),
+        ("no redirect_uri", vec![("client_id", k), mode]),
+        (
+            "client_id twice",
+            vec![
+                ("client_id", k),
+                ("client_id", k),
+                ("redirect_uri", REDIRECT),
+                mode,
+            ],
+        ),
+        (
+            "redirect_uri twice",
+            vec![
+                ("client_id", k),
+                ("redirect_uri", REDIRECT),
+                ("redirect_uri", REDIRECT),
+                mode,
+            ],
+        ),
+        (
+            "response_mode twice",
+            vec![("client_id", k), ("redirect_uri", REDIRECT), mode, mode],
+        ),
+        (
+            "another response_mode",
+            vec![
+                ("client_id", k),
+                ("redirect_uri", REDIRECT),
+                ("response_mode", "LOGOUT_REDIRECT"),
+            ],
+        ),
+    ];
+    for (what, p) in cases {
+        let res = send(&e.app, get_logout("/logout", &p, &[])).await;
+        assert_signed_out(&e, &res, what);
+        // Nothing of the request is shown.
+        assert!(!res.body.contains("example"), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn logout_redirect_adds_logout_request() {
+    let e = env().await;
+    let with_query = "https://app.example.test/cb?tenant=a%20b";
+    let key = add_key(&e, "Test app", &[REDIRECT, with_query], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let session = live_session(&e, user.id).await;
+    let cookie = session_cookie(&e, session.expose());
+    let key_id = key.to_string();
+    let mode = ("response_mode", "logout_redirect");
+
+    // With the session cookie: the session ends and the browser goes back.
+    let p = [
+        ("client_id", key_id.as_str()),
+        ("redirect_uri", REDIRECT),
+        mode,
+    ];
+    let res = send(&e.app, get_logout("/logout", &p, &[cookie.as_str()])).await;
+    assert_logout_redirect(
+        &e,
+        &res,
+        "https://app.example.test/cb?error=logout_request",
+        "a URI without a query",
+    );
+    assert!(session_row(&e, session.expose()).await.is_none());
+
+    // A URI with a query keeps it and gets `&`; `response_type` and
+    // `scope` are ignored.
+    let p = [
+        ("response_type", "code"),
+        ("scope", "signature"),
+        ("client_id", key_id.as_str()),
+        ("redirect_uri", with_query),
+        mode,
+    ];
+    let res = send(&e.app, get_logout("/logout", &p, &[])).await;
+    assert_logout_redirect(
+        &e,
+        &res,
+        "https://app.example.test/cb?tenant=a%20b&error=logout_request",
+        "a URI with a query",
+    );
+}
+
+#[tokio::test]
+async fn logout_without_response_mode_shows_page() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let key_id = key.to_string();
+    let base = [("client_id", key_id.as_str()), ("redirect_uri", REDIRECT)];
+    for (what, mode) in [("no response_mode", None), ("an empty one", Some(""))] {
+        let mut p = base.to_vec();
+        if let Some(mode) = mode {
+            p.push(("response_mode", mode));
+        }
+        let res = send(&e.app, get_logout("/logout", &p, &[])).await;
+        assert_signed_out(&e, &res, what);
+    }
+    // With `response_type` and `scope` too: the page.
+    let mut p = base.to_vec();
+    p.extend([("response_type", "code"), ("scope", "signature")]);
+    let res = send(&e.app, get_logout("/logout", &p, &[])).await;
+    assert_signed_out(&e, &res, "response_type and scope");
+}
+
+#[tokio::test]
+async fn logout_on_both_paths() {
+    let e = env().await;
+    let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+    let user = add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
+    let key_id = key.to_string();
+    let redirect = [
+        ("client_id", key_id.as_str()),
+        ("redirect_uri", REDIRECT),
+        ("response_mode", "logout_redirect"),
+    ];
+    let mut answers = Vec::new();
+    for path in ["/logout", "/oauth/logout"] {
+        // The page, ending a session.
+        let session = live_session(&e, user.id).await;
+        let cookie = session_cookie(&e, session.expose());
+        let page = send(&e.app, get_logout(path, &[], &[cookie.as_str()])).await;
+        assert_signed_out(&e, &page, path);
+        assert!(session_row(&e, session.expose()).await.is_none(), "{path}");
+
+        // The redirect, ending a session.
+        let session = live_session(&e, user.id).await;
+        let cookie = session_cookie(&e, session.expose());
+        let res = send(&e.app, get_logout(path, &redirect, &[cookie.as_str()])).await;
+        assert_logout_redirect(
+            &e,
+            &res,
+            "https://app.example.test/cb?error=logout_request",
+            path,
+        );
+        assert!(session_row(&e, session.expose()).await.is_none(), "{path}");
+        answers.push((page.body, page.headers, res.headers));
+    }
+    // The same answers on both.
+    assert_eq!(answers[0], answers[1]);
+
+    // Off the OAuth host: 404 on both.
+    for path in ["/logout", "/oauth/logout"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, REST_HOST)
+            .body(Body::empty())
+            .unwrap();
+        let res = send(&e.app, req).await;
+        assert_eq!(res.status, StatusCode::NOT_FOUND, "{path}");
+        assert!(res.body.is_empty(), "{path}");
+    }
 }
 
 #[tokio::test]

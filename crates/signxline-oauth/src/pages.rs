@@ -149,6 +149,14 @@ pub(crate) fn server_error(what: &str, error: &dyn std::error::Error) -> PageErr
     PageError::ServerError
 }
 
+/// `200` with the plain "signed out" page of logout (spec §7.5): no form,
+/// so the policy allows `form-action 'self'` only.
+pub(crate) fn signed_out() -> Response {
+    let main = "<h1>Signed out</h1>\n\
+                <p>You have signed out of signxline. You can close this window.</p>\n";
+    html(StatusCode::OK, document("Signed out", main), None)
+}
+
 /// The login form of one pending request. Holds the request ID and the CSRF
 /// token, so it has no `Debug`.
 pub(crate) struct LoginPage<'a> {

@@ -293,10 +293,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                 }
                 crate::telemetry::init_tracing(&app.config.log);
+                let mut handlers: std::collections::HashMap<
+                    &'static str,
+                    std::sync::Arc<dyn crate::worker::JobHandler>,
+                > = std::collections::HashMap::new();
+                handlers.insert(
+                    crate::worker::CLEANUP_KIND,
+                    std::sync::Arc::new(crate::worker::CleanupHandler),
+                );
                 crate::server::serve(
                     std::sync::Arc::new(app),
                     role,
-                    std::collections::HashMap::new(),
+                    handlers,
                     tokio_util::sync::CancellationToken::new(),
                 )
                 .await

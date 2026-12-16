@@ -1,12 +1,15 @@
 //! The worker pool: claims jobs of the kinds it has handlers for, runs them
-//! with a lease it renews, and records how each ended.
+//! with a lease it renews, and records how each ended. A pool with the
+//! handler for [`CLEANUP_KIND`] also enqueues that job once an hour.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_store::{Job, StoreError};
+use signxline_core::JobId;
+use signxline_store::{Job, NewJob, Store, StoreError};
+use time::{OffsetDateTime, Time, UtcOffset};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -17,6 +20,13 @@ const POLL: Duration = Duration::from_millis(500);
 const LEASE: Duration = Duration::from_secs(60);
 const HEARTBEAT: Duration = Duration::from_secs(20);
 const GRACE: Duration = Duration::from_secs(30);
+
+/// The job kind of the hourly clean-up of expired OAuth rows.
+pub const CLEANUP_KIND: &str = "oauth.cleanup";
+
+/// How long after the start of each full UTC hour the pool enqueues the
+/// clean-up of the hour after it.
+const CLEANUP_DELAY: Duration = Duration::from_secs(60);
 
 /// Runs one kind of job. Jobs run at least once, so handlers must be
 /// idempotent.
@@ -59,6 +69,11 @@ impl WorkerPool {
     /// abandoned; their leases run out and another worker claims them.
     pub async fn run(self, shutdown: CancellationToken) {
         let kinds: Vec<&str> = self.handlers.keys().copied().collect();
+        // Beside the loop, stopped by the same `shutdown`.
+        let scheduler = self
+            .handlers
+            .contains_key(CLEANUP_KIND)
+            .then(|| tokio::spawn(schedule_cleanup(self.app.store.clone(), shutdown.clone())));
         let mut running = JoinSet::new();
         loop {
             while running.try_join_next().is_some() {}
@@ -103,6 +118,93 @@ impl WorkerPool {
                 "jobs still running after 30 s; abandoning them"
             );
             running.abort_all();
+        }
+        if let Some(scheduler) = scheduler {
+            // It returns once `shutdown` is cancelled.
+            let _ = scheduler.await;
+        }
+    }
+}
+
+/// Runs [`signxline_oauth::cleanup::run`]: deletes the OAuth rows that have
+/// expired. A store error is retried.
+pub struct CleanupHandler;
+
+#[async_trait]
+impl JobHandler for CleanupHandler {
+    async fn run(&self, app: &App, _job: &Job) -> Result<(), JobError> {
+        let deleted = signxline_oauth::cleanup::run(&*app.store, OffsetDateTime::now_utc())
+            .await
+            .map_err(|e| JobError::Retry(e.to_string()))?;
+        tracing::info!(deleted, "expired OAuth rows deleted");
+        Ok(())
+    }
+}
+
+/// The start of the next full UTC hour after `now`: at 14:00:00 exactly,
+/// 15:00:00. `None` past the end of the calendar.
+pub fn next_cleanup_hour(now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let utc = now.to_offset(UtcOffset::UTC);
+    let hour = Time::from_hms(utc.hour(), 0, 0).ok()?;
+    utc.replace_time(hour).checked_add(time::Duration::hours(1))
+}
+
+/// The clean-up job's dedupe key for the run at `hour`:
+/// `oauth.cleanup:<hour as RFC 3339 UTC>`, as `oauth.cleanup:2026-12-16T15:00:00Z`.
+fn cleanup_dedupe_key(hour: OffsetDateTime) -> String {
+    format!(
+        "{CLEANUP_KIND}:{:04}-{:02}-{:02}T{:02}:00:00Z",
+        hour.year(),
+        u8::from(hour.month()),
+        hour.day(),
+        hour.hour()
+    )
+}
+
+/// Enqueues the clean-up for the start of the next full UTC hour after
+/// `now`, with an empty-object payload and the default attempts. Its dedupe
+/// key names that hour, so that every worker may enqueue it: while one job
+/// of that hour is queued or running, a second call returns that job's ID
+/// and enqueues nothing.
+pub async fn enqueue_cleanup(store: &dyn Store, now: OffsetDateTime) -> Result<JobId, StoreError> {
+    let hour = next_cleanup_hour(now)
+        .ok_or_else(|| StoreError::Db("the next clean-up hour is out of range".into()))?;
+    let mut tx = store.begin().await?;
+    let id = tx
+        .enqueue_job(NewJob {
+            kind: CLEANUP_KIND.to_owned(),
+            payload: serde_json::json!({}),
+            run_at: Some(hour),
+            dedupe_key: Some(cleanup_dedupe_key(hour)),
+            ..NewJob::default()
+        })
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Enqueues the clean-up at once, then a minute after the start of each
+/// full UTC hour, until `shutdown` is cancelled. An error is logged and
+/// never stops the pool. Both the enqueue and the wait race `shutdown`, so
+/// the task ends promptly once it is cancelled, also while an enqueue
+/// hangs (its transaction is dropped, which rolls it back unless it had
+/// committed already; either is harmless).
+async fn schedule_cleanup(store: Arc<dyn Store>, shutdown: CancellationToken) {
+    loop {
+        let now = OffsetDateTime::now_utc();
+        let enqueued = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = enqueue_cleanup(&*store, now) => r,
+        };
+        if let Err(e) = enqueued {
+            tracing::warn!(error = %e, "enqueueing the OAuth clean-up failed");
+        }
+        let wait = next_cleanup_hour(now)
+            .and_then(|hour| Duration::try_from(hour - now).ok())
+            .map_or(Duration::from_secs(3600), |d| d + CLEANUP_DELAY);
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }

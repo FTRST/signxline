@@ -226,8 +226,27 @@ async fn token_response_no_store() {
             );
             assert!(body.is_empty(), "{path}");
         } else {
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
-            assert!(body.is_empty(), "{path}");
+            // Built in Task 13: logout without a cookie or a query gets the
+            // signed-out page, and the session cookie is deleted.
+            assert!(path.ends_with("/logout"), "{path}");
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(headers.get(header::LOCATION).is_none(), "{path}");
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).map(|v| v.as_bytes()),
+                Some(&b"text/html; charset=utf-8"[..]),
+                "{path}"
+            );
+            assert!(!body.is_empty(), "{path}");
+            let cookies: Vec<&[u8]> = headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.as_bytes())
+                .collect();
+            assert_eq!(
+                cookies,
+                [&b"signxline_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"[..]],
+                "{path}"
+            );
         }
         assert_no_store(&headers, path);
     }
