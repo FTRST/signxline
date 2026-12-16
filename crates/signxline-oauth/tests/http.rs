@@ -243,8 +243,8 @@ async fn unknown_grant_type_unsupported() {
         // The JWT bearer grant is offered since Task 8 (tests/jwt_grant.rs);
         // another URN grant, still unsupported, keeps a value with colons.
         "urn:ietf:params:oauth:grant-type:saml2-bearer",
-        "authorization_code",
-        "refresh_token",
+        // The authorization code and refresh grants are offered since
+        // Task 12 (tests/code_grant.rs).
         "no-such-grant",
     ] {
         let body = format!("grant_type={}&scope=signature", grant.replace(':', "%3A"));

@@ -5,13 +5,16 @@
 //! bearer grant with its scope checks, `/oauth/userinfo`, and the
 //! authorization endpoint with its pending requests, login cookies, CSRF
 //! tokens, password login, TOTP step, consent, authorization codes and
-//! pages. It depends on `signxline-core` and `signxline-store`, never on
-//! `apps/signxline` or `signxline-pdf`.
+//! pages, and the token endpoint's client authentication with the
+//! authorization code and refresh grants. It depends on `signxline-core` and
+//! `signxline-store`, never on `apps/signxline` or `signxline-pdf`.
 
 mod authorize;
 pub mod bearer;
+mod client_auth;
 pub mod clock;
 mod code;
+pub mod code_grant;
 mod consent;
 mod csrf;
 pub mod error;
@@ -21,6 +24,7 @@ mod login;
 mod pages;
 pub mod password;
 pub mod random;
+pub mod refresh_grant;
 pub mod routes;
 pub mod rsa;
 pub mod scopes;

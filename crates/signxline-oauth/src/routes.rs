@@ -8,15 +8,18 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 
+use crate::authorize::{Param, param};
 use crate::error::OAuthError;
 use crate::host::require_oauth_host;
 use crate::state::OAuthState;
-use crate::{authorize, consent, jwt_grant, login, pages, totp_step, userinfo};
+use crate::{
+    authorize, code_grant, consent, jwt_grant, login, pages, refresh_grant, totp_step, userinfo,
+};
 
 /// The OAuth addresses: `/oauth/token`, `/oauth/auth`, `/oauth/login`,
 /// `/oauth/login/totp`, `/oauth/consent`, the login pages' stylesheet
@@ -85,10 +88,14 @@ async fn no_store(req: Request, next: Next) -> Response {
 }
 
 /// `POST /oauth/token`. The body must be `application/x-www-form-urlencoded`
-/// and name `grant_type` exactly once. The JWT bearer grant (RFC 7523) is
-/// offered; it needs `assertion` exactly once.
+/// and name `grant_type` exactly once. Offered: the JWT bearer grant
+/// (RFC 7523), which needs `assertion` exactly once and reads no client
+/// authentication; the authorization code grant and the refresh grant
+/// (RFC 6749 §4.1.3, §6), which authenticate the client first from the
+/// `Authorization` header and the body (spec §7.2).
 async fn token(
     State(state): State<Arc<OAuthState>>,
+    headers: HeaderMap,
     form: Result<Form<Vec<(String, String)>>, FormRejection>,
 ) -> Result<Response, OAuthError> {
     let Form(params) = form.map_err(|_| OAuthError::InvalidRequest)?;
@@ -98,18 +105,31 @@ async fn token(
             let assertion = single(&params, "assertion").ok_or(OAuthError::InvalidRequest)?;
             jwt_grant::grant(&state, assertion).await
         }
-        // Task 12 replaces these two arms with the code and refresh grants.
-        "authorization_code" => Err(OAuthError::UnsupportedGrantType),
-        "refresh_token" => Err(OAuthError::UnsupportedGrantType),
+        code_grant::GRANT_TYPE => code_grant::grant(&state, &headers, &params).await,
+        refresh_grant::GRANT_TYPE => refresh_grant::grant(&state, &headers, &params).await,
         // client_credentials, password and every other value (D-0121).
         _ => Err(OAuthError::UnsupportedGrantType),
+    }
+}
+
+/// The value of an optional parameter: `None` when it is not sent or sent
+/// once empty (RFC 6749 §3.1 treats an empty value as omitted), and
+/// `invalid_request` when it is sent more than once.
+pub(crate) fn optional<'a>(
+    params: &'a [(String, String)],
+    name: &str,
+) -> Result<Option<&'a str>, OAuthError> {
+    match param(params, name) {
+        Param::Absent => Ok(None),
+        Param::One(value) => Ok(Some(value)),
+        Param::Repeated => Err(OAuthError::InvalidRequest),
     }
 }
 
 /// The value of `name` when the parameters hold it exactly once and not
 /// empty: RFC 6749 §3.1 treats an empty value as omitted and refuses a
 /// parameter sent twice.
-fn single<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn single<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
     let mut found = params.iter().filter(|(key, _)| key == name);
     let (_, value) = found.next()?;
     if found.next().is_some() || value.is_empty() {
