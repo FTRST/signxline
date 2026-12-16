@@ -15,16 +15,18 @@ use axum::routing::{get, post};
 
 use crate::error::OAuthError;
 use crate::host::require_oauth_host;
-use crate::jwt_grant;
 use crate::state::OAuthState;
-use crate::userinfo;
+use crate::{authorize, jwt_grant, login, pages, userinfo};
 
-/// The OAuth addresses: `/oauth/token`, `/oauth/auth`, `/oauth/userinfo`,
-/// `/logout` and `/oauth/logout`. Plan 1.2's later tasks add their
-/// handlers to [`inner`] and their paths here.
-pub const PATHS: [&str; 5] = [
+/// The OAuth addresses: `/oauth/token`, `/oauth/auth`, `/oauth/login`,
+/// the login pages' stylesheet `/oauth/assets/pages.css`,
+/// `/oauth/userinfo`, `/logout` and `/oauth/logout`. Plan 1.2's later tasks
+/// add their handlers to [`inner`] and their paths here.
+pub const PATHS: [&str; 7] = [
     "/oauth/token",
     "/oauth/auth",
+    "/oauth/login",
+    pages::STYLESHEET_PATH,
     "/oauth/userinfo",
     "/logout",
     "/oauth/logout",
@@ -49,8 +51,10 @@ pub fn router(state: Arc<OAuthState>) -> Router {
 fn inner(state: Arc<OAuthState>) -> Router {
     Router::new()
         .route("/oauth/token", post(token))
-        // Task 10 replaces this with the authorization request.
-        .route("/oauth/auth", get(not_yet))
+        // The authorization request and the password step (spec §7.3).
+        .route("/oauth/auth", get(authorize::authorize))
+        .route("/oauth/login", post(login::login))
+        .route(pages::STYLESHEET_PATH, get(pages::stylesheet))
         // With a bearer token (spec §7.4, §9).
         .route("/oauth/userinfo", get(userinfo::userinfo))
         // Task 13 replaces these with logout (spec §7.5).

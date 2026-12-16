@@ -2,20 +2,26 @@
 //! values, integration keys' RSA public keys, the token signing keys and
 //! access tokens, the bearer check with its account guard, and the axum
 //! router for the OAuth addresses with its host routing, errors, the JWT
-//! bearer grant with its scope checks, and `/oauth/userinfo`. It depends on
-//! `signxline-core` and `signxline-store`, never on `apps/signxline` or
-//! `signxline-pdf`.
+//! bearer grant with its scope checks, `/oauth/userinfo`, and the
+//! authorization endpoint with its pending requests, login cookies, CSRF
+//! tokens, password login and pages. It depends on `signxline-core` and
+//! `signxline-store`, never on `apps/signxline` or `signxline-pdf`.
 
+mod authorize;
 pub mod bearer;
 pub mod clock;
+mod csrf;
 pub mod error;
 pub mod host;
 pub mod jwt_grant;
+mod login;
+mod pages;
 pub mod password;
 pub mod random;
 pub mod routes;
 pub mod rsa;
 pub mod scopes;
+mod session;
 pub mod signing;
 pub mod state;
 pub mod token;

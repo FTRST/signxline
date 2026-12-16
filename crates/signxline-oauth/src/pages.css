@@ -1,0 +1,127 @@
+/* The signxline sign-in pages. Hand-written; no external assets. */
+
+:root {
+  color-scheme: light dark;
+  --ink: #1d232b;
+  --muted: #5a6573;
+  --paper: #f3f5f8;
+  --card: #ffffff;
+  --line: #cdd4dd;
+  --accent: #23529e;
+  --accent-ink: #ffffff;
+  --alert: #9d2a1f;
+  --alert-paper: #fbeceb;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #e6e9ee;
+    --muted: #a3acb8;
+    --paper: #14181d;
+    --card: #1d232b;
+    --line: #3a4350;
+    --accent: #6f9ae0;
+    --accent-ink: #0e1217;
+    --alert: #f0a39a;
+    --alert-paper: #3a1f1c;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.card {
+  width: 100%;
+  max-width: 24rem;
+  margin: 1.5rem;
+  padding: 2rem 1.75rem;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+h1 {
+  margin: 0 0 0.25rem;
+  font-size: 1.4rem;
+  font-weight: 600;
+}
+
+.lead {
+  margin: 0 0 1.25rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.lead strong {
+  color: var(--ink);
+}
+
+.alert {
+  margin: 0 0 1rem;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.375rem;
+  background: var(--alert-paper);
+  color: var(--alert);
+}
+
+form {
+  display: flex;
+  flex-direction: column;
+}
+
+label {
+  margin: 0.5rem 0 0.25rem;
+  font-weight: 500;
+}
+
+input[type="email"],
+input[type="password"] {
+  width: 100%;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--card);
+  color: var(--ink);
+  font: inherit;
+}
+
+input:focus,
+button:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+button {
+  margin-top: 1.25rem;
+  padding: 0.6rem 1rem;
+  border: 0;
+  border-radius: 0.375rem;
+  background: var(--accent);
+  color: var(--accent-ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+p {
+  overflow-wrap: anywhere;
+}

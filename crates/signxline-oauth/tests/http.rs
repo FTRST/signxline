@@ -164,7 +164,9 @@ async fn oauth_host_with_port_and_case_matches() {
     let e = env().await;
     for host in ["Auth.Example:8443", "AUTH.EXAMPLE", "auth.example:80"] {
         let (status, _, _) = send(&e.app, request("GET", "/oauth/auth", Some(host))).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{host}");
+        // Served (Task 10): a request without parameters gets the 400
+        // error page.
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{host}");
     }
     // A longer name that starts with the OAuth host is another host.
     for host in ["auth.example.other", "xauth.example", "auth.example:x"] {
@@ -186,7 +188,8 @@ async fn oauth_http2_authority_used() {
     };
     let served = h2("https://Auth.Example:8443/oauth/auth", "other.example");
     let (status, _, _) = send(&e.app, served).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    // Served (Task 10): no parameters, so the 400 error page.
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let refused = h2("https://other.example/oauth/auth", OAUTH_HOST);
     let (status, _, body) = send(&e.app, refused).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -201,7 +204,18 @@ async fn token_response_no_store() {
     assert_no_store(&headers, "an error");
     for (method, path) in &ROUTES[1..] {
         let (status, headers, body) = send(&e.app, request(method, path, Some(OAUTH_HOST))).await;
-        if *path == "/oauth/userinfo" {
+        if *path == "/oauth/auth" {
+            // Built in Task 10: without parameters, the 400 error page,
+            // never a redirect.
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            assert!(headers.get(header::LOCATION).is_none(), "{path}");
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).map(|v| v.as_bytes()),
+                Some(&b"text/html; charset=utf-8"[..]),
+                "{path}"
+            );
+            assert!(!body.is_empty(), "{path}");
+        } else if *path == "/oauth/userinfo" {
             // Built in Task 9: without a bearer token, 401 with a plain
             // challenge (RFC 6750 §3.1).
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -210,10 +224,11 @@ async fn token_response_no_store() {
                 Some(&b"Bearer"[..]),
                 "{path}"
             );
+            assert!(body.is_empty(), "{path}");
         } else {
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
+            assert!(body.is_empty(), "{path}");
         }
-        assert!(body.is_empty(), "{path}");
         assert_no_store(&headers, path);
     }
 }
