@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use crate::limits::RetryAfter;
+
 /// Where the stylesheet is served.
 pub const STYLESHEET_PATH: &str = "/oauth/assets/pages.css";
 
@@ -82,6 +84,8 @@ pub(crate) enum PageError {
     /// Too many wrong TOTP codes: the login session has been deleted and
     /// the sign-in must start again. `400`, no form.
     TooManyCodes,
+    /// Over a rate limit (spec §8.3): `429` with `Retry-After`, no form.
+    TooManyAttempts(RetryAfter),
     /// The server could not complete the step: `500`.
     ServerError,
 }
@@ -93,6 +97,7 @@ impl PageError {
                 StatusCode::BAD_REQUEST
             }
             PageError::Forbidden => StatusCode::FORBIDDEN,
+            PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -103,6 +108,7 @@ impl PageError {
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
+            PageError::TooManyAttempts(_) => "Too many attempts",
             PageError::ServerError => "Something went wrong",
         }
     }
@@ -123,6 +129,10 @@ impl PageError {
                 "This sign-in has ended after too many wrong codes. \
                  Start again from the application."
             }
+            PageError::TooManyAttempts(_) => {
+                "There have been too many attempts to sign in. \
+                 Wait a minute, then try again."
+            }
             PageError::ServerError => "The server could not finish this step. Try again later.",
         }
     }
@@ -135,7 +145,12 @@ impl IntoResponse for PageError {
             escape(self.title()),
             escape(self.message())
         );
-        html(self.status(), document(self.title(), &main), None)
+        let mut res = html(self.status(), document(self.title(), &main), None);
+        if let PageError::TooManyAttempts(RetryAfter(secs)) = self {
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        res
     }
 }
 

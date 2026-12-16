@@ -64,7 +64,7 @@ pub(crate) async fn grant(
     headers: &HeaderMap,
     params: &[(String, String)],
 ) -> Result<Response, OAuthError> {
-    let client = client_auth::authenticate(&*state.store, headers, params).await?;
+    let client = client_auth::authenticate(state, headers, params).await?;
     let code = single(params, "code").ok_or(OAuthError::InvalidRequest)?;
     let redirect_uri = single(params, "redirect_uri").ok_or(OAuthError::InvalidRequest)?;
     let verifier = optional(params, "code_verifier")?;

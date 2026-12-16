@@ -12,7 +12,8 @@
 //! request holds: secrets travel in the header only.
 //!
 //! Every refusal is `invalid_client` (`401` with `WWW-Authenticate`, which
-//! [`OAuthError`] adds); a store error is `server_error`. No log line, error
+//! [`OAuthError`] adds), except one over a rate limit (`429`); a store error
+//! is `server_error`. No log line, error
 //! or `Debug` text holds a header, a secret or a submitted ID: no type here
 //! that holds one derives `Debug`.
 
@@ -26,8 +27,9 @@ use uuid::Uuid;
 
 use crate::code_grant::server_error;
 use crate::error::OAuthError;
-use crate::random;
 use crate::routes::optional;
+use crate::state::OAuthState;
+use crate::{limits, random};
 
 /// The scheme of HTTP Basic (RFC 7617), compared without case.
 const BASIC: &str = "Basic";
@@ -62,9 +64,15 @@ struct BasicCredentials {
 /// 4. the key and its secret hashes, in one transaction; no key:
 ///    `invalid_client`;
 /// 5. a key with a secret needs Basic and a secret that matches one of its
-///    hashes; a key without one must not send Basic. Else `invalid_client`.
+///    hashes; a key without one must not send Basic. Else `invalid_client`;
+/// 6. the rate limits of the key and of its account (spec §8.3), only once
+///    the client has authenticated, since a `client_id` is public and must
+///    not let anyone drain a key's or an account's bucket: over a limit,
+///    `429`. A public key has no secret, so its own bucket, and not its
+///    account's, is charged once it is named without Basic. Guessing a secret is limited by the client address
+///    only, at the token endpoint.
 pub(crate) async fn authenticate(
-    store: &dyn Store,
+    state: &OAuthState,
     headers: &HeaderMap,
     params: &[(String, String)],
 ) -> Result<Client, OAuthError> {
@@ -87,7 +95,7 @@ pub(crate) async fn authenticate(
         (None, None) => return Err(OAuthError::InvalidClient),
     };
 
-    let (key, secrets) = read_client(store, id)
+    let (key, secrets) = read_client(&*state.store, id)
         .await
         .map_err(|e| server_error("store", &e))?;
     let key = key.ok_or(OAuthError::InvalidClient)?;
@@ -97,6 +105,9 @@ pub(crate) async fn authenticate(
         if basic.is_some() {
             return Err(OAuthError::InvalidClient);
         }
+        // It has no secret to prove: its own bucket is charged once it is
+        // named, never its account's.
+        limits::check_public_key(state, &key)?;
         return Ok(Client { key, public: true });
     }
     let Some(basic) = basic else {
@@ -105,6 +116,8 @@ pub(crate) async fn authenticate(
     if !secret_matches(basic.secret.expose(), &secrets) {
         return Err(OAuthError::InvalidClient);
     }
+    // Authenticated: only now is the key's or its account's bucket charged.
+    limits::check_token_key(state, &key)?;
     Ok(Client { key, public: false })
 }
 

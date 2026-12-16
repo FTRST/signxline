@@ -10,6 +10,7 @@ use signxline_core::KeyRing;
 use signxline_store::Store;
 
 use crate::clock::Clock;
+use crate::limits::Limiter;
 use crate::scopes::ScopeLog;
 use crate::signing::TokenKeys;
 
@@ -24,7 +25,11 @@ pub struct HostsConfig {
     pub rest: Vec<String>,
 }
 
-/// `limits`: requests per minute (spec §8.3; enforced from Task 15).
+/// `limits`: requests per minute, per process (spec §8.3, D-0128), enforced
+/// by [`crate::limits`]. `login_per_minute` limits sign-in per email address
+/// and per client address, and the TOTP step per user; `token_per_minute`
+/// limits the token endpoint per integration key, per account and per
+/// client address. `0` refuses every request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LimitsConfig {
@@ -57,6 +62,9 @@ pub struct OAuthState {
     /// One state serves the whole process; start with
     /// `ScopeLog::default()`.
     pub scope_log: ScopeLog,
+    /// The rate limits' buckets (spec §8.3, D-0128). One state serves the
+    /// whole process; start with `Limiter::default()`.
+    pub limiter: Limiter,
 }
 
 impl OAuthState {

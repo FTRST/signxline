@@ -3,8 +3,10 @@
 //!
 //! The order of the checks matters. The session cookie and the form's CSRF
 //! token come first, then the live session, its active user, the pending
-//! request bound to it and its integration key ([`posted`]). The user must
-//! have TOTP; a session that has passed it already goes straight on.
+//! request bound to it and its integration key ([`posted`]). Then the
+//! user's rate limit (spec §8.3): over it, `429` with `Retry-After`, and no
+//! code is checked or counted. The user must have TOTP; a session that has
+//! passed it already goes straight on.
 //!
 //! A code is RFC 6238 with one step of drift either way
 //! ([`totp_matching_step`]). Accepting it is one transaction: the step is
@@ -33,6 +35,7 @@ use signxline_store::{LoginSession, Store, StoreError};
 
 use crate::authorize::{Param, Posted, continue_request, param, posted, refused};
 use crate::csrf;
+use crate::limits::Kind;
 use crate::pages::{PageError, TotpPage, server_error};
 use crate::random;
 use crate::session::{CookieKind, set_cookies_first};
@@ -58,6 +61,16 @@ pub(crate) async fn totp_step(
         Ok(checked) => checked,
         Err(refusal) => return refusal.respond(state.dev_http),
     };
+    // The user's rate limit (spec §8.3), before any code is checked or a
+    // wrong one counted.
+    let user = flow.session.user_id;
+    let per_minute = state.limits.login_per_minute;
+    let limited = state
+        .limiter
+        .check(Kind::TotpUser, &user.to_string(), per_minute, now);
+    if let Err(wait) = limited {
+        return refused(PageError::TooManyAttempts(wait), "rate limit").into_response();
+    }
     let Some(sealed) = flow.totp.as_ref() else {
         return refused(PageError::Forbidden, "no TOTP").into_response();
     };
@@ -65,7 +78,6 @@ pub(crate) async fn totp_step(
         return continue_request(&state, &request_id, &session).await;
     }
 
-    let user = flow.session.user_id;
     let step = match param(&params, "code") {
         Param::One(code) => {
             let owner = user.to_string();

@@ -2,16 +2,18 @@
 //! `no-store`, and the token endpoint's shell (D-0121). The store is a
 //! throwaway SQLite file and the master key is made by the test.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, Version, header};
 use axum::response::IntoResponse;
 use signxline_core::{KeyRing, MasterKey};
 use signxline_oauth::{
-    Clock, FixedClock, HostsConfig, LimitsConfig, OAuthError, OAuthState, ScopeLog, TokenKeys,
-    router,
+    Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthError, OAuthState, ScopeLog,
+    TokenKeys, router,
 };
 use signxline_store::Store;
 use signxline_store::sqlite::SqliteStore;
@@ -61,10 +63,13 @@ async fn env() -> Env {
         limits: LimitsConfig::default(),
         dev_http: true,
         scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
     };
+    // Every request comes from one client address.
+    let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     Env {
         _dir: dir,
-        app: router(Arc::new(state)),
+        app: router(Arc::new(state)).layer(MockConnectInfo(peer)),
     }
 }
 

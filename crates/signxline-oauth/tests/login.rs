@@ -5,10 +5,12 @@
 //! TOTP secret and cookie is made by the test.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::json;
 use signxline_core::totp::{totp_code, totp_step};
@@ -18,7 +20,7 @@ use signxline_core::{
 use signxline_oauth::password::hash_password;
 use signxline_oauth::random;
 use signxline_oauth::{
-    Clock, FixedClock, HostsConfig, LimitsConfig, OAuthState, ScopeLog, TokenKeys, router,
+    Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthState, ScopeLog, TokenKeys, router,
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
@@ -88,9 +90,15 @@ async fn env() -> Env {
 }
 
 /// The router on a migrated SQLite store in a temporary directory, a fresh
-/// master key, a clock fixed at `t0()`, one OAuth and one REST host, and
-/// one account for the integration keys.
+/// master key, a clock fixed at `t0()`, one OAuth and one REST host, one
+/// account for the integration keys, and the default rate limits.
 async fn env_with(dev_http: bool) -> Env {
+    env_limits(dev_http, LimitsConfig::default()).await
+}
+
+/// [`env_with`] with the rate limits `limits`. Every request comes from
+/// one client address.
+async fn env_limits(dev_http: bool, limits: LimitsConfig) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -124,15 +132,17 @@ async fn env_with(dev_http: bool) -> Env {
             oauth: vec![OAUTH_HOST.to_owned()],
             rest: vec![REST_HOST.to_owned()],
         },
-        limits: LimitsConfig::default(),
+        limits,
         dev_http,
         scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
     };
+    let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     Env {
         _dir: dir,
         store,
         clock: fixed,
-        app: router(Arc::new(state)),
+        app: router(Arc::new(state)).layer(MockConnectInfo(peer)),
         account,
         dev_http,
         ring,
@@ -1122,7 +1132,13 @@ async fn inactive_user_fails_same_answer() {
 
 #[tokio::test]
 async fn csrf_refused() {
-    let e = env().await;
+    // Twelve logins from one address, more than the default limit of ten a
+    // minute: this test checks the CSRF token, tests/limits.rs the limit.
+    let limits = LimitsConfig {
+        login_per_minute: 20,
+        ..LimitsConfig::default()
+    };
+    let e = env_limits(true, limits).await;
     let key = add_key(&e, "Test app", &[REDIRECT], true).await;
     add_user(&e, EMAIL, Some(PASSWORD), UserStatus::Active).await;
     let a = start(&e, &params(key, &[]), &[]).await;

@@ -1,14 +1,16 @@
 //! The OAuth routes. Every one sits behind [`require_oauth_host`], and
 //! every answer of theirs carries `Cache-Control: no-store` and
-//! `Pragma: no-cache` (RFC 6749 §5.1).
+//! `Pragma: no-cache` (RFC 6749 §5.1). The token and login handlers read
+//! the client's address from `ConnectInfo<SocketAddr>` for their rate
+//! limits: the server must be run with it (`serve` does).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Request, State};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::extract::{ConnectInfo, Form, FromRequest, Request, State};
+use axum::http::{HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -16,6 +18,7 @@ use axum::routing::{get, post};
 use crate::authorize::{Param, param};
 use crate::error::OAuthError;
 use crate::host::require_oauth_host;
+use crate::limits::{Kind, peer_key};
 use crate::state::OAuthState;
 use crate::{
     authorize, code_grant, consent, jwt_grant, login, logout, pages, refresh_grant, totp_step,
@@ -88,11 +91,23 @@ async fn no_store(req: Request, next: Next) -> Response {
 /// authentication; the authorization code grant and the refresh grant
 /// (RFC 6749 §4.1.3, §6), which authenticate the client first from the
 /// `Authorization` header and the body (spec §7.2).
+///
+/// The client address's rate limit comes first, before the body is read
+/// (spec §8.3); the grants take from the integration key's and its
+/// account's once the key is found. Over a limit: `429` with
+/// `Retry-After`. A request without the connection's address fails as axum
+/// makes it fail (`500`), never unlimited.
 async fn token(
     State(state): State<Arc<OAuthState>>,
-    headers: HeaderMap,
-    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
 ) -> Result<Response, OAuthError> {
+    let (ip, per_minute) = (peer_key(peer), state.limits.token_per_minute);
+    state
+        .limiter
+        .check(Kind::TokenIp, &ip, per_minute, state.clock.now())?;
+    let headers = request.headers().clone();
+    let form: Result<Form<Vec<(String, String)>>, _> = Form::from_request(request, &()).await;
     let Form(params) = form.map_err(|_| OAuthError::InvalidRequest)?;
     let grant_type = single(&params, "grant_type").ok_or(OAuthError::InvalidRequest)?;
     match grant_type {

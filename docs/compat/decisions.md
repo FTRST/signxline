@@ -354,11 +354,21 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   and `/platform/auth/reference/user-info` mention hourly limits on
   `/oauth/userinfo` per user and per integration key, without numbers on
   those pages; sub-project 1 does not adopt them. Spec §8.3.
-- **Decision:** Token buckets live in each process: sign-in by user and by
+- **Decision:** Token buckets live in each process: sign-in by email address and by
   client address, TOTP by user, the token address by integration key, by
   its account and by client address. The client address is the
-  connection's peer. Over the limit is `429` with `Retry-After` on the
-  token address and a "try again later" page on the sign-in pages.
+  connection's peer; an IPv6 peer counts by its /64 prefix, the block one
+  client usually holds. The token address takes from the integration
+  key's and its account's buckets only once the client is authenticated
+  (its secret matched, or its assertion's signature verified), since a
+  client ID is public: failed attempts count against the client address
+  only. A public key has no secret, so its own bucket is charged when it
+  is named, and its account's is not.
+  Over the limit is `429` with `Retry-After` on the
+  token address and a "try again later" page on the sign-in pages. The
+  token address's body is the usual OAuth error with
+  `temporarily_unavailable`, the nearest registered code (RFC 6749
+  §4.1.2.1); RFC 6749 names none for its token endpoint.
 - **Rationale:** No shared store is needed in sub-project 1. Several API
   processes multiply the limit by their number, which the operations guide
   says.

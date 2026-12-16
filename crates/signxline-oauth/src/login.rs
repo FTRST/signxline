@@ -1,9 +1,13 @@
 //! `POST /oauth/login` (spec §7.3): the password step of the authorization
 //! code flow.
 //!
-//! The order of the checks matters. The pre-login cookie and the form's
-//! CSRF token come first, and nothing else of the form is read until they
-//! match. Then the pending request must be bound to that cookie and live.
+//! The order of the checks matters. The rate limit of the client's address
+//! comes first, before the body is read (spec §8.3). The pre-login cookie
+//! and the form's CSRF token come next, and nothing else of the form is
+//! read until they match. Then the pending request must be bound to that
+//! cookie and live. Then the rate limit of the email address, lower-case,
+//! for every attempt alike. Over either limit: `429` with `Retry-After` and
+//! a page that repeats nothing of the form.
 //! Then the credentials: a wrong email, a wrong password, a user without a
 //! password and a user who is not active all get the same page with the
 //! same message, after one argon2 check each (a dummy one when there is no
@@ -18,11 +22,10 @@
 //! No log line holds a cookie, a token, a password, an email or a request
 //! ID.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, State};
-use axum::http::HeaderMap;
+use axum::extract::{ConnectInfo, Form, FromRequest, Request, State};
 use axum::response::Response;
 use signxline_core::Secret;
 use signxline_store::{
@@ -32,6 +35,7 @@ use time::OffsetDateTime;
 
 use crate::authorize::{Param, continue_request, param};
 use crate::csrf;
+use crate::limits::{Kind, RetryAfter, email_bucket, peer_key};
 use crate::pages::{LoginPage, PageError, server_error};
 use crate::password::{dummy_verify, verify_password};
 use crate::random;
@@ -49,16 +53,26 @@ pub const MAX_PASSWORD_LEN: usize = 1024;
 /// `password`, each exactly once.
 pub(crate) async fn login(
     State(state): State<Arc<OAuthState>>,
-    headers: HeaderMap,
-    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
 ) -> Result<Response, PageError> {
     let dev_http = state.dev_http;
+    let per_minute = state.limits.login_per_minute;
+
+    // The client address's rate limit, before the body is read.
+    let now = state.clock.now();
+    state
+        .limiter
+        .check(Kind::LoginIp, &peer_key(peer), per_minute, now)
+        .map_err(limited)?;
+    let headers = request.headers().clone();
 
     // The cookie and the CSRF token, before anything else of the form.
     let Some(pre) = CookieKind::PreLogin.read(&headers, dev_http) else {
         return Err(refused(PageError::Forbidden, "no pre-login cookie"));
     };
     // A body that is not a form carries no token either.
+    let form: Result<Form<Vec<(String, String)>>, _> = Form::from_request(request, &()).await;
     let Ok(Form(params)) = form else {
         return Err(refused(PageError::Forbidden, "no CSRF token"));
     };
@@ -73,7 +87,6 @@ pub(crate) async fn login(
     let Param::One(request_id) = param(&params, "request_id") else {
         return Err(refused(PageError::Expired, "no pending request"));
     };
-    let now = state.clock.now();
     let id_hash = random::hash(request_id);
     let pre_hash = random::hash(pre.expose());
     let (request, key) = read_request(&*state.store, id_hash, pre_hash, now)
@@ -86,6 +99,16 @@ pub(crate) async fn login(
         Param::One(email) => Some(email),
         _ => None,
     };
+    // The email address's rate limit, before any user is looked up or any
+    // password checked. Every attempt counts, whether a user has the
+    // address or not, so that a `429` tells nothing of who exists. An
+    // address too long to be looked up is never checked: it takes nothing.
+    if let Some(email) = email.filter(|e| e.len() <= MAX_EMAIL_LEN) {
+        state
+            .limiter
+            .check(Kind::LoginEmail, &email_bucket(email), per_minute, now)
+            .map_err(limited)?;
+    }
     let password = match param(&params, "password") {
         Param::One(password) => Some(password),
         _ => None,
@@ -145,6 +168,11 @@ pub(crate) async fn login(
 fn refused(error: PageError, reason: &'static str) -> PageError {
     tracing::info!(reason, "sign-in refused");
     error
+}
+
+/// A refusal over a rate limit, logged by its kind only.
+fn limited(wait: RetryAfter) -> PageError {
+    refused(PageError::TooManyAttempts(wait), "rate limit")
 }
 
 /// The user whose email and password these are, if the user is active.

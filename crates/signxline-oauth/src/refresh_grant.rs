@@ -56,7 +56,7 @@ pub(crate) async fn grant(
     headers: &HeaderMap,
     params: &[(String, String)],
 ) -> Result<Response, OAuthError> {
-    let client = client_auth::authenticate(&*state.store, headers, params).await?;
+    let client = client_auth::authenticate(state, headers, params).await?;
     let token = single(params, "refresh_token").ok_or(OAuthError::InvalidRequest)?;
     let requested = match optional(params, "scope")? {
         Some(scope) => Some(
