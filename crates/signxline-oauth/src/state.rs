@@ -1,0 +1,65 @@
+//! The OAuth router's state, and the configuration sections it reads
+//! (spec §6). The sections live here because this crate never depends on
+//! `apps/signxline`; the app's `Config` holds them.
+
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use signxline_core::KeyRing;
+use signxline_store::Store;
+
+use crate::clock::Clock;
+use crate::signing::TokenKeys;
+
+/// `hosts`: the OAuth and REST host names, without scheme, port or path.
+/// `load_config` stores them lower-case; `serve` checks them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostsConfig {
+    /// The hosts `/oauth/*` and `/logout` answer on (D-0120).
+    pub oauth: Vec<String>,
+    /// The REST hosts; Plan 1.3 routes `/restapi/*` by them.
+    pub rest: Vec<String>,
+}
+
+/// `limits`: requests per minute (spec §8.3; enforced from Task 15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub login_per_minute: u32,
+    pub token_per_minute: u32,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        LimitsConfig {
+            login_per_minute: 10,
+            token_per_minute: 60,
+        }
+    }
+}
+
+/// What the OAuth routes need. `Debug` shows the configuration only,
+/// nothing of the store or the keys.
+pub struct OAuthState {
+    pub store: Arc<dyn Store>,
+    pub keyring: KeyRing,
+    pub token_keys: TokenKeys,
+    pub clock: Arc<dyn Clock>,
+    pub hosts: HostsConfig,
+    pub limits: LimitsConfig,
+    /// Plain HTTP in `dev` mode (no TLS until Task 14): cookies then drop
+    /// `__Host-` and `Secure` (spec §7.3).
+    pub dev_http: bool,
+}
+
+impl fmt::Debug for OAuthState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthState")
+            .field("hosts", &self.hosts)
+            .field("limits", &self.limits)
+            .field("dev_http", &self.dev_http)
+            .finish_non_exhaustive()
+    }
+}

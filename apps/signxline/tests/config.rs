@@ -4,7 +4,7 @@
 #![allow(clippy::result_large_err)]
 
 use figment::Jail;
-use signxline::config::load_config;
+use signxline::config::{Config, HostsConfig, Mode, check_serve_config, load_config};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -94,6 +94,177 @@ fn debug_hides_store_url_password() {
         assert!(shown.contains("db.internal:5432/signxline"), "{shown}");
         // The URL itself is unchanged.
         assert!(cfg.store.url.contains("pg-hunter2"));
+        Ok(())
+    });
+}
+
+// ------------------------------------------------- what `serve` checks first
+
+/// A configuration `serve` accepts: `dev` mode on the default loopback
+/// listener, one OAuth and one REST host.
+fn serving() -> Config {
+    let mut c = Config::default();
+    c.server.mode = Mode::Dev;
+    c.hosts = HostsConfig {
+        oauth: vec!["auth.example".to_owned()],
+        rest: vec!["api.example".to_owned()],
+    };
+    c
+}
+
+fn names(hosts: &[&str]) -> Vec<String> {
+    hosts.iter().map(|h| (*h).to_owned()).collect()
+}
+
+/// The message `check_serve_config` refuses `c` with.
+fn refused(c: &Config) -> String {
+    check_serve_config(c).expect_err("refused").to_string()
+}
+
+#[test]
+fn serve_refuses_empty_hosts() {
+    check_serve_config(&serving()).unwrap();
+
+    let mut c = serving();
+    c.hosts.oauth.clear();
+    let err = refused(&c);
+    assert!(err.contains("hosts.oauth"), "{err}");
+    assert!(!err.contains("hosts.rest"), "{err}");
+
+    let mut c = serving();
+    c.hosts.rest.clear();
+    let err = refused(&c);
+    assert!(err.contains("hosts.rest"), "{err}");
+    assert!(!err.contains("hosts.oauth"), "{err}");
+}
+
+#[test]
+fn serve_refuses_duplicate_host() {
+    let mut c = serving();
+    c.hosts.oauth = names(&["Auth.Example", "other.example", "auth.example"]);
+    let err = refused(&c);
+    assert!(err.contains("hosts.oauth"), "{err}");
+    assert!(err.contains("twice"), "{err}");
+
+    let mut c = serving();
+    c.hosts.rest = names(&["api.example", "API.EXAMPLE"]);
+    let err = refused(&c);
+    assert!(err.contains("hosts.rest"), "{err}");
+    assert!(err.contains("twice"), "{err}");
+}
+
+#[test]
+fn serve_refuses_host_with_port() {
+    for bad in [
+        "auth.example:8443",
+        "auth.example:",
+        "127.0.0.1:8080",
+        "[::1]:8080",
+        "https://auth.example",
+        "auth.example/oauth",
+        "auth.example?x=1",
+        "auth.example#x",
+        "user@auth.example",
+        "::1",
+        "2001:db8::1",
+        "[auth.example]",
+        "[::1",
+        "",
+        " auth.example",
+        "auth example",
+        "*.example.com",
+        "b\u{fc}cher.example",
+        "auth%2eexample",
+        "[0:0:0:0:0:0:0:1]",
+    ] {
+        let mut c = serving();
+        c.hosts.oauth = names(&[bad]);
+        let err = refused(&c);
+        assert!(err.contains("hosts.oauth"), "{bad:?}: {err}");
+        let mut c = serving();
+        c.hosts.rest = names(&["api.example", bad]);
+        let err = refused(&c);
+        assert!(err.contains("hosts.rest"), "{bad:?}: {err}");
+    }
+    let mut c = serving();
+    c.hosts.oauth = names(&["[::1]", "127.0.0.1", "localhost", "auth.example"]);
+    c.hosts.rest = names(&["[2001:db8::1]"]);
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn host_in_both_lists_accepted() {
+    let mut c = serving();
+    c.hosts.oauth = names(&["shared.example"]);
+    c.hosts.rest = names(&["shared.example", "api.example"]);
+    check_serve_config(&c).unwrap();
+    c.hosts.rest = names(&["Shared.Example"]);
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn serve_refuses_prod_until_tls() {
+    let mut c = serving();
+    c.server.mode = Mode::Prod;
+    let err = refused(&c);
+    assert!(
+        err.contains("TLS serving comes with Plan 1.2 part 4"),
+        "{err}"
+    );
+    assert!(err.contains("server.mode"), "{err}");
+}
+
+#[test]
+fn serve_refuses_dev_off_loopback() {
+    let mut c = serving();
+    c.server.listen = "0.0.0.0:8080".parse().unwrap();
+    let err = refused(&c);
+    assert!(err.contains("server.listen"), "{err}");
+    assert!(err.contains("loopback"), "{err}");
+    c.server.listen = "[::]:8080".parse().unwrap();
+    assert!(refused(&c).contains("server.listen"));
+
+    for good in ["127.0.0.1:8080", "[::1]:8080"] {
+        c.server.listen = good.parse().unwrap();
+        check_serve_config(&c).unwrap();
+    }
+}
+
+#[test]
+fn migrate_ignores_hosts() {
+    Jail::expect_with(|jail| {
+        // No `hosts` and no `limits`: every other command starts with it.
+        jail.create_file("c.yaml", "store:\n  url: sqlite://x.db\n")?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.hosts, HostsConfig::default());
+        assert!(cfg.hosts.oauth.is_empty() && cfg.hosts.rest.is_empty());
+        assert_eq!(cfg.limits.login_per_minute, 10);
+        assert_eq!(cfg.limits.token_per_minute, 60);
+        // `serve` alone refuses it.
+        assert!(check_serve_config(&cfg).is_err());
+
+        // From the file and the environment, stored lower-case.
+        jail.create_file(
+            "h.yaml",
+            "hosts:\n  oauth: [from-file.example]\n  rest: [API.Example, Localhost]\n",
+        )?;
+        jail.set_env("SIGNXLINE_HOSTS__OAUTH", "[Auth.Example,LOCALHOST]");
+        jail.set_env("SIGNXLINE_LIMITS__TOKEN_PER_MINUTE", "5");
+        let cfg = load_config(Some("h.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.hosts.oauth, ["auth.example", "localhost"]);
+        assert_eq!(cfg.hosts.rest, ["api.example", "localhost"]);
+        assert_eq!(cfg.limits.token_per_minute, 5);
+        assert_eq!(cfg.limits.login_per_minute, 10);
+        Ok(())
+    });
+}
+
+#[test]
+fn unknown_key_in_hosts_errors() {
+    Jail::expect_with(|jail| {
+        jail.create_file("c.yaml", "hosts:\n  oath: [auth.example]\n")?;
+        let err = load_config(Some("c.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("oath"), "{err}");
         Ok(())
     });
 }

@@ -1,5 +1,7 @@
 //! The binary's commands and its start-up refusals.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -908,6 +910,111 @@ fn totp_enable_prints_uri_once() {
         .open_secret(SecretPurpose::Totp, &user.to_string(), &sealed)
         .unwrap();
     assert_eq!(signxline_core::totp::base32_encode(&plain), second);
+}
+
+/// `serve` makes the first token signing key with role `api` or `all`
+/// only (spec §7.6): a worker leaves the store without one.
+#[tokio::test]
+async fn serve_start_makes_first_key_for_api_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    for (role, keys) in [
+        (signxline::ServeRole::Worker, 0),
+        (signxline::ServeRole::All, 1),
+    ] {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let (served, ()) = tokio::join!(
+            signxline::server::serve(
+                app.clone(),
+                role,
+                std::collections::HashMap::new(),
+                shutdown
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                stop.cancel();
+            },
+        );
+        served.unwrap();
+
+        let mut tx = app.store.begin().await.unwrap();
+        let found = tx
+            .signing_keys(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(found.len(), keys, "{role:?}: {found:?}");
+        assert!(found.iter().all(|k| k.retired_at.is_none()), "{found:?}");
+    }
+}
+
+/// A configuration `serve` refuses stops it before anything is made or
+/// bound: no signing key, and no bind (the test holds the listen port, so
+/// a bind before the check would fail with another error).
+#[tokio::test]
+async fn serve_refuses_config_before_first_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    config.server.listen = port.local_addr().unwrap();
+    config.server.mode = signxline::config::Mode::Prod;
+    let app = std::sync::Arc::new(
+        signxline::bootstrap(config, signxline::Boot::Migrate)
+            .await
+            .unwrap(),
+    );
+    for role in [signxline::ServeRole::All, signxline::ServeRole::Api] {
+        let err = signxline::server::serve(
+            app.clone(),
+            role,
+            std::collections::HashMap::new(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect_err("prod mode is refused");
+        assert!(
+            err.to_string()
+                .contains("TLS serving comes with Plan 1.2 part 4"),
+            "{err}"
+        );
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let found = tx
+        .signing_keys(signxline_store::KeyPurpose::Token)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    drop(port);
+}
+
+/// The binary exits 2 on a refused `serve` configuration, like its other
+/// start-up refusals, and names the setting.
+#[test]
+fn serve_refused_config_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let out = signxline(&cfg).arg("serve").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("hosts.oauth is empty"),
+        "{}",
+        stderr(&out)
+    );
+
+    let mut yaml = std::fs::read_to_string(&cfg).unwrap();
+    yaml.push_str("hosts:\n  oauth: [auth.example]\n  rest: [api.example]\n");
+    std::fs::write(&cfg, yaml).unwrap();
+    let out = signxline(&cfg).arg("serve").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("server.mode is prod"), "{err}");
+    assert!(
+        err.contains("TLS serving comes with Plan 1.2 part 4"),
+        "{err}"
+    );
 }
 
 #[test]

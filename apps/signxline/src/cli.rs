@@ -288,6 +288,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             Command::Serve { role } => {
+                // A start-up refusal (exit 2); `serve` checks it again.
+                if role != ServeRole::Worker {
+                    crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
+                }
                 crate::telemetry::init_tracing(&app.config.log);
                 crate::server::serve(
                     std::sync::Arc::new(app),
