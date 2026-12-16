@@ -82,6 +82,19 @@ pub enum UserCommand {
 pub enum KeysCommand {
     /// Prints a new master key in base64.
     GenerateMaster,
+    /// Makes a new live key and retires the old one; prints the new `kid`.
+    Rotate {
+        #[arg(value_enum)]
+        key: RotateKey,
+    },
+}
+
+/// The keys `keys rotate` rotates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RotateKey {
+    /// The access-token signing key. A retired key still verifies tokens
+    /// for 8 hours.
+    Token,
 }
 
 fn parse_role(s: &str) -> Result<Role, String> {
@@ -217,7 +230,26 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 println!("{id}");
                 Ok(())
             }
-            Command::Version | Command::Keys { .. } => Ok(()),
+            Command::Keys {
+                command:
+                    KeysCommand::Rotate {
+                        key: RotateKey::Token,
+                    },
+            } => {
+                let kid = signxline_oauth::TokenKeys::rotate(
+                    &*app.store,
+                    &app.keys,
+                    &signxline_oauth::SystemClock,
+                )
+                .await
+                .map_err(Failure::other)?;
+                println!("{kid}");
+                Ok(())
+            }
+            Command::Version
+            | Command::Keys {
+                command: KeysCommand::GenerateMaster,
+            } => Ok(()),
         }
     })
 }

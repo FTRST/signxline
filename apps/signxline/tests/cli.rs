@@ -128,6 +128,57 @@ fn keys_generate_master_prints_44_char_base64() {
 }
 
 #[test]
+fn keys_rotate_prints_kid() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let rotate = || {
+        let out = signxline(&cfg)
+            .args(["keys", "rotate", "token"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = String::from_utf8(out.stdout).unwrap();
+        // One line that holds the kid in its hyphenated form, and nothing else.
+        let line = text
+            .strip_suffix('\n')
+            .unwrap_or_else(|| panic!("{text:?}"));
+        let kid = uuid::Uuid::parse_str(line).unwrap_or_else(|_| panic!("{text:?}"));
+        assert_eq!(kid.hyphenated().to_string(), line);
+        kid
+    };
+    // The first rotation, on a store without a key, makes the first one.
+    let first = rotate();
+    let second = rotate();
+    assert_ne!(first, second);
+
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("db.sqlite").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = signxline_store::store_from_url(&url).await.unwrap();
+        let mut tx = store.begin().await.unwrap();
+        let live = tx
+            .live_signing_key(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap()
+            .expect("a live key");
+        assert_eq!(live.kid, second);
+        let all = tx
+            .signing_keys(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(
+            all.iter().any(|k| k.kid == first && k.retired_at.is_some()),
+            "{all:?}"
+        );
+    });
+}
+
+#[test]
 fn version_prints_crate_version() {
     let out = Command::cargo_bin("signxline")
         .unwrap()

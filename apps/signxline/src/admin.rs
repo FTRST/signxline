@@ -1,12 +1,14 @@
 //! Accounts, users and passwords, for the `account` and `user` commands and
 //! the seed.
 
-use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use signxline_core::{AccountId, Secret, UserId};
+use signxline_oauth::PasswordError;
 use signxline_store::{Account, Membership, Role, StoreError, User, UserStatus};
 use time::OffsetDateTime;
 
 use crate::App;
+
+pub use signxline_oauth::password::verify_password;
 
 #[derive(thiserror::Error, Debug)]
 pub enum AdminError {
@@ -16,28 +18,16 @@ pub enum AdminError {
     UserExists(String),
     #[error("there is no account with id {0}")]
     NoAccount(AccountId),
-    #[error("could not hash the password: {0}")]
-    Hash(String),
+    #[error(transparent)]
+    Hash(#[from] PasswordError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
 
-/// Hashes a password with argon2id (m = 19456 KiB, t = 2, p = 1) into a PHC
-/// string.
+/// Hashes a password with argon2id into a PHC string, as
+/// [`signxline_oauth::password::hash_password`] does.
 pub fn hash_password(password: &Secret) -> Result<Secret, AdminError> {
-    let params = Params::new(19456, 2, 1, None).map_err(|e| AdminError::Hash(e.to_string()))?;
-    let hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password(password.expose().as_bytes())
-        .map_err(|e| AdminError::Hash(e.to_string()))?;
-    Ok(Secret(hash.to_string()))
-}
-
-/// Whether `password` matches the PHC string `hash`. A malformed hash
-/// matches nothing.
-pub fn verify_password(hash: &Secret, password: &str) -> bool {
-    Argon2::default()
-        .verify_password(password.as_bytes(), hash.expose())
-        .is_ok()
+    Ok(signxline_oauth::password::hash_password(password)?)
 }
 
 /// A new account with a fresh account key. Returns its ID.

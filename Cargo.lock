@@ -2984,7 +2984,6 @@ name = "signxline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2",
  "assert_cmd",
  "async-trait",
  "axum",
@@ -2996,6 +2995,7 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "signxline-core",
+ "signxline-oauth",
  "signxline-store",
  "tempfile",
  "thiserror",
@@ -3021,6 +3021,25 @@ dependencies = [
  "sha2",
  "thiserror",
  "time",
+ "uuid",
+]
+
+[[package]]
+name = "signxline-oauth"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signxline-core",
+ "signxline-store",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
  "uuid",
 ]
 

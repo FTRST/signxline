@@ -112,6 +112,14 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
     if role != ServeRole::Worker {
+        // The first token signing key, before the API listens (spec §7.6).
+        // API processes starting at once leave one key between them.
+        signxline_oauth::TokenKeys::ensure_first(
+            &*app.store,
+            &app.keys,
+            &signxline_oauth::SystemClock,
+        )
+        .await?;
         let api = TcpListener::bind(app.config.server.listen).await?;
         let metrics = TcpListener::bind(app.config.server.metrics_listen).await?;
         tracing::info!(listen = %api.local_addr()?, metrics = %metrics.local_addr()?, "serving");
