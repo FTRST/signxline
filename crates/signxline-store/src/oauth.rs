@@ -1,11 +1,14 @@
 //! The OAuth rows (Plan 1.2 spec §5): integration keys, their RSA public
-//! keys, consents and token signing keys. No row here holds a plaintext
-//! secret: client secrets are stored as SHA-256 only, private keys sealed.
+//! keys, consents, token signing keys, pending authorization requests,
+//! authorization codes, refresh tokens and login sessions. No row here holds
+//! a plaintext secret: client secrets, request IDs, codes, refresh tokens and
+//! session IDs are stored as SHA-256 only, private keys sealed.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use signxline_core::{AccountId, IntegrationKeyId, SealedSecret, UserId};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::StoreError;
@@ -62,6 +65,160 @@ pub struct SigningKey {
     pub retired_at: Option<OffsetDateTime>,
 }
 
+/// Shown in `Debug` output in place of a hash of a secret.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// A validated `/oauth/auth` request, kept server-side while the user signs
+/// in and consents, bound to one pre-login or login session. `Debug` shows
+/// no hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthRequest {
+    /// SHA-256 of the opaque request ID the forms carry.
+    pub id_hash: [u8; 32],
+    /// SHA-256 of the ID of the session the request is bound to.
+    pub session_hash: [u8; 32],
+    pub integration_key_id: IntegrationKeyId,
+    pub redirect_uri: String,
+    pub scopes: BTreeSet<String>,
+    /// The client's `state`, if it sent one.
+    pub state: Option<String>,
+    /// The PKCE S256 challenge, if the client sent one.
+    pub code_challenge: Option<String>,
+    /// The request is valid while `expires_at > now`.
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for AuthRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthRequest")
+            .field("id_hash", &Redacted)
+            .field("session_hash", &Redacted)
+            .field("integration_key_id", &self.integration_key_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scopes", &self.scopes)
+            .field("state", &self.state)
+            .field("code_challenge", &self.code_challenge)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// An authorization code. `Debug` shows no hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AuthCode {
+    /// SHA-256 of the code.
+    pub code_hash: [u8; 32],
+    pub integration_key_id: IntegrationKeyId,
+    pub user_id: UserId,
+    pub redirect_uri: String,
+    pub scopes: BTreeSet<String>,
+    /// The PKCE S256 challenge, if the request had one.
+    pub code_challenge: Option<String>,
+    /// The family of the refresh tokens issued from this code, revoked when
+    /// the code is replayed.
+    pub refresh_family_id: Uuid,
+    /// The code is valid while `expires_at > now`.
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for AuthCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthCode")
+            .field("code_hash", &Redacted)
+            .field("integration_key_id", &self.integration_key_id)
+            .field("user_id", &self.user_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("scopes", &self.scopes)
+            .field("code_challenge", &self.code_challenge)
+            .field("refresh_family_id", &self.refresh_family_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// A refresh token. `Debug` shows no hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RefreshToken {
+    /// SHA-256 of the token.
+    pub token_hash: [u8; 32],
+    /// The tokens issued from one code, each from the one before it.
+    pub family_id: Uuid,
+    pub integration_key_id: IntegrationKeyId,
+    pub user_id: UserId,
+    pub scopes: BTreeSet<String>,
+    /// The token is valid while `expires_at > now`, unused and unrevoked.
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for RefreshToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshToken")
+            .field("token_hash", &Redacted)
+            .field("family_id", &self.family_id)
+            .field("integration_key_id", &self.integration_key_id)
+            .field("user_id", &self.user_id)
+            .field("scopes", &self.scopes)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// A signed-in user's session on the login pages. `Debug` shows no hash.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoginSession {
+    /// SHA-256 of the session ID the cookie carries.
+    pub session_hash: [u8; 32],
+    pub user_id: UserId,
+    pub created_at: OffsetDateTime,
+    /// The session is valid while `expires_at > now`.
+    pub expires_at: OffsetDateTime,
+    /// True once the user passed the TOTP step.
+    pub totp_passed: bool,
+    /// Wrong TOTP codes posted in this session.
+    pub totp_failures: u32,
+}
+
+impl fmt::Debug for LoginSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginSession")
+            .field("session_hash", &Redacted)
+            .field("user_id", &self.user_id)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("totp_passed", &self.totp_passed)
+            .field("totp_failures", &self.totp_failures)
+            .finish()
+    }
+}
+
+/// What using an authorization code found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodeUse {
+    /// The code was unused and unexpired; it is now used.
+    Issued(AuthCode),
+    /// The code was used before: its refresh-token family must be revoked.
+    Replayed { refresh_family_id: Uuid },
+    /// No such code, or an unused one that expired.
+    Unknown,
+}
+
+/// What using a refresh token found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshUse {
+    /// The token was unused, unrevoked and unexpired; it is now used.
+    Live(RefreshToken),
+    /// The token was used or revoked before: its family must be revoked.
+    Reused { family_id: Uuid },
+    /// No such token, or an unused, unrevoked one that expired.
+    Unknown,
+}
+
 impl KeyPurpose {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -104,4 +261,109 @@ pub(crate) fn hash32(bytes: Vec<u8>) -> Result<[u8; 32], StoreError> {
     bytes
         .try_into()
         .map_err(|_| StoreError::Db("bad hash in the database".into()))
+}
+
+/// How long a used authorization code is kept, so that a replay within that
+/// time is still recognised and revokes its refresh-token family.
+pub(crate) const USED_CODE_KEPT: Duration = Duration::days(1);
+
+/// The time at or before which `delete_expired_oauth` deletes used codes.
+pub(crate) fn used_code_cutoff(now: OffsetDateTime) -> Result<OffsetDateTime, StoreError> {
+    match now.checked_sub(USED_CODE_KEPT) {
+        Some(cutoff) => Ok(cutoff),
+        None => Err(StoreError::Db("time out of range".into())),
+    }
+}
+
+/// A stored count of TOTP failures. A negative value, or one above
+/// `u32::MAX`, is an error.
+pub(crate) fn failures_from_db(n: i64) -> Result<u32, StoreError> {
+    u32::try_from(n).map_err(|_| StoreError::Db("bad TOTP failure count".into()))
+}
+
+/// A count of TOTP failures as PostgreSQL's `INTEGER` stores it. Counts above
+/// `i32::MAX` are refused, never wrapped.
+pub(crate) fn failures_to_db(n: u32) -> Result<i32, StoreError> {
+    i32::try_from(n).map_err(|_| StoreError::Db("TOTP failure count out of range".into()))
+}
+
+/// What `use_auth_code` reports when its conditional update changed no row.
+/// `found` is the code's refresh family and whether it was used, if the row
+/// exists. A used code is a replay whatever its expiry.
+pub(crate) fn code_miss(found: Option<(Uuid, bool)>) -> CodeUse {
+    match found {
+        Some((refresh_family_id, true)) => CodeUse::Replayed { refresh_family_id },
+        _ => CodeUse::Unknown,
+    }
+}
+
+/// What `use_refresh_token` reports when its conditional update changed no
+/// row. `found` is the token's family and whether it was used or revoked, if
+/// the row exists. A used or revoked token is a reuse whatever its expiry.
+pub(crate) fn refresh_miss(found: Option<(Uuid, bool)>) -> RefreshUse {
+    match found {
+        Some((family_id, true)) => RefreshUse::Reused { family_id },
+        _ => RefreshUse::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hashes of secrets never show in `Debug` output. Every ID is the
+    /// nil GUID, so no other field can hold the hash's digits by chance.
+    #[test]
+    fn debug_redacts_hashes() {
+        let hash = [0xab; 32];
+        let (nil, at) = (Uuid::nil(), OffsetDateTime::UNIX_EPOCH);
+        let request = AuthRequest {
+            id_hash: hash,
+            session_hash: hash,
+            integration_key_id: IntegrationKeyId(nil),
+            redirect_uri: "https://app.example.test/cb".to_owned(),
+            scopes: BTreeSet::new(),
+            state: None,
+            code_challenge: None,
+            expires_at: at,
+        };
+        let code = AuthCode {
+            code_hash: hash,
+            integration_key_id: IntegrationKeyId(nil),
+            user_id: UserId(nil),
+            redirect_uri: "https://app.example.test/cb".to_owned(),
+            scopes: BTreeSet::new(),
+            code_challenge: None,
+            refresh_family_id: nil,
+            expires_at: at,
+        };
+        let token = RefreshToken {
+            token_hash: hash,
+            family_id: nil,
+            integration_key_id: IntegrationKeyId(nil),
+            user_id: UserId(nil),
+            scopes: BTreeSet::new(),
+            expires_at: at,
+        };
+        let session = LoginSession {
+            session_hash: hash,
+            user_id: UserId(nil),
+            created_at: at,
+            expires_at: at,
+            totp_passed: false,
+            totp_failures: 0,
+        };
+        for text in [
+            format!("{request:?}"),
+            format!("{:?}", CodeUse::Issued(code)),
+            format!("{:?}", RefreshUse::Live(token)),
+            format!("{session:?}"),
+        ] {
+            assert!(text.contains("<redacted>"), "{text}");
+            // 171 is 0xab in decimal, as a byte array prints.
+            for shown in ["171", "abab", "ABAB"] {
+                assert!(!text.contains(shown), "{shown} in {text}");
+            }
+        }
+    }
 }

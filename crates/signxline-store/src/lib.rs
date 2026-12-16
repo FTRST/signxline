@@ -28,7 +28,10 @@ pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
 pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User, UserStatus};
-pub use oauth::{Consent, IntegrationKey, KeyPurpose, RsaPublicKey, SigningKey};
+pub use oauth::{
+    AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
+    RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
+};
 
 /// A database: SQLite or PostgreSQL.
 #[async_trait]
@@ -157,7 +160,9 @@ pub trait Tx: Send {
         &mut self,
         id: IntegrationKeyId,
     ) -> Result<Option<IntegrationKey>, StoreError>;
-    /// Deletes the key with its client secrets, RSA keys and consents.
+    /// Deletes the key with everything that goes with it: its client
+    /// secrets, RSA keys, consents, pending authorization requests,
+    /// authorization codes and refresh tokens (the schema cascades them).
     /// False if there was none.
     async fn delete_integration_key(&mut self, id: IntegrationKeyId) -> Result<bool, StoreError>;
 
@@ -231,6 +236,135 @@ pub trait Tx: Send {
         key: &SigningKey,
         now: OffsetDateTime,
     ) -> Result<(), StoreError>;
+
+    // ---------------------------------------- pending authorization requests
+    //
+    // Every expiry check in this section reads "valid while `expires_at >
+    // now`": at `expires_at` itself a row has expired.
+
+    /// Stores a validated authorization request, bound to the session whose
+    /// ID hashes to `request.session_hash`. Fails with `Conflict` if its
+    /// `id_hash` is taken.
+    async fn insert_auth_request(&mut self, request: &AuthRequest) -> Result<(), StoreError>;
+    /// The request `id_hash`, only if it is bound to `session` and has not
+    /// expired (`expires_at > now`). The row stays.
+    async fn get_auth_request(
+        &mut self,
+        id_hash: [u8; 32],
+        session: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<AuthRequest>, StoreError>;
+    /// Binds the request `id_hash` to the session `new` instead of `old`, in
+    /// one statement, for when the session ID changes at login. True if the
+    /// request was bound to `old`; false, and nothing changes, otherwise.
+    /// Expiry is not checked here: `take_auth_request` checks it.
+    async fn rebind_auth_request(
+        &mut self,
+        id_hash: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+    ) -> Result<bool, StoreError>;
+    /// Deletes and returns the request `id_hash`, in one statement, only if
+    /// it is bound to `session` and has not expired (`expires_at > now`).
+    /// Of two concurrent takes at most one gets it, so a form posted twice
+    /// issues one code. Otherwise `None`, and the row stays as it was.
+    async fn take_auth_request(
+        &mut self,
+        id_hash: [u8; 32],
+        session: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<AuthRequest>, StoreError>;
+
+    // --------------------------------------------------- authorization codes
+
+    /// Stores an unused authorization code. Fails with `Conflict` if its
+    /// `code_hash` is taken.
+    async fn insert_auth_code(&mut self, code: &AuthCode) -> Result<(), StoreError>;
+    /// Marks the code used at `now`, in one conditional statement, if it is
+    /// unused and has not expired (`expires_at > now`): `Issued` with the
+    /// code. Of two concurrent uses at most one gets `Issued`. Otherwise one
+    /// read tells the rest apart: a code used before gives `Replayed` with
+    /// its refresh-token family, whatever its expiry, so that the caller
+    /// revokes that family; a code that does not exist, or an unused one
+    /// that has expired, gives `Unknown`. Insert the refresh token it leads
+    /// to in the same transaction.
+    async fn use_auth_code(
+        &mut self,
+        code_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<CodeUse, StoreError>;
+
+    // -------------------------------------------------------- refresh tokens
+
+    /// Stores a refresh token, unused and unrevoked. Fails with `Conflict`
+    /// if its `token_hash` is taken.
+    async fn insert_refresh_token(&mut self, token: &RefreshToken) -> Result<(), StoreError>;
+    /// Marks the token used at `now`, in one conditional statement, if it is
+    /// unused, unrevoked and has not expired (`expires_at > now`): `Live`
+    /// with the token. Of two concurrent uses at most one gets `Live`.
+    /// Otherwise one read tells the rest apart: a token used or revoked
+    /// before gives `Reused` with its family, whatever its expiry, so that
+    /// the caller revokes that family; a token that does not exist, or an
+    /// unused, unrevoked one that has expired, gives `Unknown`. Insert its
+    /// successor in the same transaction.
+    async fn use_refresh_token(
+        &mut self,
+        token_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<RefreshUse, StoreError>;
+    /// Revokes at `now` every token of the family that is not revoked yet,
+    /// used or not. Returns how many it revoked. It repeats one conditional
+    /// statement until that changes no row: on PostgreSQL a statement sees
+    /// only the rows committed when it started, so a rotation that commits
+    /// its successor while the statement waits on that rotation's row lock
+    /// would leave the successor live. The next round revokes it. A row
+    /// revoked here stays locked by this transaction, so no rotation starts
+    /// from it; a new round only finds a successor committed since the last
+    /// one, so the rounds end once no rotation of the family is in flight.
+    /// Two revokes of one family at once can, rarely, deadlock on
+    /// PostgreSQL: the database aborts one, the other revokes the whole
+    /// family, so it fails closed.
+    async fn revoke_refresh_family(
+        &mut self,
+        family: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<u64, StoreError>;
+
+    // -------------------------------------------------------- login sessions
+
+    /// Stores a login session. Fails with `Conflict` if its `session_hash`
+    /// is taken.
+    async fn insert_login_session(&mut self, session: &LoginSession) -> Result<(), StoreError>;
+    /// The session, only if it has not expired (`expires_at > now`).
+    async fn get_login_session(
+        &mut self,
+        session: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError>;
+    /// Deletes the session. False if there was none.
+    async fn delete_login_session(&mut self, session: [u8; 32]) -> Result<bool, StoreError>;
+    /// Records that the session passed the TOTP step, in one conditional
+    /// statement. `Some(true)` only the first time, `Some(false)` if it had
+    /// passed already, `None` if there is no such session, so that a session
+    /// deleted meanwhile never reads as one that passed. Expiry is not
+    /// checked here.
+    async fn mark_totp_passed(&mut self, session: [u8; 32]) -> Result<Option<bool>, StoreError>;
+    /// Adds one to the session's wrong TOTP codes, in one statement, and
+    /// returns the new count. `None` if there is no such session, so that a
+    /// missing session never reads as zero failures. Expiry is not checked
+    /// here.
+    async fn count_totp_failure(&mut self, session: [u8; 32]) -> Result<Option<u32>, StoreError>;
+
+    // -------------------------------------------------------------- clean-up
+
+    /// Deletes in this transaction, one statement per table: authorization
+    /// requests and login sessions with `expires_at <= now`; unused codes
+    /// with `expires_at <= now` and used codes with `used_at <= now - 1 day`
+    /// (a used code is kept a day, so that its replay still revokes its
+    /// family); refresh tokens with `expires_at <= now` or revoked. A used,
+    /// unrevoked, unexpired refresh token is kept, so that its reuse is
+    /// still detected. Returns how many rows it deleted.
+    async fn delete_expired_oauth(&mut self, now: OffsetDateTime) -> Result<u64, StoreError>;
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
