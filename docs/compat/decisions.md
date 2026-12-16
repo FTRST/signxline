@@ -89,12 +89,13 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0007: JWT header alg alias for RS256
 
-- **Status:** Binding for Plan 1.2 by its brief ("Decisions needed"),
-  not confirmed. The public documentation does not mention the alias, and
-  CLEAN_ROOM ("Confirm before building") asks for behaviour learned only
-  from SDK code to be confirmed before it is built. The maintainer is
-  asked on #3, and Task 8 of the plan waits for the answer or the
-  Director's ruling; the pull request says so.
+- **Status:** Proposed by Plan 1.2's brief ("Decisions needed"), not
+  confirmed, and not built. The public documentation does not mention the
+  alias, and CLEAN_ROOM ("Confirm before building") asks for behaviour
+  learned only from SDK code to be confirmed before it is built. The
+  maintainer was asked on #3 (2026-12-16); while that waits, the
+  contributor's ruling of 2026-12-16 lets Plan 1.2 go ahead without the
+  alias (Decision). The pull request says so and that #3 is open.
 - **Context:** The C# SDK labels its RS256 JWT with the header
   `alg` `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (the
   System.IdentityModel URI). The signature verified as RSASSA-PKCS1-v1_5 with
@@ -108,19 +109,24 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   2026-12-15: the JWT header names the type `JWT` and the algorithm
   RS256, which a service integration should always use; the page says
   nothing about any other value of `alg`.
-- **Decision:** The JWT grant accepts that URI as an alias for RS256. It
-  never accepts `none`, and accepts no other algorithm.
-- **Rationale:** A verifier that accepts only `RS256` rejects every C#
-  client. The alias is the same algorithm, so acceptance is only slightly
-  broader than DocuSign's.
+- **Decision:** The JWT grant accepts only the header `alg` `RS256`. The
+  C# URI is refused with `invalid_grant`, as are `none` and every other
+  value. The alias can be added if the maintainer confirms it.
+- **Rationale:** The alias was seen only in the C# SDK's traffic, so
+  CLEAN_ROOM asks for confirmation before it is built. The cost is known:
+  until then, the C# SDK's JWT grant is refused, as Spike D showed it
+  sends the URI. The alias would be the same algorithm, so adding it later
+  widens acceptance only slightly.
 
 ## D-0008: JWT grant: impersonation not required in the request; consent, assertion and token lifetimes
 
 - **Status:** The scope rule is binding for Plan 1.2 by its brief
   ("Decisions needed") but contradicted by the public documentation (see
-  Sources); the maintainer is asked on #3, and Task 8 of the plan waits
-  for the answer or the Director's ruling. The lifetimes and the consent rule: decided
-  (Plan 1.2).
+  Sources); the maintainer was asked on #3 (2026-12-16). While that
+  waits, the contributor's ruling of 2026-12-16 builds it as the brief
+  decides: the consent must cover `impersonation`, which keeps what the
+  documentation protects. The pull request says so and that #3 is open.
+  The lifetimes and the consent rule: decided (Plan 1.2).
 - **Context:** The Java example's eSignature API type requests the scope
   `"signature"` only (`src/main/java/com/docusign/core/model/ApiType.java:8`,
   used by `src/test/java/tests/common/JWTLoginMethodTest.java:31` in

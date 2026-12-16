@@ -70,12 +70,12 @@ that turns a bearer token into a checked user and account:
 
 1. **Hand-written OAuth on vetted primitives (chosen).** The grants are
    small and fixed by the design, and DocuSign's SDKs depend on exact
-   details (the `aud` rule of D-0001, the alg alias of D-0007,
-   `consent_required`). The primitives come from `aws-lc-rs`, which is
+   details (the `aud` rule of D-0001, the scope and consent rules of
+   D-0008, `consent_required`). The primitives come from `aws-lc-rs`, which is
    already in the tree through rustls (§10).
 2. **A general OAuth server library.** None of the Rust ones found serves
-   the JWT bearer grant with DocuSign's claim rules, the alg alias and the
-   consent error without patching; an extra layer would hide exactly the
+   the JWT bearer grant with DocuSign's claim rules and the consent error
+   without patching; an extra layer would hide exactly the
    behaviour the SDKs test.
 3. **An external identity provider** (Keycloak, Ory). Bring-your-own OIDC
    is sub-project 3. Built-in users are a sub-project 1 goal, so that
@@ -185,8 +185,9 @@ description never echoes a submitted value.
 **JWT bearer** (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`,
 `assertion=…`), as design §5.2:
 
-- Header `alg` is `RS256` or the alias of D-0007; anything else is
-  `invalid_grant`. `kid` is optional: without it every RSA key of the
+- Header `alg` is exactly `RS256`; anything else is `invalid_grant`,
+  the C# alias of D-0007 included (the contributor's ruling of 2026-12-16,
+  below). `kid` is optional: without it every RSA key of the
   integration key is tried. Verification is RSASSA-PKCS1-v1_5 with
   SHA-256, public-key operations only (D-0009), keys of 2048 to 8192 bits.
 - `iss` is an integration key ID; `sub` an active user GUID; `aud`
@@ -206,16 +207,21 @@ description never echoes a submitted value.
   {"error":"consent_required"}` (design §5.2).
 - The response is `access_token`, `token_type` `Bearer` and `expires_in`
   (3600: the token lasts one hour, D-0008), with no refresh token.
-- D-0007 and D-0008 are binding for this plan (brief, "Decisions
-  needed"). Both entries ask for a check against DocuSign's public JWT
+- D-0008 is binding for this plan (brief, "Decisions needed"); D-0007
+  is proposed by the brief and, by the ruling below, not built. Both entries ask for a check against DocuSign's public JWT
   grant documentation in Plan 1.2, so the plan's first task reads it and
   adds the citations. If the documentation contradicts either one, that
-  goes to the maintainer on #3; it does not change those two rules. The
+  goes to the maintainer on #3. The
   same task checks the userinfo fields (§7.4) and the refresh-token
   lifetime (D-0123). Done in Task 1 (2026-12-15): the scopes page calls
   `impersonation` required for the JWT grant, which contradicts D-0008,
-  and the documentation is silent on the alias of D-0007; both go to the
-  maintainer on #3. The pages also led to corrections that are not D-0007
+  and the documentation is silent on the alias of D-0007; both went to the
+  maintainer on #3 (2026-12-16). While #3 waits, the contributor ruled on
+  2026-12-16: the alias is left out (RS256 only, as CLEAN_ROOM's "Confirm
+  before building" asks; it can be added if the maintainer confirms it),
+  and D-0008's scope rule is built as the brief decides. A maintainer
+  answer that differs goes back to the contributor before it changes either
+  rule. The pages also led to corrections that are not D-0007
   or D-0008 rules: the assertion lifetime, the JWT token's lifetime, the
   consent that must cover `impersonation`, §7.4, §7.5 and D-0123.
 
@@ -425,7 +431,8 @@ credentials of another user and another account.
 - Every crate that becomes a direct dependency is named in the pull
   request, also when it was already in the lock.
 - No JWT library: the two token shapes are fixed, and the alg alias of
-  D-0007 is not something JWT libraries accept.
+  D-0007, should the maintainer confirm it, is not something JWT libraries
+  accept.
 - Every new crate is checked with `make deny` and `deny.toml` unchanged,
   and named with its licence and reason in the pull request.
 
@@ -433,7 +440,7 @@ credentials of another user and another account.
 
 - **Unit:** PKCE (RFC 7636 appendix B vector), TOTP (RFC 6238 appendix B
   SHA-1 vectors), assertion checks (each claim rule, the leeway edges, the
-  alg alias, a key of the wrong integration key), scope parsing, redirect
+  refused alg alias, a key of the wrong integration key), scope parsing, redirect
   matching, refresh rotation and family revocation.
 - **Store:** `storetest` cases for every new method on SQLite and
   PostgreSQL, including the single-use code, the refresh token and the

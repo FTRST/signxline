@@ -140,7 +140,8 @@ refusal when TLS is configured. Login and token rate limits come in Task
    (`code_replay_revokes_family`, `refresh_reuse_revokes_family`), Task 16
    (the isolation suite).
 2. **An assertion that should fail and passes:** wrong `aud`, expired,
-   future `iat`/`nbf`, `exp − iat` over two hours, `alg` `none` or `HS256`,
+   future `iat`/`nbf`, `exp − iat` over two hours, `alg` `none`, `HS256`
+   or the C# URI of D-0007,
    a key of another integration key, a disabled user, missing consent.
    Task 8, one test per rule, at the leeway edges.
 3. **A secret in a log, `Debug` output or error text.** Task 2
@@ -184,7 +185,9 @@ URL and the date read.
   list it for the maintainer on #3 (spec §7.2). If the documentation is
   silent on the C# alias, D-0007 rests on the brief's ruling that it is
   binding, although CLEAN_ROOM asks to confirm SDK-only behaviour before
-  building: the entry and the pull request say so.
+  building: the entry and the pull request say so. (Superseded for
+  D-0007 by the contributor's ruling of 2026-12-16, Task 8: the alias is
+  not built until the maintainer confirms it.)
 - [ ] **Step 2:** Read the public pages on the user info endpoint, logout,
   and the authorization code grant's refresh tokens. Note the userinfo
   field names (spec §7.4), the logout parameter names (spec §7.5) and any
@@ -557,11 +560,13 @@ PostgreSQL with `TIMESTAMPTZ`, `JSONB`, `BYTEA`, `BOOLEAN`):
 
 ### Task 8: The JWT bearer grant
 
-**Gate:** Task 8 starts only once the maintainer has answered on #3 about
-D-0007 (the alias, not confirmed by the public documentation) and D-0008
-(the scope rule, contradicted by it), or the Director has ruled how to go
-on; CLEAN_ROOM ("Confirm before building") is the stricter rule. Tasks 1
-to 7 do not depend on the answer.
+**Gate:** met by the contributor's ruling of 2026-12-16, given while #3
+waits for the maintainer: D-0007's alias is left out (RS256 only, as
+CLEAN_ROOM's "Confirm before building" asks), and D-0008's scope rule is
+built as the brief decides. The pull request names the ruling and that #3
+is still open. An answer of the maintainer that differs, a confirmation of
+the alias included, goes back to the contributor before it changes
+anything.
 
 **Files:**
 - Create: `crates/signxline-oauth/src/jwt_grant.rs`, `src/scopes.rs`
@@ -570,9 +575,9 @@ to 7 do not depend on the answer.
 **Interfaces:**
 - Produces: `POST /oauth/token` with
   `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` (spec §7.2):
-  1. Split the assertion; header `alg` is `RS256` or
-     `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (D-0007), else
-     `invalid_grant`. `kid`, if present, selects one RSA key; otherwise
+  1. Split the assertion; header `alg` is exactly `RS256` (D-0007, as
+     ruled 2026-12-16), else `invalid_grant`; the C# URI
+     `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` is refused too. `kid`, if present, selects one RSA key; otherwise
      each key of the integration key is tried.
   2. Payload: `iss` a known integration key; `sub` an active user;
      `aud` exactly one configured OAuth host (a string; an array is
@@ -609,7 +614,8 @@ to 7 do not depend on the answer.
   `scope`), `jwt_exp_not_after_iat_refused`, `jwt_unknown_iss_refused`,
   `jwt_unknown_sub_after_signature` (a bad signature with an unknown `sub`
   gives the same error as with a known one),
-  `jwt_alg_alias_accepted`, `jwt_alg_none_refused`, `jwt_alg_hs256_refused`,
+  `jwt_alg_alias_refused` (the C# URI, with a valid RS256 signature,
+  gives `invalid_grant`), `jwt_alg_none_refused`, `jwt_alg_hs256_refused`,
   `jwt_aud_must_be_oauth_host` (REST host, other host, array),
   `jwt_exp_leeway_edges` (`exp = now − 60` accepted, `now − 61` refused),
   `jwt_iat_future_edges` (`now + 60` accepted, `+ 61` refused),
@@ -945,7 +951,11 @@ and kB (of B), each with secrets and RSA keys.
   `dev certs` CA made per run, seeds an account, a user, a key with an RSA
   key and consent to `signature impersonation` (D-0008), then runs, in each SDK's container, a small script of
   our own that does the JWT grant and `getUserInfo` only (Spike D's
-  example suites need REST, which is Plan 1.3). As in Spike D the SDKs
+  example suites need REST, which is Plan 1.3). While D-0007 refuses the
+  alias, the C# client's JWT grant is expected to get `invalid_grant`;
+  the script checks for that answer and the report says so, and it is
+  never counted as a pass of that SDK, nor as a failure that Step 2 fixes
+  in the code. As in Spike D the SDKs
   resolve the DocuSign test-network names, so the run sets
   `hosts.oauth: [account-d.docusign.com]` and
   `hosts.rest: [demo.docusign.net]`, the assertion's `aud` is that OAuth
