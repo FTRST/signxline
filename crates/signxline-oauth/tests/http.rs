@@ -10,7 +10,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, Version, header};
 use axum::response::IntoResponse;
 use signxline_core::{KeyRing, MasterKey};
 use signxline_oauth::{
-    Clock, FixedClock, HostsConfig, LimitsConfig, OAuthError, OAuthState, TokenKeys, router,
+    Clock, FixedClock, HostsConfig, LimitsConfig, OAuthError, OAuthState, ScopeLog, TokenKeys,
+    router,
 };
 use signxline_store::Store;
 use signxline_store::sqlite::SqliteStore;
@@ -59,6 +60,7 @@ async fn env() -> Env {
         },
         limits: LimitsConfig::default(),
         dev_http: true,
+        scope_log: ScopeLog::default(),
     };
     Env {
         _dir: dir,
@@ -223,7 +225,9 @@ async fn unknown_grant_type_unsupported() {
         "client_credentials",
         "password",
         "implicit",
-        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        // The JWT bearer grant is offered since Task 8 (tests/jwt_grant.rs);
+        // another URN grant, still unsupported, keeps a value with colons.
+        "urn:ietf:params:oauth:grant-type:saml2-bearer",
         "authorization_code",
         "refresh_token",
         "no-such-grant",

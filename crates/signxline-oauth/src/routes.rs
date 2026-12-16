@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::rejection::FormRejection;
-use axum::extract::{Form, Request};
+use axum::extract::{Form, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 
 use crate::error::OAuthError;
 use crate::host::require_oauth_host;
+use crate::jwt_grant;
 use crate::state::OAuthState;
 use crate::userinfo;
 
@@ -74,15 +75,19 @@ async fn no_store(req: Request, next: Next) -> Response {
 }
 
 /// `POST /oauth/token`. The body must be `application/x-www-form-urlencoded`
-/// and name `grant_type` exactly once. No grant is offered yet.
+/// and name `grant_type` exactly once. The JWT bearer grant (RFC 7523) is
+/// offered; it needs `assertion` exactly once.
 async fn token(
+    State(state): State<Arc<OAuthState>>,
     form: Result<Form<Vec<(String, String)>>, FormRejection>,
 ) -> Result<Response, OAuthError> {
     let Form(params) = form.map_err(|_| OAuthError::InvalidRequest)?;
     let grant_type = single(&params, "grant_type").ok_or(OAuthError::InvalidRequest)?;
     match grant_type {
-        // Task 8 replaces this arm with the JWT bearer grant (RFC 7523).
-        "urn:ietf:params:oauth:grant-type:jwt-bearer" => Err(OAuthError::UnsupportedGrantType),
+        jwt_grant::GRANT_TYPE => {
+            let assertion = single(&params, "assertion").ok_or(OAuthError::InvalidRequest)?;
+            jwt_grant::grant(&state, assertion).await
+        }
         // Task 12 replaces these two arms with the code and refresh grants.
         "authorization_code" => Err(OAuthError::UnsupportedGrantType),
         "refresh_token" => Err(OAuthError::UnsupportedGrantType),

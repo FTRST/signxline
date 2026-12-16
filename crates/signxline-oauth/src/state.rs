@@ -10,6 +10,7 @@ use signxline_core::KeyRing;
 use signxline_store::Store;
 
 use crate::clock::Clock;
+use crate::scopes::ScopeLog;
 use crate::signing::TokenKeys;
 
 /// `hosts`: the OAuth and REST host names, without scheme, port or path.
@@ -52,6 +53,10 @@ pub struct OAuthState {
     /// Plain HTTP in `dev` mode (no TLS until Task 14): cookies then drop
     /// `__Host-` and `Secure` (spec §7.3).
     pub dev_http: bool,
+    /// The unrecognised scopes already logged in this process (D-0124).
+    /// One state serves the whole process; start with
+    /// `ScopeLog::default()`.
+    pub scope_log: ScopeLog,
 }
 
 impl OAuthState {

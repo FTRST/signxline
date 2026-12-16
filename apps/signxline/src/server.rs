@@ -11,7 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use signxline_oauth::{Clock, OAuthState, SystemClock, TokenKeys};
+use signxline_oauth::{Clock, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -49,6 +49,7 @@ pub fn oauth_state(app: &App) -> OAuthState {
         hosts: app.config.hosts.clone(),
         limits: app.config.limits,
         dev_http: app.config.server.mode == Mode::Dev,
+        scope_log: ScopeLog::default(),
     }
 }
 

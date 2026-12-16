@@ -15,7 +15,7 @@ use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, UserId};
 use signxline_oauth::token;
 use signxline_oauth::{
     AccessClaims, AccountGuard, AuthError, Clock, FixedClock, HostsConfig, LimitsConfig,
-    OAuthState, Principal, TokenKeys, router,
+    OAuthState, Principal, ScopeLog, TokenKeys, router,
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{Account, Membership, Role, Store, User, UserStatus};
@@ -78,6 +78,7 @@ async fn env_with_hosts(hosts: HostsConfig) -> Env {
         hosts,
         limits: LimitsConfig::default(),
         dev_http: true,
+        scope_log: ScopeLog::default(),
     };
     Env {
         _dir: dir,

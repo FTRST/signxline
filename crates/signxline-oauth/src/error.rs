@@ -16,6 +16,9 @@ pub enum OAuthError {
     UnauthorizedClient,
     UnsupportedGrantType,
     InvalidScope,
+    /// The user's consent for the integration key does not cover what the
+    /// grant needs (spec §7.2, D-0008): `400 consent_required`.
+    ConsentRequired,
     ServerError,
 }
 
@@ -29,6 +32,7 @@ impl OAuthError {
             OAuthError::UnauthorizedClient => "unauthorized_client",
             OAuthError::UnsupportedGrantType => "unsupported_grant_type",
             OAuthError::InvalidScope => "invalid_scope",
+            OAuthError::ConsentRequired => "consent_required",
             OAuthError::ServerError => "server_error",
         }
     }
@@ -46,11 +50,15 @@ impl OAuthError {
             }
             OAuthError::UnsupportedGrantType => "The grant type is not supported.",
             OAuthError::InvalidScope => "The requested scope is invalid or not allowed.",
+            OAuthError::ConsentRequired => {
+                "The user has not consented to the scopes this grant needs."
+            }
             OAuthError::ServerError => "The server could not complete the request.",
         }
     }
 
-    /// `401` for `invalid_client`, `500` for `server_error`, else `400`.
+    /// `401` for `invalid_client`, `500` for `server_error`, else `400`
+    /// (`consent_required` included, design §5.2).
     pub fn status(self) -> StatusCode {
         match self {
             OAuthError::InvalidClient => StatusCode::UNAUTHORIZED,
