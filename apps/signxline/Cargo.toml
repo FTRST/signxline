@@ -13,8 +13,12 @@ async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 figment.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
@@ -24,6 +28,7 @@ signxline-store.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -32,5 +37,6 @@ uuid.workspace = true
 [dev-dependencies]
 assert_cmd.workspace = true
 figment = { workspace = true, features = ["test"] }
+hyper = { workspace = true, features = ["client"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

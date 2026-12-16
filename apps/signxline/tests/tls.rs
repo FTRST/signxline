@@ -1,0 +1,624 @@
+//! TLS serving (spec §8.1) with certificates from `dev certs` (§8.2).
+
+mod common;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::routing::get;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use signxline::config::TlsConfig;
+use signxline::devcerts::{DevCertFiles, write_dev_certs};
+use signxline::{Boot, ServeRole, bootstrap};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_util::sync::CancellationToken;
+
+/// The longest any step may take before the test fails.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// New certificates from `dev certs`' library function in `dir`, and the
+/// `server.tls` setting for them.
+fn certs(dir: &Path) -> (DevCertFiles, TlsConfig) {
+    let files = write_dev_certs(&dir.join("certs"), &[], false).unwrap();
+    let tls = TlsConfig {
+        cert_file: files.cert.clone(),
+        key_file: files.key.clone(),
+    };
+    (files, tls)
+}
+
+/// A client that trusts only the CA in `ca`, speaks only `versions` and
+/// offers `alpn`.
+fn client(
+    ca: &Path,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    alpn: &[&[u8]],
+) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(ca).unwrap() {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    Arc::new(config)
+}
+
+/// The usual test client: TLS 1.2 and 1.3, HTTP/1.1.
+fn default_client(files: &DevCertFiles) -> Arc<rustls::ClientConfig> {
+    client(
+        &files.ca_cert,
+        &[&rustls::version::TLS13, &rustls::version::TLS12],
+        &[b"http/1.1"],
+    )
+}
+
+/// A TLS connection for `localhost` over `tcp`.
+async fn tls_over(tcp: TcpStream, config: Arc<rustls::ClientConfig>) -> TlsStream<TcpStream> {
+    let name = ServerName::try_from("localhost").unwrap();
+    tokio::time::timeout(WAIT, TlsConnector::from(config).connect(name, tcp))
+        .await
+        .expect("the handshake finishes in time")
+        .expect("the handshake succeeds")
+}
+
+async fn tls_connect(addr: SocketAddr, config: Arc<rustls::ClientConfig>) -> TlsStream<TcpStream> {
+    tls_over(TcpStream::connect(addr).await.unwrap(), config).await
+}
+
+/// `GET path` with `Host: localhost` over `stream` with HTTP/1.1: the
+/// status, the headers and the body.
+async fn get_over<S>(stream: S, path: &str) -> (StatusCode, HeaderMap, String)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = Request::get(path)
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let res = tokio::time::timeout(WAIT, sender.send_request(req))
+        .await
+        .expect("an answer in time")
+        .unwrap();
+    let (parts, body) = res.into_parts();
+    let body = to_bytes(Body::new(body), 1 << 20).await.unwrap();
+    (
+        parts.status,
+        parts.headers,
+        String::from_utf8(body.to_vec()).unwrap(),
+    )
+}
+
+/// A running server: its address, its shutdown and its task.
+struct Running {
+    addr: SocketAddr,
+    shutdown: CancellationToken,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Running {
+    /// Cancels the server and waits for it to end without an error.
+    async fn stop(self) {
+        self.shutdown.cancel();
+        tokio::time::timeout(WAIT, self.task)
+            .await
+            .expect("the server stops in time")
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The whole API (`serve` with role `api`) on a migrated app, with `tls`
+/// as `server.tls`, on a port the system picks.
+async fn start_app(dir: &Path, tls: Option<TlsConfig>) -> Running {
+    let mut config = common::config(dir);
+    config.server.tls = tls;
+    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = api.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(signxline::server::serve_with_listeners(
+        app,
+        ServeRole::Api,
+        HashMap::new(),
+        shutdown.clone(),
+        api,
+        metrics,
+    ));
+    Running {
+        addr,
+        shutdown,
+        task,
+    }
+}
+
+/// `serve_tls` alone with `router`.
+async fn start_tls(router: Router, tls: &TlsConfig) -> Running {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = CancellationToken::new();
+    let config = signxline::tls::server_config(tls).unwrap();
+    let task = tokio::spawn(signxline::tls::serve_tls(
+        listener,
+        config,
+        router,
+        shutdown.clone(),
+    ));
+    Running {
+        addr,
+        shutdown,
+        task,
+    }
+}
+
+/// A certificate or key that cannot be read stops `serve` before anything
+/// is made: the message names the file, never shows a key, and no token
+/// signing key exists afterwards.
+#[tokio::test]
+async fn serve_refuses_unreadable_cert() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, good) = certs(dir.path());
+    let missing = dir.path().join("missing.crt");
+    let key_text = std::fs::read_to_string(&files.key).unwrap();
+    let cases = [
+        // The certificate file is missing.
+        (
+            TlsConfig {
+                cert_file: missing.clone(),
+                key_file: good.key_file.clone(),
+            },
+            missing.clone(),
+        ),
+        // The key file is missing.
+        (
+            TlsConfig {
+                cert_file: good.cert_file.clone(),
+                key_file: missing.clone(),
+            },
+            missing.clone(),
+        ),
+        // The certificate file holds a key, not a certificate.
+        (
+            TlsConfig {
+                cert_file: files.key.clone(),
+                key_file: good.key_file.clone(),
+            },
+            files.key.clone(),
+        ),
+        // The key file holds a certificate, not a key.
+        (
+            TlsConfig {
+                cert_file: good.cert_file.clone(),
+                key_file: files.cert.clone(),
+            },
+            files.cert.clone(),
+        ),
+    ];
+    for (i, (tls, named)) in cases.into_iter().enumerate() {
+        let case = dir.path().join(format!("case-{i}"));
+        std::fs::create_dir(&case).unwrap();
+        let mut config = common::config(&case);
+        config.server.tls = Some(tls);
+        let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+        for role in [ServeRole::All, ServeRole::Api] {
+            let err = signxline::server::serve(
+                app.clone(),
+                role,
+                HashMap::new(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("an unreadable certificate or key stops start-up");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(&named.display().to_string()),
+                "case {i}: {text}"
+            );
+            for line in key_text.lines().filter(|l| !l.starts_with("-----")) {
+                assert!(!text.contains(line), "case {i} shows the key: {text}");
+            }
+        }
+        let mut tx = app.store.begin().await.unwrap();
+        let found = tx
+            .signing_keys(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert!(found.is_empty(), "case {i}: {found:?}");
+    }
+}
+
+/// The API over TLS, to a client that trusts only the generated CA.
+#[tokio::test]
+async fn tls_serves_with_dev_certs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let server = start_app(dir.path(), Some(tls)).await;
+    let stream = tls_connect(server.addr, default_client(&files)).await;
+    let (status, _, body) = get_over(stream, "/healthz").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+
+    // A client that trusts another CA refuses the server.
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (other_files, _) = certs(&other);
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let refused = tokio::time::timeout(
+        WAIT,
+        TlsConnector::from(default_client(&other_files)).connect(name, tcp),
+    )
+    .await
+    .expect("the handshake ends in time");
+    assert!(refused.is_err(), "a certificate from another CA is refused");
+
+    server.stop().await;
+}
+
+/// TLS 1.2 and TLS 1.3 each work alone; the server offers `h2` and
+/// `http/1.1`, and HTTP/2 is served.
+#[tokio::test]
+async fn tls_versions_are_12_and_13() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let config = signxline::tls::server_config(&tls).unwrap();
+    assert_eq!(
+        config.alpn_protocols,
+        [b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+
+    let server = start_app(dir.path(), Some(tls)).await;
+    for (version, expected) in [
+        (&rustls::version::TLS12, rustls::ProtocolVersion::TLSv1_2),
+        (&rustls::version::TLS13, rustls::ProtocolVersion::TLSv1_3),
+    ] {
+        let stream = tls_connect(
+            server.addr,
+            client(&files.ca_cert, &[version], &[b"http/1.1"]),
+        )
+        .await;
+        assert_eq!(stream.get_ref().1.protocol_version(), Some(expected));
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+        let (status, _, body) = get_over(stream, "/healthz").await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::OK, "ok"),
+            "{expected:?}"
+        );
+    }
+
+    // HTTP/2 through ALPN.
+    let stream = tls_connect(
+        server.addr,
+        client(
+            &files.ca_cert,
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+            &[b"h2"],
+        ),
+    )
+    .await;
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (mut sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let req = Request::get("https://localhost/healthz")
+        .body(Body::empty())
+        .unwrap();
+    let res = tokio::time::timeout(WAIT, sender.send_request(req))
+        .await
+        .expect("an answer in time")
+        .unwrap();
+    assert_eq!(res.version(), axum::http::Version::HTTP_2);
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = to_bytes(Body::new(res.into_body()), 1 << 20).await.unwrap();
+    assert_eq!(&body[..], b"ok");
+
+    server.stop().await;
+}
+
+/// Each request over TLS carries `ConnectInfo` with the client's address.
+#[tokio::test]
+async fn connect_info_present() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let router = Router::new().route(
+        "/peer",
+        get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+    );
+    let server = start_tls(router, &tls).await;
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let local = tcp.local_addr().unwrap();
+    let stream = tls_over(tcp, default_client(&files)).await;
+    let (status, _, body) = get_over(stream, "/peer").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, local.to_string());
+    server.stop().await;
+}
+
+/// A client that connects and sends nothing does not hold up others.
+#[tokio::test]
+async fn slow_handshake_does_not_block_accept() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let server = start_app(dir.path(), Some(tls)).await;
+    let mut idle = Vec::new();
+    for _ in 0..3 {
+        idle.push(TcpStream::connect(server.addr).await.unwrap());
+    }
+    let answered = tokio::time::timeout(Duration::from_secs(5), async {
+        let stream = tls_connect(server.addr, default_client(&files)).await;
+        get_over(stream, "/healthz").await
+    })
+    .await
+    .expect("served in under 5 s while silent connections wait");
+    assert_eq!((answered.0, answered.2.as_str()), (StatusCode::OK, "ok"));
+    drop(idle);
+    server.stop().await;
+}
+
+/// TLS responses carry HSTS, the plain `dev` path does not.
+#[tokio::test]
+async fn hsts_on_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let server = start_app(dir.path(), Some(tls)).await;
+    for path in ["/healthz", "/no-such-route"] {
+        let stream = tls_connect(server.addr, default_client(&files)).await;
+        let (_, headers, _) = get_over(stream, path).await;
+        assert_eq!(
+            headers
+                .get("strict-transport-security")
+                .map(|v| v.to_str().unwrap()),
+            Some("max-age=31536000"),
+            "{path}"
+        );
+    }
+    server.stop().await;
+
+    let plain_dir = dir.path().join("plain");
+    std::fs::create_dir(&plain_dir).unwrap();
+    let server = start_app(&plain_dir, None).await;
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let (status, headers, _) = get_over(tcp, "/healthz").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers.get("strict-transport-security").is_none(),
+        "{headers:?}"
+    );
+    server.stop().await;
+}
+
+/// On shutdown a request in flight still completes; then `serve_tls`
+/// returns and the port is closed.
+#[tokio::test]
+async fn graceful_shutdown_with_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let (started_tx, mut started) = mpsc::channel::<()>(1);
+    let release = Arc::new(Notify::new());
+    let handler_release = release.clone();
+    let router = Router::new().route(
+        "/slow",
+        get(move || {
+            let started_tx = started_tx.clone();
+            let release = handler_release.clone();
+            async move {
+                started_tx.send(()).await.unwrap();
+                release.notified().await;
+                "done"
+            }
+        }),
+    );
+    let Running {
+        addr,
+        shutdown,
+        mut task,
+    } = start_tls(router, &tls).await;
+
+    let stream = tls_connect(addr, default_client(&files)).await;
+    let request = tokio::spawn(get_over(stream, "/slow"));
+    tokio::time::timeout(WAIT, started.recv())
+        .await
+        .expect("the handler starts in time")
+        .unwrap();
+
+    shutdown.cancel();
+    // The request is still in flight, so the server waits for it.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut task)
+            .await
+            .is_err(),
+        "serve_tls ended with a request in flight"
+    );
+    release.notify_one();
+
+    let (status, _, body) = tokio::time::timeout(WAIT, request)
+        .await
+        .expect("the request completes in time")
+        .unwrap();
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "done"));
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("serve_tls ends in time")
+        .unwrap()
+        .unwrap();
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "the port no longer accepts"
+    );
+}
+
+/// Garbage instead of a handshake, or a client that refuses the
+/// certificate, ends that connection only.
+#[tokio::test]
+async fn bad_handshake_keeps_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let server = start_app(dir.path(), Some(tls)).await;
+
+    let mut raw = TcpStream::connect(server.addr).await.unwrap();
+    raw.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    raw.write_all(&[0x16, 0x03, 0x01, 0xff, 0xff, 0x00, 0x13, 0x37])
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    // The server ends the connection (an alert, then EOF or a reset).
+    let _ = tokio::time::timeout(WAIT, raw.read_to_end(&mut seen))
+        .await
+        .expect("the server closes the bad connection in time");
+    assert!(
+        !String::from_utf8_lossy(&seen).contains("200 OK"),
+        "plain HTTP is not served on the TLS port"
+    );
+
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (other_files, _) = certs(&other);
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let refused = tokio::time::timeout(
+        WAIT,
+        TlsConnector::from(default_client(&other_files)).connect(name, tcp),
+    )
+    .await
+    .expect("the handshake ends in time");
+    assert!(refused.is_err());
+
+    let stream = tls_connect(server.addr, default_client(&files)).await;
+    let (status, _, body) = get_over(stream, "/healthz").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+    server.stop().await;
+}
+
+/// Without `server.tls`, a listener the caller bound off loopback is
+/// refused like `server.listen` off loopback, before anything is made.
+#[tokio::test]
+async fn plain_listener_off_loopback_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Arc::new(
+        bootstrap(common::config(dir.path()), Boot::Migrate)
+            .await
+            .unwrap(),
+    );
+    let api = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let metrics = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err = signxline::server::serve_with_listeners(
+        app.clone(),
+        ServeRole::Api,
+        HashMap::new(),
+        CancellationToken::new(),
+        api,
+        metrics,
+    )
+    .await
+    .expect_err("plain HTTP off loopback is refused");
+    assert!(err.to_string().contains("loopback"), "{err}");
+    let mut tx = app.store.begin().await.unwrap();
+    let found = tx
+        .signing_keys(signxline_store::KeyPurpose::Token)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// A server certificate for `name`, signed with the `dev certs` CA's key
+/// under the CA's name, written next to the CA as `<name>.crt`/`.key`.
+fn leaf_from_dev_ca(files: &DevCertFiles, name: &str) -> TlsConfig {
+    let ca_key =
+        rcgen::KeyPair::from_pem(&std::fs::read_to_string(&files.ca_key).unwrap()).unwrap();
+    let mut ca = rcgen::CertificateParams::default();
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, "signxline dev CA");
+    ca.distinguished_name = dn;
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut leaf = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+    leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let cert = leaf.signed_by(&key, &issuer).unwrap();
+    let dir = files.ca_cert.parent().unwrap();
+    let tls = TlsConfig {
+        cert_file: dir.join(format!("{name}.crt")),
+        key_file: dir.join(format!("{name}.key")),
+    };
+    std::fs::write(&tls.cert_file, cert.pem()).unwrap();
+    std::fs::write(&tls.key_file, key.serialize_pem()).unwrap();
+    tls
+}
+
+/// The `dev certs` CA is constrained to its names, for both kinds of name
+/// also when only one kind is given: a certificate its key signs for
+/// another host or address is not trusted, while one for its own name is
+/// (which shows the test's certificate is otherwise sound).
+#[tokio::test]
+async fn dev_ca_signs_only_its_names() {
+    let cases: [(&[&str], &str, bool); 7] = [
+        (&[], "localhost", true),
+        (&[], "127.0.0.1", true),
+        (&[], "other.example", false),
+        (&["10.0.0.5"], "localhost", false),
+        (&["10.0.0.5"], "127.0.0.1", false),
+        (&["app.test"], "127.0.0.1", false),
+        (&["app.test"], "other.example", false),
+    ];
+    let router = Router::new().route("/", get(|| async { "ok" }));
+    for (ca_names, name, trusted) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = ca_names.iter().map(|n| (*n).to_owned()).collect();
+        let files = write_dev_certs(&dir.path().join("certs"), &names, false).unwrap();
+        let tls = leaf_from_dev_ca(&files, name);
+        let server = start_tls(router.clone(), &tls).await;
+        let tcp = TcpStream::connect(server.addr).await.unwrap();
+        let server_name = ServerName::try_from(name.to_owned()).unwrap();
+        let result = tokio::time::timeout(
+            WAIT,
+            TlsConnector::from(default_client(&files)).connect(server_name, tcp),
+        )
+        .await
+        .expect("the handshake finishes in time");
+        assert_eq!(
+            result.is_ok(),
+            trusted,
+            "CA for {ca_names:?}, leaf for {name}: {:?}",
+            result.err()
+        );
+        server.stop().await;
+    }
+}
+
+/// A wildcard name is refused before anything is written.
+#[test]
+fn dev_certs_refuses_wildcard() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("certs");
+    let err = write_dev_certs(&out, &["*.app.test".to_owned()], false).unwrap_err();
+    assert!(err.to_string().contains("wildcard"), "{err}");
+    assert!(!out.exists());
+}

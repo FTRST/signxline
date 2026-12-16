@@ -972,12 +972,9 @@ async fn serve_refuses_config_before_first_key() {
             tokio_util::sync::CancellationToken::new(),
         )
         .await
-        .expect_err("prod mode is refused");
-        assert!(
-            err.to_string()
-                .contains("TLS serving comes with Plan 1.2 part 4"),
-            "{err}"
-        );
+        .expect_err("prod mode without TLS is refused");
+        assert!(err.to_string().contains("server.tls"), "{err}");
+        assert!(err.to_string().contains("plain HTTP"), "{err}");
     }
     let mut tx = app.store.begin().await.unwrap();
     let found = tx
@@ -1011,10 +1008,151 @@ fn serve_refused_config_exits_2() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(err.contains("server.mode is prod"), "{err}");
+    assert!(err.contains("server.tls"), "{err}");
+    assert!(err.contains("plain HTTP"), "{err}");
+}
+
+// ------------------------------------------------------------- dev certs
+
+/// Runs `dev certs` with `args` (no configuration file).
+fn dev_certs(args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("signxline")
+        .unwrap()
+        .args(["dev", "certs"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+const DEV_FILES: [&str; 4] = ["ca.crt", "ca.key", "tls.crt", "tls.key"];
+
+/// The four files' contents in `dir`.
+fn dev_files(dir: &Path) -> Vec<Vec<u8>> {
+    DEV_FILES
+        .iter()
+        .map(|f| std::fs::read(dir.join(f)).unwrap())
+        .collect()
+}
+
+#[test]
+fn dev_certs_refuses_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("certs");
+    let out_arg = out_dir.to_str().unwrap();
+
+    let first = dev_certs(&["--out", out_arg]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let before = dev_files(&out_dir);
+    let text = String::from_utf8(first.stdout).unwrap();
+    assert!(text.contains("NODE_EXTRA_CA_CERTS="), "{text}");
+    assert!(text.contains("certifi"), "{text}");
+    assert!(text.contains("PKCS12"), "{text}");
+    assert!(text.contains("update-ca-certificates"), "{text}");
     assert!(
-        err.contains("TLS serving comes with Plan 1.2 part 4"),
-        "{err}"
+        text.contains("cert_file:") && text.contains("key_file:"),
+        "{text}"
     );
+    assert!(!text.to_ascii_lowercase().contains("docusign"), "{text}");
+    assert!(!text.contains("PRIVATE KEY"), "no key is printed: {text}");
+    for key in [&before[1], &before[3]] {
+        let pem = String::from_utf8(key.clone()).unwrap();
+        let body: Vec<&str> = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        assert!(!body.is_empty());
+        for line in body {
+            assert!(!text.contains(line), "no key is printed");
+        }
+    }
+
+    // Again without --force: refused, nothing changed.
+    let second = dev_certs(&["--out", out_arg]);
+    assert!(!second.status.success());
+    let err = stderr(&second);
+    assert!(err.contains("--force"), "{err}");
+    assert!(err.contains("exists"), "{err}");
+    assert_eq!(dev_files(&out_dir), before, "unchanged byte for byte");
+
+    // One file is enough to refuse.
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("tls.key"), b"mine").unwrap();
+    let refused = dev_certs(&["--out", other.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("tls.key"), "{}", stderr(&refused));
+    assert_eq!(std::fs::read(other.join("tls.key")).unwrap(), b"mine");
+    for f in ["ca.crt", "ca.key", "tls.crt"] {
+        assert!(!other.join(f).exists(), "{f} was written");
+    }
+
+    // With --force: replaced, with new keys and certificates.
+    let forced = dev_certs(&["--out", out_arg, "--force"]);
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    let after = dev_files(&out_dir);
+    for (i, name) in DEV_FILES.iter().enumerate() {
+        assert_ne!(after[i], before[i], "{name} was not replaced");
+    }
+
+    // Names are used as given; an empty one is refused.
+    let named = dir.path().join("named");
+    let out = dev_certs(&[
+        "--out",
+        named.to_str().unwrap(),
+        "--name",
+        "app.test",
+        "--name",
+        "10.0.0.5",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("app.test, 10.0.0.5"), "{text}");
+    let empty = dir.path().join("empty");
+    let out = dev_certs(&["--out", empty.to_str().unwrap(), "--name", ""]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--name is empty"), "{}", stderr(&out));
+    assert!(!empty.join("ca.crt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dev_certs_key_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let out_arg = dir.path().to_str().unwrap();
+    let mode = |f: &str| {
+        std::fs::metadata(dir.path().join(f))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    for args in [vec!["--out", out_arg], vec!["--out", out_arg, "--force"]] {
+        let out = dev_certs(&args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(mode("ca.key"), 0o600, "{args:?}");
+        assert_eq!(mode("tls.key"), 0o600, "{args:?}");
+    }
+    // A key file that was wider before --force is 0600 afterwards.
+    std::fs::set_permissions(
+        dir.path().join("tls.key"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let out = dev_certs(&["--out", out_arg, "--force"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(mode("tls.key"), 0o600);
+    assert_eq!(mode("ca.key"), 0o600);
+}
+
+#[test]
+fn dev_certs_help_names_no_docusign_host() {
+    let out = Command::cargo_bin("signxline")
+        .unwrap()
+        .args(["dev", "certs", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("localhost"), "{text}");
+    assert!(!text.to_ascii_lowercase().contains("docusign"), "{text}");
 }
 
 #[test]
