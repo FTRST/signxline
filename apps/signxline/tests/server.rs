@@ -80,7 +80,12 @@ async fn oauth_routes_merged_behind_host_check() {
         app.clone().oneshot(req)
     };
     let res = send("/oauth/userinfo", "localhost:8080").await.unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
+    // Served (Task 9): no bearer token, so 401 with a plain challenge.
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        res.headers().get("www-authenticate").map(|v| v.as_bytes()),
+        Some(&b"Bearer"[..])
+    );
     assert!(res.headers().get("x-request-id").is_some());
     let res = send("/oauth/userinfo", "api.example").await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);

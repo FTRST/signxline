@@ -199,7 +199,18 @@ async fn token_response_no_store() {
     assert_no_store(&headers, "an error");
     for (method, path) in &ROUTES[1..] {
         let (status, headers, body) = send(&e.app, request(method, path, Some(OAUTH_HOST))).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
+        if *path == "/oauth/userinfo" {
+            // Built in Task 9: without a bearer token, 401 with a plain
+            // challenge (RFC 6750 §3.1).
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert_eq!(
+                headers.get(header::WWW_AUTHENTICATE).map(|v| v.as_bytes()),
+                Some(&b"Bearer"[..]),
+                "{path}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}");
+        }
         assert!(body.is_empty(), "{path}");
         assert_no_store(&headers, path);
     }

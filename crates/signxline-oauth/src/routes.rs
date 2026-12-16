@@ -16,6 +16,7 @@ use axum::routing::{get, post};
 use crate::error::OAuthError;
 use crate::host::require_oauth_host;
 use crate::state::OAuthState;
+use crate::userinfo;
 
 /// The OAuth addresses: `/oauth/token`, `/oauth/auth`, `/oauth/userinfo`,
 /// `/logout` and `/oauth/logout`. Plan 1.2's later tasks add their
@@ -49,8 +50,8 @@ fn inner(state: Arc<OAuthState>) -> Router {
         .route("/oauth/token", post(token))
         // Task 10 replaces this with the authorization request.
         .route("/oauth/auth", get(not_yet))
-        // Task 9 replaces this with userinfo.
-        .route("/oauth/userinfo", get(not_yet))
+        // With a bearer token (spec §7.4, §9).
+        .route("/oauth/userinfo", get(userinfo::userinfo))
         // Task 13 replaces these with logout (spec §7.5).
         .route("/logout", get(not_yet))
         .route("/oauth/logout", get(not_yet))

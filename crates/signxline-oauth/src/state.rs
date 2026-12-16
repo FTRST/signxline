@@ -54,6 +54,30 @@ pub struct OAuthState {
     pub dev_http: bool,
 }
 
+impl OAuthState {
+    /// The access tokens' `iss`: `https://` and the first OAuth host (spec
+    /// §7.6). `https://` also in `dev` mode: the issuer names the server, not
+    /// the transport of one request, so a token's `iss` does not change when
+    /// TLS is switched on. `None` when no OAuth host is configured.
+    pub fn issuer(&self) -> Option<String> {
+        self.hosts
+            .oauth
+            .first()
+            .map(|host| format!("https://{host}"))
+    }
+
+    /// The accounts' `base_uri` in `/oauth/userinfo`: `https://` and the
+    /// first REST host (spec §7.4, D-0126). `https://` also in `dev` mode,
+    /// since the SDKs build their URLs that way. `None` when no REST host is
+    /// configured.
+    pub fn rest_base_uri(&self) -> Option<String> {
+        self.hosts
+            .rest
+            .first()
+            .map(|host| format!("https://{host}"))
+    }
+}
+
 impl fmt::Debug for OAuthState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuthState")
