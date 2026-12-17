@@ -146,8 +146,11 @@ A new migration takes its number when your branch merges: the next one after
 the latest on `main`, the same number in both folders. Don't reserve a
 number while you work. If `main` gains a migration first, rename yours
 before merging. Never edit or delete a migration once it has merged:
-databases in use have already run it, so put the change in a new one. Name
-it in lower case letters, digits and underscores; the numbers in each folder
+databases in use have already run it, so put the change in a new one. A
+change of line endings alone (CRLF to LF, or back) counts as an edit too,
+although the store's checksum reads CRLF as LF: the check compares the
+file's bytes. Name
+a migration in lower case letters, digits and underscores; the numbers in each folder
 run from `0001` without gaps or repeats. The `migrations` check catches a
 stale number, an edited or deleted merged migration, a bad name, a repeat,
 a gap and a number in only one folder on the pull request. It checks your

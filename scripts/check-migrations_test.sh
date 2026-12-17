@@ -52,7 +52,8 @@ run_case() {
 	expect "$name" "$base" "$want" "$has" "$hasnt"
 }
 
-# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain> [<merged-ref>]:
+# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain> [<merged-ref>]
+# (a <must-contain> that starts with "=" is a whole line):
 # runs the check of <branch> against <base-ref>, then returns to main.
 expect() {
 	local name=$1 base=$2 want=$3 has=$4 hasnt=$5
@@ -62,7 +63,11 @@ expect() {
 	if [ "$got" -ne "$want" ]; then
 		echo "FAIL $name (exit $got, want $want)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
 	fi
-	if [ -n "$has" ] && ! grep -qF -- "$has" <<<"$out"; then
+	# A <must-contain> that starts with "=" must match a whole line.
+	if [[ $has == =* ]] && ! grep -qxF -- "${has#=}" <<<"$out"; then
+		echo "FAIL $name (no line is ${has#=})"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
+	fi
+	if [ -n "$has" ] && [[ $has != =* ]] && ! grep -qF -- "$has" <<<"$out"; then
 		echo "FAIL $name (output lacks $has)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
 	fi
 	if [ -n "$hasnt" ] && grep -qF -- "$hasnt" <<<"$out"; then
@@ -87,6 +92,13 @@ run_case deleted main 1 "postgres/0002_jobs.sql was deleted" "sqlite/0002_jobs.s
 # Two migrations with one number, added after the base was checked.
 run_case same-number main 1 "share the number 0003" "0003_f.sql is numbered" -- "$mig/sqlite/0003_f.sql" "$mig/sqlite/0003_g.sql" "$mig/postgres/0003_f.sql"
 run_case gap main 1 "migration 0003 is missing from $mig/sqlite" "" -- "$mig/sqlite/0004_h.sql" "$mig/postgres/0004_h.sql"
+# One error per gap, as a range when it spans several numbers.
+run_case big-gap main 1 "migrations 0003 to 9998 are missing from $mig/sqlite" "migration 0003 is missing" -- "$mig/sqlite/9999_big.sql" "$mig/postgres/9999_big.sql"
+expect big-gap main 1 "migrations 0003 to 9998 are missing from $mig/postgres" "migration 9998 is missing"
+expect big-gap main 1 "=2 migration problem(s); 2 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+run_case two-gaps main 1 "migration 0003 is missing from $mig/postgres" "migration 0005 is missing" -- "$mig/sqlite/0004_x.sql" "$mig/postgres/0004_x.sql" "$mig/sqlite/0007_x.sql" "$mig/postgres/0007_x.sql"
+expect two-gaps main 1 "migrations 0005 to 0006 are missing from $mig/sqlite" "migration 0006 is missing"
+expect two-gaps main 1 "=4 migration problem(s); 4 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
 run_case bad-name main 1 "sqlite/0003-i.sql is not a migration file name" "" -- "$mig/sqlite/0003-i.sql"
 run_case upper-name main 1 "postgres/0003_J.sql is not a migration file name" "" -- "$mig/sqlite/0003_j.sql" "$mig/postgres/0003_J.sql"
 run_case not-sql main 1 "sqlite/notes.md is not a migration file name" "" -- "$mig/sqlite/notes.md"
@@ -94,6 +106,17 @@ run_case nested main 1 "sqlite/old/0003_k.sql is not a migration file name" "" -
 run_case one-folder main 1 "migration 0003 is in $mig/sqlite but not in $mig/postgres" "" -- "$mig/sqlite/0003_l.sql"
 run_case other-folder main 1 "migration 0003 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/postgres/0003_m.sql"
 run_case different-numbers main 1 "migration 0004 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/sqlite/0003_n.sql" "$mig/postgres/0003_n.sql" "$mig/postgres/0004_n.sql" "$mig/sqlite/0005_n.sql"
+# Only sqlite/ and postgres/ may hold anything: a misspelled folder never runs.
+run_case misspelled-folder main 1 "postgresql/0003_t.sql is outside the driver folders" "postgres/0001" -- "$mig/sqlite/0003_t.sql" "$mig/postgres/0003_t.sql" "$mig/postgresql/0003_t.sql"
+# A misspelled folder that is a symlink to a driver folder runs nothing either.
+git checkout -q -b symlinked-folder main
+ln -s postgres "$mig/postgresql"
+git add -A && git commit -qm symlinked-folder
+expect symlinked-folder main 1 "$mig/postgresql is outside the driver folders" "postgres/0001"
+expect symlinked-folder main 1 "=1 migration problem(s); 0 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+run_case top-level-file main 1 "$mig/0003_u.sql is outside the driver folders" "" -- "$mig/0003_u.sql"
+# A name git quotes is reported as such, not as outside the driver folders.
+run_case quoted-name main 1 "holds a character outside" "is outside the driver folders" -- "$mig/sqlite/0003_é.sql" "$mig/postgres/0003_e.sql"
 run_case renamed main 1 "sqlite/0002_jobs.sql was deleted" "" -- "$mig/sqlite/0002_jobs.sql>$mig/sqlite/0002_queue.sql"
 run_case mode-change main 1 "sqlite/0001_foundation.sql was changed" "" -- "*$mig/sqlite/0001_foundation.sql"
 run_case to-symlink main 1 "postgres/0002_jobs.sql was changed" "" -- "@$mig/postgres/0002_jobs.sql"
@@ -141,6 +164,43 @@ expect upper lower 0 "0 new migration(s)" "::error" main
 expect upper lower 1 "sqlite/0004_r.sql was changed" "" lower
 expect upper-edits-main lower 1 "postgres/0001_foundation.sql was changed" "sqlite/0004_r.sql" main
 expect upper lower 2 "nosuchmerged" "" nosuchmerged
+# A stacked branch whose base "lower" was squash-merged into main, then
+# retargeted to main: its fork point is still the old main, so only the
+# comparison with main itself sees it change lower's migration.
+git checkout -q -b squash-lower main
+echo "-- squash-lower" > "$mig/sqlite/0004_v.sql"
+echo "-- squash-lower" > "$mig/postgres/0004_v.sql"
+git add -A && git commit -qm squash-lower
+git checkout -q -b squash-upper squash-lower
+echo "-- fixed" >> "$mig/sqlite/0004_v.sql"
+git add -A && git commit -qm squash-upper
+git checkout -q -b squash-upper-adds squash-lower
+echo "-- adds" > "$mig/sqlite/0005_w.sql"
+echo "-- adds" > "$mig/postgres/0005_w.sql"
+git add -A && git commit -qm squash-upper-adds
+git checkout -q -b squash-main main
+git checkout -q squash-lower -- "$mig"
+git commit -qm "squash of squash-lower"
+expect squash-upper squash-main 1 "sqlite/0004_v.sql differs from squash-main" "postgres/0004_v.sql" squash-main
+expect squash-upper squash-main 1 "1 migration problem(s)" "" squash-main
+expect squash-upper-adds squash-main 0 "2 new migration(s)" "::error" squash-main
+# Still stacked on squash-lower when it was squash-merged: caught before the
+# retarget too, which is how CI runs it (base lower, merged main).
+expect squash-upper squash-lower 1 "sqlite/0004_v.sql differs from squash-main" "" squash-main
+# On purpose: a branch cut before its base got a later fix holds the older
+# copy, though it never edited it; it must be brought up to date first.
+git checkout -q -b squash-lower-fixed squash-lower
+echo "-- later fix" >> "$mig/postgres/0004_v.sql"
+git add -A && git commit -qm squash-lower-fixed
+git checkout -q -b squash-stale squash-lower
+echo stale > docs-stale.md
+git add -A && git commit -qm squash-stale
+git checkout -q -b squash-main-fixed main
+git checkout -q squash-lower-fixed -- "$mig"
+git commit -qm "squash of squash-lower-fixed"
+expect squash-stale squash-main-fixed 1 "postgres/0004_v.sql differs from squash-main-fixed; bring the branch up to date with squash-main-fixed" "sqlite/0004_v.sql" squash-main-fixed
+# Changed since the fork point and at <merged>: reported once.
+expect upper-edits-main lower 1 "1 migration problem(s)" "differs from" main
 # A base that was never fetched must be an error, not "ok".
 run_case missing-ref nosuchref 2 "nosuchref" "" -- docs/y.md
 
@@ -161,6 +221,10 @@ fi
 new_repo "$tmp/without"
 run_case no-folders main 0 "0 new migration(s)" "" -- docs/z.md
 run_case first-migration main 0 "2 new migration(s)" "" -- "$mig/sqlite/0001_foundation.sql" "$mig/postgres/0001_foundation.sql"
+# A gap at the start of the numbering, a single number and a range.
+run_case gap-at-one main 1 "migration 0001 is missing from $mig/sqlite" "" -- "$mig/sqlite/0002_a.sql" "$mig/postgres/0002_a.sql"
+run_case range-at-one main 1 "migrations 0001 to 0002 are missing from $mig/postgres" "" -- "$mig/sqlite/0003_a.sql" "$mig/postgres/0003_a.sql"
+expect range-at-one main 1 "=2 migration problem(s); 2 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
 
 if [ "$fails" -gt 0 ]; then
 	echo "$fails case(s) failed"
