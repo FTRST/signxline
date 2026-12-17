@@ -94,6 +94,11 @@ run_case nested main 1 "sqlite/old/0003_k.sql is not a migration file name" "" -
 run_case one-folder main 1 "migration 0003 is in $mig/sqlite but not in $mig/postgres" "" -- "$mig/sqlite/0003_l.sql"
 run_case other-folder main 1 "migration 0003 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/postgres/0003_m.sql"
 run_case different-numbers main 1 "migration 0004 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/sqlite/0003_n.sql" "$mig/postgres/0003_n.sql" "$mig/postgres/0004_n.sql" "$mig/sqlite/0005_n.sql"
+# Only sqlite/ and postgres/ may hold anything: a misspelled folder never runs.
+run_case misspelled-folder main 1 "postgresql/0003_t.sql is outside the driver folders" "postgres/0001" -- "$mig/sqlite/0003_t.sql" "$mig/postgres/0003_t.sql" "$mig/postgresql/0003_t.sql"
+run_case top-level-file main 1 "$mig/0003_u.sql is outside the driver folders" "" -- "$mig/0003_u.sql"
+# A name git quotes is reported as such, not as outside the driver folders.
+run_case quoted-name main 1 "holds a character outside" "is outside the driver folders" -- "$mig/sqlite/0003_é.sql" "$mig/postgres/0003_e.sql"
 run_case renamed main 1 "sqlite/0002_jobs.sql was deleted" "" -- "$mig/sqlite/0002_jobs.sql>$mig/sqlite/0002_queue.sql"
 run_case mode-change main 1 "sqlite/0001_foundation.sql was changed" "" -- "*$mig/sqlite/0001_foundation.sql"
 run_case to-symlink main 1 "postgres/0002_jobs.sql was changed" "" -- "@$mig/postgres/0002_jobs.sql"

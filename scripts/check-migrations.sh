@@ -15,7 +15,8 @@
 #   named NNNN_<name>.sql (<name> in lower case letters, digits and
 #   underscores), two migrations with the same number in one folder, a gap
 #   in a folder's numbering (it starts at 0001), or a number that is in one
-#   of sqlite/ and postgres/ but not the other.
+#   of sqlite/ and postgres/ but not the other; any file under
+#   crates/signxline-store/migrations/ outside those two folders.
 set -euo pipefail
 # [a-z] below means lower case ASCII only in the C locale.
 export LC_ALL=C
@@ -76,6 +77,25 @@ while IFS=$'\t' read -r status path; do
 	D) err "$path" "merged migration $path was deleted; restore it, and undo its effect in a new migration instead" ;;
 	*) err "$path" "merged migration $path was changed; restore it as it was where the branch left $merged ($fork), and put the change in a new migration instead" ;;
 	esac
+done <<<"$lines"
+
+# Only the driver folders hold migrations: a file anywhere else under $root,
+# such as a misspelled postgresql/, would never run. core.quotePath is pinned
+# so that a byte outside ASCII is quoted whatever the user's git config says.
+git_lines -c core.quotePath=true ls-tree -r --name-only "$head" -- "$root/"
+while IFS= read -r path; do
+	[ -n "$path" ] || continue
+	# git quotes a path with a quote, a backslash, a control character or a
+	# byte outside ASCII; no migration file name holds one.
+	if [[ $path == \"* ]]; then
+		err "" "$path under $root/ holds a character outside lower case letters, digits, underscores, dots and slashes; name a migration $root/<driver>/NNNN_<name>.sql"
+		continue
+	fi
+	inside=
+	for driver in "${drivers[@]}"; do
+		[[ $path == "$root/$driver/"* ]] && inside=1
+	done
+	[ -n "$inside" ] || err "$path" "$path is outside the driver folders; a migration goes in $root/sqlite/ and $root/postgres/, and nothing else goes under $root/"
 done <<<"$lines"
 
 declare -A numbers # driver -> space-separated numbers at <head>
