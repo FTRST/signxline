@@ -108,6 +108,12 @@ run_case other-folder main 1 "migration 0003 is in $mig/postgres but not in $mig
 run_case different-numbers main 1 "migration 0004 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/sqlite/0003_n.sql" "$mig/postgres/0003_n.sql" "$mig/postgres/0004_n.sql" "$mig/sqlite/0005_n.sql"
 # Only sqlite/ and postgres/ may hold anything: a misspelled folder never runs.
 run_case misspelled-folder main 1 "postgresql/0003_t.sql is outside the driver folders" "postgres/0001" -- "$mig/sqlite/0003_t.sql" "$mig/postgres/0003_t.sql" "$mig/postgresql/0003_t.sql"
+# A misspelled folder that is a symlink to a driver folder runs nothing either.
+git checkout -q -b symlinked-folder main
+ln -s postgres "$mig/postgresql"
+git add -A && git commit -qm symlinked-folder
+expect symlinked-folder main 1 "$mig/postgresql is outside the driver folders" "postgres/0001"
+expect symlinked-folder main 1 "=1 migration problem(s); 0 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
 run_case top-level-file main 1 "$mig/0003_u.sql is outside the driver folders" "" -- "$mig/0003_u.sql"
 # A name git quotes is reported as such, not as outside the driver folders.
 run_case quoted-name main 1 "holds a character outside" "is outside the driver folders" -- "$mig/sqlite/0003_é.sql" "$mig/postgres/0003_e.sql"
