@@ -167,10 +167,20 @@ for driver in "${drivers[@]}"; do
 		seen[$n]=$name
 		((n > max)) && max=$n
 	done <<<"$lines"
+	# One error per gap, not per missing number: a 9999_big.sql would
+	# otherwise print thousands of lines.
 	for ((n = 1; n <= max; n++)); do
-		if [ -z "${seen[$n]:-}" ]; then
-			err "" "$(printf 'migration %04d is missing from %s (numbers run from 0001 without gaps); renumber the migrations above it, or bring the branch up to date with %s first' "$n" "$dir" "$base")"
+		[ -z "${seen[$n]:-}" ] || continue
+		first=$n
+		while ((n < max)) && [ -z "${seen[$((n + 1))]:-}" ]; do
+			n=$((n + 1))
+		done
+		if ((first == n)); then
+			missing=$(printf 'migration %04d is missing' "$n")
+		else
+			missing=$(printf 'migrations %04d to %04d are missing' "$first" "$n")
 		fi
+		err "" "$(printf '%s from %s (numbers run from 0001 without gaps); renumber the migrations above the gap, or bring the branch up to date with %s first' "$missing" "$dir" "$base")"
 	done
 	numbers[$driver]=" ${!seen[*]} "
 	unset seen

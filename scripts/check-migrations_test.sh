@@ -52,7 +52,8 @@ run_case() {
 	expect "$name" "$base" "$want" "$has" "$hasnt"
 }
 
-# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain> [<merged-ref>]:
+# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain> [<merged-ref>]
+# (a <must-contain> that starts with "=" is a whole line):
 # runs the check of <branch> against <base-ref>, then returns to main.
 expect() {
 	local name=$1 base=$2 want=$3 has=$4 hasnt=$5
@@ -62,7 +63,11 @@ expect() {
 	if [ "$got" -ne "$want" ]; then
 		echo "FAIL $name (exit $got, want $want)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
 	fi
-	if [ -n "$has" ] && ! grep -qF -- "$has" <<<"$out"; then
+	# A <must-contain> that starts with "=" must match a whole line.
+	if [[ $has == =* ]] && ! grep -qxF -- "${has#=}" <<<"$out"; then
+		echo "FAIL $name (no line is ${has#=})"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
+	fi
+	if [ -n "$has" ] && [[ $has != =* ]] && ! grep -qF -- "$has" <<<"$out"; then
 		echo "FAIL $name (output lacks $has)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
 	fi
 	if [ -n "$hasnt" ] && grep -qF -- "$hasnt" <<<"$out"; then
@@ -87,6 +92,13 @@ run_case deleted main 1 "postgres/0002_jobs.sql was deleted" "sqlite/0002_jobs.s
 # Two migrations with one number, added after the base was checked.
 run_case same-number main 1 "share the number 0003" "0003_f.sql is numbered" -- "$mig/sqlite/0003_f.sql" "$mig/sqlite/0003_g.sql" "$mig/postgres/0003_f.sql"
 run_case gap main 1 "migration 0003 is missing from $mig/sqlite" "" -- "$mig/sqlite/0004_h.sql" "$mig/postgres/0004_h.sql"
+# One error per gap, as a range when it spans several numbers.
+run_case big-gap main 1 "migrations 0003 to 9998 are missing from $mig/sqlite" "migration 0003 is missing" -- "$mig/sqlite/9999_big.sql" "$mig/postgres/9999_big.sql"
+expect big-gap main 1 "migrations 0003 to 9998 are missing from $mig/postgres" "migration 9998 is missing"
+expect big-gap main 1 "=2 migration problem(s); 2 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+run_case two-gaps main 1 "migration 0003 is missing from $mig/postgres" "migration 0005 is missing" -- "$mig/sqlite/0004_x.sql" "$mig/postgres/0004_x.sql" "$mig/sqlite/0007_x.sql" "$mig/postgres/0007_x.sql"
+expect two-gaps main 1 "migrations 0005 to 0006 are missing from $mig/sqlite" "migration 0006 is missing"
+expect two-gaps main 1 "=4 migration problem(s); 4 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
 run_case bad-name main 1 "sqlite/0003-i.sql is not a migration file name" "" -- "$mig/sqlite/0003-i.sql"
 run_case upper-name main 1 "postgres/0003_J.sql is not a migration file name" "" -- "$mig/sqlite/0003_j.sql" "$mig/postgres/0003_J.sql"
 run_case not-sql main 1 "sqlite/notes.md is not a migration file name" "" -- "$mig/sqlite/notes.md"
@@ -203,6 +215,10 @@ fi
 new_repo "$tmp/without"
 run_case no-folders main 0 "0 new migration(s)" "" -- docs/z.md
 run_case first-migration main 0 "2 new migration(s)" "" -- "$mig/sqlite/0001_foundation.sql" "$mig/postgres/0001_foundation.sql"
+# A gap at the start of the numbering, a single number and a range.
+run_case gap-at-one main 1 "migration 0001 is missing from $mig/sqlite" "" -- "$mig/sqlite/0002_a.sql" "$mig/postgres/0002_a.sql"
+run_case range-at-one main 1 "migrations 0001 to 0002 are missing from $mig/postgres" "" -- "$mig/sqlite/0003_a.sql" "$mig/postgres/0003_a.sql"
+expect range-at-one main 1 "=2 migration problem(s); 2 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
 
 if [ "$fails" -gt 0 ]; then
 	echo "$fails case(s) failed"
