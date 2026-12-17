@@ -122,6 +122,10 @@ Contributors work from a fork. Nobody pushes directly to this repository.
 1. Fork the repository and create a branch from `main`.
 2. Claim the item or bug (see [`docs/paths/README.md`](docs/paths/README.md#claiming)),
    then make your change. Keep each pull request focused on one thing.
+   A roadmap item lands as **one pull request**: don't split a plan into
+   stacked or partial pull requests, and don't plan for that in a spec or
+   plan. Split the work into commits for review instead. Only the
+   maintainer can ask for a split.
 3. Run `make lint`, `make deny` and `make test` (and `make test-pg` and
    `make test-s3` when you touch storage), plus the relevant spike tests (see
    `spikes/README.md`), and note the commands and results in the pull
