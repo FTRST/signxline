@@ -154,11 +154,13 @@ async fn rotate(
         .get_user(old.user_id)
         .await?
         .is_some_and(|u| u.status == UserStatus::Active);
-    let key_present = tx.get_integration_key(client).await?.is_some();
+    let key = tx.get_integration_key(client).await?;
     let failure = if !active {
         Some("user not active")
-    } else if !key_present {
+    } else if key.is_none() {
         Some("integration key gone")
+    } else if !key.is_some_and(|k| scopes_allowed(&old.scopes, &k.allowed_scopes)) {
+        Some("scope no longer allowed for the integration key")
     } else {
         None
     };
@@ -193,6 +195,13 @@ async fn rotate(
     Ok(Ok(Issued { access, scope }))
 }
 
+/// Whether every scope a code or refresh token carries is still one the
+/// integration key allows. A scope taken off the key stops the grants that
+/// hold it, as it stops new requests.
+pub(crate) fn scopes_allowed(scopes: &BTreeSet<String>, allowed: &[String]) -> bool {
+    scopes.iter().all(|s| allowed.iter().any(|a| a == s))
+}
+
 /// The access token's `scope`: the token's own `scopes` when no `scope` was
 /// requested; else the requested recognised scopes, when every requested
 /// name, recognised or not, is one of the token's. `None` when one is not.
@@ -214,7 +223,7 @@ mod tests {
 
     use signxline_core::oauth::parse_scopes;
 
-    use super::narrowed;
+    use super::{narrowed, scopes_allowed};
 
     fn names(n: &[&str]) -> BTreeSet<String> {
         n.iter().map(|s| (*s).to_owned()).collect()
@@ -242,5 +251,19 @@ mod tests {
         ] {
             assert_eq!(ask(wider), None, "{wider}");
         }
+    }
+
+    #[test]
+    fn scopes_allowed_needs_every_scope_on_the_key() {
+        let set = |v: &[&str]| {
+            v.iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<String>>()
+        };
+        let key = vec!["signature".to_owned()];
+        assert!(scopes_allowed(&set(&["signature"]), &key));
+        assert!(scopes_allowed(&set(&[]), &key));
+        assert!(!scopes_allowed(&set(&["signature", "extended"]), &key));
+        assert!(!scopes_allowed(&set(&["impersonation"]), &[]));
     }
 }
