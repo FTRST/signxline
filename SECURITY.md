@@ -18,8 +18,21 @@ preview release; older prereleases will not be patched separately.
 
 ## Reporting a vulnerability
 
-**Please do not open a public issue, discussion or pull request for a
-security problem.**
+### Before 1.0
+
+Until signxline 1.0 is released, nobody should be relying on it to protect
+real documents: there is no stable release, and the preview releases are for
+trying it out. Until then, report a security problem in the open, like any
+other bug: open a public issue, or raise it in a review of the pull request
+that brings it in. A fix can go in an ordinary pull request.
+
+You may still report privately, as described below, if you prefer, or if a
+problem also affects something outside this repository.
+
+### From 1.0
+
+From the 1.0 release on, **please do not open a public issue, discussion or
+pull request for a security problem.**
 
 Report it privately through GitHub's private vulnerability reporting:
 open <https://github.com/occupysaas/signxline/security/advisories/new>
@@ -27,7 +40,7 @@ open <https://github.com/occupysaas/signxline/security/advisories/new>
 
 If you cannot use GitHub, email **security@occupysaas.com** instead.
 
-Please include:
+Whichever way you report, please include:
 
 - the signxline commit and relevant configuration (with secrets removed);
 - the steps to reproduce, and what an attacker gains;
@@ -37,9 +50,9 @@ Never include real signers' documents or personal data, live access tokens,
 private keys or the master key. If a PDF triggers the problem, make a
 minimal file that contains nothing private.
 
-If you would like to send a fix, attach it to the private advisory (GitHub
-offers a temporary private fork there) rather than opening a public pull
-request.
+From 1.0, if you would like to send a fix, attach it to the private
+advisory (GitHub offers a temporary private fork there) rather than opening
+a public pull request.
 
 ## What to expect
 
@@ -48,9 +61,9 @@ request.
   within 10 working days.
 - We aim to fix critical and high-severity issues within 30 days of
   confirmation, and keep you informed until then.
-- We publish a GitHub security advisory with the fix and credit you, unless
-  you prefer otherwise. Please keep the issue confidential until the advisory
-  is published.
+- For a private report, we publish a GitHub security advisory with the fix
+  and credit you, unless you prefer otherwise. Please keep the issue
+  confidential until the advisory is published.
 
 This is a volunteer-maintained project before its first release, so these
 are targets, not contractual guarantees.
