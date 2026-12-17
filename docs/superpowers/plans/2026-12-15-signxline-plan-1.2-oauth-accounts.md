@@ -111,6 +111,13 @@ Claude Opus 5.5, from the spec and the Plan 1.1 code on
 
 ## Delivery
 
+**As delivered.** PRs 1 to 3 (#46, #47, #48) were merged together, in one
+merge of #48 (fc4b338). Since #49, a roadmap item lands as one pull request
+split into commits for review (`CONTRIBUTING.md`), so Tasks 14 to 17 come as
+one pull request against `main` that says `Closes #3` (#50, branch
+`plan-1.2-oauth-accounts-4b`, with `main` merged in), not as a part 4 stacked
+on part 3. The table below is the original plan, kept for the record.
+
 Four pull requests on stacked branches (spec §12), each reviewable alone:
 
 | PR | Branch | Tasks | Says |
