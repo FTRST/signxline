@@ -148,11 +148,15 @@ async fn redeem(
             .get_user(code.user_id)
             .await?
             .is_some_and(|u| u.status == UserStatus::Active);
-        let key_present = tx.get_integration_key(client).await?.is_some();
+        let key = tx.get_integration_key(client).await?;
         failure = if !active {
             Some("user not active")
-        } else if !key_present {
+        } else if key.is_none() {
             Some("integration key gone")
+        } else if !key
+            .is_some_and(|k| crate::refresh_grant::scopes_allowed(&code.scopes, &k.allowed_scopes))
+        {
+            Some("scope no longer allowed for the integration key")
         } else {
             None
         };

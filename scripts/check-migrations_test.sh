@@ -27,18 +27,37 @@ new_repo() {
 	git add -A && git commit -qm base
 }
 
-# run_case <name> <base-ref> <want-exit> <must-contain> <must-not-contain> -- <files to add...>
+# run_case <name> <base-ref> <want-exit> <must-contain> <must-not-contain> -- <changes...>
+# A change is a path to add, "~path" to edit a file, "-path" to delete one,
+# "*path" to make one executable, "@path" to turn one into a symlink, or
+# "old>new" to rename one.
 run_case() {
 	local name=$1 base=$2 want=$3 has=$4 hasnt=$5
 	shift 6
 	git checkout -q -b "$name" main
 	for f in "$@"; do
-		mkdir -p "$(dirname "$f")"
-		echo "-- $name" > "$f"
+		case $f in
+		-*) git rm -q -- "${f#-}" ;;
+		"~"*) echo "-- edited" >> "${f#\~}" ;;
+		"*"*) chmod +x "${f#\*}" ;;
+		"@"*) rm "${f#@}" && ln -s ../README.md "${f#@}" ;;
+		*">"*) git mv -- "${f%%>*}" "${f#*>}" ;;
+		*)
+			mkdir -p "$(dirname "$f")"
+			echo "-- $name" > "$f"
+			;;
+		esac
 	done
 	git add -A && git commit -qm "$name"
+	expect "$name" "$base" "$want" "$has" "$hasnt"
+}
+
+# expect <branch> <base-ref> <want-exit> <must-contain> <must-not-contain> [<merged-ref>]:
+# runs the check of <branch> against <base-ref>, then returns to main.
+expect() {
+	local name=$1 base=$2 want=$3 has=$4 hasnt=$5
 	local out got=0
-	out=$("$script" "$base" "$name" 2>&1) || got=$?
+	out=$("$script" "$base" "$name" ${6:+"$6"} 2>&1) || got=$?
 	git checkout -q main
 	if [ "$got" -ne "$want" ]; then
 		echo "FAIL $name (exit $got, want $want)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1)); return
@@ -62,6 +81,66 @@ run_case stale-number main 1 "0002_b.sql" "" -- "$mig/sqlite/0002_b.sql"
 run_case one-stale-of-two main 1 "0001_c.sql" "0003_d.sql" -- "$mig/sqlite/0001_c.sql" "$mig/sqlite/0003_d.sql"
 # Each driver folder is compared with its own latest.
 run_case stale-postgres-only main 1 "postgres/0002_e.sql" "sqlite/0003_e.sql" -- "$mig/sqlite/0003_e.sql" "$mig/postgres/0002_e.sql"
+# A merged migration may not be edited or deleted.
+run_case edited main 1 "sqlite/0001_foundation.sql was changed" "postgres/0001" -- "~$mig/sqlite/0001_foundation.sql"
+run_case deleted main 1 "postgres/0002_jobs.sql was deleted" "sqlite/0002_jobs.sql was" -- "-$mig/postgres/0002_jobs.sql"
+# Two migrations with one number, added after the base was checked.
+run_case same-number main 1 "share the number 0003" "0003_f.sql is numbered" -- "$mig/sqlite/0003_f.sql" "$mig/sqlite/0003_g.sql" "$mig/postgres/0003_f.sql"
+run_case gap main 1 "migration 0003 is missing from $mig/sqlite" "" -- "$mig/sqlite/0004_h.sql" "$mig/postgres/0004_h.sql"
+run_case bad-name main 1 "sqlite/0003-i.sql is not a migration file name" "" -- "$mig/sqlite/0003-i.sql"
+run_case upper-name main 1 "postgres/0003_J.sql is not a migration file name" "" -- "$mig/sqlite/0003_j.sql" "$mig/postgres/0003_J.sql"
+run_case not-sql main 1 "sqlite/notes.md is not a migration file name" "" -- "$mig/sqlite/notes.md"
+run_case nested main 1 "sqlite/old/0003_k.sql is not a migration file name" "" -- "$mig/sqlite/old/0003_k.sql"
+run_case one-folder main 1 "migration 0003 is in $mig/sqlite but not in $mig/postgres" "" -- "$mig/sqlite/0003_l.sql"
+run_case other-folder main 1 "migration 0003 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/postgres/0003_m.sql"
+run_case different-numbers main 1 "migration 0004 is in $mig/postgres but not in $mig/sqlite" "" -- "$mig/sqlite/0003_n.sql" "$mig/postgres/0003_n.sql" "$mig/postgres/0004_n.sql" "$mig/sqlite/0005_n.sql"
+run_case renamed main 1 "sqlite/0002_jobs.sql was deleted" "" -- "$mig/sqlite/0002_jobs.sql>$mig/sqlite/0002_queue.sql"
+run_case mode-change main 1 "sqlite/0001_foundation.sql was changed" "" -- "*$mig/sqlite/0001_foundation.sql"
+run_case to-symlink main 1 "postgres/0002_jobs.sql was changed" "" -- "@$mig/postgres/0002_jobs.sql"
+# A new migration that is a symlink: its target could change unseen.
+git checkout -q -b new-symlink main
+ln -s ../../../../README.md "$mig/sqlite/0003_o.sql"
+echo "-- new-symlink" > "$mig/postgres/0003_o.sql"
+git add -A && git commit -qm new-symlink
+expect new-symlink main 1 "sqlite/0003_o.sql is not a regular file (120000)" ""
+# A branch cut before main gained a migration is not blamed for it.
+git checkout -q -b behind main
+echo behind > docs-behind.md
+git add -A && git commit -qm behind
+git checkout -q main
+echo "-- later" > "$mig/sqlite/0003_p.sql"
+echo "-- later" > "$mig/postgres/0003_p.sql"
+git add -A && git commit -qm later
+expect behind main 0 "0 new migration(s)" "::error"
+# A branch cut before main gained 0003 adds its own 0003 in both folders:
+# only the stale check sees it.
+git checkout -q -b stale-behind behind
+echo "-- stale-behind" > "$mig/sqlite/0003_q.sql"
+echo "-- stale-behind" > "$mig/postgres/0003_q.sql"
+git add -A && git commit -qm stale-behind
+expect stale-behind main 1 "0003_q.sql is numbered at or below the base branch latest (0003)" "share the number"
+expect stale-behind main 1 "2 migration problem(s)" "share the number"
+# Unrelated histories have no point to count the branch's changes from.
+git checkout -q --orphan unrelated
+git rm -rqf . && echo x > x.md && git add x.md && git commit -qm unrelated
+expect unrelated main 2 "share no history" ""
+# A pull request stacked on another (base "lower", not main) may change a
+# migration that only "lower" has: checked against main as <merged> it passes,
+# and an edit of one main has is still caught.
+git checkout -q -b lower main
+echo "-- lower" > "$mig/sqlite/0004_r.sql"
+echo "-- lower" > "$mig/postgres/0004_r.sql"
+git add -A && git commit -qm lower
+git checkout -q -b upper lower
+echo "-- fixed" >> "$mig/sqlite/0004_r.sql"
+git add -A && git commit -qm upper
+git checkout -q -b upper-edits-main upper
+echo "-- edited" >> "$mig/postgres/0001_foundation.sql"
+git add -A && git commit -qm upper-edits-main
+expect upper lower 0 "0 new migration(s)" "::error" main
+expect upper lower 1 "sqlite/0004_r.sql was changed" "" lower
+expect upper-edits-main lower 1 "postgres/0001_foundation.sql was changed" "sqlite/0004_r.sql" main
+expect upper lower 2 "nosuchmerged" "" nosuchmerged
 # A base that was never fetched must be an error, not "ok".
 run_case missing-ref nosuchref 2 "nosuchref" "" -- docs/y.md
 
@@ -80,6 +159,7 @@ fi
 
 # A repository with no migrations folder yet (signxline before Plan 1.1 Task 3).
 new_repo "$tmp/without"
+run_case no-folders main 0 "0 new migration(s)" "" -- docs/z.md
 run_case first-migration main 0 "2 new migration(s)" "" -- "$mig/sqlite/0001_foundation.sql" "$mig/postgres/0001_foundation.sql"
 
 if [ "$fails" -gt 0 ]; then

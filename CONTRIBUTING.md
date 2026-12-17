@@ -122,6 +122,10 @@ Contributors work from a fork. Nobody pushes directly to this repository.
 1. Fork the repository and create a branch from `main`.
 2. Claim the item or bug (see [`docs/paths/README.md`](docs/paths/README.md#claiming)),
    then make your change. Keep each pull request focused on one thing.
+   A roadmap item lands as **one pull request**: don't split a plan into
+   stacked or partial pull requests, and don't plan for that in a spec or
+   plan. Split the work into commits for review instead. Only the
+   maintainer can ask for a split.
 3. Run `make lint`, `make deny` and `make test` (and `make test-pg` and
    `make test-s3` when you touch storage), plus the relevant spike tests (see
    `spikes/README.md`), and note the commands and results in the pull
@@ -141,8 +145,14 @@ recorded, so a lower number merged later would be skipped.
 A new migration takes its number when your branch merges: the next one after
 the latest on `main`, the same number in both folders. Don't reserve a
 number while you work. If `main` gains a migration first, rename yours
-before merging. The `migrations` check catches a stale number on the pull
-request. To run it yourself, with `upstream` pointing at this repository:
+before merging. Never edit or delete a migration once it has merged:
+databases in use have already run it, so put the change in a new one. Name
+it in lower case letters, digits and underscores; the numbers in each folder
+run from `0001` without gaps or repeats. The `migrations` check catches a
+stale number, an edited or deleted merged migration, a bad name, a repeat,
+a gap and a number in only one folder on the pull request. It checks your
+branch as it is, so bring it up to date with `main` before you renumber. To
+run it yourself, with `upstream` pointing at this repository:
 
 ```bash
 git fetch upstream

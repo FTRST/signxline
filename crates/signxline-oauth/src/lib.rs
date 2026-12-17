@@ -43,6 +43,7 @@ pub use bearer::{AccountGuard, AuthError, Principal};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::OAuthError;
 pub use limits::{Limiter, RetryAfter};
+pub use login::{MAX_EMAIL_LEN, MAX_PASSWORD_LEN};
 pub use password::PasswordError;
 pub use routes::router;
 pub use rsa::{RsaKeyError, parse_public_pem};

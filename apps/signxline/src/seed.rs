@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::App;
 use crate::admin::{
-    AdminError, check_redirect_uris, hash_password, key_scopes, seed_consent, verify_password,
+    AdminError, check_email, check_redirect_uris, hash_password, key_scopes, seed_consent,
+    verify_password,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -265,6 +266,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
     }
 
     for u in &seed.users {
+        check_email(&u.email)?;
         let outcome = match tx.get_user(u.id).await? {
             None => {
                 tx.upsert_user(&User {

@@ -554,3 +554,21 @@ async fn user_create_reads_password_from_stdin() {
         (1, true, Role::Admin)
     );
 }
+
+#[test]
+fn credentials_longer_than_login_accepts_are_refused() {
+    use signxline::admin::{AdminError, check_email};
+
+    let longest = "a".repeat(signxline_oauth::MAX_PASSWORD_LEN);
+    assert!(hash_password(&Secret(longest.clone())).is_ok());
+    // 'é' is two bytes: 513 of them are 1026 bytes in 513 characters.
+    let too_long = "é".repeat(signxline_oauth::MAX_PASSWORD_LEN / 2 + 1);
+    assert!(matches!(
+        hash_password(&Secret(too_long)),
+        Err(AdminError::PasswordTooLong)
+    ));
+
+    let email = format!("{}@example.com", "a".repeat(signxline_oauth::MAX_EMAIL_LEN));
+    assert!(matches!(check_email(&email), Err(AdminError::EmailTooLong)));
+    assert!(check_email("user@example.com").is_ok());
+}

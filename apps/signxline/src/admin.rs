@@ -40,6 +40,10 @@ pub enum AdminError {
     UnknownScope(String),
     #[error("give at least one scope")]
     NoScope,
+    #[error("the email address is over {max} bytes, so it could never sign in", max = signxline_oauth::MAX_EMAIL_LEN)]
+    EmailTooLong,
+    #[error("the password is over {max} bytes, so it could never sign in", max = signxline_oauth::MAX_PASSWORD_LEN)]
+    PasswordTooLong,
     #[error("integration key {key} does not allow the scope {scope}")]
     ScopeNotAllowed {
         key: IntegrationKeyId,
@@ -55,9 +59,22 @@ pub enum AdminError {
     Store(#[from] StoreError),
 }
 
+/// Refuses an email address `POST /oauth/login` would treat as a wrong one.
+pub fn check_email(email: &str) -> Result<(), AdminError> {
+    if email.len() > signxline_oauth::MAX_EMAIL_LEN {
+        return Err(AdminError::EmailTooLong);
+    }
+    Ok(())
+}
+
 /// Hashes a password with argon2id into a PHC string, as
-/// [`signxline_oauth::password::hash_password`] does.
+/// [`signxline_oauth::password::hash_password`] does. A password
+/// `POST /oauth/login` would treat as a wrong one is refused.
 pub fn hash_password(password: &Secret) -> Result<Secret, AdminError> {
+    // `POST /oauth/login` treats a longer password as a wrong one.
+    if password.expose().len() > signxline_oauth::MAX_PASSWORD_LEN {
+        return Err(AdminError::PasswordTooLong);
+    }
     Ok(signxline_oauth::password::hash_password(password)?)
 }
 
@@ -93,6 +110,7 @@ pub async fn create_user_with_password(
     password: Option<Secret>,
     membership: Option<(AccountId, Role)>,
 ) -> Result<UserId, AdminError> {
+    check_email(email)?;
     let password_hash = password.as_ref().map(hash_password).transpose()?;
     let mut tx = app.store.begin().await?;
     if tx.find_user_by_email(email).await?.is_some() {
