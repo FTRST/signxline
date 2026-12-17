@@ -23,7 +23,14 @@ by plan:
   The `signxline` binary loads its configuration, refuses to start on a
   database it doesn't match, migrates SQLite or PostgreSQL, stores encrypted
   blobs on disk or S3, runs a durable job queue, and serves `/healthz`,
-  `/readyz` and metrics. It has no DocuSign API yet.
+  `/readyz` and metrics.
+- Plan 1.2 (OAuth and accounts) is complete; see the
+  [implementation record](docs/superpowers/2026-12-16-plan-1.2-implementation-record.md).
+  The server issues tokens with the authorization code grant (PKCE),
+  refresh and the JWT bearer grant, answers `/oauth/userinfo`, signs users
+  in with a password and an optional TOTP code, and serves TLS. The REST
+  API (`/restapi/*`) is Plan 1.3, so the DocuSign SDKs can sign in but not
+  yet send envelopes.
 - Plan 1.4a (the PDF engine library) is in progress, in
   [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
   yet.
@@ -67,6 +74,38 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the other commands.
 The desktop app also needs Node and, on Linux, some system packages. The
 server needs none of them. See
 [apps/desktop/README.md](apps/desktop/README.md).
+
+To try OAuth locally, seed an integration key and a consent with
+`examples/seed-oauth.yaml`; its comments show how to add a throwaway RSA
+key for the JWT grant.
+
+## Operations notes
+
+- **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
+  `hosts.rest`, host names without scheme or port. The OAuth addresses
+  answer only on the OAuth hosts (D-0120), the JWT grant accepts only an
+  OAuth host as its `aud`, and `base_uri` in `/oauth/userinfo` is
+  `https://` and the first REST host. One name may be in both lists.
+- **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
+  `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
+  refuses to start, except in `dev` mode on a loopback address, which
+  serves plain HTTP. The metrics listener is always plain HTTP: keep it on
+  loopback.
+- **Test certificates.** `signxline dev certs --out <dir>` writes a
+  throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
+  `--name`), and prints how to make each SDK's runtime trust the CA. For
+  testing only; it never replaces files without `--force`.
+- **Rate limits.** `limits.login_per_minute` (default 10) limits sign-in
+  per email address and per client address, and the TOTP step per user;
+  `limits.token_per_minute` (default 60) limits the token address per
+  integration key, per account and per client address. The buckets live in
+  each process, so a deployment with several API processes allows that
+  many times the limit (D-0128). The client address is the connection's
+  peer: behind a reverse proxy every client shares the proxy's address,
+  as no `X-Forwarded-For` setting exists yet.
+- **Signing keys.** `signxline keys rotate token` makes a new
+  access-token signing key and retires the old one, which still verifies
+  tokens for 8 hours.
 
 ## Documentation
 
