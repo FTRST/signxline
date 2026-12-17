@@ -1,7 +1,8 @@
 //! Configuration: defaults, then the YAML file, then `SIGNXLINE_*`
 //! environment variables (`SIGNXLINE_STORE__URL` sets `store.url`).
 
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use figment::Figment;
@@ -9,6 +10,8 @@ use figment::providers::{Env, Format, Serialized, Yaml};
 use serde::{Deserialize, Serialize};
 use signxline_core::Secret;
 use signxline_store::BlobConfig;
+
+pub use signxline_oauth::{HostsConfig, LimitsConfig};
 
 /// The whole configuration. Its `Debug` output never shows a secret.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,6 +22,12 @@ pub struct Config {
     pub blobs: BlobConfig,
     pub crypto: CryptoConfig,
     pub log: LogConfig,
+    /// Needed by `serve` with role `api` or `all` only
+    /// ([`check_serve_config`]); other commands start without it.
+    #[serde(default)]
+    pub hosts: HostsConfig,
+    #[serde(default)]
+    pub limits: LimitsConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +117,8 @@ impl Default for Config {
                 format: LogFormat::Json,
                 level: "info".to_owned(),
             },
+            hosts: HostsConfig::default(),
+            limits: LimitsConfig::default(),
         }
     }
 }
@@ -136,7 +147,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
             .filter(|k| k.as_str().contains("__"))
             .split("__"),
     );
-    let config: Config = figment
+    let mut config: Config = figment
         .extract()
         .map_err(|e| ConfigError::Invalid(e.to_string()))?;
     if config.crypto.master_key.is_some() && config.crypto.master_key_file.is_some() {
@@ -144,5 +155,112 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
             "set only one of crypto.master_key and crypto.master_key_file".into(),
         ));
     }
+    // Host names are kept lower-case; `serve` checks them.
+    for host in config
+        .hosts
+        .oauth
+        .iter_mut()
+        .chain(config.hosts.rest.iter_mut())
+    {
+        *host = host.to_ascii_lowercase();
+    }
     Ok(config)
+}
+
+/// What `serve` with role `api` or `all` needs beyond what every command
+/// needs (spec §6): both host lists, each name once per list and a bare
+/// host name; and, until TLS serving exists (Task 14), `dev` mode on a
+/// loopback address. One name may be in both lists.
+pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
+    check_hosts("hosts.oauth", &config.hosts.oauth)?;
+    check_hosts("hosts.rest", &config.hosts.rest)?;
+    match config.server.mode {
+        Mode::Prod => Err(ConfigError::Invalid(
+            "server.mode is prod, but TLS serving comes with Plan 1.2 part 4; until then \
+             serve with role api or all runs only with server.mode dev on a loopback address"
+                .into(),
+        )),
+        Mode::Dev if !config.server.listen.ip().is_loopback() => {
+            Err(ConfigError::Invalid(format!(
+                "server.listen is {}, but plain HTTP in dev mode needs a loopback address \
+                 (such as 127.0.0.1 or [::1])",
+                config.server.listen
+            )))
+        }
+        Mode::Dev => Ok(()),
+    }
+}
+
+/// `hosts` is not empty and holds each name once (without case), each a
+/// bare host name.
+fn check_hosts(setting: &str, hosts: &[String]) -> Result<(), ConfigError> {
+    if hosts.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "{setting} is empty; serve with role api or all needs at least one host name there"
+        )));
+    }
+    let mut seen = HashSet::new();
+    for host in hosts {
+        if let Some(problem) = host_problem(host) {
+            return Err(ConfigError::Invalid(format!(
+                "{setting} entry {host:?} is not usable: {problem}; \
+                 give host names only, without scheme, port or path"
+            )));
+        }
+        if !seen.insert(host.to_ascii_lowercase()) {
+            return Err(ConfigError::Invalid(format!(
+                "{setting} names {host:?} twice (names are compared without case)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Why `host` is not a bare host name, or `None` when it is one. An IPv6
+/// address is accepted in brackets only, as `[::1]`.
+fn host_problem(host: &str) -> Option<&'static str> {
+    if host.is_empty() {
+        return Some("it is empty");
+    }
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("it contains whitespace");
+    }
+    if host.contains("://") {
+        return Some("it has a scheme");
+    }
+    if host.contains(['/', '?', '#']) {
+        return Some("it has a path, query or fragment");
+    }
+    if host.contains('@') {
+        return Some("it has user information");
+    }
+    if let Some(inner) = host.strip_prefix('[') {
+        return match inner.split_once(']') {
+            Some((addr, "")) if addr.parse::<Ipv6Addr>().is_ok() => short_form(host),
+            Some((_, rest)) if rest.starts_with(':') => Some("it has a port"),
+            _ => Some("brackets may only hold an IPv6 address, as [::1]"),
+        };
+    }
+    if host.contains([']', '[']) {
+        return Some("brackets may only hold an IPv6 address, as [::1]");
+    }
+    if host.parse::<Ipv6Addr>().is_ok() {
+        return Some("an IPv6 address must be in brackets, as [::1]");
+    }
+    if host.contains(':') {
+        return Some("it has a port");
+    }
+    short_form(host)
+}
+
+/// Why `host` is not the form a request's host is matched in (the same
+/// normaliser, so a configured name is one a request can match), or `None`.
+fn short_form(host: &str) -> Option<&'static str> {
+    if signxline_oauth::host::normalise_host(host) == Some(host.to_ascii_lowercase()) {
+        return None;
+    }
+    Some(
+        "a host name holds only ASCII letters, digits, '-', '.', '_' and '~', \
+         and an IPv6 address is written in its short form, as [::1]",
+    )
 }

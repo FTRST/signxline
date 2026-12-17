@@ -1,0 +1,245 @@
+//! `POST /oauth/login` (spec §7.3): the password step of the authorization
+//! code flow.
+//!
+//! The order of the checks matters. The pre-login cookie and the form's
+//! CSRF token come first, and nothing else of the form is read until they
+//! match. Then the pending request must be bound to that cookie and live.
+//! Then the credentials: a wrong email, a wrong password, a user without a
+//! password and a user who is not active all get the same page with the
+//! same message, after one argon2 check each (a dummy one when there is no
+//! hash to check), run in `spawn_blocking` with no store transaction open.
+//!
+//! On success a new login session is made, with a new random ID (no session
+//! fixation), the pending request is rebound to it, an older session the
+//! browser sent is deleted, and the pre-login cookie is deleted. The flow
+//! then goes on as `continue_request` decides: the TOTP page, the consent
+//! page or the code.
+//!
+//! No log line holds a cookie, a token, a password, an email or a request
+//! ID.
+
+use std::sync::Arc;
+
+use axum::extract::rejection::FormRejection;
+use axum::extract::{Form, State};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use signxline_core::Secret;
+use signxline_store::{
+    AuthRequest, IntegrationKey, LoginSession, Store, StoreError, User, UserStatus,
+};
+use time::OffsetDateTime;
+
+use crate::authorize::{Param, continue_request, param};
+use crate::csrf;
+use crate::pages::{LoginPage, PageError, server_error};
+use crate::password::{dummy_verify, verify_password};
+use crate::random;
+use crate::session::{CookieKind, SESSION_LIFETIME, set_cookies_first};
+use crate::state::OAuthState;
+
+/// The longest email address checked (RFC 5321 §4.5.3.1: 64 + 1 + 255);
+/// a longer one is a wrong one.
+pub const MAX_EMAIL_LEN: usize = 320;
+
+/// The longest password checked, in bytes; a longer one is a wrong one.
+pub const MAX_PASSWORD_LEN: usize = 1024;
+
+/// `POST /oauth/login` with the form `request_id`, `csrf`, `email` and
+/// `password`, each exactly once.
+pub(crate) async fn login(
+    State(state): State<Arc<OAuthState>>,
+    headers: HeaderMap,
+    form: Result<Form<Vec<(String, String)>>, FormRejection>,
+) -> Result<Response, PageError> {
+    let dev_http = state.dev_http;
+
+    // The cookie and the CSRF token, before anything else of the form.
+    let Some(pre) = CookieKind::PreLogin.read(&headers, dev_http) else {
+        return Err(refused(PageError::Forbidden, "no pre-login cookie"));
+    };
+    // A body that is not a form carries no token either.
+    let Ok(Form(params)) = form else {
+        return Err(refused(PageError::Forbidden, "no CSRF token"));
+    };
+    let Param::One(given) = param(&params, "csrf") else {
+        return Err(refused(PageError::Forbidden, "no CSRF token"));
+    };
+    if !csrf::verify(&state.keyring, pre.expose(), given) {
+        return Err(refused(PageError::Forbidden, "wrong CSRF token"));
+    }
+
+    // The pending request, bound to this cookie and live.
+    let Param::One(request_id) = param(&params, "request_id") else {
+        return Err(refused(PageError::Expired, "no pending request"));
+    };
+    let now = state.clock.now();
+    let id_hash = random::hash(request_id);
+    let pre_hash = random::hash(pre.expose());
+    let (request, key) = read_request(&*state.store, id_hash, pre_hash, now)
+        .await
+        .map_err(|e| server_error("store", &e))?
+        .ok_or_else(|| refused(PageError::Expired, "no pending request"))?;
+
+    // The credentials.
+    let email = match param(&params, "email") {
+        Param::One(email) => Some(email),
+        _ => None,
+    };
+    let password = match param(&params, "password") {
+        Param::One(password) => Some(password),
+        _ => None,
+    };
+    let Some(user) = check_credentials(&state, email, password).await? else {
+        tracing::info!(reason = "credentials", "sign-in refused");
+        let csrf = csrf::token(&state.keyring, pre.expose());
+        // The email may be shown again, escaped; the password never.
+        let shown = email.filter(|e| e.len() <= MAX_EMAIL_LEN).unwrap_or("");
+        return Ok(LoginPage {
+            key_name: &key.name,
+            request_id,
+            csrf: csrf.expose(),
+            email: shown,
+            failed: true,
+            redirect_uri: &request.redirect_uri,
+        }
+        .render());
+    };
+
+    // A new session with a new ID, the request rebound to it, and the
+    // browser's older session, if it sent one, deleted.
+    let session_id = random::token();
+    let set_session = CookieKind::Session
+        .set(dev_http, &session_id)
+        .map_err(|e| server_error("cookie", &e))?;
+    let expires_at = now
+        .checked_add(SESSION_LIFETIME)
+        .ok_or(PageError::ServerError)?;
+    let session = LoginSession {
+        session_hash: random::hash(session_id.expose()),
+        user_id: user.id,
+        created_at: now,
+        expires_at,
+        totp_passed: false,
+        totp_failures: 0,
+    };
+    let old = CookieKind::Session
+        .read(&headers, dev_http)
+        .map(|old| random::hash(old.expose()));
+    let rebound = start_session(&*state.store, &session, id_hash, pre_hash, old)
+        .await
+        .map_err(|e| server_error("store", &e))?;
+    if !rebound {
+        // The transaction was rolled back: the new session is not stored.
+        return Err(refused(PageError::Expired, "pending request rebound"));
+    }
+
+    // The new session cookie and the pre-login cookie's deletion come before
+    // any cookie the next step sets, so that a deletion there wins.
+    let cookies = [set_session, CookieKind::PreLogin.delete(dev_http)];
+    let next = continue_request(&state, request_id, &session_id).await;
+    Ok(set_cookies_first(cookies, next))
+}
+
+/// Logs a refusal by its kind only, and returns it.
+fn refused(error: PageError, reason: &'static str) -> PageError {
+    tracing::info!(reason, "sign-in refused");
+    error
+}
+
+/// The user whose email and password these are, if the user is active.
+/// `None` for every failure alike: no email or password, one too long, an
+/// unknown email, a user without a password, a wrong password, or a user
+/// who is not active (whose password is checked all the same). Exactly one
+/// argon2 check runs either way, in `spawn_blocking`, after the store's
+/// transaction has ended.
+async fn check_credentials(
+    state: &OAuthState,
+    email: Option<&str>,
+    password: Option<&str>,
+) -> Result<Option<User>, PageError> {
+    let email = email.filter(|e| e.len() <= MAX_EMAIL_LEN);
+    let password = password
+        .filter(|p| p.len() <= MAX_PASSWORD_LEN)
+        .map(|p| Secret(p.to_owned()));
+    let user = match email {
+        Some(email) => find_user(&*state.store, email)
+            .await
+            .map_err(|e| server_error("store", &e))?,
+        None => None,
+    };
+    let hash = user.as_ref().and_then(|u| u.password_hash.clone());
+    let matched = tokio::task::spawn_blocking(move || match (hash, password) {
+        (Some(hash), Some(password)) => verify_password(&hash, password.expose()),
+        (_, password) => {
+            dummy_verify(password.as_ref().map_or("", Secret::expose));
+            false
+        }
+    })
+    .await
+    .map_err(|_| {
+        // A `JoinError`'s text may hold a panic message: log the kind only.
+        tracing::error!(
+            source = "password check",
+            "sign-in step failed: the task did not finish"
+        );
+        PageError::ServerError
+    })?;
+    Ok(user.filter(|u| matched && u.status == UserStatus::Active))
+}
+
+/// The user with this email, in one transaction that ends before this
+/// returns.
+async fn find_user(store: &dyn Store, email: &str) -> Result<Option<User>, StoreError> {
+    let mut tx = store.begin().await?;
+    let user = tx.find_user_by_email(email).await?;
+    tx.rollback().await?;
+    Ok(user)
+}
+
+/// The pending request `id_hash`, if it is bound to `session` and live, with
+/// its integration key, in one transaction that ends before this returns.
+async fn read_request(
+    store: &dyn Store,
+    id_hash: [u8; 32],
+    session: [u8; 32],
+    now: OffsetDateTime,
+) -> Result<Option<(AuthRequest, IntegrationKey)>, StoreError> {
+    let mut tx = store.begin().await?;
+    let found = match tx.get_auth_request(id_hash, session, now).await? {
+        Some(request) => tx
+            .get_integration_key(request.integration_key_id)
+            .await?
+            .map(|key| (request, key)),
+        None => None,
+    };
+    tx.rollback().await?;
+    Ok(found)
+}
+
+/// In one transaction: stores `session`, rebinds the request `id_hash` from
+/// the pre-login cookie `pre` to it, and deletes the session `old`, if
+/// given. False, with nothing written, when the request is no longer bound
+/// to `pre`.
+async fn start_session(
+    store: &dyn Store,
+    session: &LoginSession,
+    id_hash: [u8; 32],
+    pre: [u8; 32],
+    old: Option<[u8; 32]>,
+) -> Result<bool, StoreError> {
+    let mut tx = store.begin().await?;
+    tx.insert_login_session(session).await?;
+    if !tx
+        .rebind_auth_request(id_hash, pre, session.session_hash)
+        .await?
+    {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    if let Some(old) = old {
+        tx.delete_login_session(old).await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}

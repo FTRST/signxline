@@ -6,6 +6,7 @@ use std::fmt;
 
 use aes_gcm::aead::{Aead, Generate, Key, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use aws_lc_rs::hmac;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
@@ -169,6 +170,102 @@ impl KeyRing {
 
     pub fn master_id(&self) -> String {
         self.master.id()
+    }
+
+    /// Seals `plaintext` under the master key, bound to `purpose` and `owner` (D-0122).
+    pub fn seal_secret(
+        &self,
+        purpose: SecretPurpose,
+        owner: &str,
+        plaintext: &[u8],
+    ) -> SealedSecret {
+        SealedSecret {
+            kek_id: self.master_id(),
+            sealed: seal(&self.master.0, &secret_aad(purpose, owner), plaintext),
+        }
+    }
+
+    /// Opens what `seal_secret` sealed; another master key gives `WrongKey` (D-0122).
+    pub fn open_secret(
+        &self,
+        purpose: SecretPurpose,
+        owner: &str,
+        s: &SealedSecret,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let found = self.master_id();
+        if s.kek_id != found {
+            return Err(CryptoError::WrongKey {
+                expected: s.kek_id.clone(),
+                found,
+            });
+        }
+        open(&self.master.0, &secret_aad(purpose, owner), &s.sealed)
+    }
+
+    /// A key derived from the master key for `label` (HMAC-SHA256), never stored.
+    pub fn derive_key(&self, label: &str) -> [u8; 32] {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.master.0);
+        let mut message = Vec::with_capacity(DERIVE_PREFIX.len() + label.len());
+        message.extend_from_slice(DERIVE_PREFIX);
+        message.extend_from_slice(label.as_bytes());
+        let tag = hmac::sign(&key, &message);
+        // An HMAC-SHA256 tag is always 32 bytes, so the copy cannot panic.
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+}
+
+/// What a sealed secret is for. It is part of the associated data, so a
+/// secret sealed for one purpose never opens for another (D-0122).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretPurpose {
+    /// A user's TOTP secret; the owner is the user ID.
+    Totp,
+    /// A token signing key's PKCS#8; the owner is its `kid`.
+    SigningKey,
+}
+
+impl SecretPurpose {
+    /// The purpose's name in the associated data. The names are fixed and
+    /// hold no NUL, so the first NUL after the prefix ends the purpose and
+    /// no other purpose and owner give the same associated data.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SecretPurpose::Totp => "totp",
+            SecretPurpose::SigningKey => "signing-key",
+        }
+    }
+}
+
+const SECRET_AAD_PREFIX: &[u8] = b"signxline-secret\0";
+const DERIVE_PREFIX: &[u8] = b"signxline-derive\0";
+
+/// The associated data of a sealed secret: `"signxline-secret\0" ‖ purpose ‖ "\0" ‖ owner`.
+fn secret_aad(purpose: SecretPurpose, owner: &str) -> Vec<u8> {
+    let purpose = purpose.as_str();
+    let mut aad = Vec::with_capacity(SECRET_AAD_PREFIX.len() + purpose.len() + 1 + owner.len());
+    aad.extend_from_slice(SECRET_AAD_PREFIX);
+    aad.extend_from_slice(purpose.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(owner.as_bytes());
+    aad
+}
+
+/// A secret sealed under the master key named by `kek_id`. Its `Debug`
+/// shows only `kek_id`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedSecret {
+    pub kek_id: String,
+    #[serde(with = "b64_vec")]
+    pub sealed: Vec<u8>,
+}
+
+impl fmt::Debug for SealedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SealedSecret")
+            .field("kek_id", &self.kek_id)
+            .finish_non_exhaustive()
     }
 }
 

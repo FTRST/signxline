@@ -1,22 +1,30 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_core::{AccountId, BlobId, JobId, UserId};
+use signxline_core::{AccountId, BlobId, IntegrationKeyId, JobId, SealedSecret, UserId};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
+use crate::oauth::{
+    check_new_signing_key, code_miss, failures_from_db, hash32, refresh_miss, step_from_db,
+    step_to_db, used_code_cutoff,
+};
 use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
-    Account, BlobMeta, Driver, InstanceInfo, Job, JobStatus, Membership, Migration, NewJob, Role,
-    SchemaState, Store, StoreError, Tx, User, UserStatus,
+    Account, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, Driver, InstanceInfo,
+    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
+    RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError, Tx,
+    User, UserStatus,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -31,6 +39,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "jobs",
         sql: include_str!("../../migrations/sqlite/0002_jobs.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "oauth",
+        sql: include_str!("../../migrations/sqlite/0003_oauth.sql"),
     },
 ];
 
@@ -438,6 +451,156 @@ fn blob_row(r: &SqliteRow) -> Result<BlobMeta, StoreError> {
 
 const USER_COLUMNS: &str = "id, email, name, password_hash, status, created_at";
 
+const INTEGRATION_KEY_COLUMNS: &str =
+    "id, account_id, name, redirect_uris, allowed_scopes, created_at";
+
+const SIGNING_KEY_COLUMNS: &str =
+    "kid, purpose, alg, private_key, public_key, created_at, retired_at";
+
+/// `None` when TOTP is off.
+fn totp_row(r: &SqliteRow) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError> {
+    let secret: Option<String> = r.try_get("totp_secret")?;
+    let last: Option<i64> = r.try_get("totp_last_step")?;
+    match secret {
+        None => Ok(None),
+        Some(s) => Ok(Some((json(&s)?, last.map(step_from_db).transpose()?))),
+    }
+}
+
+fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
+    Ok(IntegrationKey {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        account_id: id(&r.try_get::<String, _>("account_id")?)?,
+        name: r.try_get("name")?,
+        redirect_uris: json(&r.try_get::<String, _>("redirect_uris")?)?,
+        allowed_scopes: json(&r.try_get::<String, _>("allowed_scopes")?)?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+    })
+}
+
+fn client_secret_row(r: &SqliteRow) -> Result<(Uuid, [u8; 32]), StoreError> {
+    Ok((
+        id(&r.try_get::<String, _>("id")?)?,
+        hash32(r.try_get("secret_hash")?)?,
+    ))
+}
+
+fn rsa_key_row(r: &SqliteRow) -> Result<RsaPublicKey, StoreError> {
+    Ok(RsaPublicKey {
+        kid: id(&r.try_get::<String, _>("kid")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        spki_der: r.try_get("public_key")?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+    })
+}
+
+fn consent_row(r: &SqliteRow) -> Result<Consent, StoreError> {
+    Ok(Consent {
+        user_id: id(&r.try_get::<String, _>("user_id")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        scopes: json(&r.try_get::<String, _>("scopes")?)?,
+        granted_at: from_millis(r.try_get("granted_at")?)?,
+    })
+}
+
+fn signing_key_row(r: &SqliteRow) -> Result<SigningKey, StoreError> {
+    Ok(SigningKey {
+        kid: id(&r.try_get::<String, _>("kid")?)?,
+        purpose: KeyPurpose::parse(&r.try_get::<String, _>("purpose")?)?,
+        alg: r.try_get("alg")?,
+        private_key: json(&r.try_get::<String, _>("private_key")?)?,
+        public_key: r.try_get("public_key")?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+        retired_at: r
+            .try_get::<Option<i64>, _>("retired_at")?
+            .map(from_millis)
+            .transpose()?,
+    })
+}
+
+const AUTH_REQUEST_COLUMNS: &str =
+    "id_hash, session_hash, integration_key_id, redirect_uri, scopes, state, code_challenge,
+     expires_at";
+
+const AUTH_CODE_COLUMNS: &str =
+    "code_hash, integration_key_id, user_id, redirect_uri, scopes, code_challenge,
+     refresh_family_id, expires_at";
+
+const REFRESH_TOKEN_COLUMNS: &str =
+    "token_hash, family_id, integration_key_id, user_id, scopes, expires_at";
+
+const LOGIN_SESSION_COLUMNS: &str =
+    "session_hash, user_id, created_at, expires_at, totp_passed, totp_failures";
+
+fn auth_request_row(r: &SqliteRow) -> Result<AuthRequest, StoreError> {
+    Ok(AuthRequest {
+        id_hash: hash32(r.try_get("id_hash")?)?,
+        session_hash: hash32(r.try_get("session_hash")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        redirect_uri: r.try_get("redirect_uri")?,
+        scopes: json(&r.try_get::<String, _>("scopes")?)?,
+        state: r.try_get("state")?,
+        code_challenge: r.try_get("code_challenge")?,
+        expires_at: from_millis(r.try_get("expires_at")?)?,
+    })
+}
+
+fn auth_code_row(r: &SqliteRow) -> Result<AuthCode, StoreError> {
+    Ok(AuthCode {
+        code_hash: hash32(r.try_get("code_hash")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        user_id: id(&r.try_get::<String, _>("user_id")?)?,
+        redirect_uri: r.try_get("redirect_uri")?,
+        scopes: json(&r.try_get::<String, _>("scopes")?)?,
+        code_challenge: r.try_get("code_challenge")?,
+        refresh_family_id: id(&r.try_get::<String, _>("refresh_family_id")?)?,
+        expires_at: from_millis(r.try_get("expires_at")?)?,
+    })
+}
+
+fn refresh_token_row(r: &SqliteRow) -> Result<RefreshToken, StoreError> {
+    Ok(RefreshToken {
+        token_hash: hash32(r.try_get("token_hash")?)?,
+        family_id: id(&r.try_get::<String, _>("family_id")?)?,
+        integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
+        user_id: id(&r.try_get::<String, _>("user_id")?)?,
+        scopes: json(&r.try_get::<String, _>("scopes")?)?,
+        expires_at: from_millis(r.try_get("expires_at")?)?,
+    })
+}
+
+fn login_session_row(r: &SqliteRow) -> Result<LoginSession, StoreError> {
+    Ok(LoginSession {
+        session_hash: hash32(r.try_get("session_hash")?)?,
+        user_id: id(&r.try_get::<String, _>("user_id")?)?,
+        created_at: from_millis(r.try_get("created_at")?)?,
+        expires_at: from_millis(r.try_get("expires_at")?)?,
+        totp_passed: r.try_get("totp_passed")?,
+        totp_failures: failures_from_db(r.try_get("totp_failures")?)?,
+    })
+}
+
+/// Inserts `k` as a live key with `sql`, which names the columns in
+/// `SIGNING_KEY_COLUMNS` order and sets `retired_at` to NULL. Returns the
+/// rows inserted.
+async fn insert_signing_key(
+    conn: &mut SqliteConnection,
+    sql: &'static str,
+    k: &SigningKey,
+) -> Result<u64, StoreError> {
+    check_new_signing_key(k)?;
+    let done = sqlx::query(sql)
+        .bind(k.kid.to_string())
+        .bind(k.purpose.as_str())
+        .bind(&k.alg)
+        .bind(to_json(&k.private_key))
+        .bind(&k.public_key)
+        .bind(millis(k.created_at))
+        .execute(&mut *conn)
+        .await?;
+    Ok(done.rows_affected())
+}
+
 #[async_trait]
 impl Tx for SqliteTx {
     async fn upsert_account(&mut self, a: &Account) -> Result<(), StoreError> {
@@ -584,6 +747,638 @@ impl Tx for SqliteTx {
 
     async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
         enqueue(&mut self.tx, job).await
+    }
+
+    async fn delete_membership(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query("DELETE FROM membership WHERE user_id = ? AND account_id = ?")
+            .bind(user.to_string())
+            .bind(account.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn set_totp_secret(
+        &mut self,
+        user: UserId,
+        secret: Option<&SealedSecret>,
+    ) -> Result<bool, StoreError> {
+        let done =
+            sqlx::query("UPDATE app_user SET totp_secret = ?, totp_last_step = NULL WHERE id = ?")
+                .bind(secret.map(to_json))
+                .bind(user.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn get_totp(
+        &mut self,
+        user: UserId,
+    ) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError> {
+        sqlx::query("SELECT totp_secret, totp_last_step FROM app_user WHERE id = ?")
+            .bind(user.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(totp_row)
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    async fn accept_totp_step(&mut self, user: UserId, step: u64) -> Result<bool, StoreError> {
+        let step = step_to_db(step)?;
+        let done = sqlx::query(
+            "UPDATE app_user SET totp_last_step = ?
+             WHERE id = ? AND totp_secret IS NOT NULL
+               AND (totp_last_step IS NULL OR totp_last_step < ?)",
+        )
+        .bind(step)
+        .bind(user.to_string())
+        .bind(step)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn insert_integration_key(&mut self, k: &IntegrationKey) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(k.id.to_string())
+        .bind(k.account_id.to_string())
+        .bind(&k.name)
+        .bind(to_json(&k.redirect_uris))
+        .bind(to_json(&k.allowed_scopes))
+        .bind(millis(k.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {INTEGRATION_KEY_COLUMNS} FROM integration_key WHERE id = ?"
+        )))
+        .bind(key.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(integration_key_row)
+        .transpose()
+    }
+
+    async fn delete_integration_key(&mut self, key: IntegrationKeyId) -> Result<bool, StoreError> {
+        let done = sqlx::query("DELETE FROM integration_key WHERE id = ?")
+            .bind(key.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn add_client_secret(
+        &mut self,
+        key: IntegrationKeyId,
+        secret: Uuid,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO integration_key_secret (id, integration_key_id, secret_hash, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(secret.to_string())
+        .bind(key.to_string())
+        .bind(hash.to_vec())
+        .bind(millis(now))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_client_secret(
+        &mut self,
+        key: IntegrationKeyId,
+        secret: Uuid,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "DELETE FROM integration_key_secret WHERE id = ? AND integration_key_id = ?",
+        )
+        .bind(secret.to_string())
+        .bind(key.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn client_secret_hashes(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Vec<(Uuid, [u8; 32])>, StoreError> {
+        sqlx::query(
+            "SELECT id, secret_hash FROM integration_key_secret
+             WHERE integration_key_id = ?
+             ORDER BY created_at, id",
+        )
+        .bind(key.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(client_secret_row)
+        .collect()
+    }
+
+    async fn add_rsa_key(&mut self, k: &RsaPublicKey) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO integration_key_rsa (kid, integration_key_id, public_key, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(k.kid.to_string())
+        .bind(k.integration_key_id.to_string())
+        .bind(&k.spki_der)
+        .bind(millis(k.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_rsa_key(
+        &mut self,
+        key: IntegrationKeyId,
+        kid: Uuid,
+    ) -> Result<bool, StoreError> {
+        let done =
+            sqlx::query("DELETE FROM integration_key_rsa WHERE kid = ? AND integration_key_id = ?")
+                .bind(kid.to_string())
+                .bind(key.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn rsa_keys(&mut self, key: IntegrationKeyId) -> Result<Vec<RsaPublicKey>, StoreError> {
+        sqlx::query(
+            "SELECT kid, integration_key_id, public_key, created_at FROM integration_key_rsa
+             WHERE integration_key_id = ?
+             ORDER BY created_at, kid",
+        )
+        .bind(key.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(rsa_key_row)
+        .collect()
+    }
+
+    async fn get_consent(
+        &mut self,
+        user: UserId,
+        key: IntegrationKeyId,
+    ) -> Result<Option<Consent>, StoreError> {
+        sqlx::query(
+            "SELECT user_id, integration_key_id, scopes, granted_at FROM consent
+             WHERE user_id = ? AND integration_key_id = ?",
+        )
+        .bind(user.to_string())
+        .bind(key.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(consent_row)
+        .transpose()
+    }
+
+    async fn widen_consent(
+        &mut self,
+        user: UserId,
+        key: IntegrationKeyId,
+        scopes: &BTreeSet<String>,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        // One statement: two writers that widen at once each add their
+        // scopes, and neither can drop the other's.
+        let new = to_json(scopes);
+        sqlx::query(
+            "INSERT INTO consent (user_id, integration_key_id, scopes, granted_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT (user_id, integration_key_id) DO UPDATE SET
+                scopes = (
+                    SELECT json_group_array(value ORDER BY value) FROM (
+                        SELECT value FROM json_each(consent.scopes)
+                        UNION
+                        SELECT value FROM json_each(?)
+                        ORDER BY value)),
+                granted_at = excluded.granted_at",
+        )
+        .bind(user.to_string())
+        .bind(key.to_string())
+        .bind(&new)
+        .bind(millis(now))
+        .bind(&new)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn live_signing_key(
+        &mut self,
+        purpose: KeyPurpose,
+    ) -> Result<Option<SigningKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SIGNING_KEY_COLUMNS} FROM signing_key
+             WHERE purpose = ? AND retired_at IS NULL"
+        )))
+        .bind(purpose.as_str())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(signing_key_row)
+        .transpose()
+    }
+
+    async fn signing_keys(&mut self, purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SIGNING_KEY_COLUMNS} FROM signing_key
+             WHERE purpose = ?
+             ORDER BY created_at DESC, kid"
+        )))
+        .bind(purpose.as_str())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(signing_key_row)
+        .collect()
+    }
+
+    async fn insert_first_signing_key(&mut self, k: &SigningKey) -> Result<bool, StoreError> {
+        // The partial unique index on `purpose` makes a second live key a
+        // conflict, which DO NOTHING turns into no row.
+        let inserted = insert_signing_key(
+            &mut self.tx,
+            "INSERT INTO signing_key (kid, purpose, alg, private_key, public_key, created_at, retired_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL)
+             ON CONFLICT DO NOTHING",
+            k,
+        )
+        .await?;
+        Ok(inserted == 1)
+    }
+
+    async fn rotate_signing_key(
+        &mut self,
+        k: &SigningKey,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        check_new_signing_key(k)?;
+        sqlx::query(
+            "UPDATE signing_key SET retired_at = ? WHERE purpose = ? AND retired_at IS NULL",
+        )
+        .bind(millis(now))
+        .bind(k.purpose.as_str())
+        .execute(&mut *self.tx)
+        .await?;
+        insert_signing_key(
+            &mut self.tx,
+            "INSERT INTO signing_key (kid, purpose, alg, private_key, public_key, created_at, retired_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL)",
+            k,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn insert_auth_request(&mut self, a: &AuthRequest) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO auth_request (id_hash, session_hash, integration_key_id, redirect_uri,
+                                       scopes, state, code_challenge, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(a.id_hash.to_vec())
+        .bind(a.session_hash.to_vec())
+        .bind(a.integration_key_id.to_string())
+        .bind(&a.redirect_uri)
+        .bind(to_json(&a.scopes))
+        .bind(a.state.as_deref())
+        .bind(a.code_challenge.as_deref())
+        .bind(millis(a.expires_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_auth_request(
+        &mut self,
+        id_hash: [u8; 32],
+        session: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<AuthRequest>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {AUTH_REQUEST_COLUMNS} FROM auth_request
+             WHERE id_hash = ? AND session_hash = ? AND expires_at > ?"
+        )))
+        .bind(id_hash.to_vec())
+        .bind(session.to_vec())
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(auth_request_row)
+        .transpose()
+    }
+
+    async fn rebind_auth_request(
+        &mut self,
+        id_hash: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE auth_request SET session_hash = ? WHERE id_hash = ? AND session_hash = ?",
+        )
+        .bind(new.to_vec())
+        .bind(id_hash.to_vec())
+        .bind(old.to_vec())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn take_auth_request(
+        &mut self,
+        id_hash: [u8; 32],
+        session: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<AuthRequest>, StoreError> {
+        // One statement: of two takes, the second finds no row.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM auth_request
+             WHERE id_hash = ? AND session_hash = ? AND expires_at > ?
+             RETURNING {AUTH_REQUEST_COLUMNS}"
+        )))
+        .bind(id_hash.to_vec())
+        .bind(session.to_vec())
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(auth_request_row)
+        .transpose()
+    }
+
+    async fn insert_auth_code(&mut self, c: &AuthCode) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO auth_code (code_hash, integration_key_id, user_id, redirect_uri, scopes,
+                                    code_challenge, refresh_family_id, expires_at, used_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        )
+        .bind(c.code_hash.to_vec())
+        .bind(c.integration_key_id.to_string())
+        .bind(c.user_id.to_string())
+        .bind(&c.redirect_uri)
+        .bind(to_json(&c.scopes))
+        .bind(c.code_challenge.as_deref())
+        .bind(c.refresh_family_id.to_string())
+        .bind(millis(c.expires_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn use_auth_code(
+        &mut self,
+        code_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<CodeUse, StoreError> {
+        // One conditional statement: of two uses, the second finds the code
+        // used.
+        let now = millis(now);
+        let used = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE auth_code SET used_at = ?
+             WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?
+             RETURNING {AUTH_CODE_COLUMNS}"
+        )))
+        .bind(now)
+        .bind(code_hash.to_vec())
+        .bind(now)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if let Some(r) = used {
+            return Ok(CodeUse::Issued(auth_code_row(&r)?));
+        }
+        let found =
+            sqlx::query("SELECT refresh_family_id, used_at FROM auth_code WHERE code_hash = ?")
+                .bind(code_hash.to_vec())
+                .fetch_optional(&mut *self.tx)
+                .await?
+                .map(|r| -> Result<(Uuid, bool), StoreError> {
+                    let family = id(&r.try_get::<String, _>("refresh_family_id")?)?;
+                    let used_at: Option<i64> = r.try_get("used_at")?;
+                    Ok((family, used_at.is_some()))
+                })
+                .transpose()?;
+        Ok(code_miss(found))
+    }
+
+    async fn insert_refresh_token(&mut self, t: &RefreshToken) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO refresh_token (token_hash, family_id, integration_key_id, user_id, scopes,
+                                        expires_at, used_at, revoked_at)
+             VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)",
+        )
+        .bind(t.token_hash.to_vec())
+        .bind(t.family_id.to_string())
+        .bind(t.integration_key_id.to_string())
+        .bind(t.user_id.to_string())
+        .bind(to_json(&t.scopes))
+        .bind(millis(t.expires_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn use_refresh_token(
+        &mut self,
+        token_hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<RefreshUse, StoreError> {
+        // One conditional statement: of two uses, the second finds the token
+        // used.
+        let now = millis(now);
+        let used = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE refresh_token SET used_at = ?
+             WHERE token_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+             RETURNING {REFRESH_TOKEN_COLUMNS}"
+        )))
+        .bind(now)
+        .bind(token_hash.to_vec())
+        .bind(now)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if let Some(r) = used {
+            return Ok(RefreshUse::Live(refresh_token_row(&r)?));
+        }
+        let found = sqlx::query(
+            "SELECT family_id, used_at, revoked_at FROM refresh_token WHERE token_hash = ?",
+        )
+        .bind(token_hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| -> Result<(Uuid, bool), StoreError> {
+            let family = id(&r.try_get::<String, _>("family_id")?)?;
+            let used_at: Option<i64> = r.try_get("used_at")?;
+            let revoked_at: Option<i64> = r.try_get("revoked_at")?;
+            Ok((family, used_at.is_some() || revoked_at.is_some()))
+        })
+        .transpose()?;
+        Ok(refresh_miss(found))
+    }
+
+    async fn revoke_refresh_family(
+        &mut self,
+        family: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<u64, StoreError> {
+        // Repeated until it changes no row, as in the PostgreSQL driver.
+        // Here `BEGIN IMMEDIATE` serialises writers, so the second round
+        // always changes nothing; the loop keeps the two drivers alike.
+        let mut revoked = 0;
+        loop {
+            let done = sqlx::query(
+                "UPDATE refresh_token SET revoked_at = ?
+                 WHERE family_id = ? AND revoked_at IS NULL",
+            )
+            .bind(millis(now))
+            .bind(family.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+            if done.rows_affected() == 0 {
+                return Ok(revoked);
+            }
+            revoked += done.rows_affected();
+        }
+    }
+
+    async fn insert_login_session(&mut self, s: &LoginSession) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO login_session (session_hash, user_id, created_at, expires_at, totp_passed,
+                                        totp_failures)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(s.session_hash.to_vec())
+        .bind(s.user_id.to_string())
+        .bind(millis(s.created_at))
+        .bind(millis(s.expires_at))
+        .bind(s.totp_passed)
+        .bind(i64::from(s.totp_failures))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_login_session(
+        &mut self,
+        session: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {LOGIN_SESSION_COLUMNS} FROM login_session
+             WHERE session_hash = ? AND expires_at > ?"
+        )))
+        .bind(session.to_vec())
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(login_session_row)
+        .transpose()
+    }
+
+    async fn delete_login_session(&mut self, session: [u8; 32]) -> Result<bool, StoreError> {
+        let done = sqlx::query("DELETE FROM login_session WHERE session_hash = ?")
+            .bind(session.to_vec())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_user_sessions(&mut self, user: UserId) -> Result<u64, StoreError> {
+        let done = sqlx::query("DELETE FROM login_session WHERE user_id = ?")
+            .bind(user.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn mark_totp_passed(&mut self, session: [u8; 32]) -> Result<Option<bool>, StoreError> {
+        let done = sqlx::query(
+            "UPDATE login_session SET totp_passed = 1 WHERE session_hash = ? AND totp_passed = 0",
+        )
+        .bind(session.to_vec())
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            return Ok(Some(true));
+        }
+        // Only tells "passed already" from "no such session"; the change
+        // itself was the conditional update above.
+        let exists = sqlx::query("SELECT 1 FROM login_session WHERE session_hash = ?")
+            .bind(session.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .is_some();
+        Ok(exists.then_some(false))
+    }
+
+    async fn count_totp_failure(&mut self, session: [u8; 32]) -> Result<Option<u32>, StoreError> {
+        let count: Option<i64> = sqlx::query_scalar(
+            "UPDATE login_session SET totp_failures = totp_failures + 1
+             WHERE session_hash = ?
+             RETURNING totp_failures",
+        )
+        .bind(session.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        count.map(failures_from_db).transpose()
+    }
+
+    async fn delete_expired_oauth(&mut self, now: OffsetDateTime) -> Result<u64, StoreError> {
+        let cutoff = millis(used_code_cutoff(now)?);
+        let now = millis(now);
+        let mut deleted = 0;
+        deleted += sqlx::query("DELETE FROM auth_request WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query(
+            "DELETE FROM auth_code
+             WHERE (used_at IS NULL AND expires_at <= ?) OR (used_at IS NOT NULL AND used_at <= ?)",
+        )
+        .bind(now)
+        .bind(cutoff)
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        deleted += sqlx::query("DELETE FROM login_session WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query(
+            "DELETE FROM refresh_token WHERE expires_at <= ? OR revoked_at IS NOT NULL",
+        )
+        .bind(now)
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+        Ok(deleted)
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError> {

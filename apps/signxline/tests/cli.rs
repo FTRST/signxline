@@ -1,8 +1,15 @@
 //! The binary's commands and its start-up refusals.
 
-use std::path::Path;
+mod common;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
+use signxline_core::{IntegrationKeyId, KeyRing, MasterKey, SecretPurpose, UserId};
+use signxline_store::{LoginSession, Store};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 const KEY_A: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const KEY_B: &str = "HxwdHh8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRo=";
@@ -125,6 +132,889 @@ fn keys_generate_master_prints_44_char_base64() {
     let key = String::from_utf8(out.stdout).unwrap();
     assert_eq!(key.trim_end().len(), 44, "{key:?}");
     signxline_core::MasterKey::from_base64(key.trim_end()).unwrap();
+}
+
+#[test]
+fn keys_rotate_prints_kid() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let rotate = || {
+        let out = signxline(&cfg)
+            .args(["keys", "rotate", "token"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = String::from_utf8(out.stdout).unwrap();
+        // One line that holds the kid in its hyphenated form, and nothing else.
+        let line = text
+            .strip_suffix('\n')
+            .unwrap_or_else(|| panic!("{text:?}"));
+        let kid = uuid::Uuid::parse_str(line).unwrap_or_else(|_| panic!("{text:?}"));
+        assert_eq!(kid.hyphenated().to_string(), line);
+        kid
+    };
+    // The first rotation, on a store without a key, makes the first one.
+    let first = rotate();
+    let second = rotate();
+    assert_ne!(first, second);
+
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("db.sqlite").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = signxline_store::store_from_url(&url).await.unwrap();
+        let mut tx = store.begin().await.unwrap();
+        let live = tx
+            .live_signing_key(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap()
+            .expect("a live key");
+        assert_eq!(live.kid, second);
+        let all = tx
+            .signing_keys(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(
+            all.iter().any(|k| k.kid == first && k.retired_at.is_some()),
+            "{all:?}"
+        );
+    });
+}
+
+// ------------------------------------------- integration keys, consent, TOTP
+
+/// Runs a command that must succeed; its standard output.
+fn ok(cfg: &Path, args: &[&str]) -> String {
+    let out = signxline(cfg).args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Runs a command that must fail with exit code 1; its standard error.
+fn fails(cfg: &Path, args: &[&str]) -> String {
+    let out = signxline(cfg).args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+    stderr(&out)
+}
+
+/// A migrated database with one account and one user, made by the binary.
+struct Setup {
+    dir: tempfile::TempDir,
+    cfg: PathBuf,
+    account: String,
+    user: String,
+}
+
+const EMAIL: &str = "dev+admin@example.test";
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    ok(&cfg, &["migrate"]);
+    let account = ok(&cfg, &["account", "create", "--name", "Acme"])
+        .trim()
+        .to_owned();
+    let user = ok(
+        &cfg,
+        &["user", "create", "--email", EMAIL, "--name", "Dev Admin"],
+    )
+    .trim()
+    .to_owned();
+    Setup {
+        dir,
+        cfg,
+        account,
+        user,
+    }
+}
+
+impl Setup {
+    /// A new integration key of the account, with `extra` arguments.
+    fn key(&self, extra: &[&str]) -> String {
+        let mut args = vec![
+            "integration-key",
+            "create",
+            "--account",
+            self.account.as_str(),
+            "--name",
+            "App",
+        ];
+        args.extend_from_slice(extra);
+        let id = ok(&self.cfg, &args).trim().to_owned();
+        id.parse::<IntegrationKeyId>().expect("prints the key id");
+        id
+    }
+
+    /// Runs `f` on the test's store.
+    fn store<T>(&self, f: impl AsyncFnOnce(&dyn Store) -> T) -> T {
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            self.dir.path().join("db.sqlite").display()
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let store = signxline_store::store_from_url(&url).await.unwrap();
+            f(&*store).await
+        })
+    }
+}
+
+/// Standard base64 with padding, written here so that the test needs no
+/// further crate.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A DER element with `tag` and `contents`.
+fn der(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = contents.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len < 0x100 {
+        out.extend_from_slice(&[0x81, len as u8]);
+    } else {
+        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+    }
+    out.extend_from_slice(contents);
+    out
+}
+
+/// The SubjectPublicKeyInfo DER of an RSA public key with an arbitrary odd
+/// 2048-bit modulus made from `fill`, and exponent 65537; and its PEM. It is
+/// the public half of no key pair anyone holds.
+fn public_key(fill: u8) -> (Vec<u8>, String) {
+    let mut n = vec![fill; 256];
+    n[0] = 0xc5;
+    n[255] |= 1;
+    let mut integer = vec![0u8];
+    integer.extend_from_slice(&n);
+    let mut rsa = der(0x02, &integer);
+    rsa.extend_from_slice(&der(0x02, &[0x01, 0x00, 0x01]));
+    let pkcs1 = der(0x30, &rsa);
+    let algorithm = der(
+        0x30,
+        &[
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+    );
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(&pkcs1);
+    let mut body = algorithm;
+    body.extend_from_slice(&der(0x03, &bits));
+    let spki = der(0x30, &body);
+    let b64 = base64(&spki);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    (spki, pem)
+}
+
+#[test]
+fn default_scopes_when_none_given() {
+    let s = setup();
+    let plain: IntegrationKeyId = s.key(&[]).parse().unwrap();
+    let chosen: IntegrationKeyId = s
+        .key(&[
+            "--scope",
+            "extended",
+            "--scope",
+            "signature",
+            "--scope",
+            "extended",
+        ])
+        .parse()
+        .unwrap();
+    let (plain, chosen) = s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        let plain = tx.get_integration_key(plain).await.unwrap().unwrap();
+        let chosen = tx.get_integration_key(chosen).await.unwrap().unwrap();
+        tx.rollback().await.unwrap();
+        (plain, chosen)
+    });
+    assert_eq!(plain.allowed_scopes, ["signature", "impersonation"]);
+    assert!(plain.redirect_uris.is_empty());
+    assert_eq!(plain.account_id.to_string(), s.account);
+    assert_eq!(chosen.allowed_scopes, ["signature", "extended"]);
+
+    let err = fails(
+        &s.cfg,
+        &[
+            "integration-key",
+            "create",
+            "--account",
+            &s.account,
+            "--name",
+            "Bad",
+            "--scope",
+            "admin",
+        ],
+    );
+    assert!(err.contains("unknown scope \"admin\""), "{err}");
+}
+
+#[test]
+fn integration_key_commands_roundtrip() {
+    let s = setup();
+    let key = s.key(&["--redirect-uri", "https://app.example.test/cb"]);
+    let key_id: IntegrationKeyId = key.parse().unwrap();
+
+    // A client secret, added and removed; removing it again is an error.
+    let out = ok(&s.cfg, &["integration-key", "secret", "add", "--key", &key]);
+    let secret_id = out
+        .lines()
+        .find_map(|l| l.strip_prefix("secret_id: "))
+        .expect("the secret id is printed")
+        .to_owned();
+    let remove_secret = [
+        "integration-key",
+        "secret",
+        "remove",
+        "--key",
+        key.as_str(),
+        "--secret",
+        secret_id.as_str(),
+    ];
+    ok(&s.cfg, &remove_secret);
+    let err = fails(&s.cfg, &remove_secret);
+    assert!(err.contains("has no secret with id"), "{err}");
+
+    // An RSA public key from a PEM file, added and removed.
+    let (spki, pem) = public_key(0xa7);
+    let pem_path = s.dir.path().join("app.pub");
+    std::fs::write(&pem_path, pem).unwrap();
+    let pem_arg = pem_path.to_str().unwrap();
+    let kid = ok(
+        &s.cfg,
+        &[
+            "integration-key",
+            "rsa",
+            "add",
+            "--key",
+            &key,
+            "--pem",
+            pem_arg,
+        ],
+    );
+    let kid: Uuid = kid.trim().parse().expect("prints the kid");
+    let stored = s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        let keys = tx.rsa_keys(key_id).await.unwrap();
+        let hashes = tx.client_secret_hashes(key_id).await.unwrap();
+        tx.rollback().await.unwrap();
+        (keys, hashes)
+    });
+    assert_eq!(stored.0.len(), 1);
+    assert_eq!((stored.0[0].kid, &stored.0[0].spki_der), (kid, &spki));
+    assert!(stored.1.is_empty(), "the secret was removed");
+
+    let kid = kid.to_string();
+    let remove_rsa = [
+        "integration-key",
+        "rsa",
+        "remove",
+        "--key",
+        key.as_str(),
+        "--kid",
+        kid.as_str(),
+    ];
+    ok(&s.cfg, &remove_rsa);
+    let err = fails(&s.cfg, &remove_rsa);
+    assert!(err.contains("has no RSA key with kid"), "{err}");
+    let left = s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        let keys = tx.rsa_keys(key_id).await.unwrap();
+        tx.rollback().await.unwrap();
+        keys
+    });
+    assert!(left.is_empty());
+
+    // A private key is refused with a message that asks for the public one.
+    let private_path = s.dir.path().join("app.key");
+    std::fs::write(
+        &private_path,
+        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+    let err = fails(
+        &s.cfg,
+        &[
+            "integration-key",
+            "rsa",
+            "add",
+            "--key",
+            &key,
+            "--pem",
+            private_path.to_str().unwrap(),
+        ],
+    );
+    assert!(err.contains("private key"), "{err}");
+    assert!(err.contains("public key"), "{err}");
+
+    // An unknown key, or an unknown account, is an error.
+    let other = IntegrationKeyId::new().to_string();
+    let err = fails(
+        &s.cfg,
+        &["integration-key", "secret", "add", "--key", &other],
+    );
+    assert!(err.contains("there is no integration key"), "{err}");
+    let err = fails(
+        &s.cfg,
+        &[
+            "integration-key",
+            "rsa",
+            "add",
+            "--key",
+            &other,
+            "--pem",
+            pem_arg,
+        ],
+    );
+    assert!(err.contains("there is no integration key"), "{err}");
+    let account = Uuid::new_v4().to_string();
+    let err = fails(
+        &s.cfg,
+        &[
+            "integration-key",
+            "create",
+            "--account",
+            &account,
+            "--name",
+            "X",
+        ],
+    );
+    assert!(err.contains("there is no account"), "{err}");
+}
+
+#[test]
+fn secret_printed_once_and_stored_hashed() {
+    let s = setup();
+    let key = s.key(&[]);
+    let key_id: IntegrationKeyId = key.parse().unwrap();
+    let add = || {
+        let out = ok(&s.cfg, &["integration-key", "secret", "add", "--key", &key]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{} lines", lines.len());
+        let id: Uuid = lines[0]
+            .strip_prefix("secret_id: ")
+            .expect("the secret id first")
+            .parse()
+            .unwrap();
+        let secret = lines[1]
+            .strip_prefix("secret: ")
+            .expect("the secret second")
+            .to_owned();
+        assert_eq!(secret.len(), 43, "256 bits in base64url");
+        assert_eq!(out.matches(secret.as_str()).count(), 1, "printed once");
+        (id, secret)
+    };
+    let (first_id, first) = add();
+    let (second_id, second) = add();
+    assert_ne!(first, second);
+
+    let hashes = s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        let hashes = tx.client_secret_hashes(key_id).await.unwrap();
+        tx.rollback().await.unwrap();
+        hashes
+    });
+    // The store holds the SHA-256 of each secret, and nothing else of it.
+    assert_eq!(
+        hashes,
+        vec![
+            (first_id, signxline_oauth::random::hash(&first)),
+            (second_id, signxline_oauth::random::hash(&second)),
+        ]
+    );
+    for (_, hash) in &hashes {
+        assert_ne!(hash.as_slice(), first.as_bytes());
+    }
+}
+
+#[test]
+fn redirect_uri_rules() {
+    use signxline::admin::check_redirect_uri;
+    for good in [
+        "https://app.example.test/cb",
+        "https://app.example.test:8443/oauth/callback?x=1&y=a%20b",
+        "https://app.example.test",
+        "http://localhost/cb",
+        "http://localhost:8080/cb",
+        "http://127.0.0.1:3000/cb",
+        "http://[::1]:3000/cb",
+        "https://[2001:db8::1]/cb",
+    ] {
+        assert!(check_redirect_uri(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "https://app.example.test/cb#frag",
+        "https://app.example.test/cb#",
+        "http://app.example.test/cb",
+        "http://localhost.example.test/cb",
+        "http://127.0.0.2/cb",
+        "/cb",
+        "app.example.test/cb",
+        "ftp://app.example.test/cb",
+        "HTTPS://app.example.test/cb",
+        "https://App.Example.test/cb",
+        "https:///cb",
+        "https://",
+        "https://user@app.example.test/cb",
+        "https://app.example.test:/cb",
+        "https://app.example.test:70000/cb",
+        "https://app.example.test/c b",
+        "https://app.example.test/cb?x=%zz",
+        "https://app.example.test/<script>",
+        "https://[::1/cb",
+        "https://[]/cb",
+        "https://./cb",
+        "https://../cb",
+        "https://-/cb",
+        "https://a..b/cb",
+        "https://app.example.test./cb",
+        "https://-app.example.test/cb",
+        "https://app-.example.test/cb",
+        "https://[2001:DB8::1]/cb",
+        "https://[:::::]/cb",
+        "https://[1.2.3.4]/cb",
+    ] {
+        assert!(check_redirect_uri(bad).is_err(), "{bad}");
+    }
+
+    // The command refuses the same, and stores nothing.
+    let s = setup();
+    let err = fails(
+        &s.cfg,
+        &[
+            "integration-key",
+            "create",
+            "--account",
+            &s.account,
+            "--name",
+            "App",
+            "--redirect-uri",
+            "https://app.example.test/cb",
+            "--redirect-uri",
+            "http://app.example.test/cb",
+        ],
+    );
+    assert!(err.contains("http is allowed only on localhost"), "{err}");
+    let err = fails(
+        &s.cfg,
+        &[
+            "integration-key",
+            "create",
+            "--account",
+            &s.account,
+            "--name",
+            "App",
+            "--redirect-uri",
+            "https://app.example.test/cb#x",
+        ],
+    );
+    assert!(err.contains("fragment"), "{err}");
+
+    // Several redirect URIs are kept in order, duplicates once.
+    let key: IntegrationKeyId = s
+        .key(&[
+            "--redirect-uri",
+            "https://b.example.test/cb",
+            "--redirect-uri",
+            "http://localhost:8080/cb",
+            "--redirect-uri",
+            "https://b.example.test/cb",
+        ])
+        .parse()
+        .unwrap();
+    let stored = s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        let k = tx.get_integration_key(key).await.unwrap().unwrap();
+        tx.rollback().await.unwrap();
+        k
+    });
+    assert_eq!(
+        stored.redirect_uris,
+        ["https://b.example.test/cb", "http://localhost:8080/cb"]
+    );
+}
+
+#[test]
+fn consent_grant_widens() {
+    let s = setup();
+    let key = s.key(&[]);
+    let key_id: IntegrationKeyId = key.parse().unwrap();
+    let user: UserId = s.user.parse().unwrap();
+    // Runs `consent grant` with `scopes`; its output.
+    let grant = |scopes: &[&str]| {
+        let mut args = vec![
+            "consent",
+            "grant",
+            "--user",
+            s.user.as_str(),
+            "--key",
+            key.as_str(),
+            "--scope",
+        ];
+        args.extend_from_slice(scopes);
+        signxline(&s.cfg).args(&args).output().unwrap()
+    };
+    let granted = |scopes: &[&str]| {
+        let out = grant(scopes);
+        assert!(out.status.success(), "{scopes:?}: {}", stderr(&out));
+    };
+    let refused = |scopes: &[&str]| {
+        let out = grant(scopes);
+        assert_eq!(out.status.code(), Some(1), "{scopes:?}");
+        stderr(&out)
+    };
+    let consent = || {
+        s.store(async |store: &dyn Store| {
+            let mut tx = store.begin().await.unwrap();
+            let c = tx.get_consent(user, key_id).await.unwrap();
+            tx.rollback().await.unwrap();
+            c.map(|c| c.scopes)
+        })
+    };
+    let set = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+
+    granted(&["signature"]);
+    assert_eq!(consent(), Some(set(&["signature"])));
+    granted(&["impersonation"]);
+    assert_eq!(consent(), Some(set(&["signature", "impersonation"])));
+    // A narrower grant leaves the wider consent as it is.
+    granted(&["signature"]);
+    assert_eq!(consent(), Some(set(&["signature", "impersonation"])));
+
+    // A scope the key does not allow, an unknown scope, an unknown user or
+    // key: refused, and the consent is unchanged.
+    let err = refused(&["extended"]);
+    assert!(err.contains("does not allow the scope extended"), "{err}");
+    let err = refused(&["signature", "root"]);
+    assert!(err.contains("unknown scope"), "{err}");
+    let nobody = UserId::new().to_string();
+    let err = fails(
+        &s.cfg,
+        &[
+            "consent",
+            "grant",
+            "--user",
+            &nobody,
+            "--key",
+            &key,
+            "--scope",
+            "signature",
+        ],
+    );
+    assert!(err.contains("there is no user"), "{err}");
+    let nothing = IntegrationKeyId::new().to_string();
+    let err = fails(
+        &s.cfg,
+        &[
+            "consent",
+            "grant",
+            "--user",
+            &s.user,
+            "--key",
+            &nothing,
+            "--scope",
+            "signature",
+        ],
+    );
+    assert!(err.contains("there is no integration key"), "{err}");
+    assert_eq!(consent(), Some(set(&["signature", "impersonation"])));
+}
+
+/// A login session of `user` whose ID hashes to `hash`, valid for an hour.
+fn session(user: UserId, hash: u8) -> LoginSession {
+    let now = OffsetDateTime::now_utc();
+    LoginSession {
+        session_hash: [hash; 32],
+        user_id: user,
+        created_at: now,
+        expires_at: now + Duration::hours(1),
+        totp_passed: false,
+        totp_failures: 0,
+    }
+}
+
+#[test]
+fn totp_enable_ends_sessions() {
+    let s = setup();
+    let user: UserId = s.user.parse().unwrap();
+    let other: UserId = ok(
+        &s.cfg,
+        &[
+            "user",
+            "create",
+            "--email",
+            "other@example.test",
+            "--name",
+            "Other",
+        ],
+    )
+    .trim()
+    .parse()
+    .unwrap();
+    let insert = || {
+        s.store(async |store: &dyn Store| {
+            let mut tx = store.begin().await.unwrap();
+            tx.insert_login_session(&session(user, 1)).await.unwrap();
+            tx.insert_login_session(&session(user, 2)).await.unwrap();
+            tx.insert_login_session(&session(other, 3)).await.unwrap();
+            tx.commit().await.unwrap();
+        })
+    };
+    // Which of the three sessions are left.
+    let left = || {
+        s.store(async |store: &dyn Store| {
+            let now = OffsetDateTime::now_utc();
+            let mut tx = store.begin().await.unwrap();
+            let mut found = Vec::new();
+            for hash in [1u8, 2, 3] {
+                if tx
+                    .get_login_session([hash; 32], now)
+                    .await
+                    .unwrap()
+                    .is_some()
+                {
+                    found.push(hash);
+                }
+            }
+            tx.rollback().await.unwrap();
+            found
+        })
+    };
+
+    insert();
+    assert_eq!(left(), [1, 2, 3]);
+    ok(&s.cfg, &["user", "totp", "enable", "--user", &s.user]);
+    assert_eq!(
+        left(),
+        [3],
+        "the user's sessions ended, the other user's stay"
+    );
+
+    s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        tx.delete_login_session([3; 32]).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    insert();
+    ok(&s.cfg, &["user", "totp", "disable", "--user", &s.user]);
+    assert_eq!(left(), [3], "disabling ends the user's sessions too");
+    let totp = s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        let t = tx.get_totp(user).await.unwrap();
+        tx.rollback().await.unwrap();
+        t
+    });
+    assert!(totp.is_none(), "TOTP is off");
+
+    // Disabling it again, or for an unknown user, is an error.
+    let err = fails(&s.cfg, &["user", "totp", "disable", "--user", &s.user]);
+    assert!(err.contains("has no TOTP"), "{err}");
+    let nobody = UserId::new().to_string();
+    let err = fails(&s.cfg, &["user", "totp", "enable", "--user", &nobody]);
+    assert!(err.contains("there is no user"), "{err}");
+}
+
+#[test]
+fn totp_enable_prints_uri_once() {
+    let s = setup();
+    let user: UserId = s.user.parse().unwrap();
+    let ring = KeyRing::new(MasterKey::from_base64(KEY_A).unwrap());
+    let prefix = "otpauth://totp/signxline:dev%2Badmin%40example.test?secret=";
+    let suffix = "&issuer=signxline&algorithm=SHA1&digits=6&period=30";
+
+    let enable = || {
+        let out = signxline(&s.cfg)
+            .args(["user", "totp", "enable", "--user", s.user.as_str()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = String::from_utf8(out.stdout.clone()).unwrap();
+        let line = text.strip_suffix('\n').expect("one line");
+        assert!(!line.contains('\n'), "one line");
+        let secret = line
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .expect("the URI has the expected form")
+            .to_owned();
+        // 20 bytes in base32 without padding.
+        assert_eq!(secret.len(), 32);
+        assert!(
+            secret
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+        );
+        assert_eq!(text.matches(secret.as_str()).count(), 1, "printed once");
+        assert!(!stderr(&out).contains(&secret), "never on standard error");
+        secret
+    };
+    let stored = || {
+        s.store(async |store: &dyn Store| {
+            let mut tx = store.begin().await.unwrap();
+            let t = tx.get_totp(user).await.unwrap();
+            tx.rollback().await.unwrap();
+            t
+        })
+    };
+
+    let first = enable();
+    let (sealed, last_step) = stored().expect("TOTP is on");
+    assert_eq!(last_step, None);
+    let plain = ring
+        .open_secret(SecretPurpose::Totp, &user.to_string(), &sealed)
+        .expect("sealed for this user under the master key");
+    assert_eq!(plain.len(), 20);
+    assert_eq!(signxline_core::totp::base32_encode(&plain), first);
+    assert!(
+        ring.open_secret(SecretPurpose::SigningKey, &user.to_string(), &sealed)
+            .is_err(),
+        "bound to its purpose"
+    );
+
+    // Enabling again enrols a new secret in place of the old one.
+    let second = enable();
+    assert_ne!(first, second);
+    let (sealed, _) = stored().expect("TOTP is on");
+    let plain = ring
+        .open_secret(SecretPurpose::Totp, &user.to_string(), &sealed)
+        .unwrap();
+    assert_eq!(signxline_core::totp::base32_encode(&plain), second);
+}
+
+/// `serve` makes the first token signing key with role `api` or `all`
+/// only (spec §7.6): a worker leaves the store without one.
+#[tokio::test]
+async fn serve_start_makes_first_key_for_api_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    for (role, keys) in [
+        (signxline::ServeRole::Worker, 0),
+        (signxline::ServeRole::All, 1),
+    ] {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let stop = shutdown.clone();
+        let (served, ()) = tokio::join!(
+            signxline::server::serve(
+                app.clone(),
+                role,
+                std::collections::HashMap::new(),
+                shutdown
+            ),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                stop.cancel();
+            },
+        );
+        served.unwrap();
+
+        let mut tx = app.store.begin().await.unwrap();
+        let found = tx
+            .signing_keys(signxline_store::KeyPurpose::Token)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(found.len(), keys, "{role:?}: {found:?}");
+        assert!(found.iter().all(|k| k.retired_at.is_none()), "{found:?}");
+    }
+}
+
+/// A configuration `serve` refuses stops it before anything is made or
+/// bound: no signing key, and no bind (the test holds the listen port, so
+/// a bind before the check would fail with another error).
+#[tokio::test]
+async fn serve_refuses_config_before_first_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    config.server.listen = port.local_addr().unwrap();
+    config.server.mode = signxline::config::Mode::Prod;
+    let app = std::sync::Arc::new(
+        signxline::bootstrap(config, signxline::Boot::Migrate)
+            .await
+            .unwrap(),
+    );
+    for role in [signxline::ServeRole::All, signxline::ServeRole::Api] {
+        let err = signxline::server::serve(
+            app.clone(),
+            role,
+            std::collections::HashMap::new(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect_err("prod mode is refused");
+        assert!(
+            err.to_string()
+                .contains("TLS serving comes with Plan 1.2 part 4"),
+            "{err}"
+        );
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let found = tx
+        .signing_keys(signxline_store::KeyPurpose::Token)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    drop(port);
+}
+
+/// The binary exits 2 on a refused `serve` configuration, like its other
+/// start-up refusals, and names the setting.
+#[test]
+fn serve_refused_config_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let out = signxline(&cfg).arg("serve").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("hosts.oauth is empty"),
+        "{}",
+        stderr(&out)
+    );
+
+    let mut yaml = std::fs::read_to_string(&cfg).unwrap();
+    yaml.push_str("hosts:\n  oauth: [auth.example]\n  rest: [api.example]\n");
+    std::fs::write(&cfg, yaml).unwrap();
+    let out = signxline(&cfg).arg("serve").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("server.mode is prod"), "{err}");
+    assert!(
+        err.contains("TLS serving comes with Plan 1.2 part 4"),
+        "{err}"
+    );
 }
 
 #[test]

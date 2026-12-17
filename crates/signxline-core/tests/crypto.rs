@@ -1,4 +1,9 @@
-use signxline_core::crypto::{CryptoError, KeyRing, MasterKey, open, seal, unwrap_key, wrap_key};
+use aws_lc_rs::hmac;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use signxline_core::crypto::{
+    CryptoError, KeyRing, MasterKey, SealedSecret, SecretPurpose, open, seal, unwrap_key, wrap_key,
+};
 use signxline_core::ids::{AccountId, BlobId, JobId, UserId};
 use signxline_core::secret::Secret;
 
@@ -116,7 +121,121 @@ fn new_ids_are_v4_and_distinct() {
 }
 
 #[test]
+fn sealed_secret_roundtrip() {
+    let ring = KeyRing::new(MasterKey::generate());
+    let sealed = ring.seal_secret(SecretPurpose::Totp, "user-1", b"a throwaway secret");
+    assert_eq!(sealed.kek_id, ring.master_id());
+    assert_ne!(sealed.sealed, b"a throwaway secret");
+    let opened = ring
+        .open_secret(SecretPurpose::Totp, "user-1", &sealed)
+        .unwrap();
+    assert_eq!(opened, b"a throwaway secret");
+
+    let json = serde_json::to_string(&sealed).unwrap();
+    let back: SealedSecret = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, sealed);
+    let opened = ring
+        .open_secret(SecretPurpose::Totp, "user-1", &back)
+        .unwrap();
+    assert_eq!(opened, b"a throwaway secret");
+}
+
+#[test]
+fn sealed_secret_wrong_owner_fails() {
+    let ring = KeyRing::new(MasterKey::generate());
+    let sealed = ring.seal_secret(SecretPurpose::Totp, "user-1", b"a throwaway secret");
+    assert_eq!(
+        ring.open_secret(SecretPurpose::Totp, "user-2", &sealed),
+        Err(CryptoError::AuthFailed)
+    );
+    assert_eq!(
+        ring.open_secret(SecretPurpose::SigningKey, "user-1", &sealed),
+        Err(CryptoError::AuthFailed)
+    );
+    assert_eq!(
+        ring.open_secret(SecretPurpose::SigningKey, "totp\0user-1", &sealed),
+        Err(CryptoError::AuthFailed)
+    );
+}
+
+#[test]
+fn sealed_secret_other_master_reports_ids() {
+    let a = KeyRing::new(MasterKey::generate());
+    let b = KeyRing::new(MasterKey::generate());
+    let sealed = a.seal_secret(SecretPurpose::Totp, "user-1", b"a throwaway secret");
+    match b.open_secret(SecretPurpose::Totp, "user-1", &sealed) {
+        Err(CryptoError::WrongKey { expected, found }) => {
+            assert_eq!(expected, a.master_id());
+            assert_eq!(found, b.master_id());
+        }
+        other => panic!("expected WrongKey, got {other:?}"),
+    }
+}
+
+#[test]
+fn sealed_secret_debug_hides_bytes() {
+    let ring = KeyRing::new(MasterKey::generate());
+    let sealed = ring.seal_secret(SecretPurpose::Totp, "user-1", b"a throwaway secret");
+    assert_eq!(
+        format!("{sealed:?}"),
+        format!("SealedSecret {{ kek_id: {:?}, .. }}", sealed.kek_id)
+    );
+}
+
+#[test]
+fn derived_keys_differ_by_label_and_master() {
+    let master = MasterKey::generate();
+    let master_bytes = STANDARD.decode(master.to_base64()).unwrap();
+    let ring = KeyRing::new(master.clone());
+    let same = KeyRing::new(MasterKey::from_base64(&master.to_base64()).unwrap());
+    let other = KeyRing::new(MasterKey::generate());
+
+    let csrf = ring.derive_key("csrf");
+    assert_eq!(csrf, ring.derive_key("csrf"));
+    assert_eq!(csrf, same.derive_key("csrf"));
+    assert_ne!(csrf, ring.derive_key("csrf2"));
+    assert_ne!(csrf, ring.derive_key(""));
+    assert_ne!(csrf, other.derive_key("csrf"));
+    assert_ne!(csrf.as_slice(), master_bytes.as_slice());
+}
+
+#[test]
 fn secret_debug_redacts() {
     assert_eq!(format!("{:?}", Secret("pw".into())), "Secret(***)");
     assert_eq!(Secret("pw".into()).expose(), "pw");
+}
+
+#[test]
+fn sealed_secret_and_derived_key_formats_are_fixed() {
+    // Stored secrets must keep opening after an upgrade: pin the associated
+    // data and the derive message (D-0122) against values built here.
+    let master = MasterKey::generate();
+    let bytes: [u8; 32] = STANDARD
+        .decode(master.to_base64())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let ring = KeyRing::new(master);
+
+    let sealed = ring.seal_secret(SecretPurpose::Totp, "user-1", b"a throwaway secret");
+    assert_eq!(
+        open(&bytes, b"signxline-secret\0totp\0user-1", &sealed.sealed).unwrap(),
+        b"a throwaway secret"
+    );
+    let sealed = ring.seal_secret(SecretPurpose::SigningKey, "kid-1", b"a throwaway key");
+    assert_eq!(
+        open(
+            &bytes,
+            b"signxline-secret\0signing-key\0kid-1",
+            &sealed.sealed
+        )
+        .unwrap(),
+        b"a throwaway key"
+    );
+
+    let expected = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, &bytes),
+        b"signxline-derive\0csrf",
+    );
+    assert_eq!(ring.derive_key("csrf").as_slice(), expected.as_ref());
 }

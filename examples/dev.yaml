@@ -15,3 +15,7 @@ crypto:
 log:
   format: pretty
   level: info
+# OAuth and REST host names, without scheme or port; `serve` needs both.
+hosts:
+  oauth: [localhost, 127.0.0.1]
+  rest: [localhost, 127.0.0.1]

@@ -2,11 +2,13 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use assert_cmd::Command;
 use signxline::admin::{hash_password, verify_password};
 use signxline::seed::{SeedReport, apply_seed, parse_seed};
 use signxline::{Boot, bootstrap};
-use signxline_core::{AccountId, Secret, UserId};
+use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_store::Role;
 
 const A1: &str = "11111111-1111-4111-8111-111111111111";
@@ -212,6 +214,268 @@ async fn seed_membership_unknown_user_errors() {
     assert!(account.is_none(), "the seed rolled back");
 }
 
+// ------------------------------------------- integration keys and consents
+
+const K1: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const KID: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+/// Standard base64 with padding, written here so that the test needs no
+/// further crate.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A DER element with `tag` and `contents`.
+fn der(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = contents.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len < 0x100 {
+        out.extend_from_slice(&[0x81, len as u8]);
+    } else {
+        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+    }
+    out.extend_from_slice(contents);
+    out
+}
+
+/// The SubjectPublicKeyInfo DER of an RSA public key with an arbitrary odd
+/// 2048-bit modulus made from `fill`, and exponent 65537; and its PEM. It is
+/// the public half of no key pair anyone holds.
+fn public_key(fill: u8) -> (Vec<u8>, String) {
+    let mut n = vec![fill; 256];
+    n[0] = 0xc5;
+    n[255] |= 1;
+    let mut integer = vec![0u8];
+    integer.extend_from_slice(&n);
+    let mut rsa = der(0x02, &integer);
+    rsa.extend_from_slice(&der(0x02, &[0x01, 0x00, 0x01]));
+    let pkcs1 = der(0x30, &rsa);
+    let algorithm = der(
+        0x30,
+        &[
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+        ],
+    );
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(&pkcs1);
+    let mut body = algorithm;
+    body.extend_from_slice(&der(0x03, &bits));
+    let spki = der(0x30, &body);
+    let b64 = base64(&spki);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    (spki, pem)
+}
+
+/// The seed of `seed_yaml` with one integration key of A1, named `name`,
+/// with one RSA key in `pem`, and U1's consent to it for `consent_scopes`.
+fn oauth_yaml(name: &str, pem: &str, consent_scopes: &str) -> String {
+    let pem: String = pem.lines().map(|l| format!("          {l}\n")).collect();
+    format!(
+        "{}integration_keys:
+  - id: {K1}
+    account: {A1}
+    name: {name}
+    redirect_uris:
+      - https://app.example.test/cb
+      - http://localhost:8080/cb
+    rsa_keys:
+      - kid: {KID}
+        pem: |
+{pem}consents:
+  - user: {U1}
+    key: {K1}
+    scopes: [{consent_scopes}]
+",
+        seed_yaml("Example Co", "change-me-now")
+    )
+}
+
+#[tokio::test]
+async fn seed_integration_keys_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let (spki, pem) = public_key(0xa7);
+    let seed = parse_seed(&oauth_yaml("Example App", &pem, "signature")).unwrap();
+
+    // Six from `seed_yaml`, then the key, its RSA key and the consent.
+    assert_eq!(apply_seed(&app, &seed).await.unwrap(), report(9, 0, 0));
+    assert_eq!(apply_seed(&app, &seed).await.unwrap(), report(0, 0, 9));
+
+    let key_id: IntegrationKeyId = K1.parse().unwrap();
+    let user: UserId = U1.parse().unwrap();
+    let kid: uuid::Uuid = KID.parse().unwrap();
+    {
+        let mut tx = app.store.begin().await.unwrap();
+        let key = tx.get_integration_key(key_id).await.unwrap().unwrap();
+        assert_eq!(key.account_id.to_string(), A1);
+        assert_eq!(key.name, "Example App");
+        assert_eq!(
+            key.redirect_uris,
+            ["https://app.example.test/cb", "http://localhost:8080/cb"]
+        );
+        assert_eq!(key.allowed_scopes, ["signature", "impersonation"]);
+        let rsa = tx.rsa_keys(key_id).await.unwrap();
+        assert_eq!(rsa.len(), 1);
+        assert_eq!((rsa[0].kid, &rsa[0].spki_der), (kid, &spki));
+        assert!(tx.client_secret_hashes(key_id).await.unwrap().is_empty());
+        let consent = tx.get_consent(user, key_id).await.unwrap().unwrap();
+        assert_eq!(consent.scopes, BTreeSet::from(["signature".to_owned()]));
+        tx.rollback().await.unwrap();
+    }
+
+    // A wider consent and another public key under the same kid: updated.
+    let (other_spki, other_pem) = public_key(0x3c);
+    let wider = parse_seed(&oauth_yaml(
+        "Example App",
+        &other_pem,
+        "signature, impersonation",
+    ))
+    .unwrap();
+    assert_eq!(apply_seed(&app, &wider).await.unwrap(), report(0, 2, 7));
+    assert_eq!(apply_seed(&app, &wider).await.unwrap(), report(0, 0, 9));
+    // A narrower consent in the seed keeps the wider one.
+    let narrower = parse_seed(&oauth_yaml("Example App", &other_pem, "signature")).unwrap();
+    assert_eq!(apply_seed(&app, &narrower).await.unwrap(), report(0, 0, 9));
+    {
+        let mut tx = app.store.begin().await.unwrap();
+        let rsa = tx.rsa_keys(key_id).await.unwrap();
+        assert_eq!(rsa.len(), 1);
+        assert_eq!((rsa[0].kid, &rsa[0].spki_der), (kid, &other_spki));
+        let consent = tx.get_consent(user, key_id).await.unwrap().unwrap();
+        assert_eq!(
+            consent.scopes,
+            BTreeSet::from(["impersonation".to_owned(), "signature".to_owned()])
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    // An existing key is never changed by the seed: a new name is refused,
+    // and nothing of that run is written.
+    let renamed = oauth_yaml("Renamed App", &other_pem, "signature")
+        .replace("    name: Example Co\n", "    name: Changed Co\n");
+    let err = apply_seed(&app, &parse_seed(&renamed).unwrap())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(K1), "{err}");
+    let account = app
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .get_account(A1.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.name, "Example Co", "the seed rolled back");
+
+    // A kid another integration key holds is refused, and nothing of that
+    // run is written: not even the new key.
+    const K2: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let taken = oauth_yaml("Second App", &other_pem, "signature").replace(K1, K2);
+    let err = apply_seed(&app, &parse_seed(&taken).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, signxline::seed::SeedError::KidTaken { .. }),
+        "{err}"
+    );
+    {
+        let mut tx = app.store.begin().await.unwrap();
+        let k2: IntegrationKeyId = K2.parse().unwrap();
+        assert_eq!(tx.get_integration_key(k2).await.unwrap(), None);
+        let rsa = tx.rsa_keys(key_id).await.unwrap();
+        assert_eq!((rsa[0].kid, &rsa[0].spki_der), (kid, &other_spki));
+        tx.rollback().await.unwrap();
+    }
+
+    // The checks of the commands apply: a private key, an http redirect URI
+    // off loopback, an unknown scope.
+    let private = oauth_yaml("Example App", &pem, "signature")
+        .replace("BEGIN PUBLIC KEY", "BEGIN PRIVATE KEY")
+        .replace("END PUBLIC KEY", "END PRIVATE KEY");
+    let err = apply_seed(&app, &parse_seed(&private).unwrap())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("private key"), "{err}");
+    let http = oauth_yaml("Example App", &pem, "signature")
+        .replace("https://app.example.test/cb", "http://app.example.test/cb");
+    let err = apply_seed(&app, &parse_seed(&http).unwrap())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("http is allowed only"), "{err}");
+    let scope = oauth_yaml("Example App", &pem, "signature, admin");
+    let err = apply_seed(&app, &parse_seed(&scope).unwrap())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("unknown scope"), "{err}");
+}
+
+#[test]
+fn seed_refuses_secret_field() {
+    let (_, pem) = public_key(0xa7);
+    let base = oauth_yaml("Example App", &pem, "signature");
+    let with = |field: &str| {
+        base.replace(
+            "    name: Example App\n",
+            &format!("    name: Example App\n    {field}: not-a-real-secret\n"),
+        )
+    };
+    for field in ["secret", "secrets", "client_secret", "client_secrets"] {
+        let err = parse_seed(&with(field)).unwrap_err();
+        assert!(err.to_string().contains(field), "{field}: {err}");
+        assert!(
+            !err.to_string().contains("not-a-real-secret"),
+            "the value is not repeated: {err}"
+        );
+    }
+    let top = parse_seed(&format!("{base}client_secrets: []\n")).unwrap_err();
+    assert!(top.to_string().contains("client_secrets"), "{top}");
+    let private = base.replace(
+        &format!("      - kid: {KID}\n"),
+        &format!("      - kid: {KID}\n        private_key: x\n"),
+    );
+    let err = parse_seed(&private).unwrap_err();
+    assert!(err.to_string().contains("private_key"), "{err}");
+    // Without the extra field the same file parses.
+    parse_seed(&base).unwrap();
+}
+
+#[tokio::test]
+async fn example_oauth_seed_applies() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let plain = parse_seed(include_str!("../../../examples/seed.yaml")).unwrap();
+    let oauth = parse_seed(include_str!("../../../examples/seed-oauth.yaml")).unwrap();
+    assert_eq!(apply_seed(&app, &plain).await.unwrap(), report(3, 0, 0));
+    // The account, user and membership again, then the key and the consent.
+    assert_eq!(apply_seed(&app, &oauth).await.unwrap(), report(2, 0, 3));
+    assert_eq!(apply_seed(&app, &oauth).await.unwrap(), report(0, 0, 5));
+}
+
 #[test]
 fn password_hash_is_argon2id() {
     let hash = hash_password(&Secret("correct horse".into())).unwrap();
@@ -289,4 +553,22 @@ async fn user_create_reads_password_from_stdin() {
         (ms.len(), ms[0].is_default, ms[0].role),
         (1, true, Role::Admin)
     );
+}
+
+#[test]
+fn credentials_longer_than_login_accepts_are_refused() {
+    use signxline::admin::{AdminError, check_email};
+
+    let longest = "a".repeat(signxline_oauth::MAX_PASSWORD_LEN);
+    assert!(hash_password(&Secret(longest.clone())).is_ok());
+    // 'é' is two bytes: 513 of them are 1026 bytes in 513 characters.
+    let too_long = "é".repeat(signxline_oauth::MAX_PASSWORD_LEN / 2 + 1);
+    assert!(matches!(
+        hash_password(&Secret(too_long)),
+        Err(AdminError::PasswordTooLong)
+    ));
+
+    let email = format!("{}@example.com", "a".repeat(signxline_oauth::MAX_EMAIL_LEN));
+    assert!(matches!(check_email(&email), Err(AdminError::EmailTooLong)));
+    assert!(check_email("user@example.com").is_ok());
 }

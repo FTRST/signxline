@@ -2,8 +2,10 @@
 
 pub mod crypto;
 pub mod ids;
+pub mod oauth;
 pub mod secret;
+pub mod totp;
 
-pub use crypto::{CryptoError, KeyRing, MasterKey, WrappedKey};
-pub use ids::{AccountId, BlobId, JobId, UserId};
+pub use crypto::{CryptoError, KeyRing, MasterKey, SealedSecret, SecretPurpose, WrappedKey};
+pub use ids::{AccountId, BlobId, IntegrationKeyId, JobId, UserId};
 pub use secret::Secret;

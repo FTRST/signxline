@@ -5,18 +5,25 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use signxline_core::{AccountId, BlobId, JobId, KeyRing, MasterKey, Secret, UserId};
+use signxline_core::{
+    AccountId, BlobId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret, Secret, UserId,
+};
 use time::OffsetDateTime;
+use tokio::sync::{Barrier, oneshot};
+use tokio::time::timeout;
+use uuid::Uuid;
 
 use crate::{
-    Account, BlobMeta, Job, JobStatus, Membership, Migration, MismatchReason, NewJob, Role,
-    SchemaState, Store, StoreError, User, UserStatus, migration_checksum,
+    Account, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, Driver, IntegrationKey, Job,
+    JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob,
+    RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError, User,
+    UserStatus, migration_checksum,
 };
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -55,6 +62,40 @@ const CASES: &[(&str, Case)] = cases![
     expired_last_attempt_fails,
     dedupe_key_collapses,
     concurrent_claims_are_disjoint,
+    integration_key_roundtrip,
+    integration_key_delete_cascades,
+    client_secret_hash_unique,
+    rsa_keys_scoped_to_integration_key,
+    consent_widens_never_narrows,
+    totp_secret_set_and_cleared,
+    totp_step_only_moves_forward,
+    totp_step_once_concurrently,
+    first_signing_key_once_concurrently,
+    rotate_retires_the_live_key,
+    upsert_user_keeps_totp,
+    client_secret_add_list_remove,
+    rsa_key_remove,
+    delete_membership_removes_one,
+    times_compare_across_fractions,
+    auth_request_bound_to_session,
+    auth_code_used_once,
+    auth_code_used_once_concurrently,
+    expired_auth_code_unknown,
+    refresh_rotation_once_concurrently,
+    refresh_reuse_reported,
+    revoke_family_revokes_all_members,
+    take_auth_request_once_concurrently,
+    rebind_auth_request_moves_binding,
+    replay_during_redeem_leaves_no_live_token,
+    reuse_during_refresh_leaves_no_live_token,
+    reuse_during_other_rotation_leaves_no_live_token,
+    replay_during_first_rotation_leaves_no_live_token,
+    login_session_expiry,
+    login_session_delete,
+    delete_user_sessions_only_that_user,
+    mark_totp_passed_once,
+    totp_failures_count,
+    delete_expired_oauth_keeps_live_rows,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,
@@ -670,4 +711,1623 @@ async fn stale_claim_by_the_same_worker_is_lease_lost(store: Arc<dyn Store>) {
     );
     store.complete_job(id, &new).await.unwrap();
     assert_eq!(get(&store, id).await.lease, None);
+}
+
+// ------------------------------------------------------------------ OAuth
+
+/// `n` seconds from `now()`.
+fn secs(n: i64) -> OffsetDateTime {
+    now() + time::Duration::seconds(n)
+}
+
+/// Throwaway bytes in the shape of a sealed secret; no real key or secret.
+fn sealed(tag: u8) -> SealedSecret {
+    SealedSecret {
+        kek_id: "test-kek".to_owned(),
+        sealed: vec![tag; 44],
+    }
+}
+
+fn scopes(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn integration_key(account: AccountId) -> IntegrationKey {
+    IntegrationKey {
+        id: IntegrationKeyId::new(),
+        account_id: account,
+        name: "Test App".to_owned(),
+        redirect_uris: vec![
+            "https://app.example.test/callback".to_owned(),
+            "http://localhost:8080/cb".to_owned(),
+        ],
+        allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
+        created_at: now(),
+    }
+}
+
+/// Fake bytes in place of an SPKI DER; no real key.
+fn rsa_key(key: IntegrationKeyId, created_at: OffsetDateTime) -> RsaPublicKey {
+    RsaPublicKey {
+        kid: Uuid::new_v4(),
+        integration_key_id: key,
+        spki_der: vec![0x30, 0x0a, 0x01, 0x02, 0x03, 0x04, 0x05],
+        created_at,
+    }
+}
+
+/// Fake key bytes; no real key.
+fn signing_key(created_at: OffsetDateTime, tag: u8) -> SigningKey {
+    SigningKey {
+        kid: Uuid::new_v4(),
+        purpose: KeyPurpose::Token,
+        alg: "ES256".to_owned(),
+        private_key: sealed(tag),
+        public_key: vec![tag; 65],
+        created_at,
+        retired_at: None,
+    }
+}
+
+async fn put_integration_key(store: &Arc<dyn Store>, k: &IntegrationKey) {
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_integration_key(k).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// A migrated store with an account, a user and an integration key of that
+/// account.
+async fn oauth_setup(store: &Arc<dyn Store>) -> (Account, User, IntegrationKey) {
+    migrated(store).await;
+    let (a, u) = (account("A"), user("ann@example.test"));
+    put_account(store, &a).await;
+    put_user(store, &u).await;
+    let k = integration_key(a.id);
+    put_integration_key(store, &k).await;
+    (a, u, k)
+}
+
+async fn integration_key_roundtrip(store: Arc<dyn Store>) {
+    let (_, _, k) = oauth_setup(&store).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_integration_key(k.id).await.unwrap(), Some(k.clone()));
+    assert_eq!(
+        tx.get_integration_key(IntegrationKeyId::new())
+            .await
+            .unwrap(),
+        None
+    );
+    let again = tx.insert_integration_key(&k).await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+}
+
+async fn integration_key_delete_cascades(store: Arc<dyn Store>) {
+    let (a, u, k) = oauth_setup(&store).await;
+    let other = integration_key(a.id);
+    put_integration_key(&store, &other).await;
+    let (r, r_other) = (rsa_key(k.id, now()), rsa_key(other.id, now()));
+    let (s, s_other) = (Uuid::new_v4(), Uuid::new_v4());
+    let t = now();
+    let session = hash();
+    let request = auth_request(k.id, session, plus(t, 600));
+    let code = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, 120));
+    let token = refresh_token(k.id, u.id, Uuid::new_v4(), plus(t, 3600));
+    let mut tx = store.begin().await.unwrap();
+    tx.add_client_secret(k.id, s, [1; 32], now()).await.unwrap();
+    tx.add_client_secret(other.id, s_other, [2; 32], now())
+        .await
+        .unwrap();
+    tx.add_rsa_key(&r).await.unwrap();
+    tx.add_rsa_key(&r_other).await.unwrap();
+    for key in [k.id, other.id] {
+        tx.widen_consent(u.id, key, &scopes(&["signature"]), now())
+            .await
+            .unwrap();
+    }
+    tx.insert_auth_request(&request).await.unwrap();
+    tx.insert_auth_code(&code).await.unwrap();
+    tx.insert_refresh_token(&token).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.delete_integration_key(k.id).await.unwrap());
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_integration_key(k.id).await.unwrap(), None);
+    assert!(tx.client_secret_hashes(k.id).await.unwrap().is_empty());
+    assert!(tx.rsa_keys(k.id).await.unwrap().is_empty());
+    assert_eq!(tx.get_consent(u.id, k.id).await.unwrap(), None);
+    // Its pending requests, codes and refresh tokens went with it.
+    assert_eq!(
+        tx.get_auth_request(request.id_hash, session, t)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.take_auth_request(request.id_hash, session, t)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.use_auth_code(code.code_hash, t).await.unwrap(),
+        CodeUse::Unknown
+    );
+    assert_eq!(
+        tx.use_refresh_token(token.token_hash, t).await.unwrap(),
+        RefreshUse::Unknown
+    );
+    assert!(!tx.delete_integration_key(k.id).await.unwrap());
+    // The other key keeps its rows.
+    assert_eq!(
+        tx.client_secret_hashes(other.id).await.unwrap(),
+        vec![(s_other, [2; 32])]
+    );
+    assert_eq!(tx.rsa_keys(other.id).await.unwrap(), vec![r_other]);
+    assert!(tx.get_consent(u.id, other.id).await.unwrap().is_some());
+    // The deleted secret's hash is free again: its row is gone.
+    tx.add_client_secret(other.id, Uuid::new_v4(), [1; 32], now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn client_secret_hash_unique(store: Arc<dyn Store>) {
+    let (a, _, k1) = oauth_setup(&store).await;
+    let k2 = integration_key(a.id);
+    put_integration_key(&store, &k2).await;
+    let hash = [7u8; 32];
+    let mut tx = store.begin().await.unwrap();
+    tx.add_client_secret(k1.id, Uuid::new_v4(), hash, now())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // Another key, then the same key: each in a transaction of its own, as
+    // an error ends a PostgreSQL transaction.
+    for key in [k2.id, k1.id] {
+        let mut tx = store.begin().await.unwrap();
+        let again = tx.add_client_secret(key, Uuid::new_v4(), hash, now()).await;
+        assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.client_secret_hashes(k1.id).await.unwrap().len(), 1);
+    assert!(tx.client_secret_hashes(k2.id).await.unwrap().is_empty());
+}
+
+async fn rsa_keys_scoped_to_integration_key(store: Arc<dyn Store>) {
+    let (a, _, k1) = oauth_setup(&store).await;
+    let k2 = integration_key(a.id);
+    put_integration_key(&store, &k2).await;
+    let (r1, r2) = (rsa_key(k1.id, now()), rsa_key(k2.id, now()));
+    let mut tx = store.begin().await.unwrap();
+    tx.add_rsa_key(&r1).await.unwrap();
+    tx.add_rsa_key(&r2).await.unwrap();
+    assert_eq!(tx.rsa_keys(k1.id).await.unwrap(), vec![r1.clone()]);
+    assert_eq!(tx.rsa_keys(k2.id).await.unwrap(), vec![r2.clone()]);
+    assert!(!tx.remove_rsa_key(k2.id, r1.kid).await.unwrap());
+    assert_eq!(tx.rsa_keys(k1.id).await.unwrap(), vec![r1]);
+    assert!(
+        tx.rsa_keys(IntegrationKeyId::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn consent_widens_never_narrows(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_consent(u.id, k.id).await.unwrap(), None);
+    let grants: [(&[&str], i64, &[&str]); 3] = [
+        (&["a", "b"], 1, &["a", "b"]),
+        (&["b", "c"], 2, &["a", "b", "c"]),
+        (&["a"], 3, &["a", "b", "c"]),
+    ];
+    for (grant, at, expected) in grants {
+        tx.widen_consent(u.id, k.id, &scopes(grant), secs(at))
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.get_consent(u.id, k.id).await.unwrap(),
+            Some(Consent {
+                user_id: u.id,
+                integration_key_id: k.id,
+                scopes: scopes(expected),
+                granted_at: secs(at),
+            }),
+            "after granting {grant:?}"
+        );
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn totp_secret_set_and_cleared(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let u = user("ann@example.test");
+    put_user(&store, &u).await;
+    let (s1, s2) = (sealed(1), sealed(2));
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_totp(u.id).await.unwrap(), None);
+    assert!(tx.set_totp_secret(u.id, Some(&s1)).await.unwrap());
+    assert_eq!(tx.get_totp(u.id).await.unwrap(), Some((s1.clone(), None)));
+    assert!(tx.accept_totp_step(u.id, 3).await.unwrap());
+    assert_eq!(tx.get_totp(u.id).await.unwrap(), Some((s1, Some(3))));
+    assert!(tx.set_totp_secret(u.id, Some(&s2)).await.unwrap());
+    assert_eq!(
+        tx.get_totp(u.id).await.unwrap(),
+        Some((s2, None)),
+        "a new secret forgets the last step"
+    );
+    assert!(tx.set_totp_secret(u.id, None).await.unwrap());
+    assert_eq!(tx.get_totp(u.id).await.unwrap(), None);
+    assert!(!tx.accept_totp_step(u.id, 4).await.unwrap(), "TOTP is off");
+    let nobody = UserId::new();
+    assert!(!tx.set_totp_secret(nobody, Some(&sealed(3))).await.unwrap());
+    assert_eq!(tx.get_totp(nobody).await.unwrap(), None);
+    tx.commit().await.unwrap();
+}
+
+async fn totp_step_only_moves_forward(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (u, without) = (user("ann@example.test"), user("bob@example.test"));
+    put_user(&store, &u).await;
+    put_user(&store, &without).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.set_totp_secret(u.id, Some(&sealed(1))).await.unwrap());
+    for (step, expected) in [(10, true), (10, false), (9, false), (11, true)] {
+        assert_eq!(
+            tx.accept_totp_step(u.id, step).await.unwrap(),
+            expected,
+            "step {step}"
+        );
+    }
+    assert_eq!(tx.get_totp(u.id).await.unwrap().unwrap().1, Some(11));
+    assert!(
+        !tx.accept_totp_step(without.id, 1).await.unwrap(),
+        "no TOTP secret"
+    );
+    assert!(!tx.accept_totp_step(UserId::new(), 1).await.unwrap());
+    let huge = tx.accept_totp_step(u.id, u64::MAX).await;
+    assert!(matches!(huge, Err(StoreError::Db(_))), "{huge:?}");
+    assert_eq!(tx.get_totp(u.id).await.unwrap().unwrap().1, Some(11));
+    tx.commit().await.unwrap();
+}
+
+async fn totp_step_once_concurrently(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let u = user("ann@example.test");
+    put_user(&store, &u).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.set_totp_secret(u.id, Some(&sealed(1))).await.unwrap());
+    tx.commit().await.unwrap();
+    let user_id = u.id;
+    for step in 1..=5u64 {
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let mut tx = store.begin().await.unwrap();
+                    let accepted = tx.accept_totp_step(user_id, step).await.unwrap();
+                    tx.commit().await.unwrap();
+                    accepted
+                })
+            })
+            .collect();
+        let mut wins = 0;
+        for t in tasks {
+            if t.await.unwrap() {
+                wins += 1;
+            }
+        }
+        assert_eq!(wins, 1, "step {step}");
+    }
+}
+
+async fn first_signing_key_once_concurrently(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let tasks: Vec<_> = [signing_key(now(), 1), signing_key(now(), 2)]
+        .into_iter()
+        .map(|k| {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let mut tx = store.begin().await.unwrap();
+                let inserted = tx.insert_first_signing_key(&k).await.unwrap();
+                tx.commit().await.unwrap();
+                (inserted, k.kid)
+            })
+        })
+        .collect();
+    let mut winners = Vec::new();
+    for t in tasks {
+        let (inserted, kid) = t.await.unwrap();
+        if inserted {
+            winners.push(kid);
+        }
+    }
+    assert_eq!(winners.len(), 1, "{winners:?}");
+    let mut tx = store.begin().await.unwrap();
+    let live = tx
+        .live_signing_key(KeyPurpose::Token)
+        .await
+        .unwrap()
+        .expect("a live key");
+    assert_eq!(live.kid, winners[0]);
+    assert_eq!(tx.signing_keys(KeyPurpose::Token).await.unwrap().len(), 1);
+}
+
+async fn rotate_retires_the_live_key(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (old, new) = (signing_key(secs(-60), 1), signing_key(now(), 2));
+    let at = secs(1);
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.live_signing_key(KeyPurpose::Token).await.unwrap(), None);
+    assert!(tx.insert_first_signing_key(&old).await.unwrap());
+    assert_eq!(
+        tx.live_signing_key(KeyPurpose::Token).await.unwrap(),
+        Some(old.clone())
+    );
+    tx.rotate_signing_key(&new, at).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.live_signing_key(KeyPurpose::Token).await.unwrap(),
+        Some(new.clone())
+    );
+    let retired = SigningKey {
+        retired_at: Some(at),
+        ..old
+    };
+    assert_eq!(
+        tx.signing_keys(KeyPurpose::Token).await.unwrap(),
+        vec![new.clone(), retired]
+    );
+    assert!(
+        !tx.insert_first_signing_key(&signing_key(now(), 3))
+            .await
+            .unwrap(),
+        "a live key exists"
+    );
+    // A new key that is already retired is refused before anything changes.
+    let stale = SigningKey {
+        retired_at: Some(at),
+        ..signing_key(now(), 4)
+    };
+    let refused = tx.rotate_signing_key(&stale, at).await;
+    assert!(matches!(refused, Err(StoreError::Db(_))), "{refused:?}");
+    assert_eq!(
+        tx.live_signing_key(KeyPurpose::Token).await.unwrap(),
+        Some(new)
+    );
+}
+
+async fn upsert_user_keeps_totp(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let u = user("ann@example.test");
+    put_user(&store, &u).await;
+    let s = sealed(1);
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.set_totp_secret(u.id, Some(&s)).await.unwrap());
+    assert!(tx.accept_totp_step(u.id, 5).await.unwrap());
+    tx.commit().await.unwrap();
+    let renamed = User {
+        name: "Another Name".to_owned(),
+        ..u.clone()
+    };
+    put_user(&store, &renamed).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_user(u.id).await.unwrap(), Some(renamed));
+    assert_eq!(tx.get_totp(u.id).await.unwrap(), Some((s, Some(5))));
+}
+
+async fn client_secret_add_list_remove(store: Arc<dyn Store>) {
+    let (a, _, k1) = oauth_setup(&store).await;
+    let k2 = integration_key(a.id);
+    put_integration_key(&store, &k2).await;
+    let (id1, id2, id3) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (h1, h2, h3) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+    let mut tx = store.begin().await.unwrap();
+    // The newer secret first: the list is ordered by creation, not insertion.
+    tx.add_client_secret(k1.id, id2, h2, secs(1)).await.unwrap();
+    tx.add_client_secret(k1.id, id1, h1, secs(0)).await.unwrap();
+    tx.add_client_secret(k2.id, id3, h3, secs(0)).await.unwrap();
+    assert_eq!(
+        tx.client_secret_hashes(k1.id).await.unwrap(),
+        vec![(id1, h1), (id2, h2)]
+    );
+    assert!(
+        !tx.remove_client_secret(k2.id, id1).await.unwrap(),
+        "another key's secret"
+    );
+    assert!(tx.remove_client_secret(k1.id, id1).await.unwrap());
+    assert_eq!(
+        tx.client_secret_hashes(k1.id).await.unwrap(),
+        vec![(id2, h2)]
+    );
+    assert!(!tx.remove_client_secret(k1.id, id1).await.unwrap());
+    assert_eq!(
+        tx.client_secret_hashes(k2.id).await.unwrap(),
+        vec![(id3, h3)]
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn rsa_key_remove(store: Arc<dyn Store>) {
+    let (_, _, k) = oauth_setup(&store).await;
+    let (r1, r2) = (rsa_key(k.id, secs(0)), rsa_key(k.id, secs(1)));
+    let mut tx = store.begin().await.unwrap();
+    tx.add_rsa_key(&r2).await.unwrap();
+    tx.add_rsa_key(&r1).await.unwrap();
+    assert_eq!(
+        tx.rsa_keys(k.id).await.unwrap(),
+        vec![r1.clone(), r2.clone()]
+    );
+    assert!(tx.remove_rsa_key(k.id, r1.kid).await.unwrap());
+    assert_eq!(tx.rsa_keys(k.id).await.unwrap(), vec![r2]);
+    assert!(!tx.remove_rsa_key(k.id, r1.kid).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+async fn delete_membership_removes_one(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (a, b, u) = (account("A"), account("B"), user("ann@example.test"));
+    put_account(&store, &a).await;
+    put_account(&store, &b).await;
+    put_user(&store, &u).await;
+    let mut tx = store.begin().await.unwrap();
+    for (account_id, is_default) in [(a.id, true), (b.id, false)] {
+        tx.upsert_membership(&Membership {
+            user_id: u.id,
+            account_id,
+            is_default,
+            role: Role::Sender,
+        })
+        .await
+        .unwrap();
+    }
+    assert!(tx.delete_membership(u.id, a.id).await.unwrap());
+    let left: Vec<_> = tx
+        .memberships_for_user(u.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|m| m.account_id)
+        .collect();
+    assert_eq!(left, [b.id]);
+    assert!(!tx.delete_membership(u.id, a.id).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+/// Times with and without a fraction of a second compare as times in SQL:
+/// the key created at …:01.5Z is newer than the one created at …:01Z and
+/// comes first in `signing_keys`.
+async fn times_compare_across_fractions(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = OffsetDateTime::now_utc().unix_timestamp();
+    let minute = OffsetDateTime::from_unix_timestamp(t - t.rem_euclid(60)).unwrap();
+    // Within one second, so that RFC 3339 text would sort them wrongly
+    // ("…:01.5Z" < "…:01Z"): only a numeric time column orders them right.
+    let one = signing_key(minute + time::Duration::seconds(1), 1);
+    let later = signing_key(minute + time::Duration::milliseconds(1500), 2);
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.insert_first_signing_key(&one).await.unwrap());
+    tx.rotate_signing_key(&later, minute + time::Duration::seconds(2))
+        .await
+        .unwrap();
+    let keys = tx.signing_keys(KeyPurpose::Token).await.unwrap();
+    let order: Vec<_> = keys.iter().map(|k| (k.kid, k.created_at)).collect();
+    assert_eq!(
+        order,
+        [(later.kid, later.created_at), (one.kid, one.created_at)]
+    );
+    tx.commit().await.unwrap();
+}
+
+// ------------------------- requests, codes, refresh tokens, login sessions
+
+/// How long a concurrency case waits for a transaction before it calls the
+/// wait a deadlock.
+const RACE_WAIT: Duration = Duration::from_secs(10);
+
+const DAY: i64 = 86_400;
+
+/// A barrier for the two tasks of a concurrency case, on PostgreSQL only.
+/// Each task waits on it after `begin` and before its statement, so both
+/// transactions are open at once and the second statement really meets the
+/// first one's row lock. On SQLite `begin` is `BEGIN IMMEDIATE`: the second
+/// task's `begin` waits until the first task commits, so a barrier after it
+/// would deadlock; there the write lock already serialises the two.
+fn overlap_gate(store: &Arc<dyn Store>) -> Option<Arc<Barrier>> {
+    (store.driver() == Driver::Postgres).then(|| Arc::new(Barrier::new(2)))
+}
+
+/// Random bytes in the place of the SHA-256 of a secret; no real secret.
+fn hash() -> [u8; 32] {
+    let mut h = [0u8; 32];
+    h[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    h[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    h
+}
+
+/// `n` seconds from `t`. Cases that test an edge take every time from one
+/// `t`, so that no second boundary falls between two of them.
+fn plus(t: OffsetDateTime, n: i64) -> OffsetDateTime {
+    t + time::Duration::seconds(n)
+}
+
+fn auth_request(
+    key: IntegrationKeyId,
+    session: [u8; 32],
+    expires_at: OffsetDateTime,
+) -> AuthRequest {
+    AuthRequest {
+        id_hash: hash(),
+        session_hash: session,
+        integration_key_id: key,
+        redirect_uri: "https://app.example.test/callback".to_owned(),
+        scopes: scopes(&["impersonation", "signature"]),
+        state: Some("state-1".to_owned()),
+        code_challenge: Some("challenge-1".to_owned()),
+        expires_at,
+    }
+}
+
+fn auth_code(
+    key: IntegrationKeyId,
+    user: UserId,
+    family: Uuid,
+    expires_at: OffsetDateTime,
+) -> AuthCode {
+    AuthCode {
+        code_hash: hash(),
+        integration_key_id: key,
+        user_id: user,
+        redirect_uri: "https://app.example.test/callback".to_owned(),
+        scopes: scopes(&["signature"]),
+        code_challenge: Some("challenge-1".to_owned()),
+        refresh_family_id: family,
+        expires_at,
+    }
+}
+
+fn refresh_token(
+    key: IntegrationKeyId,
+    user: UserId,
+    family: Uuid,
+    expires_at: OffsetDateTime,
+) -> RefreshToken {
+    RefreshToken {
+        token_hash: hash(),
+        family_id: family,
+        integration_key_id: key,
+        user_id: user,
+        scopes: scopes(&["extended", "signature"]),
+        expires_at,
+    }
+}
+
+fn login_session(user: UserId, expires_at: OffsetDateTime) -> LoginSession {
+    LoginSession {
+        session_hash: hash(),
+        user_id: user,
+        created_at: expires_at - time::Duration::hours(8),
+        expires_at,
+        totp_passed: false,
+        totp_failures: 0,
+    }
+}
+
+async fn put_auth_code(store: &Arc<dyn Store>, c: &AuthCode) {
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_auth_code(c).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn put_refresh_token(store: &Arc<dyn Store>, t: &RefreshToken) {
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_refresh_token(t).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn auth_request_bound_to_session(store: Arc<dyn Store>) {
+    let (_, _, k) = oauth_setup(&store).await;
+    let t = now();
+    let (session, other) = (hash(), hash());
+    let live = auth_request(k.id, session, plus(t, 600));
+    let expired = auth_request(k.id, session, plus(t, -1));
+    let bare = AuthRequest {
+        state: None,
+        code_challenge: None,
+        ..auth_request(k.id, session, plus(t, 600))
+    };
+    let mut tx = store.begin().await.unwrap();
+    for r in [&live, &expired, &bare] {
+        tx.insert_auth_request(r).await.unwrap();
+    }
+    assert_eq!(
+        tx.get_auth_request(live.id_hash, session, t).await.unwrap(),
+        Some(live.clone())
+    );
+    assert_eq!(
+        tx.get_auth_request(bare.id_hash, session, t).await.unwrap(),
+        Some(bare.clone()),
+        "no state and no challenge"
+    );
+    assert_eq!(
+        tx.get_auth_request(live.id_hash, other, t).await.unwrap(),
+        None,
+        "another session"
+    );
+    assert_eq!(
+        tx.get_auth_request(expired.id_hash, session, t)
+            .await
+            .unwrap(),
+        None,
+        "expired"
+    );
+    assert_eq!(
+        tx.get_auth_request(live.id_hash, session, live.expires_at)
+            .await
+            .unwrap(),
+        None,
+        "at expires_at it has expired"
+    );
+    assert_eq!(tx.get_auth_request(hash(), session, t).await.unwrap(), None);
+    // A take by another session, or of an expired request, gets nothing and
+    // leaves the row.
+    assert_eq!(
+        tx.take_auth_request(live.id_hash, other, t).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.get_auth_request(live.id_hash, session, t).await.unwrap(),
+        Some(live.clone()),
+        "the row stays"
+    );
+    assert_eq!(
+        tx.take_auth_request(expired.id_hash, session, t)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.take_auth_request(live.id_hash, session, t)
+            .await
+            .unwrap(),
+        Some(live.clone())
+    );
+    assert_eq!(
+        tx.take_auth_request(live.id_hash, session, t)
+            .await
+            .unwrap(),
+        None,
+        "taken once"
+    );
+    assert_eq!(
+        tx.get_auth_request(live.id_hash, session, t).await.unwrap(),
+        None
+    );
+    tx.commit().await.unwrap();
+    // The expired request is still there: its ID is taken.
+    let mut tx = store.begin().await.unwrap();
+    let again = tx.insert_auth_request(&expired).await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    tx.rollback().await.unwrap();
+}
+
+async fn auth_code_used_once(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let t = now();
+    let family = Uuid::new_v4();
+    let code = auth_code(k.id, u.id, family, plus(t, 120));
+    put_auth_code(&store, &code).await;
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.use_auth_code(code.code_hash, t).await.unwrap(),
+        CodeUse::Issued(code.clone())
+    );
+    let replayed = CodeUse::Replayed {
+        refresh_family_id: family,
+    };
+    assert_eq!(tx.use_auth_code(code.code_hash, t).await.unwrap(), replayed);
+    assert_eq!(
+        tx.use_auth_code(code.code_hash, plus(t, 600))
+            .await
+            .unwrap(),
+        replayed,
+        "a replay after the code's expiry is still a replay"
+    );
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let again = tx.insert_auth_code(&code).await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    tx.rollback().await.unwrap();
+}
+
+async fn auth_code_used_once_concurrently(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    for round in 0..5 {
+        let family = Uuid::new_v4();
+        let code = auth_code(k.id, u.id, family, secs(120));
+        put_auth_code(&store, &code).await;
+        let gate = overlap_gate(&store);
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, gate) = (store.clone(), gate.clone());
+                let h = code.code_hash;
+                tokio::spawn(async move {
+                    let mut tx = store.begin().await.unwrap();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                    let used = tx.use_auth_code(h, now()).await.unwrap();
+                    tx.commit().await.unwrap();
+                    used
+                })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for task in tasks {
+            let done = timeout(RACE_WAIT, task).await.expect("deadlock");
+            results.push(done.unwrap());
+        }
+        let issued = CodeUse::Issued(code.clone());
+        let replayed = CodeUse::Replayed {
+            refresh_family_id: family,
+        };
+        assert_eq!(
+            results.iter().filter(|r| **r == issued).count(),
+            1,
+            "round {round}: {results:?}"
+        );
+        assert_eq!(
+            results.iter().filter(|r| **r == replayed).count(),
+            1,
+            "round {round}: {results:?}"
+        );
+    }
+}
+
+async fn expired_auth_code_unknown(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let t = now();
+    let expired = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, -1));
+    let edge = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, 60));
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_auth_code(&expired).await.unwrap();
+    tx.insert_auth_code(&edge).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            tx.use_auth_code(expired.code_hash, t).await.unwrap(),
+            CodeUse::Unknown,
+            "unused and expired: never a replay"
+        );
+    }
+    assert_eq!(
+        tx.use_auth_code(edge.code_hash, edge.expires_at)
+            .await
+            .unwrap(),
+        CodeUse::Unknown,
+        "at expires_at it has expired"
+    );
+    assert_eq!(
+        tx.use_auth_code(edge.code_hash, t).await.unwrap(),
+        CodeUse::Issued(edge.clone()),
+        "the refused use left it unused"
+    );
+    assert_eq!(
+        tx.use_auth_code(hash(), t).await.unwrap(),
+        CodeUse::Unknown,
+        "no such code"
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn refresh_rotation_once_concurrently(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    for round in 0..5 {
+        let family = Uuid::new_v4();
+        let token = refresh_token(k.id, u.id, family, secs(3600));
+        put_refresh_token(&store, &token).await;
+        let gate = overlap_gate(&store);
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, gate) = (store.clone(), gate.clone());
+                let h = token.token_hash;
+                tokio::spawn(async move {
+                    let mut tx = store.begin().await.unwrap();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                    let used = tx.use_refresh_token(h, now()).await.unwrap();
+                    tx.commit().await.unwrap();
+                    used
+                })
+            })
+            .collect();
+        let mut results = Vec::new();
+        for task in tasks {
+            let done = timeout(RACE_WAIT, task).await.expect("deadlock");
+            results.push(done.unwrap());
+        }
+        let live = RefreshUse::Live(token.clone());
+        let reused = RefreshUse::Reused { family_id: family };
+        assert_eq!(
+            results.iter().filter(|r| **r == live).count(),
+            1,
+            "round {round}: {results:?}"
+        );
+        assert_eq!(
+            results.iter().filter(|r| **r == reused).count(),
+            1,
+            "round {round}: {results:?}"
+        );
+    }
+}
+
+async fn refresh_reuse_reported(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let t = now();
+    let (f_used, f_revoked) = (Uuid::new_v4(), Uuid::new_v4());
+    let used = refresh_token(k.id, u.id, f_used, plus(t, 3600));
+    let revoked = refresh_token(k.id, u.id, f_revoked, plus(t, 3600));
+    let expired = refresh_token(k.id, u.id, Uuid::new_v4(), plus(t, -1));
+    let edge = refresh_token(k.id, u.id, Uuid::new_v4(), plus(t, 60));
+    let mut tx = store.begin().await.unwrap();
+    for token in [&used, &revoked, &expired, &edge] {
+        tx.insert_refresh_token(token).await.unwrap();
+    }
+    assert_eq!(
+        tx.use_refresh_token(used.token_hash, t).await.unwrap(),
+        RefreshUse::Live(used.clone())
+    );
+    let reused = RefreshUse::Reused { family_id: f_used };
+    assert_eq!(
+        tx.use_refresh_token(used.token_hash, t).await.unwrap(),
+        reused,
+        "used"
+    );
+    assert_eq!(
+        tx.use_refresh_token(used.token_hash, plus(t, 7200))
+            .await
+            .unwrap(),
+        reused,
+        "used, and since expired"
+    );
+    assert_eq!(tx.revoke_refresh_family(f_revoked, t).await.unwrap(), 1);
+    let reused = RefreshUse::Reused {
+        family_id: f_revoked,
+    };
+    assert_eq!(
+        tx.use_refresh_token(revoked.token_hash, t).await.unwrap(),
+        reused,
+        "revoked"
+    );
+    assert_eq!(
+        tx.use_refresh_token(revoked.token_hash, plus(t, 7200))
+            .await
+            .unwrap(),
+        reused,
+        "revoked, and since expired"
+    );
+    assert_eq!(
+        tx.use_refresh_token(expired.token_hash, t).await.unwrap(),
+        RefreshUse::Unknown,
+        "unused and expired"
+    );
+    assert_eq!(
+        tx.use_refresh_token(edge.token_hash, edge.expires_at)
+            .await
+            .unwrap(),
+        RefreshUse::Unknown,
+        "at expires_at it has expired"
+    );
+    assert_eq!(
+        tx.use_refresh_token(edge.token_hash, t).await.unwrap(),
+        RefreshUse::Live(edge.clone()),
+        "the refused use left it unused"
+    );
+    assert_eq!(
+        tx.use_refresh_token(hash(), t).await.unwrap(),
+        RefreshUse::Unknown,
+        "no such token"
+    );
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let again = tx.insert_refresh_token(&used).await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    tx.rollback().await.unwrap();
+}
+
+async fn revoke_family_revokes_all_members(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let t = now();
+    let (f, g) = (Uuid::new_v4(), Uuid::new_v4());
+    let members: Vec<_> = (0..3)
+        .map(|_| refresh_token(k.id, u.id, f, plus(t, 3600)))
+        .collect();
+    let other = refresh_token(k.id, u.id, g, plus(t, 3600));
+    let mut tx = store.begin().await.unwrap();
+    for token in members.iter().chain([&other]) {
+        tx.insert_refresh_token(token).await.unwrap();
+    }
+    // A used member is not revoked yet, so it counts.
+    assert_eq!(
+        tx.use_refresh_token(members[0].token_hash, t)
+            .await
+            .unwrap(),
+        RefreshUse::Live(members[0].clone())
+    );
+    assert_eq!(tx.revoke_refresh_family(f, t).await.unwrap(), 3);
+    assert_eq!(
+        tx.revoke_refresh_family(f, t).await.unwrap(),
+        0,
+        "already revoked"
+    );
+    for token in &members {
+        assert_eq!(
+            tx.use_refresh_token(token.token_hash, t).await.unwrap(),
+            RefreshUse::Reused { family_id: f }
+        );
+    }
+    assert_eq!(
+        tx.revoke_refresh_family(Uuid::new_v4(), t).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        tx.use_refresh_token(other.token_hash, t).await.unwrap(),
+        RefreshUse::Live(other.clone()),
+        "another family is untouched"
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn take_auth_request_once_concurrently(store: Arc<dyn Store>) {
+    let (_, _, k) = oauth_setup(&store).await;
+    let session = hash();
+    for round in 0..5 {
+        let request = auth_request(k.id, session, secs(600));
+        let mut tx = store.begin().await.unwrap();
+        tx.insert_auth_request(&request).await.unwrap();
+        tx.commit().await.unwrap();
+        let gate = overlap_gate(&store);
+        let tasks: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, gate) = (store.clone(), gate.clone());
+                let h = request.id_hash;
+                tokio::spawn(async move {
+                    let mut tx = store.begin().await.unwrap();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                    let taken = tx.take_auth_request(h, session, now()).await.unwrap();
+                    tx.commit().await.unwrap();
+                    taken
+                })
+            })
+            .collect();
+        let mut taken = Vec::new();
+        for task in tasks {
+            let done = timeout(RACE_WAIT, task).await.expect("deadlock");
+            taken.extend(done.unwrap());
+        }
+        assert_eq!(taken, vec![request], "round {round}");
+    }
+}
+
+async fn rebind_auth_request_moves_binding(store: Arc<dyn Store>) {
+    let (_, _, k) = oauth_setup(&store).await;
+    let t = now();
+    let (old, new, wrong) = (hash(), hash(), hash());
+    let request = auth_request(k.id, old, plus(t, 600));
+    let id = request.id_hash;
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_auth_request(&request).await.unwrap();
+    assert!(
+        !tx.rebind_auth_request(id, wrong, new).await.unwrap(),
+        "bound to another session"
+    );
+    assert_eq!(
+        tx.get_auth_request(id, old, t).await.unwrap(),
+        Some(request.clone()),
+        "a refused rebind changes nothing"
+    );
+    assert_eq!(tx.get_auth_request(id, new, t).await.unwrap(), None);
+    assert!(tx.rebind_auth_request(id, old, new).await.unwrap());
+    let moved = AuthRequest {
+        session_hash: new,
+        ..request.clone()
+    };
+    assert_eq!(tx.get_auth_request(id, old, t).await.unwrap(), None);
+    assert_eq!(
+        tx.get_auth_request(id, new, t).await.unwrap(),
+        Some(moved.clone())
+    );
+    assert!(
+        !tx.rebind_auth_request(id, old, wrong).await.unwrap(),
+        "the old session no longer holds it"
+    );
+    assert_eq!(tx.take_auth_request(id, old, t).await.unwrap(), None);
+    assert_eq!(tx.take_auth_request(id, new, t).await.unwrap(), Some(moved));
+    assert!(!tx.rebind_auth_request(hash(), old, new).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+/// A redemption uses the code and, in the same transaction, inserts the
+/// first refresh token of its family. A replay of the code races it and
+/// revokes the family. The replay's first statement waits for the
+/// redemption to commit (PostgreSQL: the code's row lock; SQLite: `BEGIN
+/// IMMEDIATE`), so the revocation sees the new token: none stays live.
+async fn replay_during_redeem_leaves_no_live_token(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let family = Uuid::new_v4();
+    let code = auth_code(k.id, u.id, family, secs(120));
+    put_auth_code(&store, &code).await;
+    let successor = refresh_token(k.id, u.id, family, secs(3600));
+    let (used, wait) = oneshot::channel();
+    let redeem = {
+        let (store, successor, h) = (store.clone(), successor.clone(), code.code_hash);
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_auth_code(h, now()).await.unwrap();
+            used.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.insert_refresh_token(&successor).await.unwrap();
+            tx.commit().await.unwrap();
+            result
+        })
+    };
+    let replay = {
+        let (store, h) = (store.clone(), code.code_hash);
+        tokio::spawn(async move {
+            wait.await.unwrap();
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_auth_code(h, now()).await.unwrap();
+            let revoked = match result {
+                CodeUse::Replayed { refresh_family_id } => tx
+                    .revoke_refresh_family(refresh_family_id, now())
+                    .await
+                    .unwrap(),
+                _ => 0,
+            };
+            tx.commit().await.unwrap();
+            (result, revoked)
+        })
+    };
+    let redeemed = timeout(RACE_WAIT, redeem).await.expect("redeem deadlock");
+    let replayed = timeout(RACE_WAIT, replay).await.expect("replay deadlock");
+    assert_eq!(redeemed.unwrap(), CodeUse::Issued(code.clone()));
+    assert_eq!(
+        replayed.unwrap(),
+        (
+            CodeUse::Replayed {
+                refresh_family_id: family,
+            },
+            1
+        ),
+        "the replay revoked the new token"
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.use_refresh_token(successor.token_hash, now())
+            .await
+            .unwrap(),
+        RefreshUse::Reused { family_id: family },
+        "no live token is left"
+    );
+    tx.commit().await.unwrap();
+}
+
+/// As `replay_during_redeem_leaves_no_live_token`, for a refresh: the
+/// rotation uses the token and inserts its successor in one transaction; a
+/// reuse of the same token races it and revokes the family.
+async fn reuse_during_refresh_leaves_no_live_token(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let family = Uuid::new_v4();
+    let first = refresh_token(k.id, u.id, family, secs(3600));
+    put_refresh_token(&store, &first).await;
+    let successor = refresh_token(k.id, u.id, family, secs(3600));
+    let (used, wait) = oneshot::channel();
+    let rotate = {
+        let (store, successor, h) = (store.clone(), successor.clone(), first.token_hash);
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_refresh_token(h, now()).await.unwrap();
+            used.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.insert_refresh_token(&successor).await.unwrap();
+            tx.commit().await.unwrap();
+            result
+        })
+    };
+    let reuse = {
+        let (store, h) = (store.clone(), first.token_hash);
+        tokio::spawn(async move {
+            wait.await.unwrap();
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_refresh_token(h, now()).await.unwrap();
+            let revoked = match result {
+                RefreshUse::Reused { family_id } => {
+                    tx.revoke_refresh_family(family_id, now()).await.unwrap()
+                }
+                _ => 0,
+            };
+            tx.commit().await.unwrap();
+            (result, revoked)
+        })
+    };
+    let rotated = timeout(RACE_WAIT, rotate).await.expect("rotate deadlock");
+    let reused = timeout(RACE_WAIT, reuse).await.expect("reuse deadlock");
+    assert_eq!(rotated.unwrap(), RefreshUse::Live(first.clone()));
+    assert_eq!(
+        reused.unwrap(),
+        (RefreshUse::Reused { family_id: family }, 2),
+        "the reuse revoked the used token and its successor"
+    );
+    let mut tx = store.begin().await.unwrap();
+    for token in [&first, &successor] {
+        assert_eq!(
+            tx.use_refresh_token(token.token_hash, now()).await.unwrap(),
+            RefreshUse::Reused { family_id: family },
+            "no live token is left"
+        );
+    }
+    tx.commit().await.unwrap();
+}
+
+/// A reuse of an older token of the family races the rotation of its live
+/// token. On PostgreSQL the reuse does not wait (the older token is not
+/// locked), and its revocation's first statement does not see the successor
+/// that the rotation commits while that statement waits on the live token's
+/// lock: only the repeated statement of `revoke_refresh_family` catches it.
+async fn reuse_during_other_rotation_leaves_no_live_token(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let family = Uuid::new_v4();
+    let old = refresh_token(k.id, u.id, family, secs(3600));
+    let live = refresh_token(k.id, u.id, family, secs(3600));
+    let successor = refresh_token(k.id, u.id, family, secs(3600));
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_refresh_token(&old).await.unwrap();
+    tx.insert_refresh_token(&live).await.unwrap();
+    assert_eq!(
+        tx.use_refresh_token(old.token_hash, now()).await.unwrap(),
+        RefreshUse::Live(old.clone())
+    );
+    tx.commit().await.unwrap();
+    let (used, wait) = oneshot::channel();
+    let rotate = {
+        let (store, successor, h) = (store.clone(), successor.clone(), live.token_hash);
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_refresh_token(h, now()).await.unwrap();
+            used.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.insert_refresh_token(&successor).await.unwrap();
+            tx.commit().await.unwrap();
+            result
+        })
+    };
+    let reuse = {
+        let (store, h) = (store.clone(), old.token_hash);
+        tokio::spawn(async move {
+            wait.await.unwrap();
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_refresh_token(h, now()).await.unwrap();
+            let revoked = match result {
+                RefreshUse::Reused { family_id } => {
+                    tx.revoke_refresh_family(family_id, now()).await.unwrap()
+                }
+                _ => 0,
+            };
+            tx.commit().await.unwrap();
+            (result, revoked)
+        })
+    };
+    let rotated = timeout(RACE_WAIT, rotate).await.expect("rotate deadlock");
+    let reused = timeout(RACE_WAIT, reuse).await.expect("reuse deadlock");
+    assert_eq!(rotated.unwrap(), RefreshUse::Live(live.clone()));
+    assert_eq!(
+        reused.unwrap(),
+        (RefreshUse::Reused { family_id: family }, 3),
+        "the reuse revoked the old token, the rotated one and its successor"
+    );
+    let mut tx = store.begin().await.unwrap();
+    for token in [&old, &live, &successor] {
+        assert_eq!(
+            tx.use_refresh_token(token.token_hash, now()).await.unwrap(),
+            RefreshUse::Reused { family_id: family },
+            "no live token is left"
+        );
+    }
+    tx.commit().await.unwrap();
+}
+
+/// A replay of a redeemed code races the rotation of the family's first
+/// refresh token. As in `reuse_during_other_rotation_leaves_no_live_token`,
+/// the replay does not wait (the code is not locked), so only the repeated
+/// statement of `revoke_refresh_family` sees the rotation's successor.
+async fn replay_during_first_rotation_leaves_no_live_token(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let family = Uuid::new_v4();
+    let code = auth_code(k.id, u.id, family, secs(120));
+    let first = refresh_token(k.id, u.id, family, secs(3600));
+    let successor = refresh_token(k.id, u.id, family, secs(3600));
+    // The redemption: the code used and the first token inserted together.
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_auth_code(&code).await.unwrap();
+    assert_eq!(
+        tx.use_auth_code(code.code_hash, now()).await.unwrap(),
+        CodeUse::Issued(code.clone())
+    );
+    tx.insert_refresh_token(&first).await.unwrap();
+    tx.commit().await.unwrap();
+    let (used, wait) = oneshot::channel();
+    let rotate = {
+        let (store, successor, h) = (store.clone(), successor.clone(), first.token_hash);
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_refresh_token(h, now()).await.unwrap();
+            used.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.insert_refresh_token(&successor).await.unwrap();
+            tx.commit().await.unwrap();
+            result
+        })
+    };
+    let replay = {
+        let (store, h) = (store.clone(), code.code_hash);
+        tokio::spawn(async move {
+            wait.await.unwrap();
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.use_auth_code(h, now()).await.unwrap();
+            let revoked = match result {
+                CodeUse::Replayed { refresh_family_id } => tx
+                    .revoke_refresh_family(refresh_family_id, now())
+                    .await
+                    .unwrap(),
+                _ => 0,
+            };
+            tx.commit().await.unwrap();
+            (result, revoked)
+        })
+    };
+    let rotated = timeout(RACE_WAIT, rotate).await.expect("rotate deadlock");
+    let replayed = timeout(RACE_WAIT, replay).await.expect("replay deadlock");
+    assert_eq!(rotated.unwrap(), RefreshUse::Live(first.clone()));
+    assert_eq!(
+        replayed.unwrap(),
+        (
+            CodeUse::Replayed {
+                refresh_family_id: family,
+            },
+            2
+        ),
+        "the replay revoked the rotated token and its successor"
+    );
+    let mut tx = store.begin().await.unwrap();
+    for token in [&first, &successor] {
+        assert_eq!(
+            tx.use_refresh_token(token.token_hash, now()).await.unwrap(),
+            RefreshUse::Reused { family_id: family },
+            "no live token is left"
+        );
+    }
+    tx.commit().await.unwrap();
+}
+
+async fn login_session_expiry(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let t = now();
+    let session = LoginSession {
+        totp_passed: true,
+        totp_failures: 2,
+        ..login_session(u.id, plus(t, 3600))
+    };
+    let expired = login_session(u.id, plus(t, -1));
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_login_session(&session).await.unwrap();
+    tx.insert_login_session(&expired).await.unwrap();
+    let h = session.session_hash;
+    for at in [t, plus(t, 3599)] {
+        assert_eq!(
+            tx.get_login_session(h, at).await.unwrap(),
+            Some(session.clone())
+        );
+    }
+    assert_eq!(
+        tx.get_login_session(h, session.expires_at).await.unwrap(),
+        None,
+        "at expires_at it has expired"
+    );
+    assert_eq!(tx.get_login_session(h, plus(t, 3601)).await.unwrap(), None);
+    assert_eq!(
+        tx.get_login_session(expired.session_hash, t).await.unwrap(),
+        None
+    );
+    assert_eq!(tx.get_login_session(hash(), t).await.unwrap(), None);
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let again = tx.insert_login_session(&session).await;
+    assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+    tx.rollback().await.unwrap();
+}
+
+async fn login_session_delete(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let t = now();
+    let (gone, kept) = (
+        login_session(u.id, plus(t, 3600)),
+        login_session(u.id, plus(t, 3600)),
+    );
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_login_session(&gone).await.unwrap();
+    tx.insert_login_session(&kept).await.unwrap();
+    assert!(tx.delete_login_session(gone.session_hash).await.unwrap());
+    assert_eq!(
+        tx.get_login_session(gone.session_hash, t).await.unwrap(),
+        None
+    );
+    assert!(!tx.delete_login_session(gone.session_hash).await.unwrap());
+    assert_eq!(
+        tx.get_login_session(kept.session_hash, t).await.unwrap(),
+        Some(kept.clone())
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn delete_user_sessions_only_that_user(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let other = user("other-sessions@example.com");
+    put_user(&store, &other).await;
+    let t = now();
+    let (a, b, expired, kept) = (
+        login_session(u.id, plus(t, 3600)),
+        login_session(u.id, plus(t, 3600)),
+        login_session(u.id, plus(t, -1)),
+        login_session(other.id, plus(t, 3600)),
+    );
+    let mut tx = store.begin().await.unwrap();
+    for s in [&a, &b, &expired, &kept] {
+        tx.insert_login_session(s).await.unwrap();
+    }
+    assert_eq!(tx.delete_user_sessions(u.id).await.unwrap(), 3);
+    for s in [&a, &b] {
+        assert_eq!(tx.get_login_session(s.session_hash, t).await.unwrap(), None);
+    }
+    assert!(
+        !tx.delete_login_session(expired.session_hash).await.unwrap(),
+        "the expired session must be deleted too"
+    );
+    assert_eq!(
+        tx.get_login_session(kept.session_hash, t).await.unwrap(),
+        Some(kept.clone())
+    );
+    assert_eq!(tx.delete_user_sessions(u.id).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+}
+
+async fn mark_totp_passed_once(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let t = now();
+    let session = login_session(u.id, plus(t, 3600));
+    let h = session.session_hash;
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_login_session(&session).await.unwrap();
+    assert_eq!(tx.mark_totp_passed(h).await.unwrap(), Some(true));
+    assert_eq!(
+        tx.mark_totp_passed(h).await.unwrap(),
+        Some(false),
+        "only the first time"
+    );
+    assert_eq!(
+        tx.get_login_session(h, t).await.unwrap(),
+        Some(LoginSession {
+            totp_passed: true,
+            ..session
+        })
+    );
+    assert_eq!(
+        tx.mark_totp_passed(hash()).await.unwrap(),
+        None,
+        "no such session"
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn totp_failures_count(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let t = now();
+    let (session, other) = (
+        login_session(u.id, plus(t, 3600)),
+        login_session(u.id, plus(t, 3600)),
+    );
+    let h = session.session_hash;
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_login_session(&session).await.unwrap();
+    tx.insert_login_session(&other).await.unwrap();
+    for expected in 1..=3 {
+        assert_eq!(tx.count_totp_failure(h).await.unwrap(), Some(expected));
+    }
+    assert_eq!(
+        tx.get_login_session(h, t)
+            .await
+            .unwrap()
+            .unwrap()
+            .totp_failures,
+        3
+    );
+    assert_eq!(
+        tx.count_totp_failure(other.session_hash).await.unwrap(),
+        Some(1),
+        "each session counts its own"
+    );
+    assert_eq!(
+        tx.count_totp_failure(hash()).await.unwrap(),
+        None,
+        "no such session"
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn delete_expired_oauth_keeps_live_rows(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let t = now();
+    let session = hash();
+    let live_request = auth_request(k.id, session, plus(t, 600));
+    let old_request = auth_request(k.id, session, plus(t, -1));
+    let edge_request = auth_request(k.id, session, t);
+    let live_code = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, 120));
+    let old_code = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, -1));
+    let edge_code = auth_code(k.id, u.id, Uuid::new_v4(), t);
+    // Used two minutes ago and expired since: kept, so a replay still shows.
+    let recent_used = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, -60));
+    // Used exactly a day ago, and two days ago: both go.
+    let day_used = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, 60 - DAY));
+    let old_used = auth_code(k.id, u.id, Uuid::new_v4(), plus(t, 60 - 2 * DAY));
+    let live_session = login_session(u.id, plus(t, 3600));
+    let old_session = login_session(u.id, plus(t, -1));
+    let edge_session = login_session(u.id, t);
+    let (family, revoked) = (Uuid::new_v4(), Uuid::new_v4());
+    let live_token = refresh_token(k.id, u.id, family, plus(t, 3600));
+    let used_token = refresh_token(k.id, u.id, family, plus(t, 3600));
+    let old_token = refresh_token(k.id, u.id, Uuid::new_v4(), plus(t, -1));
+    let edge_token = refresh_token(k.id, u.id, Uuid::new_v4(), t);
+    // Used, then expired: it goes.
+    let used_old_token = refresh_token(k.id, u.id, Uuid::new_v4(), plus(t, -1));
+    let revoked_token = refresh_token(k.id, u.id, revoked, plus(t, 3600));
+
+    let mut tx = store.begin().await.unwrap();
+    for r in [&live_request, &old_request, &edge_request] {
+        tx.insert_auth_request(r).await.unwrap();
+    }
+    for c in [
+        &live_code,
+        &old_code,
+        &edge_code,
+        &recent_used,
+        &day_used,
+        &old_used,
+    ] {
+        tx.insert_auth_code(c).await.unwrap();
+    }
+    for (c, used_at) in [
+        (&recent_used, plus(t, -120)),
+        (&day_used, plus(t, -DAY)),
+        (&old_used, plus(t, -2 * DAY)),
+    ] {
+        assert_eq!(
+            tx.use_auth_code(c.code_hash, used_at).await.unwrap(),
+            CodeUse::Issued(c.clone())
+        );
+    }
+    for s in [&live_session, &old_session, &edge_session] {
+        tx.insert_login_session(s).await.unwrap();
+    }
+    for token in [
+        &live_token,
+        &used_token,
+        &old_token,
+        &edge_token,
+        &used_old_token,
+        &revoked_token,
+    ] {
+        tx.insert_refresh_token(token).await.unwrap();
+    }
+    assert_eq!(
+        tx.use_refresh_token(used_token.token_hash, t)
+            .await
+            .unwrap(),
+        RefreshUse::Live(used_token.clone())
+    );
+    assert_eq!(
+        tx.use_refresh_token(used_old_token.token_hash, plus(t, -120))
+            .await
+            .unwrap(),
+        RefreshUse::Live(used_old_token.clone())
+    );
+    assert_eq!(tx.revoke_refresh_family(revoked, t).await.unwrap(), 1);
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    // Requests: old, edge. Codes: old, edge, day_used, old_used. Sessions:
+    // old, edge. Refresh tokens: old, edge, used_old, revoked.
+    assert_eq!(tx.delete_expired_oauth(t).await.unwrap(), 12);
+    assert_eq!(
+        tx.delete_expired_oauth(t).await.unwrap(),
+        0,
+        "nothing left to delete"
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.get_auth_request(live_request.id_hash, session, t)
+            .await
+            .unwrap(),
+        Some(live_request.clone())
+    );
+    assert_eq!(
+        tx.get_login_session(live_session.session_hash, t)
+            .await
+            .unwrap(),
+        Some(live_session.clone())
+    );
+    // The deleted rows' hashes are free again.
+    tx.insert_auth_request(&old_request).await.unwrap();
+    tx.insert_auth_request(&edge_request).await.unwrap();
+    tx.insert_login_session(&old_session).await.unwrap();
+    tx.insert_auth_code(&old_code).await.unwrap();
+    tx.insert_refresh_token(&old_token).await.unwrap();
+    tx.insert_login_session(&edge_session).await.unwrap();
+    tx.insert_auth_code(&edge_code).await.unwrap();
+    tx.insert_refresh_token(&edge_token).await.unwrap();
+    // Before the clean-up it was a reuse; its row is gone now.
+    assert_eq!(
+        tx.use_refresh_token(used_old_token.token_hash, t)
+            .await
+            .unwrap(),
+        RefreshUse::Unknown
+    );
+    // A code used under a day ago is still a replay; older used codes are
+    // gone.
+    assert_eq!(
+        tx.use_auth_code(recent_used.code_hash, t).await.unwrap(),
+        CodeUse::Replayed {
+            refresh_family_id: recent_used.refresh_family_id,
+        }
+    );
+    for c in [&day_used, &old_used] {
+        assert_eq!(
+            tx.use_auth_code(c.code_hash, t).await.unwrap(),
+            CodeUse::Unknown
+        );
+    }
+    assert_eq!(
+        tx.use_auth_code(live_code.code_hash, t).await.unwrap(),
+        CodeUse::Issued(live_code.clone())
+    );
+    // A used, live refresh token is kept, so its reuse still shows; the
+    // revoked one is gone.
+    assert_eq!(
+        tx.use_refresh_token(used_token.token_hash, t)
+            .await
+            .unwrap(),
+        RefreshUse::Reused { family_id: family }
+    );
+    assert_eq!(
+        tx.use_refresh_token(revoked_token.token_hash, t)
+            .await
+            .unwrap(),
+        RefreshUse::Unknown
+    );
+    assert_eq!(
+        tx.use_refresh_token(live_token.token_hash, t)
+            .await
+            .unwrap(),
+        RefreshUse::Live(live_token.clone())
+    );
+    tx.commit().await.unwrap();
 }

@@ -66,3 +66,7 @@ guid_id!(
     /// A job in the queue.
     JobId
 );
+guid_id!(
+    /// An integration key (the OAuth `client_id`).
+    IntegrationKeyId
+);

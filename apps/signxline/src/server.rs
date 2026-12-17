@@ -1,5 +1,5 @@
-//! The HTTP API: health, readiness, request IDs and metrics. Later plans
-//! `.merge()` their routes into [`router`].
+//! The HTTP API: health, readiness, request IDs and metrics, and the OAuth
+//! routes. Later plans `.merge()` their routes into [`router`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,25 +11,46 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use signxline_oauth::{Clock, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::config::{Mode, check_serve_config};
 use crate::worker::{JobHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
 
 const REQUEST_ID: &str = "x-request-id";
 
-/// The API's routes, with request IDs and request metrics.
+/// The API's routes, with request IDs and request metrics: `/healthz` and
+/// `/readyz` on every host, the OAuth routes on the OAuth hosts only.
 pub fn router(app: Arc<App>) -> Router {
     telemetry::metrics_handle();
+    let oauth = signxline_oauth::router(Arc::new(oauth_state(&app)));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .with_state::<()>(app)
+        .merge(oauth)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
-        .with_state(app)
+}
+
+/// The OAuth routes' state, from the app: the system clock, and plain HTTP
+/// in `dev` mode (TLS serving comes with Task 14).
+pub fn oauth_state(app: &App) -> OAuthState {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    OAuthState {
+        store: app.store.clone(),
+        keyring: app.keys.clone(),
+        token_keys: TokenKeys::new(app.store.clone(), app.keys.clone(), clock.clone()),
+        clock,
+        hosts: app.config.hosts.clone(),
+        limits: app.config.limits,
+        dev_http: app.config.server.mode == Mode::Dev,
+        scope_log: ScopeLog::default(),
+    }
 }
 
 /// `/metrics`, served on `server.metrics_listen` only.
@@ -103,7 +124,9 @@ async fn track(mut req: Request, next: Next) -> Response {
 }
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
-/// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s.
+/// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
+/// role `api` or `all` it first refuses a configuration that
+/// [`check_serve_config`] refuses, before it creates or binds anything.
 pub async fn serve(
     app: Arc<App>,
     role: ServeRole,
@@ -112,6 +135,15 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
     if role != ServeRole::Worker {
+        check_serve_config(&app.config)?;
+        // The first token signing key, before the API listens (spec §7.6).
+        // API processes starting at once leave one key between them.
+        signxline_oauth::TokenKeys::ensure_first(
+            &*app.store,
+            &app.keys,
+            &signxline_oauth::SystemClock,
+        )
+        .await?;
         let api = TcpListener::bind(app.config.server.listen).await?;
         let metrics = TcpListener::bind(app.config.server.metrics_listen).await?;
         tracing::info!(listen = %api.local_addr()?, metrics = %metrics.local_addr()?, "serving");
