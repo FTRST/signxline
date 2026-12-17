@@ -1,0 +1,13 @@
+# signxline SDK smoke kit, C# runner image. Restores the SDK
+# (DocuSign.eSign.dll 8.5.0, MIT) and builds our own console client
+# (csharp/) at build time; at run time it needs no network. Build context:
+# spikes/sdk-smoke.
+FROM mcr.microsoft.com/dotnet/sdk:8.0
+RUN command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl >/dev/null)
+ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+COPY csharp/SdkSmoke.csproj csharp/Program.cs /build/
+RUN cd /build \
+ && dotnet publish SdkSmoke.csproj -c Release -o /app \
+ && mkdir -p /deps \
+ && ls /root/.nuget/packages/docusign.esign.dll/ | sed 's/^/DocuSign.eSign.dll /' > /deps/SDK_VERSION \
+ && rm -rf /build

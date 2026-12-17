@@ -1,0 +1,19 @@
+<!-- signxline SDK smoke kit, C# client: a console project that references
+     DocuSign's C# SDK (DocuSign.eSign.dll 8.5.0, MIT) and builds Program.cs.
+     Used only inside Dockerfile.csharp. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>SdkSmoke</AssemblyName>
+    <RootNamespace>SdkSmoke</RootNamespace>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="DocuSign.eSign.dll" Version="8.5.0" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,9 @@
+# signxline SDK smoke kit, Node runner image. Installs only the SDK
+# (docusign-esign 8.5.0, MIT) into /deps at build time; the client program
+# is mounted at run time. Build context: spikes/sdk-smoke.
+FROM docker.io/library/node:22
+RUN command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl >/dev/null)
+WORKDIR /deps
+RUN echo '{"name":"signxline-sdk-smoke-node","private":true}' > package.json \
+ && npm install --no-audit --no-fund --save-exact docusign-esign@8.5.0 \
+ && node -e "console.log('docusign-esign ' + require('/deps/node_modules/docusign-esign/package.json').version)" > /deps/SDK_VERSION
