@@ -89,7 +89,8 @@ server needs none of them. See
 
 ## Security
 
-Report vulnerabilities privately, never in a public issue. See
+Until the 1.0 release, report vulnerabilities in a public issue, like any
+other bug. From 1.0, report them privately, never in a public issue. See
 [SECURITY.md](SECURITY.md).
 
 ## Licence
