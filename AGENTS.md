@@ -80,6 +80,10 @@ Then ask what is next, showing the free items again.
 
 ## Other rules
 
+- One roadmap item is one pull request. Never split a plan into stacked or
+  partial pull requests, and never write a spec or plan that does, unless
+  the maintainer asks; see CONTRIBUTING.md, "Workflow". Earlier plans that
+  were split (Plan 1.1, Plan 1.2) are not a precedent.
 - Every commit is signed off (`git commit -s`), see CONTRIBUTING.md.
 - New migrations take their number at merge time, see CONTRIBUTING.md,
   "Migration numbers".

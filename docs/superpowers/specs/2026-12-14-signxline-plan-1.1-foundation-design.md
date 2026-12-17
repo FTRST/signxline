@@ -175,6 +175,10 @@ Which server is the builder's call (§6), within these constraints:
 
 ### 4.5 The work arrives as several pull requests
 
+> **Not a precedent.** This split was a one-off for Plan 1.1. Later plans
+> land as one pull request per roadmap item; see `CONTRIBUTING.md`,
+> "Workflow".
+
 #30 and #31 were about 17,700 and 29,800 lines each. #32 measured that
 such pull requests wait days for a first review. Plan 1.1 lands in five
 pull requests, each reviewable on its own and each leaving `main` green:
