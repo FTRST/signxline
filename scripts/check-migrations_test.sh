@@ -146,6 +146,43 @@ expect upper lower 0 "0 new migration(s)" "::error" main
 expect upper lower 1 "sqlite/0004_r.sql was changed" "" lower
 expect upper-edits-main lower 1 "postgres/0001_foundation.sql was changed" "sqlite/0004_r.sql" main
 expect upper lower 2 "nosuchmerged" "" nosuchmerged
+# A stacked branch whose base "lower" was squash-merged into main, then
+# retargeted to main: its fork point is still the old main, so only the
+# comparison with main itself sees it change lower's migration.
+git checkout -q -b squash-lower main
+echo "-- squash-lower" > "$mig/sqlite/0004_v.sql"
+echo "-- squash-lower" > "$mig/postgres/0004_v.sql"
+git add -A && git commit -qm squash-lower
+git checkout -q -b squash-upper squash-lower
+echo "-- fixed" >> "$mig/sqlite/0004_v.sql"
+git add -A && git commit -qm squash-upper
+git checkout -q -b squash-upper-adds squash-lower
+echo "-- adds" > "$mig/sqlite/0005_w.sql"
+echo "-- adds" > "$mig/postgres/0005_w.sql"
+git add -A && git commit -qm squash-upper-adds
+git checkout -q -b squash-main main
+git checkout -q squash-lower -- "$mig"
+git commit -qm "squash of squash-lower"
+expect squash-upper squash-main 1 "sqlite/0004_v.sql differs from squash-main" "postgres/0004_v.sql" squash-main
+expect squash-upper squash-main 1 "1 migration problem(s)" "" squash-main
+expect squash-upper-adds squash-main 0 "2 new migration(s)" "::error" squash-main
+# Still stacked on squash-lower when it was squash-merged: caught before the
+# retarget too, which is how CI runs it (base lower, merged main).
+expect squash-upper squash-lower 1 "sqlite/0004_v.sql differs from squash-main" "" squash-main
+# On purpose: a branch cut before its base got a later fix holds the older
+# copy, though it never edited it; it must be brought up to date first.
+git checkout -q -b squash-lower-fixed squash-lower
+echo "-- later fix" >> "$mig/postgres/0004_v.sql"
+git add -A && git commit -qm squash-lower-fixed
+git checkout -q -b squash-stale squash-lower
+echo stale > docs-stale.md
+git add -A && git commit -qm squash-stale
+git checkout -q -b squash-main-fixed main
+git checkout -q squash-lower-fixed -- "$mig"
+git commit -qm "squash of squash-lower-fixed"
+expect squash-stale squash-main-fixed 1 "postgres/0004_v.sql differs from squash-main-fixed; bring the branch up to date with squash-main-fixed" "sqlite/0004_v.sql" squash-main-fixed
+# Changed since the fork point and at <merged>: reported once.
+expect upper-edits-main lower 1 "1 migration problem(s)" "differs from" main
 # A base that was never fetched must be an error, not "ok".
 run_case missing-ref nosuchref 2 "nosuchref" "" -- docs/y.md
 

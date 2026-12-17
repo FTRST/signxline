@@ -11,6 +11,9 @@
 #   (default <base>) is the branch whose migrations have run on databases in
 #   use, such as origin/main: a pull request stacked on another has that
 #   other branch as <base>, and its new migrations may still change;
+# - a migration that is at both <merged> and <head> with other content,
+#   mode or type (a stacked branch whose base was squash-merged into
+#   <merged>);
 # - at <head>: a file in a driver folder that is not a regular file or not
 #   named NNNN_<name>.sql (<name> in lower case letters, digits and
 #   underscores), two migrations with the same number in one folder, a gap
@@ -39,9 +42,10 @@ for ref in "$base" "$head" "$merged"; do
 	fi
 done
 
-# Edits and deletions are those of the branch itself, counted from where it
-# left <merged>: a migration that <merged> gained later is not the branch's,
-# and one that is only on a stacked <base> has not run anywhere yet.
+# The first check below counts edits and deletions as those of the branch
+# itself, from where it left <merged>: a migration that <merged> gained later
+# is not the branch's, and one that is only on a stacked <base> has not run
+# anywhere yet. The second compares with <merged> itself.
 if ! fork=$(git merge-base "$merged" "$head"); then
 	echo "::error::$merged and $head share no history; check them against a base they branch from"
 	exit 2
@@ -70,6 +74,7 @@ err() {
 }
 
 # A merged migration may not change: databases in use have already run it.
+declare -A reported # paths already reported as changed or deleted
 git_lines diff --no-renames --diff-filter=DMT --name-status "$fork" "$head" -- "$root/sqlite/" "$root/postgres/"
 while IFS=$'\t' read -r status path; do
 	[ -n "$path" ] || continue
@@ -77,6 +82,19 @@ while IFS=$'\t' read -r status path; do
 	D) err "$path" "merged migration $path was deleted; restore it, and undo its effect in a new migration instead" ;;
 	*) err "$path" "merged migration $path was changed; restore it as it was where the branch left $merged ($fork), and put the change in a new migration instead" ;;
 	esac
+	reported[$path]=1
+done <<<"$lines"
+
+# The same, compared with <merged> itself: a branch stacked on another that
+# was then squash-merged still has its fork point before the squash, so the
+# check above does not see it change a migration that <merged> now holds.
+# This also flags, on purpose, a branch that holds an older copy of a
+# migration <merged> has: it must be brought up to date with <merged> first.
+git_lines diff --no-renames --diff-filter=MT --name-only "$merged" "$head" -- "$root/sqlite/" "$root/postgres/"
+while IFS= read -r path; do
+	[ -n "$path" ] || continue
+	[ -z "${reported[$path]:-}" ] || continue
+	err "$path" "$path differs from $merged; bring the branch up to date with $merged, restore the migration as $merged has it, and put any change in a new migration instead"
 done <<<"$lines"
 
 # Only the driver folders hold migrations: a file anywhere else under $root,
