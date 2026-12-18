@@ -68,9 +68,11 @@ struct BasicCredentials {
 /// 6. the rate limits of the key and of its account (spec §8.3), only once
 ///    the client has authenticated, since a `client_id` is public and must
 ///    not let anyone drain a key's or an account's bucket: over a limit,
-///    `429`. A public key has no secret, so its own bucket, and not its
-///    account's, is charged once it is named without Basic. Guessing a secret is limited by the client address
-///    only, at the token endpoint.
+///    `429`. A public key has no secret and a public client ID, so naming it
+///    only checks that its own bucket is not empty; the code or refresh grant
+///    charges that bucket, not its account's, once it has succeeded. Failed grants and
+///    guessing a secret are limited by the client address only, at the token
+///    endpoint.
 pub(crate) async fn authenticate(
     state: &OAuthState,
     headers: &HeaderMap,
@@ -105,9 +107,9 @@ pub(crate) async fn authenticate(
         if basic.is_some() {
             return Err(OAuthError::InvalidClient);
         }
-        // It has no secret to prove: its own bucket is charged once it is
-        // named, never its account's.
-        limits::check_public_key(state, &key)?;
+        // It has no secret to prove and its ID is public: naming it takes
+        // nothing from its bucket; the grant charges it once it succeeded.
+        limits::peek_public_key(state, &key)?;
         return Ok(Client { key, public: true });
     }
     let Some(basic) = basic else {

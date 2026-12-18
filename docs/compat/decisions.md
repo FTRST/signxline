@@ -362,8 +362,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   key's and its account's buckets only once the client is authenticated
   (its secret matched, or its assertion's signature verified), since a
   client ID is public: failed attempts count against the client address
-  only. A public key has no secret, so its own bucket is charged when it
-  is named, and its account's is not.
+  only. A public key has no secret and its client ID is public, so naming
+  it only checks that its own bucket is not empty; the bucket is charged
+  once its grant has succeeded (a code redeemed, a refresh token rotated),
+  and its account's not by these grants. A JWT bearer grant, which proves
+  the key by its signature, charges both like any authenticated client.
+  Grants served together past an empty bucket are all counted. Charged when named, its bucket could be
+  drained by anyone who knows the ID, shutting its real users out (review
+  of PR 50, 2026-12-17); failed grants of a public key count against the
+  client address only.
   Over the limit is `429` with `Retry-After` on the
   token address and a "try again later" page on the sign-in pages. The
   token address's body is the usual OAuth error with

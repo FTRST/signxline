@@ -30,7 +30,8 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, IntegrationKey, Membership, Role, RsaPublicKey, Store, User, UserStatus,
+    Account, AuthCode, IntegrationKey, Membership, RefreshToken, Role, RsaPublicKey, Store, User,
+    UserStatus,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -506,6 +507,74 @@ async fn public_code_grant(e: &Env, peer: SocketAddr, key: IntegrationKeyId) -> 
     post_token(e, peer, None, &form).await
 }
 
+/// The verifier of `CHALLENGE` (RFC 7636 appendix B).
+const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+/// A fresh code of the public key `key` for `user`, stored with
+/// `CHALLENGE`, `REDIRECT` and `signature`.
+async fn add_code(e: &Env, key: IntegrationKeyId, user: UserId) -> String {
+    let code = random::token().expose().to_owned();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_auth_code(&AuthCode {
+        code_hash: random::hash(&code),
+        integration_key_id: key,
+        user_id: user,
+        redirect_uri: REDIRECT.to_owned(),
+        scopes: ["signature".to_owned()].into(),
+        code_challenge: Some(CHALLENGE.to_owned()),
+        refresh_family_id: Uuid::new_v4(),
+        expires_at: e.clock.now() + Duration::minutes(2),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    code
+}
+
+/// The code grant from `peer` as the public key `key` for the real code
+/// `code`, with its verifier.
+async fn public_real_grant(e: &Env, peer: SocketAddr, key: IntegrationKeyId, code: &str) -> Res {
+    let id = key.to_string();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("client_id", id.as_str()),
+        ("code", code),
+        ("redirect_uri", REDIRECT),
+        ("code_verifier", VERIFIER),
+    ];
+    post_token(e, peer, None, &form).await
+}
+
+/// A fresh refresh token of the public key `key` for `user`, with
+/// `signature`, in a family of its own.
+async fn add_refresh(e: &Env, key: IntegrationKeyId, user: UserId) -> String {
+    let token = random::token().expose().to_owned();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_refresh_token(&RefreshToken {
+        token_hash: random::hash(&token),
+        family_id: Uuid::new_v4(),
+        integration_key_id: key,
+        user_id: user,
+        scopes: ["signature".to_owned()].into(),
+        expires_at: e.clock.now() + Duration::days(1),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    token
+}
+
+/// The refresh grant from `peer` as the public key `key` for `token`.
+async fn public_refresh(e: &Env, peer: SocketAddr, key: IntegrationKeyId, token: &str) -> Res {
+    let id = key.to_string();
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", id.as_str()),
+        ("refresh_token", token),
+    ];
+    post_token(e, peer, None, &form).await
+}
+
 /// The JWT bearer grant with `assertion`, from `peer`.
 async fn jwt_bearer(e: &Env, peer: SocketAddr, assertion: &str) -> Res {
     let form = [("grant_type", JWT_GRANT), ("assertion", assertion)];
@@ -760,14 +829,18 @@ async fn public_key_spares_its_account() {
     let account = add_account(&e).await;
     let public = add_public_key(&e, account).await;
     let confidential = add_key(&e, account).await;
-    // A public key has no secret: anyone may name it. `N` requests, each
-    // from a client of its own, pass the limits; one more is refused by
-    // the key's own bucket.
+    let user = add_user(&e, EMAIL).await;
+    consent(&e, account, user.id, public).await;
+    // `N` grants of the public key, each from a client of its own, succeed
+    // and fill its own bucket; one more is refused by that bucket, before
+    // its code is looked at.
     for i in 0..N {
-        let res = public_code_grant(&e, peer(i), public).await;
-        assert_invalid_grant(&res, &format!("public {i}"));
+        let code = add_code(&e, public, user.id).await;
+        let res = public_real_grant(&e, peer(i), public, &code).await;
+        assert_eq!(res.status, StatusCode::OK, "public {i}: {}", res.body);
     }
-    let res = public_code_grant(&e, peer(N), public).await;
+    let code = add_code(&e, public, user.id).await;
+    let res = public_real_grant(&e, peer(N), public, &code).await;
     assert_token_limited(&res, full_wait(), "the public key's limit");
     // Its account's bucket was not charged: the account's other key takes
     // all `N` of its own.
@@ -775,6 +848,48 @@ async fn public_key_spares_its_account() {
         let res = code_grant(&e, peer(N + 1 + i), confidential, &secret(confidential)).await;
         assert_invalid_grant(&res, &format!("confidential {i}"));
     }
+}
+
+#[tokio::test]
+async fn public_key_not_drained_by_failed_grants() {
+    let e = env().await;
+    let account = add_account(&e).await;
+    let public = add_public_key(&e, account).await;
+    let user = add_user(&e, EMAIL).await;
+    consent(&e, account, user.id, public).await;
+    // Anyone may name a public key. Ten times its limit of failed grants,
+    // each from a client of its own, take nothing from its bucket.
+    for i in 0..10 * N {
+        let res = public_code_grant(&e, peer(i), public).await;
+        assert_invalid_grant(&res, &format!("failed {i}"));
+    }
+    // The real client still gets its tokens.
+    let code = add_code(&e, public, user.id).await;
+    let res = public_real_grant(&e, peer(10 * N), public, &code).await;
+    assert_eq!(res.status, StatusCode::OK, "real grant: {}", res.body);
+}
+
+#[tokio::test]
+async fn public_refresh_charges_its_key() {
+    let e = env().await;
+    let account = add_account(&e).await;
+    let public = add_public_key(&e, account).await;
+    let user = add_user(&e, EMAIL).await;
+    consent(&e, account, user.id, public).await;
+    // Failed refreshes take nothing from the key's bucket.
+    for i in 0..N {
+        let res = public_refresh(&e, peer(i), public, "no-such-token").await;
+        assert_invalid_grant(&res, &format!("failed {i}"));
+    }
+    // `N` successful refreshes fill it; one more is refused.
+    for i in 0..N {
+        let token = add_refresh(&e, public, user.id).await;
+        let res = public_refresh(&e, peer(N + i), public, &token).await;
+        assert_eq!(res.status, StatusCode::OK, "refresh {i}: {}", res.body);
+    }
+    let token = add_refresh(&e, public, user.id).await;
+    let res = public_refresh(&e, peer(2 * N), public, &token).await;
+    assert_token_limited(&res, full_wait(), "the public key's limit");
 }
 
 #[tokio::test]

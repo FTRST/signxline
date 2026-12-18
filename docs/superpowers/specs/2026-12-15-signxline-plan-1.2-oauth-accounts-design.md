@@ -389,7 +389,10 @@ their CA exist only inside the test containers (D-0001).
 In-process token buckets keyed by account, user and IP as design §5.4
 says, where each is known: login by user and by IP; TOTP by user (with
 the 5-failure session limit of §7.3); token by integration key, by the
-key's account and by IP. The IP is the connection's peer address; a
+key's account and by IP. The key's and the account's buckets are charged
+only once the client has authenticated; a public key, which has no secret
+and a public client ID, only has its own bucket checked when it is named,
+and charged once its grant has succeeded (D-0128). The IP is the connection's peer address; a
 trusted-proxy setting for `X-Forwarded-For` is left to the plan that
 adds a reverse-proxy guide. Over the limit is `429` on the token endpoint and a plain
 "try again later" page on the login pages, with `Retry-After`. Buckets are

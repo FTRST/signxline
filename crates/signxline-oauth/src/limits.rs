@@ -111,6 +111,52 @@ impl Limiter {
         per_minute: u32,
         now: OffsetDateTime,
     ) -> Result<(), RetryAfter> {
+        self.admit(kind, key, per_minute, now, true)
+    }
+
+    /// Whether [`Limiter::check`] would take one request at `now`, without
+    /// taking it: the same answer, and no bucket changes. For a bucket that
+    /// is charged only once a request has succeeded.
+    pub fn peek(
+        &self,
+        kind: Kind,
+        key: &str,
+        per_minute: u32,
+        now: OffsetDateTime,
+    ) -> Result<(), RetryAfter> {
+        self.admit(kind, key, per_minute, now, false)
+    }
+
+    /// Takes one request at `now` from the bucket of `kind` and `key`
+    /// whether or not it is empty, so that a request already served is
+    /// counted all the same: an empty bucket then waits one interval longer.
+    /// A limit of `0` takes nothing (every request is refused anyway).
+    pub fn charge(&self, kind: Kind, key: &str, per_minute: u32, now: OffsetDateTime) {
+        if per_minute == 0 {
+            return;
+        }
+        let interval = WINDOW / per_minute;
+        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        buckets.prune(now);
+        let slot = (kind, key.to_owned());
+        let full_at = buckets
+            .full_at
+            .get(&slot)
+            .map_or(now, |&full_at| full_at.max(now));
+        if let Some(next) = full_at.checked_add(interval) {
+            buckets.full_at.insert(slot, next);
+        }
+    }
+
+    /// [`Limiter::check`] when `take`, else [`Limiter::peek`].
+    fn admit(
+        &self,
+        kind: Kind,
+        key: &str,
+        per_minute: u32,
+        now: OffsetDateTime,
+        take: bool,
+    ) -> Result<(), RetryAfter> {
         if per_minute == 0 {
             return Err(RetryAfter::ceil(WINDOW));
         }
@@ -132,7 +178,9 @@ impl Limiter {
         let Some(next) = full_at.checked_add(interval) else {
             return Err(RetryAfter::ceil(WINDOW));
         };
-        buckets.full_at.insert(slot, next);
+        if take {
+            buckets.full_at.insert(slot, next);
+        }
         Ok(())
     }
 }
@@ -206,16 +254,31 @@ pub(crate) fn check_token_key(state: &OAuthState, key: &IntegrationKey) -> Resul
     )
 }
 
-/// Takes one request from the bucket of the public integration key `key`
-/// only, at `token_per_minute`. A public key has no secret, so it is
-/// charged when it is named; its account's bucket is left alone, so that
-/// naming one public key cannot shut out the account's other keys.
-pub(crate) fn check_public_key(state: &OAuthState, key: &IntegrationKey) -> Result<(), RetryAfter> {
+/// Refuses a token request of the public integration key `key` while its
+/// bucket (at `token_per_minute`) is empty, and takes nothing from it. A
+/// public key has no secret and its client ID is public, so a request that
+/// only names it must not drain its bucket: [`charge_public_key`] takes from
+/// it once a grant has succeeded. Its account's bucket is left alone, so
+/// that one public key cannot shut out the account's other keys.
+pub(crate) fn peek_public_key(state: &OAuthState, key: &IntegrationKey) -> Result<(), RetryAfter> {
     let now = state.clock.now();
     let per_minute = state.limits.token_per_minute;
     state
         .limiter
-        .check(Kind::TokenKey, &key.id.to_string(), per_minute, now)
+        .peek(Kind::TokenKey, &key.id.to_string(), per_minute, now)
+}
+
+/// Takes one request from the bucket of the public integration key `key`,
+/// after a grant of it succeeded (a code redeemed, a refresh token rotated).
+/// The tokens are issued already, so this refuses nothing; but grants that
+/// passed [`peek_public_key`] together and overran the bucket are all
+/// counted, and the next peek waits for them.
+pub(crate) fn charge_public_key(state: &OAuthState, key: &IntegrationKey) {
+    let now = state.clock.now();
+    let per_minute = state.limits.token_per_minute;
+    state
+        .limiter
+        .charge(Kind::TokenKey, &key.id.to_string(), per_minute, now);
 }
 
 #[cfg(test)]
@@ -247,6 +310,35 @@ mod tests {
         for i in 0..n {
             assert_eq!(l.check(Kind::LoginIp, key, n, at), Ok(()), "{key}: {i}");
         }
+    }
+
+    #[test]
+    fn peek_answers_like_check_and_takes_nothing() {
+        let l = Limiter::default();
+        // Any number of peeks at a bucket take nothing from it.
+        for _ in 0..10 {
+            assert_eq!(l.peek(Kind::LoginIp, "a", 3, t0()), Ok(()));
+        }
+        fill(&l, "a", 3, t0());
+        // Empty: a peek is refused with the wait a check would give.
+        assert_eq!(l.peek(Kind::LoginIp, "a", 3, t0()), Err(RetryAfter(20)));
+        assert_eq!(l.check(Kind::LoginIp, "a", 3, t0()), Err(RetryAfter(20)));
+        // A limit of zero refuses a peek too (fail closed).
+        assert_eq!(l.peek(Kind::LoginIp, "b", 0, t0()), Err(RetryAfter(60)));
+    }
+
+    #[test]
+    fn charge_counts_past_an_empty_bucket() {
+        let l = Limiter::default();
+        fill(&l, "a", 3, t0());
+        // Two more served past the limit: each makes the wait one interval
+        // (20 s) longer.
+        l.charge(Kind::LoginIp, "a", 3, t0());
+        l.charge(Kind::LoginIp, "a", 3, t0());
+        assert_eq!(l.peek(Kind::LoginIp, "a", 3, t0()), Err(RetryAfter(60)));
+        // A limit of zero takes nothing and does not panic.
+        l.charge(Kind::LoginIp, "b", 0, t0());
+        assert_eq!(l.peek(Kind::LoginIp, "b", 3, t0()), Ok(()));
     }
 
     #[test]
