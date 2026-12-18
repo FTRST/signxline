@@ -17,7 +17,8 @@
 //! request is rebound to it. A wrong code, a code of a step already used,
 //! and a value that is not six ASCII digits are all counted as wrong; at
 //! [`MAX_TOTP_FAILURES`] the session is deleted and the sign-in must start
-//! again.
+//! again. A passed code completes the sign-in: it sets a fresh device
+//! cookie for the user's stored address (`crate::session`).
 //!
 //! The opened TOTP secret stays in a local buffer, never in a struct that
 //! derives `Debug`. No log line holds a code, a cookie, a request ID or an
@@ -38,7 +39,7 @@ use crate::csrf;
 use crate::limits::Kind;
 use crate::pages::{PageError, TotpPage, server_error};
 use crate::random;
-use crate::session::{CookieKind, set_cookies_first};
+use crate::session::{CookieKind, device_cookie, set_cookies_first};
 use crate::state::OAuthState;
 
 /// The wrong codes after which a login session is deleted (spec §7.3).
@@ -136,11 +137,19 @@ pub(crate) async fn totp_step(
             .await
         }
         Ok(Pass::Gone) => refused(PageError::Expired, "session or request gone").into_response(),
-        Ok(Pass::Done) => {
-            // The new session cookie comes before any cookie the next step
-            // sets, so that a deletion there wins.
+        Ok(Pass::Done(email)) => {
+            // Sign-in is complete: a fresh device cookie for the user's
+            // stored address marks this browser as one that signed in there
+            // (login.rs, the email limit). The new session cookie and it
+            // come before any cookie the next step sets, so that a deletion
+            // there wins.
+            let value = device_cookie(&state.keyring, &email);
+            let set_device = match CookieKind::Device.set(state.dev_http, &value) {
+                Ok(value) => value,
+                Err(e) => return server_error("cookie", &e).into_response(),
+            };
             let next = continue_request(&state, &request_id, &new_id).await;
-            set_cookies_first([set_session], next)
+            set_cookies_first([set_session, set_device], next)
         }
     }
 }
@@ -148,8 +157,9 @@ pub(crate) async fn totp_step(
 /// What accepting a code found.
 enum Pass {
     /// The step was accepted, the new session stored, the request rebound
-    /// to it and the old session deleted.
-    Done,
+    /// to it and the old session deleted. The user's stored email address,
+    /// read in the same transaction.
+    Done(String),
     /// The step, or a later one, was accepted before: nothing changed.
     Used,
     /// The old session or the request's binding to it is gone: nothing
@@ -159,8 +169,9 @@ enum Pass {
 
 /// In one transaction: records `step` as used for `user`, marks the
 /// session `old` as passed, stores `new`, rebinds the request
-/// `request_hash` from `old` to `new` and deletes `old`. Rolled back unless
-/// all of it holds.
+/// `request_hash` from `old` to `new` and deletes `old`, and reads the
+/// user's email address. Rolled back unless all of it holds (a user gone
+/// since the flow was read counts as `Gone`).
 async fn pass(
     store: &dyn Store,
     user: UserId,
@@ -186,9 +197,13 @@ async fn pass(
         tx.rollback().await?;
         return Ok(Pass::Gone);
     }
+    let Some(found) = tx.get_user(user).await? else {
+        tx.rollback().await?;
+        return Ok(Pass::Gone);
+    };
     tx.delete_login_session(old).await?;
     tx.commit().await?;
-    Ok(Pass::Done)
+    Ok(Pass::Done(found.email))
 }
 
 /// Counts a wrong code for the session `old`. Below [`MAX_TOTP_FAILURES`]:

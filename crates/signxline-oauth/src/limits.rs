@@ -1,9 +1,11 @@
 //! Rate limits per process (spec §8.3, D-0128): buckets in memory, one per
-//! kind of limit and key. Sign-in is limited by email address and by client
-//! address, the TOTP step by user, and the token endpoint by integration
-//! key, by the key's account and by client address. A client address is
-//! its IP, or for IPv6 its /64 ([`peer_key`]). The key's and the account's
-//! buckets are charged only once the client has proved it is the key.
+//! kind of limit and key. Sign-in is limited by email address (or, from a
+//! browser with a valid device cookie for that address, by that device at
+//! that address) and by client address, the TOTP step by user, and the
+//! token endpoint by integration key, by the key's account and by client
+//! address. A client address is its IP, or for IPv6 its /64
+//! ([`peer_key`]). The key's and the account's buckets are charged only
+//! once the client has proved it is the key.
 //!
 //! Each bucket is GCRA (the generic cell rate algorithm), the exact
 //! equivalent of a token bucket that holds `n` requests and refills at `n`
@@ -36,8 +38,12 @@ pub const WINDOW: Duration = Duration::minutes(1);
 /// What a bucket limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// Sign-in attempts at one email address, by [`email_bucket`].
+    /// Sign-in attempts at one email address, by [`email_bucket`], from
+    /// browsers without a valid device cookie for that address.
     LoginEmail,
+    /// Sign-in attempts at one email address from one device cookie, by
+    /// [`device_bucket`].
+    LoginDevice,
     /// Sign-in attempts from one client address.
     LoginIp,
     /// TOTP codes posted for one user.
@@ -234,6 +240,18 @@ pub(crate) fn email_key(email: &str) -> String {
 /// base64url. Fixed in size, and no address is kept in memory.
 pub(crate) fn email_bucket(email: &str) -> String {
     URL_SAFE_NO_PAD.encode(random::hash(&email_key(email)))
+}
+
+/// The bucket name of the device `device_id` at the address `email`: the
+/// device ID in base64url, a dot, and [`email_bucket`]. The cookie's tag
+/// already binds the ID to the address (byte for byte);
+/// the address in the name keeps the buckets apart all the same.
+pub(crate) fn device_bucket(device_id: &[u8; 16], email: &str) -> String {
+    format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(device_id),
+        email_bucket(email)
+    )
 }
 
 /// Takes one request from the bucket of the integration key `key`, then
@@ -450,6 +468,7 @@ mod tests {
         assert_eq!(l.check(Kind::LoginIp, "a", 3, t0()), Err(RetryAfter(20)));
         for kind in [
             Kind::LoginEmail,
+            Kind::LoginDevice,
             Kind::TotpUser,
             Kind::TokenKey,
             Kind::TokenAccount,

@@ -1534,11 +1534,19 @@ async fn cookies_dev_http_names() {
         let res = login(&e, &s, EMAIL, PASSWORD, &[]).await;
         assert_next_step(&res, "the right password");
         let new = cookie_value(&res, session);
+        let device_name = if dev_http {
+            "signxline_device"
+        } else {
+            "__Host-signxline_device"
+        };
+        let device = cookie_value(&res, device_name);
+        assert_eq!(device.len(), 64, "{dev_http}");
         assert_eq!(
             set_cookies(&res),
             [
                 format!("{session}={new}; Max-Age=28800{attrs}"),
                 format!("{pre}=; Max-Age=0{attrs}"),
+                format!("{device_name}={device}; Max-Age=2592000{attrs}"),
             ],
             "{dev_http}"
         );
@@ -1668,13 +1676,32 @@ async fn totp_accepted_once() {
         Some(csp_with("https://app.example.test").as_str())
     );
     let old = session_row(&e, &step.session).await.unwrap();
+    // The sign-in is not complete after the password: no device cookie.
+    let device_name = if e.dev_http {
+        "signxline_device"
+    } else {
+        "__Host-signxline_device"
+    };
+    let device_prefix = format!("{device_name}=");
+    assert!(
+        !set_cookies(&step.res)
+            .iter()
+            .any(|c| c.starts_with(&device_prefix)),
+        "{:?}",
+        set_cookies(&step.res)
+    );
+    // A wrong code completes nothing: no cookie at all.
+    let wrong = post_totp(&e, &step, "000000x").await;
+    assert_totp_page(&wrong, true, "a wrong code");
+    assert!(set_cookies(&wrong).is_empty());
 
     let code = code_at(&e, &secret, 0);
     let res = post_totp(&e, &step, &code).await;
     assert_next_step(&res, "the right code");
-    // A new session cookie, and no other cookie.
+    // A new session cookie and a device cookie, and no other cookie.
     let new = cookie_value(&res, session_name(e.dev_http));
-    assert_eq!(set_cookies(&res).len(), 1);
+    assert_eq!(cookie_value(&res, device_name).len(), 64);
+    assert_eq!(set_cookies(&res).len(), 2);
     assert_ne!(new, step.session);
     // The old session is gone. The new one has passed TOTP and ends when
     // the old one would have.

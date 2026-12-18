@@ -20,6 +20,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
+use signxline_core::totp::{totp_code, totp_step};
 use signxline_core::{
     AccountId, IntegrationKeyId, KeyRing, MasterKey, Secret, SecretPurpose, UserId,
 };
@@ -59,6 +60,7 @@ fn secret(key: IntegrationKeyId) -> String {
 /// The cookies of `dev` mode (plain HTTP).
 const PRE: &str = "signxline_pre";
 const SESSION: &str = "signxline_session";
+const DEVICE: &str = "signxline_device";
 const TOTP_FORM: &str = "<form method=\"post\" action=\"/oauth/login/totp\">";
 /// A TOTP code that is never right: not six digits.
 const NOT_A_CODE: &str = "12a456";
@@ -217,14 +219,20 @@ async fn add_user(e: &Env, email: &str) -> User {
     user
 }
 
-/// Turns TOTP on for `user` with a new throwaway secret.
-async fn enable_totp(e: &Env, user: UserId) {
+/// Turns TOTP on for `user` with a new throwaway secret, and returns it.
+async fn enable_totp(e: &Env, user: UserId) -> [u8; 20] {
     let secret: [u8; 20] = random::bytes();
     let owner = user.to_string();
     let sealed = e.ring.seal_secret(SecretPurpose::Totp, &owner, &secret);
     let mut tx = e.store.begin().await.unwrap();
     assert!(tx.set_totp_secret(user, Some(&sealed)).await.unwrap());
     tx.commit().await.unwrap();
+    secret
+}
+
+/// The RFC 6238 code of `secret` at the clock's step.
+fn current_code(e: &Env, secret: &[u8]) -> String {
+    format!("{:06}", totp_code(secret, totp_step(e.clock.now())))
 }
 
 /// A new 2048-bit RSA key pair, made by the test.
@@ -410,15 +418,56 @@ async fn start(e: &Env, key: IntegrationKeyId) -> Started {
 
 /// Posts the login form of `s` with `email` and `password`, from `peer`.
 async fn login(e: &Env, peer: SocketAddr, s: &Started, email: &str, password: &str) -> Res {
+    login_with(e, peer, s, email, password, None).await
+}
+
+/// [`login`], with the device cookie `device` when given.
+async fn login_with(
+    e: &Env,
+    peer: SocketAddr,
+    s: &Started,
+    email: &str,
+    password: &str,
+    device: Option<&str>,
+) -> Res {
     let form = [
         ("request_id", s.request_id.as_str()),
         ("csrf", s.csrf.as_str()),
         ("email", email),
         ("password", password),
     ];
-    let cookie = format!("{PRE}={}", s.pre);
+    let mut cookie = format!("{PRE}={}", s.pre);
+    if let Some(device) = device {
+        cookie.push_str(&format!("; {DEVICE}={device}"));
+    }
     let req = post_form("/oauth/login", &form, &cookie);
     send(app(e, peer), req).await
+}
+
+/// Signs in as `email` with `PASSWORD` from `peer`, with the device cookie
+/// `device` when given, for a new pending request of `key`: the device
+/// cookie the response sets.
+async fn sign_in(
+    e: &Env,
+    peer: SocketAddr,
+    key: IntegrationKeyId,
+    email: &str,
+    device: Option<&str>,
+) -> String {
+    let s = start(e, key).await;
+    let res = login_with(e, peer, &s, email, PASSWORD, device).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(cookie_value(&res, SESSION).len(), 43);
+    let device = cookie_value(&res, DEVICE);
+    assert_eq!(device.len(), 64);
+    device
+}
+
+/// `value` with one character changed.
+fn tampered(value: &str) -> String {
+    let mut chars: Vec<char> = value.chars().collect();
+    chars[30] = if chars[30] == 'A' { 'B' } else { 'A' };
+    chars.into_iter().collect()
 }
 
 /// The TOTP page after the password: its session cookie, request ID and
@@ -709,6 +758,129 @@ async fn login_limit_per_ip() {
     let res = login(&e, peer(2), &s, EMAIL, PASSWORD).await;
     assert_eq!(res.status, StatusCode::OK, "{}", res.body);
     assert_eq!(cookie_value(&res, SESSION).len(), 43);
+}
+
+#[tokio::test]
+async fn device_cookie_survives_email_lockout() {
+    let e = env().await;
+    let key = add_key(&e, add_account(&e).await).await;
+    add_user(&e, EMAIL).await;
+    // The user signs in once, without a device cookie: one taken from the
+    // address's bucket, and a device cookie set.
+    let device = sign_in(&e, peer(1), key, EMAIL, None).await;
+    // Someone else empties the address's bucket from other clients, without
+    // the cookie.
+    let s = start(&e, key).await;
+    for i in 0..N - 1 {
+        let res = login(&e, peer(10 + i), &s, EMAIL, WRONG).await;
+        assert_login_failed(&res, &format!("attempt {i}"));
+    }
+    // Control: the next attempt without the cookie is refused, also with the
+    // right password.
+    let res = login(&e, peer(20), &s, EMAIL, PASSWORD).await;
+    assert_page_limited(&res, full_wait(), "no device cookie");
+    // The user's device, with its cookie, still signs in.
+    let renewed = sign_in(&e, peer(21), key, EMAIL, Some(&device)).await;
+    assert_ne!(renewed, device);
+}
+
+#[tokio::test]
+async fn device_cookie_is_bound_to_its_email() {
+    let e = env().await;
+    let key = add_key(&e, add_account(&e).await).await;
+    add_user(&e, EMAIL).await;
+    add_user(&e, OTHER_EMAIL).await;
+    let device = sign_in(&e, peer(1), key, EMAIL, None).await;
+    // `N` failures at the other address empty its bucket.
+    let s = start(&e, key).await;
+    for i in 0..N {
+        let res = login(&e, peer(10 + i), &s, OTHER_EMAIL, WRONG).await;
+        assert_login_failed(&res, &format!("attempt {i}"));
+    }
+    // The first address's cookie does not count for the other address: still
+    // refused, also with the right password.
+    let res = login_with(&e, peer(20), &s, OTHER_EMAIL, PASSWORD, Some(&device)).await;
+    assert_page_limited(&res, full_wait(), "another address's cookie");
+    // Control: at its own address the cookie is honoured.
+    sign_in(&e, peer(21), key, EMAIL, Some(&device)).await;
+}
+
+#[tokio::test]
+async fn device_cookie_has_its_own_bucket() {
+    let e = env().await;
+    let key = add_key(&e, add_account(&e).await).await;
+    add_user(&e, EMAIL).await;
+    let device = sign_in(&e, peer(1), key, EMAIL, None).await;
+    // `N` wrong attempts with the cookie, each from a client of its own.
+    let s = start(&e, key).await;
+    for i in 0..N {
+        let res = login_with(&e, peer(10 + i), &s, EMAIL, WRONG, Some(&device)).await;
+        assert_login_failed(&res, &format!("attempt {i}"));
+    }
+    // One more with the cookie: refused.
+    let res = login_with(&e, peer(20), &s, EMAIL, WRONG, Some(&device)).await;
+    assert_page_limited(&res, full_wait(), "the device's bucket");
+    // Without the cookie the address's bucket decides, which these attempts
+    // left untouched: not refused.
+    let res = login(&e, peer(21), &s, EMAIL, WRONG).await;
+    assert_login_failed(&res, "no device cookie");
+}
+
+#[tokio::test]
+async fn tampered_device_cookie_counts_as_none() {
+    let e = env().await;
+    let key = add_key(&e, add_account(&e).await).await;
+    add_user(&e, EMAIL).await;
+    // The sign-in takes one from the address's bucket; `N - 1` failures
+    // without a cookie take the rest.
+    let device = sign_in(&e, peer(1), key, EMAIL, None).await;
+    let s = start(&e, key).await;
+    for i in 0..N - 1 {
+        let res = login(&e, peer(10 + i), &s, EMAIL, WRONG).await;
+        assert_login_failed(&res, &format!("attempt {i}"));
+    }
+    // A tampered cookie is no cookie: refused by the address's bucket.
+    let forged = tampered(&device);
+    assert_ne!(forged, device);
+    let res = login_with(&e, peer(20), &s, EMAIL, PASSWORD, Some(&forged)).await;
+    assert_page_limited(&res, full_wait(), "a tampered cookie");
+    // Control: the genuine cookie signs in.
+    sign_in(&e, peer(21), key, EMAIL, Some(&device)).await;
+}
+
+#[tokio::test]
+async fn totp_device_cookie_survives_email_lockout() {
+    let e = env().await;
+    let key = add_key(&e, add_account(&e).await).await;
+    let user = add_user(&e, EMAIL).await;
+    let secret = enable_totp(&e, user.id).await;
+    // The user signs in with the password (one taken from the address's
+    // bucket) and a correct code: the TOTP step sets the device cookie.
+    let step = password_step(&e, peer(1), key, EMAIL).await;
+    let res = post_totp(&e, peer(1), &step, &current_code(&e, &secret)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let device = cookie_value(&res, DEVICE);
+    assert_eq!(device.len(), 64);
+    // Someone else empties the address's bucket from other clients, without
+    // the cookie.
+    let s = start(&e, key).await;
+    for i in 0..N - 1 {
+        let res = login(&e, peer(10 + i), &s, EMAIL, WRONG).await;
+        assert_login_failed(&res, &format!("attempt {i}"));
+    }
+    // Control: the next attempt without the cookie is refused.
+    let res = login(&e, peer(20), &s, EMAIL, PASSWORD).await;
+    assert_page_limited(&res, full_wait(), "no device cookie");
+    // The cookie with the address in another ASCII case does not match it:
+    // the address's bucket decides, and it is empty.
+    let upper = EMAIL.to_uppercase();
+    let res = login_with(&e, peer(21), &s, &upper, PASSWORD, Some(&device)).await;
+    assert_page_limited(&res, full_wait(), "another case");
+    // The cookie with the address as stored: not refused, on to the TOTP
+    // page.
+    let res = login_with(&e, peer(22), &s, EMAIL, PASSWORD, Some(&device)).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert!(res.body.contains(TOTP_FORM), "{}", res.body);
 }
 
 #[tokio::test]

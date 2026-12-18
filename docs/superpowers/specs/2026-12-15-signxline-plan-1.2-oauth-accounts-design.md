@@ -392,7 +392,12 @@ the 5-failure session limit of §7.3); token by integration key, by the
 key's account and by IP. The key's and the account's buckets are charged
 only once the client has authenticated; a public key, which has no secret
 and a public client ID, only has its own bucket checked when it is named,
-and charged once its grant has succeeded (D-0128). The IP is the connection's peer address; a
+and charged once its grant has succeeded (D-0128). Login counts by user
+for a browser without a valid device cookie for that email; a completed
+sign-in sets one, bound to that email, and a browser that sends it counts
+in a bucket of its own, so that nobody without it can lock out a browser
+that signed in there within 30 days. A new browser is still limited by
+the user's bucket (D-0128). The IP is the connection's peer address; a
 trusted-proxy setting for `X-Forwarded-For` is left to the plan that
 adds a reverse-proxy guide. Over the limit is `429` on the token endpoint and a plain
 "try again later" page on the login pages, with `Retry-After`. Buckets are

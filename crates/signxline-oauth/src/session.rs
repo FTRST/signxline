@@ -4,15 +4,28 @@
 //! checked. Their values are random tokens ([`crate::random::token`]); the
 //! store keeps only their SHA-256 hashes.
 //!
-//! Both are `Secure; HttpOnly; SameSite=Lax; Path=/` with the `__Host-`
+//! A third, the device cookie, marks a browser that has signed in at one
+//! email address before (OWASP's "device cookies"), for 30 days. Its value
+//! is not stored: it is a random device ID and an HMAC that binds the ID to
+//! the address ([`device_cookie`], [`device_id_for`]). Sign-in attempts
+//! that carry a valid one are limited per device instead of per address, so
+//! that nobody without the cookie can lock the device out.
+//!
+//! All are `Secure; HttpOnly; SameSite=Lax; Path=/` with the `__Host-`
 //! prefix. In `dev` mode over plain HTTP they drop the prefix and `Secure`,
 //! which a browser would refuse over HTTP.
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::hmac;
 use axum::http::header::{self, InvalidHeaderValue};
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;
-use signxline_core::Secret;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use signxline_core::{KeyRing, Secret};
 use time::Duration;
+
+use crate::random;
 
 /// `res` with `cookies` as `Set-Cookie` values placed BEFORE the
 /// response's own `Set-Cookie` values, in the order given. A browser
@@ -42,16 +55,35 @@ pub const SESSION_LIFETIME: Duration = Duration::hours(8);
 /// How long a pre-login cookie lasts: as long as the pending request.
 pub const PRE_LOGIN_LIFETIME: Duration = Duration::minutes(10);
 
-/// The longest cookie value read; the server's own are 43 characters.
+/// How long a device cookie lasts.
+pub const DEVICE_LIFETIME: Duration = Duration::days(30);
+
+/// The longest cookie value read; the server's own are 43 characters, and
+/// a device cookie's 64.
 const MAX_VALUE_LEN: usize = 128;
 
-/// One of the two login cookies.
+/// The label of the key derived from the master key for device cookies.
+const DEVICE_KEY_LABEL: &str = "device-cookie";
+
+/// What the device cookie's HMAC covers before the device ID.
+const DEVICE_DOMAIN: &[u8] = b"signxline-device-cookie-v1\0";
+
+/// The length of a device ID, in bytes.
+const DEVICE_ID_LEN: usize = 16;
+
+/// The length of a device cookie's HMAC-SHA256 tag, in bytes.
+const DEVICE_TAG_LEN: usize = 32;
+
+/// One of the login cookies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CookieKind {
     /// `__Host-signxline_session`: a login session.
     Session,
     /// `__Host-signxline_pre`: before the password is checked.
     PreLogin,
+    /// `__Host-signxline_device`: a browser that signed in at an address
+    /// before. Logout leaves it.
+    Device,
 }
 
 impl CookieKind {
@@ -62,6 +94,8 @@ impl CookieKind {
             (CookieKind::Session, true) => "signxline_session",
             (CookieKind::PreLogin, false) => "__Host-signxline_pre",
             (CookieKind::PreLogin, true) => "signxline_pre",
+            (CookieKind::Device, false) => "__Host-signxline_device",
+            (CookieKind::Device, true) => "signxline_device",
         }
     }
 
@@ -70,6 +104,7 @@ impl CookieKind {
         match self {
             CookieKind::Session => SESSION_LIFETIME,
             CookieKind::PreLogin => PRE_LOGIN_LIFETIME,
+            CookieKind::Device => DEVICE_LIFETIME,
         }
     }
 
@@ -139,8 +174,57 @@ impl CookieKind {
             (CookieKind::PreLogin, true) => {
                 "signxline_pre=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
             }
+            (CookieKind::Device, false) => {
+                "__Host-signxline_device=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax"
+            }
+            (CookieKind::Device, true) => {
+                "signxline_device=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+            }
         })
     }
+}
+
+/// The HMAC-SHA256 tag of `device_id` for the address `email`, with a key
+/// derived from the master key. The address is taken byte for byte, not
+/// folded: a store may keep apart addresses that differ only in case (a
+/// PostgreSQL Turkish collation lowers `I` to `ı`), so any fold could let a
+/// cookie hold for another user's address. A cookie is made from the stored
+/// address; a sign-in typed in another case counts by the address's bucket.
+fn device_tag(keyring: &KeyRing, device_id: &[u8], email: &str) -> hmac::Tag {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &keyring.derive_key(DEVICE_KEY_LABEL));
+    let mut message = Vec::with_capacity(DEVICE_DOMAIN.len() + device_id.len() + email.len());
+    message.extend_from_slice(DEVICE_DOMAIN);
+    message.extend_from_slice(device_id);
+    message.extend_from_slice(email.as_bytes());
+    hmac::sign(&key, &message)
+}
+
+/// A new device cookie's value for the address `email`: base64url without
+/// padding of a new random 16-byte device ID followed by its 32-byte tag
+/// (64 characters). The tag covers the address byte for byte,
+/// so the cookie holds for that address only.
+pub fn device_cookie(keyring: &KeyRing, email: &str) -> Secret {
+    let device_id: [u8; DEVICE_ID_LEN] = random::bytes();
+    let tag = device_tag(keyring, &device_id, email);
+    let mut value = Vec::with_capacity(DEVICE_ID_LEN + DEVICE_TAG_LEN);
+    value.extend_from_slice(&device_id);
+    value.extend_from_slice(tag.as_ref());
+    Secret(URL_SAFE_NO_PAD.encode(value))
+}
+
+/// The device ID of the device cookie `value`, if it is one this server
+/// made for the address `email`. `None` for a value that is not base64url,
+/// not exactly 48 bytes, made for another address, or whose tag does not
+/// match (compared in constant time).
+pub fn device_id_for(keyring: &KeyRing, value: &str, email: &str) -> Option<[u8; DEVICE_ID_LEN]> {
+    let bytes = URL_SAFE_NO_PAD.decode(value).ok()?;
+    if bytes.len() != DEVICE_ID_LEN + DEVICE_TAG_LEN {
+        return None;
+    }
+    let (device_id, given) = bytes.split_at(DEVICE_ID_LEN);
+    let expected = device_tag(keyring, device_id, email);
+    verify_slices_are_equal(expected.as_ref(), given).ok()?;
+    device_id.try_into().ok()
 }
 
 /// The attributes after `Max-Age`; `Secure` only off `dev_http`.
@@ -158,7 +242,132 @@ mod tests {
     use axum::response::IntoResponse;
     use signxline_core::Secret;
 
-    use super::{CookieKind, set_cookies_first};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use signxline_core::{KeyRing, MasterKey};
+
+    use super::{CookieKind, device_cookie, device_id_for, set_cookies_first};
+
+    #[test]
+    fn device_cookie_round_trip() {
+        let ring = KeyRing::new(MasterKey::generate());
+        let value = device_cookie(&ring, "ada@example.test");
+        let text = value.expose();
+        // 16 + 32 bytes in base64url without padding.
+        assert_eq!(text.len(), 64);
+        let id = device_id_for(&ring, text, "ada@example.test").expect("its own address");
+        assert_eq!(URL_SAFE_NO_PAD.decode(text).unwrap()[..16], id);
+        // The address is matched byte for byte: another case is not it.
+        assert_eq!(device_id_for(&ring, text, "ADA@Example.TEST"), None);
+        // Each cookie has a new device ID.
+        let other = device_cookie(&ring, "ada@example.test");
+        assert_ne!(
+            device_id_for(&ring, other.expose(), "ada@example.test"),
+            Some(id)
+        );
+        // Another master key: not ours.
+        let ring2 = KeyRing::new(MasterKey::generate());
+        assert_eq!(device_id_for(&ring2, text, "ada@example.test"), None);
+    }
+
+    #[test]
+    fn device_cookie_refuses_another_address() {
+        let ring = KeyRing::new(MasterKey::generate());
+        let value = device_cookie(&ring, "ada@example.test");
+        assert_eq!(
+            device_id_for(&ring, value.expose(), "grace@example.test"),
+            None
+        );
+    }
+
+    #[test]
+    fn device_cookie_matches_its_address_exactly() {
+        let ring = KeyRing::new(MasterKey::generate());
+        // No case is folded: a store may keep these apart.
+        for (made_for, sent) in [
+            ("BILL@example.test", "bill@example.test"),
+            ("bill@example.test", "BILL@example.test"),
+            ("Ä@example.test", "ä@example.test"),
+            ("ä@example.test", "Ä@example.test"),
+            ("alıce@example.test", "alice@example.test"),
+            ("alice@example.test", "alıce@example.test"),
+            ("adİ@example.test", "adi@example.test"),
+        ] {
+            let value = device_cookie(&ring, made_for);
+            assert_eq!(
+                device_id_for(&ring, value.expose(), sent),
+                None,
+                "{made_for} sent as {sent}"
+            );
+            assert!(device_id_for(&ring, value.expose(), made_for).is_some());
+        }
+    }
+
+    #[test]
+    fn device_cookie_refuses_wrong_length_and_tampering() {
+        let ring = KeyRing::new(MasterKey::generate());
+        let email = "ada@example.test";
+        let good = device_cookie(&ring, email).expose().to_owned();
+        let bytes = URL_SAFE_NO_PAD.decode(&good).unwrap();
+        // Truncated, lengthened, empty, not base64url.
+        let short = URL_SAFE_NO_PAD.encode(&bytes[..47]);
+        let mut long_bytes = bytes.clone();
+        long_bytes.push(0);
+        let long = URL_SAFE_NO_PAD.encode(&long_bytes);
+        for bad in [
+            short.as_str(),
+            long.as_str(),
+            &good[..63],
+            "",
+            "not base64!",
+        ] {
+            assert_eq!(device_id_for(&ring, bad, email), None, "{bad}");
+        }
+        // One bit of the tag or of the device ID flipped.
+        for at in [0, 16, 47] {
+            let mut flipped = bytes.clone();
+            flipped[at] ^= 1;
+            let bad = URL_SAFE_NO_PAD.encode(&flipped);
+            assert_eq!(device_id_for(&ring, &bad, email), None, "byte {at}");
+        }
+        // One character changed.
+        let mut chars: Vec<char> = good.chars().collect();
+        chars[30] = if chars[30] == 'A' { 'B' } else { 'A' };
+        let bad: String = chars.into_iter().collect();
+        assert_eq!(device_id_for(&ring, &bad, email), None);
+        assert!(device_id_for(&ring, &good, email).is_some());
+    }
+
+    #[test]
+    fn device_cookie_attributes() {
+        let value = Secret("abc".to_owned());
+        let set = CookieKind::Device.set(false, &value).unwrap();
+        assert_eq!(
+            set,
+            "__Host-signxline_device=abc; Max-Age=2592000; Path=/; Secure; HttpOnly; SameSite=Lax"
+        );
+        assert!(set.is_sensitive());
+        assert_eq!(
+            CookieKind::Device.set(true, &value).unwrap(),
+            "signxline_device=abc; Max-Age=2592000; Path=/; HttpOnly; SameSite=Lax"
+        );
+        assert_eq!(
+            CookieKind::Device.delete(false),
+            "__Host-signxline_device=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax"
+        );
+        assert_eq!(
+            CookieKind::Device.delete(true),
+            "signxline_device=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+        );
+        // A real value fits the reader's limits.
+        let ring = KeyRing::new(MasterKey::generate());
+        let real = device_cookie(&ring, "ada@example.test");
+        let header = format!("signxline_device={}", real.expose());
+        assert_eq!(
+            read(CookieKind::Device, &[header.as_str()], true).as_deref(),
+            Some(real.expose())
+        );
+    }
 
     /// The response's `Set-Cookie` values, in order.
     fn set_cookie_values(res: &axum::response::Response) -> Vec<HeaderValue> {

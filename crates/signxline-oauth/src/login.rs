@@ -6,8 +6,10 @@
 //! and the form's CSRF token come next, and nothing else of the form is
 //! read until they match. Then the pending request must be bound to that
 //! cookie and live. Then the rate limit of the email address, lower-case,
-//! for every attempt alike. Over either limit: `429` with `Retry-After` and
-//! a page that repeats nothing of the form.
+//! for every attempt alike; or, for a browser with a valid device cookie
+//! for that address, the limit of that device at that address. Over either
+//! limit: `429` with `Retry-After` and a page that repeats nothing of the
+//! form.
 //! Then the credentials: a wrong email, a wrong password, a user without a
 //! password and a user who is not active all get the same page with the
 //! same message, after one argon2 check each (a dummy one when there is no
@@ -15,7 +17,9 @@
 //!
 //! On success a new login session is made, with a new random ID (no session
 //! fixation), the pending request is rebound to it, an older session the
-//! browser sent is deleted, and the pre-login cookie is deleted. The flow
+//! browser sent is deleted, and the pre-login cookie is deleted. A user
+//! without TOTP has then signed in, and gets a fresh device cookie for the
+//! user's address; a user with TOTP gets it from the TOTP step. The flow
 //! then goes on as `continue_request` decides: the TOTP page, the consent
 //! page or the code.
 //!
@@ -35,11 +39,13 @@ use time::OffsetDateTime;
 
 use crate::authorize::{Param, continue_request, param};
 use crate::csrf;
-use crate::limits::{Kind, RetryAfter, email_bucket, peer_key};
+use crate::limits::{Kind, RetryAfter, device_bucket, email_bucket, peer_key};
 use crate::pages::{LoginPage, PageError, server_error};
 use crate::password::{dummy_verify, verify_password};
 use crate::random;
-use crate::session::{CookieKind, SESSION_LIFETIME, set_cookies_first};
+use crate::session::{
+    CookieKind, SESSION_LIFETIME, device_cookie, device_id_for, set_cookies_first,
+};
 use crate::state::OAuthState;
 
 /// The longest email address checked (RFC 5321 §4.5.3.1: 64 + 1 + 255);
@@ -100,13 +106,28 @@ pub(crate) async fn login(
         _ => None,
     };
     // The email address's rate limit, before any user is looked up or any
-    // password checked. Every attempt counts, whether a user has the
+    // password checked (OWASP's "device cookies"). A browser that sends a
+    // valid device cookie for that address, one it got by signing in there
+    // before, takes from its own bucket for the address and not from the
+    // address's: so nobody without that cookie can lock that device out by
+    // emptying the address's bucket. Any other attempt (no device cookie,
+    // one for another address, a forged one) takes from the address's
+    // bucket as before: every such attempt counts, whether a user has the
     // address or not, so that a `429` tells nothing of who exists. An
     // address too long to be looked up is never checked: it takes nothing.
+    // Over either limit: the same page.
+    let device = CookieKind::Device.read(&headers, dev_http);
     if let Some(email) = email.filter(|e| e.len() <= MAX_EMAIL_LEN) {
+        let known = device
+            .as_ref()
+            .and_then(|d| device_id_for(&state.keyring, d.expose(), email));
+        let (kind, bucket) = match known {
+            Some(device_id) => (Kind::LoginDevice, device_bucket(&device_id, email)),
+            None => (Kind::LoginEmail, email_bucket(email)),
+        };
         state
             .limiter
-            .check(Kind::LoginEmail, &email_bucket(email), per_minute, now)
+            .check(kind, &bucket, per_minute, now)
             .map_err(limited)?;
     }
     let password = match param(&params, "password") {
@@ -149,17 +170,28 @@ pub(crate) async fn login(
     let old = CookieKind::Session
         .read(&headers, dev_http)
         .map(|old| random::hash(old.expose()));
-    let rebound = start_session(&*state.store, &session, id_hash, pre_hash, old)
+    let started = start_session(&*state.store, &session, id_hash, pre_hash, old)
         .await
         .map_err(|e| server_error("store", &e))?;
-    if !rebound {
+    let Some(has_totp) = started else {
         // The transaction was rolled back: the new session is not stored.
         return Err(refused(PageError::Expired, "pending request rebound"));
-    }
+    };
 
     // The new session cookie and the pre-login cookie's deletion come before
-    // any cookie the next step sets, so that a deletion there wins.
-    let cookies = [set_session, CookieKind::PreLogin.delete(dev_http)];
+    // any cookie the next step sets, so that a deletion there wins. Sign-in
+    // is complete here only for a user without TOTP: then a fresh device
+    // cookie for the user's address marks this browser as one that signed
+    // in there, also when it sent one (renewed for its full lifetime). A
+    // user with TOTP gets it from the TOTP step, once a code has passed.
+    let mut cookies = vec![set_session, CookieKind::PreLogin.delete(dev_http)];
+    if !has_totp {
+        let value = device_cookie(&state.keyring, &user.email);
+        let set_device = CookieKind::Device
+            .set(dev_http, &value)
+            .map_err(|e| server_error("cookie", &e))?;
+        cookies.push(set_device);
+    }
     let next = continue_request(&state, request_id, &session_id).await;
     Ok(set_cookies_first(cookies, next))
 }
@@ -247,15 +279,16 @@ async fn read_request(
 
 /// In one transaction: stores `session`, rebinds the request `id_hash` from
 /// the pre-login cookie `pre` to it, and deletes the session `old`, if
-/// given. False, with nothing written, when the request is no longer bound
-/// to `pre`.
+/// given. Whether the session's user has TOTP, read in the same
+/// transaction (as `continue_request` reads it); `None`, with nothing
+/// written, when the request is no longer bound to `pre`.
 async fn start_session(
     store: &dyn Store,
     session: &LoginSession,
     id_hash: [u8; 32],
     pre: [u8; 32],
     old: Option<[u8; 32]>,
-) -> Result<bool, StoreError> {
+) -> Result<Option<bool>, StoreError> {
     let mut tx = store.begin().await?;
     tx.insert_login_session(session).await?;
     if !tx
@@ -263,11 +296,12 @@ async fn start_session(
         .await?
     {
         tx.rollback().await?;
-        return Ok(false);
+        return Ok(None);
     }
     if let Some(old) = old {
         tx.delete_login_session(old).await?;
     }
+    let has_totp = tx.get_totp(session.user_id).await?.is_some();
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(has_totp))
 }
