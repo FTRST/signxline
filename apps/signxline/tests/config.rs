@@ -36,6 +36,8 @@ fn defaults_without_a_file() {
         assert_eq!(cfg.store.url, "sqlite://signxline.db?mode=rwc");
         assert_eq!(cfg.log.level, "info");
         assert!(matches!(cfg.server.mode, signxline::config::Mode::Prod));
+        assert_eq!(cfg.server.max_connections, 512);
+        assert_eq!(cfg.server.idle_timeout_secs, 60);
         Ok(())
     });
 }
@@ -258,6 +260,55 @@ fn serve_refuses_dev_http_off_loopback() {
         c.server.listen = listen.parse().unwrap();
         check_serve_config(&c).unwrap();
     }
+}
+
+#[test]
+fn serve_refuses_zero_connection_limits() {
+    // Control: the defaults are accepted, with and without TLS.
+    let mut c = serving();
+    check_serve_config(&c).unwrap();
+    c.server.tls = tls();
+    check_serve_config(&c).unwrap();
+
+    for with_tls in [false, true] {
+        let mut c = serving();
+        if with_tls {
+            c.server.tls = tls();
+        }
+        c.server.max_connections = 0;
+        let err = refused(&c);
+        assert!(err.contains("server.max_connections"), "{err}");
+        assert!(!err.contains("server.idle_timeout_secs"), "{err}");
+
+        let mut c = serving();
+        if with_tls {
+            c.server.tls = tls();
+        }
+        c.server.idle_timeout_secs = 0;
+        let err = refused(&c);
+        assert!(err.contains("server.idle_timeout_secs"), "{err}");
+        assert!(!err.contains("server.max_connections"), "{err}");
+    }
+
+    // 1 is enough for each.
+    let mut c = serving();
+    c.server.max_connections = 1;
+    c.server.idle_timeout_secs = 1;
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn connection_limits_load() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "server:\n  max_connections: 64\n  idle_timeout_secs: 15\n",
+        )?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.server.max_connections, 64);
+        assert_eq!(cfg.server.idle_timeout_secs, 15);
+        Ok(())
+    });
 }
 
 #[test]

@@ -208,7 +208,8 @@ async fn run(
         let api_router = router(app.clone());
         match tls {
             Some(tls) => {
-                tasks.spawn(crate::tls::serve_tls(api, tls, api_router, stop));
+                let limits = crate::tls::ConnLimits::from_config(&app.config.server);
+                tasks.spawn(crate::tls::serve_tls(api, tls, api_router, stop, limits));
             }
             None => {
                 tasks.spawn(async move {

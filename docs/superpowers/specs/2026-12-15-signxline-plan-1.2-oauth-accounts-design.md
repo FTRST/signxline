@@ -370,6 +370,20 @@ shutdown. The metrics listener stays plain and should stay on
 loopback, as in Plan 1.1. A certificate that cannot be read stops
 startup.
 
+The accept loop serves at most `server.max_connections` connections at
+once (default 512), handshakes included; further clients wait in the
+listen queue. It closes a connection that has had no request in flight
+for `server.idle_timeout_secs` (default 60). HTTP/2 has no header timeout,
+and a peer that answers keep-alive pings could otherwise hold a file
+descriptor forever; enough such peers would use up the process's open
+files, and then no client could connect (PR 50 review). `serve` refuses 0
+for either setting. The cap protects the process's open files, not
+availability: the limit is for all clients together, and a request in
+flight has no time limit, so one client that opens many requests and
+never finishes them (a body that never comes, a response it never reads)
+can still hold every connection. A proxy with per-client limits in front
+of the listener covers that until signxline has request timeouts.
+
 ### 8.2 `signxline dev certs`
 
 Writes a throwaway CA and a leaf certificate for the given names (default

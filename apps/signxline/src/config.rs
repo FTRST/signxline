@@ -40,6 +40,25 @@ pub struct ServerConfig {
     /// `dev` mode serves plain HTTP on a loopback address only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
+    /// The most TLS connections served at once, handshakes included.
+    /// Further clients wait in the listen queue until one ends. Keep it well
+    /// below the process's open-file limit (`ulimit -n`). Used on the TLS
+    /// listener only; `serve` refuses 0.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+    /// Seconds a TLS connection may stay open with no request in flight
+    /// before it is closed, for HTTP/2 and HTTP/1 alike. Used on the TLS
+    /// listener only; `serve` refuses 0.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_max_connections() -> u32 {
+    512
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    60
 }
 
 /// The PEM files `serve` reads at start-up: the certificate chain (the
@@ -119,6 +138,8 @@ impl Default for Config {
                 metrics_listen: ([127, 0, 0, 1], 9090).into(),
                 mode: Mode::Prod,
                 tls: None,
+                max_connections: default_max_connections(),
+                idle_timeout_secs: default_idle_timeout_secs(),
             },
             store: StoreConfig {
                 url: "sqlite://signxline.db?mode=rwc".to_owned(),
@@ -183,11 +204,25 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 
 /// What `serve` with role `api` or `all` needs beyond what every command
 /// needs (spec §6): both host lists, each name once per list and a bare
-/// host name; and `server.tls`, which only `dev` mode on a loopback address
-/// may leave out. One name may be in both lists.
+/// host name; `server.max_connections` and `server.idle_timeout_secs` above
+/// 0 (checked with or without TLS, though only the TLS listener uses them);
+/// and `server.tls`, which only `dev` mode on a loopback address may leave
+/// out. One name may be in both lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
+    if config.server.max_connections == 0 {
+        return Err(ConfigError::Invalid(
+            "server.max_connections is 0; it needs at least 1 so that a client can connect".into(),
+        ));
+    }
+    if config.server.idle_timeout_secs == 0 {
+        return Err(ConfigError::Invalid(
+            "server.idle_timeout_secs is 0; it needs at least 1 so that a connection can \
+             carry a request"
+                .into(),
+        ));
+    }
     if config.server.tls.is_some() {
         return Ok(());
     }

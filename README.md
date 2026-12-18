@@ -90,7 +90,14 @@ key for the JWT grant.
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which
   serves plain HTTP. The metrics listener is always plain HTTP: keep it on
-  loopback.
+  loopback. `server.max_connections` (default 512) caps the TLS connections
+  served at once; further clients wait until one ends, so keep it below the
+  process's open-file limit (`ulimit -n`). `server.idle_timeout_secs`
+  (default 60) closes a TLS connection that has had no request in flight
+  for that long. These bound the process's open files, not who gets
+  served: one client can still hold every connection with requests that
+  never finish (nothing limits a request's time yet), so put a proxy with
+  per-client limits in front of a listener exposed to the internet.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

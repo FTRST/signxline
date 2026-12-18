@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -18,6 +18,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use signxline::config::TlsConfig;
 use signxline::devcerts::{DevCertFiles, write_dev_certs};
+use signxline::tls::ConnLimits;
 use signxline::{Boot, ServeRole, bootstrap};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -155,8 +156,13 @@ async fn start_app(dir: &Path, tls: Option<TlsConfig>) -> Running {
     }
 }
 
-/// `serve_tls` alone with `router`.
-async fn start_tls(router: Router, tls: &TlsConfig) -> Running {
+/// The limits `serve` uses with the default configuration.
+fn default_limits() -> ConnLimits {
+    ConnLimits::from_config(&signxline::config::Config::default().server)
+}
+
+/// `serve_tls` alone with `router` and `limits`.
+async fn start_tls(router: Router, tls: &TlsConfig, limits: ConnLimits) -> Running {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let shutdown = CancellationToken::new();
@@ -166,6 +172,7 @@ async fn start_tls(router: Router, tls: &TlsConfig) -> Running {
         config,
         router,
         shutdown.clone(),
+        limits,
     ));
     Running {
         addr,
@@ -350,7 +357,7 @@ async fn connect_info_present() {
         "/peer",
         get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
     );
-    let server = start_tls(router, &tls).await;
+    let server = start_tls(router, &tls, default_limits()).await;
     let tcp = TcpStream::connect(server.addr).await.unwrap();
     let local = tcp.local_addr().unwrap();
     let stream = tls_over(tcp, default_client(&files)).await;
@@ -438,7 +445,7 @@ async fn graceful_shutdown_with_tls() {
         addr,
         shutdown,
         mut task,
-    } = start_tls(router, &tls).await;
+    } = start_tls(router, &tls, default_limits()).await;
 
     let stream = tls_connect(addr, default_client(&files)).await;
     let request = tokio::spawn(get_over(stream, "/slow"));
@@ -471,6 +478,234 @@ async fn graceful_shutdown_with_tls() {
         TcpStream::connect(addr).await.is_err(),
         "the port no longer accepts"
     );
+}
+
+/// With `max_connections` 2 and two connections open, a third client is
+/// not served (its handshake does not finish); once one of the two ends,
+/// the third is served.
+#[tokio::test]
+async fn connection_cap_holds_extra_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let router = Router::new().route("/healthz", get(|| async { "ok" }));
+    let limits = ConnLimits {
+        max_connections: 2,
+        idle_timeout: Duration::from_secs(60),
+    };
+    let server = start_tls(router, &tls, limits).await;
+    let first = tls_connect(server.addr, default_client(&files)).await;
+    let second = tls_connect(server.addr, default_client(&files)).await;
+
+    // Refusal: the third handshake does not finish while two are open.
+    let tcp = TcpStream::connect(server.addr).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let third = TlsConnector::from(default_client(&files)).connect(name, tcp);
+    tokio::pin!(third);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), third.as_mut())
+            .await
+            .is_err(),
+        "a third connection was served over the limit of 2"
+    );
+
+    // Control: once one connection ends, the waiting client is served.
+    drop(first);
+    let stream = tokio::time::timeout(WAIT, third)
+        .await
+        .expect("the third handshake finishes once a connection ends")
+        .expect("the third handshake succeeds");
+    let (status, _, body) = get_over(stream, "/healthz").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "ok"));
+    drop(second);
+    server.stop().await;
+}
+
+/// The idle timeout of the idle-connection test.
+const IDLE: Duration = Duration::from_secs(1);
+
+/// An HTTP/2 connection to `addr` over TLS: its sender and the task that
+/// drives it, which ends when the connection does.
+async fn h2_connect(
+    addr: SocketAddr,
+    files: &DevCertFiles,
+) -> (
+    hyper::client::conn::http2::SendRequest<Body>,
+    JoinHandle<hyper::Result<()>>,
+) {
+    let config = client(
+        &files.ca_cert,
+        &[&rustls::version::TLS13, &rustls::version::TLS12],
+        &[b"h2"],
+    );
+    let stream = tls_connect(addr, config).await;
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    let (sender, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    (sender, tokio::spawn(conn))
+}
+
+/// `GET path` over an HTTP/2 connection: the status and the body.
+async fn h2_get(
+    sender: &mut hyper::client::conn::http2::SendRequest<Body>,
+    path: &str,
+) -> (StatusCode, String) {
+    let req = Request::get(format!("https://localhost{path}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = tokio::time::timeout(WAIT, sender.send_request(req))
+        .await
+        .expect("an answer in time")
+        .unwrap();
+    let status = res.status();
+    let body = to_bytes(Body::new(res.into_body()), 1 << 20).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// A connection with no request in flight for `idle_timeout` is closed,
+/// over HTTP/2 and HTTP/1.1, while a request that takes longer than the
+/// timeout is not cut and its connection stays usable.
+#[tokio::test]
+async fn idle_connection_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let (started_tx, mut started) = mpsc::channel::<()>(1);
+    let release = Arc::new(Notify::new());
+    let handler_release = release.clone();
+    let router = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .route(
+            "/wait",
+            get(move || {
+                let started_tx = started_tx.clone();
+                let release = handler_release.clone();
+                async move {
+                    started_tx.send(()).await.unwrap();
+                    release.notified().await;
+                    "done"
+                }
+            }),
+        );
+    let limits = ConnLimits {
+        max_connections: 16,
+        idle_timeout: IDLE,
+    };
+    let server = start_tls(router, &tls, limits).await;
+
+    // HTTP/2: after one answer, the server closes the idle connection, and
+    // not before the idle timeout.
+    let (mut sender, conn) = h2_connect(server.addr, &files).await;
+    let sent = Instant::now();
+    assert_eq!(
+        h2_get(&mut sender, "/healthz").await,
+        (StatusCode::OK, "ok".to_owned())
+    );
+    // Only that the connection ended matters, not how the client saw it end.
+    let _ = tokio::time::timeout(WAIT, conn)
+        .await
+        .expect("the server closes the idle HTTP/2 connection")
+        .expect("the client connection task does not panic");
+    assert!(
+        sent.elapsed() >= IDLE,
+        "closed after {:?}, before the idle timeout",
+        sent.elapsed()
+    );
+    drop(sender);
+
+    // HTTP/1.1 keep-alive: closed well before the 10 s header-read timeout,
+    // so by the idle timeout.
+    let stream = tls_connect(server.addr, default_client(&files)).await;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let conn = tokio::spawn(conn);
+    let sent = Instant::now();
+    let req = Request::get("/healthz")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    let res = tokio::time::timeout(WAIT, sender.send_request(req))
+        .await
+        .expect("an answer in time")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = to_bytes(Body::new(res.into_body()), 1 << 20).await.unwrap();
+    assert_eq!(&body[..], b"ok");
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn)
+        .await
+        .expect("the server closes the idle HTTP/1.1 connection in under 5 s")
+        .expect("the client connection task does not panic");
+    assert!(
+        sent.elapsed() >= IDLE,
+        "closed after {:?}, before the idle timeout",
+        sent.elapsed()
+    );
+    drop(sender);
+
+    // Control: a request in flight for 3 times the idle timeout is not cut,
+    // and the connection takes another request right after it.
+    let (mut sender, conn) = h2_connect(server.addr, &files).await;
+    let mut slow_sender = sender.clone();
+    let slow = tokio::spawn(async move { h2_get(&mut slow_sender, "/wait").await });
+    tokio::time::timeout(WAIT, started.recv())
+        .await
+        .expect("the handler starts in time")
+        .unwrap();
+    tokio::time::sleep(IDLE * 3).await;
+    assert!(
+        !conn.is_finished(),
+        "the connection was closed with a request in flight"
+    );
+    release.notify_one();
+    let answered = tokio::time::timeout(WAIT, slow)
+        .await
+        .expect("the slow request completes in time")
+        .unwrap();
+    assert_eq!(answered, (StatusCode::OK, "done".to_owned()));
+    assert_eq!(
+        h2_get(&mut sender, "/healthz").await,
+        (StatusCode::OK, "ok".to_owned())
+    );
+    drop(sender);
+
+    server.stop().await;
+}
+
+/// A client that sends half a request head and then stalls is closed by
+/// the idle timeout: not before it, and well before the 10 s header-read
+/// timeout.
+#[tokio::test]
+async fn stalled_request_head_is_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let router = Router::new().route("/healthz", get(|| async { "ok" }));
+    let limits = ConnLimits {
+        max_connections: 16,
+        idle_timeout: IDLE,
+    };
+    let server = start_tls(router, &tls, limits).await;
+    let mut stream = tls_connect(server.addr, default_client(&files)).await;
+    let sent = Instant::now();
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: local")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut seen))
+        .await
+        .expect("the server closes the stalled connection in under 5 s");
+    assert!(
+        sent.elapsed() >= IDLE,
+        "closed after {:?}, before the idle timeout",
+        sent.elapsed()
+    );
+    assert!(
+        !String::from_utf8_lossy(&seen).contains("200 OK"),
+        "the half request was not served"
+    );
+    server.stop().await;
 }
 
 /// Garbage instead of a handshake, or a client that refuses the
@@ -594,7 +829,7 @@ async fn dev_ca_signs_only_its_names() {
         let names: Vec<String> = ca_names.iter().map(|n| (*n).to_owned()).collect();
         let files = write_dev_certs(&dir.path().join("certs"), &names, false).unwrap();
         let tls = leaf_from_dev_ca(&files, name);
-        let server = start_tls(router.clone(), &tls).await;
+        let server = start_tls(router.clone(), &tls, default_limits()).await;
         let tcp = TcpStream::connect(server.addr).await.unwrap();
         let server_name = ServerName::try_from(name.to_owned()).unwrap();
         let result = tokio::time::timeout(
