@@ -6,11 +6,14 @@
 //! The order of the checks matters. First the assertion's form and header
 //! and its `iss`; then the integration key named by `iss` and its RSA keys,
 //! read in one transaction that ends before any RSA work (`Store::begin`
-//! is `BEGIN IMMEDIATE` on SQLite); then the signature. Only after the
-//! signature verified is any other claim read, the user looked up, the
-//! scopes checked and logged, and the consent read. Every refusal up to and
-//! including the signature is the same `invalid_grant`, so an answer tells
-//! nothing about which users exist.
+//! is `BEGIN IMMEDIATE` on SQLite); then the signature; then the rate
+//! limits of the key and its account (spec §8.3), over which the answer is
+//! `429`. An assertion whose signature fails is limited by the client
+//! address only, so that nobody can drain a key's buckets with its public
+//! `iss`. Only after the signature verified is any other claim read, the
+//! user looked up, the scopes checked and logged, and the consent read.
+//! Every refusal up to and including the signature is the same
+//! `invalid_grant`, so an answer tells nothing about which users exist.
 //!
 //! No error, log line or `Debug` text holds the assertion, a claim's value,
 //! a token or key bytes: no type here that holds one derives `Debug`, and
@@ -35,10 +38,10 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::error::OAuthError;
-use crate::random;
 use crate::scopes::{check_requested, scope_string};
 use crate::state::OAuthState;
 use crate::token::{self, AccessClaims};
+use crate::{limits, random};
 
 /// The `grant_type` of this grant (RFC 7523 §2.1).
 pub const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -89,6 +92,10 @@ pub(crate) async fn grant(state: &OAuthState, assertion: &str) -> Result<Respons
     if !parsed.verifies_with(&rsa_keys) {
         return Err(OAuthError::InvalidGrant);
     }
+    // The rate limits of the key and its account (spec §8.3), only once the
+    // assertion is the key's own: `iss` is public, and a forged assertion
+    // must not drain them.
+    limits::check_token_key(state, &key)?;
 
     // From here the assertion is the integration key's own.
     let claims = parsed.claims()?;

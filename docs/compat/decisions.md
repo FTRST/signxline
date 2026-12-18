@@ -354,11 +354,50 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   and `/platform/auth/reference/user-info` mention hourly limits on
   `/oauth/userinfo` per user and per integration key, without numbers on
   those pages; sub-project 1 does not adopt them. Spec §8.3.
-- **Decision:** Token buckets live in each process: sign-in by user and by
+- **Decision:** Token buckets live in each process: sign-in by email address and by
   client address, TOTP by user, the token address by integration key, by
   its account and by client address. The client address is the
-  connection's peer. Over the limit is `429` with `Retry-After` on the
-  token address and a "try again later" page on the sign-in pages.
+  connection's peer; an IPv6 peer counts by its /64 prefix, the block one
+  client usually holds. The token address takes from the integration
+  key's and its account's buckets only once the client is authenticated
+  (its secret matched, or its assertion's signature verified), since a
+  client ID is public: failed attempts count against the client address
+  only. A public key has no secret and its client ID is public, so naming
+  it only checks that its own bucket is not empty; the bucket is charged
+  once its grant has succeeded (a code redeemed, a refresh token rotated),
+  and its account's not by these grants. A JWT bearer grant, which proves
+  the key by its signature, charges both like any authenticated client.
+  Grants served together past an empty bucket are all counted. Charged
+  when named, its bucket could be drained by anyone who knows the ID,
+  shutting its real users out (review
+  of PR 50, 2026-12-17); failed grants of a public key count against the
+  client address only.
+  Sign-in counts by email address for a browser without a valid device
+  cookie for that address, and there every attempt counts, whether a
+  user has the address or not, so that a `429` tells nothing of who
+  exists. A completed
+  sign-in (the password, and TOTP where the user has it) sets a device
+  cookie (30 days, an HMAC that binds it to the stored address byte for
+  byte, since a store may keep apart addresses that differ only in case);
+  a browser that sends one for the address it signs in with counts in a
+  bucket of its own for that cookie instead. Counted by address alone,
+  anyone who knows an address could keep its bucket empty and lock its
+  user out with no end (review of PR 50, 2026-12-17). Charging only
+  failed attempts would not prevent that, and never refusing a correct
+  password would let guessing go on past the limit: a device cookie
+  keeps the limit for everyone without one and spares the user's own
+  browsers (OWASP, "Slow down online guessing attacks with device
+  cookies"). A new browser, or one whose cookie is for another address,
+  is still limited by the address's bucket. What is left: the cookie is
+  not stored, so a password change or a disabled user does not void it,
+  and logout leaves it; each cookie held gives `login_per_minute`
+  guesses a minute of its own. Getting one needs a completed sign-in at
+  that address; only a new master key voids them all.
+  Over the limit is `429` with `Retry-After` on the
+  token address and a "try again later" page on the sign-in pages. The
+  token address's body is the usual OAuth error with
+  `temporarily_unavailable`, the nearest registered code (RFC 6749
+  §4.1.2.1); RFC 6749 names none for its token endpoint.
 - **Rationale:** No shared store is needed in sub-project 1. Several API
   processes multiply the limit by their number, which the operations guide
   says.

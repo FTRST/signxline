@@ -36,6 +36,38 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     pub metrics_listen: SocketAddr,
     pub mode: Mode,
+    /// TLS on `listen` (spec §8.1). Needed in `prod` mode; without it,
+    /// `dev` mode serves plain HTTP on a loopback address only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsConfig>,
+    /// The most TLS connections served at once, handshakes included.
+    /// Further clients wait in the listen queue until one ends. Keep it well
+    /// below the process's open-file limit (`ulimit -n`). Used on the TLS
+    /// listener only; `serve` refuses 0.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+    /// Seconds a TLS connection may stay open with no request in flight
+    /// before it is closed, for HTTP/2 and HTTP/1 alike. Used on the TLS
+    /// listener only; `serve` refuses 0.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_max_connections() -> u32 {
+    512
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    60
+}
+
+/// The PEM files `serve` reads at start-up: the certificate chain (the
+/// server's certificate first) and its private key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +137,9 @@ impl Default for Config {
                 listen: ([127, 0, 0, 1], 8080).into(),
                 metrics_listen: ([127, 0, 0, 1], 9090).into(),
                 mode: Mode::Prod,
+                tls: None,
+                max_connections: default_max_connections(),
+                idle_timeout_secs: default_idle_timeout_secs(),
             },
             store: StoreConfig {
                 url: "sqlite://signxline.db?mode=rwc".to_owned(),
@@ -169,26 +204,49 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 
 /// What `serve` with role `api` or `all` needs beyond what every command
 /// needs (spec §6): both host lists, each name once per list and a bare
-/// host name; and, until TLS serving exists (Task 14), `dev` mode on a
-/// loopback address. One name may be in both lists.
+/// host name; `server.max_connections` and `server.idle_timeout_secs` above
+/// 0 (checked with or without TLS, though only the TLS listener uses them);
+/// and `server.tls`, which only `dev` mode on a loopback address may leave
+/// out. One name may be in both lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
+    if config.server.max_connections == 0 {
+        return Err(ConfigError::Invalid(
+            "server.max_connections is 0; it needs at least 1 so that a client can connect".into(),
+        ));
+    }
+    if config.server.idle_timeout_secs == 0 {
+        return Err(ConfigError::Invalid(
+            "server.idle_timeout_secs is 0; it needs at least 1 so that a connection can \
+             carry a request"
+                .into(),
+        ));
+    }
+    if config.server.tls.is_some() {
+        return Ok(());
+    }
     match config.server.mode {
         Mode::Prod => Err(ConfigError::Invalid(
-            "server.mode is prod, but TLS serving comes with Plan 1.2 part 4; until then \
-             serve with role api or all runs only with server.mode dev on a loopback address"
+            "server.mode is prod and server.tls is not set; set server.tls.cert_file and \
+             server.tls.key_file: plain HTTP is only for server.mode dev on a loopback address"
                 .into(),
         )),
         Mode::Dev if !config.server.listen.ip().is_loopback() => {
             Err(ConfigError::Invalid(format!(
                 "server.listen is {}, but plain HTTP in dev mode needs a loopback address \
-                 (such as 127.0.0.1 or [::1])",
+                 (such as 127.0.0.1 or [::1]); set server.tls to serve elsewhere",
                 config.server.listen
             )))
         }
         Mode::Dev => Ok(()),
     }
+}
+
+/// Whether the API serves plain HTTP: `dev` mode without `server.tls`
+/// (which [`check_serve_config`] allows on a loopback address only).
+pub fn dev_http(config: &Config) -> bool {
+    config.server.mode == Mode::Dev && config.server.tls.is_none()
 }
 
 /// `hosts` is not empty and holds each name once (without case), each a

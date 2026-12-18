@@ -5,9 +5,11 @@ pub mod admin;
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod devcerts;
 pub mod seed;
 pub mod server;
 pub mod telemetry;
+pub mod tls;
 pub mod worker;
 
 pub use bootstrap::{App, Boot, BootError, bootstrap};

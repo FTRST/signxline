@@ -370,6 +370,20 @@ shutdown. The metrics listener stays plain and should stay on
 loopback, as in Plan 1.1. A certificate that cannot be read stops
 startup.
 
+The accept loop serves at most `server.max_connections` connections at
+once (default 512), handshakes included; further clients wait in the
+listen queue. It closes a connection that has had no request in flight
+for `server.idle_timeout_secs` (default 60). HTTP/2 has no header timeout,
+and a peer that answers keep-alive pings could otherwise hold a file
+descriptor forever; enough such peers would use up the process's open
+files, and then no client could connect (PR 50 review). `serve` refuses 0
+for either setting. The cap protects the process's open files, not
+availability: the limit is for all clients together, and a request in
+flight has no time limit, so one client that opens many requests and
+never finishes them (a body that never comes, a response it never reads)
+can still hold every connection. A proxy with per-client limits in front
+of the listener covers that until signxline has request timeouts.
+
 ### 8.2 `signxline dev certs`
 
 Writes a throwaway CA and a leaf certificate for the given names (default
@@ -389,7 +403,15 @@ their CA exist only inside the test containers (D-0001).
 In-process token buckets keyed by account, user and IP as design §5.4
 says, where each is known: login by user and by IP; TOTP by user (with
 the 5-failure session limit of §7.3); token by integration key, by the
-key's account and by IP. The IP is the connection's peer address; a
+key's account and by IP. The key's and the account's buckets are charged
+only once the client has authenticated; a public key, which has no secret
+and a public client ID, only has its own bucket checked when it is named,
+and charged once its grant has succeeded (D-0128). Login counts by user
+for a browser without a valid device cookie for that email; a completed
+sign-in sets one, bound to that email, and a browser that sends it counts
+in a bucket of its own, so that nobody without it can lock out a browser
+that signed in there within 30 days. A new browser is still limited by
+the user's bucket (D-0128). The IP is the connection's peer address; a
 trusted-proxy setting for `X-Forwarded-For` is left to the plan that
 adds a reverse-proxy guide. Over the limit is `429` on the token endpoint and a plain
 "try again later" page on the login pages, with `Retry-After`. Buckets are

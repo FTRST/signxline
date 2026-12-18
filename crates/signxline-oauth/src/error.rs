@@ -7,6 +7,8 @@ use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use crate::limits::RetryAfter;
+
 /// An RFC 6749 §5.2 error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OAuthError {
@@ -19,7 +21,17 @@ pub enum OAuthError {
     /// The user's consent for the integration key does not cover what the
     /// grant needs (spec §7.2, D-0008): `400 consent_required`.
     ConsentRequired,
+    /// Over a rate limit (spec §8.3, D-0128): `429` with `Retry-After`, and
+    /// `temporarily_unavailable`, the nearest registered code (RFC 6749
+    /// §4.1.2.1).
+    TooManyRequests(RetryAfter),
     ServerError,
+}
+
+impl From<RetryAfter> for OAuthError {
+    fn from(wait: RetryAfter) -> Self {
+        OAuthError::TooManyRequests(wait)
+    }
 }
 
 impl OAuthError {
@@ -33,6 +45,7 @@ impl OAuthError {
             OAuthError::UnsupportedGrantType => "unsupported_grant_type",
             OAuthError::InvalidScope => "invalid_scope",
             OAuthError::ConsentRequired => "consent_required",
+            OAuthError::TooManyRequests(_) => "temporarily_unavailable",
             OAuthError::ServerError => "server_error",
         }
     }
@@ -53,15 +66,18 @@ impl OAuthError {
             OAuthError::ConsentRequired => {
                 "The user has not consented to the scopes this grant needs."
             }
+            OAuthError::TooManyRequests(_) => "Too many requests. Try again later.",
             OAuthError::ServerError => "The server could not complete the request.",
         }
     }
 
-    /// `401` for `invalid_client`, `500` for `server_error`, else `400`
-    /// (`consent_required` included, design §5.2).
+    /// `401` for `invalid_client`, `429` over a rate limit, `500` for
+    /// `server_error`, else `400` (`consent_required` included, design
+    /// §5.2).
     pub fn status(self) -> StatusCode {
         match self {
             OAuthError::InvalidClient => StatusCode::UNAUTHORIZED,
+            OAuthError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             OAuthError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
         }
@@ -88,6 +104,10 @@ impl IntoResponse for OAuthError {
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(r#"Basic realm="signxline""#),
             );
+        }
+        if let OAuthError::TooManyRequests(RetryAfter(secs)) = self {
+            res.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
         }
         res
     }

@@ -1,0 +1,8 @@
+# signxline SDK smoke kit, Python runner image. Installs only the SDK
+# (docusign-esign 5.4.0, MIT) at build time; the client program is mounted
+# at run time. Build context: spikes/sdk-smoke.
+FROM docker.io/library/python:3.12
+RUN command -v curl >/dev/null || (apt-get update -qq && apt-get install -y -qq curl >/dev/null)
+RUN mkdir -p /deps \
+ && pip install --no-cache-dir -q docusign-esign==5.4.0 \
+ && pip show docusign-esign | sed -n 's/^Version: /docusign-esign /p' > /deps/SDK_VERSION

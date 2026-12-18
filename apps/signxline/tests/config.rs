@@ -4,7 +4,9 @@
 #![allow(clippy::result_large_err)]
 
 use figment::Jail;
-use signxline::config::{Config, HostsConfig, Mode, check_serve_config, load_config};
+use signxline::config::{
+    Config, HostsConfig, Mode, TlsConfig, check_serve_config, dev_http, load_config,
+};
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
@@ -34,6 +36,8 @@ fn defaults_without_a_file() {
         assert_eq!(cfg.store.url, "sqlite://signxline.db?mode=rwc");
         assert_eq!(cfg.log.level, "info");
         assert!(matches!(cfg.server.mode, signxline::config::Mode::Prod));
+        assert_eq!(cfg.server.max_connections, 512);
+        assert_eq!(cfg.server.idle_timeout_secs, 60);
         Ok(())
     });
 }
@@ -202,20 +206,41 @@ fn host_in_both_lists_accepted() {
     check_serve_config(&c).unwrap();
 }
 
-#[test]
-fn serve_refuses_prod_until_tls() {
-    let mut c = serving();
-    c.server.mode = Mode::Prod;
-    let err = refused(&c);
-    assert!(
-        err.contains("TLS serving comes with Plan 1.2 part 4"),
-        "{err}"
-    );
-    assert!(err.contains("server.mode"), "{err}");
+/// A `server.tls` setting; `check_serve_config` does not read the files.
+fn tls() -> Option<TlsConfig> {
+    Some(TlsConfig {
+        cert_file: "/nonexistent/tls.crt".into(),
+        key_file: "/nonexistent/tls.key".into(),
+    })
 }
 
 #[test]
-fn serve_refuses_dev_off_loopback() {
+fn serve_refuses_plain_http_in_prod() {
+    let mut c = serving();
+    c.server.mode = Mode::Prod;
+    let err = refused(&c);
+    assert!(err.contains("server.tls"), "{err}");
+    assert!(err.contains("server.mode"), "{err}");
+    assert!(err.contains("plain HTTP"), "{err}");
+    // Not even on a loopback address.
+    for listen in ["127.0.0.1:8080", "[::1]:8080", "0.0.0.0:8080"] {
+        c.server.listen = listen.parse().unwrap();
+        assert!(refused(&c).contains("server.tls"), "{listen}");
+    }
+
+    // With `server.tls`, prod is accepted on any address.
+    c.server.tls = tls();
+    for listen in ["127.0.0.1:8443", "0.0.0.0:8443", "[::]:8443"] {
+        c.server.listen = listen.parse().unwrap();
+        check_serve_config(&c).unwrap();
+    }
+    // The host checks still come first.
+    c.hosts.oauth.clear();
+    assert!(refused(&c).contains("hosts.oauth"));
+}
+
+#[test]
+fn serve_refuses_dev_http_off_loopback() {
     let mut c = serving();
     c.server.listen = "0.0.0.0:8080".parse().unwrap();
     let err = refused(&c);
@@ -228,6 +253,101 @@ fn serve_refuses_dev_off_loopback() {
         c.server.listen = good.parse().unwrap();
         check_serve_config(&c).unwrap();
     }
+
+    // With `server.tls`, dev mode may listen off loopback.
+    c.server.tls = tls();
+    for listen in ["0.0.0.0:8443", "[::]:8443", "127.0.0.1:8443"] {
+        c.server.listen = listen.parse().unwrap();
+        check_serve_config(&c).unwrap();
+    }
+}
+
+#[test]
+fn serve_refuses_zero_connection_limits() {
+    // Control: the defaults are accepted, with and without TLS.
+    let mut c = serving();
+    check_serve_config(&c).unwrap();
+    c.server.tls = tls();
+    check_serve_config(&c).unwrap();
+
+    for with_tls in [false, true] {
+        let mut c = serving();
+        if with_tls {
+            c.server.tls = tls();
+        }
+        c.server.max_connections = 0;
+        let err = refused(&c);
+        assert!(err.contains("server.max_connections"), "{err}");
+        assert!(!err.contains("server.idle_timeout_secs"), "{err}");
+
+        let mut c = serving();
+        if with_tls {
+            c.server.tls = tls();
+        }
+        c.server.idle_timeout_secs = 0;
+        let err = refused(&c);
+        assert!(err.contains("server.idle_timeout_secs"), "{err}");
+        assert!(!err.contains("server.max_connections"), "{err}");
+    }
+
+    // 1 is enough for each.
+    let mut c = serving();
+    c.server.max_connections = 1;
+    c.server.idle_timeout_secs = 1;
+    check_serve_config(&c).unwrap();
+}
+
+#[test]
+fn connection_limits_load() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "server:\n  max_connections: 64\n  idle_timeout_secs: 15\n",
+        )?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.server.max_connections, 64);
+        assert_eq!(cfg.server.idle_timeout_secs, 15);
+        Ok(())
+    });
+}
+
+#[test]
+fn dev_http_only_in_dev_without_tls() {
+    let mut c = serving();
+    assert!(dev_http(&c));
+    c.server.tls = tls();
+    assert!(!dev_http(&c));
+    c.server.mode = Mode::Prod;
+    assert!(!dev_http(&c));
+    c.server.tls = None;
+    assert!(!dev_http(&c));
+}
+
+#[test]
+fn tls_settings_load() {
+    Jail::expect_with(|jail| {
+        jail.create_file(
+            "c.yaml",
+            "server:\n  tls:\n    cert_file: /etc/x/tls.crt\n    key_file: /etc/x/tls.key\n",
+        )?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(
+            cfg.server.tls,
+            Some(TlsConfig {
+                cert_file: "/etc/x/tls.crt".into(),
+                key_file: "/etc/x/tls.key".into(),
+            })
+        );
+        assert!(load_config(None).unwrap().server.tls.is_none());
+
+        jail.create_file(
+            "bad.yaml",
+            "server:\n  tls:\n    cert_file: a\n    key_file: b\n    certificate: c\n",
+        )?;
+        let err = load_config(Some("bad.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("certificate"), "{err}");
+        Ok(())
+    });
 }
 
 #[test]

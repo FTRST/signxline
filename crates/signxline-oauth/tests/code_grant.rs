@@ -4,10 +4,12 @@
 //! token is made by the test.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -18,8 +20,8 @@ use signxline_core::{
 };
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{
-    AccessClaims, Clock, FixedClock, HostsConfig, LimitsConfig, OAuthError, OAuthState, ScopeLog,
-    TokenKeys, random, router, token,
+    AccessClaims, Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthError, OAuthState,
+    ScopeLog, TokenKeys, random, router, token,
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
@@ -112,12 +114,15 @@ async fn env() -> Env {
         limits: LimitsConfig::default(),
         dev_http: true,
         scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
     });
+    // Every request comes from one client address.
+    let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     Env {
         _dir: dir,
         store,
         clock: fixed,
-        app: router(state.clone()),
+        app: router(state.clone()).layer(MockConnectInfo(peer)),
         state,
         account,
         ring,

@@ -60,8 +60,32 @@ pub enum Command {
         #[command(subcommand)]
         command: ConsentCommand,
     },
+    /// Tools for local development and testing.
+    Dev {
+        #[command(subcommand)]
+        command: DevCommand,
+    },
     /// Prints the version.
     Version,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DevCommand {
+    /// Writes a throwaway CA and a TLS certificate signed by it, for local
+    /// testing only: ca.crt, ca.key, tls.crt and tls.key. Needs no
+    /// configuration.
+    Certs {
+        /// A host name or IP address the certificate is for. Repeat for
+        /// more. Default: localhost and 127.0.0.1.
+        #[arg(long = "name")]
+        name: Vec<String>,
+        /// The folder to write the files into; created when missing.
+        #[arg(long)]
+        out: PathBuf,
+        /// Replaces files that exist already.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -265,6 +289,20 @@ fn run(cli: Cli) -> Result<(), Failure> {
             println!("{}", MasterKey::generate().to_base64());
             return Ok(());
         }
+        // Needs no configuration, store or master key.
+        Command::Dev {
+            command:
+                DevCommand::Certs {
+                    ref name,
+                    ref out,
+                    force,
+                },
+        } => {
+            let files =
+                crate::devcerts::write_dev_certs(out, name, force).map_err(Failure::other)?;
+            print!("{}", crate::devcerts::instructions(&files, name));
+            return Ok(());
+        }
         _ => {}
     }
     let config = load_config(cli.config.as_deref()).map_err(Failure::startup)?;
@@ -291,6 +329,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 // A start-up refusal (exit 2); `serve` checks it again.
                 if role != ServeRole::Worker {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
+                    if let Some(tls) = &app.config.server.tls {
+                        crate::tls::server_config(tls).map_err(Failure::startup)?;
+                    }
                 }
                 crate::telemetry::init_tracing(&app.config.log);
                 let mut handlers: std::collections::HashMap<
@@ -393,6 +434,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             Command::Version
+            | Command::Dev { .. }
             | Command::Keys {
                 command: KeysCommand::GenerateMaster,
             } => Ok(()),

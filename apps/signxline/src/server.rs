@@ -2,6 +2,7 @@
 //! routes. Later plans `.merge()` their routes into [`router`].
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,13 +12,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use signxline_oauth::{Clock, OAuthState, ScopeLog, SystemClock, TokenKeys};
+use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use crate::config::{Mode, check_serve_config};
+use crate::config::{check_serve_config, dev_http};
 use crate::worker::{JobHandler, WorkerPool};
 use crate::{App, ServeRole, telemetry};
 
@@ -38,7 +39,7 @@ pub fn router(app: Arc<App>) -> Router {
 }
 
 /// The OAuth routes' state, from the app: the system clock, and plain HTTP
-/// in `dev` mode (TLS serving comes with Task 14).
+/// in `dev` mode without `server.tls` ([`dev_http`]).
 pub fn oauth_state(app: &App) -> OAuthState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     OAuthState {
@@ -48,8 +49,9 @@ pub fn oauth_state(app: &App) -> OAuthState {
         clock,
         hosts: app.config.hosts.clone(),
         limits: app.config.limits,
-        dev_http: app.config.server.mode == Mode::Dev,
+        dev_http: dev_http(&app.config),
         scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
     }
 }
 
@@ -126,16 +128,61 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
 /// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
 /// role `api` or `all` it first refuses a configuration that
-/// [`check_serve_config`] refuses, before it creates or binds anything.
+/// [`check_serve_config`] refuses, and a `server.tls` certificate or key
+/// that cannot be read, before it creates or binds anything. The API is
+/// served over TLS when `server.tls` is set, else as plain HTTP.
 pub async fn serve(
     app: Arc<App>,
     role: ServeRole,
     handlers: HashMap<&'static str, Arc<dyn JobHandler>>,
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
+    run(app, role, handlers, shutdown, None).await
+}
+
+/// [`serve`] on listeners the caller has bound already, in place of
+/// `server.listen` and `server.metrics_listen`; tests use it to learn the
+/// ports. Every check of [`serve`] runs as there.
+pub async fn serve_with_listeners(
+    app: Arc<App>,
+    role: ServeRole,
+    handlers: HashMap<&'static str, Arc<dyn JobHandler>>,
+    shutdown: CancellationToken,
+    api: TcpListener,
+    metrics: TcpListener,
+) -> anyhow::Result<()> {
+    run(app, role, handlers, shutdown, Some((api, metrics))).await
+}
+
+async fn run(
+    app: Arc<App>,
+    role: ServeRole,
+    handlers: HashMap<&'static str, Arc<dyn JobHandler>>,
+    shutdown: CancellationToken,
+    listeners: Option<(TcpListener, TcpListener)>,
+) -> anyhow::Result<()> {
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
+        // A certificate or key that cannot be read stops start-up here,
+        // with nothing made or bound yet (spec §8.1).
+        let tls = match &app.config.server.tls {
+            Some(tls) => Some(crate::tls::server_config(tls)?),
+            None => None,
+        };
+        // Plain HTTP only on loopback, also on a listener the caller bound
+        // ([`serve_with_listeners`]), which `check_serve_config` does not see.
+        if tls.is_none()
+            && let Some((api, _)) = &listeners
+        {
+            let addr = api.local_addr()?;
+            if !addr.ip().is_loopback() {
+                anyhow::bail!(
+                    "the API listener is on {addr}, but plain HTTP needs a loopback address; \
+                     set server.tls to serve elsewhere"
+                );
+            }
+        }
         // The first token signing key, before the API listens (spec §7.6).
         // API processes starting at once leave one key between them.
         signxline_oauth::TokenKeys::ensure_first(
@@ -144,17 +191,38 @@ pub async fn serve(
             &signxline_oauth::SystemClock,
         )
         .await?;
-        let api = TcpListener::bind(app.config.server.listen).await?;
-        let metrics = TcpListener::bind(app.config.server.metrics_listen).await?;
-        tracing::info!(listen = %api.local_addr()?, metrics = %metrics.local_addr()?, "serving");
+        let (api, metrics) = match listeners {
+            Some(given) => given,
+            None => (
+                TcpListener::bind(app.config.server.listen).await?,
+                TcpListener::bind(app.config.server.metrics_listen).await?,
+            ),
+        };
+        tracing::info!(
+            listen = %api.local_addr()?,
+            metrics = %metrics.local_addr()?,
+            tls = tls.is_some(),
+            "serving"
+        );
         let stop = shutdown.clone();
         let api_router = router(app.clone());
-        tasks.spawn(async move {
-            axum::serve(api, api_router)
-                .with_graceful_shutdown(stop.cancelled_owned())
-                .await?;
-            Ok(())
-        });
+        match tls {
+            Some(tls) => {
+                let limits = crate::tls::ConnLimits::from_config(&app.config.server);
+                tasks.spawn(crate::tls::serve_tls(api, tls, api_router, stop, limits));
+            }
+            None => {
+                tasks.spawn(async move {
+                    axum::serve(
+                        api,
+                        api_router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await?;
+                    Ok(())
+                });
+            }
+        }
         let stop = shutdown.clone();
         tasks.spawn(async move {
             axum::serve(metrics, metrics_router())

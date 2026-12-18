@@ -6,8 +6,8 @@
 //! authorization endpoint with its pending requests, login cookies, CSRF
 //! tokens, password login, TOTP step, consent, authorization codes and
 //! pages, and the token endpoint's client authentication with the
-//! authorization code and refresh grants, logout, and the clean-up of
-//! expired rows. It depends on `signxline-core` and `signxline-store`, never
+//! authorization code and refresh grants, logout, the clean-up of expired
+//! rows, and the rate limits. It depends on `signxline-core` and `signxline-store`, never
 //! on `apps/signxline` or `signxline-pdf`.
 
 mod authorize;
@@ -22,6 +22,7 @@ mod csrf;
 pub mod error;
 pub mod host;
 pub mod jwt_grant;
+pub mod limits;
 mod login;
 mod logout;
 mod pages;
@@ -41,6 +42,7 @@ mod userinfo;
 pub use bearer::{AccountGuard, AuthError, Principal};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use error::OAuthError;
+pub use limits::{Limiter, RetryAfter};
 pub use login::{MAX_EMAIL_LEN, MAX_PASSWORD_LEN};
 pub use password::PasswordError;
 pub use routes::router;

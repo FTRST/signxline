@@ -38,6 +38,7 @@ use time::{Duration, OffsetDateTime};
 
 use crate::client_auth::{self, Client};
 use crate::error::OAuthError;
+use crate::limits;
 use crate::random;
 use crate::routes::{optional, single};
 use crate::scopes::scope_string;
@@ -64,7 +65,7 @@ pub(crate) async fn grant(
     headers: &HeaderMap,
     params: &[(String, String)],
 ) -> Result<Response, OAuthError> {
-    let client = client_auth::authenticate(&*state.store, headers, params).await?;
+    let client = client_auth::authenticate(state, headers, params).await?;
     let code = single(params, "code").ok_or(OAuthError::InvalidRequest)?;
     let redirect_uri = single(params, "redirect_uri").ok_or(OAuthError::InvalidRequest)?;
     let verifier = optional(params, "code_verifier")?;
@@ -94,6 +95,11 @@ pub(crate) async fn grant(
     let issued = redeem(&*state.store, &exchange, &minter)
         .await
         .map_err(|e| server_error("store", &e))??;
+    if client.public {
+        // Only a grant that succeeded takes from a public key's bucket
+        // (`client_auth::authenticate`, step 6).
+        limits::charge_public_key(state, &client.key);
+    }
     Ok(respond(&issued, &refresh))
 }
 

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, UserId};
 use signxline_oauth::token;
 use signxline_oauth::{
-    AccessClaims, AccountGuard, AuthError, Clock, FixedClock, HostsConfig, LimitsConfig,
+    AccessClaims, AccountGuard, AuthError, Clock, FixedClock, HostsConfig, Limiter, LimitsConfig,
     OAuthState, Principal, ScopeLog, TokenKeys, router,
 };
 use signxline_store::sqlite::SqliteStore;
@@ -79,6 +79,7 @@ async fn env_with_hosts(hosts: HostsConfig) -> Env {
         limits: LimitsConfig::default(),
         dev_http: true,
         scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
     };
     Env {
         _dir: dir,
