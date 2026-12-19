@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "apps/signxline"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "apps/signxline"]
 exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -16,6 +16,7 @@ publish = false
 signxline-core = { path = "crates/signxline-core" }
 signxline-store = { path = "crates/signxline-store" }
 signxline-oauth = { path = "crates/signxline-oauth" }
+signxline-apitool = { path = "crates/signxline-apitool" }
 
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"

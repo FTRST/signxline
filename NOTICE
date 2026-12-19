@@ -13,7 +13,10 @@ Third-party material
    https://github.com/docusign/OpenAPI-Specifications
    Licensed under the MIT License; see the LICENSE file in that repository.
    The eSignature and Connect schemas are used as the reference for API
-   compatibility.
+   compatibility. api/esignature.yaml is extracted from
+   esignature.rest.swagger-v2.1.json at commit
+   858a3ae59b0edbc8beea4fa3a6d7fe803833dd68 (names and schemas only) and
+   starts with that repository's copyright and licence notice.
 
 2. DocuSign code-examples-* repositories (code-examples-node,
    code-examples-python, code-examples-java, code-examples-csharp)

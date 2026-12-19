@@ -1,0 +1,18 @@
+[package]
+name = "signxline-apitool"
+description = "signxline contract tool: extracts api/esignature.yaml from the pinned spec and checks responses against it (not shipped)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
