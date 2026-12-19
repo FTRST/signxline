@@ -714,7 +714,7 @@ fn void_audit_omits_reason() {
 }
 
 #[test]
-fn move_open_envelope_to_bin_voids_first() {
+fn move_sent_to_bin_voids_first() {
     let s = sent(vec![signer(1, 1), signer(2, 2)]);
     let delivered = step(&s, Action::Delivered { recipient_id: 1 }, 1);
     for state in [&s, &delivered] {
@@ -842,6 +842,71 @@ fn schedule_purge_only_for_drafts() {
     }
     let hidden = step(&completed, Action::Move(Folder::RecycleBin), 3);
     assert_eq!(hidden.status, EnvelopeStatus::Completed);
+}
+
+#[test]
+fn move_draft_to_bin_schedules_purge() {
+    let draft = EnvelopeState::draft(true, vec![signer(1, 1)]);
+    let tr = apply(&draft, &Action::Move(Folder::RecycleBin), t(7)).unwrap();
+    assert_eq!(tr.state.status, EnvelopeStatus::Created);
+    assert_eq!(tr.state.folder, Folder::RecycleBin);
+    assert_eq!(tr.state.deleted_at, Some(t(7)));
+    assert_eq!(tr.effects.len(), 2);
+    match &tr.effects[0] {
+        Effect::Audit { action, details } => {
+            assert_eq!(*action, "move");
+            assert_eq!(details.get("from").map(String::as_str), Some("draft"));
+            assert_eq!(details.get("to").map(String::as_str), Some("recyclebin"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tr.effects[1], Effect::SchedulePurge { deleted_at: t(7) });
+}
+
+#[test]
+fn move_completed_to_bin_only_hides() {
+    let one = sent(vec![signer(1, 1), cc(2, 1)]);
+    let one = step(&one, Action::Delivered { recipient_id: 1 }, 1);
+    let completed = step(&one, Action::Completed { recipient_id: 1 }, 2);
+    let tr = apply(&completed, &Action::Move(Folder::RecycleBin), t(3)).unwrap();
+    let hidden = &tr.state;
+    assert_eq!(hidden.folder, Folder::RecycleBin);
+    assert_eq!(hidden.deleted_at, Some(t(3)));
+    // Nothing else changes.
+    assert_eq!(
+        EnvelopeState {
+            folder: completed.folder,
+            deleted_at: completed.deleted_at,
+            ..hidden.clone()
+        },
+        completed
+    );
+    assert_eq!(audit_actions(&tr.effects), vec!["move"]);
+    assert_eq!(tr.effects.len(), 1);
+    // A completed envelope restored from the bin goes where it is sent.
+    let back = step(hidden, Action::Move(Folder::SentItems), 4);
+    assert_eq!(back, completed);
+}
+
+#[test]
+fn restore_draft_returns_to_draft() {
+    let draft = EnvelopeState::draft(true, vec![signer(1, 1)]);
+    let binned = step(&draft, Action::Move(Folder::RecycleBin), 1);
+    for target in [Folder::SentItems, Folder::Inbox] {
+        let tr = apply(&binned, &Action::Move(target), t(2)).unwrap();
+        assert_eq!(tr.state.folder, Folder::Draft);
+        assert_eq!(tr.state.deleted_at, None);
+        assert_eq!(tr.state.status, EnvelopeStatus::Created);
+        assert_eq!(tr.state, draft);
+        assert_eq!(audit_actions(&tr.effects), vec!["move"]);
+        assert_eq!(tr.effects.len(), 1, "no purge on a restore");
+        match &tr.effects[0] {
+            Effect::Audit { details, .. } => {
+                assert_eq!(details.get("to").map(String::as_str), Some("draft"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[test]
