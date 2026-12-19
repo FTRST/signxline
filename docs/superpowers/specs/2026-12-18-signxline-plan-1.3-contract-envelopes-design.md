@@ -272,9 +272,12 @@ the store turns into jobs in the same transaction, design §3.3).
 - Recipient: `created → sent → delivered → completed | declined`; a
   certified-delivery recipient completes on view; a carbon copy is
   `completed` when the envelope completes.
-- Routing: the lowest `routingOrder` with a recipient not yet complete is
-  current; all its recipients are activated together. A recipient with no
-  `routingOrder` gets 1. `currentRoutingOrder` is reported.
+- Routing: the lowest `routingOrder` with a recipient who can act (a
+  signer or certified delivery) and has not completed is current; all
+  recipients of that order are activated together. A carbon copy cannot
+  act, so it never holds an order open: it is activated (`sent`) once its
+  order is reached and completes with the envelope (D-0133). A recipient
+  with no `routingOrder` gets 1. `currentRoutingOrder` is reported.
 - Actions of this plan: send, void, resend, add, change and remove a
   recipient. Each is checked against design §6.1 "Correction": after the
   send, only recipients still `created` or `sent` may change or go;
@@ -563,7 +566,7 @@ logs and SDK smoke; docs (decisions, matrix, README).
 | D-0130 | An envelope is visible to its sender and the account's admins only, in lists as in reads by ID. |
 | D-0131 | `/restapi` needs the `signature` scope. |
 | D-0132 | `/restapi` answers only on `hosts.rest` hosts. |
-| D-0133 | After the send, unacted recipients may also be removed (a widening of design §6.1), but not the last one who can act. |
+| D-0133 | After the send, unacted recipients may also be removed (a widening of design §6.1), but not the last one who can act; a carbon copy, which cannot act, never holds a routing order open. |
 | D-0134 | Access codes are hashed and returned as `[omitted]`. |
 | D-0135 | Custom fields may change until the envelope is final. |
 | D-0136 | System folder IDs are their names; no user folders; `inbox` holds only restored envelopes. |
