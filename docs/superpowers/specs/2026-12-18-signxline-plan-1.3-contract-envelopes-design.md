@@ -278,6 +278,14 @@ the store turns into jobs in the same transaction, design §3.3).
   act, so it never holds an order open: it is activated (`sent`) once its
   order is reached and completes with the envelope (D-0133). A recipient
   with no `routingOrder` gets 1. `currentRoutingOrder` is reported.
+  Only recipients of the current order or below are `sent`: when an
+  added or changed recipient lowers the current order, every `sent`
+  recipient above it that has not acted goes back to `created` (its sent
+  time cleared) until routing reaches it again; such an add or change is
+  refused (`ENVELOPE_INVALID_STATUS`) while a `delivered` recipient who
+  can act is above the new order. The refusal covers any recipient added
+  or changed to such an order, a carbon copy included, and a change that
+  keeps a recipient's order there (D-0133).
 - Actions of this plan: send, void, resend, add, change and remove a
   recipient. Each is checked against design §6.1 "Correction": after the
   send, only recipients still `created` or `sent` may change or go;
@@ -428,7 +436,8 @@ fail for more than the header.
   `envelope`, so a purged draft's events stay (they hold no document
   bytes, and nothing can read them through the API once the envelope is
   gone). Their details name recipients and documents by ID only, never
-  by name or email; the actor's name and the client address are kept,
+  by name or email, and never carry free text such as a void reason
+  (which stays on the envelope); the actor's name and the client address are kept,
   a retention choice stated in D-0137 and the matrix. Triggers on both drivers refuse `UPDATE` and `DELETE`, and
   `storetest` proves it. Design §9.4 asks PostgreSQL to withhold the
   rights from the application role; signxline runs its migrations with
@@ -566,7 +575,7 @@ logs and SDK smoke; docs (decisions, matrix, README).
 | D-0130 | An envelope is visible to its sender and the account's admins only, in lists as in reads by ID. |
 | D-0131 | `/restapi` needs the `signature` scope. |
 | D-0132 | `/restapi` answers only on `hosts.rest` hosts. |
-| D-0133 | After the send, unacted recipients may also be removed (a widening of design §6.1), but not the last one who can act; a carbon copy, which cannot act, never holds a routing order open. |
+| D-0133 | After the send, unacted recipients may also be removed (a widening of design §6.1), but not the last one who can act; a carbon copy, which cannot act, never holds a routing order open; an add or a change that lowers the current order returns unacted `sent` recipients above it to `created`, and any add or change to an order below a `delivered` recipient who can act is refused, a carbon copy included. |
 | D-0134 | Access codes are hashed and returned as `[omitted]`. |
 | D-0135 | Custom fields may change until the envelope is final. |
 | D-0136 | System folder IDs are their names; no user folders; `inbox` holds only restored envelopes. |

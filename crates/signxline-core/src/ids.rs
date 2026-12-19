@@ -70,3 +70,12 @@ guid_id!(
     /// An integration key (the OAuth `client_id`).
     IntegrationKeyId
 );
+guid_id!(
+    /// An envelope.
+    EnvelopeId
+);
+guid_id!(
+    /// A recipient's `recipientIdGuid` (ours; the caller's `recipientId`
+    /// is a number, see `envelope::caller_id`).
+    RecipientIdGuid
+);
