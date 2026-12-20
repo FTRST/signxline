@@ -2,6 +2,7 @@
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
 mod blobs;
+mod envelopes;
 mod error;
 mod jobs;
 mod migrate;
@@ -19,11 +20,16 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use std::time::Duration;
 
-use signxline_core::{AccountId, BlobId, IntegrationKeyId, JobId, SealedSecret, UserId};
+use signxline_core::{
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, UserId,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub use blobs::{BlobConfig, BlobError, Blobs};
+pub use envelopes::{
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeRow, RecipientRow, Viewer,
+};
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
@@ -368,6 +374,172 @@ pub trait Tx: Send {
     /// unrevoked, unexpired refresh token is kept, so that its reuse is
     /// still detected. Returns how many rows it deleted.
     async fn delete_expired_oauth(&mut self, now: OffsetDateTime) -> Result<u64, StoreError>;
+
+    // ------------------------------------------------------------ envelopes
+    //
+    // Every method here takes the account and filters by it in SQL. Every
+    // read and write of an envelope's children, and of its audit events,
+    // also takes the `Viewer` and checks in the same statement that the
+    // envelope is visible to it (its sender, or an admin of the account): an
+    // envelope of another account or another sender reads as absent and
+    // changes nothing. A row whose account or envelope differs from the
+    // call's is a `Db` error.
+
+    /// Inserts the envelope with `version` 1, whatever the row says.
+    async fn insert_envelope(
+        &mut self,
+        account: AccountId,
+        envelope: &EnvelopeRow,
+    ) -> Result<(), StoreError>;
+    /// The envelope, if it is the account's and visible to `viewer`.
+    async fn get_envelope(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<EnvelopeRow>, StoreError>;
+    /// Writes every mutable column of `envelope` and adds one to `version`,
+    /// in one statement, only if the envelope is visible and its version is
+    /// `expected`. False, and nothing changes, otherwise.
+    async fn update_envelope_if_version(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+    ) -> Result<bool, StoreError>;
+
+    /// The envelope's recipients by routing order, then recipient ID.
+    async fn recipients(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<RecipientRow>, StoreError>;
+    /// False if the envelope is not visible. `Conflict` on a repeated
+    /// recipient ID in the envelope or a repeated GUID anywhere.
+    async fn insert_recipient(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient: &RecipientRow,
+    ) -> Result<bool, StoreError>;
+    /// Updates the recipient with the row's recipient ID; its GUID stays.
+    /// False if there is none or the envelope is not visible.
+    async fn update_recipient(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient: &RecipientRow,
+    ) -> Result<bool, StoreError>;
+    /// False if there is no such recipient or the envelope is not visible.
+    async fn delete_recipient(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+    ) -> Result<bool, StoreError>;
+
+    /// The envelope's documents by order, then document ID.
+    async fn documents(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<DocumentRow>, StoreError>;
+    /// False if the envelope is not visible or the row's blob is not the
+    /// account's. `Conflict` on a repeated document ID, or on a blob that
+    /// already backs a document (a blob backs at most one).
+    async fn insert_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<bool, StoreError>;
+    /// Points the document with the row's ID at the row's blob and metadata,
+    /// deletes the old `blob` row and returns its meta, in this transaction.
+    /// `None`, and nothing changes, if there is no such document, the
+    /// envelope is not visible or the new blob is not the account's.
+    /// `Conflict` if the new blob already backs a document.
+    async fn replace_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<Option<BlobMeta>, StoreError>;
+    /// Deletes the document and its `blob` row and returns the blob's meta,
+    /// in this transaction. `None` if there is no such document or the
+    /// envelope is not visible.
+    async fn delete_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<Option<BlobMeta>, StoreError>;
+
+    /// The envelope's custom fields by field ID.
+    async fn custom_fields(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<CustomFieldRow>, StoreError>;
+    /// False if the envelope is not visible. `Conflict` on a repeated field
+    /// ID or name in the envelope.
+    async fn insert_custom_field(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        field: &CustomFieldRow,
+    ) -> Result<bool, StoreError>;
+    /// Updates the field with the row's field ID. False if there is none or
+    /// the envelope is not visible. `Conflict` on a name taken in the
+    /// envelope.
+    async fn update_custom_field(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        field: &CustomFieldRow,
+    ) -> Result<bool, StoreError>;
+    /// False if there is no such field or the envelope is not visible.
+    async fn delete_custom_field(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        field_id: u32,
+    ) -> Result<bool, StoreError>;
+
+    /// Appends the event to its envelope's chain. False if the envelope is
+    /// not visible. `Conflict` on a repeated `seq` in the envelope.
+    async fn append_audit_event(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        event: &AuditEventRow,
+    ) -> Result<bool, StoreError>;
+    /// The envelope's event with the highest `seq`.
+    async fn last_audit_event(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Option<AuditEventRow>, StoreError>;
+    /// The envelope's events by `seq`.
+    async fn audit_events(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<AuditEventRow>, StoreError>;
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
