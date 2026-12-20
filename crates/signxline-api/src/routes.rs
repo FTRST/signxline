@@ -14,6 +14,7 @@ use axum::middleware;
 use axum::routing::{MethodRouter, delete, get, post, put};
 
 use crate::account;
+use crate::audit;
 use crate::custom_fields;
 use crate::documents;
 use crate::envelopes;
@@ -318,7 +319,7 @@ fn handler_for(
         Operation::EnvelopesPutStatus => put(list::status_of_many).layer(small),
         Operation::EnvelopesGetEnvelope => get(envelopes::get_envelope),
         Operation::EnvelopesPutEnvelope => put(envelopes::put_envelope).layer(small),
-        Operation::AuditEventsGetAuditEvents => get(not_built),
+        Operation::AuditEventsGetAuditEvents => get(audit::get_audit_events),
         Operation::CustomFieldsDeleteCustomFields => {
             delete(custom_fields::delete_custom_fields).layer(small)
         }

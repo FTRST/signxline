@@ -6,11 +6,12 @@
 //! the `api` configuration (spec §9.3), the JSON body parser, the
 //! preparation hook (spec §8.4), the ignored and refused fields (spec
 //! §8.8), document intake, and the operations on envelopes, their
-//! recipients, documents and custom fields (spec §8.2, §8.3). It depends on
-//! `signxline-core`, `signxline-store` and `signxline-oauth`, never on
-//! `apps/signxline` or `signxline-pdf`.
+//! recipients, documents, custom fields and audit events (spec §8.2, §8.3,
+//! §8.6). It depends on `signxline-core`, `signxline-store` and
+//! `signxline-oauth`, never on `apps/signxline` or `signxline-pdf`.
 
 pub mod account;
+pub mod audit;
 pub mod config;
 pub mod custom_fields;
 pub mod documents;
