@@ -326,7 +326,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
             Command::Serve { role } => {
-                // A start-up refusal (exit 2); `serve` checks it again.
+                // A start-up refusal (exit 2); `serve` checks it again. The
+                // `api` ranges for every role: the worker's jobs read them.
+                crate::config::check_api(&app.config.api).map_err(Failure::startup)?;
                 if role != ServeRole::Worker {
                     crate::config::check_serve_config(&app.config).map_err(Failure::startup)?;
                     if let Some(tls) = &app.config.server.tls {

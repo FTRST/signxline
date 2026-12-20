@@ -1,5 +1,6 @@
-//! The HTTP API: health, readiness, request IDs and metrics, and the OAuth
-//! routes. Later plans `.merge()` their routes into [`router`].
+//! The HTTP API: health, readiness, request IDs and metrics, the OAuth
+//! routes and the REST routes. Later plans `.merge()` their routes into
+//! [`router`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -12,6 +13,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use signxline_api::ApiState;
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -25,15 +27,26 @@ use crate::{App, ServeRole, telemetry};
 const REQUEST_ID: &str = "x-request-id";
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
-/// `/readyz` on every host, the OAuth routes on the OAuth hosts only.
+/// `/readyz` on every host, the OAuth routes on the OAuth hosts only, the
+/// REST routes (`/restapi`) on the REST hosts only. Both use one OAuth
+/// state (its keys, clock, hosts, rate limits and scope log).
 pub fn router(app: Arc<App>) -> Router {
     telemetry::metrics_handle();
-    let oauth = signxline_oauth::router(Arc::new(oauth_state(&app)));
+    let shared = Arc::new(oauth_state(&app));
+    let api_state = Arc::new(ApiState::new(
+        shared.clone(),
+        app.store.clone(),
+        app.blobs.clone(),
+        app.config.api,
+    ));
+    let oauth = signxline_oauth::router(shared);
+    let api = signxline_api::router(api_state);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .with_state::<()>(app)
         .merge(oauth)
+        .merge(api)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
 }
@@ -127,9 +140,11 @@ async fn track(mut req: Request, next: Next) -> Response {
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
 /// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
-/// role `api` or `all` it first refuses a configuration that
-/// [`check_serve_config`] refuses, and a `server.tls` certificate or key
-/// that cannot be read, before it creates or binds anything. The API is
+/// any role it first refuses `api` ranges that
+/// [`check_api`](crate::config::check_api) refuses; with role `api` or
+/// `all` also a configuration that [`check_serve_config`] refuses, and a
+/// `server.tls` certificate or key that cannot be read, before it creates
+/// or binds anything. The API is
 /// served over TLS when `server.tls` is set, else as plain HTTP.
 pub async fn serve(
     app: Arc<App>,
@@ -162,6 +177,8 @@ async fn run(
     listeners: Option<(TcpListener, TcpListener)>,
 ) -> anyhow::Result<()> {
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
+    // Every role: the worker's jobs read `api` too.
+    crate::config::check_api(&app.config.api)?;
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         // A certificate or key that cannot be read stops start-up here,

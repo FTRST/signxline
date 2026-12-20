@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "apps/signxline"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-api", "apps/signxline"]
 exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -17,6 +17,7 @@ signxline-core = { path = "crates/signxline-core" }
 signxline-store = { path = "crates/signxline-store" }
 signxline-oauth = { path = "crates/signxline-oauth" }
 signxline-apitool = { path = "crates/signxline-apitool" }
+signxline-api = { path = "crates/signxline-api" }
 
 tokio = { version = "1.54", features = ["full"] }
 tokio-util = "0.7"
@@ -36,6 +37,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_path_to_error = "0.1"
 serde_norway = "0.9"
 figment = { version = "0.10", features = ["yaml", "env"] }
 clap = { version = "4.6", features = ["derive"] }

@@ -1,0 +1,328 @@
+//! The REST routes (spec §6): one row per operation of
+//! `api/esignature.yaml` in [`ROUTES`], and the router built from it alone.
+//! Every route sits behind [`require_rest_host`] (D-0132); every handler
+//! takes [`Caller`], so the bearer check, the account guard and the
+//! `signature` scope run on each one.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
+use axum::http::Method;
+use axum::middleware;
+use axum::routing::{MethodRouter, delete, get, post, put};
+
+use crate::account;
+use crate::error::ApiError;
+use crate::guard::Caller;
+use crate::host::require_rest_host;
+use crate::state::ApiState;
+
+/// The prefix of every row of [`ROUTES`].
+pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
+
+/// One operation of the contract, named after its `operationId` without
+/// the `_`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Operation {
+    AccountsGetAccount,
+    ConsumerDisclosureGetConsumerDisclosure,
+    ConsumerDisclosureGetConsumerDisclosureLangCode,
+    ConsumerDisclosurePutConsumerDisclosure,
+    EnvelopesGetEnvelopes,
+    EnvelopesPostEnvelopes,
+    EnvelopesPutStatus,
+    EnvelopesGetEnvelope,
+    EnvelopesPutEnvelope,
+    AuditEventsGetAuditEvents,
+    CustomFieldsDeleteCustomFields,
+    CustomFieldsGetCustomFields,
+    CustomFieldsPostCustomFields,
+    CustomFieldsPutCustomFields,
+    DocumentsDeleteDocuments,
+    DocumentsGetDocuments,
+    DocumentsPutDocuments,
+    DocumentsGetDocument,
+    DocumentsPutDocument,
+    RecipientsDeleteRecipients,
+    RecipientsGetRecipients,
+    RecipientsPostRecipients,
+    RecipientsPutRecipients,
+    RecipientsDeleteRecipient,
+    ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId,
+    ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode,
+    FoldersGetFolders,
+    FoldersGetFolderItems,
+    FoldersPutFolderById,
+}
+
+impl Operation {
+    /// The contract's `operationId`.
+    pub fn operation_id(self) -> &'static str {
+        match self {
+            Operation::AccountsGetAccount => "Accounts_GetAccount",
+            Operation::ConsumerDisclosureGetConsumerDisclosure => {
+                "ConsumerDisclosure_GetConsumerDisclosure"
+            }
+            Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => {
+                "ConsumerDisclosure_GetConsumerDisclosureLangCode"
+            }
+            Operation::ConsumerDisclosurePutConsumerDisclosure => {
+                "ConsumerDisclosure_PutConsumerDisclosure"
+            }
+            Operation::EnvelopesGetEnvelopes => "Envelopes_GetEnvelopes",
+            Operation::EnvelopesPostEnvelopes => "Envelopes_PostEnvelopes",
+            Operation::EnvelopesPutStatus => "Envelopes_PutStatus",
+            Operation::EnvelopesGetEnvelope => "Envelopes_GetEnvelope",
+            Operation::EnvelopesPutEnvelope => "Envelopes_PutEnvelope",
+            Operation::AuditEventsGetAuditEvents => "AuditEvents_GetAuditEvents",
+            Operation::CustomFieldsDeleteCustomFields => "CustomFields_DeleteCustomFields",
+            Operation::CustomFieldsGetCustomFields => "CustomFields_GetCustomFields",
+            Operation::CustomFieldsPostCustomFields => "CustomFields_PostCustomFields",
+            Operation::CustomFieldsPutCustomFields => "CustomFields_PutCustomFields",
+            Operation::DocumentsDeleteDocuments => "Documents_DeleteDocuments",
+            Operation::DocumentsGetDocuments => "Documents_GetDocuments",
+            Operation::DocumentsPutDocuments => "Documents_PutDocuments",
+            Operation::DocumentsGetDocument => "Documents_GetDocument",
+            Operation::DocumentsPutDocument => "Documents_PutDocument",
+            Operation::RecipientsDeleteRecipients => "Recipients_DeleteRecipients",
+            Operation::RecipientsGetRecipients => "Recipients_GetRecipients",
+            Operation::RecipientsPostRecipients => "Recipients_PostRecipients",
+            Operation::RecipientsPutRecipients => "Recipients_PutRecipients",
+            Operation::RecipientsDeleteRecipient => "Recipients_DeleteRecipient",
+            Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId => {
+                "ConsumerDisclosure_GetConsumerDisclosureEnvelopeIdRecipientId"
+            }
+            Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
+                "ConsumerDisclosure_GetConsumerDisclosureEnvelopeIdRecipientIdLangCode"
+            }
+            Operation::FoldersGetFolders => "Folders_GetFolders",
+            Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
+            Operation::FoldersPutFolderById => "Folders_PutFolderById",
+        }
+    }
+}
+
+/// Every operation: its method, its axum path under [`ACCOUNT_PREFIX`]
+/// (`""` for the account itself) and the operation. The test
+/// `routes_match_contract` holds it to `api/esignature.yaml`.
+pub const ROUTES: &[(Method, &str, Operation)] = &[
+    (Method::GET, "", Operation::AccountsGetAccount),
+    (
+        Method::GET,
+        "/consumer_disclosure",
+        Operation::ConsumerDisclosureGetConsumerDisclosure,
+    ),
+    (
+        Method::GET,
+        "/consumer_disclosure/{langCode}",
+        Operation::ConsumerDisclosureGetConsumerDisclosureLangCode,
+    ),
+    (
+        Method::PUT,
+        "/consumer_disclosure/{langCode}",
+        Operation::ConsumerDisclosurePutConsumerDisclosure,
+    ),
+    (Method::GET, "/envelopes", Operation::EnvelopesGetEnvelopes),
+    (
+        Method::POST,
+        "/envelopes",
+        Operation::EnvelopesPostEnvelopes,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/status",
+        Operation::EnvelopesPutStatus,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}",
+        Operation::EnvelopesGetEnvelope,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}",
+        Operation::EnvelopesPutEnvelope,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/audit_events",
+        Operation::AuditEventsGetAuditEvents,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/custom_fields",
+        Operation::CustomFieldsDeleteCustomFields,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/custom_fields",
+        Operation::CustomFieldsGetCustomFields,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/custom_fields",
+        Operation::CustomFieldsPostCustomFields,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/custom_fields",
+        Operation::CustomFieldsPutCustomFields,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/documents",
+        Operation::DocumentsDeleteDocuments,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents",
+        Operation::DocumentsGetDocuments,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/documents",
+        Operation::DocumentsPutDocuments,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/documents/{documentId}",
+        Operation::DocumentsGetDocument,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/documents/{documentId}",
+        Operation::DocumentsPutDocument,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/recipients",
+        Operation::RecipientsDeleteRecipients,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/recipients",
+        Operation::RecipientsGetRecipients,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/recipients",
+        Operation::RecipientsPostRecipients,
+    ),
+    (
+        Method::PUT,
+        "/envelopes/{envelopeId}/recipients",
+        Operation::RecipientsPutRecipients,
+    ),
+    (
+        Method::DELETE,
+        "/envelopes/{envelopeId}/recipients/{recipientId}",
+        Operation::RecipientsDeleteRecipient,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/consumer_disclosure",
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId,
+    ),
+    (
+        Method::GET,
+        "/envelopes/{envelopeId}/recipients/{recipientId}/consumer_disclosure/{langCode}",
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode,
+    ),
+    (Method::GET, "/folders", Operation::FoldersGetFolders),
+    (
+        Method::GET,
+        "/folders/{folderId}",
+        Operation::FoldersGetFolderItems,
+    ),
+    (
+        Method::PUT,
+        "/folders/{folderId}",
+        Operation::FoldersPutFolderById,
+    ),
+];
+
+/// The REST routes, answering only on the REST hosts (D-0132). As the
+/// OAuth router does, the host check wraps the whole inner router, so it
+/// runs before routing by method: another host gets `404` with an empty
+/// body, never a `405` with an `Allow` header (axum adds that header
+/// outside a route's layers).
+pub fn router(state: Arc<ApiState>) -> Router {
+    let guarded = Router::new()
+        .fallback_service(inner(state.clone()))
+        .layer(middleware::from_fn_with_state(state, require_rest_host))
+        // `route_service` takes a service, not a `Router`.
+        .into_service::<Body>();
+    Router::new()
+        .route_service("/restapi", guarded.clone())
+        .route_service("/restapi/{*rest}", guarded)
+}
+
+/// The routes of [`ROUTES`] by method, without the host check. A path no
+/// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed); a known
+/// path with another method is axum's `405` with `Allow`. Bodies are
+/// limited to `api`'s [`body_limit`](crate::config::ApiConfig::body_limit).
+fn inner(state: Arc<ApiState>) -> Router {
+    let body_limit = state.config.body_limit();
+    ROUTES
+        .iter()
+        .fold(Router::new(), |router, (_, path, op)| {
+            router.route(&format!("{ACCOUNT_PREFIX}{path}"), handler_for(*op))
+        })
+        .fallback(resource_not_found)
+        .layer(DefaultBodyLimit::max(body_limit))
+        .with_state(state)
+}
+
+/// The handler of each operation, with its method. No `_` arm: an
+/// operation without a handler does not compile. The method of each arm is
+/// the one of its row in [`ROUTES`]; `every_route_is_served` checks that.
+fn handler_for(op: Operation) -> MethodRouter<Arc<ApiState>> {
+    match op {
+        Operation::AccountsGetAccount => get(account::get_account),
+        // Each of the following is built by a later task of Plan 1.3.
+        Operation::ConsumerDisclosureGetConsumerDisclosure => get(not_built),
+        Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => get(not_built),
+        Operation::ConsumerDisclosurePutConsumerDisclosure => put(not_built),
+        Operation::EnvelopesGetEnvelopes => get(not_built),
+        Operation::EnvelopesPostEnvelopes => post(not_built),
+        Operation::EnvelopesPutStatus => put(not_built),
+        Operation::EnvelopesGetEnvelope => get(not_built),
+        Operation::EnvelopesPutEnvelope => put(not_built),
+        Operation::AuditEventsGetAuditEvents => get(not_built),
+        Operation::CustomFieldsDeleteCustomFields => delete(not_built),
+        Operation::CustomFieldsGetCustomFields => get(not_built),
+        Operation::CustomFieldsPostCustomFields => post(not_built),
+        Operation::CustomFieldsPutCustomFields => put(not_built),
+        Operation::DocumentsDeleteDocuments => delete(not_built),
+        Operation::DocumentsGetDocuments => get(not_built),
+        Operation::DocumentsPutDocuments => put(not_built),
+        Operation::DocumentsGetDocument => get(not_built),
+        Operation::DocumentsPutDocument => put(not_built),
+        Operation::RecipientsDeleteRecipients => delete(not_built),
+        Operation::RecipientsGetRecipients => get(not_built),
+        Operation::RecipientsPostRecipients => post(not_built),
+        Operation::RecipientsPutRecipients => put(not_built),
+        Operation::RecipientsDeleteRecipient => delete(not_built),
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId => get(not_built),
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
+            get(not_built)
+        }
+        Operation::FoldersGetFolders => get(not_built),
+        Operation::FoldersGetFolderItems => get(not_built),
+        Operation::FoldersPutFolderById => put(not_built),
+    }
+}
+
+/// An operation whose task has not been built yet: after the caller checks,
+/// `500` with an empty body. The body is not read. Never served on a
+/// released branch: the pull request carries every task of Plan 1.3.
+async fn not_built(_: Caller) -> ApiError {
+    ApiError::Internal
+}
+
+/// No operation matches the path.
+async fn resource_not_found() -> ApiError {
+    ApiError::ResourceNotFound
+}

@@ -5,7 +5,7 @@
 
 use figment::Jail;
 use signxline::config::{
-    Config, HostsConfig, Mode, TlsConfig, check_serve_config, dev_http, load_config,
+    ApiConfig, Config, HostsConfig, Mode, TlsConfig, check_serve_config, dev_http, load_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -375,6 +375,136 @@ fn migrate_ignores_hosts() {
         assert_eq!(cfg.hosts.rest, ["api.example", "localhost"]);
         assert_eq!(cfg.limits.token_per_minute, 5);
         assert_eq!(cfg.limits.login_per_minute, 10);
+        Ok(())
+    });
+}
+
+/// The ranges of `api` (Plan 1.3 spec §9.3): each refusal names its key and
+/// the range; the edges of each range pass.
+#[test]
+fn api_limits_checked() {
+    check_serve_config(&serving()).unwrap();
+    let defaults = ApiConfig::default();
+    assert_eq!(serving().api, defaults);
+
+    let refusals: [(&str, ApiConfig); 8] = [
+        // 1 GiB and one byte (a body is read into memory whole).
+        (
+            "api.envelope_max_bytes",
+            ApiConfig {
+                envelope_max_bytes: (1 << 30) + 1,
+                ..defaults
+            },
+        ),
+        (
+            "api.document_max_bytes",
+            ApiConfig {
+                document_max_bytes: 0,
+                ..defaults
+            },
+        ),
+        (
+            "api.document_max_bytes",
+            ApiConfig {
+                document_max_bytes: defaults.envelope_max_bytes + 1,
+                ..defaults
+            },
+        ),
+        (
+            "api.draft_retention_days",
+            ApiConfig {
+                draft_retention_days: 0,
+                ..defaults
+            },
+        ),
+        (
+            "api.draft_retention_days",
+            ApiConfig {
+                draft_retention_days: 3651,
+                ..defaults
+            },
+        ),
+        (
+            "api.send_budget_secs",
+            ApiConfig {
+                send_budget_secs: 0,
+                ..defaults
+            },
+        ),
+        (
+            "api.send_budget_secs",
+            ApiConfig {
+                send_budget_secs: 121,
+                ..defaults
+            },
+        ),
+        // No envelope can hold a document then.
+        (
+            "api.document_max_bytes",
+            ApiConfig {
+                envelope_max_bytes: 0,
+                ..defaults
+            },
+        ),
+    ];
+    for (key, api) in refusals {
+        let mut c = serving();
+        c.api = api;
+        let err = refused(&c);
+        assert!(err.contains(key), "{api:?}: {err}");
+        assert!(
+            err.contains("needs 1 to") || err.contains("needs at most 1073741824"),
+            "{api:?}: {err}"
+        );
+    }
+
+    for api in [
+        ApiConfig {
+            document_max_bytes: 1,
+            draft_retention_days: 1,
+            send_budget_secs: 1,
+            ..defaults
+        },
+        ApiConfig {
+            document_max_bytes: defaults.envelope_max_bytes,
+            draft_retention_days: 3650,
+            send_budget_secs: 120,
+            ..defaults
+        },
+        ApiConfig {
+            envelope_max_bytes: 1 << 30,
+            ..defaults
+        },
+    ] {
+        let mut c = serving();
+        c.api = api;
+        check_serve_config(&c).unwrap();
+    }
+}
+
+#[test]
+fn api_section_loads() {
+    Jail::expect_with(|jail| {
+        // Without the section: the defaults.
+        jail.create_file("none.yaml", "store:\n  url: sqlite://x.db\n")?;
+        let cfg = load_config(Some("none.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.api, ApiConfig::default());
+
+        jail.create_file(
+            "c.yaml",
+            "api:\n  document_max_bytes: 1000\n  draft_retention_days: 7\n",
+        )?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        assert_eq!(cfg.api.document_max_bytes, 1000);
+        assert_eq!(cfg.api.draft_retention_days, 7);
+        assert_eq!(
+            cfg.api.envelope_max_bytes,
+            ApiConfig::default().envelope_max_bytes
+        );
+
+        jail.create_file("bad.yaml", "api:\n  document_max_byte: 1000\n")?;
+        let err = load_config(Some("bad.yaml".as_ref())).unwrap_err();
+        assert!(err.to_string().contains("document_max_byte"), "{err}");
         Ok(())
     });
 }
