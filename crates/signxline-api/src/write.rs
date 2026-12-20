@@ -23,7 +23,7 @@
 //! A commit that fails may have been applied ([`WriteError::AtCommit`]): it is
 //! never tried again, and no blob is deleted for it. The objects of the
 //! documents a write replaces or deletes go only after its commit succeeded,
-//! as a best effort; the sweep (Task 10) removes what is left.
+//! as a best effort; the daily sweep (`jobs::sweep`) removes what is left.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -518,12 +518,27 @@ where
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
     let replaced = write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
     write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
+    // A move of a draft to the recycle bin enqueues its purge in this
+    // transaction (spec §8.5), so a committed deletion always has its job.
+    // Only the audit effects go on to `audit_rows`, which refuses any other.
+    let retention = crate::jobs::draft_retention(&target.state.config);
+    let mut events = Vec::with_capacity(change.events.len());
+    for (effect, status) in change.events {
+        match effect {
+            Effect::SchedulePurge { deleted_at } => {
+                crate::jobs::schedule_purge(&mut *tx, account, envelope_id, deleted_at, retention)
+                    .await
+                    .map_err(store_error)?;
+            }
+            effect => events.push((effect, status)),
+        }
+    }
     let last = tx
         .last_audit_event(account, &viewer, envelope_id)
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
-    for event in audit_rows(target, last, change.events)? {
+    for event in audit_rows(target, last, events)? {
         let written = tx
             .append_audit_event(account, &viewer, &event)
             .await
@@ -679,12 +694,13 @@ pub(crate) fn audit_rows(
     for (effect, envelope_status) in events {
         let (action, details) = match effect {
             Effect::Audit { action, details } => (action, details),
-            // Only a move to the recycle bin schedules a purge, and no
-            // operation moves an envelope yet: the job comes with the folder
-            // operations. Until then nothing is committed, rather than a
-            // deleted draft that is never purged.
+            // `attempt` enqueues it as a job and passes only audit effects;
+            // anywhere else it would commit a deletion with no purge.
             Effect::SchedulePurge { .. } => {
-                return Err(ApiError::internal("write", &"a purge cannot be scheduled"));
+                return Err(ApiError::internal(
+                    "write",
+                    &"a purge cannot be scheduled here",
+                ));
             }
         };
         let record = next_record(

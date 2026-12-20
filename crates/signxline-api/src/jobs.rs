@@ -1,0 +1,303 @@
+//! The jobs of the recycle bin and of the blob store (spec §8.3, §8.5,
+//! D-0136): the purge of a deleted draft and the daily sweep of orphaned
+//! blob objects. The app's worker runs them (`apps/signxline`, `worker.rs`);
+//! they live here because they need the `api` configuration and the job's
+//! payload is made here, in the move's transaction.
+//!
+//! **Purge.** A move of a draft to the recycle bin enqueues one job
+//! [`PURGE_KIND`] in the move's transaction ([`schedule_purge`]), with the
+//! payload `{accountId, envelopeId, deletedAt}`, `run_at` at `deletedAt` plus
+//! the retention, and no dedupe key: a delete, a restore and a delete again
+//! enqueue a second job rather than colliding with the first (spec §8.5).
+//! It may be tried [`PURGE_MAX_ATTEMPTS`] times, so that a store outage of
+//! up to about a week does not leave a deleted draft that is never purged.
+//! [`purge`] runs the store's `purge_draft`, whose one conditional `DELETE`
+//! decides: it purges only a draft still in the bin, deleted at the payload's
+//! time and due. It deletes the rows first, in one transaction, then the blob
+//! objects. A crash between the two, or an object whose delete fails, leaves
+//! objects the daily sweep removes: once the rows are gone a retry would find
+//! nothing to purge, so a failed object delete is logged and the job still
+//! succeeds. An earlier job of a later deletion, and a job of a restored or
+//! purged draft, do nothing. A job of the same deletion that is not due yet
+//! (the retention was raised since) enqueues a new job at the new due time.
+//!
+//! **Sweep.** [`sweep`] deletes the objects of the form
+//! `<accountId>/<blobId>` that are older than [`SWEEP_MIN_AGE`] and have no
+//! `blob` row, and nothing else (spec §8.3). A blob's object is written
+//! before the transaction that adds its row, so the age must stay far longer
+//! than any transaction; no transaction stays open for anything near a day.
+//!
+//! Both jobs may run more than once and do the same. A store error, a
+//! deadlock PostgreSQL broke included, is tried again; a payload that does
+//! not parse never is. Their errors and log lines carry IDs and the blob
+//! store's error text at most, never document bytes.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use signxline_core::{AccountId, EnvelopeId};
+use signxline_store::{Blobs, NewJob, Purge, Store, StoreError, Tx};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+
+use crate::config::ApiConfig;
+
+/// The job kind of the purge of a deleted draft.
+pub const PURGE_KIND: &str = "envelope.purge";
+
+/// How many times a purge job may be tried. The store's backoff
+/// (`signxline_store::backoff`) doubles from 5 s and stops at one hour, so
+/// 168 attempts keep a purge trying through about a week of store outage;
+/// the default of 10 gave up after about 1.4 hours and left a deleted draft
+/// that is never purged.
+pub const PURGE_MAX_ATTEMPTS: u32 = 168;
+
+/// The job kind of the daily sweep of orphaned blob objects.
+pub const SWEEP_KIND: &str = "blobs.sweep";
+
+/// How old an object without a `blob` row must be before the sweep deletes
+/// it (spec §8.3).
+pub const SWEEP_MIN_AGE: time::Duration = time::Duration::days(1);
+
+/// How many objects the sweep checks in one transaction.
+const SWEEP_CHUNK: usize = 1000;
+
+/// Seconds in a day of the retention.
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Why a job did not finish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobFailure {
+    /// Try again after the backoff, unless this was the last attempt.
+    Retry(String),
+    /// Never try again.
+    Permanent(String),
+}
+
+/// How long a draft stays in the recycle bin: `api.draft_retention_days`
+/// whole days.
+pub fn draft_retention(config: &ApiConfig) -> Duration {
+    Duration::from_secs(u64::from(config.draft_retention_days) * SECONDS_PER_DAY)
+}
+
+/// Enqueues in `tx` the purge of the draft `envelope` of `account`, moved to
+/// the recycle bin at `deleted_at`: at `deleted_at` plus `retention`, with no
+/// dedupe key (spec §8.5) and [`PURGE_MAX_ATTEMPTS`] attempts. The caller
+/// runs it in the transaction that writes the deletion, so the job exists
+/// exactly when the deletion does.
+pub(crate) async fn schedule_purge(
+    tx: &mut (dyn Tx + '_),
+    account: AccountId,
+    envelope: EnvelopeId,
+    deleted_at: OffsetDateTime,
+    retention: Duration,
+) -> Result<(), StoreError> {
+    let run_at = time::Duration::try_from(retention)
+        .ok()
+        .and_then(|r| deleted_at.checked_add(r))
+        .ok_or_else(|| StoreError::Db("the purge time is out of range".into()))?;
+    let deleted = deleted_at
+        .format(&Rfc3339)
+        .map_err(|_| StoreError::Db("the deletion time cannot be written".into()))?;
+    tx.enqueue_job(NewJob {
+        kind: PURGE_KIND.to_owned(),
+        payload: json!({
+            "accountId": account.to_string(),
+            "envelopeId": envelope.to_string(),
+            "deletedAt": deleted
+        }),
+        run_at: Some(run_at),
+        max_attempts: PURGE_MAX_ATTEMPTS,
+        dedupe_key: None,
+    })
+    .await?;
+    Ok(())
+}
+
+/// The payload of a purge job, as [`schedule_purge`] writes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PurgePayload {
+    account_id: AccountId,
+    envelope_id: EnvelopeId,
+    deleted_at: String,
+}
+
+/// A purge job's account, envelope and deletion time. One that does not
+/// parse is never tried again.
+fn purge_target(payload: &Value) -> Result<(AccountId, EnvelopeId, OffsetDateTime), JobFailure> {
+    let refused = || JobFailure::Permanent("the purge job's payload is not valid".to_owned());
+    let parsed = PurgePayload::deserialize(payload).map_err(|_| refused())?;
+    let deleted_at = OffsetDateTime::parse(&parsed.deleted_at, &Rfc3339).map_err(|_| refused())?;
+    Ok((parsed.account_id, parsed.envelope_id, deleted_at))
+}
+
+/// A store error: tried again. Store errors carry no request value.
+fn store_failure(e: StoreError) -> JobFailure {
+    JobFailure::Retry(format!("store: {e}"))
+}
+
+/// Runs the purge job with `payload` at `now` under `retention` (module
+/// documentation). Purged, gone already or re-enqueued: success. Purged
+/// with objects whose delete failed is a success too: the rows are gone, so
+/// a retry would delete nothing; the failure is logged and the daily sweep
+/// removes those objects.
+pub async fn purge(
+    store: &dyn Store,
+    blobs: &Blobs,
+    payload: &Value,
+    retention: Duration,
+    now: OffsetDateTime,
+) -> Result<(), JobFailure> {
+    let (account, envelope, deleted_at) = purge_target(payload)?;
+    let mut tx = store.begin().await.map_err(store_failure)?;
+    let outcome = tx
+        .purge_draft(account, envelope, deleted_at, retention, now)
+        .await
+        .map_err(store_failure)?;
+    match outcome {
+        Purge::Gone => {
+            tx.rollback().await.map_err(store_failure)?;
+            Ok(())
+        }
+        Purge::NotDue { deleted_at } => {
+            schedule_purge(&mut *tx, account, envelope, deleted_at, retention)
+                .await
+                .map_err(store_failure)?;
+            tx.commit().await.map_err(store_failure)
+        }
+        Purge::Purged(metas) => {
+            tx.commit().await.map_err(store_failure)?;
+            // Every object is tried; one already gone counts as deleted.
+            let mut failed = 0usize;
+            let mut first = None;
+            for meta in &metas {
+                if let Err(e) = blobs.delete(meta).await {
+                    failed += 1;
+                    if first.is_none() {
+                        first = Some(format!("{}: {e}", meta.id));
+                    }
+                }
+            }
+            // The rows are gone: a retry's `purge_draft` would answer `Gone`
+            // and delete nothing, so the job succeeds and the sweep removes
+            // what is left.
+            if let Some(first) = first {
+                tracing::warn!(
+                    %envelope,
+                    failed,
+                    total = metas.len(),
+                    first = %first,
+                    "blob objects of a purged draft were not deleted; \
+                     the daily sweep removes them"
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Runs the sweep at `now` (module documentation): lists the objects of the
+/// form `<accountId>/<blobId>` older than [`SWEEP_MIN_AGE`], checks their
+/// `blob` rows in chunks of their own transaction, and deletes the objects
+/// that have none. A blob ID with a row in one account keeps its object in
+/// every account, which only ever keeps more.
+pub async fn sweep(
+    store: &dyn Store,
+    blobs: &Blobs,
+    now: OffsetDateTime,
+) -> Result<(), JobFailure> {
+    let cutoff = now
+        .checked_sub(SWEEP_MIN_AGE)
+        .ok_or_else(|| JobFailure::Permanent("the sweep's cut-off is out of range".to_owned()))?;
+    let stale = blobs
+        .list_stale(cutoff)
+        .await
+        .map_err(|e| JobFailure::Retry(format!("listing the blob objects: {e}")))?;
+
+    let mut present = HashSet::new();
+    for chunk in stale.chunks(SWEEP_CHUNK) {
+        let pairs: Vec<_> = chunk
+            .iter()
+            .map(|object| (object.account(), object.blob()))
+            .collect();
+        let mut tx = store.begin().await.map_err(store_failure)?;
+        present.extend(tx.blob_ids_present(&pairs).await.map_err(store_failure)?);
+        tx.rollback().await.map_err(store_failure)?;
+    }
+
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    let mut first = None;
+    for object in stale.iter().filter(|o| !present.contains(&o.blob())) {
+        match blobs.delete_stale(object).await {
+            Ok(()) => deleted += 1,
+            Err(e) => {
+                failed += 1;
+                if first.is_none() {
+                    first = Some(format!("{}: {e}", object.key()));
+                }
+            }
+        }
+    }
+    tracing::info!(deleted, failed, "orphaned blob objects swept");
+    match first {
+        None => Ok(()),
+        Some(first) => Err(JobFailure::Retry(format!(
+            "{failed} orphaned blob objects were not deleted, the first {first}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_is_whole_days() {
+        let config = ApiConfig {
+            draft_retention_days: 7,
+            ..ApiConfig::default()
+        };
+        assert_eq!(draft_retention(&config), Duration::from_secs(7 * 86_400));
+        assert_eq!(
+            draft_retention(&ApiConfig::default()),
+            Duration::from_secs(30 * 86_400)
+        );
+    }
+
+    #[test]
+    fn purge_payload_parses() {
+        let (account, envelope) = (AccountId::new(), EnvelopeId::new());
+        let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+            + time::Duration::milliseconds(250);
+        let payload = json!({
+            "accountId": account.to_string(),
+            "envelopeId": envelope.to_string(),
+            "deletedAt": at.format(&Rfc3339).unwrap()
+        });
+        assert_eq!(purge_target(&payload).unwrap(), (account, envelope, at));
+        for bad in [
+            json!({}),
+            json!(null),
+            json!({"accountId": account.to_string(), "envelopeId": envelope.to_string()}),
+            json!({
+                "accountId": "x",
+                "envelopeId": envelope.to_string(),
+                "deletedAt": "2027-01-15T08:00:00Z"
+            }),
+            json!({
+                "accountId": account.to_string(),
+                "envelopeId": envelope.to_string(),
+                "deletedAt": "yesterday"
+            }),
+        ] {
+            assert!(
+                matches!(purge_target(&bad), Err(JobFailure::Permanent(_))),
+                "{bad}"
+            );
+        }
+    }
+}

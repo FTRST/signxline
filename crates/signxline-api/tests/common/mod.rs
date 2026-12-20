@@ -10,7 +10,9 @@
 //! committing, or commit and then wait on a signal that never comes, or run
 //! a future of the test's right after a `rollback`, or make
 //! `update_envelope_if_version` lose. The hooks are off until a test sets
-//! them. `Env::store` is the real store, for the test's own reads.
+//! them. It also records every job enqueued through it
+//! ([`Faults::enqueued`]). `Env::store` is the real store, for the test's own
+//! reads.
 
 #![allow(dead_code)]
 
@@ -745,6 +747,10 @@ pub struct Faults {
     pub insert_envelope_calls: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
+    /// Every job enqueued through the REST state's store, in order, with the
+    /// ID the store gave it: also those of a transaction that did not
+    /// commit. Recording changes nothing of the call.
+    enqueued: Mutex<Vec<(JobId, NewJob)>>,
 }
 
 impl Faults {
@@ -759,7 +765,20 @@ impl Faults {
             release: Notify::new(),
             insert_envelope_calls: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
+            enqueued: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The jobs of `kind` enqueued through the REST state's store so far, in
+    /// order, each with its ID.
+    pub fn enqueued(&self, kind: &str) -> Vec<(JobId, NewJob)> {
+        self.enqueued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, job)| job.kind == kind)
+            .cloned()
+            .collect()
     }
 
     pub fn set_commit(&self, mode: CommitMode) {
@@ -856,7 +875,7 @@ fault_store! {
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
 /// inner transaction; `insert_envelope`, `update_envelope_if_version`,
-/// `commit` and `rollback` are written out with their hooks.
+/// `enqueue_job`, `commit` and `rollback` are written out with their hooks.
 macro_rules! fault_tx {
     ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
         #[async_trait]
@@ -899,6 +918,16 @@ macro_rules! fault_tx {
                     .await
             }
 
+            async fn enqueue_job(&mut self, job: NewJob) -> Result<JobId, StoreError> {
+                let id = self.inner.enqueue_job(job.clone()).await?;
+                self.faults
+                    .enqueued
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((id, job));
+                Ok(id)
+            }
+
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
                 let FaultTx { inner, faults } = *self;
                 match faults.commit_mode() {
@@ -938,7 +967,6 @@ fault_tx! {
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
     get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
-    enqueue_job(job: NewJob) -> Result<JobId, StoreError>;
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
     set_totp_secret(user: UserId, secret: Option<&SealedSecret>) -> Result<bool, StoreError>;
     get_totp(user: UserId) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError>;

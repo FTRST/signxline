@@ -18,6 +18,7 @@ use crate::custom_fields;
 use crate::documents;
 use crate::envelopes;
 use crate::error::ApiError;
+use crate::folders;
 use crate::guard::Caller;
 use crate::host::require_rest_host;
 use crate::list;
@@ -342,9 +343,9 @@ fn handler_for(
         Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
             get(not_built)
         }
-        Operation::FoldersGetFolders => get(not_built),
-        Operation::FoldersGetFolderItems => get(not_built),
-        Operation::FoldersPutFolderById => put(not_built),
+        Operation::FoldersGetFolders => get(folders::get_folders),
+        Operation::FoldersGetFolderItems => get(folders::get_folder_items),
+        Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
     }
 }
 

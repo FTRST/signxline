@@ -344,6 +344,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     crate::worker::CLEANUP_KIND,
                     std::sync::Arc::new(crate::worker::CleanupHandler),
                 );
+                handlers.insert(
+                    crate::worker::PURGE_KIND,
+                    std::sync::Arc::new(crate::worker::PurgeHandler),
+                );
+                handlers.insert(
+                    crate::worker::SWEEP_KIND,
+                    std::sync::Arc::new(crate::worker::SweepHandler),
+                );
                 crate::server::serve(
                     std::sync::Arc::new(app),
                     role,

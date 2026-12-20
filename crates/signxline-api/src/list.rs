@@ -122,7 +122,7 @@ async fn respond(
 
 /// The position of the last of `returned` envelopes from `start`, or `start`
 /// when there is none.
-fn end_position(start: u32, returned: usize) -> u64 {
+pub(crate) fn end_position(start: u32, returned: usize) -> u64 {
     u64::from(start) + (returned as u64).saturating_sub(1)
 }
 
@@ -183,7 +183,7 @@ fn common_filter(
 }
 
 /// Digits only, up to the largest `u32`.
-fn parse_number(raw: &str) -> Result<u32, ApiError> {
+pub(crate) fn parse_number(raw: &str) -> Result<u32, ApiError> {
     // `parse` alone would take a leading `+`.
     if !raw.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ApiError::InvalidRequestParameter);

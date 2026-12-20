@@ -1,12 +1,14 @@
 //! The worker pool: claims jobs of the kinds it has handlers for, runs them
 //! with a lease it renews, and records how each ended. A pool with the
-//! handler for [`CLEANUP_KIND`] also enqueues that job once an hour.
+//! handler for [`CLEANUP_KIND`] also enqueues that job once an hour; one with
+//! the handler for [`SWEEP_KIND`] enqueues the blob sweep once a day.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use signxline_api::jobs::{self, JobFailure};
 use signxline_core::JobId;
 use signxline_store::{Job, NewJob, Store, StoreError};
 use time::{OffsetDateTime, Time, UtcOffset};
@@ -27,6 +29,14 @@ pub const CLEANUP_KIND: &str = "oauth.cleanup";
 /// How long after the start of each full UTC hour the pool enqueues the
 /// clean-up of the hour after it.
 const CLEANUP_DELAY: Duration = Duration::from_secs(60);
+
+/// The job kinds of the purge of a deleted draft and of the daily blob sweep
+/// (Plan 1.3 spec §8.3, §8.5).
+pub use signxline_api::jobs::{PURGE_KIND, SWEEP_KIND};
+
+/// How long after the start of each UTC day the pool enqueues the sweep of
+/// the day after it.
+const SWEEP_DELAY: Duration = Duration::from_secs(60);
 
 /// Runs one kind of job. Jobs run at least once, so handlers must be
 /// idempotent.
@@ -74,6 +84,10 @@ impl WorkerPool {
             .handlers
             .contains_key(CLEANUP_KIND)
             .then(|| tokio::spawn(schedule_cleanup(self.app.store.clone(), shutdown.clone())));
+        let sweeper = self
+            .handlers
+            .contains_key(SWEEP_KIND)
+            .then(|| tokio::spawn(schedule_sweep(self.app.store.clone(), shutdown.clone())));
         let mut running = JoinSet::new();
         loop {
             while running.try_join_next().is_some() {}
@@ -123,6 +137,10 @@ impl WorkerPool {
             // It returns once `shutdown` is cancelled.
             let _ = scheduler.await;
         }
+        if let Some(sweeper) = sweeper {
+            // So does this one.
+            let _ = sweeper.await;
+        }
     }
 }
 
@@ -138,6 +156,48 @@ impl JobHandler for CleanupHandler {
             .map_err(|e| JobError::Retry(e.to_string()))?;
         tracing::info!(deleted, "expired OAuth rows deleted");
         Ok(())
+    }
+}
+
+/// Runs [`signxline_api::jobs::purge`] on the job's payload with the
+/// retention of `api.draft_retention_days`: purges a deleted draft once it is
+/// due.
+pub struct PurgeHandler;
+
+#[async_trait]
+impl JobHandler for PurgeHandler {
+    async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        let retention = jobs::draft_retention(&app.config.api);
+        jobs::purge(
+            &*app.store,
+            &app.blobs,
+            &job.payload,
+            retention,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .map_err(job_error)
+    }
+}
+
+/// Runs [`signxline_api::jobs::sweep`]: deletes the blob objects older than a
+/// day that have no `blob` row.
+pub struct SweepHandler;
+
+#[async_trait]
+impl JobHandler for SweepHandler {
+    async fn run(&self, app: &App, _job: &Job) -> Result<(), JobError> {
+        jobs::sweep(&*app.store, &app.blobs, OffsetDateTime::now_utc())
+            .await
+            .map_err(job_error)
+    }
+}
+
+/// A job's failure as the pool records it.
+fn job_error(failure: JobFailure) -> JobError {
+    match failure {
+        JobFailure::Retry(error) => JobError::Retry(error),
+        JobFailure::Permanent(error) => JobError::Permanent(error),
     }
 }
 
@@ -202,6 +262,69 @@ async fn schedule_cleanup(store: Arc<dyn Store>, shutdown: CancellationToken) {
         let wait = next_cleanup_hour(now)
             .and_then(|hour| Duration::try_from(hour - now).ok())
             .map_or(Duration::from_secs(3600), |d| d + CLEANUP_DELAY);
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// The start of the next UTC day after `now`: on 2026-12-20, at any time,
+/// 2026-12-21T00:00:00Z. `None` past the end of the calendar.
+pub fn next_sweep_day(now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let day = now.to_offset(UtcOffset::UTC).date().next_day()?;
+    Some(day.midnight().assume_utc())
+}
+
+/// The sweep job's dedupe key for the run at `day`:
+/// `blobs.sweep:<day as YYYY-MM-DD>`, as `blobs.sweep:2026-12-21`.
+fn sweep_dedupe_key(day: OffsetDateTime) -> String {
+    format!(
+        "{SWEEP_KIND}:{:04}-{:02}-{:02}",
+        day.year(),
+        u8::from(day.month()),
+        day.day()
+    )
+}
+
+/// Enqueues the sweep for the start of the next UTC day after `now`, with an
+/// empty-object payload and the default attempts. Its dedupe key names that
+/// day, so that every worker may enqueue it: while one job of that day is
+/// queued or running, a second call returns that job's ID and enqueues
+/// nothing.
+pub async fn enqueue_sweep(store: &dyn Store, now: OffsetDateTime) -> Result<JobId, StoreError> {
+    let day = next_sweep_day(now)
+        .ok_or_else(|| StoreError::Db("the next sweep day is out of range".into()))?;
+    let mut tx = store.begin().await?;
+    let id = tx
+        .enqueue_job(NewJob {
+            kind: SWEEP_KIND.to_owned(),
+            payload: serde_json::json!({}),
+            run_at: Some(day),
+            dedupe_key: Some(sweep_dedupe_key(day)),
+            ..NewJob::default()
+        })
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Enqueues the sweep at once, then a minute after the start of each UTC
+/// day, until `shutdown` is cancelled, as [`schedule_cleanup`] does the
+/// clean-up. An error is logged and never stops the pool.
+async fn schedule_sweep(store: Arc<dyn Store>, shutdown: CancellationToken) {
+    loop {
+        let now = OffsetDateTime::now_utc();
+        let enqueued = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = enqueue_sweep(&*store, now) => r,
+        };
+        if let Err(e) = enqueued {
+            tracing::warn!(error = %e, "enqueueing the blob sweep failed");
+        }
+        let wait = next_sweep_day(now)
+            .and_then(|day| Duration::try_from(day - now).ok())
+            .map_or(Duration::from_secs(86_400), |d| d + SWEEP_DELAY);
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(wait) => {}
