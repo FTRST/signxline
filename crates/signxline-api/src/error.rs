@@ -296,12 +296,31 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-/// The contract's `errorDetails`.
-#[derive(Serialize)]
+/// The contract's `errorDetails`: the body of an error answer, and what a
+/// multi-item answer says of an item that failed (D-0006).
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ErrorBody {
-    error_code: &'static str,
-    message: String,
+pub struct ErrorDetails {
+    pub error_code: &'static str,
+    pub message: String,
+}
+
+impl ErrorDetails {
+    fn new(error: &ApiError) -> ErrorDetails {
+        ErrorDetails {
+            error_code: error.code(),
+            message: error.message(),
+        }
+    }
+
+    /// What an answer says of an item that failed with `error`. A server
+    /// fault is never one item's error: it comes back as the call's.
+    pub(crate) fn of_item(error: &ApiError) -> Result<ErrorDetails, ApiError> {
+        if *error == ApiError::Internal {
+            return Err(ApiError::Internal);
+        }
+        Ok(ErrorDetails::new(error))
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -309,10 +328,22 @@ impl IntoResponse for ApiError {
         if self == ApiError::Internal {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        let body = ErrorBody {
-            error_code: self.code(),
-            message: self.message(),
-        };
-        (self.status(), Json(body)).into_response()
+        (self.status(), Json(ErrorDetails::new(&self))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiError, ErrorDetails};
+
+    #[test]
+    fn a_server_fault_is_no_items_error() {
+        assert_eq!(
+            ErrorDetails::of_item(&ApiError::Internal),
+            Err(ApiError::Internal)
+        );
+        let details = ErrorDetails::of_item(&ApiError::UnsupportedFileType).unwrap();
+        assert_eq!(details.error_code, "UNSUPPORTED_FILE_TYPE");
+        assert_eq!(details.message, ApiError::UnsupportedFileType.message());
     }
 }

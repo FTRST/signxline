@@ -1,6 +1,8 @@
 //! `POST /envelopes`, `GET /envelopes/{envelopeId}` and
 //! `PUT /envelopes/{envelopeId}` (spec §8.2, plan Tasks 7 and 8). The lists
-//! are in [`crate::list`].
+//! are in [`crate::list`], the operations on an envelope's recipients,
+//! documents and custom fields in [`crate::recipients`],
+//! [`crate::documents`] and [`crate::custom_fields`].
 //!
 //! **Create.** The body is JSON, or `multipart/form-data` whose first part
 //! (any content type) is the definition and whose other parts are documents
@@ -71,9 +73,8 @@ use crate::guard::Caller;
 use crate::intake::{self, DocumentSpec, Received};
 use crate::json::{content_type_is, json_body, parse_json};
 use crate::model::{
-    EnvelopeDefinition, EnvelopeDocumentResponse, EnvelopeResponse, EnvelopeSummary,
-    EnvelopeUpdate, EnvelopeUpdateSummary, IncludeQuery, Includes, UpdateQuery, date_time,
-    envelope_uri, opt_date_time,
+    EnvelopeDefinition, EnvelopeResponse, EnvelopeSummary, EnvelopeUpdate, EnvelopeUpdateSummary,
+    IncludeQuery, Includes, UpdateQuery, date_time, envelope_uri, opt_date_time,
 };
 use crate::prepare::PreparedInput;
 use crate::recipients::NewRecipient;
@@ -164,7 +165,7 @@ pub async fn create_envelope(
 
 /// The client's IP address, from the server's `ConnectInfo` (or the test
 /// layer's `MockConnectInfo`); none without either.
-fn client_ip(req: &Request) -> Option<String> {
+pub(crate) fn client_ip(req: &Request) -> Option<String> {
     let extensions = req.extensions();
     extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -236,7 +237,7 @@ fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError
 
 /// The time now: the OAuth state's clock, in UTC, in whole
 /// milliseconds (what both drivers store).
-fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
+pub(crate) fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
     let now = clock.now().to_offset(UtcOffset::UTC);
     now.replace_nanosecond(u32::from(now.millisecond()) * 1_000_000)
         .unwrap_or(now)
@@ -351,7 +352,7 @@ async fn finish(
 }
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
-async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
+pub(crate) async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
     tokio::task::spawn_blocking(move || hash_password(&code))
         .await
         .map_err(|e| ApiError::internal("access code hash task", &e))?
@@ -579,7 +580,7 @@ pub async fn get_envelope(
     params: Result<RawPathParams, RawPathParamsRejection>,
     query: Result<Query<IncludeQuery>, QueryRejection>,
 ) -> Result<Json<EnvelopeResponse>, ApiError> {
-    let envelope_id = path_envelope_id(params)?;
+    let envelope_id = path_envelope_id(&params)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let includes = Includes::parse(query.include.as_deref());
 
@@ -640,19 +641,32 @@ pub(crate) async fn embedded_response(
     )
 }
 
-/// The envelope ID of the path, read by name (the outer `/restapi/{*rest}`
-/// parameter is there too). A value that is no GUID names no envelope:
+/// The path parameters of a route below `/envelopes/{envelopeId}`, as axum
+/// read them.
+pub(crate) type PathParams = Result<RawPathParams, RawPathParamsRejection>;
+
+/// The path parameter `name`, read by name (the outer `/restapi/{*rest}`
+/// parameter is there too). A path that is not UTF-8 names no envelope:
 /// `ENVELOPE_DOES_NOT_EXIST`, never axum's plain-text rejection.
-pub(crate) fn path_envelope_id(
-    params: Result<RawPathParams, RawPathParamsRejection>,
-) -> Result<EnvelopeId, ApiError> {
-    let params = params.map_err(|_| ApiError::EnvelopeDoesNotExist)?;
-    let raw = params
+pub(crate) fn path_param<'p>(
+    params: &'p PathParams,
+    name: &'static str,
+) -> Result<&'p str, ApiError> {
+    let Ok(params) = params else {
+        return Err(ApiError::EnvelopeDoesNotExist);
+    };
+    params
         .iter()
-        .find(|(name, _)| *name == ENVELOPE_ID_PARAM)
+        .find(|(key, _)| *key == name)
         .map(|(_, value)| value)
-        .ok_or_else(|| ApiError::internal("route", &"no envelopeId path parameter"))?;
-    raw.parse().map_err(|_| ApiError::EnvelopeDoesNotExist)
+        .ok_or_else(|| ApiError::internal("route", &"a path parameter is missing"))
+}
+
+/// The envelope ID of the path. A value that is no GUID names no envelope.
+pub(crate) fn path_envelope_id(params: &PathParams) -> Result<EnvelopeId, ApiError> {
+    path_param(params, ENVELOPE_ID_PARAM)?
+        .parse()
+        .map_err(|_| ApiError::EnvelopeDoesNotExist)
 }
 
 /// The contract's `envelope` of `row`, embedding what is given.
@@ -684,18 +698,7 @@ pub(crate) fn envelope_response(
         recipients: recipients
             .map(|rows| crate::recipients::response(rows, row.current_routing_order))
             .transpose()?,
-        envelope_documents: documents.map(|docs| {
-            docs.iter()
-                .map(|doc| EnvelopeDocumentResponse {
-                    document_id: doc.document_id.to_string(),
-                    name: doc.name.clone(),
-                    order: doc.order.to_string(),
-                    kind: "content".to_owned(),
-                    size_bytes: doc.size.to_string(),
-                    uri: format!("{uri}/documents/{}", doc.document_id),
-                })
-                .collect()
-        }),
+        envelope_documents: documents.map(crate::documents::response),
         custom_fields: custom_fields.map(crate::custom_fields::response),
         envelope_uri: uri,
     })
@@ -713,7 +716,7 @@ pub async fn put_envelope(
     query: Result<Query<UpdateQuery>, QueryRejection>,
     req: Request,
 ) -> Result<Json<EnvelopeUpdateSummary>, ApiError> {
-    let envelope_id = path_envelope_id(params)?;
+    let envelope_id = path_envelope_id(&params)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
@@ -721,13 +724,7 @@ pub async fn put_envelope(
     state.ignored.note_all(caller.account.id, &ignored);
     let update = check_update(&query, parse_json(&raw)?)?;
 
-    let target = Target {
-        state: &state,
-        caller: &caller,
-        envelope_id,
-        now: now_millis(&*state.oauth.clock),
-        client_ip,
-    };
+    let target = Target::new(&state, &caller, envelope_id, client_ip);
     let summary = if update.action == Some(Action::Send) {
         send_draft(&target, &update).await?
     } else {
@@ -934,19 +931,11 @@ async fn unreadable(
     version: u64,
     cause: &(dyn std::fmt::Display + Sync),
 ) -> WriteError {
-    match current_version(target).await {
-        Ok(now) if now != version => WriteError::Lost,
+    match Fresh::load(target).await {
+        Ok(now) if now.envelope.version != version => WriteError::Lost,
         Ok(_) => ApiError::internal("blob get", &cause).into(),
         Err(e) => e.into(),
     }
-}
-
-/// The envelope's version now.
-async fn current_version(target: &Target<'_>) -> Result<u64, ApiError> {
-    let mut tx = target.state.store.begin().await.map_err(store_error)?;
-    let fresh = Fresh::read(&mut *tx, target).await?;
-    tx.rollback().await.map_err(store_error)?;
-    Ok(fresh.envelope.version)
 }
 
 #[cfg(test)]

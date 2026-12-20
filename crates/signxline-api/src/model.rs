@@ -1,5 +1,5 @@
 //! Request and response types of the envelope operations (spec §8.2, plan
-//! Tasks 7 and 8), and the helpers they share.
+//! Tasks 7 to 9), and the helpers they share.
 //!
 //! Request types hold structs and lists only: no `#[serde(flatten)]`, no
 //! `#[serde(deny_unknown_fields)]` and no map keyed by the caller's text, so
@@ -22,7 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
 use crate::custom_fields::{CustomFieldsInput, CustomFieldsResponse};
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorDetails};
 use crate::json::{de_str_or_bool, de_str_or_num};
 use crate::recipients::{RecipientsInput, RecipientsResponse};
 
@@ -55,6 +55,28 @@ pub(crate) fn opt_str_or_bool<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<bool>, D::Error> {
     Ok(Option::<StrOrBool>::deserialize(deserializer)?.map(|StrOrBool(b)| b))
+}
+
+/// The ID a multi-item answer gives a failed item: what [`shown_id`] shows of
+/// the one the request sent; none when it sent none, or an empty one.
+pub(crate) fn failed_id(raw: Option<&str>) -> Option<String> {
+    raw.filter(|raw| !raw.is_empty()).map(shown_id)
+}
+
+/// The most recipients, documents or custom fields one request may name in an
+/// operation on an existing envelope; the most recipients and the most custom
+/// fields one envelope may have; and the most documents an operation on an
+/// existing envelope lets it have.
+pub const MAX_ITEMS: usize = 1000;
+
+/// More than [`MAX_ITEMS`] items are `INVALID_REQUEST_PARAMETER` for the whole
+/// call: each is decided on the state the ones before it left while the write
+/// holds its transaction, and a new access code costs an argon2 hash.
+pub(crate) fn check_count<T>(items: &[T]) -> Result<(), ApiError> {
+    if items.len() > MAX_ITEMS {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    Ok(())
 }
 
 /// What an error message may repeat of a caller's ID (lead of the Task 6
@@ -271,7 +293,49 @@ pub struct EnvelopeIdsRequest {
     pub envelope_ids: Option<Vec<String>>,
 }
 
+/// The body of `PUT …/documents` (the contract's `envelopeDefinition`): its
+/// documents only. [`crate::fields`] refuses or logs other fields before this
+/// type is parsed.
+#[derive(Debug, Default, Deserialize)]
+pub struct DocumentsDefinition {
+    #[serde(default)]
+    pub documents: Option<Vec<DocumentInput>>,
+}
+
+/// The body of `DELETE …/documents` (the contract's `envelopeDefinition`):
+/// which documents go.
+#[derive(Debug, Default, Deserialize)]
+pub struct DocumentRefs {
+    #[serde(default)]
+    pub documents: Option<Vec<DocumentRef>>,
+}
+
+/// One document to delete: only its ID is read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRef {
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    pub document_id: Option<String>,
+}
+
+/// The query of `GET …/documents/{documentId}`: `certificate` only; the
+/// other parameters the contract lists are ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct DocumentQuery {
+    #[serde(default)]
+    pub certificate: Option<String>,
+}
+
 // ------------------------------------------------------------ responses
+
+/// One item of a multi-item answer (spec §7.1, D-0006): `T` as it is stored,
+/// or `F`, which holds the item's ID and its `errorDetails`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Item<T, F> {
+    Applied(T),
+    Failed(F),
+}
 
 /// The contract's `envelopeUpdateSummary`, the answer of
 /// `PUT /envelopes/{envelopeId}`.
@@ -359,6 +423,24 @@ pub struct EnvelopeDocumentResponse {
     pub kind: String,
     pub size_bytes: String,
     pub uri: String,
+}
+
+/// The contract's `envelopeDocumentsResult`: every document of the envelope,
+/// or with [`Item`] one entry per document of the request.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvelopeDocumentsResult<D> {
+    pub envelope_id: String,
+    pub envelope_documents: Vec<D>,
+}
+
+/// A document of a request that was not applied.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedDocument {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_id: Option<String>,
+    pub error_details: ErrorDetails,
 }
 
 #[cfg(test)]
@@ -465,6 +547,46 @@ mod tests {
         let b: EnvelopeIdsRequest =
             serde_json::from_value(json!({"envelopeIds": ["a"], "transactionIds": ["b"]})).unwrap();
         assert_eq!(b.envelope_ids.unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn documents_definition_accepts_unknown_fields() {
+        let d: DocumentsDefinition = serde_json::from_value(json!({
+            "documents": [{"documentId": "1"}],
+            "emailSubject": 7,
+        }))
+        .unwrap();
+        assert_eq!(d.documents.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn document_refs_accepts_unknown_fields() {
+        let d: DocumentRefs =
+            serde_json::from_value(json!({"documents": null, "recipients": 1})).unwrap();
+        assert!(d.documents.is_none());
+    }
+
+    #[test]
+    fn document_ref_accepts_unknown_fields() {
+        // A field that is not read may have any type.
+        let d: DocumentRef =
+            serde_json::from_value(json!({"documentId": 4, "name": 1, "order": []})).unwrap();
+        assert_eq!(d.document_id.as_deref(), Some("4"));
+    }
+
+    #[test]
+    fn document_query_accepts_unknown_fields() {
+        let q: DocumentQuery =
+            serde_json::from_value(json!({"certificate": "true", "watermark": "x"})).unwrap();
+        assert_eq!(q.certificate.as_deref(), Some("true"));
+    }
+
+    #[test]
+    fn failed_id_only_when_one_was_sent() {
+        assert_eq!(failed_id(None), None);
+        assert_eq!(failed_id(Some("")), None);
+        assert_eq!(failed_id(Some("7")).as_deref(), Some("7"));
+        assert_eq!(failed_id(Some("a b")).as_deref(), Some(ID_NOT_SHOWN));
     }
 
     #[test]

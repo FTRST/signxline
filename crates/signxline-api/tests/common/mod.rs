@@ -14,7 +14,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -26,9 +26,12 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use signxline_api::{ApiConfig, ApiState, Preparer, router};
 use signxline_apitool::Contract;
+use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
     UserId,
@@ -405,6 +408,305 @@ pub fn count_files(dir: &Path) -> usize {
             }
         })
         .sum()
+}
+
+// ------------------------------------------- an envelope and its children
+
+/// `len` bytes that start with the PDF header.
+pub fn pdf(len: usize) -> Vec<u8> {
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    bytes.resize(len, b'x');
+    bytes
+}
+
+/// A document of a definition, `doc{id}.pdf`, with its content inline.
+pub fn inline_doc(id: u32, bytes: &[u8]) -> Value {
+    json!({
+        "documentId": id.to_string(),
+        "name": format!("doc{id}.pdf"),
+        "documentBase64": STANDARD.encode(bytes),
+    })
+}
+
+/// A recipient of a definition, in routing order `order`.
+pub fn person(id: u32, order: u32) -> Value {
+    json!({
+        "recipientId": id.to_string(),
+        "name": format!("Person {id}"),
+        "email": format!("person{id}@example.test"),
+        "routingOrder": order.to_string(),
+    })
+}
+
+/// The details of an audit record.
+pub fn details(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+/// `400` with this `errorCode`.
+pub fn assert_code(got: &(StatusCode, Value), code: &str) {
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert_eq!(error_code(&got.1), code, "{}", got.1);
+}
+
+/// The `errorCode` of an item of a multi-item answer, after checking that
+/// its error has a message; empty when it has no `errorDetails`.
+pub fn item_code(item: &Value) -> &str {
+    let Some(details) = item.get("errorDetails") else {
+        return "";
+    };
+    assert!(
+        details["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{item}"
+    );
+    error_code(details)
+}
+
+/// Changes an envelope's row as another request would: its version goes up
+/// by one. Owns all it needs, for [`Faults::set_after_rollback`].
+pub async fn change_row<F>(
+    store: Arc<dyn Store>,
+    account: AccountId,
+    viewer: Viewer,
+    id: EnvelopeId,
+    change: F,
+) where
+    F: FnOnce(&mut EnvelopeRow) + Send + 'static,
+{
+    let mut tx = store.begin().await.unwrap();
+    let mut row = tx
+        .get_envelope(account, id, &viewer)
+        .await
+        .unwrap()
+        .unwrap();
+    change(&mut row);
+    assert!(
+        tx.update_envelope_if_version(account, &viewer, &row, row.version)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+impl Env {
+    /// Creates the envelope `definition` describes in account A.
+    pub async fn create_envelope(&self, token: &str, definition: &Value) -> EnvelopeId {
+        let path = account_path(self.a.id, "/envelopes");
+        let (status, _, summary) = self
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &path,
+                Some(token),
+                Some(definition),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{summary}");
+        summary["envelopeId"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// [`Env::call`] on the path `rest` below the envelope `id` of account A.
+    pub async fn on_envelope(
+        &self,
+        (op_id, method): (&str, Method),
+        id: EnvelopeId,
+        rest: &str,
+        token: &str,
+        body: Option<&Value>,
+    ) -> (StatusCode, Value) {
+        let path = account_path(self.a.id, &format!("/envelopes/{id}{rest}"));
+        let (status, _, body) = self.call(op_id, method, &path, Some(token), body).await;
+        (status, body)
+    }
+
+    /// `PUT …/documents/{document_id}` with `bytes` as the body and these
+    /// headers; a JSON answer is checked against the contract.
+    pub async fn put_binary(
+        &self,
+        token: &str,
+        id: EnvelopeId,
+        document_id: &str,
+        headers: &[(header::HeaderName, &str)],
+        bytes: Vec<u8>,
+    ) -> (StatusCode, Value) {
+        let path = account_path(
+            self.a.id,
+            &format!("/envelopes/{id}/documents/{document_id}"),
+        );
+        let mut req = Request::builder()
+            .method(Method::PUT)
+            .uri(path)
+            .header(header::HOST, REST_HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (name, value) in headers {
+            req = req.header(name, *value);
+        }
+        let req = req.body(Body::from(bytes)).unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), MAX_BODY).await.unwrap();
+        if bytes.is_empty() {
+            return (status, Value::Null);
+        }
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let checked =
+            self.contract
+                .check_response("Documents_PutDocument", status.as_u16(), &value);
+        if let Err(errors) = checked {
+            panic!("{status}: the answer breaks the contract: {errors:?}");
+        }
+        (status, value)
+    }
+
+    pub async fn read_envelope(&self, id: EnvelopeId) -> EnvelopeRow {
+        let mut tx = self.store.begin().await.unwrap();
+        let row = tx
+            .get_envelope(self.a.id, id, &self.admin_viewer())
+            .await
+            .unwrap()
+            .unwrap();
+        tx.rollback().await.unwrap();
+        row
+    }
+
+    pub async fn read_recipients(&self, id: EnvelopeId) -> Vec<RecipientRow> {
+        let mut tx = self.store.begin().await.unwrap();
+        let rows = tx
+            .recipients(self.a.id, &self.admin_viewer(), id)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        rows
+    }
+
+    pub async fn read_documents(&self, id: EnvelopeId) -> Vec<DocumentRow> {
+        let mut tx = self.store.begin().await.unwrap();
+        let rows = tx
+            .documents(self.a.id, &self.admin_viewer(), id)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        rows
+    }
+
+    pub async fn read_custom_fields(&self, id: EnvelopeId) -> Vec<CustomFieldRow> {
+        let mut tx = self.store.begin().await.unwrap();
+        let rows = tx
+            .custom_fields(self.a.id, &self.admin_viewer(), id)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        rows
+    }
+
+    /// The `blob` row of account A with this ID.
+    pub async fn read_blob_meta(&self, id: BlobId) -> Option<BlobMeta> {
+        let mut tx = self.store.begin().await.unwrap();
+        let meta = tx.get_blob_meta(self.a.id, id).await.unwrap();
+        tx.rollback().await.unwrap();
+        meta
+    }
+
+    /// The stored bytes of a document of account A.
+    pub async fn read_content(&self, document: &DocumentRow) -> Vec<u8> {
+        let meta = self.read_blob_meta(document.blob_id).await.unwrap();
+        self.api.blobs.get(&self.a, &meta).await.unwrap()
+    }
+
+    /// The envelope's audit records, after checking the chain.
+    pub async fn audit_records(&self, id: EnvelopeId) -> Vec<AuditRecord> {
+        let mut tx = self.store.begin().await.unwrap();
+        let events = tx
+            .audit_events(self.a.id, &self.admin_viewer(), id)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let chain: Vec<_> = events.iter().map(|r| (r.record.clone(), r.hash)).collect();
+        assert_eq!(verify_chain(&chain), Ok(()));
+        events.into_iter().map(|r| r.record).collect()
+    }
+
+    /// The action and details of the envelope's audit records after the
+    /// first `skip`.
+    pub async fn audit_after(
+        &self,
+        id: EnvelopeId,
+        skip: usize,
+    ) -> Vec<(String, BTreeMap<String, String>)> {
+        let records = self.audit_records(id).await;
+        records
+            .into_iter()
+            .skip(skip)
+            .map(|r| (r.action, r.details))
+            .collect()
+    }
+
+    /// [`change_row`] on an envelope of account A.
+    pub async fn set_row(
+        &self,
+        id: EnvelopeId,
+        change: impl FnOnce(&mut EnvelopeRow) + Send + 'static,
+    ) {
+        change_row(
+            self.store.clone(),
+            self.a.id,
+            self.admin_viewer(),
+            id,
+            change,
+        )
+        .await;
+    }
+
+    /// Another request, for [`Faults::set_after_rollback`]: the clock moves on
+    /// by `after`, then `method` with `body` on the path `rest` below the
+    /// envelope `id` of account A must succeed.
+    pub fn later_request(
+        &self,
+        (method, rest): (Method, &str),
+        id: EnvelopeId,
+        token: &str,
+        after: Duration,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let request = Request::builder()
+            .method(method)
+            .uri(account_path(self.a.id, &format!("/envelopes/{id}{rest}")))
+            .header(header::HOST, REST_HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        let (app, clock) = (self.app.clone(), self.clock.clone());
+        Box::pin(async move {
+            clock.advance(after);
+            let res = app.oneshot(request).await.unwrap();
+            assert!(res.status().is_success(), "{}", res.status());
+        })
+    }
+
+    /// The time of the envelope's audit event `raced`, after checking that
+    /// events follow it and that none of them is earlier.
+    pub async fn assert_recorded_after(&self, id: EnvelopeId, raced: &str) -> OffsetDateTime {
+        let records = self.audit_records(id).await;
+        let at = records.iter().position(|r| r.action == raced).unwrap();
+        let time = records[at].at;
+        let later = &records[at + 1..];
+        assert!(!later.is_empty(), "nothing follows {raced}");
+        for record in later {
+            assert!(record.at >= time, "{} is before {raced}", record.action);
+        }
+        time
+    }
+
+    /// A token of a further member of account A with the role sender.
+    pub async fn other_sender(&self) -> String {
+        let user = self.add_user("Other", "other@example.test").await;
+        self.add_member(user.id, self.a.id, Role::Sender).await;
+        self.token_a(&user).await
+    }
 }
 
 // ------------------------------------------------------------ fault store

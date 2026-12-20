@@ -1,7 +1,6 @@
-//! Recipients (spec §8.3, the rules of plan Task 9). This task holds what
-//! `POST /envelopes` needs: the recipients of an envelope definition, parsed
-//! and checked, and the `EnvelopeRecipients` shape `GET ?include=recipients`
-//! answers with. Task 9 adds the recipient routes.
+//! Recipients (spec §8.3, plan Task 9): the recipients of an envelope
+//! definition, parsed and checked, the `EnvelopeRecipients` shape, and the
+//! operations on `…/recipients`.
 //!
 //! The types are `signers`, `carbonCopies` and `certifiedDeliveries`;
 //! `recipientId` is the caller's, a positive integer checked by
@@ -9,18 +8,54 @@
 //! `name` and a well-shaped `email` are required; an `accessCode` is hashed
 //! before it is stored and is only ever answered as `"[omitted]"` (D-0134);
 //! `requireIdLookup=true` is refused. Tabs are accepted and ignored until
-//! 1.4b (matrix).
+//! 1.4b (matrix). An envelope has at most [`MAX_ITEMS`] recipients; one more
+//! is `INVALID_REQUEST_PARAMETER`.
+//!
+//! **Add, update, remove.** The whole call fails when the envelope is not
+//! visible, is completed, declined, voided or a draft in the recycle bin, or
+//! when the last recipient who can act would go, or the request names more
+//! than [`MAX_ITEMS`] recipients. Any other error is one item's: the answer
+//! names it on that item, and the others are committed.
+//! Each item is decided by the core state machine on the state the items
+//! before it left, inside the write's transaction (`write.rs`), so a write
+//! that runs again decides again. An ID a request names twice is refused the
+//! second time, whatever became of the first. Access codes are hashed before
+//! that transaction, and only once a first read showed that the caller may
+//! change the envelope: nobody makes the server hash for another's envelope.
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 
+use axum::Json;
+use axum::extract::rejection::RawPathParamsRejection;
+use axum::extract::{RawPathParams, Request, State};
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
-use signxline_core::Secret;
-use signxline_core::envelope::{RecipientKind, caller_id};
+use signxline_core::envelope::{
+    Action, EnvelopeState, RecipientKind, RecipientState, RecipientStatus, Transition,
+    TransitionError, apply, caller_id,
+};
+use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_store::RecipientRow;
+use time::OffsetDateTime;
 
-use crate::error::ApiError;
-use crate::model::{opt_date_time, opt_str_or_bool, opt_str_or_num, shown_id};
+use crate::envelopes::{
+    client_ip, hash_access_code, optional_json_body, path_envelope_id, path_param, transition_error,
+};
+use crate::error::{ApiError, ErrorDetails};
+use crate::fields::check_recipients_fields;
+use crate::guard::Caller;
+use crate::json::parse_json;
+use crate::model::{
+    Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
+    shown_id,
+};
+use crate::state::ApiState;
+use crate::write::{Change, Fresh, Retry, Target, routed, write_envelope};
+
+/// The path parameter that names a recipient.
+const RECIPIENT_ID_PARAM: &str = "recipientId";
 
 /// The longest email address accepted, in bytes (RFC 5321 §4.5.3.1.3 less
 /// the angle brackets).
@@ -31,17 +66,43 @@ pub const OMITTED: &str = "[omitted]";
 
 // ------------------------------------------------------------- requests
 
-/// The `recipients` of an envelope definition: the three types of this plan.
-/// The others are refused before this is parsed ([`crate::fields`]).
+/// The recipients of a request: the three types of this plan. The others are
+/// refused before this is parsed ([`crate::fields`]). `R` is what is read of
+/// each: all of a [`RecipientInput`], or the [`RecipientRef`] of one to
+/// remove.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RecipientsInput {
+pub struct RecipientsInput<R = RecipientInput> {
     #[serde(default)]
-    pub signers: Option<Vec<RecipientInput>>,
+    pub signers: Option<Vec<R>>,
     #[serde(default)]
-    pub carbon_copies: Option<Vec<RecipientInput>>,
+    pub carbon_copies: Option<Vec<R>>,
     #[serde(default)]
-    pub certified_deliveries: Option<Vec<RecipientInput>>,
+    pub certified_deliveries: Option<Vec<R>>,
+}
+
+impl<R> RecipientsInput<R> {
+    /// Every recipient with the type of the list it came in: signers, then
+    /// carbon copies, then certified deliveries, each in the order sent.
+    fn by_kind(self) -> Vec<(RecipientKind, R)> {
+        let mut all = Vec::new();
+        for (kind, list) in [
+            (RecipientKind::Signer, self.signers),
+            (RecipientKind::CarbonCopy, self.carbon_copies),
+            (RecipientKind::CertifiedDelivery, self.certified_deliveries),
+        ] {
+            all.extend(list.into_iter().flatten().map(|r| (kind, r)));
+        }
+        all
+    }
+}
+
+/// One recipient to remove: only its ID is read.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipientRef {
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    pub recipient_id: Option<String>,
 }
 
 /// One recipient of a request. `Debug` shows whether an access code was
@@ -99,7 +160,7 @@ pub struct EmailNotificationInput {
 
 /// A recipient that passed the checks, not stored yet. The access code is
 /// still the caller's text, held as a [`Secret`] (its `Debug` is
-/// `Secret(***)`) until the create flow hashes it.
+/// `Secret(***)`) until the request hashes it.
 #[derive(Debug)]
 pub struct NewRecipient {
     pub recipient_id: u32,
@@ -117,27 +178,32 @@ pub struct NewRecipient {
 /// The recipients of a definition, checked, signers first, then carbon
 /// copies, then certified deliveries, each in the order sent. A
 /// `recipientId` used twice, also across types, is
-/// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
+/// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`; more than [`MAX_ITEMS`] recipients
+/// are `INVALID_REQUEST_PARAMETER`.
 pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, ApiError> {
     let Some(input) = input else {
         return Ok(Vec::new());
     };
+    let all = input.by_kind();
+    check_count(&all)?;
     let mut seen = HashSet::new();
-    let mut checked = Vec::new();
-    for (kind, list) in [
-        (RecipientKind::Signer, input.signers),
-        (RecipientKind::CarbonCopy, input.carbon_copies),
-        (RecipientKind::CertifiedDelivery, input.certified_deliveries),
-    ] {
-        for recipient in list.into_iter().flatten() {
-            let recipient = check_one(kind, recipient)?;
-            if !seen.insert(recipient.recipient_id) {
-                return Err(ApiError::EnvelopeHasDuplicateRecipients);
-            }
-            checked.push(recipient);
+    let mut checked = Vec::with_capacity(all.len());
+    for (kind, recipient) in all {
+        let recipient = check_one(kind, recipient)?;
+        if !seen.insert(recipient.recipient_id) {
+            return Err(ApiError::EnvelopeHasDuplicateRecipients);
         }
+        checked.push(recipient);
     }
     Ok(checked)
+}
+
+/// A request's `recipientId`, or `INVALID_RECIPIENT_ID`, which repeats the
+/// ID only as [`shown_id`] allows.
+fn checked_id(raw: &str) -> Result<u32, ApiError> {
+    caller_id(raw).map_err(|_| ApiError::InvalidRecipientId {
+        recipient_id: shown_id(raw),
+    })
 }
 
 /// One recipient of type `kind`, checked: its `recipientId`
@@ -146,12 +212,11 @@ pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, Ap
 /// (`INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`, never repeating the address) and
 /// `routingOrder` (a positive integer, 1 when absent;
 /// `INVALID_REQUEST_PARAMETER`). An empty `accessCode` or `clientUserId` is
-/// none.
+/// none. An `accessCode` of [`OMITTED`] is `INVALID_REQUEST_PARAMETER`: it is
+/// what an answer says in place of a code, and a new recipient has none to
+/// keep.
 pub fn check_one(kind: RecipientKind, input: RecipientInput) -> Result<NewRecipient, ApiError> {
-    let raw_id = input.recipient_id.unwrap_or_default();
-    let recipient_id = caller_id(&raw_id).map_err(|_| ApiError::InvalidRecipientId {
-        recipient_id: shown_id(&raw_id),
-    })?;
+    let recipient_id = checked_id(input.recipient_id.as_deref().unwrap_or_default())?;
     if input.require_id_lookup == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
@@ -169,6 +234,9 @@ pub fn check_one(kind: RecipientKind, input: RecipientInput) -> Result<NewRecipi
         None | Some("") => 1,
         Some(raw) => caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?,
     };
+    if input.access_code.as_deref() == Some(OMITTED) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
     let (email_subject, email_body) = match input.email_notification {
         Some(n) => (n.email_subject, n.email_body),
         None => (None, None),
@@ -207,13 +275,16 @@ pub fn email_is_valid(email: &str) -> bool {
 // ------------------------------------------------------------ responses
 
 /// The contract's `EnvelopeRecipients`: the three lists, always present,
-/// the count, and the current routing order once the envelope has one.
+/// the count, and the current routing order once the envelope has one. The
+/// lists hold the envelope's recipients, or with [`RecipientItem`] one entry
+/// per recipient of the request; the count and the order are the envelope's
+/// either way.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RecipientsResponse {
-    pub signers: Vec<RecipientResponse>,
-    pub carbon_copies: Vec<RecipientResponse>,
-    pub certified_deliveries: Vec<RecipientResponse>,
+pub struct RecipientsResponse<R = RecipientResponse> {
+    pub signers: Vec<R>,
+    pub carbon_copies: Vec<R>,
+    pub certified_deliveries: Vec<R>,
     pub recipient_count: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_routing_order: Option<String>,
@@ -250,6 +321,39 @@ pub struct RecipientResponse {
     pub declined_date_time: Option<String>,
 }
 
+/// A recipient of a request: as stored, or why it was not applied.
+pub type RecipientItem = Item<RecipientResponse, FailedRecipient>;
+
+/// A recipient of a request that was not added or removed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedRecipient {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_id: Option<String>,
+    pub error_details: ErrorDetails,
+}
+
+/// The contract's `recipientsUpdateSummary`: one result per recipient of the
+/// request.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipientsUpdateSummary {
+    pub recipient_update_results: Vec<RecipientUpdateResponse>,
+}
+
+/// The contract's `recipientUpdateResponse`: the GUID when the envelope has
+/// the recipient, the error when the update failed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipientUpdateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_id_guid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_details: Option<ErrorDetails>,
+}
+
 /// The contract's `recipientEmailNotification`: subject and body.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,22 +379,35 @@ pub fn response(
     rows: &[RecipientRow],
     current_routing_order: Option<u32>,
 ) -> Result<RecipientsResponse, ApiError> {
+    let mut all = Vec::with_capacity(rows.len());
+    for row in rows {
+        all.push((row.kind, recipient_response(row)?));
+    }
+    Ok(listed(all, rows.len(), current_routing_order))
+}
+
+/// `all` in the list of each one's type, in order; `count` and
+/// `current_routing_order` are the envelope's.
+fn listed<R>(
+    all: Vec<(RecipientKind, R)>,
+    count: usize,
+    current_routing_order: Option<u32>,
+) -> RecipientsResponse<R> {
     let mut out = RecipientsResponse {
         signers: Vec::new(),
         carbon_copies: Vec::new(),
         certified_deliveries: Vec::new(),
-        recipient_count: rows.len().to_string(),
+        recipient_count: count.to_string(),
         current_routing_order: current_routing_order.map(|o| o.to_string()),
     };
-    for row in rows {
-        let recipient = recipient_response(row)?;
-        match row.kind {
+    for (kind, recipient) in all {
+        match kind {
             RecipientKind::Signer => out.signers.push(recipient),
             RecipientKind::CarbonCopy => out.carbon_copies.push(recipient),
             RecipientKind::CertifiedDelivery => out.certified_deliveries.push(recipient),
         }
     }
-    Ok(out)
+    out
 }
 
 /// One stored recipient. The access code's hash never leaves the row.
@@ -320,6 +437,530 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
     })
 }
 
+// ----------------------------------------------------------- operations
+
+/// `Recipients_GetRecipients`: the envelope's recipients. The query
+/// parameters the contract lists are ignored.
+pub async fn get_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+) -> Result<Json<RecipientsResponse>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let target = Target::new(&state, &caller, envelope_id, None);
+    let fresh = Fresh::load(&target).await?;
+    response(&fresh.recipients, fresh.envelope.current_routing_order).map(Json)
+}
+
+/// `Recipients_PostRecipients`: adds recipients (module documentation).
+/// Answers `201` with each recipient of the request.
+pub async fn add_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let client_ip = client_ip(&req);
+    let input = read_recipients(req).await?;
+    let mut seen = HashSet::new();
+    let mut checked = Vec::new();
+    for (kind, recipient) in input.by_kind() {
+        let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
+        let new = named.id().and_then(|_| check_one(kind, recipient));
+        checked.push((named, new));
+    }
+    check_count(&checked)?;
+
+    let mut target = Target::new(&state, &caller, envelope_id, client_ip);
+    Fresh::load(&target).await?.check_open()?;
+    let mut items = Vec::with_capacity(checked.len());
+    for (named, new) in checked {
+        let row = match new {
+            Ok(mut new) => {
+                let hash = match new.access_code.take() {
+                    Some(code) => Some(hash_access_code(code).await?),
+                    None => None,
+                };
+                Ok(new_row(envelope_id, new, hash))
+            }
+            Err(e) => Err(e),
+        };
+        items.push((named, row));
+    }
+    target.stamp();
+    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+        add(&items, fresh, target.now)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(answer)))
+}
+
+/// `Recipients_PutRecipients`: changes recipients the envelope has, never
+/// adds one (module documentation). An absent field keeps its value.
+pub async fn update_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let client_ip = client_ip(&req);
+    let input = read_recipients(req).await?;
+    let mut seen = HashSet::new();
+    let mut checked = Vec::new();
+    for (kind, recipient) in input.by_kind() {
+        let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
+        let own = named.id().and_then(|id| check_change(id, recipient));
+        checked.push((named, own));
+    }
+    check_count(&checked)?;
+
+    let mut target = Target::new(&state, &caller, envelope_id, client_ip);
+    Fresh::load(&target).await?.check_open()?;
+    let mut items = Vec::with_capacity(checked.len());
+    for (named, own) in checked {
+        let own = match own {
+            Ok((mut own, Some(code))) => {
+                own.access_code = CodeChange::Set(hash_access_code(code).await?);
+                Ok(own)
+            }
+            Ok((own, None)) => Ok(own),
+            Err(e) => Err(e),
+        };
+        items.push((named, own));
+    }
+    target.stamp();
+    let summary = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+        update(&items, fresh, target.now)
+    })
+    .await?;
+    Ok(Json(summary))
+}
+
+/// `Recipients_DeleteRecipients`: removes the recipients the body lists, by
+/// ID alone, whatever list each is in. Answers with each as it was.
+pub async fn remove_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<RecipientsResponse<RecipientItem>>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let client_ip = client_ip(&req);
+    let input: RecipientsInput<RecipientRef> = parse_json(&optional_json_body(req).await?)?;
+    let mut seen = HashSet::new();
+    let items: Vec<Named> = input
+        .by_kind()
+        .into_iter()
+        .map(|(kind, r)| Named::new(kind, r.recipient_id.as_deref(), &mut seen))
+        .collect();
+    check_count(&items)?;
+
+    let target = Target::new(&state, &caller, envelope_id, client_ip);
+    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+        remove(&items, fresh, target.now)
+    })
+    .await?;
+    Ok(Json(answer))
+}
+
+/// `Recipients_DeleteRecipient`: removes the recipient of the path. An ID
+/// that is not valid or not in the envelope is `INVALID_RECIPIENT_ID`; a body
+/// is not read.
+pub async fn remove_recipient(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<RecipientsResponse>, ApiError> {
+    let envelope_id = path_envelope_id(&params)?;
+    let recipient_id = path_param(&params, RECIPIENT_ID_PARAM)?;
+    let target = Target::new(&state, &caller, envelope_id, client_ip(&req));
+    drop(req);
+    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+        remove_one(recipient_id, fresh, target.now)
+    })
+    .await?;
+    Ok(Json(answer))
+}
+
+/// The recipients of a `POST` or `PUT`. A field of spec §8.8 that is not
+/// built is refused by name first.
+async fn read_recipients(req: Request) -> Result<RecipientsInput, ApiError> {
+    let raw = optional_json_body(req).await?;
+    check_recipients_fields(&raw)?;
+    parse_json(&raw)
+}
+
+/// A recipient of a request: the type of the list it came in, and its ID.
+struct Named {
+    kind: RecipientKind,
+    /// The ID as the answer shows it on a failed item.
+    shown: Option<String>,
+    id: Result<u32, ApiError>,
+    /// An earlier recipient of the request has the same ID.
+    repeated: bool,
+}
+
+impl Named {
+    /// `seen` holds the valid IDs of the recipients before it.
+    fn new(kind: RecipientKind, raw: Option<&str>, seen: &mut HashSet<u32>) -> Named {
+        let id = checked_id(raw.unwrap_or_default());
+        let repeated = matches!(&id, Ok(id) if !seen.insert(*id));
+        Named {
+            kind,
+            shown: failed_id(raw),
+            id,
+            repeated,
+        }
+    }
+
+    /// The ID, if it is valid and the first of its kind in the request.
+    fn id(&self) -> Result<u32, ApiError> {
+        if self.repeated {
+            return Err(ApiError::EnvelopeHasDuplicateRecipients);
+        }
+        self.id.clone()
+    }
+
+    /// The answer's entry when this recipient failed with `error`.
+    fn failed(&self, error: &ApiError) -> Result<RecipientItem, ApiError> {
+        Ok(Item::Failed(FailedRecipient {
+            recipient_id: self.shown.clone(),
+            error_details: ErrorDetails::of_item(error)?,
+        }))
+    }
+}
+
+/// The row of a new recipient. Its status and times are the state's when it
+/// is written.
+fn new_row(
+    envelope_id: EnvelopeId,
+    new: NewRecipient,
+    access_code_hash: Option<Secret>,
+) -> RecipientRow {
+    RecipientRow {
+        envelope_id,
+        recipient_id: new.recipient_id,
+        recipient_id_guid: RecipientIdGuid::new(),
+        kind: new.kind,
+        routing_order: new.routing_order,
+        name: new.name,
+        email: new.email,
+        client_user_id: new.client_user_id,
+        access_code_hash,
+        note: new.note,
+        email_subject: new.email_subject,
+        email_body: new.email_body,
+        status: RecipientStatus::Created,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+    }
+}
+
+/// What an update does to a recipient's access code.
+enum CodeChange {
+    Keep,
+    Clear,
+    /// The hash of the new code, never the code.
+    Set(Secret),
+}
+
+/// The fields of a recipient an update gives; `None` keeps the stored one.
+struct RecipientChange {
+    routing_order: Option<u32>,
+    name: Option<String>,
+    email: Option<String>,
+    /// Empty: cleared.
+    client_user_id: Option<String>,
+    access_code: CodeChange,
+    note: Option<String>,
+    email_subject: Option<String>,
+    email_body: Option<String>,
+}
+
+/// The given fields of recipient `recipient_id`, checked as [`check_one`]
+/// checks them, and a new access code that is still to be hashed. A client
+/// sends back what a `GET` gave it, so a code of [`OMITTED`] keeps the stored
+/// one; an empty one clears it.
+fn check_change(
+    recipient_id: u32,
+    input: RecipientInput,
+) -> Result<(RecipientChange, Option<Secret>), ApiError> {
+    if input.require_id_lookup == Some(true) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    if input.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    if input.email.as_ref().is_some_and(|e| !email_is_valid(e)) {
+        return Err(ApiError::InvalidEmailAddressForRecipient {
+            recipient_id: recipient_id.to_string(),
+        });
+    }
+    let routing_order = match input.routing_order.as_deref() {
+        None | Some("") => None,
+        Some(raw) => Some(caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?),
+    };
+    let (access_code, new_code) = match input.access_code {
+        None => (CodeChange::Keep, None),
+        Some(code) if code == OMITTED => (CodeChange::Keep, None),
+        Some(code) if code.is_empty() => (CodeChange::Clear, None),
+        // Set once it is hashed.
+        Some(code) => (CodeChange::Keep, Some(Secret(code))),
+    };
+    let (email_subject, email_body) = match input.email_notification {
+        Some(n) => (n.email_subject, n.email_body),
+        None => (None, None),
+    };
+    let change = RecipientChange {
+        routing_order,
+        name: input.name,
+        email: input.email,
+        client_user_id: input.client_user_id,
+        access_code,
+        note: input.note,
+        email_subject,
+        email_body,
+    };
+    Ok((change, new_code))
+}
+
+impl RecipientChange {
+    /// `row` with the given fields. Its routing order is the state's, so it
+    /// is not set here.
+    fn applied_to(&self, row: &RecipientRow) -> RecipientRow {
+        let mut next = row.clone();
+        if let Some(name) = &self.name {
+            next.name = name.clone();
+        }
+        if let Some(email) = &self.email {
+            next.email = email.clone();
+        }
+        if let Some(id) = &self.client_user_id {
+            next.client_user_id = Some(id.clone()).filter(|id| !id.is_empty());
+        }
+        match &self.access_code {
+            CodeChange::Keep => {}
+            CodeChange::Clear => next.access_code_hash = None,
+            CodeChange::Set(hash) => next.access_code_hash = Some(hash.clone()),
+        }
+        if self.note.is_some() {
+            next.note = self.note.clone();
+        }
+        if self.email_subject.is_some() {
+            next.email_subject = self.email_subject.clone();
+        }
+        if self.email_body.is_some() {
+            next.email_body = self.email_body.clone();
+        }
+        next
+    }
+}
+
+/// `action` on `state`. The inner error is the one item's; the outer one,
+/// `ENVELOPE_IS_INCOMPLETE`, the whole call's.
+fn step(
+    state: &EnvelopeState,
+    action: &Action,
+    now: OffsetDateTime,
+) -> Result<Result<Transition, ApiError>, ApiError> {
+    match apply(state, action, now) {
+        Ok(next) => Ok(Ok(next)),
+        Err(e @ TransitionError::Incomplete) => Err(transition_error(e)),
+        Err(e) => Ok(Err(transition_error(e))),
+    }
+}
+
+/// The envelope's recipient `recipient_id`, or `UNKNOWN_ENVELOPE_RECIPIENT`.
+fn known(fresh: &Fresh, recipient_id: u32) -> Result<&RecipientRow, ApiError> {
+    fresh
+        .recipients
+        .iter()
+        .find(|row| row.recipient_id == recipient_id)
+        .ok_or_else(|| ApiError::UnknownEnvelopeRecipient {
+            recipient_id: recipient_id.to_string(),
+        })
+}
+
+/// Adds the recipients of `items` that can be added. One that would be beyond
+/// the [`MAX_ITEMS`] of the envelope is `INVALID_REQUEST_PARAMETER`.
+fn add(
+    items: &[(Named, Result<RecipientRow, ApiError>)],
+    fresh: &Fresh,
+    now: OffsetDateTime,
+) -> Result<Change<RecipientsResponse<RecipientItem>>, ApiError> {
+    fresh.check_open()?;
+    let mut change = fresh.unchanged();
+    let mut outcomes = Vec::with_capacity(items.len());
+    for (_, new) in items {
+        outcomes.push(match new {
+            Ok(row) => {
+                let order = Some(row.routing_order);
+                let recipient = RecipientState::new(row.recipient_id, row.kind, order);
+                match step(&change.state, &Action::AddRecipient(recipient), now)? {
+                    Ok(next) if next.state.recipients.len() > MAX_ITEMS => {
+                        Err(ApiError::InvalidRequestParameter)
+                    }
+                    Ok(next) => {
+                        change.take(next);
+                        change.recipients_added.push(row.clone());
+                        Ok(row)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e.clone()),
+        });
+    }
+
+    // As stored: a later recipient of the request may have moved the order.
+    let mut all = Vec::with_capacity(items.len());
+    for ((named, _), outcome) in items.iter().zip(outcomes) {
+        let item = match outcome {
+            Ok(row) => {
+                let state = change
+                    .state
+                    .recipients
+                    .iter()
+                    .find(|s| s.recipient_id == row.recipient_id)
+                    .ok_or_else(|| ApiError::internal("recipients", &"a recipient has no state"))?;
+                Item::Applied(recipient_response(&routed(row, state))?)
+            }
+            Err(e) => named.failed(&e)?,
+        };
+        all.push((named.kind, item));
+    }
+    let answer = listed_after(all, &change.state);
+    Ok(change.with(answer))
+}
+
+/// [`listed`], with the count and the order the envelope has in `state`.
+fn listed_after<R>(all: Vec<(RecipientKind, R)>, state: &EnvelopeState) -> RecipientsResponse<R> {
+    listed(all, state.recipients.len(), state.current_routing_order)
+}
+
+/// Changes the recipients of `items` that can be changed. One that stays as
+/// it is, in its fields and in the envelope's state, is neither written nor
+/// audited, but is refused like any other when it may not change.
+fn update(
+    items: &[(Named, Result<RecipientChange, ApiError>)],
+    fresh: &Fresh,
+    now: OffsetDateTime,
+) -> Result<Change<RecipientsUpdateSummary>, ApiError> {
+    fresh.check_open()?;
+    let mut change = fresh.unchanged();
+    let mut results = Vec::with_capacity(items.len());
+    for (named, own) in items {
+        let error = match to_change(named, own, fresh) {
+            Ok((row, own)) => {
+                let action = Action::ChangeRecipient {
+                    recipient_id: row.recipient_id,
+                    routing_order: own.routing_order,
+                };
+                match step(&change.state, &action, now)? {
+                    Ok(next) => {
+                        let after = own.applied_to(row);
+                        let differs = after != *row;
+                        if differs || next.state != change.state {
+                            change.take(next);
+                        }
+                        if differs {
+                            change.recipients_changed.push(after);
+                        }
+                        None
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            Err(e) => Some(e),
+        };
+        let row = named.id.clone().and_then(|id| known(fresh, id)).ok();
+        results.push(RecipientUpdateResponse {
+            recipient_id: named.shown.clone(),
+            recipient_id_guid: row.map(|row| row.recipient_id_guid.to_string()),
+            error_details: error.as_ref().map(ErrorDetails::of_item).transpose()?,
+        });
+    }
+    Ok(change.with(RecipientsUpdateSummary {
+        recipient_update_results: results,
+    }))
+}
+
+/// The stored recipient an item of an update names and the fields it gives,
+/// or why it cannot be changed: its ID, its type, then its fields.
+fn to_change<'a>(
+    named: &Named,
+    own: &'a Result<RecipientChange, ApiError>,
+    fresh: &'a Fresh,
+) -> Result<(&'a RecipientRow, &'a RecipientChange), ApiError> {
+    let row = known(fresh, named.id()?)?;
+    if row.kind != named.kind {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    match own {
+        Ok(own) => Ok((row, own)),
+        Err(e) => Err(e.clone()),
+    }
+}
+
+/// Removes the recipients of `items` that can be removed.
+fn remove(
+    items: &[Named],
+    fresh: &Fresh,
+    now: OffsetDateTime,
+) -> Result<Change<RecipientsResponse<RecipientItem>>, ApiError> {
+    fresh.check_open()?;
+    let mut change = fresh.unchanged();
+    let mut all = Vec::with_capacity(items.len());
+    for named in items {
+        let item = match named.id().and_then(|id| known(fresh, id)) {
+            Ok(row) => {
+                let recipient_id = row.recipient_id;
+                let action = Action::RemoveRecipient { recipient_id };
+                match step(&change.state, &action, now)? {
+                    Ok(next) => {
+                        change.take(next);
+                        change.recipients_removed.push(recipient_id);
+                        Item::Applied(recipient_response(row)?)
+                    }
+                    Err(e) => named.failed(&e)?,
+                }
+            }
+            Err(e) => named.failed(&e)?,
+        };
+        all.push((named.kind, item));
+    }
+    let answer = listed_after(all, &change.state);
+    Ok(change.with(answer))
+}
+
+/// Removes the recipient the path names with `raw`; every error is the
+/// call's.
+fn remove_one(
+    raw: &str,
+    fresh: &Fresh,
+    now: OffsetDateTime,
+) -> Result<Change<RecipientsResponse>, ApiError> {
+    fresh.check_open()?;
+    let recipient_id = checked_id(raw)?;
+    let Ok(row) = known(fresh, recipient_id) else {
+        return Err(ApiError::InvalidRecipientId {
+            recipient_id: shown_id(raw),
+        });
+    };
+    let mut change = fresh.unchanged();
+    let action = Action::RemoveRecipient { recipient_id };
+    let next = step(&change.state, &action, now)??;
+    change.take(next);
+    change.recipients_removed.push(recipient_id);
+    let answer = listed_after(vec![(row.kind, recipient_response(row)?)], &change.state);
+    Ok(change.with(answer))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -343,6 +984,65 @@ mod tests {
         }))
         .unwrap();
         assert!(r.signers.unwrap().is_empty());
+    }
+
+    #[test]
+    fn recipient_ref_accepts_unknown_fields() {
+        // Any type in a field that is not read.
+        let all: RecipientsInput<RecipientRef> = serde_json::from_value(json!({
+            "carbonCopies": [{"recipientId": 2, "name": 7, "routingOrder": {}}],
+            "signers": [{"email": []}],
+        }))
+        .unwrap();
+        let got: Vec<_> = all
+            .by_kind()
+            .into_iter()
+            .map(|(kind, r)| (kind, r.recipient_id))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (RecipientKind::Signer, None),
+                (RecipientKind::CarbonCopy, Some("2".to_owned())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_change_holds_what_was_given() {
+        let check = |v| check_change(3, input(v));
+        let (own, code) = check(json!({"recipientId": "3", "routingOrder": ""})).unwrap();
+        assert!(own.name.is_none() && own.email.is_none() && own.routing_order.is_none());
+        assert!(matches!(own.access_code, CodeChange::Keep) && code.is_none());
+        for (sent, clears, hashed) in [
+            (OMITTED, false, None),
+            ("", true, None),
+            ("new", false, Some(Secret("new".to_owned()))),
+        ] {
+            let (own, code) = check(json!({ "accessCode": sent })).unwrap();
+            assert_eq!(matches!(own.access_code, CodeChange::Clear), clears);
+            assert!(!matches!(own.access_code, CodeChange::Set(_)));
+            assert_eq!(code, hashed);
+        }
+        for (body, error) in [
+            (json!({"name": " "}), ApiError::InvalidRequestParameter),
+            (
+                json!({"routingOrder": "0"}),
+                ApiError::InvalidRequestParameter,
+            ),
+            (
+                json!({"requireIdLookup": true}),
+                ApiError::InvalidRequestParameter,
+            ),
+            (
+                json!({"email": ""}),
+                ApiError::InvalidEmailAddressForRecipient {
+                    recipient_id: "3".to_owned(),
+                },
+            ),
+        ] {
+            assert_eq!(check(body).err(), Some(error));
+        }
     }
 
     #[test]

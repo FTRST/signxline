@@ -22,8 +22,13 @@
 //! `PDF_VALIDATION_FAILED`. Every step runs outside any transaction.
 //!
 //! [`put_all`] writes the blobs (`application/pdf`); [`discard`] deletes
-//! them again. Clean-up is explicit, never in `Drop`: the create flow calls
-//! [`discard`] only for a failure that happens before it calls `commit`.
+//! them again. Clean-up is explicit, never in `Drop`: a request deletes the
+//! blobs it put only for a failure that happens before it calls `commit`, and
+//! the blobs it replaced or removed only after its commit succeeded.
+//!
+//! The document operations ([`crate::documents`]) check and decode what they
+//! receive with the same functions; [`request_file_name`] reads the name of a
+//! document sent as the body itself.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -134,7 +139,7 @@ pub fn check_documents(docs: Vec<DocumentInput>) -> Result<Vec<DocumentSpec>, Ap
 
 /// The extension a document is read as, lower case: `given` without a
 /// leading dot, else the part of `name` after its last dot, else `pdf`.
-fn file_extension(given: Option<&str>, name: &str) -> String {
+pub(crate) fn file_extension(given: Option<&str>, name: &str) -> String {
     let given = given.map(str::trim).filter(|e| !e.is_empty());
     let ext = match given {
         Some(e) => e.trim_start_matches('.'),
@@ -248,7 +253,7 @@ pub async fn receive(
 
 /// Decodes the inline content of the `index`th document. Text that is not
 /// base64 is `INVALID_REQUEST_BODY` with the field's path, never its text.
-fn decode(text: &str, index: usize) -> Result<Vec<u8>, ApiError> {
+pub(crate) fn decode(text: &str, index: usize) -> Result<Vec<u8>, ApiError> {
     STANDARD_PAD_INDIFFERENT
         .decode(text.as_bytes())
         .map_err(|_| ApiError::InvalidRequestBody {
@@ -330,6 +335,37 @@ pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
     caller_id(&found?).ok()
 }
 
+/// The `filename` parameter (its name in any case, its value quoted or not)
+/// of a request's own `Content-Disposition`; none without the header or the
+/// parameter, or when it is empty. Two headers or two such parameters, or a
+/// value that is not UTF-8, are `INVALID_REQUEST_PARAMETER`: which name is
+/// meant cannot be told.
+pub fn request_file_name(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    let text =
+        std::str::from_utf8(value.as_bytes()).map_err(|_| ApiError::InvalidRequestParameter)?;
+    let mut found = None;
+    // The first item is the disposition itself.
+    for item in split_params(text).into_iter().skip(1) {
+        let Some((name, value)) = item.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("filename") {
+            if found.is_some() {
+                return Err(ApiError::InvalidRequestParameter);
+            }
+            found = Some(unquote(value.trim()));
+        }
+    }
+    Ok(found.filter(|name| !name.is_empty()))
+}
+
 /// `text` split at each `;` that is not inside a quoted string.
 fn split_params(text: &str) -> Vec<&str> {
     let mut items = Vec::new();
@@ -400,7 +436,7 @@ pub async fn put_all(
 pub async fn discard(blobs: &Blobs, metas: &[BlobMeta]) {
     for meta in metas {
         if blobs.delete(meta).await.is_err() {
-            tracing::warn!(blob = %meta.id, "could not delete the blob of a failed request");
+            tracing::warn!(blob = %meta.id, "could not delete a blob no document needs");
         }
     }
 }
@@ -452,6 +488,54 @@ mod tests {
             HeaderValue::from_static("form-data; documentid=1"),
         );
         assert_eq!(part_document_id(&two), None);
+    }
+
+    #[test]
+    fn file_name_from_disposition() {
+        for (value, expected) in [
+            ("attachment; filename=\"a;b.pdf\"", Ok(Some("a;b.pdf"))),
+            ("file; FileName=a.pdf; documentid=1", Ok(Some("a.pdf"))),
+            ("file; filename=\"a\\\"b.pdf\"", Ok(Some("a\"b.pdf"))),
+            ("file; filename=\"\"", Ok(None)),
+            ("file; documentid=1", Ok(None)),
+            ("filename=a.pdf", Ok(None)),
+            (
+                "file; filename=a.pdf; filename=b.pdf",
+                Err(ApiError::InvalidRequestParameter),
+            ),
+        ] {
+            assert_eq!(
+                request_file_name(&disposition(value)),
+                expected.map(|name| name.map(str::to_owned)),
+                "{value}"
+            );
+        }
+        assert_eq!(request_file_name(&HeaderMap::new()), Ok(None));
+        let mut headers = HeaderMap::new();
+        let mut insert = |bytes: &[u8]| {
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_bytes(bytes).unwrap(),
+            );
+            request_file_name(&headers)
+        };
+        assert_eq!(
+            insert("file; filename=\"é.pdf\"".as_bytes()),
+            Ok(Some("é.pdf".to_owned()))
+        );
+        assert_eq!(
+            insert(b"file; filename=\"\xff.pdf\""),
+            Err(ApiError::InvalidRequestParameter)
+        );
+        let mut two = disposition("file; filename=a.pdf");
+        two.append(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("file; filename=a.pdf"),
+        );
+        assert_eq!(
+            request_file_name(&two),
+            Err(ApiError::InvalidRequestParameter)
+        );
     }
 
     #[test]

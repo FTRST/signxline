@@ -14,21 +14,25 @@ use axum::middleware;
 use axum::routing::{MethodRouter, delete, get, post, put};
 
 use crate::account;
+use crate::custom_fields;
+use crate::documents;
 use crate::envelopes;
 use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::host::require_rest_host;
 use crate::list;
+use crate::recipients;
 use crate::state::ApiState;
 
 /// The prefix of every row of [`ROUTES`].
 pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
 
-/// The largest body, in bytes, of an update and of a list by IDs (1 MiB).
-/// Neither takes a document, so the limit that makes room for documents
+/// The largest body, in bytes, of an operation that takes no document: an
+/// update, a list by IDs, and the operations on recipients, custom fields and
+/// the documents to delete (1 MiB). The limit that makes room for documents
 /// would only let a caller make the server hold that much for nothing. It is
-/// ample for what they read: a subject, a blurb and a reason, or 1000
-/// envelope IDs (about 40 KB).
+/// ample for what they read: a subject, a blurb and a reason, 1000 envelope
+/// IDs (about 40 KB), or a list of recipients or fields.
 const SMALL_BODY_LIMIT: usize = 1 << 20;
 
 /// One operation of the contract, named after its `operationId` without
@@ -272,15 +276,16 @@ pub fn router(state: Arc<ApiState>) -> Router {
 /// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed); a known
 /// path with another method is axum's `405` with `Allow`. Bodies are
 /// limited to `api`'s [`body_limit`](crate::config::ApiConfig::body_limit),
-/// and to [`SMALL_BODY_LIMIT`] where [`handler_for`] says so.
+/// and to less where [`handler_for`] says so.
 fn inner(state: Arc<ApiState>) -> Router {
     let body_limit = state.config.body_limit();
+    let document_limit = usize::try_from(state.config.document_max_bytes).unwrap_or(usize::MAX);
     ROUTES
         .iter()
         .fold(Router::new(), |router, (_, path, op)| {
             router.route(
                 &format!("{ACCOUNT_PREFIX}{path}"),
-                handler_for(*op, body_limit),
+                handler_for(*op, body_limit, document_limit),
             )
         })
         .fallback(resource_not_found)
@@ -292,9 +297,15 @@ fn inner(state: Arc<ApiState>) -> Router {
 /// operation without a handler does not compile. The method of each arm is
 /// the one of its row in [`ROUTES`]; `every_route_is_served` checks that.
 /// A limit set here is inside the router's own, `body_limit`, and so replaces
-/// it for that route.
-fn handler_for(op: Operation, body_limit: usize) -> MethodRouter<Arc<ApiState>> {
+/// it for that route: [`SMALL_BODY_LIMIT`], or `document_limit` for a body
+/// that is one document.
+fn handler_for(
+    op: Operation,
+    body_limit: usize,
+    document_limit: usize,
+) -> MethodRouter<Arc<ApiState>> {
     let small = DefaultBodyLimit::max(SMALL_BODY_LIMIT.min(body_limit));
+    let one_document = DefaultBodyLimit::max(document_limit.min(body_limit));
     match op {
         Operation::AccountsGetAccount => get(account::get_account),
         // Each `not_built` is built by a later task of Plan 1.3.
@@ -307,20 +318,26 @@ fn handler_for(op: Operation, body_limit: usize) -> MethodRouter<Arc<ApiState>> 
         Operation::EnvelopesGetEnvelope => get(envelopes::get_envelope),
         Operation::EnvelopesPutEnvelope => put(envelopes::put_envelope).layer(small),
         Operation::AuditEventsGetAuditEvents => get(not_built),
-        Operation::CustomFieldsDeleteCustomFields => delete(not_built),
-        Operation::CustomFieldsGetCustomFields => get(not_built),
-        Operation::CustomFieldsPostCustomFields => post(not_built),
-        Operation::CustomFieldsPutCustomFields => put(not_built),
-        Operation::DocumentsDeleteDocuments => delete(not_built),
-        Operation::DocumentsGetDocuments => get(not_built),
-        Operation::DocumentsPutDocuments => put(not_built),
-        Operation::DocumentsGetDocument => get(not_built),
-        Operation::DocumentsPutDocument => put(not_built),
-        Operation::RecipientsDeleteRecipients => delete(not_built),
-        Operation::RecipientsGetRecipients => get(not_built),
-        Operation::RecipientsPostRecipients => post(not_built),
-        Operation::RecipientsPutRecipients => put(not_built),
-        Operation::RecipientsDeleteRecipient => delete(not_built),
+        Operation::CustomFieldsDeleteCustomFields => {
+            delete(custom_fields::delete_custom_fields).layer(small)
+        }
+        Operation::CustomFieldsGetCustomFields => get(custom_fields::get_custom_fields),
+        Operation::CustomFieldsPostCustomFields => {
+            post(custom_fields::add_custom_fields).layer(small)
+        }
+        Operation::CustomFieldsPutCustomFields => {
+            put(custom_fields::update_custom_fields).layer(small)
+        }
+        Operation::DocumentsDeleteDocuments => delete(documents::delete_documents).layer(small),
+        Operation::DocumentsGetDocuments => get(documents::get_documents),
+        Operation::DocumentsPutDocuments => put(documents::put_documents),
+        Operation::DocumentsGetDocument => get(documents::get_document),
+        Operation::DocumentsPutDocument => put(documents::put_document).layer(one_document),
+        Operation::RecipientsDeleteRecipients => delete(recipients::remove_recipients).layer(small),
+        Operation::RecipientsGetRecipients => get(recipients::get_recipients),
+        Operation::RecipientsPostRecipients => post(recipients::add_recipients).layer(small),
+        Operation::RecipientsPutRecipients => put(recipients::update_recipients).layer(small),
+        Operation::RecipientsDeleteRecipient => delete(recipients::remove_recipient),
         Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId => get(not_built),
         Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
             get(not_built)
