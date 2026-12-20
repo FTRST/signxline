@@ -11,12 +11,13 @@ use std::sync::Arc;
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use signxline_core::crypto::{self, CryptoError};
 use signxline_core::{AccountId, BlobId, KeyRing, Secret};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::{Account, BlobMeta};
 
@@ -70,6 +71,36 @@ impl std::fmt::Debug for Blobs {
     }
 }
 
+/// An object whose key has the form of a blob's, `<accountId>/<blobId>`,
+/// last modified before a sweep's cut-off (spec §8.3). It names the blob
+/// only, never a free key: [`Blobs::delete_stale`] deletes `<accountId>/<blobId>`
+/// and nothing else. It holds no secret and no content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleObject {
+    account: AccountId,
+    blob: BlobId,
+    last_modified: OffsetDateTime,
+}
+
+impl StaleObject {
+    pub fn account(&self) -> AccountId {
+        self.account
+    }
+
+    pub fn blob(&self) -> BlobId {
+        self.blob
+    }
+
+    pub fn last_modified(&self) -> OffsetDateTime {
+        self.last_modified
+    }
+
+    /// The object's key, `<accountId>/<blobId>`.
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.account, self.blob)
+    }
+}
+
 /// The key a data key is wrapped under: one name per account, so a data key
 /// presented with another account's key is refused as the wrong key.
 fn kek_id(account: AccountId) -> String {
@@ -78,6 +109,27 @@ fn kek_id(account: AccountId) -> String {
 
 fn aad(account: AccountId, blob: BlobId) -> String {
     format!("{account}/{blob}")
+}
+
+/// A GUID in the one form blob keys use: lower-case and hyphenated, without
+/// braces or a prefix.
+fn strict_guid(s: &str) -> Option<Uuid> {
+    let u = Uuid::parse_str(s).ok()?;
+    (u.hyphenated().to_string() == s).then_some(u)
+}
+
+/// The account and blob of a key of exactly two segments, each a strict
+/// GUID; `None` for every other key.
+fn blob_key(key: &str) -> Option<(AccountId, BlobId)> {
+    let (account, blob) = key.split_once('/')?;
+    Some((AccountId(strict_guid(account)?), BlobId(strict_guid(blob)?)))
+}
+
+fn last_modified(meta: &ObjectMeta) -> Result<OffsetDateTime, BlobError> {
+    let t = meta.last_modified;
+    let nanos = i128::from(t.timestamp()) * 1_000_000_000 + i128::from(t.timestamp_subsec_nanos());
+    OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .map_err(|_| BlobError::Backend("an object's modification time is out of range".into()))
 }
 
 impl Blobs {
@@ -164,11 +216,52 @@ impl Blobs {
     /// Deletes a blob. Deleting one that is already gone succeeds, so a
     /// retried job can delete again.
     pub async fn delete(&self, meta: &BlobMeta) -> Result<(), BlobError> {
-        match self
-            .store
-            .delete(&Path::from(meta.storage_key.as_str()))
-            .await
-        {
+        self.delete_key(&meta.storage_key).await
+    }
+
+    /// The objects whose key is exactly `<accountId>/<blobId>`, both
+    /// lower-case hyphenated GUIDs, last modified strictly before
+    /// `older_than`, ordered by key. Every other key (`_health/`, one
+    /// segment, three or more, upper case, braces) is skipped. It walks the
+    /// store one level at a time (`list_with_delimiter`), so it never
+    /// descends below an account folder.
+    pub async fn list_stale(
+        &self,
+        older_than: OffsetDateTime,
+    ) -> Result<Vec<StaleObject>, BlobError> {
+        let mut stale = Vec::new();
+        let top = self.store.list_with_delimiter(None).await?;
+        for prefix in top.common_prefixes {
+            if strict_guid(prefix.as_ref()).is_none() {
+                continue;
+            }
+            let inner = self.store.list_with_delimiter(Some(&prefix)).await?;
+            for object in &inner.objects {
+                let Some((account, blob)) = blob_key(object.location.as_ref()) else {
+                    continue;
+                };
+                let modified = last_modified(object)?;
+                if modified < older_than {
+                    stale.push(StaleObject {
+                        account,
+                        blob,
+                        last_modified: modified,
+                    });
+                }
+            }
+        }
+        stale.sort_by_key(StaleObject::key);
+        Ok(stale)
+    }
+
+    /// Deletes the object of `object`, `<accountId>/<blobId>`. Deleting one
+    /// that is already gone succeeds.
+    pub async fn delete_stale(&self, object: &StaleObject) -> Result<(), BlobError> {
+        self.delete_key(&object.key()).await
+    }
+
+    async fn delete_key(&self, key: &str) -> Result<(), BlobError> {
+        match self.store.delete(&Path::from(key)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -186,6 +279,37 @@ impl Blobs {
             Ok(())
         } else {
             Err(BlobError::Backend("health object read back wrong".into()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_key_takes_only_two_strict_guids() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(
+            blob_key(&format!("{a}/{b}")),
+            Some((AccountId(a), BlobId(b)))
+        );
+        let upper = |u: Uuid| u.to_string().to_uppercase();
+        for key in [
+            format!("{a}"),
+            format!("{a}/"),
+            format!("/{b}"),
+            format!("{a}/{b}/{b}"),
+            format!("_health/{b}"),
+            format!("{}/{b}", upper(a)),
+            format!("{a}/{}", upper(b)),
+            format!("{{{a}}}/{b}"),
+            format!("{a}/{{{b}}}"),
+            format!("{}/{b}", a.simple()),
+            format!("{a}/{}", b.urn()),
+            format!(" {a}/{b}"),
+        ] {
+            assert_eq!(blob_key(&key), None, "{key}");
         }
     }
 }

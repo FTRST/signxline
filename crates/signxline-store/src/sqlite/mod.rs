@@ -1,24 +1,26 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use signxline_core::audit::AuditRecord;
+use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, Secret, UserId,
 };
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::envelopes::{
-    actor_from_db, actor_to_db, check_account, check_envelope, envelope_status, folder,
-    recipient_kind, recipient_status, u32_from_db, u64_from_db, u64_to_db,
+    BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
+    envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
+    u32_from_db, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -29,9 +31,10 @@ use crate::oauth::{
 use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
     Account, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, CustomFieldRow,
-    DocumentRow, Driver, EnvelopeRow, InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose,
-    LoginSession, Membership, Migration, NewJob, RecipientRow, RefreshToken, RefreshUse, Role,
-    RsaPublicKey, SchemaState, SigningKey, Store, StoreError, Tx, User, UserStatus, Viewer,
+    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, InstanceInfo, IntegrationKey,
+    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, Purge, RecipientRow,
+    RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError, Tx,
+    User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -794,6 +797,81 @@ async fn delete_blob_row(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+fn purge_state_row(r: &SqliteRow) -> Result<PurgeState, StoreError> {
+    Ok((
+        envelope_status(&r.try_get::<String, _>("status")?)?,
+        folder(&r.try_get::<String, _>("folder")?)?,
+        opt_time(r, "deleted_at")?,
+    ))
+}
+
+fn disclosure_row(r: &SqliteRow) -> Result<DisclosureRow, StoreError> {
+    Ok(DisclosureRow {
+        account_id: id(&r.try_get::<String, _>("account_id")?)?,
+        lang: r.try_get("lang")?,
+        fields: json(&r.try_get::<String, _>("fields")?)?,
+        updated_at: from_millis(r.try_get("updated_at")?)?,
+    })
+}
+
+/// Appends the `WHERE` of `list_envelopes`: the account, the viewer (its
+/// sender, or an admin) and each filter of `f`, every value a bound
+/// parameter.
+fn push_list_where(
+    q: &mut QueryBuilder<Sqlite>,
+    account: AccountId,
+    viewer: &Viewer,
+    f: &EnvelopeFilter,
+) {
+    q.push(" WHERE account_id = ")
+        .push_bind(account.to_string())
+        .push(" AND (")
+        .push_bind(viewer.admin)
+        .push(" OR sender_user_id = ")
+        .push_bind(viewer.user.to_string())
+        .push(")");
+    if let Some(from) = f.from {
+        q.push(" AND last_status_at >= ").push_bind(millis(from));
+    }
+    if let Some(to) = f.to {
+        q.push(" AND last_status_at < ").push_bind(millis(to));
+    }
+    if let Some(statuses) = &f.statuses {
+        push_in(q, "status", statuses.iter().map(|s| s.as_str().to_owned()));
+    }
+    if let Some(ids) = &f.ids {
+        push_in(q, "id", ids.iter().map(|e| e.to_string()));
+    }
+    match &f.folders {
+        // The recycle bin only when it is named (D-0004).
+        None => {
+            q.push(" AND folder <> ")
+                .push_bind(Folder::RecycleBin.as_str());
+        }
+        Some(folders) => push_in(q, "folder", folders.iter().map(|f| f.as_str().to_owned())),
+    }
+}
+
+/// Appends ` AND <column> IN (?, …)`, one bound parameter per value. An
+/// empty list matches nothing.
+fn push_in(
+    q: &mut QueryBuilder<Sqlite>,
+    column: &'static str,
+    values: impl Iterator<Item = String>,
+) {
+    let mut values = values.peekable();
+    if values.peek().is_none() {
+        q.push(" AND 1 = 0");
+        return;
+    }
+    q.push(" AND ").push(column).push(" IN (");
+    let mut list = q.separated(", ");
+    for v in values {
+        list.push_bind(v);
+    }
+    list.push_unseparated(")");
 }
 
 /// Inserts `k` as a live key with `sql`, which names the columns in
@@ -2128,6 +2206,164 @@ impl Tx for SqliteTx {
         .iter()
         .map(audit_row)
         .collect()
+    }
+
+    async fn list_envelopes(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &EnvelopeFilter,
+    ) -> Result<(Vec<EnvelopeRow>, u64), StoreError> {
+        let mut q = QueryBuilder::<Sqlite>::new(format!("SELECT {ENVELOPE_COLUMNS} FROM envelope"));
+        push_list_where(&mut q, account, viewer, filter);
+        q.push(" ORDER BY last_status_at, id LIMIT ")
+            .push_bind(i64::from(filter.count))
+            .push(" OFFSET ")
+            .push_bind(i64::from(filter.start));
+        let rows = q
+            .build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(envelope_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        // `BEGIN IMMEDIATE` holds the write lock, so the count sees the same
+        // rows as the list.
+        let mut c = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM envelope");
+        push_list_where(&mut c, account, viewer, filter);
+        let total: i64 = c
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok((rows, u64_from_db(total)?))
+    }
+
+    async fn get_disclosure(
+        &mut self,
+        account: AccountId,
+        lang: &str,
+    ) -> Result<Option<DisclosureRow>, StoreError> {
+        sqlx::query(
+            "SELECT account_id, lang, fields, updated_at FROM consumer_disclosure
+             WHERE account_id = ? AND lang = ?",
+        )
+        .bind(account.to_string())
+        .bind(lang)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(disclosure_row)
+        .transpose()
+    }
+
+    async fn put_disclosure(
+        &mut self,
+        account: AccountId,
+        d: &DisclosureRow,
+    ) -> Result<(), StoreError> {
+        check_account(d.account_id, account)?;
+        sqlx::query(
+            "INSERT INTO consumer_disclosure (account_id, lang, fields, updated_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT (account_id, lang) DO UPDATE SET
+                fields = excluded.fields, updated_at = excluded.updated_at",
+        )
+        .bind(account.to_string())
+        .bind(&d.lang)
+        .bind(to_json(&d.fields))
+        .bind(millis(d.updated_at))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn purge_draft(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+        deleted_at: OffsetDateTime,
+        retention: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Purge, StoreError> {
+        let cutoff = purge_cutoff(now, retention)?;
+        // `BEGIN IMMEDIATE` holds the write lock, so no other writer changes
+        // the documents between this read and the delete below.
+        let metas = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {BLOB_COLUMNS}
+             FROM document d
+             JOIN envelope e ON e.id = d.envelope_id
+             JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
+             WHERE e.account_id = ? AND e.id = ?
+             ORDER BY d.document_id"
+        )))
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(blob_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        // The one statement that decides. Its children go by cascade; audit
+        // events have no foreign key and stay.
+        let done = sqlx::query(
+            "DELETE FROM envelope
+             WHERE account_id = ? AND id = ? AND status = ? AND folder = ?
+               AND deleted_at IS NOT NULL AND deleted_at <= ?",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .bind(EnvelopeStatus::Created.as_str())
+        .bind(Folder::RecycleBin.as_str())
+        .bind(millis(cutoff))
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            for m in &metas {
+                delete_blob_row(&mut self.tx, account, m.id).await?;
+            }
+            return Ok(Purge::Purged(metas));
+        }
+        // Only tells "not due yet" from "nothing to do"; nothing changed.
+        let found = sqlx::query(
+            "SELECT status, folder, deleted_at FROM envelope WHERE account_id = ? AND id = ?",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(purge_state_row)
+        .transpose()?;
+        Ok(purge_miss(found, deleted_at))
+    }
+
+    async fn blob_ids_present(
+        &mut self,
+        blobs: &[(AccountId, BlobId)],
+    ) -> Result<HashSet<BlobId>, StoreError> {
+        let mut present = HashSet::new();
+        for chunk in blobs.chunks(BLOB_CHECK_CHUNK) {
+            let mut q = QueryBuilder::<Sqlite>::new("SELECT id FROM blob WHERE ");
+            {
+                let mut pairs = q.separated(" OR ");
+                for (account, blob) in chunk {
+                    pairs
+                        .push("(account_id = ")
+                        .push_bind_unseparated(account.to_string())
+                        .push_unseparated(" AND id = ")
+                        .push_bind_unseparated(blob.to_string())
+                        .push_unseparated(")");
+                }
+            }
+            let ids = q
+                .build_query_scalar::<String>()
+                .fetch_all(&mut *self.tx)
+                .await?;
+            for found in ids {
+                present.insert(id(&found)?);
+            }
+        }
+        Ok(present)
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError> {

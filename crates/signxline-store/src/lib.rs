@@ -14,7 +14,7 @@ pub mod sqlite;
 pub mod storetest;
 mod time_text;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,9 +26,10 @@ use signxline_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-pub use blobs::{BlobConfig, BlobError, Blobs};
+pub use blobs::{BlobConfig, BlobError, Blobs, StaleObject};
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeRow, RecipientRow, Viewer,
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Purge,
+    RecipientRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -540,6 +541,70 @@ pub trait Tx: Send {
         viewer: &Viewer,
         envelope: EnvelopeId,
     ) -> Result<Vec<AuditEventRow>, StoreError>;
+
+    /// The account's envelopes visible to `viewer` that match `filter`
+    /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from
+    /// `filter.start`, at most `filter.count` of them; and how many match in
+    /// all, `start` and `count` aside. The account, viewer and every filter
+    /// are in the statement's `WHERE`, each value a bound parameter.
+    async fn list_envelopes(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &EnvelopeFilter,
+    ) -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+
+    // ---------------------------------------------------- consumer disclosure
+
+    /// The account's disclosure in `lang`, exactly as stored.
+    async fn get_disclosure(
+        &mut self,
+        account: AccountId,
+        lang: &str,
+    ) -> Result<Option<DisclosureRow>, StoreError>;
+    /// Stores the disclosure, or replaces the account's one in its language,
+    /// in one statement. A row of another account than the call's is a `Db`
+    /// error.
+    async fn put_disclosure(
+        &mut self,
+        account: AccountId,
+        disclosure: &DisclosureRow,
+    ) -> Result<(), StoreError>;
+
+    // ------------------------------------------------------------- purge
+
+    /// Purges the draft `envelope` of the account deleted at `deleted_at`
+    /// (the purge job's payload), if it is due. In this transaction it reads
+    /// the blob metas of the envelope's documents, then runs one conditional
+    /// `DELETE` of the envelope: still `created`, in `recyclebin`, and
+    /// deleted at or before `now` minus `retention`. On PostgreSQL it first
+    /// locks the envelope's row (`FOR UPDATE`), then its documents' rows, and
+    /// waits there for a writer that holds them; every later statement sees
+    /// what that writer committed, so a restore that commits first wins.
+    /// Lock order: a transaction that writes an envelope's children takes
+    /// the envelope's row first (its compare-and-set) where it can; one that
+    /// locks a child first may deadlock with a purge, and PostgreSQL then
+    /// aborts one of the two (40P01), which changes nothing. If it deleted the
+    /// envelope, its children went with it (cascade) and the documents'
+    /// `blob` rows are deleted too: `Purged` with their metas, for the
+    /// caller to delete the objects after the commit. Otherwise nothing
+    /// changes: `NotDue` or `Gone` (see [`Purge`]). Audit events are never
+    /// deleted.
+    async fn purge_draft(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+        deleted_at: OffsetDateTime,
+        retention: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Purge, StoreError>;
+
+    /// Which of `blobs` have a `blob` row: an ID counts only with its own
+    /// account, so a blob of another account is not present for this one.
+    async fn blob_ids_present(
+        &mut self,
+        blobs: &[(AccountId, BlobId)],
+    ) -> Result<HashSet<BlobId>, StoreError>;
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;

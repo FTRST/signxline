@@ -4,12 +4,14 @@
 //! No row here holds document bytes; a recipient's access code is held only
 //! as its hash, which `Debug` does not show.
 
+use std::time::Duration;
+
 use signxline_core::audit::{Actor, AuditRecord};
 use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientKind, RecipientStatus};
 use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret, UserId};
 use time::OffsetDateTime;
 
-use crate::StoreError;
+use crate::{BlobMeta, StoreError};
 
 /// Who reads or writes an envelope. An envelope is visible to its sender
 /// and to the account's admins; to anyone else it does not exist.
@@ -116,7 +118,80 @@ pub struct DisclosureRow {
     pub updated_at: OffsetDateTime,
 }
 
+/// What `list_envelopes` returns (spec §8.2). Each `Some` narrows the list;
+/// `None` does not filter. An empty list (`Some(vec![])`) matches nothing.
+/// `from` is inclusive and `to` exclusive, both on `last_status_at`: the
+/// spec does not say, and a half-open range lets two lists split at one time
+/// without overlap. Envelopes in the recycle bin are listed only when
+/// `folders` names `recyclebin` (D-0004). The list starts at `start` (from
+/// 0) and holds at most `count` rows; a `count` of 0 lists none, but the
+/// total is still counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnvelopeFilter {
+    pub from: Option<OffsetDateTime>,
+    pub to: Option<OffsetDateTime>,
+    pub statuses: Option<Vec<EnvelopeStatus>>,
+    pub ids: Option<Vec<EnvelopeId>>,
+    pub folders: Option<Vec<Folder>>,
+    pub start: u32,
+    pub count: u32,
+}
+
+/// The result of `purge_draft`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Purge {
+    /// The draft and its children are gone, with its documents' `blob`
+    /// rows. The caller deletes these blobs' objects after the commit.
+    Purged(Vec<BlobMeta>),
+    /// The same deletion (the stored `deleted_at` equals the job's, to the
+    /// millisecond) is not due yet: the retention was raised since the job
+    /// was enqueued. The caller enqueues it again at `deleted_at` plus the
+    /// retention. `deleted_at` is the stored one.
+    NotDue { deleted_at: OffsetDateTime },
+    /// Nothing to do: purged already, restored, sent, never there, or
+    /// deleted again later (that deletion has its own job).
+    Gone,
+}
+
 // ------------------------------------------------------- column conversions
+
+/// How many `(account, blob)` pairs one `blob_ids_present` statement checks:
+/// two parameters each, under SQLite's oldest limit of 999.
+pub(crate) const BLOB_CHECK_CHUNK: usize = 400;
+
+/// `now` minus the retention: a draft deleted at or before it is due.
+pub(crate) fn purge_cutoff(
+    now: OffsetDateTime,
+    retention: Duration,
+) -> Result<OffsetDateTime, StoreError> {
+    time::Duration::try_from(retention)
+        .ok()
+        .and_then(|r| now.checked_sub(r))
+        .ok_or_else(|| StoreError::Db("retention out of range".into()))
+}
+
+/// Two times in the same millisecond: what both drivers keep of a
+/// `deleted_at` (SQLite stores milliseconds).
+pub(crate) fn same_millis(a: OffsetDateTime, b: OffsetDateTime) -> bool {
+    a.unix_timestamp_nanos().div_euclid(1_000_000) == b.unix_timestamp_nanos().div_euclid(1_000_000)
+}
+
+/// An envelope's status, folder and `deleted_at`, as `purge_miss` reads them.
+pub(crate) type PurgeState = (EnvelopeStatus, Folder, Option<OffsetDateTime>);
+
+/// The result of a purge whose `DELETE` removed no row, from the envelope's
+/// state as read after it (`None`: no envelope of the account with that ID).
+/// `payload` is the job's `deleted_at`.
+pub(crate) fn purge_miss(found: Option<PurgeState>, payload: OffsetDateTime) -> Purge {
+    match found {
+        Some((EnvelopeStatus::Created, Folder::RecycleBin, Some(stored)))
+            if same_millis(stored, payload) =>
+        {
+            Purge::NotDue { deleted_at: stored }
+        }
+        _ => Purge::Gone,
+    }
+}
 
 pub(crate) fn envelope_status(s: &str) -> Result<EnvelopeStatus, StoreError> {
     EnvelopeStatus::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope status {s:?}")))
@@ -231,6 +306,46 @@ mod tests {
         let text = format!("{r:?}");
         assert!(text.contains("Secret(***)"), "{text}");
         assert!(!text.contains("hidden-value"), "{text}");
+    }
+
+    #[test]
+    fn purge_miss_not_due_only_for_the_same_deletion() {
+        let d = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+            + time::Duration::milliseconds(250);
+        let bin = |status, deleted_at| Some((status, Folder::RecycleBin, deleted_at));
+        assert_eq!(
+            purge_miss(bin(EnvelopeStatus::Created, Some(d)), d),
+            Purge::NotDue { deleted_at: d }
+        );
+        // The same millisecond: what SQLite keeps of the payload's time.
+        let finer = d + time::Duration::microseconds(400);
+        assert_eq!(
+            purge_miss(bin(EnvelopeStatus::Created, Some(d)), finer),
+            Purge::NotDue { deleted_at: d }
+        );
+        let next_ms = d + time::Duration::milliseconds(1);
+        for found in [
+            bin(EnvelopeStatus::Created, Some(next_ms)),
+            bin(EnvelopeStatus::Created, None),
+            bin(EnvelopeStatus::Voided, Some(d)),
+            Some((EnvelopeStatus::Created, Folder::Draft, Some(d))),
+            None,
+        ] {
+            assert_eq!(purge_miss(found, d), Purge::Gone, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn purge_cutoff_subtracts_the_retention() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        assert_eq!(
+            purge_cutoff(now, Duration::from_secs(30 * 86_400)).unwrap(),
+            now - time::Duration::days(30)
+        );
+        assert!(matches!(
+            purge_cutoff(now, Duration::MAX),
+            Err(StoreError::Db(_))
+        ));
     }
 
     #[test]
