@@ -13,7 +13,9 @@
 //!   contract documents them there alone). Besides the list
 //!   of spec §8.8, the rule refuses the contract's other recipient types and
 //!   a recipient's authentication and signature-provider fields: leaving
-//!   them out would change who signs, or how the signer is checked.
+//!   them out would change who signs, or how the signer is checked. It
+//!   also refuses a top-level `documentBase64`: leaving it out would change
+//!   what is signed.
 //! - A documented field outside sub-project 1 that changes only presentation
 //!   or notification ([`IGNORED_FIELDS`]; `eventNotification` and
 //!   `envelopeIdStamping` until 1.7 and 1.4b, matrix) is accepted, ignored
@@ -22,6 +24,11 @@
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
 //!   remembered, and once it is full nothing more is remembered or logged.
 //! - Every other unknown field is ignored without a log.
+//!
+//! An update (`PUT /envelopes/{envelopeId}`) has its own check,
+//! [`check_update_fields`]: it refuses [`REFUSED_ON_UPDATE`], because it does
+//! not change recipients or documents and a send that left them out would
+//! send a different envelope, and ignores [`IGNORED_FIELDS`] as above.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -37,8 +44,16 @@ use crate::json::parse_json;
 /// The most `(account, field name)` pairs remembered.
 pub const MAX_PAIRS: usize = 10_000;
 
-/// The refused fields at the top level of the definition (spec §8.8).
-pub const REFUSED_TOP: [&str; 3] = ["templateId", "templateRoles", "compositeTemplates"];
+/// The refused fields at the top level of the definition: those of spec
+/// §8.8, then `documentBase64`, content beside `documents` that would
+/// otherwise be left out. A document's own `documentBase64`, inside
+/// `documents`, is not this field.
+pub const REFUSED_TOP: [&str; 4] = [
+    "templateId",
+    "templateRoles",
+    "compositeTemplates",
+    "documentBase64",
+];
 
 /// The refused recipient types in `recipients`: those of spec §8.8, then
 /// the contract's other types that sub-project 1 does not build.
@@ -76,10 +91,11 @@ pub const REFUSED_ON_RECIPIENT: [&str; 8] = [
 pub const SIGNER_ONLY: usize = 2;
 
 /// Every refused field, in the order they are looked for.
-pub const REFUSED_FIELDS: [&str; 21] = [
+pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_TOP[0],
     REFUSED_TOP[1],
     REFUSED_TOP[2],
+    REFUSED_TOP[3],
     REFUSED_RECIPIENT_TYPES[0],
     REFUSED_RECIPIENT_TYPES[1],
     REFUSED_RECIPIENT_TYPES[2],
@@ -110,6 +126,9 @@ pub const IGNORED_FIELDS: [&str; 5] = [
     "envelopeIdStamping",
 ];
 
+/// The refused fields of an update, in the order they are looked for.
+pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "documentBase64"];
+
 /// Reads the raw definition for the fields of spec §8.8 and the further
 /// refused fields of its rule (module documentation). A refused field is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
@@ -122,6 +141,55 @@ pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(probe.ignored())
+}
+
+/// Reads the raw body of an update: a field of [`REFUSED_ON_UPDATE`] is
+/// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
+/// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
+/// JSON object is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
+    let probe: UpdateProbe = parse_json(body)?;
+    let refused = [
+        probe.recipients,
+        probe.envelope_documents,
+        probe.document_base64,
+    ];
+    if let Some(field) = first(refused, REFUSED_ON_UPDATE) {
+        return Err(ApiError::NotImplementedInThisRelease { field });
+    }
+    Ok(all(
+        [
+            probe.brand_id,
+            probe.notification,
+            probe.email_settings,
+            probe.event_notification,
+            probe.envelope_id_stamping,
+        ],
+        IGNORED_FIELDS,
+    ))
+}
+
+/// The keys of an update [`check_update_fields`] looks for; every other key
+/// is skipped unread.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProbe {
+    #[serde(default, deserialize_with = "present")]
+    recipients: bool,
+    #[serde(default, deserialize_with = "present")]
+    envelope_documents: bool,
+    #[serde(default, deserialize_with = "present")]
+    document_base64: bool,
+    #[serde(default, deserialize_with = "present")]
+    brand_id: bool,
+    #[serde(default, deserialize_with = "present")]
+    notification: bool,
+    #[serde(default, deserialize_with = "present")]
+    email_settings: bool,
+    #[serde(default, deserialize_with = "present")]
+    event_notification: bool,
+    #[serde(default, deserialize_with = "present")]
+    envelope_id_stamping: bool,
 }
 
 /// True whenever the key is there, whatever its value (`null` included).
@@ -140,6 +208,8 @@ struct DefinitionProbe {
     template_roles: bool,
     #[serde(default, deserialize_with = "present")]
     composite_templates: bool,
+    #[serde(default, deserialize_with = "present")]
+    document_base64: bool,
     #[serde(default)]
     recipients: Option<RecipientsProbe>,
     #[serde(default, deserialize_with = "present")]
@@ -237,6 +307,7 @@ impl DefinitionProbe {
             self.template_id,
             self.template_roles,
             self.composite_templates,
+            self.document_base64,
         ];
         if let Some(field) = first(top, REFUSED_TOP) {
             return Some(field);
@@ -274,18 +345,26 @@ impl DefinitionProbe {
 
     /// The ignored fields present, in the order of [`IGNORED_FIELDS`].
     fn ignored(&self) -> Vec<&'static str> {
-        [
-            self.brand_id,
-            self.notification,
-            self.email_settings,
-            self.event_notification,
-            self.envelope_id_stamping,
-        ]
-        .into_iter()
-        .zip(IGNORED_FIELDS)
-        .filter_map(|(found, field)| found.then_some(field))
-        .collect()
+        all(
+            [
+                self.brand_id,
+                self.notification,
+                self.email_settings,
+                self.event_notification,
+                self.envelope_id_stamping,
+            ],
+            IGNORED_FIELDS,
+        )
     }
+}
+
+/// Every name in `names` whose flag in `found` is set, in order.
+fn all<const N: usize>(found: [bool; N], names: [&'static str; N]) -> Vec<&'static str> {
+    found
+        .into_iter()
+        .zip(names)
+        .filter_map(|(found, name)| found.then_some(name))
+        .collect()
 }
 
 /// The first name in `names` whose flag in `found` is set.
@@ -339,7 +418,8 @@ mod tests {
     use signxline_core::AccountId;
 
     use super::{
-        IGNORED_FIELDS, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS, RecipientProbe, check_fields,
+        IGNORED_FIELDS, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS, REFUSED_ON_UPDATE,
+        RecipientProbe, check_fields, check_update_fields,
     };
     use crate::error::ApiError;
 
@@ -385,9 +465,9 @@ mod tests {
         for (i, field) in REFUSED_FIELDS.into_iter().enumerate() {
             for value in [json!("x"), Value::Null] {
                 let body = match i {
-                    0..=2 => json!({ field: value }),
-                    3..=12 => json!({"recipients": { field: value }}),
-                    13..=18 => {
+                    0..=3 => json!({ field: value }),
+                    4..=13 => json!({"recipients": { field: value }}),
+                    14..=19 => {
                         json!({"recipients": {"certifiedDeliveries": [{}, { field: value }]}})
                     }
                     _ => json!({"recipients": {"signers": [{}, { field: value }]}}),
@@ -399,6 +479,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `documentBase64` is refused beside `documents`, never inside it.
+    #[test]
+    fn a_documents_own_content_is_accepted() {
+        let documents = json!([{"documentId": "1", "documentBase64": "eA=="}]);
+        let body = json!({ "documents": documents });
+        assert!(check(body.clone()).unwrap().is_empty());
+        assert!(check_update(body).unwrap().is_empty());
+        let body = json!({"documents": documents, "documentBase64": "eA=="});
+        let refused = ApiError::NotImplementedInThisRelease {
+            field: "documentBase64",
+        };
+        assert_eq!(check(body.clone()).unwrap_err(), refused);
+        assert_eq!(check_update(body).unwrap_err(), refused);
     }
 
     #[test]
@@ -476,6 +571,46 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    fn check_update(value: Value) -> Result<Vec<&'static str>, ApiError> {
+        check_update_fields(&serde_json::to_vec(&value).unwrap())
+    }
+
+    #[test]
+    fn update_refuses_recipients_and_documents() {
+        for field in REFUSED_ON_UPDATE {
+            for value in [json!({}), json!([]), Value::Null] {
+                assert_eq!(
+                    check_update(json!({"status": "sent", field: value})).unwrap_err(),
+                    ApiError::NotImplementedInThisRelease { field }
+                );
+            }
+        }
+        assert_eq!(
+            check_update(json!({"envelopeDocuments": [], "recipients": {}})).unwrap_err(),
+            ApiError::NotImplementedInThisRelease {
+                field: "recipients"
+            }
+        );
+    }
+
+    #[test]
+    fn update_notes_the_ignored_fields() {
+        let mut body = serde_json::Map::new();
+        for field in IGNORED_FIELDS.iter().rev() {
+            body.insert((*field).to_owned(), json!({"recipients": 1}));
+        }
+        body.insert("somethingNew".into(), json!({"envelopeDocuments": []}));
+        assert_eq!(
+            check_update(Value::Object(body)).unwrap(),
+            IGNORED_FIELDS.to_vec()
+        );
+        assert!(check_update(json!({})).unwrap().is_empty());
+        assert_eq!(
+            check_update(json!([])).unwrap_err(),
+            ApiError::InvalidRequestBody { path: None }
+        );
     }
 
     /// Lead 2 of the Task 6 review, for the probe's own types.

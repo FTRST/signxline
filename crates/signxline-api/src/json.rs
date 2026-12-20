@@ -152,8 +152,16 @@ pub(crate) fn content_type_is(headers: &HeaderMap, essence: &str) -> bool {
 /// The body must be a JSON object, as every request body of the contract
 /// is: serde builds a struct from an array too, field by field in order,
 /// so `[]` would otherwise pass as an empty request.
+///
+/// A body with the escape `\u0000` anywhere, also in a field nobody reads,
+/// is `INVALID_REQUEST_BODY` without a path: PostgreSQL's `TEXT` cannot hold
+/// U+0000, so one that reached the store would be a server fault there and
+/// pass on SQLite.
 pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(refused(None));
+    }
+    if has_nul_escape(bytes) {
         return Err(refused(None));
     }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
@@ -174,8 +182,25 @@ pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
 /// The longest field path an error message names.
 const MAX_PATH_LEN: usize = 200;
 
+/// Whether the JSON text holds the escape `\u0000`. Each backslash is read
+/// together with the byte after it, so in `\\u0000` (an escaped backslash
+/// and the text `u0000`) there is none. One pass, nothing allocated. The raw
+/// byte 0 needs no look: JSON allows it nowhere, and serde refuses it.
+fn has_nul_escape(bytes: &[u8]) -> bool {
+    let mut rest = bytes.iter();
+    while rest.any(|&b| b == b'\\') {
+        if rest.as_slice().starts_with(b"u0000") {
+            return true;
+        }
+        rest.next();
+    }
+    false
+}
+
 fn refused(path: Option<String>) -> ApiError {
-    tracing::debug!("request body refused: not valid JSON, or a field of the wrong type");
+    tracing::debug!(
+        "request body refused: not valid JSON, a NUL character, or a field of the wrong type"
+    );
     ApiError::InvalidRequestBody { path }
 }
 
@@ -214,6 +239,57 @@ mod tests {
                 ApiError::InvalidRequestBody { path: None },
                 "{}",
                 String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn nul_is_refused() {
+        for body in [
+            r#"{"status": "\u0000"}"#,
+            r#"{"status": "a\u0000b"}"#,
+            // An escaped backslash, then the escape.
+            r#"{"status": "\\\u0000"}"#,
+            r#"{"status": "\n\u0000"}"#,
+            // In a field that is not read, in a name, and nested.
+            r#"{"x": "\u0000"}"#,
+            r#"{"\u0000": 1}"#,
+            r#"{"x": [{"y": "\u0000"}]}"#,
+            // No path, also when a field has the wrong type.
+            r#"{"status": 1, "x": "\u0000"}"#,
+            // The raw byte.
+            "{\"status\": \"\0\"}",
+        ] {
+            assert_eq!(
+                parse_json::<AllDefault>(body.as_bytes()).unwrap_err(),
+                ApiError::InvalidRequestBody { path: None },
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_escapes_pass() {
+        for (body, expected) in [
+            (r#"{"status": "\\u0000"}"#, r"\u0000"),
+            (r#"{"status": "\\\\u0000"}"#, r"\\u0000"),
+            (r#"{"status": "u0000"}"#, "u0000"),
+            (r#"{"status": "\u0001"}"#, "\u{1}"),
+            (r#"{"status": "\u000a0000"}"#, "\n0000"),
+        ] {
+            let parsed = parse_json::<AllDefault>(body.as_bytes()).unwrap();
+            assert_eq!(parsed.status.as_deref(), Some(expected), "{body}");
+        }
+        // A body cut off in an escape is a syntax error, not a panic.
+        for body in [
+            r#"{"status": "\"#,
+            r#"{"status": "\u"#,
+            r#"{"status": "\u000"#,
+        ] {
+            assert_eq!(
+                parse_json::<AllDefault>(body.as_bytes()).unwrap_err(),
+                ApiError::InvalidRequestBody { path: None },
+                "{body}"
             );
         }
     }

@@ -7,14 +7,17 @@
 //! The REST state's store is a [`FaultStore`] around the real one: it
 //! forwards every `Store` and `Tx` method, and its [`Faults`] let a test fail
 //! `insert_envelope` with `Conflict`, or make `commit` fail without
-//! committing, or commit and then wait on a signal that never comes. The
-//! hooks are off until a test sets them. `Env::store` is the real store, for
-//! the test's own reads.
+//! committing, or commit and then wait on a signal that never comes, or run
+//! a future of the test's right after a `rollback`, or make
+//! `update_envelope_if_version` lose. The hooks are off until a test sets
+//! them. `Env::store` is the real store, for the test's own reads.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeSet, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration as StdDuration;
@@ -70,6 +73,8 @@ pub struct Env {
     /// The real store (the REST state's is a [`FaultStore`] around it).
     pub store: Arc<dyn Store>,
     pub ring: KeyRing,
+    /// The clock of the server, at `t0()` until a test moves it.
+    pub clock: Arc<FixedClock>,
     pub oauth: Arc<OAuthState>,
     pub api: Arc<ApiState>,
     /// The REST router, as `signxline_api::router` builds it.
@@ -107,7 +112,8 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&url).await.unwrap());
     store.migrate().await.unwrap();
     let ring = KeyRing::new(MasterKey::generate());
-    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(t0()));
+    let fixed = Arc::new(FixedClock::new(t0()));
+    let clock: Arc<dyn Clock> = fixed.clone();
     assert!(
         TokenKeys::ensure_first(&*store, &ring, &*clock)
             .await
@@ -158,6 +164,7 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
         _dir: dir,
         store,
         ring,
+        clock: fixed,
         oauth,
         api,
         app,
@@ -415,11 +422,18 @@ pub enum CommitMode {
     Fail,
 }
 
+/// How many rollbacks to let pass, and what runs after the next one.
+type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
+
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
     pub fail_insert_envelope: AtomicBool,
+    /// How many of the next `update_envelope_if_version` calls lose: they
+    /// answer `false`, writing nothing.
+    pub lose_updates: AtomicUsize,
     commit: Mutex<CommitMode>,
     /// Signalled once a held commit has committed.
     pub committed: Notify,
@@ -434,8 +448,10 @@ pub struct Faults {
 impl Faults {
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            after_rollback: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
+            lose_updates: AtomicUsize::new(0),
             commit: Mutex::new(CommitMode::Pass),
             committed: Notify::new(),
             release: Notify::new(),
@@ -446,6 +462,31 @@ impl Faults {
 
     pub fn set_commit(&self, mode: CommitMode) {
         *self.commit.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+    }
+
+    /// Runs `run` once, right after the rollback that follows `skip` others,
+    /// before its caller goes on. Reading the caller's account is the first
+    /// rollback of every request.
+    pub fn set_after_rollback(&self, skip: usize, run: impl Future<Output = ()> + Send + 'static) {
+        *self
+            .after_rollback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((skip, Box::pin(run)));
+    }
+
+    /// What to run after this rollback.
+    fn take_after_rollback(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
+        let mut hook = self
+            .after_rollback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((skip, _)) = hook.as_mut()
+            && *skip > 0
+        {
+            *skip -= 1;
+            return None;
+        }
+        hook.take().map(|(_, run)| run)
     }
 
     fn commit_mode(&self) -> CommitMode {
@@ -512,8 +553,8 @@ fault_store! {
 }
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
-/// inner transaction; `insert_envelope`, `commit` and `rollback` are
-/// written out with their hooks.
+/// inner transaction; `insert_envelope`, `update_envelope_if_version`,
+/// `commit` and `rollback` are written out with their hooks.
 macro_rules! fault_tx {
     ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
         #[async_trait]
@@ -539,6 +580,23 @@ macro_rules! fault_tx {
                 self.inner.insert_envelope(account, envelope).await
             }
 
+            async fn update_envelope_if_version(
+                &mut self,
+                account: AccountId,
+                viewer: &Viewer,
+                envelope: &EnvelopeRow,
+                expected: u64,
+            ) -> Result<bool, StoreError> {
+                let left = self.faults.lose_updates.load(Ordering::SeqCst);
+                if left > 0 {
+                    self.faults.lose_updates.store(left - 1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                self.inner
+                    .update_envelope_if_version(account, viewer, envelope, expected)
+                    .await
+            }
+
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
                 let FaultTx { inner, faults } = *self;
                 match faults.commit_mode() {
@@ -557,7 +615,12 @@ macro_rules! fault_tx {
             }
 
             async fn rollback(self: Box<Self>) -> Result<(), StoreError> {
-                self.inner.rollback().await
+                let FaultTx { inner, faults } = *self;
+                inner.rollback().await?;
+                if let Some(run) = faults.take_after_rollback() {
+                    run.await;
+                }
+                Ok(())
             }
         }
     };
@@ -622,12 +685,6 @@ fault_tx! {
     delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
     get_envelope(account: AccountId, id: EnvelopeId, viewer: &Viewer)
         -> Result<Option<EnvelopeRow>, StoreError>;
-    update_envelope_if_version(
-        account: AccountId,
-        viewer: &Viewer,
-        envelope: &EnvelopeRow,
-        expected: u64,
-    ) -> Result<bool, StoreError>;
     recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Vec<RecipientRow>, StoreError>;
     insert_recipient(

@@ -1,5 +1,6 @@
-//! `POST /envelopes` and `GET /envelopes/{envelopeId}` (spec §8.2, plan
-//! Task 7).
+//! `POST /envelopes`, `GET /envelopes/{envelopeId}` and
+//! `PUT /envelopes/{envelopeId}` (spec §8.2, plan Tasks 7 and 8). The lists
+//! are in [`crate::list`].
 //!
 //! **Create.** The body is JSON, or `multipart/form-data` whose first part
 //! (any content type) is the definition and whose other parts are documents
@@ -27,6 +28,19 @@
 //! envelope that does not exist and one the caller may not see get the same
 //! `ENVELOPE_DOES_NOT_EXIST`. `include` embeds recipients, documents and
 //! custom fields.
+//!
+//! **Update.** `status=sent` sends a draft, `status=voided` voids,
+//! `resend_envelope=true` re-activates the current recipients (an audit event
+//! only, until there is mail), and `emailSubject` and `emailBlurb` change on a
+//! draft that is not in the recycle bin. Every write goes through
+//! `write.rs` (D-0137); a request that changes nothing writes nothing.
+//! A send prepares the documents between two transactions: the first reads
+//! them at version `v`, the second commits only if the envelope still has
+//! version `v`. If it does not, the documents may have changed, so the whole
+//! send runs once more, and then answers `ENVELOPE_INVALID_STATUS`.
+//!
+//! A send, here and on create, is dated after the preparation, so that the
+//! envelope's times and its audit events say when it was sent.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -38,10 +52,10 @@ use axum::body::Bytes;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, RawPathParams, Request, State};
-use axum::http::StatusCode;
-use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
+use axum::http::{HeaderValue, StatusCode, header};
 use signxline_core::envelope::{
-    Action, Effect, EnvelopeState, RecipientState, Transition, TransitionError, apply,
+    Action, EnvelopeState, EnvelopeStatus, Folder, RecipientState, Transition, TransitionError,
+    apply,
 };
 use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
@@ -57,12 +71,16 @@ use crate::guard::Caller;
 use crate::intake::{self, DocumentSpec, Received};
 use crate::json::{content_type_is, json_body, parse_json};
 use crate::model::{
-    EnvelopeDefinition, EnvelopeDocumentResponse, EnvelopeResponse, EnvelopeSummary, IncludeQuery,
-    Includes, date_time, envelope_uri, opt_date_time,
+    EnvelopeDefinition, EnvelopeDocumentResponse, EnvelopeResponse, EnvelopeSummary,
+    EnvelopeUpdate, EnvelopeUpdateSummary, IncludeQuery, Includes, UpdateQuery, date_time,
+    envelope_uri, opt_date_time,
 };
 use crate::prepare::PreparedInput;
 use crate::recipients::NewRecipient;
 use crate::state::ApiState;
+use crate::write::{
+    Change, Fresh, Retry, Target, WriteError, audit_effect, audit_rows, write_envelope,
+};
 
 /// The path parameter that names the envelope.
 const ENVELOPE_ID_PARAM: &str = "envelopeId";
@@ -72,6 +90,12 @@ const UNPURGED: &str = "unpurged";
 
 /// The audit action of a new envelope; a send adds the core's `send`.
 const CREATE_ACTION: &str = "create";
+
+/// The audit action of a changed subject or blurb.
+const UPDATE_ACTION: &str = "update";
+
+/// How often a send prepares the documents before it gives up.
+const SEND_ATTEMPTS: u32 = 2;
 
 // ------------------------------------------------------------------ create
 
@@ -210,7 +234,7 @@ fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError
     })
 }
 
-/// The time of a request: the OAuth state's clock, in UTC, in whole
+/// The time now: the OAuth state's clock, in UTC, in whole
 /// milliseconds (what both drivers store).
 fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
     let now = clock.now().to_offset(UtcOffset::UTC);
@@ -256,6 +280,8 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    /// When it is created: the time of the request, and for a send the time
+    /// after the preparation.
     now: OffsetDateTime,
     client_ip: Option<String>,
     email_subject: String,
@@ -284,7 +310,19 @@ async fn finish(
         });
     }
     if new.sent.is_some() {
-        prepare(state, received).await?;
+        let inputs: Vec<PreparedInput> = received
+            .iter()
+            .map(|doc| PreparedInput {
+                document_id: doc.document_id,
+                file_extension: doc.file_extension.clone(),
+                bytes: doc.bytes.clone(),
+            })
+            .collect();
+        prepare(state, &inputs).await?;
+        // Preparation may take long: the envelope is created and sent now,
+        // so the transition is made again with this time.
+        new.now = now_millis(&*state.oauth.clock);
+        new.sent = Some(apply(&new.draft, &Action::Send, new.now).map_err(transition_error)?);
     }
 
     let envelope_id = EnvelopeId::new();
@@ -295,7 +333,14 @@ async fn finish(
         status_date_time: date_time(rows.envelope.last_status_at)?,
         uri: envelope_uri(envelope_id),
     };
-    let audit = audit_events(caller, envelope_id, &new, received)?;
+    let target = Target {
+        state,
+        caller,
+        envelope_id,
+        now: new.now,
+        client_ip: new.client_ip.take(),
+    };
+    let audit = audit_events(&target, &new, received)?;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     write_rows(&mut *tx, caller, &rows, metas, &audit).await?;
@@ -316,17 +361,9 @@ async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
 /// Runs the preparer on the documents within `api.send_budget_secs`; a
 /// timeout is `UNABLE_TO_LOAD_DOCUMENT` with the first document's ID
 /// (D-0006), a refusal is the preparer's error.
-async fn prepare(state: &ApiState, received: &[Received]) -> Result<(), ApiError> {
-    let inputs: Vec<PreparedInput> = received
-        .iter()
-        .map(|doc| PreparedInput {
-            document_id: doc.document_id,
-            file_extension: doc.file_extension.clone(),
-            bytes: doc.bytes.clone(),
-        })
-        .collect();
+async fn prepare(state: &ApiState, inputs: &[PreparedInput]) -> Result<(), ApiError> {
     let budget = Duration::from_secs(state.config.send_budget_secs);
-    match tokio::time::timeout(budget, state.preparer.prepare(&inputs)).await {
+    match tokio::time::timeout(budget, state.preparer.prepare(inputs)).await {
         Ok(Ok(_prepared)) => Ok(()),
         Ok(Err((err, _document_id))) => Err(err),
         Err(_elapsed) => {
@@ -448,8 +485,7 @@ impl Rows {
 /// recipient IDs, never names or emails), then each audit effect of the
 /// send, with the status after it.
 fn audit_events(
-    caller: &Caller,
-    envelope_id: EnvelopeId,
+    target: &Target<'_>,
     new: &NewEnvelope,
     received: &[Received],
 ) -> Result<Vec<AuditEventRow>, ApiError> {
@@ -467,48 +503,11 @@ fn audit_events(
             .map(|r| r.recipient_id.to_string())
             .collect()),
     );
-    let mut events = vec![(CREATE_ACTION, create, new.draft.status)];
+    let mut events = vec![(audit_effect(CREATE_ACTION, create), new.draft.status)];
     if let Some(sent) = &new.sent {
-        for effect in &sent.effects {
-            match effect {
-                Effect::Audit { action, details } => {
-                    events.push((*action, details.clone(), sent.state.status));
-                }
-                Effect::SchedulePurge { .. } => {
-                    return Err(ApiError::internal("create", &"a send scheduled a purge"));
-                }
-            }
-        }
+        events.extend(sent.effects.iter().map(|e| (e.clone(), sent.state.status)));
     }
-
-    let actor = Actor::User {
-        id: caller.viewer.user,
-        name: caller.guard.principal.user.name.clone(),
-    };
-    let mut rows: Vec<AuditEventRow> = Vec::with_capacity(events.len());
-    let mut prev: Option<(AuditRecord, [u8; 32])> = None;
-    for (action, details, envelope_status) in events {
-        let record = next_record(
-            prev.as_ref().map(|(record, hash)| (record, *hash)),
-            AuditEvent {
-                envelope_id,
-                at: new.now,
-                actor: actor.clone(),
-                action: action.to_owned(),
-                details,
-                client_ip: new.client_ip.clone(),
-                envelope_status,
-            },
-        );
-        let hash = audit_hash(&record).map_err(|e| ApiError::internal("audit hash", &e))?;
-        rows.push(AuditEventRow {
-            account_id: caller.account.id,
-            record: record.clone(),
-            hash,
-        });
-        prev = Some((record, hash));
-    }
-    Ok(rows)
+    audit_rows(target, None, events)
 }
 
 /// Writes every row of a new envelope in `tx`. A row the store did not
@@ -583,15 +582,29 @@ pub async fn get_envelope(
     let envelope_id = path_envelope_id(params)?;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let includes = Includes::parse(query.include.as_deref());
-    let account = caller.account.id;
-    let viewer = caller.viewer;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let row = tx
-        .get_envelope(account, envelope_id, &viewer)
+        .get_envelope(caller.account.id, envelope_id, &caller.viewer)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let response = embedded_response(&mut *tx, &caller, &row, includes).await?;
+    tx.rollback().await.map_err(store_error)?;
+    Ok(Json(response))
+}
+
+/// The contract's `envelope` of `row`, with what `includes` embeds read in
+/// `tx`.
+pub(crate) async fn embedded_response(
+    tx: &mut (dyn Tx + '_),
+    caller: &Caller,
+    row: &EnvelopeRow,
+    includes: Includes,
+) -> Result<EnvelopeResponse, ApiError> {
+    let account = caller.account.id;
+    let viewer = caller.viewer;
+    let envelope_id = row.id;
     let recipients = if includes.recipients {
         Some(
             tx.recipients(account, &viewer, envelope_id)
@@ -619,15 +632,12 @@ pub async fn get_envelope(
     } else {
         None
     };
-    tx.rollback().await.map_err(store_error)?;
-
     envelope_response(
-        &row,
+        row,
         recipients.as_deref(),
         documents.as_deref(),
         custom_fields.as_deref(),
     )
-    .map(Json)
 }
 
 /// The envelope ID of the path, read by name (the outer `/restapi/{*rest}`
@@ -689,6 +699,254 @@ pub(crate) fn envelope_response(
         custom_fields: custom_fields.map(crate::custom_fields::response),
         envelope_uri: uri,
     })
+}
+
+// ------------------------------------------------------------------ update
+
+/// `Envelopes_PutEnvelope`: sends, voids or resends the envelope, or changes
+/// a draft's subject and blurb (module documentation). Answers `200` with
+/// `envelopeUpdateSummary`.
+pub async fn put_envelope(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<UpdateQuery>, QueryRejection>,
+    req: Request,
+) -> Result<Json<EnvelopeUpdateSummary>, ApiError> {
+    let envelope_id = path_envelope_id(params)?;
+    let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
+    let client_ip = client_ip(&req);
+    let raw = optional_json_body(req).await?;
+    let ignored = crate::fields::check_update_fields(&raw)?;
+    state.ignored.note_all(caller.account.id, &ignored);
+    let update = check_update(&query, parse_json(&raw)?)?;
+
+    let target = Target {
+        state: &state,
+        caller: &caller,
+        envelope_id,
+        now: now_millis(&*state.oauth.clock),
+        client_ip,
+    };
+    let summary = if update.action == Some(Action::Send) {
+        send_draft(&target, &update).await?
+    } else {
+        write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+            update.change(fresh, target.now)
+        })
+        .await?
+    };
+    Ok(Json(summary))
+}
+
+/// The unparsed body of a request whose body is optional in the contract:
+/// an empty one without a `Content-Type` reads as `{}`. Any other follows
+/// [`json_body`]: without a JSON `Content-Type` it is `415`.
+pub(crate) async fn optional_json_body(mut req: Request) -> Result<Bytes, ApiError> {
+    if req.headers().contains_key(header::CONTENT_TYPE) {
+        return json_body(req, &()).await;
+    }
+    // Only to read it with the limit and errors of `json_body`.
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if json_body(req, &()).await?.is_empty() {
+        Ok(Bytes::from_static(b"{}"))
+    } else {
+        Err(ApiError::UnsupportedMediaType)
+    }
+}
+
+/// What an update asks for, checked as far as it can be without the
+/// envelope.
+struct Update {
+    /// `status` `sent` or `voided`, or a resend.
+    action: Option<Action>,
+    /// `status` `created`: nothing changes, but the envelope must be a draft.
+    expects_draft: bool,
+    email_subject: Option<String>,
+    email_blurb: Option<String>,
+}
+
+/// `status` is `created`, `sent` or `voided`, and goes with no resend, and
+/// `allowReassign` is only `false`, as on create; anything else is
+/// `INVALID_REQUEST_PARAMETER`. A missing `voidedReason` is the empty one, so
+/// that the core decides, in its order, which error a void gets.
+fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, ApiError> {
+    if body.allow_reassign == Some(true) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    let resend = match query.resend_envelope.as_deref() {
+        None => false,
+        Some(raw) if raw.eq_ignore_ascii_case("true") => true,
+        Some(raw) if raw.eq_ignore_ascii_case("false") => false,
+        Some(_) => return Err(ApiError::InvalidRequestParameter),
+    };
+    let action = match (body.status.as_deref(), resend) {
+        (None, false) | (Some("created"), false) => None,
+        (None, true) => Some(Action::Resend),
+        (Some("sent"), false) => Some(Action::Send),
+        (Some("voided"), false) => Some(Action::Void {
+            reason: body.voided_reason.unwrap_or_default(),
+        }),
+        (Some(_), _) => return Err(ApiError::InvalidRequestParameter),
+    };
+    Ok(Update {
+        action,
+        expects_draft: body.status.is_some_and(|s| s == "created"),
+        email_subject: body.email_subject,
+        email_blurb: body.email_blurb,
+    })
+}
+
+impl Update {
+    /// What the update does to the envelope as it is now. A subject or blurb
+    /// equal to the stored one is no edit; an edit needs a draft outside the
+    /// recycle bin (D-0004) and is audited by the names of the fields, never
+    /// their text (spec §8.6).
+    fn change(
+        &self,
+        fresh: &Fresh,
+        now: OffsetDateTime,
+    ) -> Result<Change<EnvelopeUpdateSummary>, ApiError> {
+        let row = &fresh.envelope;
+        let differs = |new: &Option<String>, old: &String| new.clone().filter(|n| n != old);
+        let email_subject = differs(&self.email_subject, &row.email_subject);
+        let email_blurb = differs(&self.email_blurb, &row.email_blurb);
+        let mut fields = Vec::new();
+        if email_subject.is_some() {
+            fields.push("emailSubject");
+        }
+        if email_blurb.is_some() {
+            fields.push("emailBlurb");
+        }
+
+        let draft = row.status == EnvelopeStatus::Created;
+        if self.expects_draft && !draft {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+        if !fields.is_empty() && (!draft || row.folder == Folder::RecycleBin) {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+        let state = fresh.state();
+        let transition = match &self.action {
+            Some(action) => apply(&state, action, now).map_err(transition_error)?,
+            None => Transition {
+                state,
+                effects: Vec::new(),
+            },
+        };
+        let summary = EnvelopeUpdateSummary {
+            envelope_id: row.id.to_string(),
+        };
+        let mut change = Change::new(transition, summary);
+        if !fields.is_empty() {
+            let details = BTreeMap::from([("fields".to_owned(), fields.join(","))]);
+            // Before the action, so with the status before it.
+            change
+                .events
+                .insert(0, (audit_effect(UPDATE_ACTION, details), row.status));
+            change.email_subject = email_subject;
+            change.email_blurb = email_blurb;
+        }
+        Ok(change)
+    }
+}
+
+/// Sends a draft: at most [`SEND_ATTEMPTS`] runs of [`send_once`], each on
+/// fresh rows, then `ENVELOPE_INVALID_STATUS` (D-0137).
+async fn send_draft(
+    target: &Target<'_>,
+    update: &Update,
+) -> Result<EnvelopeUpdateSummary, ApiError> {
+    for _ in 0..SEND_ATTEMPTS {
+        match send_once(target, update).await {
+            Err(WriteError::Lost) => {}
+            done => return done.map_err(ApiError::from),
+        }
+    }
+    Err(ApiError::EnvelopeInvalidStatus)
+}
+
+/// One run of a send: reads the envelope and its documents, refuses what
+/// cannot be sent before anything is prepared, prepares the documents with no
+/// transaction open, then writes if the envelope has not changed since. The
+/// write has the time after the preparation.
+async fn send_once(
+    target: &Target<'_>,
+    update: &Update,
+) -> Result<EnvelopeUpdateSummary, WriteError> {
+    let state = target.state;
+    let account = &target.caller.account;
+
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, target).await?;
+    let mut metas = Vec::with_capacity(fresh.documents.len());
+    for doc in &fresh.documents {
+        metas.push(
+            tx.get_blob_meta(account.id, doc.blob_id)
+                .await
+                .map_err(store_error)?,
+        );
+    }
+    tx.rollback().await.map_err(store_error)?;
+    let version = fresh.envelope.version;
+    update.change(&fresh, target.now)?;
+
+    let mut inputs = Vec::with_capacity(metas.len());
+    for (doc, meta) in fresh.documents.iter().zip(metas) {
+        let Some(meta) = meta else {
+            return Err(unreadable(target, version, &"a document has no blob row").await);
+        };
+        let bytes = match state.blobs.get(account, &meta).await {
+            Ok(bytes) => bytes,
+            Err(e) => return Err(unreadable(target, version, &e).await),
+        };
+        inputs.push(PreparedInput {
+            document_id: doc.document_id,
+            file_extension: doc.file_extension.clone(),
+            bytes: Bytes::from(bytes),
+        });
+    }
+    prepare(state, &inputs).await?;
+
+    // Preparation may take long: the envelope is sent now, not when the
+    // request came in.
+    let write = Target {
+        state,
+        caller: target.caller,
+        envelope_id: target.envelope_id,
+        now: now_millis(&*state.oauth.clock),
+        client_ip: target.client_ip.clone(),
+    };
+    write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
+        update.change(fresh, write.now)
+    })
+    .await
+}
+
+/// Why a document of the envelope at `version` could not be read. A replaced
+/// document's blob is deleted, so if the envelope has another version by now
+/// the send has lost; otherwise it is a server fault.
+async fn unreadable(
+    target: &Target<'_>,
+    version: u64,
+    cause: &(dyn std::fmt::Display + Sync),
+) -> WriteError {
+    match current_version(target).await {
+        Ok(now) if now != version => WriteError::Lost,
+        Ok(_) => ApiError::internal("blob get", &cause).into(),
+        Err(e) => e.into(),
+    }
+}
+
+/// The envelope's version now.
+async fn current_version(target: &Target<'_>) -> Result<u64, ApiError> {
+    let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    let fresh = Fresh::read(&mut *tx, target).await?;
+    tx.rollback().await.map_err(store_error)?;
+    Ok(fresh.envelope.version)
 }
 
 #[cfg(test)]

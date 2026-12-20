@@ -1,5 +1,5 @@
 //! Request and response types of the envelope operations (spec §8.2, plan
-//! Task 7), and the helpers they share.
+//! Tasks 7 and 8), and the helpers they share.
 //!
 //! Request types hold structs and lists only: no `#[serde(flatten)]`, no
 //! `#[serde(deny_unknown_fields)]` and no map keyed by the caller's text, so
@@ -192,7 +192,110 @@ impl Includes {
     }
 }
 
+/// The body of `PUT /envelopes/{envelopeId}` (the contract's `envelope`): the
+/// fields an update reads. [`crate::fields`] refuses or logs others before
+/// this type is parsed.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvelopeUpdate {
+    /// `created`, `sent` or `voided`.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub voided_reason: Option<String>,
+    #[serde(default)]
+    pub email_subject: Option<String>,
+    #[serde(default)]
+    pub email_blurb: Option<String>,
+    /// Only `false` is allowed, as on create (design §2.3).
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub allow_reassign: Option<bool>,
+}
+
+/// The query of `PUT /envelopes/{envelopeId}`: `resend_envelope` only; the
+/// other parameters the contract lists are ignored.
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateQuery {
+    #[serde(default)]
+    pub resend_envelope: Option<String>,
+}
+
+/// The query of `GET /envelopes`: the filters signxline reads. The other
+/// parameters the contract lists are ignored; one of these given twice does
+/// not parse.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub from_date: Option<String>,
+    #[serde(default)]
+    pub to_date: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub envelope_ids: Option<String>,
+    #[serde(default)]
+    pub folder_ids: Option<String>,
+    #[serde(default)]
+    pub count: Option<String>,
+    #[serde(default)]
+    pub start_position: Option<String>,
+    #[serde(default)]
+    pub include: Option<String>,
+}
+
+/// The query of `PUT /envelopes/status`. The contract gives this operation no
+/// `folder_ids` and no `include`, so they are ignored like any other.
+#[derive(Debug, Default, Deserialize)]
+pub struct StatusQuery {
+    /// Only `request_body`.
+    #[serde(default)]
+    pub envelope_ids: Option<String>,
+    #[serde(default)]
+    pub from_date: Option<String>,
+    #[serde(default)]
+    pub to_date: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub count: Option<String>,
+    #[serde(default)]
+    pub start_position: Option<String>,
+}
+
+/// The body of `PUT /envelopes/status` (the contract's
+/// `envelopeIdsRequest`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvelopeIdsRequest {
+    #[serde(default)]
+    pub envelope_ids: Option<Vec<String>>,
+}
+
 // ------------------------------------------------------------ responses
+
+/// The contract's `envelopeUpdateSummary`, the answer of
+/// `PUT /envelopes/{envelopeId}`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvelopeUpdateSummary {
+    pub envelope_id: String,
+}
+
+/// The contract's `envelopesInformation`, the answer of `GET /envelopes` and
+/// `PUT /envelopes/status`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvelopesInformation {
+    /// How many envelopes this answer holds.
+    pub result_set_size: String,
+    /// How many match in all.
+    pub total_set_size: String,
+    pub start_position: String,
+    /// The position of the last envelope in this answer, or `startPosition`
+    /// when it holds none.
+    pub end_position: String,
+    pub envelopes: Vec<EnvelopeResponse>,
+}
 
 /// The contract's `envelopeSummary`, the answer of `POST /envelopes`.
 #[derive(Debug, Serialize)]
@@ -334,6 +437,34 @@ mod tests {
             serde_json::from_value(json!({"include": "recipients", "advanced_update": "true"}))
                 .unwrap();
         assert_eq!(q.include.as_deref(), Some("recipients"));
+    }
+
+    #[test]
+    fn update_and_list_types_accept_unknown_fields() {
+        let u: EnvelopeUpdate = serde_json::from_value(json!({
+            "status": "voided",
+            "voidedReason": "R",
+            "emailSubject": null,
+            "purgeState": "unpurged",
+        }))
+        .unwrap();
+        assert_eq!(u.status.as_deref(), Some("voided"));
+        assert_eq!(u.voided_reason.as_deref(), Some("R"));
+        assert!(u.email_subject.is_none());
+        let q: UpdateQuery =
+            serde_json::from_value(json!({"resend_envelope": "true", "advanced_update": "x"}))
+                .unwrap();
+        assert_eq!(q.resend_envelope.as_deref(), Some("true"));
+        let q: ListQuery =
+            serde_json::from_value(json!({"from_date": "2027-01-15", "order": "desc"})).unwrap();
+        assert_eq!(q.from_date.as_deref(), Some("2027-01-15"));
+        let q: StatusQuery =
+            serde_json::from_value(json!({"envelope_ids": "request_body", "include": "x"}))
+                .unwrap();
+        assert_eq!(q.envelope_ids.as_deref(), Some("request_body"));
+        let b: EnvelopeIdsRequest =
+            serde_json::from_value(json!({"envelopeIds": ["a"], "transactionIds": ["b"]})).unwrap();
+        assert_eq!(b.envelope_ids.unwrap(), vec!["a"]);
     }
 
     #[test]

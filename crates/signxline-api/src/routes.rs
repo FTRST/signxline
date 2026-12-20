@@ -18,10 +18,18 @@ use crate::envelopes;
 use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::host::require_rest_host;
+use crate::list;
 use crate::state::ApiState;
 
 /// The prefix of every row of [`ROUTES`].
 pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
+
+/// The largest body, in bytes, of an update and of a list by IDs (1 MiB).
+/// Neither takes a document, so the limit that makes room for documents
+/// would only let a caller make the server hold that much for nothing. It is
+/// ample for what they read: a subject, a blurb and a reason, or 1000
+/// envelope IDs (about 40 KB).
+const SMALL_BODY_LIMIT: usize = 1 << 20;
 
 /// One operation of the contract, named after its `operationId` without
 /// the `_`.
@@ -263,13 +271,17 @@ pub fn router(state: Arc<ApiState>) -> Router {
 /// The routes of [`ROUTES`] by method, without the host check. A path no
 /// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed); a known
 /// path with another method is axum's `405` with `Allow`. Bodies are
-/// limited to `api`'s [`body_limit`](crate::config::ApiConfig::body_limit).
+/// limited to `api`'s [`body_limit`](crate::config::ApiConfig::body_limit),
+/// and to [`SMALL_BODY_LIMIT`] where [`handler_for`] says so.
 fn inner(state: Arc<ApiState>) -> Router {
     let body_limit = state.config.body_limit();
     ROUTES
         .iter()
         .fold(Router::new(), |router, (_, path, op)| {
-            router.route(&format!("{ACCOUNT_PREFIX}{path}"), handler_for(*op))
+            router.route(
+                &format!("{ACCOUNT_PREFIX}{path}"),
+                handler_for(*op, body_limit),
+            )
         })
         .fallback(resource_not_found)
         .layer(DefaultBodyLimit::max(body_limit))
@@ -279,18 +291,21 @@ fn inner(state: Arc<ApiState>) -> Router {
 /// The handler of each operation, with its method. No `_` arm: an
 /// operation without a handler does not compile. The method of each arm is
 /// the one of its row in [`ROUTES`]; `every_route_is_served` checks that.
-fn handler_for(op: Operation) -> MethodRouter<Arc<ApiState>> {
+/// A limit set here is inside the router's own, `body_limit`, and so replaces
+/// it for that route.
+fn handler_for(op: Operation, body_limit: usize) -> MethodRouter<Arc<ApiState>> {
+    let small = DefaultBodyLimit::max(SMALL_BODY_LIMIT.min(body_limit));
     match op {
         Operation::AccountsGetAccount => get(account::get_account),
-        // Each of the following is built by a later task of Plan 1.3.
+        // Each `not_built` is built by a later task of Plan 1.3.
         Operation::ConsumerDisclosureGetConsumerDisclosure => get(not_built),
         Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => get(not_built),
         Operation::ConsumerDisclosurePutConsumerDisclosure => put(not_built),
-        Operation::EnvelopesGetEnvelopes => get(not_built),
+        Operation::EnvelopesGetEnvelopes => get(list::list_envelopes),
         Operation::EnvelopesPostEnvelopes => post(envelopes::create_envelope),
-        Operation::EnvelopesPutStatus => put(not_built),
+        Operation::EnvelopesPutStatus => put(list::status_of_many).layer(small),
         Operation::EnvelopesGetEnvelope => get(envelopes::get_envelope),
-        Operation::EnvelopesPutEnvelope => put(not_built),
+        Operation::EnvelopesPutEnvelope => put(envelopes::put_envelope).layer(small),
         Operation::AuditEventsGetAuditEvents => get(not_built),
         Operation::CustomFieldsDeleteCustomFields => delete(not_built),
         Operation::CustomFieldsGetCustomFields => get(not_built),
