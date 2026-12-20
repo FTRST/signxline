@@ -98,24 +98,38 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if !is_json(req.headers()) {
-            return Err(ApiError::UnsupportedMediaType);
-        }
-        let bytes = Bytes::from_request(req, state)
-            .await
-            .map_err(|rejection| match rejection {
-                BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)) => {
-                    ApiError::RequestTooLarge
-                }
-                _ => ApiError::InvalidRequestBody { path: None },
-            })?;
+        let bytes = json_body(req, state).await?;
         parse_json(&bytes).map(ApiJson)
     }
+}
+
+/// The unparsed body of a JSON request, with [`ApiJson`]'s rejections:
+/// `415` without a JSON `Content-Type`, `413` over the router's body limit,
+/// `400` for any other read error. For a handler that reads the raw JSON
+/// before its typed form (`POST /envelopes`, spec §8.8).
+pub(crate) async fn json_body<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes, ApiError> {
+    if !is_json(req.headers()) {
+        return Err(ApiError::UnsupportedMediaType);
+    }
+    Bytes::from_request(req, state)
+        .await
+        .map_err(|rejection| match rejection {
+            BytesRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_)) => {
+                ApiError::RequestTooLarge
+            }
+            _ => ApiError::InvalidRequestBody { path: None },
+        })
 }
 
 /// Whether the one `Content-Type` header names `application/json` (in any
 /// case, parameters allowed). None, two, or another type: no.
 fn is_json(headers: &HeaderMap) -> bool {
+    content_type_is(headers, "application/json")
+}
+
+/// Whether the one `Content-Type` header's type and subtype are `essence`
+/// (in any case, parameters allowed). None, two, or another type: no.
+pub(crate) fn content_type_is(headers: &HeaderMap, essence: &str) -> bool {
     let mut values = headers.get_all(header::CONTENT_TYPE).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return false;
@@ -123,8 +137,8 @@ fn is_json(headers: &HeaderMap) -> bool {
     let Ok(value) = value.to_str() else {
         return false;
     };
-    let essence = value.split(';').next().unwrap_or_default().trim();
-    essence.eq_ignore_ascii_case("application/json")
+    let found = value.split(';').next().unwrap_or_default().trim();
+    found.eq_ignore_ascii_case(essence)
 }
 
 /// Parses `bytes` as one JSON value of type `T`, with nothing after it but
@@ -134,7 +148,14 @@ fn is_json(headers: &HeaderMap) -> bool {
 /// text, a `#[serde(flatten)]` or `#[serde(deny_unknown_fields)]`: each
 /// would put a name the caller chose in the path. Unknown fields are
 /// accepted and ignored anyway (spec §8.8).
+///
+/// The body must be a JSON object, as every request body of the contract
+/// is: serde builds a struct from an array too, field by field in order,
+/// so `[]` would otherwise pass as an empty request.
 pub fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(refused(None));
+    }
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value: T = serde_path_to_error::deserialize(&mut deserializer).map_err(|err| {
         // A path only for a value of the wrong type: that is a field `T`
@@ -156,4 +177,44 @@ const MAX_PATH_LEN: usize = 200;
 fn refused(path: Option<String>) -> ApiError {
     tracing::debug!("request body refused: not valid JSON, or a field of the wrong type");
     ApiError::InvalidRequestBody { path }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+
+    use super::parse_json;
+    use crate::error::ApiError;
+
+    /// Every field has a default, as in the request types: serde would build
+    /// it from `[]` as well as from `{}`.
+    #[derive(Debug, Default, Deserialize)]
+    struct AllDefault {
+        #[serde(default)]
+        #[allow(dead_code)]
+        status: Option<String>,
+    }
+
+    #[test]
+    fn only_an_object_is_a_body() {
+        for body in [&b"{}"[..], b" \r\n\t{\"status\": \"sent\"}"] {
+            assert!(parse_json::<AllDefault>(body).is_ok());
+        }
+        for body in [
+            &b"[]"[..],
+            b" [\"sent\"]",
+            b"null",
+            b"\"x\"",
+            b"1",
+            b"true",
+            b"",
+        ] {
+            assert_eq!(
+                parse_json::<AllDefault>(body).unwrap_err(),
+                ApiError::InvalidRequestBody { path: None },
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
 }

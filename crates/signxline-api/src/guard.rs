@@ -3,6 +3,7 @@
 //! the account and works out the [`Viewer`] every envelope read and write
 //! is filtered by (D-0130).
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
@@ -18,13 +19,24 @@ use crate::state::ApiState;
 
 /// The caller of an operation: a user with a valid access token that holds
 /// `signature`, a member now of the account the path names, and that
-/// account.
-#[derive(Clone, Debug)]
+/// account. `Debug` shows the user ID, the account ID and whether the user
+/// is an admin, never the user's email or the account's wrapped key.
+#[derive(Clone)]
 pub struct Caller {
     pub guard: AccountGuard,
     /// The user, and whether the user is an admin of the account.
     pub viewer: Viewer,
     pub account: Account,
+}
+
+impl fmt::Debug for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Caller")
+            .field("user", &self.viewer.user.to_string())
+            .field("account", &self.account.id.to_string())
+            .field("admin", &self.viewer.admin)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why [`Caller`] refused a request. A missing or invalid token keeps Plan
@@ -103,4 +115,77 @@ async fn read_account(store: &dyn Store, id: AccountId) -> Result<Option<Account
     let account = tx.get_account(id).await?;
     tx.rollback().await?;
     Ok(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+    use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, Secret, UserId};
+    use signxline_oauth::{AccountGuard, Principal};
+    use signxline_store::{Account, Membership, Role, User, UserStatus, Viewer};
+    use time::OffsetDateTime;
+
+    use super::Caller;
+
+    /// Lead 5 of the Task 6 review: `Debug` names the user, the account and
+    /// the admin flag, and holds neither the email nor the wrapped key.
+    #[test]
+    fn caller_debug_hides_email_and_key() {
+        let at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ring = KeyRing::new(MasterKey::generate());
+        let account = Account {
+            id: AccountId::new(),
+            name: "Account A".to_owned(),
+            wrapped_key: ring.new_account_key().1,
+            settings: json!({}),
+            created_at: at,
+        };
+        let user = User {
+            id: UserId::new(),
+            email: "hidden-address@example.test".to_owned(),
+            name: "Hidden Name".to_owned(),
+            password_hash: Some(Secret("$argon2id$hidden-hash".to_owned())),
+            status: UserStatus::Active,
+            created_at: at,
+        };
+        let caller = Caller {
+            guard: AccountGuard {
+                principal: Principal {
+                    user: user.clone(),
+                    scopes: BTreeSet::from(["signature".to_owned()]),
+                    accounts: vec![Membership {
+                        user_id: user.id,
+                        account_id: account.id,
+                        is_default: true,
+                        role: Role::Admin,
+                    }],
+                    client_id: IntegrationKeyId::new(),
+                },
+                account_id: account.id,
+            },
+            viewer: Viewer {
+                user: user.id,
+                admin: true,
+            },
+            account: account.clone(),
+        };
+        let shown = format!("{caller:?}");
+        assert!(shown.contains(&user.id.to_string()), "{shown}");
+        assert!(shown.contains(&account.id.to_string()), "{shown}");
+        assert!(shown.contains("admin: true"), "{shown}");
+        for hidden in [
+            "hidden-address",
+            "example.test",
+            "Hidden Name",
+            "hidden-hash",
+            "kek_id",
+            "ciphertext",
+            "nonce",
+            account.wrapped_key.kek_id.as_str(),
+        ] {
+            assert!(!shown.contains(hidden), "{hidden} in {shown}");
+        }
+    }
 }

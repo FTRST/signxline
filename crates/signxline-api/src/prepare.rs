@@ -2,8 +2,11 @@
 //! an envelope being sent and returns, per document, a prepared record (its
 //! pages; later its anchors) or an error with the `documentId`. This plan's
 //! [`HeaderCheck`] only checks the PDF header and returns no pages; Plan
-//! 1.4b replaces it with the render worker, 1.7 adds conversion. The send
-//! runs it within `api.send_budget_secs` (Task 7, D-0006).
+//! 1.4b replaces it with the render worker, 1.7 adds conversion. A create
+//! with `status=sent` runs it after intake and before its transaction, under
+//! `tokio::time::timeout` of `api.send_budget_secs`; a timeout answers
+//! `UNABLE_TO_LOAD_DOCUMENT` with the first document's `documentId` (Task 7,
+//! D-0006).
 
 use std::fmt;
 
@@ -12,8 +15,9 @@ use axum::body::Bytes;
 
 use crate::error::ApiError;
 
-/// The start of every PDF file (ISO 32000-2 §7.5.2).
-const PDF_HEADER: &[u8] = b"%PDF-";
+/// The start of every PDF file (ISO 32000-2 §7.5.2). Intake checks it on
+/// every document it receives, a draft's included (plan Task 7).
+pub const PDF_HEADER: &[u8] = b"%PDF-";
 
 /// One document to prepare. `Debug` shows the content's length only, never
 /// a byte of it.

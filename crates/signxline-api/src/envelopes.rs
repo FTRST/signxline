@@ -1,0 +1,726 @@
+//! `POST /envelopes` and `GET /envelopes/{envelopeId}` (spec §8.2, plan
+//! Task 7).
+//!
+//! **Create.** The body is JSON, or `multipart/form-data` whose first part
+//! (any content type) is the definition and whose other parts are documents
+//! ([`crate::intake`]). In order: the refused and ignored fields are read on
+//! the raw JSON ([`crate::fields`], D-0005); the definition is parsed and
+//! checked (`status` `created` or `sent`, documents, recipients, custom
+//! fields); a send is checked against the core state machine; the documents
+//! are received within the limits and put as blobs; access codes are hashed
+//! with argon2id in `spawn_blocking`; a send prepares the documents under
+//! `tokio::time::timeout(api.send_budget_secs)`; then one transaction writes
+//! the envelope, its blob metas, documents, recipients and custom fields and
+//! the audit events of the core transitions (`create`, then `send`), and
+//! commits. Decoding, hashing, blob writes and preparation never run while a
+//! transaction is open.
+//!
+//! Every failure before `commit` is called deletes the blobs the request
+//! put, and nothing is committed. From the call to `commit` on nothing is
+//! deleted, whether `commit` fails or the request's future is dropped (the
+//! client went away): the commit may have been applied, and the sweep
+//! (Task 10) removes objects whose `blob` rows never landed. A new envelope
+//! has a new ID, so there is no compare-and-set to retry; a store error,
+//! `Conflict` included, is a server fault (`500`).
+//!
+//! **Get.** The envelope, if the caller may see it (spec §7.3, D-0130): an
+//! envelope that does not exist and one the caller may not see get the same
+//! `ENVELOPE_DOES_NOT_EXIST`. `include` embeds recipients, documents and
+//! custom fields.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::connect_info::MockConnectInfo;
+use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
+use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, RawPathParams, Request, State};
+use axum::http::StatusCode;
+use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
+use signxline_core::envelope::{
+    Action, Effect, EnvelopeState, RecipientState, Transition, TransitionError, apply,
+};
+use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
+use signxline_oauth::Clock;
+use signxline_oauth::password::hash_password;
+use signxline_store::{
+    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow, StoreError, Tx,
+};
+use time::{OffsetDateTime, UtcOffset};
+
+use crate::custom_fields::NewCustomField;
+use crate::error::ApiError;
+use crate::guard::Caller;
+use crate::intake::{self, DocumentSpec, Received};
+use crate::json::{content_type_is, json_body, parse_json};
+use crate::model::{
+    EnvelopeDefinition, EnvelopeDocumentResponse, EnvelopeResponse, EnvelopeSummary, IncludeQuery,
+    Includes, date_time, envelope_uri, opt_date_time,
+};
+use crate::prepare::PreparedInput;
+use crate::recipients::NewRecipient;
+use crate::state::ApiState;
+
+/// The path parameter that names the envelope.
+const ENVELOPE_ID_PARAM: &str = "envelopeId";
+
+/// A new envelope's `purgeState`.
+const UNPURGED: &str = "unpurged";
+
+/// The audit action of a new envelope; a send adds the core's `send`.
+const CREATE_ACTION: &str = "create";
+
+// ------------------------------------------------------------------ create
+
+/// `Envelopes_PostEnvelopes`: creates a draft, or creates and sends.
+/// Answers `201` with `envelopeSummary`.
+pub async fn create_envelope(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    req: Request,
+) -> Result<(StatusCode, Json<EnvelopeSummary>), ApiError> {
+    let client_ip = client_ip(&req);
+    let (raw, mut parts) = read_definition(req).await?;
+    let ignored = crate::fields::check_fields(&raw)?;
+    state.ignored.note_all(caller.account.id, &ignored);
+    let definition: EnvelopeDefinition = parse_json(&raw)?;
+    drop(raw);
+    let checked = check_definition(definition)?;
+    let now = now_millis(&*state.oauth.clock);
+
+    // The core first: a send that cannot happen writes no blob.
+    let states = checked
+        .recipients
+        .iter()
+        .map(|r| RecipientState::new(r.recipient_id, r.kind, Some(r.routing_order)))
+        .collect();
+    let draft = EnvelopeState::draft(!checked.documents.is_empty(), states);
+    let sent = if checked.send {
+        Some(apply(&draft, &Action::Send, now).map_err(transition_error)?)
+    } else {
+        None
+    };
+
+    let CheckedDefinition {
+        send: _,
+        email_subject,
+        email_blurb,
+        documents,
+        recipients,
+        custom_fields,
+        transform_pdf_fields,
+    } = checked;
+    let received = intake::receive(&state.config, documents, parts.as_mut()).await?;
+    drop(parts);
+    let metas = intake::put_all(&state.blobs, &caller.account, &received).await?;
+
+    let new = NewEnvelope {
+        now,
+        client_ip,
+        email_subject,
+        email_blurb,
+        transform_pdf_fields,
+        recipients,
+        custom_fields,
+        draft,
+        sent,
+    };
+    match finish(&state, &caller, new, &received, &metas).await {
+        Ok(summary) => Ok((StatusCode::CREATED, Json(summary))),
+        Err(Failure::BeforeCommit(err)) => {
+            intake::discard(&state.blobs, &metas).await;
+            Err(err)
+        }
+        Err(Failure::AtCommit(err)) => Err(err),
+    }
+}
+
+/// The client's IP address, from the server's `ConnectInfo` (or the test
+/// layer's `MockConnectInfo`); none without either.
+fn client_ip(req: &Request) -> Option<String> {
+    let extensions = req.extensions();
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip().to_string())
+        .or_else(|| {
+            extensions
+                .get::<MockConnectInfo<SocketAddr>>()
+                .map(|MockConnectInfo(peer)| peer.ip().to_string())
+        })
+}
+
+/// The raw JSON definition, and for a multipart body the rest of its parts.
+/// A multipart body without a first part is `INVALID_REQUEST_BODY`; a body
+/// of another type is read as JSON (`415` without a JSON `Content-Type`).
+async fn read_definition(req: Request) -> Result<(Bytes, Option<Multipart>), ApiError> {
+    if !content_type_is(req.headers(), "multipart/form-data") {
+        return Ok((json_body(req, &()).await?, None));
+    }
+    let mut parts = Multipart::from_request(req, &()).await.map_err(|_| {
+        tracing::debug!("request body refused: not a valid multipart body");
+        ApiError::InvalidRequestBody { path: None }
+    })?;
+    let first = parts
+        .next_field()
+        .await
+        .map_err(intake::multipart_error)?
+        .ok_or(ApiError::InvalidRequestBody { path: None })?;
+    let raw = first.bytes().await.map_err(intake::multipart_error)?;
+    Ok((raw, Some(parts)))
+}
+
+/// A definition that passed the checks.
+struct CheckedDefinition {
+    send: bool,
+    email_subject: String,
+    email_blurb: String,
+    documents: Vec<DocumentSpec>,
+    recipients: Vec<NewRecipient>,
+    custom_fields: Vec<NewCustomField>,
+    transform_pdf_fields: bool,
+}
+
+/// `status` (`created` when absent, or `sent`; anything else is
+/// `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
+/// documents, recipients and custom fields.
+fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError> {
+    let send = match d.status.as_deref() {
+        None | Some("created") => false,
+        Some("sent") => true,
+        Some(_) => return Err(ApiError::InvalidRequestParameter),
+    };
+    if d.allow_reassign == Some(true) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    let documents = intake::check_documents(d.documents.unwrap_or_default())?;
+    let recipients = crate::recipients::check_new(d.recipients)?;
+    let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
+    let transform_pdf_fields = documents.iter().any(|doc| doc.transform_pdf_fields);
+    Ok(CheckedDefinition {
+        send,
+        email_subject: d.email_subject.unwrap_or_default(),
+        email_blurb: d.email_blurb.unwrap_or_default(),
+        documents,
+        recipients,
+        custom_fields,
+        transform_pdf_fields,
+    })
+}
+
+/// The time of a request: the OAuth state's clock, in UTC, in whole
+/// milliseconds (what both drivers store).
+fn now_millis(clock: &dyn Clock) -> OffsetDateTime {
+    let now = clock.now().to_offset(UtcOffset::UTC);
+    now.replace_nanosecond(u32::from(now.millisecond()) * 1_000_000)
+        .unwrap_or(now)
+}
+
+/// A refusal of the core state machine as its error code (spec §8.2).
+pub(crate) fn transition_error(e: TransitionError) -> ApiError {
+    match e {
+        TransitionError::InvalidStatus => ApiError::EnvelopeInvalidStatus,
+        TransitionError::CannotVoidInvalidState => ApiError::EnvelopeCannotVoidInvalidState,
+        TransitionError::VoidedReasonRequired => ApiError::VoidedReasonRequired,
+        TransitionError::Incomplete => ApiError::EnvelopeIsIncomplete,
+        TransitionError::DuplicateRecipientId => ApiError::EnvelopeHasDuplicateRecipients,
+        TransitionError::DraftOnly => ApiError::DocumentUploadNotAllowed,
+        TransitionError::Purged => ApiError::EnvelopeDoesNotExist,
+        TransitionError::RecipientNotFound | TransitionError::BadMove => {
+            ApiError::InvalidRequestParameter
+        }
+    }
+}
+
+/// A store error: a server fault. Store errors carry no request value.
+pub(crate) fn store_error(e: StoreError) -> ApiError {
+    ApiError::internal("store", &e)
+}
+
+/// Why a create failed, and so whether its blobs are deleted.
+enum Failure {
+    /// Before `commit` was called: nothing is committed, the blobs go.
+    BeforeCommit(ApiError),
+    /// `commit` was called and failed: it may have been applied, so the
+    /// blobs stay.
+    AtCommit(ApiError),
+}
+
+impl From<ApiError> for Failure {
+    fn from(e: ApiError) -> Self {
+        Failure::BeforeCommit(e)
+    }
+}
+
+/// What the transaction of a create writes, besides the documents.
+struct NewEnvelope {
+    now: OffsetDateTime,
+    client_ip: Option<String>,
+    email_subject: String,
+    email_blurb: String,
+    transform_pdf_fields: bool,
+    recipients: Vec<NewRecipient>,
+    custom_fields: Vec<NewCustomField>,
+    draft: EnvelopeState,
+    sent: Option<Transition>,
+}
+
+/// The rest of a create, after the blobs are put: hashing, preparation and
+/// the one transaction.
+async fn finish(
+    state: &ApiState,
+    caller: &Caller,
+    mut new: NewEnvelope,
+    received: &[Received],
+    metas: &[BlobMeta],
+) -> Result<EnvelopeSummary, Failure> {
+    let mut hashes = Vec::with_capacity(new.recipients.len());
+    for recipient in &mut new.recipients {
+        hashes.push(match recipient.access_code.take() {
+            Some(code) => Some(hash_access_code(code).await?),
+            None => None,
+        });
+    }
+    if new.sent.is_some() {
+        prepare(state, received).await?;
+    }
+
+    let envelope_id = EnvelopeId::new();
+    let rows = Rows::build(caller, envelope_id, &new, received, metas, hashes)?;
+    let summary = EnvelopeSummary {
+        envelope_id: envelope_id.to_string(),
+        status: rows.envelope.status.as_str().to_owned(),
+        status_date_time: date_time(rows.envelope.last_status_at)?,
+        uri: envelope_uri(envelope_id),
+    };
+    let audit = audit_events(caller, envelope_id, &new, received)?;
+
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    write_rows(&mut *tx, caller, &rows, metas, &audit).await?;
+    tx.commit()
+        .await
+        .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
+    Ok(summary)
+}
+
+/// The argon2id hash of an access code, made on the blocking pool (D-0134).
+async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
+    tokio::task::spawn_blocking(move || hash_password(&code))
+        .await
+        .map_err(|e| ApiError::internal("access code hash task", &e))?
+        .map_err(|e| ApiError::internal("access code hash", &e))
+}
+
+/// Runs the preparer on the documents within `api.send_budget_secs`; a
+/// timeout is `UNABLE_TO_LOAD_DOCUMENT` with the first document's ID
+/// (D-0006), a refusal is the preparer's error.
+async fn prepare(state: &ApiState, received: &[Received]) -> Result<(), ApiError> {
+    let inputs: Vec<PreparedInput> = received
+        .iter()
+        .map(|doc| PreparedInput {
+            document_id: doc.document_id,
+            file_extension: doc.file_extension.clone(),
+            bytes: doc.bytes.clone(),
+        })
+        .collect();
+    let budget = Duration::from_secs(state.config.send_budget_secs);
+    match tokio::time::timeout(budget, state.preparer.prepare(&inputs)).await {
+        Ok(Ok(_prepared)) => Ok(()),
+        Ok(Err((err, _document_id))) => Err(err),
+        Err(_elapsed) => {
+            let document_id = inputs.first().map_or(0, |doc| doc.document_id);
+            Err(ApiError::UnableToLoadDocument { document_id })
+        }
+    }
+}
+
+/// The rows of a new envelope.
+struct Rows {
+    envelope: EnvelopeRow,
+    documents: Vec<DocumentRow>,
+    recipients: Vec<RecipientRow>,
+    custom_fields: Vec<CustomFieldRow>,
+}
+
+impl Rows {
+    fn build(
+        caller: &Caller,
+        envelope_id: EnvelopeId,
+        new: &NewEnvelope,
+        received: &[Received],
+        metas: &[BlobMeta],
+        hashes: Vec<Option<Secret>>,
+    ) -> Result<Rows, ApiError> {
+        let fin = new.sent.as_ref().map_or(&new.draft, |t| &t.state);
+        let now = new.now;
+        let envelope = EnvelopeRow {
+            id: envelope_id,
+            account_id: caller.account.id,
+            sender_user_id: caller.viewer.user,
+            status: fin.status,
+            version: 1,
+            folder: fin.folder,
+            deleted_at: fin.deleted_at,
+            created_at: now,
+            sent_at: fin.status_times.sent,
+            delivered_at: fin.status_times.delivered,
+            completed_at: fin.status_times.completed,
+            declined_at: fin.status_times.declined,
+            voided_at: fin.status_times.voided,
+            last_status_at: now,
+            email_subject: new.email_subject.clone(),
+            email_blurb: new.email_blurb.clone(),
+            current_routing_order: fin.current_routing_order,
+            voided_reason: fin.voided_reason.clone(),
+            purge_state: UNPURGED.to_owned(),
+            transform_pdf_fields: new.transform_pdf_fields,
+        };
+        if received.len() != metas.len() || new.recipients.len() != hashes.len() {
+            return Err(ApiError::internal("create", &"rows and their parts differ"));
+        }
+        let documents = received
+            .iter()
+            .zip(metas)
+            .map(|(doc, meta)| DocumentRow {
+                envelope_id,
+                document_id: doc.document_id,
+                order: doc.order,
+                name: doc.name.clone(),
+                file_extension: doc.file_extension.clone(),
+                blob_id: meta.id,
+                size: meta.size,
+                sha256: meta.sha256,
+            })
+            .collect();
+        let mut recipients = Vec::with_capacity(new.recipients.len());
+        for (r, access_code_hash) in new.recipients.iter().zip(hashes) {
+            let routed = fin
+                .recipients
+                .iter()
+                .find(|s| s.recipient_id == r.recipient_id)
+                .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
+            recipients.push(RecipientRow {
+                envelope_id,
+                recipient_id: r.recipient_id,
+                recipient_id_guid: RecipientIdGuid::new(),
+                kind: r.kind,
+                routing_order: routed.routing_order,
+                name: r.name.clone(),
+                email: r.email.clone(),
+                client_user_id: r.client_user_id.clone(),
+                access_code_hash,
+                note: r.note.clone(),
+                email_subject: r.email_subject.clone(),
+                email_body: r.email_body.clone(),
+                status: routed.status,
+                sent_at: routed.status_times.sent,
+                delivered_at: routed.status_times.delivered,
+                completed_at: routed.status_times.completed,
+                declined_at: routed.status_times.declined,
+            });
+        }
+        let custom_fields = new
+            .custom_fields
+            .iter()
+            .map(|f| CustomFieldRow {
+                envelope_id,
+                field_id: f.field_id,
+                kind: f.kind.to_owned(),
+                name: f.name.clone(),
+                value: f.value.clone(),
+                show: f.show,
+                required: f.required,
+                list_items: f.list_items.clone(),
+            })
+            .collect();
+        Ok(Rows {
+            envelope,
+            documents,
+            recipients,
+            custom_fields,
+        })
+    }
+}
+
+/// The audit chain of a new envelope: `create` (with the document and
+/// recipient IDs, never names or emails), then each audit effect of the
+/// send, with the status after it.
+fn audit_events(
+    caller: &Caller,
+    envelope_id: EnvelopeId,
+    new: &NewEnvelope,
+    received: &[Received],
+) -> Result<Vec<AuditEventRow>, ApiError> {
+    let ids = |list: Vec<String>| list.join(",");
+    let mut create = BTreeMap::new();
+    create.insert(
+        "document_ids".to_owned(),
+        ids(received.iter().map(|d| d.document_id.to_string()).collect()),
+    );
+    create.insert(
+        "recipient_ids".to_owned(),
+        ids(new
+            .recipients
+            .iter()
+            .map(|r| r.recipient_id.to_string())
+            .collect()),
+    );
+    let mut events = vec![(CREATE_ACTION, create, new.draft.status)];
+    if let Some(sent) = &new.sent {
+        for effect in &sent.effects {
+            match effect {
+                Effect::Audit { action, details } => {
+                    events.push((*action, details.clone(), sent.state.status));
+                }
+                Effect::SchedulePurge { .. } => {
+                    return Err(ApiError::internal("create", &"a send scheduled a purge"));
+                }
+            }
+        }
+    }
+
+    let actor = Actor::User {
+        id: caller.viewer.user,
+        name: caller.guard.principal.user.name.clone(),
+    };
+    let mut rows: Vec<AuditEventRow> = Vec::with_capacity(events.len());
+    let mut prev: Option<(AuditRecord, [u8; 32])> = None;
+    for (action, details, envelope_status) in events {
+        let record = next_record(
+            prev.as_ref().map(|(record, hash)| (record, *hash)),
+            AuditEvent {
+                envelope_id,
+                at: new.now,
+                actor: actor.clone(),
+                action: action.to_owned(),
+                details,
+                client_ip: new.client_ip.clone(),
+                envelope_status,
+            },
+        );
+        let hash = audit_hash(&record).map_err(|e| ApiError::internal("audit hash", &e))?;
+        rows.push(AuditEventRow {
+            account_id: caller.account.id,
+            record: record.clone(),
+            hash,
+        });
+        prev = Some((record, hash));
+    }
+    Ok(rows)
+}
+
+/// Writes every row of a new envelope in `tx`. A row the store did not
+/// write (`false`) is a server fault.
+async fn write_rows(
+    tx: &mut (dyn Tx + '_),
+    caller: &Caller,
+    rows: &Rows,
+    metas: &[BlobMeta],
+    audit: &[AuditEventRow],
+) -> Result<(), ApiError> {
+    let account = caller.account.id;
+    let viewer = caller.viewer;
+    let envelope_id = rows.envelope.id;
+    let written = |done: bool| {
+        if done {
+            Ok(())
+        } else {
+            Err(ApiError::internal(
+                "create",
+                &"the store did not write a row of the new envelope",
+            ))
+        }
+    };
+    tx.insert_envelope(account, &rows.envelope)
+        .await
+        .map_err(store_error)?;
+    for meta in metas {
+        tx.insert_blob_meta(meta).await.map_err(store_error)?;
+    }
+    for doc in &rows.documents {
+        written(
+            tx.insert_document(account, &viewer, envelope_id, doc)
+                .await
+                .map_err(store_error)?,
+        )?;
+    }
+    for recipient in &rows.recipients {
+        written(
+            tx.insert_recipient(account, &viewer, envelope_id, recipient)
+                .await
+                .map_err(store_error)?,
+        )?;
+    }
+    for field in &rows.custom_fields {
+        written(
+            tx.insert_custom_field(account, &viewer, envelope_id, field)
+                .await
+                .map_err(store_error)?,
+        )?;
+    }
+    for event in audit {
+        written(
+            tx.append_audit_event(account, &viewer, event)
+                .await
+                .map_err(store_error)?,
+        )?;
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------------- get
+
+/// `Envelopes_GetEnvelope`: the envelope (spec §8.2), with what `include`
+/// embeds. Its other query parameters are ignored.
+pub async fn get_envelope(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<IncludeQuery>, QueryRejection>,
+) -> Result<Json<EnvelopeResponse>, ApiError> {
+    let envelope_id = path_envelope_id(params)?;
+    let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
+    let includes = Includes::parse(query.include.as_deref());
+    let account = caller.account.id;
+    let viewer = caller.viewer;
+
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let row = tx
+        .get_envelope(account, envelope_id, &viewer)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let recipients = if includes.recipients {
+        Some(
+            tx.recipients(account, &viewer, envelope_id)
+                .await
+                .map_err(store_error)?,
+        )
+    } else {
+        None
+    };
+    let documents = if includes.documents {
+        Some(
+            tx.documents(account, &viewer, envelope_id)
+                .await
+                .map_err(store_error)?,
+        )
+    } else {
+        None
+    };
+    let custom_fields = if includes.custom_fields {
+        Some(
+            tx.custom_fields(account, &viewer, envelope_id)
+                .await
+                .map_err(store_error)?,
+        )
+    } else {
+        None
+    };
+    tx.rollback().await.map_err(store_error)?;
+
+    envelope_response(
+        &row,
+        recipients.as_deref(),
+        documents.as_deref(),
+        custom_fields.as_deref(),
+    )
+    .map(Json)
+}
+
+/// The envelope ID of the path, read by name (the outer `/restapi/{*rest}`
+/// parameter is there too). A value that is no GUID names no envelope:
+/// `ENVELOPE_DOES_NOT_EXIST`, never axum's plain-text rejection.
+pub(crate) fn path_envelope_id(
+    params: Result<RawPathParams, RawPathParamsRejection>,
+) -> Result<EnvelopeId, ApiError> {
+    let params = params.map_err(|_| ApiError::EnvelopeDoesNotExist)?;
+    let raw = params
+        .iter()
+        .find(|(name, _)| *name == ENVELOPE_ID_PARAM)
+        .map(|(_, value)| value)
+        .ok_or_else(|| ApiError::internal("route", &"no envelopeId path parameter"))?;
+    raw.parse().map_err(|_| ApiError::EnvelopeDoesNotExist)
+}
+
+/// The contract's `envelope` of `row`, embedding what is given.
+pub(crate) fn envelope_response(
+    row: &EnvelopeRow,
+    recipients: Option<&[RecipientRow]>,
+    documents: Option<&[DocumentRow]>,
+    custom_fields: Option<&[CustomFieldRow]>,
+) -> Result<EnvelopeResponse, ApiError> {
+    let uri = envelope_uri(row.id);
+    Ok(EnvelopeResponse {
+        envelope_id: row.id.to_string(),
+        status: row.status.as_str().to_owned(),
+        status_changed_date_time: date_time(row.last_status_at)?,
+        created_date_time: date_time(row.created_at)?,
+        sent_date_time: opt_date_time(row.sent_at)?,
+        delivered_date_time: opt_date_time(row.delivered_at)?,
+        completed_date_time: opt_date_time(row.completed_at)?,
+        declined_date_time: opt_date_time(row.declined_at)?,
+        voided_date_time: opt_date_time(row.voided_at)?,
+        deleted_date_time: opt_date_time(row.deleted_at)?,
+        email_subject: row.email_subject.clone(),
+        email_blurb: row.email_blurb.clone(),
+        purge_state: row.purge_state.clone(),
+        voided_reason: row.voided_reason.clone(),
+        recipients_uri: format!("{uri}/recipients"),
+        documents_uri: format!("{uri}/documents"),
+        custom_fields_uri: format!("{uri}/custom_fields"),
+        recipients: recipients
+            .map(|rows| crate::recipients::response(rows, row.current_routing_order))
+            .transpose()?,
+        envelope_documents: documents.map(|docs| {
+            docs.iter()
+                .map(|doc| EnvelopeDocumentResponse {
+                    document_id: doc.document_id.to_string(),
+                    name: doc.name.clone(),
+                    order: doc.order.to_string(),
+                    kind: "content".to_owned(),
+                    size_bytes: doc.size.to_string(),
+                    uri: format!("{uri}/documents/{}", doc.document_id),
+                })
+                .collect()
+        }),
+        custom_fields: custom_fields.map(crate::custom_fields::response),
+        envelope_uri: uri,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use signxline_core::envelope::TransitionError;
+
+    use super::transition_error;
+    use crate::error::ApiError;
+
+    #[test]
+    fn transition_errors_map_to_codes() {
+        for (e, code) in [
+            (TransitionError::InvalidStatus, "ENVELOPE_INVALID_STATUS"),
+            (
+                TransitionError::CannotVoidInvalidState,
+                "ENVELOPE_CANNOT_VOID_INVALID_STATE",
+            ),
+            (
+                TransitionError::VoidedReasonRequired,
+                "VOIDED_REASON_REQUIRED",
+            ),
+            (TransitionError::Incomplete, "ENVELOPE_IS_INCOMPLETE"),
+            (
+                TransitionError::DuplicateRecipientId,
+                "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
+            ),
+            (TransitionError::DraftOnly, "DOCUMENT_UPLOAD_NOT_ALLOWED"),
+            (TransitionError::Purged, "ENVELOPE_DOES_NOT_EXIST"),
+            (TransitionError::BadMove, "INVALID_REQUEST_PARAMETER"),
+        ] {
+            let err: ApiError = transition_error(e);
+            assert_eq!(err.code(), code, "{e:?}");
+        }
+    }
+}

@@ -29,8 +29,11 @@ pub struct Config {
     pub hosts: HostsConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
-    /// The REST API's limits (Plan 1.3 spec §9.3); `serve` checks their
-    /// ranges ([`check_serve_config`]).
+    /// The REST API's limits (Plan 1.3 spec §9.3). [`check_api`] checks
+    /// their ranges. `serve` runs it for every role, the worker included
+    /// (its jobs read `api`): once at the CLI's start-up, before tracing
+    /// starts, and again in `server::run`; [`check_serve_config`], which
+    /// role `api` or `all` runs as well, calls it too.
     #[serde(default)]
     pub api: ApiConfig,
 }

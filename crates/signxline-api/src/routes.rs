@@ -14,6 +14,7 @@ use axum::middleware;
 use axum::routing::{MethodRouter, delete, get, post, put};
 
 use crate::account;
+use crate::envelopes;
 use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::host::require_rest_host;
@@ -286,9 +287,9 @@ fn handler_for(op: Operation) -> MethodRouter<Arc<ApiState>> {
         Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => get(not_built),
         Operation::ConsumerDisclosurePutConsumerDisclosure => put(not_built),
         Operation::EnvelopesGetEnvelopes => get(not_built),
-        Operation::EnvelopesPostEnvelopes => post(not_built),
+        Operation::EnvelopesPostEnvelopes => post(envelopes::create_envelope),
         Operation::EnvelopesPutStatus => put(not_built),
-        Operation::EnvelopesGetEnvelope => get(not_built),
+        Operation::EnvelopesGetEnvelope => get(envelopes::get_envelope),
         Operation::EnvelopesPutEnvelope => put(not_built),
         Operation::AuditEventsGetAuditEvents => get(not_built),
         Operation::CustomFieldsDeleteCustomFields => delete(not_built),

@@ -4,18 +4,24 @@
 //! Plan 1.2 and the `signature` scope (D-0131). This crate holds the error
 //! model (spec §7), the route table and router, the [`Caller`] extractor,
 //! the `api` configuration (spec §9.3), the JSON body parser, the
-//! preparation hook (spec §8.4) and the log of ignored fields (spec §8.8).
+//! preparation hook (spec §8.4), the ignored and refused fields (spec
+//! §8.8), document intake and the envelope operations (spec §8.2, §8.3).
 //! It depends on `signxline-core`, `signxline-store` and `signxline-oauth`,
 //! never on `apps/signxline` or `signxline-pdf`.
 
 pub mod account;
 pub mod config;
+pub mod custom_fields;
+pub mod envelopes;
 pub mod error;
 pub mod fields;
 pub mod guard;
 pub mod host;
+pub mod intake;
 pub mod json;
+pub mod model;
 pub mod prepare;
+pub mod recipients;
 pub mod routes;
 pub mod state;
 

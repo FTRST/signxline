@@ -3,28 +3,50 @@
 //! Plan 1.2 token keys, and [`Env::call`], which checks every JSON answer
 //! against the contract (`api/esignature.yaml`). Every key, user and token
 //! is made by the test.
+//!
+//! The REST state's store is a [`FaultStore`] around the real one: it
+//! forwards every `Store` and `Tx` method, and its [`Faults`] let a test fail
+//! `insert_envelope` with `Conflict`, or make `commit` fail without
+//! committing, or commit and then wait on a signal that never comes. The
+//! hooks are off until a test sets them. `Env::store` is the real store, for
+//! the test's own reads.
 
 #![allow(dead_code)]
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration as StdDuration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::{Value, json};
-use signxline_api::{ApiConfig, ApiState, router};
+use signxline_api::{ApiConfig, ApiState, Preparer, router};
 use signxline_apitool::Contract;
-use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, UserId};
+use signxline_core::{
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
+    UserId,
+};
 use signxline_oauth::token;
 use signxline_oauth::{
     AccessClaims, Clock, FixedClock, HostsConfig, Limiter, LimitsConfig, OAuthState, ScopeLog,
     TokenKeys,
 };
 use signxline_store::sqlite::SqliteStore;
-use signxline_store::{Account, BlobConfig, Blobs, Membership, Role, Store, User, UserStatus};
+use signxline_store::{
+    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse, Consent,
+    CustomFieldRow, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, InstanceInfo,
+    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewJob, Purge,
+    RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
+    StoreError, Tx, User, UserStatus, Viewer,
+};
 use time::{Duration, OffsetDateTime};
+use tokio::sync::Notify;
 use tower::ServiceExt;
+use uuid::Uuid;
 
 pub const OAUTH_HOST: &str = "auth.example";
 pub const REST_HOST: &str = "api.example";
@@ -45,6 +67,7 @@ pub fn created() -> OffsetDateTime {
 
 pub struct Env {
     _dir: tempfile::TempDir,
+    /// The real store (the REST state's is a [`FaultStore`] around it).
     pub store: Arc<dyn Store>,
     pub ring: KeyRing,
     pub oauth: Arc<OAuthState>,
@@ -58,6 +81,10 @@ pub struct Env {
     pub b: Account,
     pub admin_a: User,
     pub sender_a: User,
+    /// The folder the disk blobs live in.
+    pub blob_dir: PathBuf,
+    /// The hooks of the REST state's [`FaultStore`].
+    pub faults: Arc<Faults>,
 }
 
 /// The environment with the default `api` configuration.
@@ -66,6 +93,12 @@ pub async fn env() -> Env {
 }
 
 pub async fn env_with(config: ApiConfig) -> Env {
+    env_full(config, None).await
+}
+
+/// The environment with `config`, and `preparer` in place of the default
+/// [`signxline_api::HeaderCheck`] when given.
+pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -94,14 +127,24 @@ pub async fn env_with(config: ApiConfig) -> Env {
         scope_log: ScopeLog::default(),
         limiter: Limiter::default(),
     });
+    let blob_dir = dir.path().join("blobs");
     let blobs = Blobs::new(
         &BlobConfig::Disk {
-            path: dir.path().join("blobs"),
+            path: blob_dir.clone(),
         },
         ring.clone(),
     )
     .unwrap();
-    let api = Arc::new(ApiState::new(oauth.clone(), store.clone(), blobs, config));
+    let faults = Arc::new(Faults::new(blob_dir.clone()));
+    let api_store: Arc<dyn Store> = Arc::new(FaultStore {
+        inner: store.clone(),
+        faults: faults.clone(),
+    });
+    let mut state = ApiState::new(oauth.clone(), api_store, blobs, config);
+    if let Some(preparer) = preparer {
+        state.preparer = preparer;
+    }
+    let api = Arc::new(state);
     let app = router(api.clone());
     let contract = Contract::load(&contract_path()).unwrap();
 
@@ -123,6 +166,8 @@ pub async fn env_with(config: ApiConfig) -> Env {
         b,
         admin_a,
         sender_a,
+        blob_dir,
+        faults,
     }
 }
 
@@ -215,6 +260,24 @@ impl Env {
         token: Option<&str>,
         body: Option<&Value>,
     ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let body = body.map(|body| {
+            (
+                "application/json".to_owned(),
+                serde_json::to_vec(body).unwrap(),
+            )
+        });
+        self.send_bytes(host, method, path, token, body).await
+    }
+
+    /// As [`Env::send`], with `body` as `(content type, bytes)` when given.
+    pub async fn send_bytes(
+        &self,
+        host: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<(String, Vec<u8>)>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
@@ -223,9 +286,9 @@ impl Env {
             req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let req = match body {
-            Some(body) => req
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(body).unwrap())),
+            Some((content_type, bytes)) => req
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(bytes)),
             None => req.body(Body::empty()),
         }
         .unwrap();
@@ -247,7 +310,25 @@ impl Env {
         token: Option<&str>,
         body: Option<&Value>,
     ) -> (StatusCode, HeaderMap, Value) {
-        let (status, headers, bytes) = self.send(REST_HOST, method, path, token, body).await;
+        let body = body.map(|body| {
+            (
+                "application/json".to_owned(),
+                serde_json::to_vec(body).unwrap(),
+            )
+        });
+        self.call_bytes(op_id, method, path, token, body).await
+    }
+
+    /// As [`Env::call`], with `body` as `(content type, bytes)` when given.
+    pub async fn call_bytes(
+        &self,
+        op_id: &str,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<(String, Vec<u8>)>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (status, headers, bytes) = self.send_bytes(REST_HOST, method, path, token, body).await;
         let is_json = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
@@ -265,6 +346,30 @@ impl Env {
         };
         (status, headers, value)
     }
+
+    /// An admin of account A, who sees every envelope of A.
+    pub fn admin_viewer(&self) -> Viewer {
+        Viewer {
+            user: self.admin_a.id,
+            admin: true,
+        }
+    }
+
+    /// How many envelopes account A has, read from the real store.
+    pub async fn envelope_count(&self) -> u64 {
+        let mut tx = self.store.begin().await.unwrap();
+        let (_, total) = tx
+            .list_envelopes(self.a.id, &self.admin_viewer(), &EnvelopeFilter::default())
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        total
+    }
+
+    /// How many blob objects are on disk.
+    pub fn blob_count(&self) -> usize {
+        count_files(&self.blob_dir)
+    }
 }
 
 /// `/restapi/v2.1/accounts/{account}` and `rest`.
@@ -275,4 +380,318 @@ pub fn account_path(account: AccountId, rest: &str) -> String {
 /// The `errorCode` of an error body.
 pub fn error_code(body: &Value) -> &str {
     body["errorCode"].as_str().unwrap_or("")
+}
+
+/// The regular files below `dir`, at any depth; none if it does not exist.
+pub fn count_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .map(|entry| entry.unwrap())
+        .map(|entry| {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                count_files(&entry.path())
+            } else {
+                usize::from(kind.is_file())
+            }
+        })
+        .sum()
+}
+
+// ------------------------------------------------------------ fault store
+
+/// What `commit` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitMode {
+    /// Commits.
+    Pass,
+    /// Commits the inner transaction, signals [`Faults::committed`], then
+    /// waits for a signal that never comes, so the caller never sees `Ok`.
+    CommitThenHold,
+    /// Returns an error without committing (the inner transaction rolls
+    /// back when it is dropped).
+    Fail,
+}
+
+/// The hooks of a [`FaultStore`]. Off until a test sets them.
+pub struct Faults {
+    blob_dir: PathBuf,
+    /// `insert_envelope` fails with `Conflict`, writing nothing.
+    pub fail_insert_envelope: AtomicBool,
+    commit: Mutex<CommitMode>,
+    /// Signalled once a held commit has committed.
+    pub committed: Notify,
+    /// Never signalled: a held commit waits on it.
+    release: Notify,
+    /// How many `insert_envelope` calls there were.
+    pub insert_envelope_calls: AtomicUsize,
+    /// How many blob objects were on disk at the last `insert_envelope`.
+    pub blobs_at_insert: AtomicUsize,
+}
+
+impl Faults {
+    fn new(blob_dir: PathBuf) -> Faults {
+        Faults {
+            blob_dir,
+            fail_insert_envelope: AtomicBool::new(false),
+            commit: Mutex::new(CommitMode::Pass),
+            committed: Notify::new(),
+            release: Notify::new(),
+            insert_envelope_calls: AtomicUsize::new(0),
+            blobs_at_insert: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn set_commit(&self, mode: CommitMode) {
+        *self.commit.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+    }
+
+    fn commit_mode(&self) -> CommitMode {
+        *self.commit.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A store that forwards every call to `inner`, with the hooks of
+/// [`Faults`].
+pub struct FaultStore {
+    inner: Arc<dyn Store>,
+    faults: Arc<Faults>,
+}
+
+/// A transaction of a [`FaultStore`].
+pub struct FaultTx<'a> {
+    inner: Box<dyn Tx + 'a>,
+    faults: Arc<Faults>,
+}
+
+/// Writes the `Store` impl of [`FaultStore`]: the listed async methods
+/// forward to the inner store; `begin` wraps its transaction.
+macro_rules! fault_store {
+    ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl Store for FaultStore {
+            fn driver(&self) -> Driver {
+                self.inner.driver()
+            }
+
+            fn migrations(&self) -> &'static [Migration] {
+                self.inner.migrations()
+            }
+
+            async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+                let inner = self.inner.begin().await?;
+                Ok(Box::new(FaultTx {
+                    inner,
+                    faults: self.faults.clone(),
+                }))
+            }
+
+            $(
+                async fn $name(&self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+fault_store! {
+    check_schema(migrations: &[Migration]) -> Result<SchemaState, StoreError>;
+    migrate_with(migrations: &[Migration]) -> Result<u32, StoreError>;
+    ping() -> Result<(), StoreError>;
+    instance() -> Result<Option<InstanceInfo>, StoreError>;
+    init_instance(master_key_id: &str) -> Result<(), StoreError>;
+    claim_jobs(worker: &str, kinds: &[&str], max: u32, lease: StdDuration)
+        -> Result<Vec<Job>, StoreError>;
+    heartbeat(id: JobId, token: &str, lease: StdDuration) -> Result<(), StoreError>;
+    complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
+    fail_job(id: JobId, token: &str, error: &str, permanent: bool) -> Result<(), StoreError>;
+    get_job(id: JobId) -> Result<Option<Job>, StoreError>;
+}
+
+/// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
+/// inner transaction; `insert_envelope`, `commit` and `rollback` are
+/// written out with their hooks.
+macro_rules! fault_tx {
+    ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl<'a> Tx for FaultTx<'a> {
+            $(
+                async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+
+            async fn insert_envelope(
+                &mut self,
+                account: AccountId,
+                envelope: &EnvelopeRow,
+            ) -> Result<(), StoreError> {
+                self.faults.insert_envelope_calls.fetch_add(1, Ordering::SeqCst);
+                self.faults
+                    .blobs_at_insert
+                    .store(count_files(&self.faults.blob_dir), Ordering::SeqCst);
+                if self.faults.fail_insert_envelope.load(Ordering::SeqCst) {
+                    return Err(StoreError::Conflict("envelope_pkey".to_owned()));
+                }
+                self.inner.insert_envelope(account, envelope).await
+            }
+
+            async fn commit(self: Box<Self>) -> Result<(), StoreError> {
+                let FaultTx { inner, faults } = *self;
+                match faults.commit_mode() {
+                    CommitMode::Pass => inner.commit().await,
+                    CommitMode::Fail => {
+                        drop(inner);
+                        Err(StoreError::Db("commit refused by the test".to_owned()))
+                    }
+                    CommitMode::CommitThenHold => {
+                        inner.commit().await?;
+                        faults.committed.notify_one();
+                        faults.release.notified().await;
+                        Ok(())
+                    }
+                }
+            }
+
+            async fn rollback(self: Box<Self>) -> Result<(), StoreError> {
+                self.inner.rollback().await
+            }
+        }
+    };
+}
+
+fault_tx! {
+    upsert_account(account: &Account) -> Result<(), StoreError>;
+    get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
+    upsert_user(user: &User) -> Result<(), StoreError>;
+    get_user(id: UserId) -> Result<Option<User>, StoreError>;
+    find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
+    upsert_membership(membership: &Membership) -> Result<(), StoreError>;
+    memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
+    insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
+    get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
+    enqueue_job(job: NewJob) -> Result<JobId, StoreError>;
+    delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
+    set_totp_secret(user: UserId, secret: Option<&SealedSecret>) -> Result<bool, StoreError>;
+    get_totp(user: UserId) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError>;
+    accept_totp_step(user: UserId, step: u64) -> Result<bool, StoreError>;
+    insert_integration_key(key: &IntegrationKey) -> Result<(), StoreError>;
+    get_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
+    delete_integration_key(id: IntegrationKeyId) -> Result<bool, StoreError>;
+    add_client_secret(key: IntegrationKeyId, id: Uuid, hash: [u8; 32], now: OffsetDateTime)
+        -> Result<(), StoreError>;
+    remove_client_secret(key: IntegrationKeyId, id: Uuid) -> Result<bool, StoreError>;
+    client_secret_hashes(key: IntegrationKeyId) -> Result<Vec<(Uuid, [u8; 32])>, StoreError>;
+    add_rsa_key(key: &RsaPublicKey) -> Result<(), StoreError>;
+    remove_rsa_key(key: IntegrationKeyId, kid: Uuid) -> Result<bool, StoreError>;
+    rsa_keys(key: IntegrationKeyId) -> Result<Vec<RsaPublicKey>, StoreError>;
+    get_consent(user: UserId, key: IntegrationKeyId) -> Result<Option<Consent>, StoreError>;
+    widen_consent(
+        user: UserId,
+        key: IntegrationKeyId,
+        scopes: &BTreeSet<String>,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    live_signing_key(purpose: KeyPurpose) -> Result<Option<SigningKey>, StoreError>;
+    signing_keys(purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError>;
+    insert_first_signing_key(key: &SigningKey) -> Result<bool, StoreError>;
+    rotate_signing_key(key: &SigningKey, now: OffsetDateTime) -> Result<(), StoreError>;
+    insert_auth_request(request: &AuthRequest) -> Result<(), StoreError>;
+    get_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
+        -> Result<Option<AuthRequest>, StoreError>;
+    rebind_auth_request(id_hash: [u8; 32], old: [u8; 32], new: [u8; 32])
+        -> Result<bool, StoreError>;
+    take_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
+        -> Result<Option<AuthRequest>, StoreError>;
+    insert_auth_code(code: &AuthCode) -> Result<(), StoreError>;
+    use_auth_code(code_hash: [u8; 32], now: OffsetDateTime) -> Result<CodeUse, StoreError>;
+    insert_refresh_token(token: &RefreshToken) -> Result<(), StoreError>;
+    use_refresh_token(token_hash: [u8; 32], now: OffsetDateTime)
+        -> Result<RefreshUse, StoreError>;
+    revoke_refresh_family(family: Uuid, now: OffsetDateTime) -> Result<u64, StoreError>;
+    insert_login_session(session: &LoginSession) -> Result<(), StoreError>;
+    get_login_session(session: [u8; 32], now: OffsetDateTime)
+        -> Result<Option<LoginSession>, StoreError>;
+    delete_login_session(session: [u8; 32]) -> Result<bool, StoreError>;
+    delete_user_sessions(user: UserId) -> Result<u64, StoreError>;
+    mark_totp_passed(session: [u8; 32]) -> Result<Option<bool>, StoreError>;
+    count_totp_failure(session: [u8; 32]) -> Result<Option<u32>, StoreError>;
+    delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
+    get_envelope(account: AccountId, id: EnvelopeId, viewer: &Viewer)
+        -> Result<Option<EnvelopeRow>, StoreError>;
+    update_envelope_if_version(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+    ) -> Result<bool, StoreError>;
+    recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<RecipientRow>, StoreError>;
+    insert_recipient(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient: &RecipientRow,
+    ) -> Result<bool, StoreError>;
+    update_recipient(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient: &RecipientRow,
+    ) -> Result<bool, StoreError>;
+    delete_recipient(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, recipient_id: u32)
+        -> Result<bool, StoreError>;
+    documents(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<DocumentRow>, StoreError>;
+    insert_document(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<bool, StoreError>;
+    replace_document(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<Option<BlobMeta>, StoreError>;
+    delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+        -> Result<Option<BlobMeta>, StoreError>;
+    custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<CustomFieldRow>, StoreError>;
+    insert_custom_field(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        field: &CustomFieldRow,
+    ) -> Result<bool, StoreError>;
+    update_custom_field(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        field: &CustomFieldRow,
+    ) -> Result<bool, StoreError>;
+    delete_custom_field(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, field_id: u32)
+        -> Result<bool, StoreError>;
+    append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow)
+        -> Result<bool, StoreError>;
+    last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Option<AuditEventRow>, StoreError>;
+    audit_events(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+        -> Result<Vec<AuditEventRow>, StoreError>;
+    list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
+        -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
+    put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
+    purge_draft(
+        account: AccountId,
+        envelope: EnvelopeId,
+        deleted_at: OffsetDateTime,
+        retention: StdDuration,
+        now: OffsetDateTime,
+    ) -> Result<Purge, StoreError>;
+    blob_ids_present(blobs: &[(AccountId, BlobId)]) -> Result<HashSet<BlobId>, StoreError>;
 }
