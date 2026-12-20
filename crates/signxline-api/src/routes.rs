@@ -1,8 +1,8 @@
 //! The REST routes (spec §6): one row per operation of
 //! `api/esignature.yaml` in [`ROUTES`], and the router built from it alone.
 //! Every route sits behind [`require_rest_host`] (D-0132); every handler
-//! takes [`Caller`], so the bearer check, the account guard and the
-//! `signature` scope run on each one.
+//! takes [`Caller`](crate::guard::Caller), so the bearer check, the account
+//! guard and the `signature` scope run on each one.
 
 use std::sync::Arc;
 
@@ -16,11 +16,11 @@ use axum::routing::{MethodRouter, delete, get, post, put};
 use crate::account;
 use crate::audit;
 use crate::custom_fields;
+use crate::disclosure;
 use crate::documents;
 use crate::envelopes;
 use crate::error::ApiError;
 use crate::folders;
-use crate::guard::Caller;
 use crate::host::require_rest_host;
 use crate::list;
 use crate::recipients;
@@ -310,10 +310,13 @@ fn handler_for(
     let one_document = DefaultBodyLimit::max(document_limit.min(body_limit));
     match op {
         Operation::AccountsGetAccount => get(account::get_account),
-        // Each `not_built` is built by a later task of Plan 1.3.
-        Operation::ConsumerDisclosureGetConsumerDisclosure => get(not_built),
-        Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => get(not_built),
-        Operation::ConsumerDisclosurePutConsumerDisclosure => put(not_built),
+        Operation::ConsumerDisclosureGetConsumerDisclosure => get(disclosure::get_disclosure),
+        Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => {
+            get(disclosure::get_disclosure_lang)
+        }
+        Operation::ConsumerDisclosurePutConsumerDisclosure => {
+            put(disclosure::put_disclosure).layer(small)
+        }
         Operation::EnvelopesGetEnvelopes => get(list::list_envelopes),
         Operation::EnvelopesPostEnvelopes => post(envelopes::create_envelope),
         Operation::EnvelopesPutStatus => put(list::status_of_many).layer(small),
@@ -340,21 +343,16 @@ fn handler_for(
         Operation::RecipientsPostRecipients => post(recipients::add_recipients).layer(small),
         Operation::RecipientsPutRecipients => put(recipients::update_recipients).layer(small),
         Operation::RecipientsDeleteRecipient => delete(recipients::remove_recipient),
-        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId => get(not_built),
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId => {
+            get(disclosure::get_recipient_disclosure)
+        }
         Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
-            get(not_built)
+            get(disclosure::get_recipient_disclosure_lang)
         }
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),
         Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
     }
-}
-
-/// An operation whose task has not been built yet: after the caller checks,
-/// `500` with an empty body. The body is not read. Never served on a
-/// released branch: the pull request carries every task of Plan 1.3.
-async fn not_built(_: Caller) -> ApiError {
-    ApiError::Internal
 }
 
 /// No operation matches the path.
