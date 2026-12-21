@@ -129,7 +129,6 @@ or how accurately results are reported.
 ## DocuSign
 
 Never observe a DocuSign account, service, web app or signing page without
-the maintainer's recorded authorisation. The default sources are public
-documentation, the published specs and the MIT-licensed SDKs only. See
-[CLEAN_ROOM.md](CLEAN_ROOM.md), "Behaviour testing against a DocuSign
-developer account".
+the maintainer's recorded authorisation. Use only the sources that
+[CLEAN_ROOM.md](CLEAN_ROOM.md) lists under "Permitted sources". See also its
+section "Behaviour testing against a DocuSign developer account".
