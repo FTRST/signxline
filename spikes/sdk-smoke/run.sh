@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# signxline SDK smoke kit (Plan 1.2, Task 17): host wrapper, plain Docker
+# signxline SDK smoke kit (Plan 1.2, Task 17; Plan 1.3, Task 14): host wrapper, plain Docker
 # CLI only (no Compose). Builds the runner images, makes this run's internal
 # network and state volume, starts signxline on that network, runs each
 # runner, saves every log, removes the container, network and volume again
@@ -11,7 +11,8 @@
 #   ${TMPDIR:-/tmp}/signxline-sdk-smoke), SIGNXLINE_BIN (default
 #   target/debug/signxline of this repository).
 # Exit: 0 only for a full run in which node, python, java and both code
-#   flows PASS and csharp is EXPECTED-REFUSAL invalid_grant (D-0007);
+#   flows PASS, csharp is EXPECTED-REFUSAL invalid_grant (D-0007) and
+#   csharp-envelopes PASS;
 #   1 when a runner did not meet that; 2 when the kit could not run;
 #   3 for a run of only some runners that all met it (not a full result).
 set -uo pipefail
@@ -23,6 +24,8 @@ all=(node python java csharp codeflow)
 
 NET=signxline-smoke-net
 VOL=signxline-smoke-state
+# Holds only the access token of the code flow for the C# runner.
+HANDOFF=signxline-smoke-handoff
 SERVER=signxline-smoke-server
 PYTHON_IMAGE=docker.io/library/python:3.12
 SERVER_IMAGE=docker.io/library/maven:3-eclipse-temurin-17
@@ -47,7 +50,7 @@ fi
 bin="$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")"
 
 mkdir -p "$logs" || { echo "run.sh: cannot create $logs" >&2; exit 2; }
-for name in build setup server cleanup "${all[@]}"; do
+for name in build setup server cleanup csharp-token "${all[@]}"; do
   rm -f "$logs/$name.log"
 done
 
@@ -59,37 +62,55 @@ image_of() {
   esac
 }
 
-# Removes every container, the network and the volume of this kit. Safe to
+# Removes every container, the network and the volumes of this kit. Safe to
 # run when none of them exists. Its output goes to cleanup.log.
 remove_all() {
   local r
-  "$DOCKER" rm -f "$SERVER" signxline-smoke-setup
+  "$DOCKER" rm -f "$SERVER" signxline-smoke-setup signxline-smoke-csharp-token
   for r in "${all[@]}"; do
     "$DOCKER" rm -f "signxline-smoke-$r"
   done
   "$DOCKER" network rm "$NET"
   "$DOCKER" volume rm "$VOL"
+  "$DOCKER" volume rm "$HANDOFF"
 }
 
 cleanup() {
   "$DOCKER" logs "$SERVER" > "$logs/server.log" 2>&1 || true
   remove_all >> "$logs/cleanup.log" 2>&1
   if "$DOCKER" volume inspect "$VOL" > /dev/null 2>&1 \
+     || "$DOCKER" volume inspect "$HANDOFF" > /dev/null 2>&1 \
      || "$DOCKER" network inspect "$NET" > /dev/null 2>&1; then
-    echo "run.sh: cleanup left $NET or $VOL behind; see $logs/cleanup.log and remove them by hand" >&2
+    echo "run.sh: cleanup left $NET, $VOL or $HANDOFF behind; see $logs/cleanup.log and remove them by hand" >&2
   fi
 }
 
 # Runs one runner in its own throwaway container on the test network, with
-# the state volume and the kit read-only.
+# the state volume and the kit read-only. The C# runner also gets the token
+# volume, read-only.
 run_runner() {
-  local r="$1"
+  local r="$1" extra=()
+  [ "$r" != csharp ] || extra=(-v "$HANDOFF:/handoff:ro")
   "$DOCKER" run --rm --init --name "signxline-smoke-$r" \
     --network "$NET" \
     -v "$VOL:/state:ro" \
     -v "$here:/smoke:ro" \
+    ${extra[@]+"${extra[@]}"} \
     --entrypoint bash \
     "$(image_of "$r")" "/smoke/run-$r.sh"
+}
+
+# Gets the C# runner's access token with the plain-HTTP code flow (D-0007
+# refuses the C# SDK's own JWT grant) into the token volume, which only this
+# container may write. When it fails the whole run fails.
+run_csharp_token() {
+  "$DOCKER" run --rm --init --name signxline-smoke-csharp-token \
+    --network "$NET" \
+    -v "$VOL:/state:ro" \
+    -v "$here:/smoke:ro" \
+    -v "$HANDOFF:/handoff" \
+    --entrypoint bash \
+    "$PYTHON_IMAGE" /smoke/run-codeflow.sh handoff
 }
 
 # The runner images the named runners need (codeflow uses the python image).
@@ -123,8 +144,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 if ! "$DOCKER" network create --internal "$NET" >> "$logs/cleanup.log" 2>&1 \
-   || ! "$DOCKER" volume create "$VOL" >> "$logs/cleanup.log" 2>&1; then
-  echo "run.sh: could not create $NET or $VOL; see $logs/cleanup.log" >&2
+   || ! "$DOCKER" volume create "$VOL" >> "$logs/cleanup.log" 2>&1 \
+   || ! "$DOCKER" volume create "$HANDOFF" >> "$logs/cleanup.log" 2>&1; then
+  echo "run.sh: could not create $NET, $VOL or $HANDOFF; see $logs/cleanup.log" >&2
   exit 2
 fi
 
@@ -175,7 +197,9 @@ runner_ok() {
   fi
   case "$r" in
     node|python|java) grep -qx "SMOKE $r PASS" <<< "$text" ;;
-    csharp) grep -qx "SMOKE csharp EXPECTED-REFUSAL invalid_grant" <<< "$text" ;;
+    csharp)
+      grep -qx "SMOKE csharp EXPECTED-REFUSAL invalid_grant" <<< "$text" \
+        && grep -qx "SMOKE csharp-envelopes PASS" <<< "$text" ;;
     codeflow)
       grep -qx "SMOKE codeflow-password PASS" <<< "$text" \
         && grep -qx "SMOKE codeflow-totp PASS" <<< "$text" ;;
@@ -186,6 +210,13 @@ runner_ok() {
 summary=()
 failed=0
 for r in "${runners[@]}"; do
+  if [ "$r" = csharp ]; then
+    echo "run.sh: an access token for csharp from the code flow (log: $logs/csharp-token.log)"
+    if ! run_csharp_token > "$logs/csharp-token.log" 2>&1 < /dev/null; then
+      echo "run.sh: no token for csharp; see $logs/csharp-token.log" >&2
+      failed=1
+    fi
+  fi
   echo "run.sh: runner $r (log: $logs/$r.log)"
   run_runner "$r" > "$logs/$r.log" 2>&1 < /dev/null
   rc=$?
@@ -212,5 +243,5 @@ for r in "${all[@]}"; do
     *) echo "RESULT: PARTIAL (only ${runners[*]} ran; a full run is needed for a result)"; exit 3 ;;
   esac
 done
-echo "RESULT: PASS (node, python, java and both code flows PASS; csharp EXPECTED-REFUSAL invalid_grant)"
+echo "RESULT: PASS (node, python, java and both code flows PASS; csharp EXPECTED-REFUSAL invalid_grant, its envelope calls PASS)"
 exit 0
