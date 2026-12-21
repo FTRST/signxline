@@ -16,6 +16,9 @@
 //! when the last recipient who can act would go, or the request names more
 //! than [`MAX_ITEMS`] recipients. Any other error is one item's: the answer
 //! names it on that item, and the others are committed.
+//! An update of a draft adds a recipient the envelope does not have, with the
+//! checks and the errors of an add; once the envelope is sent, such a
+//! recipient is `UNKNOWN_ENVELOPE_RECIPIENT`, whatever its fields are.
 //! Each item is decided by the core state machine on the state the items
 //! before it left, inside the write's transaction (`write.rs`), so a write
 //! that runs again decides again. An ID a request names twice is refused the
@@ -33,8 +36,8 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use signxline_core::envelope::{
-    Action, EnvelopeState, RecipientKind, RecipientState, RecipientStatus, Transition,
-    TransitionError, apply, caller_id,
+    Action, EnvelopeState, EnvelopeStatus, RecipientKind, RecipientState, RecipientStatus,
+    Transition, TransitionError, apply, caller_id,
 };
 use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_store::RecipientRow;
@@ -107,7 +110,7 @@ pub struct RecipientRef {
 
 /// One recipient of a request. `Debug` shows whether an access code was
 /// sent, never the code.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientInput {
     #[serde(default, deserialize_with = "opt_str_or_num")]
@@ -149,7 +152,7 @@ impl fmt::Debug for RecipientInput {
 
 /// A recipient's `emailNotification`: its subject and body only (design
 /// §2.3).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmailNotificationInput {
     #[serde(default)]
@@ -478,10 +481,7 @@ pub async fn add_recipients(
     for (named, new) in checked {
         let row = match new {
             Ok(mut new) => {
-                let hash = match new.access_code.take() {
-                    Some(code) => Some(hash_access_code(code).await?),
-                    None => None,
-                };
+                let hash = hash_given(new.access_code.take()).await?;
                 Ok(new_row(envelope_id, new, hash))
             }
             Err(e) => Err(e),
@@ -496,8 +496,9 @@ pub async fn add_recipients(
     Ok((StatusCode::CREATED, Json(answer)))
 }
 
-/// `Recipients_PutRecipients`: changes recipients the envelope has, never
-/// adds one (module documentation). An absent field keeps its value.
+/// `Recipients_PutRecipients`: changes recipients the envelope has, and adds
+/// to a draft those it does not have (module documentation). A field absent
+/// from a change keeps its value.
 pub async fn update_recipients(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
@@ -511,24 +512,30 @@ pub async fn update_recipients(
     let mut checked = Vec::new();
     for (kind, recipient) in input.by_kind() {
         let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
-        let own = named.id().and_then(|id| check_change(id, recipient));
-        checked.push((named, own));
+        let own = named
+            .id()
+            .and_then(|id| check_change(id, recipient.clone()));
+        let new = named.id().and_then(|_| check_one(kind, recipient));
+        checked.push((named, own, new));
     }
     check_count(&checked)?;
 
     let mut target = Target::new(&state, &caller, envelope_id, client_ip);
     Fresh::load(&target).await?.check_open()?;
     let mut items = Vec::with_capacity(checked.len());
-    for (named, own) in checked {
-        let own = match own {
-            Ok((mut own, Some(code))) => {
-                own.access_code = CodeChange::Set(hash_access_code(code).await?);
-                Ok(own)
-            }
-            Ok((own, None)) => Ok(own),
-            Err(e) => Err(e),
+    for (named, own, mut new) in checked {
+        let (mut own, code) = match own {
+            Ok((own, code)) => (Ok(own), code),
+            Err(e) => (Err(e), None),
         };
-        items.push((named, own));
+        // Both hold the one code of the item: it is hashed once.
+        let new_code = new.as_mut().ok().and_then(|new| new.access_code.take());
+        let hash = hash_given(code.or(new_code)).await?;
+        if let (Ok(own), Some(hash)) = (&mut own, &hash) {
+            own.access_code = CodeChange::Set(hash.clone());
+        }
+        let new = new.map(|new| new_row(envelope_id, new, hash));
+        items.push(UpdateItem { named, own, new });
     }
     target.stamp();
     let summary = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
@@ -630,6 +637,14 @@ impl Named {
             recipient_id: self.shown.clone(),
             error_details: ErrorDetails::of_item(error)?,
         }))
+    }
+}
+
+/// The hash of an access code, if one was given.
+async fn hash_given(code: Option<Secret>) -> Result<Option<Secret>, ApiError> {
+    match code {
+        Some(code) => hash_access_code(code).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -761,6 +776,24 @@ impl RecipientChange {
     }
 }
 
+/// A recipient of an update, checked both ways: only the write knows whether
+/// the envelope has it.
+struct UpdateItem {
+    named: Named,
+    /// What it changes of a recipient the envelope has.
+    own: Result<RecipientChange, ApiError>,
+    /// Its row, if it is added.
+    new: Result<RecipientRow, ApiError>,
+}
+
+/// What an update does with one of its recipients.
+enum Decided<'a> {
+    /// Changes the stored row.
+    Change(&'a RecipientRow, &'a RecipientChange),
+    /// Adds the row.
+    Add(&'a RecipientRow),
+}
+
 /// `action` on `state`. The inner error is the one item's; the outer one,
 /// `ENVELOPE_IS_INCOMPLETE`, the whole call's.
 fn step(
@@ -786,8 +819,29 @@ fn known(fresh: &Fresh, recipient_id: u32) -> Result<&RecipientRow, ApiError> {
         })
 }
 
-/// Adds the recipients of `items` that can be added. One that would be beyond
-/// the [`MAX_ITEMS`] of the envelope is `INVALID_REQUEST_PARAMETER`.
+/// Adds the recipient `row` to `change`. One that would be beyond the
+/// [`MAX_ITEMS`] of the envelope is `INVALID_REQUEST_PARAMETER`. The errors
+/// are those of [`step`].
+fn add_row(
+    change: &mut Change<()>,
+    row: &RecipientRow,
+    now: OffsetDateTime,
+) -> Result<Result<(), ApiError>, ApiError> {
+    let order = Some(row.routing_order);
+    let recipient = RecipientState::new(row.recipient_id, row.kind, order);
+    let next = match step(&change.state, &Action::AddRecipient(recipient), now)? {
+        Ok(next) => next,
+        Err(e) => return Ok(Err(e)),
+    };
+    if next.state.recipients.len() > MAX_ITEMS {
+        return Ok(Err(ApiError::InvalidRequestParameter));
+    }
+    change.take(next);
+    change.recipients_added.push(row.clone());
+    Ok(Ok(()))
+}
+
+/// Adds the recipients of `items` that can be added.
 fn add(
     items: &[(Named, Result<RecipientRow, ApiError>)],
     fresh: &Fresh,
@@ -798,21 +852,7 @@ fn add(
     let mut outcomes = Vec::with_capacity(items.len());
     for (_, new) in items {
         outcomes.push(match new {
-            Ok(row) => {
-                let order = Some(row.routing_order);
-                let recipient = RecipientState::new(row.recipient_id, row.kind, order);
-                match step(&change.state, &Action::AddRecipient(recipient), now)? {
-                    Ok(next) if next.state.recipients.len() > MAX_ITEMS => {
-                        Err(ApiError::InvalidRequestParameter)
-                    }
-                    Ok(next) => {
-                        change.take(next);
-                        change.recipients_added.push(row.clone());
-                        Ok(row)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
+            Ok(row) => add_row(&mut change, row, now)?.map(|()| row),
             Err(e) => Err(e.clone()),
         });
     }
@@ -843,20 +883,22 @@ fn listed_after<R>(all: Vec<(RecipientKind, R)>, state: &EnvelopeState) -> Recip
     listed(all, state.recipients.len(), state.current_routing_order)
 }
 
-/// Changes the recipients of `items` that can be changed. One that stays as
-/// it is, in its fields and in the envelope's state, is neither written nor
-/// audited, but is refused like any other when it may not change.
+/// Changes the recipients of `items` that can be changed, and adds to a draft
+/// those it does not have. One that stays as it is, in its fields and in the
+/// envelope's state, is neither written nor audited, but is refused like any
+/// other when it may not change.
 fn update(
-    items: &[(Named, Result<RecipientChange, ApiError>)],
+    items: &[UpdateItem],
     fresh: &Fresh,
     now: OffsetDateTime,
 ) -> Result<Change<RecipientsUpdateSummary>, ApiError> {
     fresh.check_open()?;
     let mut change = fresh.unchanged();
     let mut results = Vec::with_capacity(items.len());
-    for (named, own) in items {
-        let error = match to_change(named, own, fresh) {
-            Ok((row, own)) => {
+    for item in items {
+        let error = match decide(item, fresh) {
+            Ok(Decided::Add(row)) => add_row(&mut change, row, now)?.err(),
+            Ok(Decided::Change(row, own)) => {
                 let action = Action::ChangeRecipient {
                     recipient_id: row.recipient_id,
                     routing_order: own.routing_order,
@@ -878,9 +920,13 @@ fn update(
             }
             Err(e) => Some(e),
         };
-        let row = named.id.clone().and_then(|id| known(fresh, id)).ok();
+        // Of a stored recipient, or of one this request has added.
+        let row = item.named.id.as_ref().ok().and_then(|id| {
+            let mut rows = fresh.recipients.iter().chain(&change.recipients_added);
+            rows.find(|row| row.recipient_id == *id)
+        });
         results.push(RecipientUpdateResponse {
-            recipient_id: named.shown.clone(),
+            recipient_id: item.named.shown.clone(),
             recipient_id_guid: row.map(|row| row.recipient_id_guid.to_string()),
             error_details: error.as_ref().map(ErrorDetails::of_item).transpose()?,
         });
@@ -890,19 +936,23 @@ fn update(
     }))
 }
 
-/// The stored recipient an item of an update names and the fields it gives,
-/// or why it cannot be changed: its ID, its type, then its fields.
-fn to_change<'a>(
-    named: &Named,
-    own: &'a Result<RecipientChange, ApiError>,
-    fresh: &'a Fresh,
-) -> Result<(&'a RecipientRow, &'a RecipientChange), ApiError> {
-    let row = known(fresh, named.id()?)?;
-    if row.kind != named.kind {
+/// What becomes of an item of an update, or why nothing does: its ID, then of
+/// a recipient the envelope has its type and its fields. One it does not have
+/// is new to a draft, with the errors of a new one, and unknown to any other
+/// envelope.
+fn decide<'a>(item: &'a UpdateItem, fresh: &'a Fresh) -> Result<Decided<'a>, ApiError> {
+    let row = match known(fresh, item.named.id()?) {
+        Ok(row) => row,
+        Err(_) if fresh.envelope.status == EnvelopeStatus::Created => {
+            return item.new.as_ref().map(Decided::Add).map_err(Clone::clone);
+        }
+        Err(unknown) => return Err(unknown),
+    };
+    if row.kind != item.named.kind {
         return Err(ApiError::InvalidRequestParameter);
     }
-    match own {
-        Ok(own) => Ok((row, own)),
+    match &item.own {
+        Ok(own) => Ok(Decided::Change(row, own)),
         Err(e) => Err(e.clone()),
     }
 }

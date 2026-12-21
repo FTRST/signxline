@@ -357,7 +357,7 @@ async fn per_item_errors_in_summary() {
         result_codes(&got),
         vec![
             "",
-            "UNKNOWN_ENVELOPE_RECIPIENT",
+            "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT",
             "INVALID_RECIPIENT_ID",
             "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT",
             "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
@@ -392,13 +392,260 @@ async fn per_item_errors_in_summary() {
     // The good one is committed.
     assert_eq!(first.name, "New");
     assert_eq!(second.email, "person2@example.test");
-    // An update never adds a recipient.
+    // The unknown one has no email address, so it is not added to the draft.
     assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
 
     let (status, got) = delete(&e, &token, id, json!({"signers": [{"recipientId": "9"}]})).await;
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(item_code(&got["signers"][0]), "UNKNOWN_ENVELOPE_RECIPIENT");
     assert_eq!(got["recipientCount"], "2");
+}
+
+// --------------------------------------------- an update that adds (drafts)
+
+const UNKNOWN: &str = "UNKNOWN_ENVELOPE_RECIPIENT";
+
+#[tokio::test]
+async fn update_adds_unknown_recipients_to_a_draft() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let mut third = person(3, 1);
+    third.as_object_mut().unwrap().remove("routingOrder");
+    let body = json!({
+        "signers": [{"recipientId": "1", "name": "New"}, third],
+        "carbonCopies": [person(4, 2)],
+        "certifiedDeliveries": [person(5, 3)],
+    });
+    let (status, got) = put(&e, &token, id, body).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(result_codes(&got), vec!["", "", "", ""]);
+
+    assert_eq!(recipient(&e, id, 1).await.name, "New");
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 2, 4, 5]);
+    for (i, recipient_id, kind, order) in [
+        (1usize, 3, RecipientKind::Signer, 1),
+        (2, 4, RecipientKind::CarbonCopy, 2),
+        (3, 5, RecipientKind::CertifiedDelivery, 3),
+    ] {
+        let row = recipient(&e, id, recipient_id).await;
+        assert_eq!((row.kind, row.routing_order), (kind, order));
+        assert_eq!(row.status, RecipientStatus::Created);
+        assert_eq!(row.name, format!("Person {recipient_id}"));
+        assert_eq!(row.email, format!("person{recipient_id}@example.test"));
+        assert!(row.access_code_hash.is_none() && row.sent_at.is_none());
+        assert_eq!(
+            got["recipientUpdateResults"][i],
+            json!({
+                "recipientId": recipient_id.to_string(),
+                "recipientIdGuid": row.recipient_id_guid.to_string(),
+            })
+        );
+    }
+
+    let added = |id: &str, kind: &str, order: &str| {
+        let pairs = [
+            ("recipient_id", id),
+            ("recipient_type", kind),
+            ("routing_order", order),
+        ];
+        ("add_recipient".to_owned(), details(&pairs))
+    };
+    let events = e.audit_after(id, 1).await;
+    assert_eq!(events[0].0, "change_recipient");
+    assert_eq!(
+        events[1..],
+        [
+            added("3", "signer", "1"),
+            added("4", "carbon_copy", "2"),
+            added("5", "certified_delivery", "3"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn update_hashes_the_code_of_an_added_recipient() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let (mut third, mut fourth) = (person(3, 1), person(4, 1));
+    third["accessCode"] = json!(MARKER);
+    fourth["accessCode"] = json!("[omitted]");
+    let (_, got) = put(&e, &token, id, json!({"signers": [third, fourth]})).await;
+    assert_eq!(result_codes(&got), vec!["", BAD]);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 2]);
+    let hash = recipient(&e, id, 3).await.access_code_hash.unwrap();
+    assert!(verify_password(&hash, MARKER));
+    let (_, listed) = e.on_envelope(op_get(), id, REST, &token, None).await;
+    assert_eq!(listed["signers"][1]["accessCode"], "[omitted]");
+    for body in [&got, &listed] {
+        let text = body.to_string();
+        assert!(!text.contains(MARKER) && !text.contains(hash.expose()));
+    }
+}
+
+/// The codes of an add, each on its item; the other items are committed.
+#[tokio::test]
+async fn update_checks_an_added_recipient_as_an_add_does() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let with = |id: u32, field: &str, value: Value| {
+        let mut sent = person(id, 1);
+        sent[field] = value;
+        sent
+    };
+    let body = json!({"signers": [
+        {"recipientId": "3", "email": "person3@example.test"},
+        // The name comes before the email address.
+        {"recipientId": "4", "email": "nobody"},
+        with(5, "email", json!("nobody")),
+        with(6, "routingOrder", json!("0")),
+        with(7, "requireIdLookup", json!(true)),
+        person(8, 1),
+        {"recipientId": "2", "name": "New"},
+    ]});
+    let (status, got) = put(&e, &token, id, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let email = "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT";
+    let codes = vec![BAD, BAD, email, BAD, BAD, "", ""];
+    assert_eq!(result_codes(&got), codes);
+    for i in 0..5usize {
+        let item = &got["recipientUpdateResults"][i];
+        assert!(item.get("recipientIdGuid").is_none(), "{item}");
+    }
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 8, 2]);
+    assert_eq!(recipient(&e, id, 2).await.name, "New");
+
+    // A `POST` answers the same for the recipients that failed.
+    let (_, got) = post(&e, &token, id, body).await;
+    assert_eq!(signer_codes(&got)[..5], codes[..5]);
+}
+
+#[tokio::test]
+async fn update_never_adds_after_the_send() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "sent").await;
+    let before = (e.read_envelope(id).await, e.read_recipients(id).await);
+    let events = e.audit_records(id).await;
+    let mut bad = person(5, 1);
+    bad["email"] = json!("nobody");
+    bad["routingOrder"] = json!("0");
+    let body = json!({
+        "signers": [person(3, 1), {"recipientId": "4"}, bad],
+        "carbonCopies": [person(6, 3)],
+    });
+    let (status, got) = put(&e, &token, id, body).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(result_codes(&got), vec![UNKNOWN; 4]);
+    let after = (e.read_envelope(id).await, e.read_recipients(id).await);
+    assert_eq!(after, before);
+    assert_eq!(e.audit_records(id).await, events);
+}
+
+#[tokio::test]
+async fn update_adds_a_repeated_new_id_once() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let mut again = person(3, 1);
+    again["name"] = json!("Again");
+    let body = json!({"signers": [person(3, 1)], "carbonCopies": [again]});
+    let (_, got) = put(&e, &token, id, body).await;
+    let dup = "ENVELOPE_HAS_DUPLICATE_RECIPIENTS";
+    assert_eq!(result_codes(&got), vec!["", dup]);
+    let third = recipient(&e, id, 3).await;
+    assert_eq!(third.kind, RecipientKind::Signer);
+    assert_eq!(third.name, "Person 3");
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 2]);
+}
+
+/// Another request sends the draft after the first read: the write sees it.
+#[tokio::test]
+async fn raced_send_stops_an_update_that_adds() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let raced = e.later_request(
+        (Method::PUT, ""),
+        id,
+        &token,
+        Duration::ZERO,
+        &json!({"status": "sent"}),
+    );
+    e.faults.set_after_rollback(1, raced);
+    let (status, got) = put(&e, &token, id, json!({"signers": [person(3, 1)]})).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(result_codes(&got), vec![UNKNOWN]);
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
+    let events = e.audit_after(id, 1).await;
+    assert!(events.iter().all(|(action, _)| action != "add_recipient"));
+}
+
+/// Another request adds the recipient after the first read: this one then
+/// changes it.
+#[tokio::test]
+async fn raced_add_makes_an_update_a_change() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let raced = e.later_request(
+        (Method::POST, REST),
+        id,
+        &token,
+        Duration::ZERO,
+        &json!({"signers": [person(3, 1)]}),
+    );
+    e.faults.set_after_rollback(1, raced);
+    let mut sent = person(3, 1);
+    sent["name"] = json!("New");
+    sent["accessCode"] = json!(MARKER);
+    let (_, got) = put(&e, &token, id, json!({"signers": [sent]})).await;
+    assert_eq!(result_codes(&got), vec![""]);
+    let third = recipient(&e, id, 3).await;
+    assert_eq!(third.name, "New");
+    assert!(verify_password(&third.access_code_hash.unwrap(), MARKER));
+    assert_eq!(
+        got["recipientUpdateResults"][0]["recipientIdGuid"],
+        third.recipient_id_guid.to_string()
+    );
+    let events = e.audit_after(id, 1).await;
+    let actions: Vec<&str> = events.iter().map(|(action, _)| action.as_str()).collect();
+    assert_eq!(actions, vec!["add_recipient", "change_recipient"]);
+}
+
+/// A write that lost runs again and adds the recipient once.
+#[tokio::test]
+async fn update_that_adds_retries_after_one_loss() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    let (_, got) = put(&e, &token, id, json!({"signers": [person(3, 1)]})).await;
+    assert_eq!(e.faults.lose_updates.load(Ordering::SeqCst), 0);
+    assert_eq!(result_codes(&got), vec![""]);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 3, 2]);
+    assert_eq!(e.audit_records(id).await.len(), 2);
+}
+
+#[tokio::test]
+async fn update_adds_up_to_1000_recipients() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let recipients = json!({"signers": people(1, 999)});
+    let id = create(&e, &token, "created", recipients).await;
+    let body = json!({"signers": [
+        person(1000, 1),
+        person(1001, 1),
+        {"recipientId": "1", "name": "New"},
+    ]});
+    let (_, got) = put(&e, &token, id, body).await;
+    assert_eq!(result_codes(&got), vec!["", BAD, ""]);
+    let expected: Vec<u32> = (1..=1000).collect();
+    assert_eq!(recipient_ids(&e, id).await, expected);
+    assert_eq!(recipient(&e, id, 1).await.name, "New");
 }
 
 /// A field that is not built fails the whole call and is named.

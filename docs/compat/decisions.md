@@ -291,7 +291,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     field fails the call, and nothing is stored. So does an error in a call
     on one item (`DELETE …/recipients/{recipientId}`,
     `PUT …/documents/{documentId}`). An unknown recipient in the path is
-    `INVALID_RECIPIENT_ID`; in a list it is `UNKNOWN_ENVELOPE_RECIPIENT`.
+    `INVALID_RECIPIENT_ID`; in a list it is `UNKNOWN_ENVELOPE_RECIPIENT`,
+    except that a `PUT` adds it to a draft (D-0133).
   - **An envelope holds at most 1000** recipients and 1000 custom fields,
     and adding documents stops at 1000; one more is
     `INVALID_REQUEST_PARAMETER`. A create has no limit on the number of
@@ -722,9 +723,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     order has already opened the envelope (`delivered`), such an add or
     change is refused with `ENVELOPE_INVALID_STATUS`, for a carbon copy
     too, and for a change that keeps the recipient's order there.
-  - **A `PUT` never adds a recipient:** an unknown `recipientId` is
-    `UNKNOWN_ENVELOPE_RECIPIENT` on that item. This differs from the
-    documentation, which adds it on a draft.
+  - **A `PUT` adds a recipient to a draft:** an unknown `recipientId` is
+    added with the checks of a `POST`. After the send it is
+    `UNKNOWN_ENVELOPE_RECIPIENT` on that item; adding then needs a `POST`.
 - **Rationale:** Nobody signs out of turn, and nobody who has opened the
   envelope is sent back.
 

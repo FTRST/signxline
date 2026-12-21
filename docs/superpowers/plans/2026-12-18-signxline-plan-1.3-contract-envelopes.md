@@ -788,7 +788,8 @@ milliseconds; PostgreSQL with `TIMESTAMPTZ`, `JSONB`, `BYTEA`, `BOOLEAN`):
   ones to remove), `DELETE …/{recipientId}`; per-item `errorDetails` in
   `recipientsUpdateSummary` where the spec's response carries it, the
   whole call failing only for errors not about one item (D-0006). An
-  unknown `recipientId` is `UNKNOWN_ENVELOPE_RECIPIENT` (per item) or
+  unknown `recipientId` is `UNKNOWN_ENVELOPE_RECIPIENT` (per item,
+  except that a `PUT` adds it to a draft, D-0133) or
   `INVALID_RECIPIENT_ID` (path). Per-item recipient codes:
   `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`, `INVALID_RECIPIENT_ID`,
   `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`, `UNKNOWN_ENVELOPE_RECIPIENT`,
