@@ -314,6 +314,21 @@ async fn put_adds_and_replaces() {
     }
 }
 
+/// A document whose content is elsewhere fails the whole call.
+#[tokio::test]
+async fn put_with_a_remote_url_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, "created").await;
+    let remote = json!({"documentId": "3", "remoteUrl": "https://files.example.test/3.pdf"});
+    let documents = json!([inline_doc(2, &pdf(50)), remote]);
+    let got = put(&e, &token, id, documents).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": remoteUrl"), "{message}");
+    assert_untouched(&e, id).await;
+}
+
 /// No body and no documents change nothing.
 #[tokio::test]
 async fn empty_requests_change_nothing() {

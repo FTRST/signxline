@@ -148,8 +148,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Context:** The API documents many request fields that sub-project 1
   does not build. Dropping one silently can send a different envelope from
   the one the caller described.
-- **Sources:** The published spec (`api/README.md`) for the names of the
-  fields. developers.docusign.com
+- **Sources:** The published spec (`api/README.md`) for the names and
+  meanings of the fields. developers.docusign.com
   `/docs/esign-rest-api/reference/envelopes/envelopes/update/`,
   `…/envelopes/liststatus/`, `…/envelopes/liststatuschanges/`,
   `…/enveloperecipients/create/`, `…/enveloperecipients/update/` and
@@ -162,9 +162,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   lacks a feature should answer.
 - **Decision:** A documented field whose omission would change what is
   signed, who signs or how a signer is checked is refused with
-  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, which names the field. It counts as
-  sent whatever its value, `null` included. Every other field signxline
-  does not build is accepted and ignored.
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, which names the field. Every
+  other field signxline does not build is accepted and ignored.
   - **Refused at the top level** of a create: `templateId`,
     `templateRoles`, `compositeTemplates`, `documentBase64`.
     `PUT …/documents` refuses these and `recipients`.
@@ -175,12 +174,27 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `phoneAuthentication`, `smsAuthentication`,
     `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
     `recipientSignatureProviders` and `requireSignerCertificate`.
-  - **Not refused yet, though the rule covers them:**
-    among others `socialAuthentications`, `excludedDocuments`,
-    `documentVisibility`, `requireUploadSignature`,
-    `requireSignOnPaper` and `signInEachLocation` on a recipient, and
-    `workflow` and `enforceSignerVisibility` on an envelope. They are
-    ignored without a log.
+    All of the above count as sent whatever their value, `null` included.
+  - **Refused only when the value asks for something.** `null`, `false`, an
+    empty list or object, and a text that is blank or says `false` ask for
+    nothing, so leaving them out changes nothing and they are accepted: a
+    client may send such fields along unused. Case and outer spaces do not
+    count, also in the three words named below.
+    - On an envelope, in a create, `PUT /envelopes/{envelopeId}` and
+      `PUT …/documents`: `anySigner`, `enforceSignerVisibility`,
+      `signingLocation` other than `online`, and `workflow`.
+    - In a create only: `envelopeId`, which names an envelope to copy.
+      Elsewhere it is ignored, and not compared with the ID in the path.
+    - In a create and `PUT …/documents`: `envelopeDocuments`; and on a
+      document `docGenFormFields`, `encryptedWithKeyManager`,
+      `isDocGenDocument`, `remoteUrl`, and `signerMustAcknowledge` other
+      than `no_interaction`.
+    - On a recipient, in a create and in `POST` and `PUT …/recipients`:
+      `deliveryMethod` other than `email`, `documentVisibility`,
+      `excludedDocuments`, `signingGroupName`, `signingGroupUsers`,
+      `socialAuthentications`; on a signer also `isBulkRecipient`,
+      `notaryId`, `requireSignOnPaper`, `requireUploadSignature` and
+      `signInEachLocation`.
   - **Refused on `PUT /envelopes/{envelopeId}`:** `recipients`,
     `envelopeDocuments` and `documentBase64`, which this call does not
     change; they have operations of their own.
@@ -191,6 +205,19 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     Plan 1.4b). The log names the field, never its value, once per account
     and field in each process. A process remembers at most 10 000 such
     pairs; after that it logs no new ones.
+  - **Looked at and ignored.** Leaving these out changes none of the three:
+    `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`,
+    `useDisclosure`, `display`, `htmlDefinition`, `includeInDownload`,
+    `signatureInfo`, `embeddedRecipientStartURL`,
+    `additionalNotifications`, `phoneNumber` and `suppressEmails`.
+    `signerMustAcknowledgeUseAccountDefault` names an account setting
+    signxline does not have. `password` belongs to the creation of a user,
+    `expireAfter` and `expireEnabled` are documented as unused, and
+    `recipientAttachments` and `bulkRecipientsUri` as reserved. `firstName`, `lastName` and
+    `fullName` do not replace `name`, which the documentation requires. No
+    description says that a request may set `delegatedBy`, `delegatedTo`,
+    `isSignatureProviderEnvelope`, `documentTemplateId`
+    or `bulkSendV2Recipient`.
   - **Ignored without a log:** tabs (until Plan 1.4b) and unknown fields;
     `include` values other than `recipients`, `documents` and
     `custom_fields`; `customFields` in a `PUT` of an envelope, and its

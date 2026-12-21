@@ -776,6 +776,52 @@ async fn refused_fields_name_the_field() {
     .await;
 }
 
+/// Fields refused only when their value asks for something: named, and
+/// nothing is stored.
+#[tokio::test]
+async fn asked_fields_name_the_field() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut checked = signer(1);
+    checked["socialAuthentications"] = json!([{"authentication": "x"}]);
+    let mut viewed = doc(1, &pdf(100));
+    viewed["signerMustAcknowledge"] = json!("view");
+    for (document, signer, field) in [
+        (doc(1, &pdf(100)), checked, "socialAuthentications"),
+        (viewed, signer(1), "signerMustAcknowledge"),
+    ] {
+        let body = json!({"documents": [document], "recipients": {"signers": [signer]}});
+        let got = create(&e, &token, &body).await;
+        assert_refused(
+            &e,
+            &got,
+            StatusCode::BAD_REQUEST,
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+        )
+        .await;
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.ends_with(&format!(": {field}")), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn fields_that_ask_for_nothing_accepted() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut plain = signer(1);
+    plain["requireSignOnPaper"] = json!("false");
+    plain["excludedDocuments"] = json!([]);
+    plain["deliveryMethod"] = json!("email");
+    let body = json!({
+        "documents": [doc(1, &pdf(100))],
+        "recipients": {"signers": [plain]},
+    });
+    let (status, summary) = create(&e, &token, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id = envelope_id(&summary);
+    assert_eq!(read_recipients(&e, id).await.len(), 1);
+}
+
 /// Whether `line` holds `token` as a whole word.
 fn has_word(line: &str, token: &str) -> bool {
     line.split(|c: char| !c.is_ascii_alphanumeric())
@@ -1860,6 +1906,26 @@ async fn update_refused_and_ignored_fields() {
     }
     let row = read_envelope(&e, id).await;
     assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 1));
+}
+
+/// A `workflow` that asks for something is refused, and nothing is sent; an
+/// empty one is accepted.
+#[tokio::test]
+async fn update_with_a_workflow_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_one(&e, &token, "created").await;
+    let body = json!({"status": "sent", "workflow": {"workflowSteps": [{}]}});
+    let got = update(&e, &token, id, "", &body).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": workflow"), "{message}");
+    let row = read_envelope(&e, id).await;
+    assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 1));
+
+    let body = json!({"status": "sent", "workflow": {}});
+    assert_updated(&update(&e, &token, id, "", &body).await, id);
+    assert_eq!(read_envelope(&e, id).await.status, EnvelopeStatus::Sent);
 }
 
 /// A write that loses its compare-and-set once runs again on fresh rows, and

@@ -1,12 +1,14 @@
 //! Ignored and refused request fields (spec §8.8, D-0005).
 //!
-//! - A documented field whose omission would change what is signed or who
-//!   signs ([`REFUSED_FIELDS`]) is refused with
+//! - A documented field whose omission would change what is signed, who
+//!   signs or how a signer is checked is refused with
 //!   `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it, rather than silently
-//!   sending a different envelope. A key counts as present when it is in the
-//!   object, whatever its value, `null` included. [`check_fields`] reads the
-//!   raw JSON for them before the definition is parsed into its typed form,
-//!   and names the first one found in the order of [`REFUSED_FIELDS`]: the
+//!   sending a different envelope. [`check_fields`] reads the raw JSON for
+//!   them before the definition is parsed into its typed form. There are two
+//!   groups, looked for one after the other.
+//! - The first group ([`REFUSED_FIELDS`]) is refused whatever the value: a
+//!   key counts as present when it is in the object, `null` included. The
+//!   first one found is named, in the order of [`REFUSED_FIELDS`]: the
 //!   top level, then the recipient types, then the fields of a recipient of
 //!   `signers`, `carbonCopies` or `certifiedDeliveries` (the last
 //!   [`SIGNER_ONLY`] of [`REFUSED_ON_RECIPIENT`] on a signer only: the
@@ -16,6 +18,16 @@
 //!   them out would change who signs, or how the signer is checked. It
 //!   also refuses a top-level `documentBase64`: leaving it out would change
 //!   what is signed.
+//! - The second group is refused only when the value asks for something:
+//!   ignoring an empty or switched-off field changes nothing. `null`,
+//!   `false`, an empty list, an empty object and a string that is blank or
+//!   says `false` ask for nothing and are accepted. So is one word in each
+//!   of three fields, the one that names what this server does anyway:
+//!   `email` in `deliveryMethod`, `online` in `signingLocation` and
+//!   `no_interaction` in `signerMustAcknowledge`. Every other value asks. The
+//!   order is: `envelopeId`, `envelopeDocuments`, [`ASKED_TOP`], [`ASKED_ON_DOCUMENT`] on the items
+//!   of `documents`, then [`ASKED_ON_RECIPIENT`] on the same recipients as
+//!   above (its last [`ASKED_SIGNER_ONLY`] on a signer only).
 //! - A documented field outside sub-project 1 that changes only presentation
 //!   or notification ([`IGNORED_FIELDS`]; `eventNotification` and
 //!   `envelopeIdStamping` until 1.7 and 1.4b, matrix) is accepted, ignored
@@ -28,19 +40,24 @@
 //! An update (`PUT /envelopes/{envelopeId}`) has its own check,
 //! [`check_update_fields`]: it refuses [`REFUSED_ON_UPDATE`], because it does
 //! not change recipients or documents and a send that left them out would
-//! send a different envelope, and ignores [`IGNORED_FIELDS`] as above.
+//! send a different envelope. It then refuses [`ASKED_TOP`] by value, and
+//! ignores [`IGNORED_FIELDS`] as above. `envelopeId` there names no envelope
+//! to copy: it is ignored, and not compared with the ID of the path.
 //!
 //! So do the operations on an envelope's recipients and documents:
 //! [`check_recipients_fields`] refuses in a body that is itself the
 //! recipients object what [`check_fields`] refuses in `recipients`, and
 //! [`check_documents_fields`] refuses [`REFUSED_TOP`] and `recipients`, which
-//! `PUT …/documents` does not change, and ignores [`IGNORED_FIELDS`].
+//! `PUT …/documents` does not change, then by value `envelopeDocuments`,
+//! [`ASKED_TOP`] and
+//! [`ASKED_ON_DOCUMENT`], and ignores `envelopeId` and [`IGNORED_FIELDS`].
 
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
-use serde::de::IgnoredAny;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use signxline_core::AccountId;
 
@@ -96,7 +113,55 @@ pub const REFUSED_ON_RECIPIENT: [&str; 8] = [
 /// `requireSignerCertificate`).
 pub const SIGNER_ONLY: usize = 2;
 
-/// Every refused field, in the order they are looked for.
+/// The top-level fields refused only when their value asks for something:
+/// who may sign, what signers see of each other, where the signing happens,
+/// and steps that change the course of the envelope. A create also refuses
+/// such an `envelopeId`, before these: it names an envelope to copy.
+/// Elsewhere it is ignored, and not compared with the ID of the path. A
+/// create and `PUT …/documents` also refuse such an `envelopeDocuments`,
+/// documents beside `documents` that would be left out; an update refuses it
+/// whatever its value ([`REFUSED_ON_UPDATE`]).
+pub const ASKED_TOP: [&str; 4] = [
+    "anySigner",
+    "enforceSignerVisibility",
+    "signingLocation",
+    "workflow",
+];
+
+/// The fields of one item of `documents` refused only when their value asks
+/// for something: where the content comes from, how it is filled in or
+/// encrypted, and what a signer must do with the document.
+pub const ASKED_ON_DOCUMENT: [&str; 5] = [
+    "docGenFormFields",
+    "encryptedWithKeyManager",
+    "isDocGenDocument",
+    "remoteUrl",
+    "signerMustAcknowledge",
+];
+
+/// The fields of one recipient refused only when their value asks for
+/// something. The last [`ASKED_SIGNER_ONLY`] of them are documented on a
+/// signer only: on a carbon copy or a certified delivery they are unknown
+/// fields, ignored.
+pub const ASKED_ON_RECIPIENT: [&str; 11] = [
+    "deliveryMethod",
+    "documentVisibility",
+    "excludedDocuments",
+    "signingGroupName",
+    "signingGroupUsers",
+    "socialAuthentications",
+    "isBulkRecipient",
+    "notaryId",
+    "requireSignOnPaper",
+    "requireUploadSignature",
+    "signInEachLocation",
+];
+
+/// How many fields at the end of [`ASKED_ON_RECIPIENT`] the contract
+/// documents on a signer only (from `isBulkRecipient` on).
+pub const ASKED_SIGNER_ONLY: usize = 5;
+
+/// Every field refused whatever its value, in the order they are looked for.
 pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_TOP[0],
     REFUSED_TOP[1],
@@ -132,15 +197,16 @@ pub const IGNORED_FIELDS: [&str; 5] = [
     "envelopeIdStamping",
 ];
 
-/// The refused fields of an update, in the order they are looked for.
+/// The fields an update refuses whatever their value, in the order they are
+/// looked for.
 pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "documentBase64"];
 
 /// Reads the raw definition for the fields of spec §8.8 and the further
 /// refused fields of its rule (module documentation). A refused field is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not
-/// JSON, or whose `recipients` or recipient lists have the wrong shape, is
-/// `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// JSON, or whose `documents`, `recipients` or recipient lists have the wrong
+/// shape, is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: DefinitionProbe = parse_json(body)?;
     if let Some(field) = probe.refused() {
@@ -149,10 +215,12 @@ pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     Ok(probe.ignored())
 }
 
-/// Reads the raw body of an update: a field of [`REFUSED_ON_UPDATE`] is
+/// Reads the raw body of an update: a field of [`REFUSED_ON_UPDATE`], then
+/// one of [`ASKED_TOP`] whose value asks for something, is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
 /// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
 /// JSON object is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
+/// `documents` is not a field of this body and is not read.
 pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: UpdateProbe = parse_json(body)?;
     let refused = [
@@ -160,7 +228,13 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
         probe.envelope_documents,
         probe.document_base64,
     ];
-    if let Some(field) = first(refused, REFUSED_ON_UPDATE) {
+    let asked = [
+        probe.any_signer,
+        probe.enforce_signer_visibility,
+        probe.signing_location,
+        probe.workflow,
+    ];
+    if let Some(field) = first(refused, REFUSED_ON_UPDATE).or_else(|| first(asked, ASKED_TOP)) {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(all(
@@ -176,21 +250,24 @@ pub fn check_update_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
 }
 
 /// Reads a raw body that is itself the recipients object: a refused
-/// recipient type, or a refused field of a recipient, is
+/// recipient type, a refused field of a recipient, or a field of
+/// [`ASKED_ON_RECIPIENT`] whose value asks for something, is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it, in the order
 /// [`check_fields`] looks for them. Wrong shapes are `INVALID_REQUEST_BODY`.
 pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
     let probe: RecipientsProbe = parse_json(body)?;
-    match probe.refused() {
+    match probe.refused().or_else(|| probe.asked()) {
         Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
         None => Ok(()),
     }
 }
 
 /// Reads the raw definition of `PUT …/documents`: a field of [`REFUSED_TOP`],
-/// then `recipients`, is `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it;
-/// otherwise the ignored fields that are present, in the order of
-/// [`IGNORED_FIELDS`]. A body that is not a JSON object is
+/// then `recipients`, then `envelopeDocuments` or a field of [`ASKED_TOP`] or
+/// of [`ASKED_ON_DOCUMENT`] whose value asks for something, is
+/// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
+/// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not a
+/// JSON object, or whose `documents` has the wrong shape, is
 /// `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
 pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
     let probe: DocumentsProbe = parse_json(body)?;
@@ -200,8 +277,17 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
         probe.composite_templates,
         probe.document_base64,
     ];
-    if let Some(field) =
-        first(top, REFUSED_TOP).or_else(|| first([probe.recipients], ["recipients"]))
+    let asked = [
+        probe.any_signer,
+        probe.enforce_signer_visibility,
+        probe.signing_location,
+        probe.workflow,
+    ];
+    if let Some(field) = first(top, REFUSED_TOP)
+        .or_else(|| first([probe.recipients], ["recipients"]))
+        .or_else(|| first([probe.envelope_documents], ["envelopeDocuments"]))
+        .or_else(|| first(asked, ASKED_TOP))
+        .or_else(|| asked_on_documents(probe.documents.as_deref()))
     {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
@@ -222,6 +308,18 @@ pub fn check_documents_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DocumentsProbe {
+    #[serde(default, deserialize_with = "asks")]
+    envelope_documents: bool,
+    #[serde(default, deserialize_with = "asks")]
+    any_signer: bool,
+    #[serde(default, deserialize_with = "asks")]
+    enforce_signer_visibility: bool,
+    #[serde(default, deserialize_with = "asks_unless_online")]
+    signing_location: bool,
+    #[serde(default, deserialize_with = "asks")]
+    workflow: bool,
+    #[serde(default)]
+    documents: Option<Vec<DocumentItem>>,
     #[serde(default, deserialize_with = "present")]
     template_id: bool,
     #[serde(default, deserialize_with = "present")]
@@ -249,6 +347,14 @@ struct DocumentsProbe {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateProbe {
+    #[serde(default, deserialize_with = "asks")]
+    any_signer: bool,
+    #[serde(default, deserialize_with = "asks")]
+    enforce_signer_visibility: bool,
+    #[serde(default, deserialize_with = "asks_unless_online")]
+    signing_location: bool,
+    #[serde(default, deserialize_with = "asks")]
+    workflow: bool,
     #[serde(default, deserialize_with = "present")]
     recipients: bool,
     #[serde(default, deserialize_with = "present")]
@@ -272,11 +378,121 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
     IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
+/// Whether the value asks for something ([`Asks`]).
+fn asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(Asks { neutral: None })
+}
+
+/// As [`asks`], for `deliveryMethod`: `email` asks for nothing.
+fn asks_unless_email<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(Asks {
+        neutral: Some("email"),
+    })
+}
+
+/// As [`asks`], for `signingLocation`: `online` asks for nothing.
+fn asks_unless_online<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(Asks {
+        neutral: Some("online"),
+    })
+}
+
+/// As [`asks`], for `signerMustAcknowledge`: `no_interaction` asks for
+/// nothing.
+fn asks_unless_no_interaction<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    deserializer.deserialize_any(Asks {
+        neutral: Some("no_interaction"),
+    })
+}
+
+/// Reads any JSON value and keeps only whether it asks for something. These
+/// ask for nothing: `null`, `false`, an empty list, an empty object, and a
+/// string that, trimmed and in any ASCII case, is empty, `false` or the
+/// neutral word. Every other value asks, the number 0 included. What a list
+/// or an object holds is skipped, never built.
+struct Asks {
+    neutral: Option<&'static str>,
+}
+
+impl<'de> Visitor<'de> for Asks {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+        Ok(v)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+        Ok(true)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        let v = v.trim();
+        let is = |word: &str| v.eq_ignore_ascii_case(word);
+        Ok(!(v.is_empty() || is("false") || self.neutral.is_some_and(is)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        let mut asks = false;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            asks = true;
+        }
+        Ok(asks)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut asks = false;
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+            asks = true;
+        }
+        Ok(asks)
+    }
+}
+
 /// The keys of the definition [`check_fields`] looks for, and nothing else:
 /// every other key is skipped unread.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DefinitionProbe {
+    #[serde(default, deserialize_with = "asks")]
+    envelope_id: bool,
+    #[serde(default, deserialize_with = "asks")]
+    envelope_documents: bool,
+    #[serde(default, deserialize_with = "asks")]
+    any_signer: bool,
+    #[serde(default, deserialize_with = "asks")]
+    enforce_signer_visibility: bool,
+    #[serde(default, deserialize_with = "asks_unless_online")]
+    signing_location: bool,
+    #[serde(default, deserialize_with = "asks")]
+    workflow: bool,
+    #[serde(default)]
+    documents: Option<Vec<DocumentItem>>,
     #[serde(default, deserialize_with = "present")]
     template_id: bool,
     #[serde(default, deserialize_with = "present")]
@@ -349,6 +565,28 @@ struct RecipientProbe {
     recipient_signature_providers: bool,
     #[serde(default, deserialize_with = "present")]
     require_signer_certificate: bool,
+    #[serde(default, deserialize_with = "asks_unless_email")]
+    delivery_method: bool,
+    #[serde(default, deserialize_with = "asks")]
+    document_visibility: bool,
+    #[serde(default, deserialize_with = "asks")]
+    excluded_documents: bool,
+    #[serde(default, deserialize_with = "asks")]
+    signing_group_name: bool,
+    #[serde(default, deserialize_with = "asks")]
+    signing_group_users: bool,
+    #[serde(default, deserialize_with = "asks")]
+    social_authentications: bool,
+    #[serde(default, deserialize_with = "asks")]
+    is_bulk_recipient: bool,
+    #[serde(default, deserialize_with = "asks")]
+    notary_id: bool,
+    #[serde(default, deserialize_with = "asks")]
+    require_sign_on_paper: bool,
+    #[serde(default, deserialize_with = "asks")]
+    require_upload_signature: bool,
+    #[serde(default, deserialize_with = "asks")]
+    sign_in_each_location: bool,
 }
 
 impl RecipientProbe {
@@ -371,23 +609,108 @@ impl RecipientProbe {
         }
         found
     }
+
+    /// Which of [`ASKED_ON_RECIPIENT`] this recipient has with a value that
+    /// asks for something, in that order. The fields documented on a signer
+    /// only count on a signer only, as in [`RecipientProbe::found`].
+    fn asked(&self, signer: bool) -> [bool; ASKED_ON_RECIPIENT.len()] {
+        let mut asked = [
+            self.delivery_method,
+            self.document_visibility,
+            self.excluded_documents,
+            self.signing_group_name,
+            self.signing_group_users,
+            self.social_authentications,
+            self.is_bulk_recipient,
+            self.notary_id,
+            self.require_sign_on_paper,
+            self.require_upload_signature,
+            self.sign_in_each_location,
+        ];
+        if !signer {
+            asked[ASKED_ON_RECIPIENT.len() - ASKED_SIGNER_ONLY..].fill(false);
+        }
+        asked
+    }
+}
+
+/// The keys of one item of `documents` that are looked for; every other
+/// key, its content included, is skipped unread.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentProbe {
+    #[serde(default, deserialize_with = "asks")]
+    doc_gen_form_fields: bool,
+    #[serde(default, deserialize_with = "asks")]
+    encrypted_with_key_manager: bool,
+    #[serde(default, deserialize_with = "asks")]
+    is_doc_gen_document: bool,
+    #[serde(default, deserialize_with = "asks")]
+    remote_url: bool,
+    #[serde(default, deserialize_with = "asks_unless_no_interaction")]
+    signer_must_acknowledge: bool,
+}
+
+/// An item of `documents`, which must be a JSON object: serde alone would
+/// build a [`DocumentProbe`] from a list too.
+struct DocumentItem(DocumentProbe);
+
+impl<'de> Deserialize<'de> for DocumentItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+
+        impl<'de> Visitor<'de> for Object {
+            type Value = DocumentItem;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<DocumentItem, A::Error> {
+                DocumentProbe::deserialize(MapAccessDeserializer::new(map)).map(DocumentItem)
+            }
+        }
+
+        deserializer.deserialize_map(Object)
+    }
 }
 
 impl DefinitionProbe {
-    /// The first refused field present, in the order of [`REFUSED_FIELDS`]:
-    /// a field of an earlier list wins over one of a later list, also on an
-    /// earlier recipient.
+    /// The first refused field: those of [`REFUSED_FIELDS`] in that order,
+    /// then those whose value asks for something, at the top level, on a
+    /// document and on a recipient. A field of an earlier list wins over one
+    /// of a later list, and within a list the earlier field wins, whichever
+    /// item holds it.
     fn refused(&self) -> Option<&'static str> {
+        let recipients = self.recipients.as_ref();
+        self.refused_top()
+            .or_else(|| recipients?.refused())
+            .or_else(|| {
+                let found = [self.envelope_id, self.envelope_documents];
+                first(found, ["envelopeId", "envelopeDocuments"])
+            })
+            .or_else(|| {
+                let top = [
+                    self.any_signer,
+                    self.enforce_signer_visibility,
+                    self.signing_location,
+                    self.workflow,
+                ];
+                first(top, ASKED_TOP)
+            })
+            .or_else(|| asked_on_documents(self.documents.as_deref()))
+            .or_else(|| recipients?.asked())
+    }
+
+    /// The first field of [`REFUSED_TOP`] present.
+    fn refused_top(&self) -> Option<&'static str> {
         let top = [
             self.template_id,
             self.template_roles,
             self.composite_templates,
             self.document_base64,
         ];
-        if let Some(field) = first(top, REFUSED_TOP) {
-            return Some(field);
-        }
-        self.recipients.as_ref()?.refused()
+        first(top, REFUSED_TOP)
     }
 
     /// The ignored fields present, in the order of [`IGNORED_FIELDS`].
@@ -421,22 +744,54 @@ impl RecipientsProbe {
             self.participants,
             self.notary_witnesses,
         ];
-        if let Some(field) = first(types, REFUSED_RECIPIENT_TYPES) {
-            return Some(field);
-        }
-        let mut on_any = [false; 8];
+        first(types, REFUSED_RECIPIENT_TYPES)
+            .or_else(|| first(self.on_any(RecipientProbe::found), REFUSED_ON_RECIPIENT))
+    }
+
+    /// The first field of [`ASKED_ON_RECIPIENT`] with a value that asks for
+    /// something, on any recipient.
+    fn asked(&self) -> Option<&'static str> {
+        first(self.on_any(RecipientProbe::asked), ASKED_ON_RECIPIENT)
+    }
+
+    /// Which flags `flags` sets on at least one recipient. It is told
+    /// whether the recipient is a signer.
+    fn on_any<const N: usize>(&self, flags: fn(&RecipientProbe, bool) -> [bool; N]) -> [bool; N] {
+        let mut on_any = [false; N];
         for (list, signer) in [
             (&self.signers, true),
             (&self.carbon_copies, false),
             (&self.certified_deliveries, false),
         ] {
             for recipient in list.iter().flatten() {
-                for (any, found) in on_any.iter_mut().zip(recipient.found(signer)) {
-                    *any |= found;
-                }
+                add(&mut on_any, flags(recipient, signer));
             }
         }
-        first(on_any, REFUSED_ON_RECIPIENT)
+        on_any
+    }
+}
+
+/// The first field of [`ASKED_ON_DOCUMENT`] with a value that asks for
+/// something, on any document.
+fn asked_on_documents(documents: Option<&[DocumentItem]>) -> Option<&'static str> {
+    let mut on_any = [false; ASKED_ON_DOCUMENT.len()];
+    for DocumentItem(document) in documents.unwrap_or_default() {
+        let asked = [
+            document.doc_gen_form_fields,
+            document.encrypted_with_key_manager,
+            document.is_doc_gen_document,
+            document.remote_url,
+            document.signer_must_acknowledge,
+        ];
+        add(&mut on_any, asked);
+    }
+    first(on_any, ASKED_ON_DOCUMENT)
+}
+
+/// Sets each flag of `any` that is set in `found`.
+fn add<const N: usize>(any: &mut [bool; N], found: [bool; N]) {
+    for (any, found) in any.iter_mut().zip(found) {
+        *any |= found;
     }
 }
 
@@ -728,6 +1083,266 @@ mod tests {
         }
         let body = json!({"brandId": "x", "documents": [{"documentBase64": "eA=="}], "y": 1});
         assert_eq!(check(body).unwrap(), vec!["brandId"]);
+    }
+
+    // The fields refused only when their value asks for something, written
+    // out here so that a slip in the lists of the module shows.
+    const TOP: [&str; 4] = [
+        "anySigner",
+        "enforceSignerVisibility",
+        "signingLocation",
+        "workflow",
+    ];
+    const ON_DOCUMENT: [&str; 5] = [
+        "docGenFormFields",
+        "encryptedWithKeyManager",
+        "isDocGenDocument",
+        "remoteUrl",
+        "signerMustAcknowledge",
+    ];
+    const ON_ANY_RECIPIENT: [&str; 6] = [
+        "deliveryMethod",
+        "documentVisibility",
+        "excludedDocuments",
+        "signingGroupName",
+        "signingGroupUsers",
+        "socialAuthentications",
+    ];
+    const ON_SIGNER: [&str; 5] = [
+        "isBulkRecipient",
+        "notaryId",
+        "requireSignOnPaper",
+        "requireUploadSignature",
+        "signInEachLocation",
+    ];
+
+    fn check_recipients(value: Value) -> Result<(), ApiError> {
+        check_recipients_fields(&serde_json::to_vec(&value).unwrap())
+    }
+
+    fn check_documents(value: Value) -> Result<Vec<&'static str>, ApiError> {
+        check_documents_fields(&serde_json::to_vec(&value).unwrap())
+    }
+
+    fn refused(field: &'static str) -> ApiError {
+        ApiError::NotImplementedInThisRelease { field }
+    }
+
+    /// Sends `value` in each of those fields, one at a time, in each place
+    /// and body where the field is looked for: the field and the error.
+    fn answers(value: &Value) -> Vec<(&'static str, Option<ApiError>)> {
+        let clone = json!({ "envelopeId": value });
+        let beside = json!({ "envelopeDocuments": value });
+        let mut out = vec![
+            ("envelopeId", check(clone).err()),
+            ("envelopeDocuments", check(beside.clone()).err()),
+            ("envelopeDocuments", check_documents(beside).err()),
+        ];
+        for field in TOP {
+            let body = json!({ field: value });
+            out.push((field, check(body.clone()).err()));
+            out.push((field, check_update(body.clone()).err()));
+            out.push((field, check_documents(body).err()));
+        }
+        for field in ON_DOCUMENT {
+            let body = json!({"documents": [{"documentId": "1"}, { field: value }]});
+            out.push((field, check(body.clone()).err()));
+            out.push((field, check_documents(body).err()));
+        }
+        let on_signer = ON_ANY_RECIPIENT.into_iter().chain(ON_SIGNER);
+        let mut on_recipient: Vec<_> = on_signer.map(|field| ("signers", field)).collect();
+        for list in ["carbonCopies", "certifiedDeliveries"] {
+            on_recipient.extend(ON_ANY_RECIPIENT.map(|field| (list, field)));
+        }
+        for (list, field) in on_recipient {
+            let recipients = json!({ list: [{}, { field: value }] });
+            let body = json!({ "recipients": recipients });
+            out.push((field, check(body).err()));
+            out.push((field, check_recipients(recipients).err()));
+        }
+        out
+    }
+
+    #[test]
+    fn a_value_that_asks_is_refused_by_name() {
+        for value in [
+            json!(true),
+            json!("true"),
+            json!("x"),
+            json!("0"),
+            json!("null"),
+            json!("SMS"),
+            json!("inPerson"),
+            json!("view"),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!([null]),
+            json!([[], {}]),
+            json!({"a": null}),
+            json!({"a": {"b": []}, "c": 1}),
+        ] {
+            for (field, got) in answers(&value) {
+                assert_eq!(got, Some(refused(field)), "{field}: {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_that_asks_for_nothing_passes() {
+        for value in [
+            Value::Null,
+            json!(false),
+            json!(""),
+            json!(" \t"),
+            json!("false"),
+            json!(" FALSE "),
+            json!("False"),
+            json!([]),
+            json!({}),
+        ] {
+            for (field, got) in answers(&value) {
+                assert_eq!(got, None, "{field}: {value}");
+            }
+        }
+    }
+
+    /// A neutral word passes in its own field and in no other.
+    #[test]
+    fn neutral_words_hold_for_their_own_field() {
+        for (owner, words) in [
+            ("deliveryMethod", ["email", "Email", " EMAIL "]),
+            ("signingLocation", ["online", "Online", " ONLINE "]),
+            (
+                "signerMustAcknowledge",
+                ["no_interaction", "No_Interaction", " NO_INTERACTION "],
+            ),
+        ] {
+            for word in words {
+                for (field, got) in answers(&json!(word)) {
+                    let expected = (field != owner).then(|| refused(field));
+                    assert_eq!(got, expected, "{field}: {word:?}");
+                }
+            }
+        }
+    }
+
+    /// All fields at once, then without the first, and so on: the first one
+    /// left is named, although later ones are on earlier items.
+    #[test]
+    fn asked_fields_are_looked_for_in_order() {
+        let first = ["envelopeId", "envelopeDocuments"].into_iter();
+        let top = first.chain(TOP).map(|f| ("top", f));
+        let on_document = ON_DOCUMENT.map(|f| ("documents", f));
+        let on_recipient = ON_ANY_RECIPIENT.into_iter().chain(ON_SIGNER);
+        let order: Vec<_> = top
+            .chain(on_document)
+            .chain(on_recipient.map(|f| ("signers", f)))
+            .collect();
+        assert_eq!(order.len(), 22);
+        for (i, &(_, expected)) in order.iter().enumerate() {
+            let mut body = json!({});
+            let (mut documents, mut signers) = (Vec::new(), Vec::new());
+            for &(place, field) in order[i..].iter().rev() {
+                match place {
+                    "top" => body[field] = json!("x"),
+                    "documents" => documents.push(json!({ field: "x" })),
+                    _ => signers.push(json!({ field: "x" })),
+                }
+            }
+            body["documents"] = json!(documents);
+            body["recipients"] = json!({ "signers": signers });
+            assert_eq!(check(body).unwrap_err(), refused(expected));
+        }
+    }
+
+    /// The fields refused whatever their value are looked for first.
+    #[test]
+    fn asked_fields_come_after_the_others() {
+        let body = json!({
+            "envelopeId": "x",
+            "workflow": {"a": 1},
+            "documents": [{"remoteUrl": "x"}],
+            "recipients": {
+                "signers": [{"deliveryMethod": "SMS"}],
+                "certifiedDeliveries": [{"idCheckInformationInput": null}],
+            },
+        });
+        assert_eq!(
+            check(body.clone()).unwrap_err(),
+            refused("idCheckInformationInput")
+        );
+        assert_eq!(
+            check_recipients(body["recipients"].clone()).unwrap_err(),
+            refused("idCheckInformationInput")
+        );
+        assert_eq!(check_documents(body).unwrap_err(), refused("recipients"));
+        let body = json!({"anySigner": true, "documentBase64": null});
+        assert_eq!(check_update(body).unwrap_err(), refused("documentBase64"));
+    }
+
+    #[test]
+    fn asked_fields_are_ignored_where_they_are_unknown() {
+        // The signer-only ones on another recipient.
+        for list in ["carbonCopies", "certifiedDeliveries"] {
+            for field in ON_SIGNER {
+                let recipients = json!({ list: [{ field: "x" }] });
+                assert_eq!(check_recipients(recipients.clone()), Ok(()), "{field}");
+                let body = json!({ "recipients": recipients });
+                assert_eq!(check(body), Ok(vec![]), "{field}");
+            }
+        }
+        // Outside a create, `envelopeId` names no envelope to copy.
+        let body = json!({"envelopeId": "x", "documents": [{}]});
+        assert_eq!(check_update(body.clone()), Ok(vec![]));
+        assert_eq!(check_documents(body), Ok(vec![]));
+        // An update does not read `documents`, whatever its shape.
+        for documents in [json!([{"remoteUrl": "x"}]), json!("x"), json!([1])] {
+            assert_eq!(check_update(json!({ "documents": documents })), Ok(vec![]));
+        }
+    }
+
+    #[test]
+    fn wrong_shapes_of_documents_are_invalid_request_body() {
+        for (documents, path) in [
+            (json!("x"), "documents"),
+            (json!(false), "documents"),
+            (json!({}), "documents"),
+            (json!([1]), "documents[0]"),
+            (json!([null]), "documents[0]"),
+            (json!([{}, "x"]), "documents[1]"),
+            // serde alone would build an item from a list.
+            (json!([[]]), "documents[0]"),
+            (json!([["x"]]), "documents[0]"),
+        ] {
+            let body = json!({ "documents": documents });
+            let invalid = ApiError::InvalidRequestBody {
+                path: Some(path.to_owned()),
+            };
+            assert_eq!(check(body.clone()).unwrap_err(), invalid, "{body}");
+            assert_eq!(check_documents(body).unwrap_err(), invalid);
+        }
+        for body in [json!({}), json!({"documents": null})] {
+            assert_eq!(check(body.clone()), Ok(vec![]));
+            assert_eq!(check_documents(body), Ok(vec![]));
+        }
+    }
+
+    /// The name of a key inside such a value is the caller's text: an error
+    /// there has no path.
+    #[test]
+    fn a_broken_value_is_an_error_without_a_path() {
+        for body in [
+            r#"{"workflow": {"MARKER": tru}}"#,
+            r#"{"workflow": {"MARKER": 1"#,
+            r#"{"workflow": [1, }"#,
+        ] {
+            assert_eq!(
+                check_fields(body.as_bytes()).unwrap_err(),
+                ApiError::InvalidRequestBody { path: None },
+                "{body}"
+            );
+        }
     }
 
     /// Lead 2 of the Task 6 review, for the probe's own types.

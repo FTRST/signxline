@@ -423,6 +423,26 @@ async fn refused_recipient_fields_name_the_field() {
     assert_eq!(e.read_envelope(id).await, before);
 }
 
+/// So does a field whose value asks for something, on one recipient of two:
+/// the other one is not changed either.
+#[tokio::test]
+async fn asked_recipient_field_fails_the_whole_call() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create_two(&e, &token, "created").await;
+    let before = (e.read_envelope(id).await, e.read_recipients(id).await);
+    let body = json!({"signers": [
+        {"recipientId": "1", "name": "New"},
+        {"recipientId": "2", "excludedDocuments": ["1"]},
+    ]});
+    let got = put(&e, &token, id, body).await;
+    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": excludedDocuments"), "{message}");
+    let after = (e.read_envelope(id).await, e.read_recipients(id).await);
+    assert_eq!(after, before);
+}
+
 // ------------------------------------------------------------ access codes
 
 #[tokio::test]
