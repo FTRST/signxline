@@ -18,6 +18,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Multi-account isolation tests.
 - The dev TLS helper.
 - The commands Plan 1.1 left for this plan: `keys rotate`, `consent grant`, `dev certs`.
+- *Done when:* the authorization-code, refresh and JWT grants, `userinfo` and consent pass their HTTP tests, built-in login works with password and TOTP, and every operation repeated with a foreign account's token is refused (design §15.1).
 
 ## Out of scope
 
@@ -35,7 +36,7 @@ Likely to touch:
 
 ## Decisions needed
 
-- None listed in the design. Already decided and binding here: D-0001 (host mapping), D-0007 (RS256 alias), D-0008 (impersonation scope), D-0009 (ECDSA for access-token signing; RSA only to verify JWT-grant assertions).
+- None listed in the design. Already decided and binding here: D-0001 (host mapping) and D-0009 (ECDSA for access-token signing; RSA only to verify JWT-grant assertions). Not settled: D-0007 (RS256 alias) and D-0008 (impersonation scope); their entries in [`docs/compat/decisions.md`](../compat/decisions.md) say what is built and what is still open.
 
 ## Decision IDs
 

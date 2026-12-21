@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - `.docx` to template, through a sidecar when one is configured.
 - Fixed PDFs with field placement.
+- *Done when:* a `.docx` becomes an editable template when a sidecar is configured, and a fixed PDF can be imported with fields placed on it.
 
 ## Out of scope
 

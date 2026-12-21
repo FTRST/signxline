@@ -15,6 +15,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - SMS delivery.
 - SMS and phone authentication.
 - Pluggable SMS providers.
+- *Done when:* SMS delivery and SMS and phone authentication work through a test provider, signxline still runs with no provider configured, and the matching `code-examples-*` scenarios pass (roadmap §7.3).
 
 ## Out of scope
 

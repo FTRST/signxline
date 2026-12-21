@@ -16,7 +16,8 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Password rules.
 - Account custom fields.
 - Tab settings.
-- The envelope audit-events API.
+- What is left of the envelope audit-events API after Plan 1.3 (see "Decisions needed").
+- *Done when:* the settings in scope can be read and changed through the API, those your spec marks as enforced change behaviour in tests, and the matching `code-examples-*` scenarios pass (roadmap §7.3).
 
 ## Out of scope
 

@@ -17,6 +17,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - `transformPdfFields`: AcroForm fields become tabs.
 - The page and page-image endpoints.
 - The sandboxed render worker (time and memory limits, separate worker).
+- *Done when:* all 18 tab types can be created and read back, anchors and `transformPdfFields` place tabs on envelope create, pages and page images are served, and a render that exceeds its time or memory limit fails without taking the server down.
 
 ## Out of scope
 

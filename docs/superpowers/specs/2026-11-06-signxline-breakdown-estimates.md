@@ -1,6 +1,6 @@
 # signxline — Breakdown and Estimates
 
-- **Status:** Draft, awaiting review
+- **Status:** Approved by the maintainer on 2026-11-06 (sub-project 1 design, §18)
 - **Date:** 2026-11-06
 - **Companion to:** `2026-11-06-signxline-roadmap-design.md` (section numbers below refer to it)
 
@@ -50,8 +50,9 @@ certificates), which are listed separately in §7.
 
 **Milestone M1, "first envelope":** an SDK sends a PDF through the JWT
 grant, someone signs it on a phone, and the sealed PDF downloads. That
-point is reached partway through 1.6, at about 60% of the sub-project 1
-estimate.
+point is reached partway through 1.6, after more than 70% of the
+sub-project 1 estimate: Plans 1.0 to 1.5 alone are 71% to 73% of the solo
+weeks.
 
 ## 3. Sub-project 2: Templates, sending console, responsive signing
 
@@ -75,7 +76,7 @@ estimate.
 | 3.2 Users and permissions | Users, groups, permission profiles, shared access | 4–5 wk | 3–4 d |
 | 3.3 Brands and signing groups | Brands on envelopes and templates; signing groups | 2–3 wk | 2 d |
 | 3.4 SMS and phone | SMS delivery, SMS/phone authentication, pluggable SMS providers | 2–3 wk | 2 d |
-| 3.5 Account settings | Account settings, password rules, account custom fields, tab settings, envelope audit-events API | 2–3 wk | 2 d |
+| 3.5 Account settings | Account settings, password rules, account custom fields, tab settings, what is left of the envelope audit-events API (`audit_events` itself moved to 1.3) | 2–3 wk | 2 d |
 | 3.6 Hosted operations | Self-serve sign-up, quotas, abuse controls, external KMS for data keys, per-account metrics | 3–4 wk | 2–3 d |
 | **Total** | | **15–21 wk (≈4–5 months)** | **13–15 d (≈3 weeks)** |
 

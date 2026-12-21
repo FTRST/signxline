@@ -18,6 +18,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Role-bound signing spots.
 - Typst rendering.
 - Generated tabs.
+- *Done when:* a template in the settled format, with its variables filled in, renders to a PDF, and its signing spots become tabs for the right roles.
 
 ## Out of scope
 

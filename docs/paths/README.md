@@ -93,9 +93,16 @@ Plan 1.0 (spikes) has merged, so a dependency on it is already met.
 - **A claim request blocks like a claim.** An open issue with a comment
   starting with `claiming`, from someone other than the maintainer, and no
   `claimed` label is **claim requested**. It counts as taken, for that item
-  and for its track, until the maintainer confirms it or declines it. This
-  stops two people claiming the same thing before anyone has looked. If two
-  people comment `claiming`, the first comment wins.
+  and for its track, until the maintainer confirms it or declines it, or
+  until it lapses. This stops two people claiming the same thing before
+  anyone has looked. If two people comment `claiming`, the first comment
+  wins.
+- **An unconfirmed claim request lapses after 7 days.** If the maintainer
+  hasn't answered it by then, it no longer blocks anything and the item is
+  free again. Anyone can comment `claiming` again, including the person
+  whose request lapsed.
+- **Wait for the confirmation.** Don't start work on an item before the
+  maintainer has confirmed your claim.
 - **Only the latest claim comment counts.** The three keywords are matched
   at the start of a comment, in any case. A later comment starting with
   `released` (from the claimant or the maintainer) or `declined` (from the
@@ -106,6 +113,8 @@ Plan 1.0 (spikes) has merged, so a dependency on it is already met.
 - **Release:** comment `released`. The maintainer also removes `claimed` and
   the assignee. When a claim goes quiet, the maintainer asks first, then
   comments `released` and removes the label.
+- **Shared files:** when two pull requests change the same shared files,
+  the one that merges later rebases.
 - **Maintainer-only items** can't be claimed by contributors. A `claiming`
   comment on one is ignored. No item carries `maintainer-only` today.
 - **Finish:** the pull request that completes the item says

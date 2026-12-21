@@ -21,6 +21,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Minimal folders and the recycle bin.
 - `audit_events`.
 - The consumer-disclosure endpoints.
+- *Done when:* the operations in scope work over HTTP on both storage drivers, every handler response validates against `api/esignature.yaml` in tests, and every operation repeated with a foreign account's token is refused (design §15.1).
 
 ## Out of scope
 

@@ -16,6 +16,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - JSON payloads, HMAC and secret management, retries.
 - A Gotenberg sidecar client for HTML, Word and Excel.
 - A PDF-only fallback: without a sidecar, other formats are rejected with a documented error.
+- *Done when:* the envelope and recipient events of design §11 reach a test receiver with a valid HMAC and are retried after a failure, HTML, Word and Excel documents convert through the sidecar, and without a sidecar they are refused with the documented error.
 
 ## Out of scope
 

@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - Reflowed mobile signing from template and HTML sources.
 - `htmlDefinitions`.
+- *Done when:* an envelope made from a template or HTML source can be signed in the reflowed view on a mobile viewport, and `htmlDefinitions` is accepted on envelope create.
 
 ## Out of scope
 

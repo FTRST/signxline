@@ -16,6 +16,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Groups.
 - Permission profiles.
 - Shared access.
+- *Done when:* users, groups and permission profiles can be managed through the API, the settings your spec marks as enforced are enforced in tests, and the matching `code-examples-*` scenarios pass (roadmap §7.3).
 
 ## Out of scope
 

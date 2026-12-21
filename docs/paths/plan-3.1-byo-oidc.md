@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - External OIDC login and identity mapping.
 - zeroauthy as the reference identity provider in tests.
+- *Done when:* a user who logs in through zeroauthy completes the SDK flows (roadmap §7.3).
 
 ## Out of scope
 

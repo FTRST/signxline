@@ -1,6 +1,6 @@
 # signxline — Sub-project 1 Design: Core API Server
 
-- **Status:** Draft, awaiting review
+- **Status:** In use: the merged Plans 1.1, 1.2 and 1.4a are built on it
 - **Date:** 2026-11-06
 - **Scope:** sub-project 1 of 5
 - **Parents:** `2026-11-06-signxline-roadmap-design.md` (the "roadmap"),

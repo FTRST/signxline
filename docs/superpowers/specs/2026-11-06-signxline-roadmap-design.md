@@ -1,6 +1,6 @@
 # signxline — Roadmap Design
 
-- **Status:** Draft, awaiting review
+- **Status:** Approved by the maintainer on 2026-11-06 (sub-project 1 design, §18)
 - **Date:** 2026-11-06
 - **Scope:** whole product; sub-project 1 gets its own detailed design next
 - **Working directory:** currently `dotusign/`; the product name is **signxline** (see §2.4)
@@ -388,9 +388,9 @@ just like zeroauthy's.
   sub-project 2.
 - **Contract tests:** every response is validated against `api/`.
 - **Store tests:** one suite every storage driver passes.
-- **PDF tests:** golden renders; sealed output verified by an independent
-  validator (pyHanko or the EU DSS validator, run in CI as tools only); a
-  corpus of malformed PDFs fed to the parser under fuzzing.
+- **PDF tests:** golden renders; sealed output verified by independent
+  validators (both pyHanko and the EU DSS validator, run in CI as tools
+  only); a corpus of malformed PDFs fed to the parser under fuzzing.
 - **Browser tests:** the signing flow on mobile viewports (Playwright), plus
   automated accessibility checks.
 - zeroauthy's `AGENTS.md` rules for long-running suites apply here too.
@@ -424,7 +424,7 @@ document.
 - envelopes: create, send, get, list, update status (void), delete/restore drafts
 - recipients: signer, CC, certified delivery; routing order
 - documents: base64 JSON and multipart binary uploads
-- tabs: signHere, initialHere, dateSigned, text, checkbox, fullName, email, company, title; absolute and anchor positioning
+- tabs: signHere, initialHere, dateSigned, text, checkbox, fullName, email, company, title; absolute and anchor positioning (the sub-project 1 design, §2.3, widens the list to 18 tab types)
 - `createRecipientView` (embedded) and email signing
 - access-code authentication
 - consumer disclosure
@@ -457,7 +457,8 @@ matching `code-examples-*` scenarios pass.
 Bring-your-own OIDC (zeroauthy as the reference IdP); users, groups,
 permission profiles, shared access; brands; signing groups; SMS delivery
 and SMS/phone authentication; account settings, password rules, custom
-fields and tab settings; envelope-level audit events API. Done when the
+fields and tab settings; envelope-level audit events API (`audit_events`
+itself moved to Plan 1.3; sub-project 1 design, §17). Done when the
 matching `code-examples-*` scenarios pass and a zeroauthy-federated user
 completes the SDK flows.
 

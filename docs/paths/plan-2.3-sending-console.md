@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - A web console for non-developers: log in, upload, add recipients, drag fields onto PDFs, send, track, download.
 - Embedded sending and embedded console views.
+- *Done when:* someone can log in, upload a PDF, place fields, send it, track it and download the result in the browser without using the API, and the embedded sending and console views open.
 
 ## Out of scope
 

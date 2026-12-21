@@ -15,6 +15,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - A Tiptap/ProseMirror editor.
 - Live preview with a side form for the blanks.
 - Signing spots.
+- *Done when:* someone can write a template with blanks and signing spots, see it in the live preview, and save it in the Plan 2.2 format.
 
 ## Out of scope
 

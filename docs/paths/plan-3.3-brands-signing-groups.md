@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - Brands on envelopes and templates.
 - Signing groups.
+- *Done when:* a brand applies to an envelope and to a template, a signing group can be used as a recipient, and the matching `code-examples-*` scenarios pass (roadmap §7.3).
 
 ## Out of scope
 
