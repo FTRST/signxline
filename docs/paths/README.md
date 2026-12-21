@@ -85,6 +85,9 @@ merged.
 
 Plan 1.0 (spikes) has merged, so a dependency on it is already met.
 
+For sub-project 1, [design-owners.md](design-owners.md) says which plan builds
+each part of the design.
+
 ## Claiming
 
 - **Claim:** comment `claiming` on the item's issue. Only the maintainer
