@@ -336,22 +336,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     }
                 }
                 crate::telemetry::init_tracing(&app.config.log);
-                let mut handlers: std::collections::HashMap<
-                    &'static str,
-                    std::sync::Arc<dyn crate::worker::JobHandler>,
-                > = std::collections::HashMap::new();
-                handlers.insert(
-                    crate::worker::CLEANUP_KIND,
-                    std::sync::Arc::new(crate::worker::CleanupHandler),
-                );
-                handlers.insert(
-                    crate::worker::PURGE_KIND,
-                    std::sync::Arc::new(crate::worker::PurgeHandler),
-                );
-                handlers.insert(
-                    crate::worker::SWEEP_KIND,
-                    std::sync::Arc::new(crate::worker::SweepHandler),
-                );
+                let handlers = crate::worker::handlers(&app.config.api);
                 crate::server::serve(
                     std::sync::Arc::new(app),
                     role,

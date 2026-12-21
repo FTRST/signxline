@@ -276,6 +276,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     is `INVALID_REQUEST_PARAMETER`. A preparation that runs past
     `api.send_budget_secs` is `UNABLE_TO_LOAD_DOCUMENT`, naming the first
     document.
+  - **File type:** without a `fileExtension`, the text after the last dot of
+    the name counts only when it is a known file extension, so "Contract
+    v1.2" is read as a PDF and its header decides.
+  - **`documentBase64`** may hold line breaks and other ASCII whitespace,
+    which are ignored.
   - **Errors of one item** are reported on that item, and the other items
     are committed. This holds for the calls that take a list of recipients,
     documents or custom fields of an existing envelope. The answer lists the items of
@@ -293,10 +298,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `PUT …/documents/{documentId}`). An unknown recipient in the path is
     `INVALID_RECIPIENT_ID`; in a list it is `UNKNOWN_ENVELOPE_RECIPIENT`,
     except that a `PUT` adds it to a draft (D-0133).
-  - **An envelope holds at most 1000** recipients and 1000 custom fields,
-    and adding documents stops at 1000; one more is
-    `INVALID_REQUEST_PARAMETER`. A create has no limit on the number of
-    documents, only on their size. A custom field's name has at most 1000
+  - **An envelope holds at most 1000** recipients, 1000 custom fields and
+    1000 documents, on a create too; one more is
+    `INVALID_REQUEST_PARAMETER`. A custom field's name has at most 1000
     bytes.
   - **A `documentId` in the path** that is not a positive integer is
     `INVALID_REQUEST_PARAMETER`.
@@ -802,9 +806,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     or custom fields, or its folder, adds an event in the transaction of
     the change. Moving a sent envelope to the bin adds two, the void and
     the move. The purge of a draft adds none. The
-    write is a compare-and-set on the envelope's version. The loser of two
-    concurrent writes is run once more on fresh data, then answers
-    `ENVELOPE_INVALID_STATUS`.
+    write is a compare-and-set on the envelope's version. A
+    write that loses to another runs again on fresh data, up to ten times in
+    all, then answers `ENVELOPE_INVALID_STATUS`. A send runs at most twice,
+    because each run prepares the documents again.
   - **Chain:** each event holds the SHA-256 of the one before it and of its
     own content. Every read checks the chain and answers `500` if it is
     broken. Events cut off at the end are not noticed, because the

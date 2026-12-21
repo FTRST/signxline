@@ -24,7 +24,7 @@
 //! Then each move is checked against the core's folder rules on the row read;
 //! a refusal (a move to `draft`, or one spec §8.5 does not name) answers its
 //! code, and nothing moves. Then each envelope moves through `write.rs`
-//! ([`Retry::Once`]), in the order of the request, each in a transaction of
+//! ([`Retry::Fresh`]), in the order of the request, each in a transaction of
 //! its own. One purged between the check and its move is skipped and the
 //! others still move; a move refused for another reason (the envelope
 //! changed meanwhile) answers its code, and those before it stay moved: the
@@ -259,7 +259,7 @@ pub async fn move_envelopes(
     for id in ids {
         let target = Target::new(&state, &caller, id, client_ip.clone());
         let now = target.now;
-        let written = write_envelope(&target, Retry::Once, move |fresh: &Fresh| {
+        let written = write_envelope(&target, Retry::Fresh, move |fresh: &Fresh| {
             move_change(fresh, to, now)
         })
         .await;

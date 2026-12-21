@@ -20,6 +20,12 @@ pub struct ApiConfig {
     pub draft_retention_days: u32,
     /// Seconds a send may spend preparing its documents (design §6.2).
     pub send_budget_secs: u64,
+    /// Whether the worker deletes, once a day, stored objects that this
+    /// database does not know (`jobs::sweep`). Off by default: it must stay
+    /// off while the blob store is shared with a copy of this database, and
+    /// after a restore of an older backup, whose newer documents it would
+    /// take for orphans.
+    pub sweep_orphans: bool,
 }
 
 impl Default for ApiConfig {
@@ -29,6 +35,7 @@ impl Default for ApiConfig {
             envelope_max_bytes: 104_857_600,
             draft_retention_days: 30,
             send_budget_secs: 30,
+            sweep_orphans: false,
         }
     }
 }

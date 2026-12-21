@@ -806,11 +806,11 @@ async fn change_retries_after_one_loss() {
 
 /// The new blobs go, the old one stays.
 #[tokio::test]
-async fn change_that_loses_twice_is_invalid_status() {
+async fn change_that_always_loses_is_invalid_status() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create(&e, &token, "created").await;
-    e.faults.lose_updates.store(2, Ordering::SeqCst);
+    e.faults.lose_updates.store(10, Ordering::SeqCst);
     let documents = json!([inline_doc(1, &pdf(20)), inline_doc(2, &pdf(20))]);
     let got = put(&e, &token, id, documents).await;
     assert_code(&got, "ENVELOPE_INVALID_STATUS");

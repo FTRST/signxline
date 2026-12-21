@@ -378,7 +378,7 @@ pub async fn delete_documents(
     check_count(&items)?;
     let target = Target::new(&state, &caller, envelope_id, client_ip);
     let envelope_documents =
-        write_envelope(&target, Retry::Once, |fresh: &Fresh| delete(&items, fresh)).await?;
+        write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
     Ok(Json(EnvelopeDocumentsResult {
         envelope_id: envelope_id.to_string(),
         envelope_documents,
@@ -543,7 +543,7 @@ async fn store(
     }
 
     target.stamp();
-    let written = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+    let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         put(target.state, &items, fresh)
     })
     .await;

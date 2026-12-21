@@ -380,6 +380,18 @@ fn midnight(day: u8) -> OffsetDateTime {
         .assume_utc()
 }
 
+/// The sweep deletes what this database does not know, so it runs only where
+/// the operator asked for it.
+#[test]
+fn sweep_is_off_by_default() {
+    let mut api = signxline_api::ApiConfig::default();
+    let off = signxline::worker::handlers(&api);
+    assert!(!off.contains_key(SWEEP_KIND));
+    assert!(off.contains_key(PURGE_KIND) && off.contains_key(CLEANUP_KIND));
+    api.sweep_orphans = true;
+    assert!(signxline::worker::handlers(&api).contains_key(SWEEP_KIND));
+}
+
 #[tokio::test]
 async fn sweep_enqueued_once_per_day() {
     let dir = tempfile::tempdir().unwrap();

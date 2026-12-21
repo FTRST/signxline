@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use signxline_api::ApiConfig;
 use signxline_api::jobs::{JobFailure, PURGE_KIND, draft_retention, purge, sweep};
 use signxline_core::envelope::Folder;
-use signxline_core::{EnvelopeId, JobId};
-use signxline_store::{JobStatus, NewJob};
+use signxline_core::{AccountId, EnvelopeId, JobId};
+use signxline_store::{Account, JobStatus, NewJob};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
@@ -326,4 +326,36 @@ async fn sweep_deletes_only_orphans() {
         .await
         .unwrap();
     assert_eq!(e.blob_count(), 3);
+}
+
+/// Two instances share a blob store: the sweep of one leaves the objects of
+/// the other's accounts, which have no row in its database.
+#[tokio::test]
+async fn sweep_leaves_objects_of_unknown_accounts() {
+    let e = env().await;
+    let other = Account {
+        id: AccountId::new(),
+        ..e.a.clone()
+    };
+    let content = pdf(50);
+    let theirs = e
+        .api
+        .blobs
+        .put(&other, "application/pdf", &content)
+        .await
+        .unwrap();
+    let ours = e
+        .api
+        .blobs
+        .put(&e.a, "application/pdf", &content)
+        .await
+        .unwrap();
+    for meta in [&theirs, &ours] {
+        age(&object(&e, &meta.storage_key), TWO_DAYS);
+    }
+    sweep(&*e.api.store, &e.api.blobs, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert!(object(&e, &theirs.storage_key).exists());
+    assert!(!object(&e, &ours.storage_key).exists());
 }

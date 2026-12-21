@@ -489,7 +489,7 @@ pub async fn add_recipients(
         items.push((named, row));
     }
     target.stamp();
-    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+    let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         add(&items, fresh, target.now)
     })
     .await?;
@@ -538,7 +538,7 @@ pub async fn update_recipients(
         items.push(UpdateItem { named, own, new });
     }
     target.stamp();
-    let summary = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+    let summary = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         update(&items, fresh, target.now)
     })
     .await?;
@@ -565,7 +565,7 @@ pub async fn remove_recipients(
     check_count(&items)?;
 
     let target = Target::new(&state, &caller, envelope_id, client_ip);
-    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+    let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove(&items, fresh, target.now)
     })
     .await?;
@@ -585,7 +585,7 @@ pub async fn remove_recipient(
     let recipient_id = path_param(&params, RECIPIENT_ID_PARAM)?;
     let target = Target::new(&state, &caller, envelope_id, client_ip(&req));
     drop(req);
-    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+    let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove_one(recipient_id, fresh, target.now)
     })
     .await?;

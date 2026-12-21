@@ -110,9 +110,16 @@ key for the JWT grant.
   (`draft_retention_days`, 30) and how long a send may spend preparing its
   documents (`send_budget_secs`, 30). A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
-  needs, plus 1 MiB, so plan the memory for several at once. The worker purges deleted drafts and, once a day, removes stored
-  documents that no envelope uses, so a deployment without a process of
-  role `worker` or `all` keeps them.
+  needs, plus 1 MiB, so plan the memory for several at once. The worker
+  purges deleted drafts, so a deployment without a process of role `worker`
+  or `all` keeps them.
+- **Orphaned documents.** A crash can leave a stored object that no envelope
+  uses. With `api.sweep_orphans: true` the worker deletes such objects once a
+  day, when they are older than a day and their account is in this database.
+  It is off by default. Keep it off while another copy of the database (a
+  staging clone, for example) uses the same bucket or directory, and after
+  you restore an older backup: the documents added since that backup would
+  look orphaned and be deleted.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

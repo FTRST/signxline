@@ -300,8 +300,9 @@ the store turns into jobs in the same transaction, design §3.3).
   document or custom-field edit, folder move) is a compare-and-set on the
   envelope's `version` in the same transaction as its audit event, so two
   concurrent writes cannot both win and the audit chain cannot fork. The
-  loser is rolled back and retried once from a fresh read; if it loses
-  again it answers `ENVELOPE_INVALID_STATUS` (D-0137). `(envelope, seq)`
+  loser is rolled back and retried from a fresh read, up to ten runs in all
+  (two for a send, which prepares again); then it answers
+  `ENVELOPE_INVALID_STATUS` (D-0137). `(envelope, seq)`
   is unique.
 
 ### 8.2 Envelopes
@@ -351,7 +352,8 @@ the store turns into jobs in the same transaction, design §3.3).
   with a recipient are accepted and ignored until 1.4b (matrix row).
 - **Documents:** `documentBase64` or a multipart part; `documentId`
   checked as for recipients and unique in the envelope; `name`, `order`
-  (default: position), `fileExtension` (default from `name`). A PDF (by
+  (default: position), `fileExtension` (default from `name`
+  when that ends in a known extension, else `pdf`). A PDF (by
   extension and by its `%PDF-` header) is stored as a blob of its
   account (Plan 1.1 `Blobs`), with its SHA-256; any other type is
   `UNSUPPORTED_FILE_TYPE` until 1.7. Adding, replacing and deleting
@@ -375,7 +377,10 @@ the store turns into jobs in the same transaction, design §3.3).
   deletes objects older than a day whose key has the form
   `<accountId>/<blobId>` (two valid GUIDs) and that have no `blob` row,
   and nothing else (a list method is added to `Blobs` for it), so a crash
-  between the two leaves nothing for long.
+  between the two leaves nothing for long. The sweep is off unless
+  `sweep_orphans` is set, and skips accounts this database does not have: a
+  shared store, or a database restored from an older backup, would otherwise
+  lose live documents.
 
 ### 8.4 Preparation hook
 
@@ -516,7 +521,7 @@ triggers and the concurrent-send case run on both.
 A new `api` section (or fields under `limits`, the plan decides):
 `document_max_bytes` (25 MB), `envelope_max_bytes` (100 MB),
 `draft_retention_days` (30), `send_budget_secs` (30, plus 20 per
-non-PDF document once 1.7 converts, capped at 120).
+non-PDF document once 1.7 converts, capped at 120), `sweep_orphans` (false).
 
 ## 10. Testing
 

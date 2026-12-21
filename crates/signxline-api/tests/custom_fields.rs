@@ -434,12 +434,12 @@ async fn change_retries_after_one_loss() {
 }
 
 #[tokio::test]
-async fn change_that_loses_twice_is_invalid_status() {
+async fn change_that_always_loses_is_invalid_status() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create(&e, &token, "created").await;
     let before = (e.read_envelope(id).await, e.read_custom_fields(id).await);
-    e.faults.lose_updates.store(2, Ordering::SeqCst);
+    e.faults.lose_updates.store(10, Ordering::SeqCst);
     let got = post(&e, &token, id, json!({"textCustomFields": [{"name": "B"}]})).await;
     assert_code(&got, "ENVELOPE_INVALID_STATUS");
     assert_eq!(e.faults.lose_updates.load(Ordering::SeqCst), 0);

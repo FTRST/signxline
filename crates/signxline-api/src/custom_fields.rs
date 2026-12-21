@@ -297,7 +297,7 @@ pub async fn add_custom_fields(
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let target = Target::new(&state, &caller, envelope_id, client_ip);
-    let answer = write_envelope(&target, Retry::Once, |fresh: &Fresh| add(&items, fresh)).await?;
+    let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| add(&items, fresh)).await?;
     Ok((StatusCode::CREATED, Json(answer)))
 }
 
@@ -316,7 +316,7 @@ pub async fn update_custom_fields(
     check_count(&items)?;
     let target = Target::new(&state, &caller, envelope_id, client_ip);
     let answer =
-        write_envelope(&target, Retry::Once, |fresh: &Fresh| update(&items, fresh)).await?;
+        write_envelope(&target, Retry::Fresh, |fresh: &Fresh| update(&items, fresh)).await?;
     Ok(Json(answer))
 }
 
@@ -335,7 +335,7 @@ pub async fn delete_custom_fields(
     check_count(&items)?;
     let target = Target::new(&state, &caller, envelope_id, client_ip);
     let answer =
-        write_envelope(&target, Retry::Once, |fresh: &Fresh| delete(&items, fresh)).await?;
+        write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
     Ok(Json(answer))
 }
 

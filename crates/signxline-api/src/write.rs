@@ -14,8 +14,9 @@
 //! compare-and-set is only ever run after a read with the caller's `Viewer`
 //! in the same transaction.
 //!
-//! A write that loses is rolled back. [`Retry::Once`] runs the function again
-//! on fresh rows and then answers `ENVELOPE_INVALID_STATUS`;
+//! A write that loses is rolled back. [`Retry::Fresh`] runs the function again
+//! on fresh rows, up to [`ATTEMPTS`] times in all, and then answers
+//! `ENVELOPE_INVALID_STATUS`;
 //! [`Retry::Never`] is for a write that rests on work done outside the
 //! transaction, on an envelope of a known version: the caller is told
 //! ([`WriteError::Lost`]) and does that work again.
@@ -23,9 +24,10 @@
 //! A commit that fails may have been applied ([`WriteError::AtCommit`]): it is
 //! never tried again, and no blob is deleted for it. The objects of the
 //! documents a write replaces or deletes go only after its commit succeeded,
-//! as a best effort; the daily sweep (`jobs::sweep`) removes what is left.
+//! as a best effort; the sweep (`jobs::sweep`), where it is on, removes what is left.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use signxline_core::EnvelopeId;
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
@@ -44,10 +46,18 @@ use crate::guard::Caller;
 use crate::intake;
 use crate::state::ApiState;
 
+/// How often a write is run at most. A write loses only to one that won, so
+/// this many writes of one envelope at the same time all succeed.
+const ATTEMPTS: u32 = 10;
+
+/// The wait before a write's second run; each later wait is this much longer.
+const RETRY_WAIT: Duration = Duration::from_millis(5);
+
 /// What happens to a write that loses its compare-and-set.
 pub(crate) enum Retry {
-    /// One more run from a fresh read, then `ENVELOPE_INVALID_STATUS`.
-    Once,
+    /// Again from a fresh read, up to [`ATTEMPTS`] runs, then
+    /// `ENVELOPE_INVALID_STATUS`.
+    Fresh,
     /// None. The envelope must still have `version`, the one the caller's
     /// work outside the transaction was done on.
     Never { version: u64 },
@@ -452,7 +462,7 @@ pub(crate) fn routed(row: &RecipientRow, state: &RecipientState) -> RecipientRow
 }
 
 /// Writes the change `f` decides on (module documentation). `f` is pure: it
-/// may run twice, each time on fresh rows, and its transaction is open.
+/// may run several times, each time on fresh rows, and its transaction is open.
 pub(crate) async fn write_envelope<T, F>(
     target: &Target<'_>,
     retry: Retry,
@@ -464,8 +474,11 @@ where
 {
     match retry {
         Retry::Never { version } => attempt(target, Some(version), &f).await,
-        Retry::Once => {
-            for _ in 0..2 {
+        Retry::Fresh => {
+            for run in 0..ATTEMPTS {
+                if run > 0 {
+                    tokio::time::sleep(RETRY_WAIT * run).await;
+                }
                 match attempt(target, None, &f).await {
                     Err(WriteError::Lost) => {}
                     done => return done,

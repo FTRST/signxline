@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use signxline_api::ApiConfig;
 use signxline_api::jobs::{self, JobFailure};
 use signxline_core::JobId;
 use signxline_store::{Job, NewJob, Store, StoreError};
@@ -191,6 +192,19 @@ impl JobHandler for SweepHandler {
             .await
             .map_err(job_error)
     }
+}
+
+/// The handlers of `serve`. The sweep's is there only when
+/// `api.sweep_orphans` is on: without a handler the pool neither enqueues the
+/// sweep nor runs one enqueued before.
+pub fn handlers(api: &ApiConfig) -> HashMap<&'static str, Arc<dyn JobHandler>> {
+    let mut handlers: HashMap<&'static str, Arc<dyn JobHandler>> = HashMap::new();
+    handlers.insert(CLEANUP_KIND, Arc::new(CleanupHandler));
+    handlers.insert(PURGE_KIND, Arc::new(PurgeHandler));
+    if api.sweep_orphans {
+        handlers.insert(SWEEP_KIND, Arc::new(SweepHandler));
+    }
+    handlers
 }
 
 /// A job's failure as the pool records it.

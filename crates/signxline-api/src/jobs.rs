@@ -15,7 +15,7 @@
 //! decides: it purges only a draft still in the bin, deleted at the payload's
 //! time and due. It deletes the rows first, in one transaction, then the blob
 //! objects. A crash between the two, or an object whose delete fails, leaves
-//! objects the daily sweep removes: once the rows are gone a retry would find
+//! objects that only the sweep removes, where it is on: once the rows are gone a retry would find
 //! nothing to purge, so a failed object delete is logged and the job still
 //! succeeds. An earlier job of a later deletion, and a job of a restored or
 //! purged draft, do nothing. A job of the same deletion that is not due yet
@@ -23,7 +23,9 @@
 //!
 //! **Sweep.** [`sweep`] deletes the objects of the form
 //! `<accountId>/<blobId>` that are older than [`SWEEP_MIN_AGE`] and have no
-//! `blob` row, and nothing else (spec §8.3). A blob's object is written
+//! `blob` row, and nothing else (spec §8.3). It runs only when
+//! `api.sweep_orphans` is on, and it leaves the objects of every account this
+//! database does not have, which are another instance's. A blob's object is written
 //! before the transaction that adds its row, so the age must stay far longer
 //! than any transaction; no transaction stays open for anything near a day.
 //!
@@ -142,8 +144,8 @@ fn store_failure(e: StoreError) -> JobFailure {
 /// Runs the purge job with `payload` at `now` under `retention` (module
 /// documentation). Purged, gone already or re-enqueued: success. Purged
 /// with objects whose delete failed is a success too: the rows are gone, so
-/// a retry would delete nothing; the failure is logged and the daily sweep
-/// removes those objects.
+/// a retry would delete nothing; the failure is logged and the sweep, where it
+/// is on, removes those objects.
 pub async fn purge(
     store: &dyn Store,
     blobs: &Blobs,
@@ -182,8 +184,8 @@ pub async fn purge(
                 }
             }
             // The rows are gone: a retry's `purge_draft` would answer `Gone`
-            // and delete nothing, so the job succeeds and the sweep removes
-            // what is left.
+            // and delete nothing, so the job succeeds and what is left is
+            // the sweep's.
             if let Some(first) = first {
                 tracing::warn!(
                     %envelope,
@@ -191,7 +193,7 @@ pub async fn purge(
                     total = metas.len(),
                     first = %first,
                     "blob objects of a purged draft were not deleted; \
-                     the daily sweep removes them"
+                     the sweep removes them if api.sweep_orphans is on"
                 );
             }
             Ok(())
@@ -202,7 +204,7 @@ pub async fn purge(
 /// Runs the sweep at `now` (module documentation): lists the objects of the
 /// form `<accountId>/<blobId>` older than [`SWEEP_MIN_AGE`], checks their
 /// `blob` rows in chunks of their own transaction, and deletes the objects
-/// that have none. A blob ID with a row in one account keeps its object in
+/// that have none and whose account is in this database. A blob ID with a row in one account keeps its object in
 /// every account, which only ever keeps more.
 pub async fn sweep(
     store: &dyn Store,
@@ -212,10 +214,28 @@ pub async fn sweep(
     let cutoff = now
         .checked_sub(SWEEP_MIN_AGE)
         .ok_or_else(|| JobFailure::Permanent("the sweep's cut-off is out of range".to_owned()))?;
-    let stale = blobs
+    let mut stale = blobs
         .list_stale(cutoff)
         .await
         .map_err(|e| JobFailure::Retry(format!("listing the blob objects: {e}")))?;
+
+    // The store may be shared: an account this database does not have is
+    // another instance's, and so are its objects.
+    let accounts: HashSet<AccountId> = stale.iter().map(|object| object.account()).collect();
+    let mut unknown = HashSet::new();
+    for account in accounts {
+        let mut tx = store.begin().await.map_err(store_failure)?;
+        if tx
+            .get_account(account)
+            .await
+            .map_err(store_failure)?
+            .is_none()
+        {
+            unknown.insert(account);
+        }
+        tx.rollback().await.map_err(store_failure)?;
+    }
+    stale.retain(|object| !unknown.contains(&object.account()));
 
     let mut present = HashSet::new();
     for chunk in stale.chunks(SWEEP_CHUNK) {
@@ -242,7 +262,12 @@ pub async fn sweep(
             }
         }
     }
-    tracing::info!(deleted, failed, "orphaned blob objects swept");
+    tracing::info!(
+        deleted,
+        failed,
+        unknown_accounts = unknown.len(),
+        "orphaned blob objects swept"
+    );
     match first {
         None => Ok(()),
         Some(first) => Err(JobFailure::Retry(format!(

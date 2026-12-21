@@ -1,9 +1,10 @@
 //! Document intake of `POST /envelopes` (spec §8.3, plan Task 7, D-0006).
 //!
-//! [`check_documents`] checks the listed documents of a definition: a
+//! [`check_documents`] checks the listed documents of a definition: at most
+//! [`MAX_ITEMS`](crate::model::MAX_ITEMS) (`INVALID_REQUEST_PARAMETER`); a
 //! `documentId` checked by [`caller_id`] (`INVALID_REQUEST_PARAMETER`) and
-//! unique (`DUPLICATE_DOCUMENT_ID`); `fileExtension` defaulting from `name`,
-//! then `pdf`, and anything but `pdf` refused (`UNSUPPORTED_FILE_TYPE`, until
+//! unique (`DUPLICATE_DOCUMENT_ID`); `fileExtension` defaulting from `name`
+//! when that ends in a known one ([`KNOWN_EXTENSIONS`]), then `pdf`, and anything but `pdf` refused (`UNSUPPORTED_FILE_TYPE`, until
 //! 1.7 converts); `order` defaulting to the position (from 1).
 //!
 //! [`receive`] then gets each document's content, from its `documentBase64`
@@ -11,7 +12,8 @@
 //! document against `api.document_max_bytes`, the running sum against
 //! `api.envelope_max_bytes`, all before any blob is written; over a limit is
 //! `413` `REQUEST_TOO_LARGE`. Inline documents are counted from the length
-//! of their base64 text before they are decoded, and a part is counted as it
+//! of their base64 text (line breaks and other ASCII whitespace in it are
+//! ignored) before they are decoded, and a part is counted as it
 //! is read: reading stops at the first chunk that passes a limit. A part
 //! takes its `documentId` from the `documentid` parameter of its own
 //! `Content-Disposition` (disposition `form-data` or `file`, the parameter
@@ -30,6 +32,7 @@
 //! receive with the same functions; [`request_file_name`] reads the name of a
 //! document sent as the body itself.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -44,11 +47,21 @@ use signxline_store::{Account, BlobMeta, Blobs};
 
 use crate::config::ApiConfig;
 use crate::error::ApiError;
-use crate::model::DocumentInput;
+use crate::model::{DocumentInput, check_count};
 use crate::prepare::PDF_HEADER;
 
 /// The one file extension accepted in this release.
 pub const PDF: &str = "pdf";
+
+/// The endings of a document's name that are read as its file extension.
+/// Any other text after a dot is part of the name, as in "Acme Inc.
+/// Agreement" or "Contract v1.2"; the `%PDF-` header check then decides.
+const KNOWN_EXTENSIONS: &[&str] = &[
+    PDF, "bmp", "csv", "doc", "docm", "docx", "dot", "dotm", "dotx", "eml", "gif", "htm", "html",
+    "jpeg", "jpg", "json", "key", "md", "msg", "numbers", "odp", "ods", "odt", "pages", "png",
+    "pot", "potx", "pps", "ppsx", "ppt", "pptm", "pptx", "ps", "rtf", "svg", "tif", "tiff", "txt",
+    "webp", "wpd", "wps", "xhtml", "xls", "xlsb", "xlsm", "xlsx", "xml", "xps", "zip",
+];
 
 /// The content type blobs of documents are stored with.
 pub const PDF_CONTENT_TYPE: &str = "application/pdf";
@@ -106,6 +119,7 @@ impl fmt::Debug for Received {
 
 /// Checks the listed documents (see the module documentation), in order.
 pub fn check_documents(docs: Vec<DocumentInput>) -> Result<Vec<DocumentSpec>, ApiError> {
+    check_count(&docs)?;
     let mut seen = HashSet::new();
     let mut specs = Vec::with_capacity(docs.len());
     for (i, doc) in docs.into_iter().enumerate() {
@@ -138,18 +152,17 @@ pub fn check_documents(docs: Vec<DocumentInput>) -> Result<Vec<DocumentSpec>, Ap
 }
 
 /// The extension a document is read as, lower case: `given` without a
-/// leading dot, else the part of `name` after its last dot, else `pdf`.
+/// leading dot, else the part of `name` after its last dot when that is one of
+/// [`KNOWN_EXTENSIONS`], else `pdf`.
 pub(crate) fn file_extension(given: Option<&str>, name: &str) -> String {
     let given = given.map(str::trim).filter(|e| !e.is_empty());
-    let ext = match given {
-        Some(e) => e.trim_start_matches('.'),
-        None => name
-            .rsplit_once('.')
-            .map(|(_, e)| e.trim())
-            .filter(|e| !e.is_empty())
-            .unwrap_or(PDF),
-    };
-    ext.to_ascii_lowercase()
+    if let Some(e) = given {
+        return e.trim_start_matches('.').to_ascii_lowercase();
+    }
+    name.rsplit_once('.')
+        .map(|(_, e)| e.trim().to_ascii_lowercase())
+        .filter(|e| KNOWN_EXTENSIONS.contains(&e.as_str()))
+        .unwrap_or_else(|| PDF.to_owned())
 }
 
 /// The decoded bytes counted so far, against the two limits.
@@ -185,17 +198,12 @@ impl Budget {
 }
 
 /// The number of bytes `text` decodes to, from its length alone: six bits a
-/// character, without the trailing padding. Exact for valid base64; text
+/// character, without whitespace and the trailing padding. Exact for valid base64; text
 /// that is not valid fails when it is decoded.
 pub fn decoded_len(text: &str) -> u64 {
-    let bytes = text.as_bytes();
-    let padding = bytes
-        .iter()
-        .rev()
-        .take(2)
-        .take_while(|&&b| b == b'=')
-        .count();
-    let chars = (bytes.len() - padding) as u64;
+    let digits = || text.bytes().filter(|b| !b.is_ascii_whitespace());
+    let padding = digits().rev().take(2).take_while(|&b| b == b'=').count();
+    let chars = (digits().count() - padding) as u64;
     chars * 6 / 8
 }
 
@@ -251,11 +259,16 @@ pub async fn receive(
     Ok(received)
 }
 
-/// Decodes the inline content of the `index`th document. Text that is not
+/// Decodes the inline content of the `index`th document, without the ASCII
+/// whitespace in it: many encoders wrap base64 at 60 or 76 characters. Text that is not
 /// base64 is `INVALID_REQUEST_BODY` with the field's path, never its text.
 pub(crate) fn decode(text: &str, index: usize) -> Result<Vec<u8>, ApiError> {
+    let mut digits = Cow::Borrowed(text.as_bytes());
+    if digits.iter().any(u8::is_ascii_whitespace) {
+        digits.to_mut().retain(|b| !b.is_ascii_whitespace());
+    }
     STANDARD_PAD_INDIFFERENT
-        .decode(text.as_bytes())
+        .decode(&digits)
         .map_err(|_| ApiError::InvalidRequestBody {
             path: Some(format!("documents[{index}].documentBase64")),
         })
@@ -547,6 +560,51 @@ mod tests {
             let unpadded = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&bytes);
             assert_eq!(decoded_len(&unpadded), n as u64, "{n}");
         }
+    }
+
+    #[test]
+    fn wrapped_base64_is_counted_and_decoded() {
+        for n in 0..200usize {
+            let bytes = vec![7u8; n];
+            let text = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            for (width, end) in [(60, "\n"), (76, "\r\n"), (1, " \t")] {
+                let mut wrapped = String::new();
+                for line in text.as_bytes().chunks(width) {
+                    wrapped.push_str(std::str::from_utf8(line).unwrap());
+                    wrapped.push_str(end);
+                }
+                assert_eq!(decoded_len(&wrapped), n as u64, "{n} {width}");
+                assert_eq!(decode(&wrapped, 0).unwrap(), bytes, "{n} {width}");
+            }
+        }
+        assert!(decode("JVBE\n!!!!", 0).is_err());
+    }
+
+    #[test]
+    fn only_a_known_ending_is_an_extension() {
+        for name in [
+            "Acme Inc. Agreement",
+            "Contract v1.2",
+            "Contract.",
+            "Contract",
+            "",
+            "a.PDF",
+        ] {
+            assert_eq!(file_extension(None, name), PDF, "{name}");
+        }
+        assert_eq!(file_extension(None, "Acme Inc. Agreement.DOCX"), "docx");
+        // An extension that is given counts, known or not.
+        assert_eq!(file_extension(Some(".Agreement"), "a.pdf"), "agreement");
+    }
+
+    #[test]
+    fn a_create_lists_at_most_1000_documents() {
+        let many = |n: usize| {
+            let docs: Vec<_> = (1..=n).map(|i| json!({"documentId": i})).collect();
+            check_documents(input(json!(docs)))
+        };
+        assert_eq!(many(1000).unwrap().len(), 1000);
+        assert_eq!(many(1001).unwrap_err(), ApiError::InvalidRequestParameter);
     }
 
     fn input(value: serde_json::Value) -> Vec<DocumentInput> {

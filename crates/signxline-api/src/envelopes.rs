@@ -728,7 +728,7 @@ pub async fn put_envelope(
     let summary = if update.action == Some(Action::Send) {
         send_draft(&target, &update).await?
     } else {
-        write_envelope(&target, Retry::Once, |fresh: &Fresh| {
+        write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
             update.change(fresh, target.now)
         })
         .await?

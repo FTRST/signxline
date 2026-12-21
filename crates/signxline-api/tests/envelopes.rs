@@ -1948,14 +1948,14 @@ async fn void_retries_after_one_loss() {
 }
 
 #[tokio::test]
-async fn void_that_loses_twice_is_invalid_status() {
+async fn void_that_always_loses_is_invalid_status() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "sent").await;
     let before = read_envelope(&e, id).await;
     let recipients = read_recipients(&e, id).await;
     let records = audit_records(&e, id).await;
-    e.faults.lose_updates.store(2, Ordering::SeqCst);
+    e.faults.lose_updates.store(10, Ordering::SeqCst);
 
     let body = json!({"status": "voided", "voidedReason": "R"});
     let got = update(&e, &token, id, "", &body).await;

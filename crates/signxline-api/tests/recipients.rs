@@ -616,13 +616,13 @@ async fn raced_add_makes_an_update_a_change() {
     assert_eq!(actions, vec!["add_recipient", "change_recipient"]);
 }
 
-/// A write that lost runs again and adds the recipient once.
+/// A write that lost runs again, up to ten runs, and adds the recipient once.
 #[tokio::test]
 async fn update_that_adds_retries_after_one_loss() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_two(&e, &token, "created").await;
-    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    e.faults.lose_updates.store(9, Ordering::SeqCst);
     let (_, got) = put(&e, &token, id, json!({"signers": [person(3, 1)]})).await;
     assert_eq!(e.faults.lose_updates.load(Ordering::SeqCst), 0);
     assert_eq!(result_codes(&got), vec![""]);
@@ -1023,12 +1023,12 @@ async fn change_retries_after_one_loss() {
 }
 
 #[tokio::test]
-async fn change_that_loses_twice_is_invalid_status() {
+async fn change_that_always_loses_is_invalid_status() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_two(&e, &token, "created").await;
     let before = (e.read_envelope(id).await, e.read_recipients(id).await);
-    e.faults.lose_updates.store(2, Ordering::SeqCst);
+    e.faults.lose_updates.store(10, Ordering::SeqCst);
     let got = post(&e, &token, id, json!({"signers": [person(3, 1)]})).await;
     assert_code(&got, "ENVELOPE_INVALID_STATUS");
     assert_eq!(e.faults.lose_updates.load(Ordering::SeqCst), 0);

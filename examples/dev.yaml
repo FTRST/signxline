@@ -25,3 +25,4 @@ hosts:
 #   envelope_max_bytes: 104857600  # all documents of an envelope, 100 MiB
 #   draft_retention_days: 30       # a deleted draft is purged after this
 #   send_budget_secs: 30           # preparing the documents of one send
+#   sweep_orphans: false           # delete stored objects this database does not know; see README
