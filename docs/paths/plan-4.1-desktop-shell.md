@@ -15,6 +15,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - A Tauri app on Linux, macOS and Windows.
 - Auto-update.
 - Signed and notarised builds.
+- *Done when:* CI builds packages for Linux, macOS and Windows, the packaged app starts and updates itself from one version to the next on each, and builds are signed and notarised once the maintainer has the certificates.
 
 ## Out of scope
 

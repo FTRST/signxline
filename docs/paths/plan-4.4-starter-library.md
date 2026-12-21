@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - Six to ten templates, original or adapted from CC BY 4.0 sources.
 - A "not legal advice" note on each.
+- *Done when:* six to ten templates ship in the Plan 2.2 format, each renders, carries the "not legal advice" note and names its source where it is adapted.
 
 ## Out of scope
 

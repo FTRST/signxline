@@ -14,6 +14,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 
 - The `code-examples-*` scenarios that match sub-project 2's features.
 - PHP and Ruby SDK smoke tests.
+- *Done when:* the agreed `code-examples-*` scenarios for sub-project 2 and the PHP and Ruby smoke tests pass against signxline (roadmap §7.2).
 
 ## Out of scope
 

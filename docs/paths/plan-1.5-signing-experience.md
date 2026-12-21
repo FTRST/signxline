@@ -19,6 +19,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - `createRecipientView`.
 - Playwright tests on mobile viewports and automated accessibility checks.
 - The performance budget from roadmap §9.1: under 150 KB of gzipped JS/CSS, and interactive within 5 s on a Moto G-class profile with Fast-3G throttling.
+- *Done when:* a Playwright signer completes an envelope's signing steps by email link and by embedded view on a 390×844 viewport, axe reports no WCAG 2.2 AA failures, and the signing page meets the performance budget above (design §1.1).
 
 ## Out of scope
 

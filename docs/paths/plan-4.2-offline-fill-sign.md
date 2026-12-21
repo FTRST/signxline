@@ -17,6 +17,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Sign.
 - Flatten.
 - An optional personal seal key.
+- *Done when:* with no network, someone can open a PDF, fill it in, sign it and save a flattened copy, with or without a personal seal key.
 
 ## Out of scope
 

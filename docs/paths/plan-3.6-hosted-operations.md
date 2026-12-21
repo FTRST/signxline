@@ -17,6 +17,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Abuse controls.
 - An external KMS for data keys.
 - Per-account metrics.
+- *Done when:* someone can sign up without an operator, quotas and abuse controls refuse what goes over their limits in tests, data keys can be protected by an external KMS, and metrics are reported per account.
 
 ## Out of scope
 

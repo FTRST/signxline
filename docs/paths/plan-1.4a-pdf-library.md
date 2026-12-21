@@ -19,6 +19,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Reading AcroForm fields, the PDF half of `transformPdfFields`.
 - Envelope-ID stamping as a PDF operation.
 - A corpus of 200 or more PDFs, real-world and malformed, with the parser fuzzed in CI (roadmap §9.1).
+- *Done when:* the golden renders, anchor positions, form-field reading and stamping pass their tests, and the corpus of at least 200 files runs without a parser crash, with a fuzzing target in CI (design §1.1).
 
 ## Out of scope
 

@@ -16,6 +16,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Documents, recipients and tabs on templates.
 - `useTemplate` and `setTemplateTabValues`.
 - Composite templates.
+- *Done when:* an envelope can be created from a stored template and from a composite template through the API, and the matching `code-examples-*` scenarios your spec lists pass (roadmap §7.2).
 
 ## Out of scope
 

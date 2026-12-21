@@ -16,6 +16,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - Send for signature.
 - Status.
 - Download.
+- *Done when:* someone can log in to a server from the app, send a document for signature, follow its status and download the result.
 
 ## Out of scope
 

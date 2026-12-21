@@ -20,6 +20,7 @@ Restated from the sources above. If anything here seems to need more, raise it u
 - In-person signing.
 - Document visibility.
 - Bulk send.
+- *Done when:* each feature in scope works through the API with tests, and the matching `code-examples-*` scenarios your spec lists pass (roadmap §7.2).
 
 ## Out of scope
 
