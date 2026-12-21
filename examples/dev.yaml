@@ -19,3 +19,9 @@ log:
 hosts:
   oauth: [localhost, 127.0.0.1]
   rest: [localhost, 127.0.0.1]
+# Limits of the REST API (/restapi), shown with their defaults.
+# api:
+#   document_max_bytes: 26214400   # one document, 25 MiB
+#   envelope_max_bytes: 104857600  # all documents of an envelope, 100 MiB
+#   draft_retention_days: 30       # a deleted draft is purged after this
+#   send_budget_secs: 30           # preparing the documents of one send

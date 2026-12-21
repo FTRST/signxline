@@ -3,9 +3,8 @@
 Behaviors not specified by public documentation, and how signxline resolves
 them. Each entry: context, sources consulted, decision, rationale.
 
-D-0003 to D-0006 are reserved by design §16 for later plans and are not yet
-written: D-0003 tab default sizes, D-0004 recycle-bin semantics edge cases,
-D-0005 ignored request fields, D-0006 error codes where the docs list none.
+D-0003 (tab default sizes) is reserved by design §16 for Plan 1.4b and is not
+yet written.
 
 From D-0100 on, IDs are taken from blocks, so parallel branches don't
 collide: Plan N.M owns D-0NM0 to D-0NM9. See
@@ -86,6 +85,201 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   non-zero CropBox origin and /Rotate 180/270 are untested and are Plan 1.4
   test cases. If DocuSign uses the unrotated frame, only rotated pages are
   affected and the fix is local to Plan 1.4.
+
+## D-0004: Recycle bin: moves, restore and purge
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** Design §6.1 gives each account a recycle bin. A draft in it
+  is purged later, and an envelope in process is voided by the move.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/folders/folders/moveenvelopes/`,
+  `…/folders/list/`, `…/folders/listitems/` and
+  `…/envelopes/envelopes/liststatuschanges/`, read 2026-12-20: the folder
+  `recyclebin` takes deleted envelopes, and moving a `sent` or `delivered`
+  envelope there voids it. `fromFolderId` is an optional field naming the
+  folder the envelopes come from. The pages do not say what becomes of a
+  draft there, how long it is kept, how it is restored, what an unknown
+  envelope ID answers, or whether a list without `folder_ids` holds the
+  bin's envelopes. The page
+  `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`,
+  read the same day, mentions a purge of the developer environment after
+  30 days.
+- **Decision:**
+  - **To `recyclebin`:** a draft is kept for `api.draft_retention_days` (30
+    by default, 1 to 3650), then purged. A `sent` or `delivered` envelope
+    is voided first, with the reason "Deleted by sender". A completed,
+    declined or voided one is only hidden.
+  - **From `recyclebin`** to `sentitems` or `inbox`: restored. A draft
+    always returns to `draft`, whichever of the two is named, and a voided
+    envelope stays voided.
+  - **Every other move is refused** with `INVALID_REQUEST_PARAMETER`: any
+    move to `draft`, a draft to `sentitems` or `inbox`, a sent envelope to
+    `inbox`. A move to the folder the envelope is in already changes
+    nothing, except that naming `draft` is always refused.
+  - **A draft in the bin is read-only.** Sending it, or changing its
+    documents, recipients, custom fields, subject or blurb, is
+    `ENVELOPE_INVALID_STATUS` until it is restored.
+  - **Lists** hold the bin's envelopes only when `folder_ids` names it.
+    `PUT /envelopes/status` has no `folder_ids`, so it leaves them out even
+    when asked for by ID. `GET /folders/recyclebin` lists them.
+  - **Several envelopes in one move:** all IDs are checked first. If one is
+    unknown, purged or not visible to the caller (D-0130), the call is
+    `ENVELOPE_DOES_NOT_EXIST` and nothing moves. The message does not say
+    which ID it was. Each envelope then moves in a transaction of its own.
+    One purged between the check and its move is skipped, and one that
+    changed meanwhile so that its move is refused ends the call with that
+    error; the envelopes before it stay moved.
+  - **`fromFolderId` is ignored.** An envelope named in the call is moved
+    from wherever it is.
+  - **Purge:** a job, due at the deletion time plus the retention, deletes
+    the envelope's rows, then its document objects. It does nothing if the
+    draft was restored, or deleted again later (that deletion has a job of
+    its own). If the retention was raised meanwhile, the job enqueues
+    itself again for the new due time. If it was lowered, drafts already
+    in the bin keep the time set when they were deleted. Audit events stay (D-0137).
+- **Rationale:** What is documented is followed. Where the pages are silent,
+  the choice is the one that loses least: a move that cannot be done in
+  full is refused before anything moves, and a deleted draft can be
+  restored until its time is up.
+
+## D-0005: Request fields that are ignored or refused
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** The API documents many request fields that sub-project 1
+  does not build. Dropping one silently can send a different envelope from
+  the one the caller described.
+- **Sources:** The published spec (`api/README.md`) for the names of the
+  fields. developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/envelopes/update/`,
+  `…/envelopes/liststatus/`, `…/envelopes/liststatuschanges/`,
+  `…/enveloperecipients/create/`, `…/enveloperecipients/update/` and
+  `/docs/esign-rest-api/reference/folders/folders/listitems/`, read
+  2026-12-20. `advanced_update` lets a `PUT` of an envelope change its
+  recipients, tabs, custom fields, notification and email settings.
+  `recycle_on_void` has no description. `PUT /envelopes/status` takes one
+  of `from_date`, `envelope_ids` and `transaction_ids`. Most filters of
+  the folder items are marked as reserved. No page says what a server that
+  lacks a feature should answer.
+- **Decision:** A documented field whose omission would change what is
+  signed, who signs or how a signer is checked is refused with
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, which names the field. It counts as
+  sent whatever its value, `null` included. Every other field signxline
+  does not build is accepted and ignored.
+  - **Refused at the top level** of a create: `templateId`,
+    `templateRoles`, `compositeTemplates`, `documentBase64`.
+    `PUT …/documents` refuses these and `recipients`.
+  - **Refused recipient types:** `inPersonSigners`, `editors`, `agents`,
+    `intermediaries`, `witnesses`, `notaries`, `seals`,
+    `authorizedSignatories`, `participants`, `notaryWitnesses`.
+  - **Refused on a recipient:** `signingGroupId`, `identityVerification`,
+    `phoneAuthentication`, `smsAuthentication`,
+    `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
+    `recipientSignatureProviders` and `requireSignerCertificate`.
+  - **Not refused yet, though the rule covers them:**
+    among others `socialAuthentications`, `excludedDocuments`,
+    `documentVisibility`, `requireUploadSignature`,
+    `requireSignOnPaper` and `signInEachLocation` on a recipient, and
+    `workflow` and `enforceSignerVisibility` on an envelope. They are
+    ignored without a log.
+  - **Refused on `PUT /envelopes/{envelopeId}`:** `recipients`,
+    `envelopeDocuments` and `documentBase64`, which this call does not
+    change; they have operations of their own.
+  - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
+    a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
+  - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
+    `eventNotification` (until Plan 1.7) and `envelopeIdStamping` (until
+    Plan 1.4b). The log names the field, never its value, once per account
+    and field in each process. A process remembers at most 10 000 such
+    pairs; after that it logs no new ones.
+  - **Ignored without a log:** tabs (until Plan 1.4b) and unknown fields;
+    `include` values other than `recipients`, `documents` and
+    `custom_fields`; `customFields` in a `PUT` of an envelope, and its
+    `advanced_update` and `recycle_on_void`; `resend_envelope` and
+    `combine_same_order_recipients` on recipients, and the other query
+    parameters of the create, recipient and document operations, among them
+    `change_routing_order`, `merge_roles_on_draft`, `offline_signing`,
+    `encrypt`, `watermark` and `show_changes` (but `certificate=true` on a
+    download is refused with `NOT_IMPLEMENTED_IN_THIS_RELEASE` until
+    Plan 1.6); the filters of
+    `GET /folders/{folderId}` other than `start_position` and `count`; the
+    list filters not named in the matrix.
+  - **`PUT /envelopes/status`** is built in one form only,
+    `envelope_ids=request_body` with the IDs in the body. Any other form is
+    `INVALID_REQUEST_PARAMETER`.
+  - **`currentRoutingOrder`** is answered inside `recipients`, where the
+    published spec declares it, and not on the envelope itself.
+  - **A request body is a JSON object.** An array or another value is
+    `INVALID_REQUEST_BODY`.
+- **Rationale:** An error at the call is better than a contract signed by
+  the wrong person or without a page. Fields that change only presentation
+  or notification would break working clients if they were refused.
+
+## D-0006: Error codes, statuses and errors of single items
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** The public pages list many error codes, but none for some
+  cases an implementation meets.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/esign101/error-codes/` and
+  `…/error-codes/troubleshooting-common-errors/`, read 2026-12-20: errors
+  are `errorCode` and `message`; the statuses listed include `400`, `401`,
+  `403`, `404` and `415`, not `413`. A call on several items answers
+  `200` or `201` even when some fail, with an `errorDetails` on each failed
+  item. `…/reference/envelopes/enveloperecipients/update/`, read the same
+  day: a change of a recipient who has signed is `RECIPIENT_UPDATE_FAILED`
+  on that recipient. The nine codes below are not on the error-code pages.
+- **Decision:**
+  - **Statuses:** `400` for every error with a code, except `401`
+    `USER_AUTHENTICATION_FAILED`, `403` `USER_LACKS_PERMISSIONS`, `404`
+    `RESOURCE_NOT_FOUND` (no such address), `413` `REQUEST_TOO_LARGE` and
+    `415` `INVALID_REQUEST_BODY` (the wrong `Content-Type`). A known address
+    with another method is `405`, and a server fault `500`, both without a
+    code. A missing or invalid token keeps the empty `401` with its
+    challenge.
+  - **signxline's own codes:** `INVALID_REQUEST_BODY`,
+    `VOIDED_REASON_REQUIRED`, `DUPLICATE_DOCUMENT_ID`,
+    `ENVELOPE_IS_INCOMPLETE`, `FOLDER_DOES_NOT_EXIST`,
+    `CUSTOM_FIELD_DOES_NOT_EXIST`, `UNSUPPORTED_FILE_TYPE`,
+    `REQUEST_TOO_LARGE` and `NOT_IMPLEMENTED_IN_THIS_RELEASE`. The matrix
+    says when each is sent.
+  - **Messages** are signxline's own. They hold no value of the request
+    except an ID, or the path of a field in the body.
+  - **Documents:** a listed document without content is
+    `NO_DOCUMENT_RECEIVED`. A multipart part that names no listed document
+    is `INVALID_REQUEST_PARAMETER`. A preparation that runs past
+    `api.send_budget_secs` is `UNABLE_TO_LOAD_DOCUMENT`, naming the first
+    document.
+  - **Errors of one item** are reported on that item, and the other items
+    are committed. This holds for the calls that take a list of recipients,
+    documents or custom fields of an existing envelope. The answer lists the items of
+    the request, not all items of the envelope. A repeated custom-field
+    name is `INVALID_REQUEST_PARAMETER` on that field.
+  - **The whole call fails** when the envelope is not visible or its status
+    does not allow the change, the body does not parse, a document's
+    content is not base64, a size limit is passed, the last recipient who
+    can act would go after the send (`ENVELOPE_IS_INCOMPLETE`), the body of a `POST` or
+    `PUT` holds a refused field (D-0005), on one recipient too, or the request names more than
+    1000 items.
+  - **A create is all or nothing:** any bad recipient, document or custom
+    field fails the call, and nothing is stored. So does an error in a call
+    on one item (`DELETE …/recipients/{recipientId}`,
+    `PUT …/documents/{documentId}`). An unknown recipient in the path is
+    `INVALID_RECIPIENT_ID`; in a list it is `UNKNOWN_ENVELOPE_RECIPIENT`.
+  - **An envelope holds at most 1000** recipients and 1000 custom fields,
+    and adding documents stops at 1000; one more is
+    `INVALID_REQUEST_PARAMETER`. A create has no limit on the number of
+    documents, only on their size. A custom field's name has at most 1000
+    bytes.
+  - **A `documentId` in the path** that is not a positive integer is
+    `INVALID_REQUEST_PARAMETER`.
+  - **A recipient who has acted** cannot be changed: the error on that item
+    is `ENVELOPE_INVALID_STATUS`, not the documented
+    `RECIPIENT_UPDATE_FAILED`. No operation of Plan 1.3 lets a recipient
+    act, so no client can meet this yet; Plan 1.5, which does, has to
+    settle it.
+- **Rationale:** Documented codes are used with their documented meaning.
+  An added code says what is wrong more exactly than a documented code
+  bent to another meaning would.
 
 ## D-0007: JWT header alg alias for RS256
 
@@ -416,6 +610,221 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Rationale:** A disabled user or a removed membership stops working at
   once instead of hours later, at the cost of one indexed read per
   request.
+
+## D-0130: Who may see an envelope
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** Several users share an account.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`,
+  read 2026-12-20: `ENVELOPE_DOES_NOT_EXIST` is also the answer to a caller
+  who has no rights to the envelope, for example one who is neither its
+  sender nor a recipient. The reference pages of the envelope operations,
+  read the same day, do not say which users of an account see an envelope,
+  or what an administrator sees.
+- **Decision:** An envelope is visible to its sender and to the account's
+  admins. For every other caller it does not exist: a read or a write by ID
+  is `ENVELOPE_DOES_NOT_EXIST`, and a list leaves the envelope out without
+  a trace, also in its count. A caller who names an account they do not
+  belong to gets `401` `USER_AUTHENTICATION_FAILED` before any envelope is
+  looked up. The filter is
+  part of the SQL query. A recipient has no access through the REST API.
+- **Rationale:** The narrowest reading of the documentation that still lets
+  an account manage its envelopes. Sharing can widen it later; narrowing it
+  later would break clients.
+
+## D-0131: The REST API needs the `signature` scope
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** An access token may lack `signature` (D-0124).
+- **Sources:** developers.docusign.com `/platform/auth/reference/scopes/`,
+  read 2026-12-20: most operations of the eSignature REST API need
+  `signature`. The page does not say which do not, or what the answer is.
+- **Decision:** Every operation under `/restapi` needs `signature`. A token
+  without it gets `401` `USER_AUTHENTICATION_FAILED`.
+- **Rationale:** One rule without exceptions fails closed. The answer is the
+  one a token for another account gets.
+
+## D-0132: The REST API answers only on REST hosts
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** One listener serves the OAuth and the REST addresses. D-0120
+  keeps OAuth on its hosts.
+- **Sources:** developers.docusign.com `/platform/auth/reference/user-info`,
+  read 2026-12-15 (D-0126): a client takes the REST host from `base_uri`.
+  The page is silent on other hosts.
+- **Decision:** `/restapi/*` answers only when the request's host is in
+  `hosts.rest`. On any other host every path and method gets `404` with an
+  empty body.
+- **Rationale:** The counterpart of D-0120. A client that follows
+  `base_uri` never notices.
+
+## D-0133: Recipients after the send, and routing
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** Design §6.1 lets a sender add and update recipients who have
+  not acted. It does not say what happens to the routing.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/enveloperecipients/create/`,
+  `…/update/`, `…/delete/` and `…/deletelist/`, read 2026-12-20. Recipients
+  may be added to an envelope in process. Recipients may be deleted from a
+  draft or a sent envelope, except those who have completed their actions.
+  A carbon copy takes no action and may have any place in the routing
+  order. A `PUT` with a recipient that is not in a draft adds it. For a
+  recipient added at or before the current order, the email goes out only
+  with `resend_envelope=true`. The pages do not say what happens to
+  recipients above an order that is lowered, or whether the last recipient
+  may go.
+- **Decision:**
+  - **After the send,** recipients who are `created` or `sent` may be
+    changed or removed; others may not. Removing them widens design §6.1.
+    The last recipient who can still act (a signer or a certified delivery
+    that has not completed) cannot be removed then:
+    `ENVELOPE_IS_INCOMPLETE`. On a draft anyone may be removed.
+  - **Routing:** the current order is the lowest one with a recipient who
+    can act and has not completed. All recipients of that order become
+    `sent` together. A carbon copy never holds an order open: it is `sent`
+    when its order is reached and `completed` with the envelope. A
+    recipient without a `routingOrder` has 1.
+  - **Adding at or below the current order** makes the recipient `sent` at
+    once, without `resend_envelope`. No email is sent before Plan 1.5,
+    which has to settle when it goes out.
+  - **Lowering the current order,** by an added or a changed recipient,
+    returns every `sent` recipient above it to `created` until routing
+    reaches them again. While a recipient who can act and is above the new
+    order has already opened the envelope (`delivered`), such an add or
+    change is refused with `ENVELOPE_INVALID_STATUS`, for a carbon copy
+    too, and for a change that keeps the recipient's order there.
+  - **A `PUT` never adds a recipient:** an unknown `recipientId` is
+    `UNKNOWN_ENVELOPE_RECIPIENT` on that item. This differs from the
+    documentation, which adds it on a draft.
+- **Rationale:** Nobody signs out of turn, and nobody who has opened the
+  envelope is sent back.
+
+## D-0134: Access codes are hashed and never returned
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** A sender may protect a recipient with an `accessCode`.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/enveloperecipients/create/`
+  and `…/update/`, read 2026-12-20: they describe `accessCode` as an input
+  of at most 50 characters and do not say whether a response returns it.
+- **Decision:** The code is stored as an argon2id hash. Where one is set, a
+  response says `"accessCode": "[omitted]"`. In a `PUT` that text keeps the
+  stored code, so a client may send back what it read; on a new recipient
+  it is `INVALID_REQUEST_PARAMETER`. An empty `accessCode` in a `PUT`
+  removes the stored code. The documented length is not checked. The code
+  is in no log, error or audit event.
+- **Rationale:** The code is a secret like a password: the server only needs
+  to check it.
+
+## D-0135: Custom fields: when they change, IDs and names
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** Custom fields are the sender's data and are not signed.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/envelopecustomfields/create/`
+  and `…/update/`, read 2026-12-20: they apply to drafts and to envelopes
+  in process, each field needs a unique name, and each failed field has an
+  `errorDetails`. A text value has at most 100 characters. The pages do not
+  say how a `fieldId` is chosen or how long a name may be.
+- **Decision:** Custom fields may change until the envelope is `completed`,
+  `declined` or `voided`, and not on a draft in the recycle bin (D-0004). A
+  caller's `fieldId` is a positive integer, as a `documentId` is; without
+  one the field gets the next number above the highest of the envelope and
+  the request. Names
+  are unique in the envelope across text and list fields, with at most 1000
+  bytes. The length of a value is not checked.
+- **Rationale:** As documented. The limit on names keeps them within what a
+  PostgreSQL index can hold.
+
+## D-0136: Four system folders, named by their type
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** Folders are needed for the recycle bin only.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/folders/folders/list/` and
+  `…/moveenvelopes/`, read 2026-12-20: folder types include `draft`,
+  `inbox`, `sentitems` and `recyclebin`, and `recyclebin` may stand in place
+  of a folder ID. The page's example shows system folders without a
+  `folderId`.
+- **Decision:** Every account has the folders `draft`, `inbox`, `sentitems`
+  and `recyclebin`, and no others. The `folderId`, `name` and `type` of each
+  are that word, read in any case. Another ID is `FOLDER_DOES_NOT_EXIST`. A
+  draft is in `draft` and a sent envelope in `sentitems`; `inbox` holds only
+  envelopes restored to it.
+- **Rationale:** A client that uses the documented `recyclebin` works, and
+  the other folders follow the same form.
+
+## D-0137: Audit events and their hash chain
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** Design §9.4 asks for an audit trail that cannot be changed
+  unnoticed.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/envelopes/listauditevents/`,
+  read 2026-12-20: an event is a list `eventFields` of names and values. The
+  page gives no list of names and is silent on order and retention.
+- **Decision:**
+  - **Fields:** `logTime`, `Source` (`API`, or `System` for the server
+    itself, which nothing writes yet), `UserName`,
+    `UserId`, `Action`, `Message`, `EnvelopeStatus`, `ClientIPAddress`, in
+    the order the events happened. `Message` is signxline's own text.
+  - **Every change by a caller** of an envelope, its recipients, documents
+    or custom fields, or its folder, adds an event in the transaction of
+    the change. Moving a sent envelope to the bin adds two, the void and
+    the move. The purge of a draft adds none. The
+    write is a compare-and-set on the envelope's version. The loser of two
+    concurrent writes is run once more on fresh data, then answers
+    `ENVELOPE_INVALID_STATUS`.
+  - **Chain:** each event holds the SHA-256 of the one before it and of its
+    own content. Every read checks the chain and answers `500` if it is
+    broken. Events cut off at the end are not noticed, because the
+    envelope does not store its last number or hash.
+  - **Append-only:** triggers on SQLite and PostgreSQL refuse to change or
+    delete an event. Design §9.4 asks to withhold the rights from the
+    PostgreSQL role instead, but signxline's role owns the table, and
+    withheld rights do not bind an owner. The triggers stop mistakes and
+    faulty code, not someone who holds that role: an owner can drop them.
+  - **Retention:** events outlive the purge of a draft, but no API call
+    reads them after it. They name recipients, documents and fields by ID
+    only and hold no void reason. They keep the acting user's name and
+    client address.
+- **Rationale:** The trail is evidence, so nothing of it is deleted, and it
+  therefore holds as little personal data as it can.
+
+## D-0138: Consumer disclosure
+
+- **Status:** Decided (Plan 1.3).
+- **Context:** A signer is shown the account's disclosure on electronic
+  records before signing. Plan 1.3 stores it; Plan 1.5 shows it.
+- **Sources:** developers.docusign.com
+  `/docs/esign-rest-api/reference/accounts/accountconsumerdisclosures/get/`,
+  `…/getdefault/` and `…/update/`, read 2026-12-20. Language codes look like
+  `en`, `en_GB` or `zh_CN`, and `browser` is accepted. Only an
+  administrator may write. The texts are HTML. `enableEsign` is true by
+  default. `mustAgreeToEsign` is calculated, not written. A written
+  `esignText` counts only when `custom` is true. The pages do not say what
+  a language without a disclosure answers, or whether a `PUT` replaces or
+  merges.
+- **Decision:**
+  - **Language code:** two letters, or two letters, `-` or `_`, and a
+    two-letter region, in any case. It is stored and answered as `zh-CN`.
+    Anything else, `browser` included, is `INVALID_REQUEST_PARAMETER`.
+  - **Fallback:** the language asked for, then the account's `en`, then
+    signxline's own English placeholder. `languageCode` names the language
+    of the text answered.
+  - **`PUT`** needs an admin and replaces the whole disclosure of that
+    language. An empty one therefore hides the placeholder. Fields
+    signxline does not support, `custom` among them, are dropped, and
+    `esignText` is always stored. The change leaves no audit event: the
+    audit trail belongs to envelopes, not to the account.
+  - **Flags:** `mustAgreeToEsign` and `enableEsign` are stored as written.
+    Where one is missing, the signing page of Plan 1.5 must treat it as
+    true.
+  - **Text is stored as given** and must be shown as text, never as markup.
+- **Rationale:** Markup that an account's admin typed would run in every
+  signer's browser. A missing flag must not let a signer skip the consent.
 
 ## D-0140: Coordinates confirmed, and the top of an anchor
 

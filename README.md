@@ -28,9 +28,15 @@ by plan:
   [implementation record](docs/superpowers/2026-12-16-plan-1.2-implementation-record.md).
   The server issues tokens with the authorization code grant (PKCE),
   refresh and the JWT bearer grant, answers `/oauth/userinfo`, signs users
-  in with a password and an optional TOTP code, and serves TLS. The REST
-  API (`/restapi/*`) is Plan 1.3, so the DocuSign SDKs can sign in but not
-  yet send envelopes.
+  in with a password and an optional TOTP code, and serves TLS.
+- Plan 1.3 (contract and envelopes) is built. The REST API
+  (`/restapi/v2.1`) creates, sends, voids and lists envelopes, with their
+  recipients, documents, custom fields, folders and audit events, and keeps
+  the account's consumer disclosure. The DocuSign SDKs for Node, Python and
+  Java sign in, create a draft, send it, read it and its contents, and move
+  it to the recycle bin and back ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md));
+  the C# SDK does so with a token from another client (D-0007). Nobody can sign yet: there is no signing page
+  and no email. [The matrix](docs/compat/matrix.md) lists what differs.
 - Plan 1.4a (the PDF engine library) is in progress, in
   [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
   yet.
@@ -98,6 +104,15 @@ key for the JWT grant.
   served: one client can still hold every connection with requests that
   never finish (nothing limits a request's time yet), so put a proxy with
   per-client limits in front of a listener exposed to the internet.
+- **REST API limits.** The `api` section sets the largest document
+  (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
+  100 MiB, at most 1 GiB), how long a deleted draft can be restored
+  (`draft_retention_days`, 30) and how long a send may spend preparing its
+  documents (`send_budget_secs`, 30). A request body is read into memory
+  whole and may be a third larger than `envelope_max_bytes`, as base64
+  needs, plus 1 MiB, so plan the memory for several at once. The worker purges deleted drafts and, once a day, removes stored
+  documents that no envelope uses, so a deployment without a process of
+  role `worker` or `all` keeps them.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

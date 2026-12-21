@@ -15,6 +15,10 @@ tested against. It is generated, never edited by hand.
   from. The file starts with the MIT copyright and licence notice of the
   source repository.
 
+What signxline does differently from the documentation of these operations
+is in [`docs/compat/matrix.md`](../docs/compat/matrix.md), and why in
+[`docs/compat/decisions.md`](../docs/compat/decisions.md).
+
 ## Source
 
 DocuSign's MIT-licensed
