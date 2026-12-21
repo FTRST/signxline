@@ -11,10 +11,17 @@
 //! what the refusal needs, followed) by the same operation with the right
 //! credentials, which succeeds: no refusal here is vacuous. No assertion
 //! message prints a body, a cookie, a code or a token.
+//!
+//! `every_api_operation_isolated` (Plan 1.3 Task 13; spec §1 "Done when" 3,
+//! §7.3) runs every row of `signxline_api::ROUTES` through the REST router
+//! merged with the OAuth router: each refusal (another account's path, a
+//! token without `signature`, an envelope of another account or of another
+//! sender, a non-admin writing the disclosure) changes nothing, and the same
+//! call with the right token succeeds.
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -33,6 +40,8 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use signxline::App;
 use signxline::server::oauth_state;
+use signxline_api::routes::ACCOUNT_PREFIX;
+use signxline_api::{ApiError, ApiState, Operation, ROUTES};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{
@@ -980,4 +989,670 @@ async fn ab_reaches_both() {
     }
     assert_eq!(userinfo_accounts(&e, &t.access).await, ids(&[e.a, e.b]));
     assert_eq!(whoami_accounts(&e, &t.access).await, ids(&[e.a, e.b]));
+}
+
+// ------------------------------------------------- every REST operation
+
+/// `GET /envelopes` with a date before every envelope of the suite.
+const LIST_ALL: &str = "/envelopes?from_date=2000-01-01";
+
+/// [`env`]'s accounts and keys, its people with their roles set, and two
+/// more members of A: `a2`, a sender who is not the sender of A's
+/// envelopes, and `admin_a`, an admin. a1 and b1 are senders, and the
+/// senders of A's and B's envelopes. Served as [`env`] serves the OAuth
+/// router, merged with the REST router (`signxline_api::router`) on the
+/// same fixed-clock OAuth state, as `server::router` merges them.
+struct ApiEnv {
+    e: Env,
+    a2: Person,
+    admin_a: Person,
+}
+
+/// An active user with a new password, a member of each of `members`
+/// (`true`: the default account) with its role.
+async fn add_person_as(
+    app: &App,
+    email: &'static str,
+    members: &[(AccountId, bool, Role)],
+) -> Person {
+    let password = random::token().expose().to_owned();
+    let user = User {
+        id: UserId::new(),
+        email: email.to_owned(),
+        name: "Test User".to_owned(),
+        password_hash: Some(hash_password(&Secret(password.clone())).unwrap()),
+        status: UserStatus::Active,
+        created_at: t0(),
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    for (account, is_default, role) in members {
+        tx.upsert_membership(&Membership {
+            user_id: user.id,
+            account_id: *account,
+            is_default: *is_default,
+            role: *role,
+        })
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    Person {
+        id: user.id,
+        email,
+        password,
+    }
+}
+
+/// The app's OAuth state as [`env`] makes it, the REST state on it, and
+/// the OAuth and REST routers merged, from one client address. Then the
+/// accounts, keys and people.
+async fn api_env() -> ApiEnv {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(t0()));
+    let mut state = oauth_state(&app);
+    assert!(
+        state.dev_http,
+        "the common config is dev mode over plain HTTP"
+    );
+    assert_eq!(state.hosts.oauth.first().map(String::as_str), Some(HOST));
+    assert!(
+        state.hosts.rest.iter().any(|h| h == HOST),
+        "the common config serves the REST routes on {HOST}"
+    );
+    state.token_keys = TokenKeys::new(app.store.clone(), app.keys.clone(), clock.clone());
+    state.clock = clock.clone();
+    assert!(
+        TokenKeys::ensure_first(&*app.store, &app.keys, &*clock)
+            .await
+            .unwrap()
+    );
+    let state = Arc::new(state);
+    let api = Arc::new(ApiState::new(
+        state.clone(),
+        app.store.clone(),
+        app.blobs.clone(),
+        app.config.api,
+    ));
+    let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
+    let http = signxline_oauth::router(state.clone())
+        .merge(signxline_api::router(api))
+        .layer(MockConnectInfo(peer));
+
+    let a = add_account(&app, "Account A").await;
+    let b = add_account(&app, "Account B").await;
+    let ka = add_client(&app, a, REDIRECT_A).await;
+    let kb = add_client(&app, b, REDIRECT_B).await;
+    let a1 = add_person_as(&app, "a1@example.test", &[(a, true, Role::Sender)]).await;
+    let a2 = add_person_as(&app, "a2@example.test", &[(a, true, Role::Sender)]).await;
+    let admin_a = add_person_as(&app, "admin-a@example.test", &[(a, true, Role::Admin)]).await;
+    let b1 = add_person_as(&app, "b1@example.test", &[(b, true, Role::Sender)]).await;
+    // Not used here; `Env` holds one.
+    let ab = add_person(&app, "ab@example.test", &[(a, true), (b, false)]).await;
+    ApiEnv {
+        e: Env {
+            _dir: dir,
+            _app: app,
+            state,
+            http,
+            a,
+            b,
+            ka,
+            kb,
+            a1,
+            b1,
+            ab,
+        },
+        a2,
+        admin_a,
+    }
+}
+
+/// The access tokens of the suite, each from a JWT grant through the key of
+/// the person's account, after the person's consent.
+struct ApiTokens {
+    a1: String,
+    a2: String,
+    admin_a: String,
+    b1: String,
+    /// a1's, for `impersonation` alone: no `signature`.
+    no_signature: String,
+}
+
+/// `who`'s JWT grant through `c` for `scope`.
+async fn grant(e: &Env, c: &Client, who: UserId, scope: &str, what: &str) -> Tokens {
+    let mut asserted = claims(c.id, who);
+    asserted["scope"] = json!(scope);
+    let res = jwt(e, &sign(None, &asserted, &c.pair)).await;
+    tokens(e, &res, c, who, what).await
+}
+
+async fn api_tokens(x: &ApiEnv) -> ApiTokens {
+    let e = &x.e;
+    for who in [e.a1.id, x.a2.id, x.admin_a.id] {
+        consent(e, who, e.ka.id).await;
+    }
+    consent(e, e.b1.id, e.kb.id).await;
+    let both = "signature impersonation";
+    let no_signature = grant(
+        e,
+        &e.ka,
+        e.a1.id,
+        "impersonation",
+        "a1, impersonation alone",
+    )
+    .await;
+    assert_eq!(
+        no_signature.claims.scope, "impersonation",
+        "the token without signature"
+    );
+    ApiTokens {
+        a1: grant(e, &e.ka, e.a1.id, both, "a1").await.access,
+        a2: grant(e, &e.ka, x.a2.id, both, "a2").await.access,
+        admin_a: grant(e, &e.ka, x.admin_a.id, both, "admin_a").await.access,
+        b1: grant(e, &e.kb, e.b1.id, both, "b1").await.access,
+        no_signature: no_signature.access,
+    }
+}
+
+/// `len` bytes that start with the PDF header, as the API tests' `pdf`.
+fn pdf(len: usize) -> Vec<u8> {
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    bytes.resize(len, b'x');
+    bytes
+}
+
+/// A document of a definition, `doc{id}.pdf`, with its content inline.
+fn inline_doc(id: u32, bytes: &[u8]) -> Value {
+    json!({
+        "documentId": id.to_string(),
+        "name": format!("doc{id}.pdf"),
+        "documentBase64": STANDARD.encode(bytes),
+    })
+}
+
+/// A recipient of a definition, in routing order `order`.
+fn person(id: u32, order: u32) -> Value {
+    json!({
+        "recipientId": id.to_string(),
+        "name": format!("Person {id}"),
+        "email": format!("person{id}@example.test"),
+        "routingOrder": order.to_string(),
+    })
+}
+
+/// A draft with the document 1, the signer 1 and the text custom field 5,
+/// so that every child ID the paths name exists.
+fn draft_definition() -> Value {
+    json!({
+        "status": "created",
+        "emailSubject": "Isolation",
+        "documents": [inline_doc(1, &pdf(100))],
+        "recipients": {"signers": [person(1, 1)]},
+        "customFields": {
+            "textCustomFields": [{"fieldId": "5", "name": "A", "value": "a"}],
+        },
+    })
+}
+
+/// `ACCOUNT_PREFIX` with `account` in it, then `rest`.
+fn rest_path(account: AccountId, rest: &str) -> String {
+    let prefix = ACCOUNT_PREFIX.replace("{accountId}", &account.to_string());
+    format!("{prefix}{rest}")
+}
+
+/// A request to `uri` on the REST host with the bearer `token`, and `body`
+/// as `(content type, bytes)` when given.
+fn rest_req(
+    method: Method,
+    uri: &str,
+    token: &str,
+    body: Option<(&str, Vec<u8>)>,
+) -> Request<Body> {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, HOST)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    match body {
+        Some((content_type, bytes)) => req
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(bytes)),
+        None => req.body(Body::empty()),
+    }
+    .unwrap()
+}
+
+/// A new draft of [`draft_definition`] in `account`, created by the owner of
+/// `token`: its ID.
+async fn create_draft(e: &Env, account: AccountId, token: &str) -> String {
+    let body = serde_json::to_vec(&draft_definition()).unwrap();
+    let uri = rest_path(account, "/envelopes");
+    let req = rest_req(Method::POST, &uri, token, Some(("application/json", body)));
+    let res = send(e, req).await;
+    assert_eq!(res.status, StatusCode::CREATED, "a draft in {account}");
+    let v: Value = serde_json::from_str(&res.body).expect("the summary is JSON");
+    v["envelopeId"]
+        .as_str()
+        .expect("the summary has an envelopeId")
+        .to_owned()
+}
+
+/// `GET rest` on `account`'s path with `token`, which must answer `200`: the
+/// body.
+async fn read_ok(e: &Env, account: AccountId, rest: &str, token: &str) -> String {
+    let res = send(e, bearer_get(&rest_path(account, rest), token)).await;
+    assert_eq!(res.status, StatusCode::OK, "GET {rest}");
+    res.body
+}
+
+/// The REST error `error`: its status and its `errorCode`, as `error.rs`
+/// answers it.
+fn assert_api_error(res: &Res, error: &ApiError, what: &str) {
+    assert_eq!(res.status, error.status(), "{what}");
+    let v: Value = serde_json::from_str(&res.body).unwrap_or_else(|_| panic!("{what}: not JSON"));
+    assert_eq!(v["errorCode"].as_str(), Some(error.code()), "{what}");
+}
+
+fn assert_success(res: &Res, what: &str) {
+    assert!(res.status.is_success(), "{what}: {}", res.status);
+}
+
+/// What an operation is refused for and succeeds with, beyond the two
+/// refusals every operation has (another account's path, a token without
+/// `signature`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// An account-level read: every member of the account succeeds.
+    AccountRead,
+    /// The disclosure write: an admin only, others get
+    /// `USER_LACKS_PERMISSIONS`.
+    DisclosureWrite,
+    /// The create: no envelope in the path or the body.
+    Create,
+    /// An operation on the one envelope its path names: another account's,
+    /// or another sender's for a non-admin, does not exist.
+    Envelope,
+    /// A list that answers `200` and leaves out an envelope the caller may
+    /// not see, named in its query, its body or its folder.
+    Filtered,
+    /// The move, which names its envelopes in its body: one the caller may
+    /// not see does not exist, and nothing moves.
+    Move,
+}
+
+/// What an operation's request carries beyond its path.
+enum Payload {
+    Empty,
+    /// JSON, made from the ID of the envelope the call is about.
+    Json(fn(&str) -> Value),
+    /// A PDF, as `application/pdf`, as the API tests' `put_binary` sends it.
+    Pdf,
+}
+
+/// How the suite calls one operation.
+struct Case {
+    method: Method,
+    /// The path under `ACCOUNT_PREFIX`, as the operation's row of `ROUTES`
+    /// has it.
+    template: &'static str,
+    /// What `{folderId}` is.
+    folder: &'static str,
+    /// The query after the path.
+    query: &'static str,
+    payload: Payload,
+    kind: Kind,
+}
+
+impl Case {
+    fn new(method: Method, template: &'static str, kind: Kind) -> Case {
+        Case {
+            method,
+            template,
+            folder: "",
+            query: "",
+            payload: Payload::Empty,
+            kind,
+        }
+    }
+
+    fn body(self, make: fn(&str) -> Value) -> Case {
+        Case {
+            payload: Payload::Json(make),
+            ..self
+        }
+    }
+
+    fn pdf(self) -> Case {
+        Case {
+            payload: Payload::Pdf,
+            ..self
+        }
+    }
+
+    fn query(self, query: &'static str) -> Case {
+        Case { query, ..self }
+    }
+
+    fn folder(self, folder: &'static str) -> Case {
+        Case { folder, ..self }
+    }
+}
+
+/// The case of each operation. No `_` arm: an operation without a case does
+/// not compile.
+fn case(op: Operation) -> Case {
+    use Kind::{AccountRead, Create, DisclosureWrite, Envelope, Filtered, Move};
+    match op {
+        Operation::AccountsGetAccount => Case::new(Method::GET, "", AccountRead),
+        Operation::ConsumerDisclosureGetConsumerDisclosure => {
+            Case::new(Method::GET, "/consumer_disclosure", AccountRead)
+        }
+        Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => {
+            Case::new(Method::GET, "/consumer_disclosure/{langCode}", AccountRead)
+        }
+        Operation::ConsumerDisclosurePutConsumerDisclosure => Case::new(
+            Method::PUT,
+            "/consumer_disclosure/{langCode}",
+            DisclosureWrite,
+        )
+        .body(|_: &str| json!({"companyName": "Isolation Co"})),
+        Operation::EnvelopesGetEnvelopes => {
+            Case::new(Method::GET, "/envelopes", Filtered).query("?from_date=2000-01-01")
+        }
+        Operation::EnvelopesPostEnvelopes => {
+            Case::new(Method::POST, "/envelopes", Create).body(|_: &str| draft_definition())
+        }
+        Operation::EnvelopesPutStatus => Case::new(Method::PUT, "/envelopes/status", Filtered)
+            .query("?envelope_ids=request_body")
+            .body(|id: &str| json!({"envelopeIds": [id]})),
+        Operation::EnvelopesGetEnvelope => {
+            Case::new(Method::GET, "/envelopes/{envelopeId}", Envelope)
+        }
+        Operation::EnvelopesPutEnvelope => {
+            Case::new(Method::PUT, "/envelopes/{envelopeId}", Envelope)
+                .body(|_: &str| json!({"emailSubject": "Changed"}))
+        }
+        Operation::AuditEventsGetAuditEvents => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/audit_events",
+            Envelope,
+        ),
+        Operation::CustomFieldsDeleteCustomFields => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/custom_fields",
+            Envelope,
+        )
+        .body(|_: &str| json!({"textCustomFields": [{"fieldId": "5"}]})),
+        Operation::CustomFieldsGetCustomFields => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/custom_fields",
+            Envelope,
+        ),
+        Operation::CustomFieldsPostCustomFields => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/custom_fields",
+            Envelope,
+        )
+        .body(|_: &str| json!({"textCustomFields": [{"name": "B"}]})),
+        Operation::CustomFieldsPutCustomFields => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/custom_fields",
+            Envelope,
+        )
+        .body(|_: &str| json!({"textCustomFields": [{"fieldId": "5", "value": "new"}]})),
+        Operation::DocumentsDeleteDocuments => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/documents",
+            Envelope,
+        )
+        .body(|_: &str| json!({"documents": [{"documentId": "1"}]})),
+        Operation::DocumentsGetDocuments => {
+            Case::new(Method::GET, "/envelopes/{envelopeId}/documents", Envelope)
+        }
+        Operation::DocumentsPutDocuments => {
+            Case::new(Method::PUT, "/envelopes/{envelopeId}/documents", Envelope)
+                .body(|_: &str| json!({"documents": [inline_doc(2, &pdf(20))]}))
+        }
+        Operation::DocumentsGetDocument => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}",
+            Envelope,
+        ),
+        Operation::DocumentsPutDocument => Case::new(
+            Method::PUT,
+            "/envelopes/{envelopeId}/documents/{documentId}",
+            Envelope,
+        )
+        .pdf(),
+        Operation::RecipientsDeleteRecipients => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/recipients",
+            Envelope,
+        )
+        .body(|_: &str| json!({"signers": [{"recipientId": "1"}]})),
+        Operation::RecipientsGetRecipients => {
+            Case::new(Method::GET, "/envelopes/{envelopeId}/recipients", Envelope)
+        }
+        Operation::RecipientsPostRecipients => {
+            Case::new(Method::POST, "/envelopes/{envelopeId}/recipients", Envelope)
+                .body(|_: &str| json!({"signers": [person(2, 1)]}))
+        }
+        Operation::RecipientsPutRecipients => {
+            Case::new(Method::PUT, "/envelopes/{envelopeId}/recipients", Envelope)
+                .body(|_: &str| json!({"signers": [{"recipientId": "1", "name": "New"}]}))
+        }
+        Operation::RecipientsDeleteRecipient => Case::new(
+            Method::DELETE,
+            "/envelopes/{envelopeId}/recipients/{recipientId}",
+            Envelope,
+        ),
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/recipients/{recipientId}/consumer_disclosure",
+            Envelope,
+        ),
+        Operation::ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode => {
+            Case::new(
+                Method::GET,
+                "/envelopes/{envelopeId}/recipients/{recipientId}/consumer_disclosure/{langCode}",
+                Envelope,
+            )
+        }
+        Operation::FoldersGetFolders => Case::new(Method::GET, "/folders", AccountRead),
+        Operation::FoldersGetFolderItems => {
+            Case::new(Method::GET, "/folders/{folderId}", Filtered).folder("draft")
+        }
+        Operation::FoldersPutFolderById => Case::new(Method::PUT, "/folders/{folderId}", Move)
+            .folder("recyclebin")
+            .body(|id: &str| json!({"envelopeIds": [id]})),
+    }
+}
+
+/// `c`'s path about the envelope `envelope`: document 1, recipient 1,
+/// language `en` and `c`'s folder, then `c`'s query.
+fn fill(c: &Case, envelope: &str) -> String {
+    let path = c
+        .template
+        .replace("{envelopeId}", envelope)
+        .replace("{documentId}", "1")
+        .replace("{recipientId}", "1")
+        .replace("{langCode}", "en")
+        .replace("{folderId}", c.folder);
+    format!("{path}{}", c.query)
+}
+
+/// `c`'s request on `account`'s path, about the envelope `envelope`, with
+/// the bearer `token`.
+async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str) -> Res {
+    let uri = rest_path(account, &fill(c, envelope));
+    let body = match &c.payload {
+        Payload::Empty => None,
+        Payload::Json(make) => Some((
+            "application/json",
+            serde_json::to_vec(&make(envelope)).unwrap(),
+        )),
+        Payload::Pdf => Some(("application/pdf", pdf(20))),
+    };
+    send(e, rest_req(c.method.clone(), &uri, token, body)).await
+}
+
+/// What a refusal must leave as it was, each with its name: the two
+/// envelopes and their audit events as their senders read them, the
+/// envelopes each account lists, and each account's disclosure.
+async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "ea's audit events",
+            read_ok(e, e.a, &format!("/envelopes/{ea}/audit_events"), &t.a1).await,
+        ),
+        (
+            "eb's audit events",
+            read_ok(e, e.b, &format!("/envelopes/{eb}/audit_events"), &t.b1).await,
+        ),
+        (
+            "ea",
+            read_ok(e, e.a, &format!("/envelopes/{ea}"), &t.a1).await,
+        ),
+        (
+            "eb",
+            read_ok(e, e.b, &format!("/envelopes/{eb}"), &t.b1).await,
+        ),
+        ("A's envelopes", read_ok(e, e.a, LIST_ALL, &t.admin_a).await),
+        ("B's envelopes", read_ok(e, e.b, LIST_ALL, &t.b1).await),
+        (
+            "A's disclosure",
+            read_ok(e, e.a, "/consumer_disclosure/en", &t.a1).await,
+        ),
+        (
+            "B's disclosure",
+            read_ok(e, e.b, "/consumer_disclosure/en", &t.b1).await,
+        ),
+    ]
+}
+
+/// One operation: a fresh draft `ea` in A by a1 and `eb` in B by b1; the
+/// refusals, which change nothing; then the same calls with the right
+/// tokens, which succeed. A success that spends what a refusal needs (a
+/// delete, a move) comes after every refusal.
+async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
+    let e = &x.e;
+    let name = op.operation_id();
+    let ea = create_draft(e, e.a, &t.a1).await;
+    let eb = create_draft(e, e.b, &t.b1).await;
+    let before = snapshot(e, t, &ea, &eb).await;
+
+    // Refusals. Another account's path, with that account's envelope.
+    for (token, who) in [(&t.a1, "a1"), (&t.admin_a, "admin_a")] {
+        let res = call(e, c, e.b, &eb, token).await;
+        let what = format!("{name}: {who} on B's path");
+        assert_api_error(&res, &ApiError::UserAuthenticationFailed, &what);
+    }
+    // A token without `signature`, as `token_without_signature_is_401`.
+    let res = call(e, c, e.a, &ea, &t.no_signature).await;
+    let what = format!("{name}: a token without signature on A's path");
+    assert_api_error(&res, &ApiError::UserAuthenticationFailed, &what);
+    assert!(
+        res.headers.get(header::WWW_AUTHENTICATE).is_none(),
+        "{what}: a challenge"
+    );
+    // The caller's own path with an envelope it may not see.
+    // An admin of A sees every envelope of A, and still none of B's.
+    let hidden = [
+        (&t.a1, &eb, "a1 on eb"),
+        (&t.admin_a, &eb, "admin_a on eb"),
+        (&t.a2, &ea, "a2 on ea"),
+    ];
+    match c.kind {
+        Kind::Envelope | Kind::Move => {
+            for (token, envelope, who) in hidden {
+                let res = call(e, c, e.a, envelope, token).await;
+                let what = format!("{name}: {who}");
+                assert_api_error(&res, &ApiError::EnvelopeDoesNotExist, &what);
+            }
+            if c.kind == Kind::Move {
+                // Each still in its folder, as its sender reads it.
+                for (account, envelope, token, which) in
+                    [(e.a, &ea, &t.a1, "ea"), (e.b, &eb, &t.b1, "eb")]
+                {
+                    let draft = read_ok(e, account, "/folders/draft", token).await;
+                    assert!(
+                        draft.contains(envelope.as_str()),
+                        "{name}: {which} left its folder"
+                    );
+                }
+            }
+        }
+        Kind::Filtered => {
+            for (token, envelope, who) in hidden {
+                let res = call(e, c, e.a, envelope, token).await;
+                let what = format!("{name}: {who}");
+                assert_eq!(res.status, StatusCode::OK, "{what}");
+                assert!(
+                    !res.body.contains(envelope.as_str()),
+                    "{what}: the envelope is in the answer"
+                );
+            }
+        }
+        Kind::DisclosureWrite => {
+            let res = call(e, c, e.a, &ea, &t.a2).await;
+            let what = format!("{name}: a2, not an admin");
+            assert_api_error(&res, &ApiError::UserLacksPermissions, &what);
+        }
+        Kind::AccountRead | Kind::Create => {}
+    }
+    let after = snapshot(e, t, &ea, &eb).await;
+    for ((what, was), (_, now)) in before.iter().zip(&after) {
+        assert!(was == now, "{name}: the refusals changed {what}");
+    }
+
+    // The same calls with the right tokens.
+    match c.kind {
+        Kind::Envelope | Kind::Filtered | Kind::Move => {
+            for (account, envelope, token, who) in
+                [(e.a, &ea, &t.a1, "a1 on ea"), (e.b, &eb, &t.b1, "b1 on eb")]
+            {
+                let res = call(e, c, account, envelope, token).await;
+                let what = format!("{name}: {who}");
+                assert_success(&res, &what);
+                if c.kind != Kind::Envelope {
+                    assert!(
+                        res.body.contains(envelope.as_str()),
+                        "{what}: the envelope is not in the answer"
+                    );
+                }
+            }
+        }
+        Kind::AccountRead => {
+            for (token, who) in [(&t.a1, "a1"), (&t.a2, "a2"), (&t.admin_a, "admin_a")] {
+                let res = call(e, c, e.a, &ea, token).await;
+                assert_success(&res, &format!("{name}: {who}"));
+            }
+        }
+        Kind::DisclosureWrite => {
+            let res = call(e, c, e.a, &ea, &t.admin_a).await;
+            assert_success(&res, &format!("{name}: admin_a"));
+        }
+        Kind::Create => {
+            let res = call(e, c, e.a, &ea, &t.a1).await;
+            assert_success(&res, &format!("{name}: a1 on A"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_api_operation_isolated() {
+    let x = api_env().await;
+    let t = api_tokens(&x).await;
+    let mut seen = HashSet::new();
+    for (method, template, op) in ROUTES {
+        let name = op.operation_id();
+        let c = case(*op);
+        assert_eq!(c.method, *method, "{name}: the case's method");
+        assert_eq!(c.template, *template, "{name}: the case's path");
+        assert!(seen.insert(*op), "{name}: a second row");
+        check_operation(&x, &t, *op, &c).await;
+    }
+    assert_eq!(seen.len(), ROUTES.len(), "the operations covered");
 }
