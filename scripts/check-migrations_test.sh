@@ -144,6 +144,11 @@ echo "-- not a folder" > "$mig"
 git add -A && git commit -qm folder-file
 expect folder-file main 1 "$mig must be a real directory on folder-file, but it is a file (100644)" "was deleted"
 run_case top-level-file main 1 "$mig/0003_u.sql is outside the driver folders" "" -- "$mig/0003_u.sql"
+# A name with "," "::" or "%" cannot change the annotation: escaped in the
+# file property (%2C %3A %25), and in the message only "%".
+run_case comma-name main 1 "=::error file=$mig/a%2Cb.sql::$mig/a,b.sql is outside the driver folders; a migration goes in $mig/sqlite/ and $mig/postgres/, and nothing else goes under $mig/" "file=$mig/a," -- "$mig/a,b.sql"
+run_case colons-name main 1 "=::error file=$mig/a%3A%3Ab.sql::$mig/a::b.sql is outside the driver folders; a migration goes in $mig/sqlite/ and $mig/postgres/, and nothing else goes under $mig/" "file=$mig/a:" -- "$mig/a::b.sql"
+run_case percent-name main 1 "=::error file=$mig/50%25.sql::$mig/50%25.sql is outside the driver folders; a migration goes in $mig/sqlite/ and $mig/postgres/, and nothing else goes under $mig/" "50%.sql" -- "$mig/50%.sql"
 # A name git quotes is reported as such, not as outside the driver folders.
 run_case quoted-name main 1 "holds a character outside" "is outside the driver folders" -- "$mig/sqlite/0003_é.sql" "$mig/postgres/0003_e.sql"
 run_case renamed main 1 "sqlite/0002_jobs.sql was deleted" "" -- "$mig/sqlite/0002_jobs.sql>$mig/sqlite/0002_queue.sql"

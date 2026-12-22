@@ -65,12 +65,29 @@ git_lines() {
 
 bad=0
 added=0
+# escape <text> <in a property: 1 or 0>: sets $escaped to <text> as GitHub's
+# workflow commands ask, so that a name cannot cut the message short or point
+# the annotation at another file: % CR LF always, and : , in a property too.
+escape() {
+	escaped=${1//'%'/%25}
+	escaped=${escaped//$'\r'/%0D}
+	escaped=${escaped//$'\n'/%0A}
+	if [ "$2" = 1 ]; then
+		escaped=${escaped//:/%3A}
+		escaped=${escaped//,/%2C}
+	fi
+}
+
 err() {
 	# err <file or empty> <message>
+	local msg
+	escape "$2" 0
+	msg=$escaped
 	if [ -n "$1" ]; then
-		printf '::error file=%s::%s\n' "$1" "$2"
+		escape "$1" 1
+		printf '::error file=%s::%s\n' "$escaped" "$msg"
 	else
-		printf '::error::%s\n' "$2"
+		printf '::error::%s\n' "$msg"
 	fi
 	bad=$((bad + 1))
 }
