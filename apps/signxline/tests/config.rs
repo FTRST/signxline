@@ -38,6 +38,8 @@ fn defaults_without_a_file() {
         assert!(matches!(cfg.server.mode, signxline::config::Mode::Prod));
         assert_eq!(cfg.server.max_connections, 512);
         assert_eq!(cfg.server.idle_timeout_secs, 60);
+        assert_eq!(cfg.server.request_body_timeout_secs, 60);
+        assert_eq!(cfg.server.request_timeout_secs, 1800);
         Ok(())
     });
 }
@@ -288,12 +290,31 @@ fn serve_refuses_zero_connection_limits() {
         let err = refused(&c);
         assert!(err.contains("server.idle_timeout_secs"), "{err}");
         assert!(!err.contains("server.max_connections"), "{err}");
+
+        for setting in [
+            "server.request_body_timeout_secs",
+            "server.request_timeout_secs",
+        ] {
+            let mut c = serving();
+            if with_tls {
+                c.server.tls = tls();
+            }
+            match setting {
+                "server.request_body_timeout_secs" => c.server.request_body_timeout_secs = 0,
+                _ => c.server.request_timeout_secs = 0,
+            }
+            let err = refused(&c);
+            assert!(err.contains(setting), "{err}");
+            assert!(err.contains("is 0"), "{err}");
+        }
     }
 
     // 1 is enough for each.
     let mut c = serving();
     c.server.max_connections = 1;
     c.server.idle_timeout_secs = 1;
+    c.server.request_body_timeout_secs = 1;
+    c.server.request_timeout_secs = 1;
     check_serve_config(&c).unwrap();
 }
 
@@ -302,11 +323,14 @@ fn connection_limits_load() {
     Jail::expect_with(|jail| {
         jail.create_file(
             "c.yaml",
-            "server:\n  max_connections: 64\n  idle_timeout_secs: 15\n",
+            "server:\n  max_connections: 64\n  idle_timeout_secs: 15\n  \
+             request_body_timeout_secs: 20\n  request_timeout_secs: 600\n",
         )?;
         let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
         assert_eq!(cfg.server.max_connections, 64);
         assert_eq!(cfg.server.idle_timeout_secs, 15);
+        assert_eq!(cfg.server.request_body_timeout_secs, 20);
+        assert_eq!(cfg.server.request_timeout_secs, 600);
         Ok(())
     });
 }

@@ -100,10 +100,23 @@ key for the JWT grant.
   served at once; further clients wait until one ends, so keep it below the
   process's open-file limit (`ulimit -n`). `server.idle_timeout_secs`
   (default 60) closes a TLS connection that has had no request in flight
-  for that long. These bound the process's open files, not who gets
-  served: one client can still hold every connection with requests that
-  never finish (nothing limits a request's time yet), so put a proxy with
-  per-client limits in front of a listener exposed to the internet.
+  for that long. `server.request_body_timeout_secs` (default 60) answers
+  `408 Request Timeout` to a request whose body stops arriving for that
+  long; a body that keeps arriving, however slowly, is not cut off, nor on
+  HTTP/2 one that waits while another on the same connection arrives.
+  `server.request_timeout_secs` (default 1800) drops the connection of a
+  request still in flight after that long, until its response is sent in
+  full: a slow body, a hung handler or a client that stops reading the
+  response. On HTTP/2 the other requests on that connection end with it.
+  The default fits the largest request of the default `api` limits (about
+  141 MB) at about 0.63 Mbit/s: when you raise `api.envelope_max_bytes`,
+  raise it to the largest request divided by the slowest upload rate you
+  want to serve. HTTP/1 request heads have 10 s; HTTP/2 heads are limited
+  to 16 KiB, with 200 streams per connection. These limits apply to the
+  TLS listener only and are for all clients together: one client can
+  still hold connections for up to `server.request_timeout_secs`, so put
+  a proxy with per-client limits in front of a listener exposed to the
+  internet.
 - **REST API limits.** The `api` section sets the largest document
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored

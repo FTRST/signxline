@@ -13,7 +13,8 @@
 //! - unused: it must be the client's, `redirect_uri` must equal the stored
 //!   one exactly, PKCE must hold (a challenge needs its S256 verifier; a
 //!   verifier for a code without a challenge is a downgrade; a public client
-//!   needs a challenge), its user must be active and the key still there.
+//!   needs a challenge), its user must be active, the key still there, and
+//!   every scope of the code still allowed on the key (`scopes_allowed`).
 //!   Any failure commits, so that the code stays used (it was presented once
 //!   and is burnt), then `invalid_grant`.
 //!

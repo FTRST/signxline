@@ -14,7 +14,8 @@
 //!   then `invalid_grant`); a `scope` must name only scopes of the token
 //!   (else rolled back, so that the token stays live, then
 //!   `invalid_scope`: a client's mistake in a parameter does not end its
-//!   grant); its user must be active and the key still there (else
+//!   grant); its user must be active, the key still there, and every scope
+//!   of the token still allowed on the key (`scopes_allowed`) (else
 //!   committed, `invalid_grant`).
 //!
 //! Then the next token of the family is stored with the token's own scopes
