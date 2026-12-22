@@ -543,7 +543,9 @@ where
                     .await
                     .map_err(store_error)?;
             }
-            effect => events.push((effect, status)),
+            // Task 5 of Plan 1.7 enqueues these.
+            Effect::Connect { .. } => {}
+            effect @ Effect::Audit { .. } => events.push((effect, status)),
         }
     }
     let last = tx
@@ -713,6 +715,13 @@ pub(crate) fn audit_rows(
                 return Err(ApiError::internal(
                     "write",
                     &"a purge cannot be scheduled here",
+                ));
+            }
+            // Dropped here, a receiver would never hear of it.
+            Effect::Connect { .. } => {
+                return Err(ApiError::internal(
+                    "write",
+                    &"a Connect event cannot be delivered here",
                 ));
             }
         };

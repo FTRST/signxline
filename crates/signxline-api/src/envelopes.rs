@@ -56,8 +56,8 @@ use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, RawPathParams, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use signxline_core::envelope::{
-    Action, EnvelopeState, EnvelopeStatus, Folder, RecipientState, Transition, TransitionError,
-    apply,
+    Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, Transition,
+    TransitionError, apply,
 };
 use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
@@ -506,7 +506,13 @@ fn audit_events(
     );
     let mut events = vec![(audit_effect(CREATE_ACTION, create), new.draft.status)];
     if let Some(sent) = &new.sent {
-        events.extend(sent.effects.iter().map(|e| (e.clone(), sent.state.status)));
+        // Task 5 of Plan 1.7 enqueues the Connect effects.
+        events.extend(
+            sent.effects
+                .iter()
+                .filter(|e| !matches!(e, Effect::Connect { .. }))
+                .map(|e| (e.clone(), sent.state.status)),
+        );
     }
     audit_rows(target, None, events)
 }

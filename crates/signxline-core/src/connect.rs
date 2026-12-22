@@ -1,0 +1,140 @@
+//! Connect (webhook) events and which of them a transition causes (Plan 1.7
+//! spec §7.1, D-0170).
+
+use std::collections::BTreeMap;
+
+use crate::envelope::{Action, EnvelopeState, RecipientState};
+
+/// An event a receiver can be told of (design §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectEvent {
+    EnvelopeSent,
+    EnvelopeDelivered,
+    EnvelopeCompleted,
+    EnvelopeDeclined,
+    EnvelopeVoided,
+    RecipientSent,
+    RecipientDelivered,
+    RecipientCompleted,
+    RecipientDeclined,
+    RecipientAuthenticationFailed,
+}
+
+impl ConnectEvent {
+    pub const ALL: [ConnectEvent; 10] = [
+        Self::EnvelopeSent,
+        Self::EnvelopeDelivered,
+        Self::EnvelopeCompleted,
+        Self::EnvelopeDeclined,
+        Self::EnvelopeVoided,
+        Self::RecipientSent,
+        Self::RecipientDelivered,
+        Self::RecipientCompleted,
+        Self::RecipientDeclined,
+        Self::RecipientAuthenticationFailed,
+    ];
+
+    /// The event's documented name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvelopeSent => "envelope-sent",
+            Self::EnvelopeDelivered => "envelope-delivered",
+            Self::EnvelopeCompleted => "envelope-completed",
+            Self::EnvelopeDeclined => "envelope-declined",
+            Self::EnvelopeVoided => "envelope-voided",
+            Self::RecipientSent => "recipient-sent",
+            Self::RecipientDelivered => "recipient-delivered",
+            Self::RecipientCompleted => "recipient-completed",
+            Self::RecipientDeclined => "recipient-declined",
+            Self::RecipientAuthenticationFailed => "recipient-authenticationfailed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|event| event.as_str() == s)
+    }
+}
+
+/// The events of a transition from `before` to `after`, each with its
+/// recipient, in the order receivers get them: what the acting recipient
+/// did, the envelope's `sent` or `delivered`, the recipients activated, the
+/// other recipients completed, then how the envelope ended.
+///
+/// They are read off the status times that became set, not reported by each
+/// branch of the state machine, so no path through it can leave one out.
+pub(crate) fn events(
+    before: &EnvelopeState,
+    after: &EnvelopeState,
+    action: &Action,
+) -> Vec<(ConnectEvent, Option<u32>)> {
+    use ConnectEvent::*;
+
+    let actor = match action {
+        // Changes no status, so there is nothing to read it off.
+        Action::AuthenticationFailed { recipient_id } => {
+            return vec![(RecipientAuthenticationFailed, Some(*recipient_id))];
+        }
+        Action::Delivered { recipient_id }
+        | Action::Completed { recipient_id }
+        | Action::Declined { recipient_id } => Some(*recipient_id),
+        _ => None,
+    };
+
+    let old: BTreeMap<u32, &RecipientState> = before
+        .recipients
+        .iter()
+        .map(|r| (r.recipient_id, r))
+        .collect();
+    let mut recipients: Vec<&RecipientState> = after.recipients.iter().collect();
+    recipients.sort_by_key(|r| (r.routing_order, r.recipient_id));
+
+    let mut out = Vec::new();
+    for r in recipients.iter().filter(|r| Some(r.recipient_id) == actor) {
+        let was = old.get(&r.recipient_id).map(|r| r.status_times);
+        let was = was.unwrap_or_default();
+        let id = Some(r.recipient_id);
+        if was.delivered.is_none() && r.status_times.delivered.is_some() {
+            out.push((RecipientDelivered, id));
+        }
+        if was.completed.is_none() && r.status_times.completed.is_some() {
+            out.push((RecipientCompleted, id));
+        }
+        if was.declined.is_none() && r.status_times.declined.is_some() {
+            out.push((RecipientDeclined, id));
+        }
+    }
+
+    let (was, is) = (&before.status_times, &after.status_times);
+    if was.sent.is_none() && is.sent.is_some() {
+        out.push((EnvelopeSent, None));
+    }
+    if was.delivered.is_none() && is.delivered.is_some() {
+        out.push((EnvelopeDelivered, None));
+    }
+
+    for r in &recipients {
+        let was = old.get(&r.recipient_id).and_then(|r| r.status_times.sent);
+        if was.is_none() && r.status_times.sent.is_some() {
+            out.push((RecipientSent, Some(r.recipient_id)));
+        }
+    }
+    for r in recipients.iter().filter(|r| Some(r.recipient_id) != actor) {
+        let was = old
+            .get(&r.recipient_id)
+            .and_then(|r| r.status_times.completed);
+        if was.is_none() && r.status_times.completed.is_some() {
+            out.push((RecipientCompleted, Some(r.recipient_id)));
+        }
+    }
+
+    if was.completed.is_none() && is.completed.is_some() {
+        out.push((EnvelopeCompleted, None));
+    }
+    if was.declined.is_none() && is.declined.is_some() {
+        out.push((EnvelopeDeclined, None));
+    }
+    if was.voided.is_none() && is.voided.is_some() {
+        out.push((EnvelopeVoided, None));
+    }
+    out
+}

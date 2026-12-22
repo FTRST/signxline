@@ -9,6 +9,8 @@ use std::fmt;
 
 use time::OffsetDateTime;
 
+use crate::connect::{self, ConnectEvent};
+
 /// The largest caller-supplied ID (`documentId`, `recipientId`, a
 /// caller's `fieldId`): the largest signed 32-bit integer.
 pub const CALLER_ID_MAX: u32 = 2_147_483_647;
@@ -318,6 +320,11 @@ pub enum Action {
     Declined {
         recipient_id: u32,
     },
+    /// The recipient failed every attempt at an authentication check. It
+    /// changes no status (Plan 1.7 spec §7.1).
+    AuthenticationFailed {
+        recipient_id: u32,
+    },
 }
 
 /// Work the caller does in the same transaction as the new state.
@@ -332,6 +339,12 @@ pub enum Effect {
     /// A draft moved to the recycle bin: enqueue its purge job at
     /// `deleted_at` plus the retention, which the caller knows (spec §8.5).
     SchedulePurge { deleted_at: OffsetDateTime },
+    /// An event for the Connect receivers that want it (Plan 1.7 spec §7.1).
+    /// These come after every other effect, in the order to deliver them.
+    Connect {
+        event: ConnectEvent,
+        recipient_id: Option<u32>,
+    },
 }
 
 /// The result of an action.
@@ -429,7 +442,16 @@ pub fn apply(
             completed(&mut next, *recipient_id, now, &mut effects)?
         }
         Action::Declined { recipient_id } => declined(&mut next, *recipient_id, now, &mut effects)?,
+        Action::AuthenticationFailed { recipient_id } => {
+            authentication_failed(&next, *recipient_id, &mut effects)?
+        }
     }
+    effects.extend(connect::events(state, &next, action).into_iter().map(
+        |(event, recipient_id)| Effect::Connect {
+            event,
+            recipient_id,
+        },
+    ));
     Ok(Transition {
         state: next,
         effects,
@@ -813,6 +835,26 @@ fn declined(
     state.status_times.declined = Some(now);
     effects.push(audit(
         "declined",
+        [("recipient_id", recipient_id.to_string())],
+    ));
+    Ok(())
+}
+
+/// Only a recipient whose turn it is can be asked to authenticate.
+fn authentication_failed(
+    state: &EnvelopeState,
+    recipient_id: u32,
+    effects: &mut Vec<Effect>,
+) -> Result<(), TransitionError> {
+    let idx = actor_index(state, recipient_id)?;
+    if !matches!(
+        state.recipients[idx].status,
+        RecipientStatus::Sent | RecipientStatus::Delivered
+    ) {
+        return Err(TransitionError::InvalidStatus);
+    }
+    effects.push(audit(
+        "authentication_failed",
         [("recipient_id", recipient_id.to_string())],
     ));
     Ok(())
