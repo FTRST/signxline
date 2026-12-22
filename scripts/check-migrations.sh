@@ -19,7 +19,9 @@
 #   underscores), two migrations with the same number in one folder, a gap
 #   in a folder's numbering (it starts at 0001), or a number that is in one
 #   of sqlite/ and postgres/ but not the other; any file under
-#   crates/signxline-store/migrations/ outside those two folders.
+#   crates/signxline-store/migrations/ outside those two folders;
+# - first of all, at <head>: that folder, or one above it, that is not a real
+#   directory (a symlink, a submodule or a file); the check stops there.
 set -euo pipefail
 # [a-z] below means lower case ASCII only in the C locale.
 export LC_ALL=C
@@ -63,15 +65,60 @@ git_lines() {
 
 bad=0
 added=0
+# escape <text> <in a property: 1 or 0>: sets $escaped to <text> as GitHub's
+# workflow commands ask, so that a name cannot cut the message short or point
+# the annotation at another file: % CR LF always, and : , in a property too.
+escape() {
+	escaped=${1//'%'/%25}
+	escaped=${escaped//$'\r'/%0D}
+	escaped=${escaped//$'\n'/%0A}
+	if [ "$2" = 1 ]; then
+		escaped=${escaped//:/%3A}
+		escaped=${escaped//,/%2C}
+	fi
+}
+
 err() {
 	# err <file or empty> <message>
+	local msg
+	escape "$2" 0
+	msg=$escaped
 	if [ -n "$1" ]; then
-		printf '::error file=%s::%s\n' "$1" "$2"
+		escape "$1" 1
+		printf '::error file=%s::%s\n' "$escaped" "$msg"
 	else
-		printf '::error::%s\n' "$2"
+		printf '::error::%s\n' "$msg"
 	fi
 	bad=$((bad + 1))
 }
+
+# The last line of a failed check; the tests match it whole.
+summary() {
+	echo "$bad migration problem(s); $added new migration(s). See CONTRIBUTING.md, \"Migration numbers\"."
+}
+
+# Up front: the migrations folder, and each folder above it, must be a real
+# directory on <head>. As a symlink or submodule nothing under it is listed,
+# so the checks below would see no files, and only the one for deleted merged
+# migrations would fail, with a message about files. So this stops the check
+# at once. A missing folder is fine (no migrations yet).
+part=
+IFS=/ read -ra parts <<<"$root"
+for p in "${parts[@]}"; do
+	part=${part:+$part/}$p
+	git_lines ls-tree "$head" -- "$part"
+	[ -n "$lines" ] || break
+	entry=${lines%%$'\t'*}
+	case $entry in
+	"040000 tree "*) continue ;;
+	"120000 "*) kind="a symlink" ;;
+	"160000 "*) kind="a submodule" ;;
+	*) kind="a file" ;;
+	esac
+	err "$part" "$part must be a real directory on $head, but it is $kind (${entry%% *}); commit the migrations as files in $root/sqlite/ and $root/postgres/"
+	summary
+	exit 1
+done
 
 # A merged migration may not change: databases in use have already run it.
 declare -A reported # paths already reported as changed or deleted
@@ -199,7 +246,7 @@ for driver in "${drivers[@]}"; do
 done
 
 if [ "$bad" -gt 0 ]; then
-	echo "$bad migration problem(s); $added new migration(s). See CONTRIBUTING.md, \"Migration numbers\"."
+	summary
 	exit 1
 fi
 echo "Migration order ok: $added new migration(s)."
