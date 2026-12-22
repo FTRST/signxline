@@ -142,6 +142,7 @@ const CASES: &[(&str, Case)] = cases![
     repair_restarts_a_stream,
     rolled_back_delivery_leaves_nothing,
     finished_deliveries_deleted,
+    ended_connect_jobs_deleted,
     converted_document_keeps_its_source,
 ];
 

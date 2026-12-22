@@ -3229,10 +3229,15 @@ dependencies = [
  "serde",
  "serde_json",
  "signxline-core",
+ "signxline-store",
+ "tempfile",
  "thiserror",
  "time",
  "tokio",
+ "tracing",
+ "tracing-test",
  "url",
+ "uuid",
 ]
 
 [[package]]

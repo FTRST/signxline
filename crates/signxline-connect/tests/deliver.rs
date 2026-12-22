@@ -1,0 +1,574 @@
+//! The delivery job against a store, blobs and receivers on loopback
+//! (Plan 1.7 spec §7.4 to §7.6). The app's own tests run it in the pool.
+
+mod receiver;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use receiver::Receiver;
+use serde_json::{Value, json};
+use signxline_connect::sign::signature;
+use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Settings};
+use signxline_core::connect::{ConnectEvent, UserFilter};
+use signxline_core::envelope::{
+    Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientKind, RecipientState, apply,
+};
+use signxline_core::{AccountId, EnvelopeId, KeyRing, MasterKey, SecretPurpose, UserId};
+use signxline_store::{
+    Account, BlobConfig, Blobs, CONNECT_DELIVER_KIND, ConnectConfigRow, ConnectTarget, DeliveryRow,
+    DeliveryStatus, DocumentRow, EnvelopeRow, HmacKeyRow, NewDelivery, Store, User, UserStatus,
+    Viewer, store_from_url,
+};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+const PDF: &[u8] = b"%PDF-1.7 content";
+
+struct Env {
+    dir: tempfile::TempDir,
+    store: Arc<dyn Store>,
+    blobs: Blobs,
+    keys: KeyRing,
+    account: Account,
+    sender: UserId,
+    deliverer: Deliverer,
+}
+
+fn at() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+}
+
+fn settings(url: &str) -> Settings {
+    Settings {
+        url: url.to_owned(),
+        events: vec![],
+        include_data: vec![],
+        include_documents: false,
+        include_certificate: false,
+        include_void_reason: false,
+        include_hmac: false,
+        requires_acknowledgement: true,
+    }
+}
+
+async fn env_with(config: ConnectConfig) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+    let store = store_from_url(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let keys = KeyRing::new(MasterKey::generate());
+    let path = dir.path().join("blobs");
+    let blobs = Blobs::new(&BlobConfig::Disk { path }, keys.clone()).unwrap();
+    let account = Account {
+        id: AccountId::new(),
+        name: "A".to_owned(),
+        wrapped_key: keys.new_account_key().1,
+        settings: json!({}),
+        created_at: at(),
+    };
+    let sender = User {
+        id: UserId::new(),
+        email: "sender@example.test".to_owned(),
+        name: "Sender".to_owned(),
+        password_hash: None,
+        status: UserStatus::Active,
+        created_at: at(),
+    };
+    let mut tx = store.begin().await.unwrap();
+    tx.upsert_account(&account).await.unwrap();
+    tx.upsert_user(&sender).await.unwrap();
+    tx.commit().await.unwrap();
+    Env {
+        dir,
+        store,
+        blobs,
+        keys,
+        account,
+        sender: sender.id,
+        deliverer: Deliverer::new(Client::new(&config).unwrap(), &config),
+    }
+}
+
+async fn env() -> Env {
+    env_with(ConnectConfig {
+        allow_private_targets: true,
+        timeout_secs: 2,
+        ..ConnectConfig::default()
+    })
+    .await
+}
+
+impl Env {
+    async fn configure(&self, settings: &Settings) -> ConnectTarget {
+        let row = self.config(0, settings);
+        let mut tx = self.store.begin().await.unwrap();
+        let id = tx.insert_connect_config(&row, 20).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        ConnectTarget::Config(id)
+    }
+
+    fn config(&self, connect_id: u32, settings: &Settings) -> ConnectConfigRow {
+        ConnectConfigRow {
+            account_id: self.account.id,
+            connect_id,
+            name: "x".to_owned(),
+            enabled: true,
+            users: UserFilter::default(),
+            settings: serde_json::to_value(settings).unwrap(),
+            created_at: at(),
+            updated_at: at(),
+        }
+    }
+
+    async fn update(&self, target: ConnectTarget, change: impl FnOnce(&mut ConnectConfigRow)) {
+        let ConnectTarget::Config(id) = target else {
+            unreachable!()
+        };
+        let mut tx = self.store.begin().await.unwrap();
+        let old = tx.get_connect_config(self.account.id, id).await.unwrap();
+        let mut row = old.unwrap();
+        change(&mut row);
+        assert!(tx.update_connect_config(&row).await.unwrap());
+        tx.commit().await.unwrap();
+    }
+
+    /// A sent envelope with one document.
+    async fn envelope(&self) -> EnvelopeId {
+        let id = EnvelopeId::new();
+        let row = EnvelopeRow {
+            id,
+            account_id: self.account.id,
+            sender_user_id: self.sender,
+            status: EnvelopeStatus::Sent,
+            version: 1,
+            folder: Folder::SentItems,
+            deleted_at: None,
+            created_at: at(),
+            sent_at: Some(at()),
+            delivered_at: None,
+            completed_at: None,
+            declined_at: None,
+            voided_at: None,
+            last_status_at: at(),
+            email_subject: String::new(),
+            email_blurb: String::new(),
+            current_routing_order: Some(1),
+            voided_reason: None,
+            purge_state: "unpurged".to_owned(),
+            transform_pdf_fields: false,
+        };
+        let account = self.account.id;
+        let viewer = Viewer {
+            user: self.sender,
+            admin: false,
+        };
+        let put = self.blobs.put(&self.account, "application/pdf", PDF).await;
+        let meta = put.unwrap();
+        let document = DocumentRow {
+            envelope_id: id,
+            document_id: 1,
+            order: 1,
+            name: "a.pdf".to_owned(),
+            file_extension: "pdf".to_owned(),
+            blob_id: meta.id,
+            size: meta.size,
+            sha256: meta.sha256,
+            source: None,
+        };
+        let mut tx = self.store.begin().await.unwrap();
+        tx.insert_envelope(account, &row).await.unwrap();
+        tx.insert_blob_meta(&meta).await.unwrap();
+        let written = tx.insert_document(account, &viewer, id, &document).await;
+        assert!(written.unwrap());
+        tx.commit().await.unwrap();
+        id
+    }
+
+    async fn append(
+        &self,
+        envelope: EnvelopeId,
+        target: ConnectTarget,
+        (event, recipient_id): (ConnectEvent, Option<u32>),
+        snapshot: Option<&Value>,
+    ) -> Uuid {
+        let account = self.account.id;
+        let mut tx = self.store.begin().await.unwrap();
+        let snapshot_id = match snapshot {
+            Some(v) => tx
+                .insert_connect_snapshot(account, envelope, v)
+                .await
+                .unwrap(),
+            None => None,
+        };
+        let new = NewDelivery {
+            account_id: account,
+            envelope_id: envelope,
+            target,
+            event,
+            recipient_id,
+            occurred_at: at(),
+            snapshot_id,
+        };
+        let (id, _) = tx.append_delivery(&new).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// One `envelope-sent` of a new envelope.
+    async fn one(&self, target: ConnectTarget) -> Uuid {
+        let envelope = self.envelope().await;
+        let event = (ConnectEvent::EnvelopeSent, None);
+        self.append(envelope, target, event, None).await
+    }
+
+    /// Runs the delivery's job once, as the worker would.
+    async fn run(&self, id: Uuid) -> Result<Option<DeliveryStatus>, DeliverError> {
+        let account = self.account.id.to_string();
+        let payload = json!({ "accountId": account, "deliveryId": id.to_string() });
+        self.deliverer
+            .deliver(&*self.store, &self.blobs, &self.keys, &payload)
+            .await
+    }
+
+    async fn get(&self, id: Uuid) -> DeliveryRow {
+        let mut tx = self.store.begin().await.unwrap();
+        tx.get_delivery(self.account.id, id).await.unwrap().unwrap()
+    }
+
+    /// Runs the jobs that are due, and those they lead to.
+    async fn drain(&self) {
+        let lease = Duration::from_secs(60);
+        loop {
+            let kinds = [CONNECT_DELIVER_KIND];
+            let jobs = self.store.claim_jobs("w", &kinds, 10, lease).await.unwrap();
+            if jobs.is_empty() {
+                return;
+            }
+            for job in jobs {
+                let id = job.payload["deliveryId"].as_str().unwrap().parse().unwrap();
+                assert_eq!(self.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
+            }
+        }
+    }
+
+    async fn add_key(&self, secret: &str, keys: &KeyRing) {
+        let id = Uuid::new_v4();
+        let purpose = SecretPurpose::ConnectHmac;
+        let key = HmacKeyRow {
+            id,
+            account_id: self.account.id,
+            secret: keys.seal_secret(purpose, &id.to_string(), secret.as_bytes()),
+            prefix: secret[..1].to_owned(),
+            created_at: at(),
+        };
+        let mut tx = self.store.begin().await.unwrap();
+        assert!(tx.insert_hmac_key(&key, 2).await.unwrap());
+        tx.commit().await.unwrap();
+    }
+}
+
+fn bodies(r: &Receiver) -> Vec<Value> {
+    let parse = |got: receiver::Got| serde_json::from_slice(&got.body).unwrap();
+    r.requests().into_iter().map(parse).collect()
+}
+
+/// Done-when 3: what no operation reaches before Plans 1.5 and 1.6, driven
+/// through the core's state machine.
+#[tokio::test]
+async fn every_event_of_the_state_machine_arrives() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let recipient_id = 1;
+    let courses = [
+        vec![
+            Action::Send,
+            Action::Delivered { recipient_id },
+            Action::Completed { recipient_id },
+        ],
+        vec![
+            Action::Send,
+            Action::AuthenticationFailed { recipient_id },
+            Action::Delivered { recipient_id },
+            Action::Declined { recipient_id },
+        ],
+    ];
+    let mut seen = Vec::new();
+    for course in courses {
+        let envelope = e.envelope().await;
+        let signer = RecipientState::new(1, RecipientKind::Signer, Some(1));
+        let mut state = EnvelopeState::draft(true, vec![signer]);
+        let mut expected = Vec::new();
+        for action in course {
+            let next = apply(&state, &action, at()).unwrap();
+            state = next.state;
+            for effect in next.effects {
+                if let Effect::Connect {
+                    event,
+                    recipient_id,
+                } = effect
+                {
+                    e.append(envelope, target, (event, recipient_id), None)
+                        .await;
+                    expected.push(event.as_str());
+                }
+            }
+        }
+        let before = r.requests().len();
+        e.drain().await;
+        let got = bodies(&r).split_off(before);
+        let events: Vec<_> = got.iter().map(|b| b["event"].as_str().unwrap()).collect();
+        assert_eq!(events, expected);
+        for body in &got {
+            let recipient = body["event"].as_str().unwrap().starts_with("recipient-");
+            assert_eq!(body["data"]["recipientId"] == "1", recipient, "{body}");
+            assert_eq!(body["data"]["envelopeId"], envelope.to_string());
+            assert_eq!(body["data"]["userId"], e.sender.to_string());
+        }
+        seen.extend(expected);
+    }
+    for event in ConnectEvent::ALL {
+        let reached = seen.contains(&event.as_str());
+        // A void is reached over HTTP.
+        assert_eq!(reached, event != ConnectEvent::EnvelopeVoided, "{event:?}");
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_dead_receiver_gets_33_attempts_then_the_next_event_its_turn() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let target = e.configure(&settings(&r.url("/in?token=marker"))).await;
+    let envelope = e.envelope().await;
+    let event = (ConnectEvent::EnvelopeSent, None);
+    let first = e.append(envelope, target, event, None).await;
+    let event = (ConnectEvent::RecipientSent, Some(1));
+    let second = e.append(envelope, target, event, None).await;
+    for _ in 1..33 {
+        let again = Err(DeliverError::Retry("answered 500".to_owned()));
+        assert_eq!(e.run(first).await, again);
+    }
+    let d = e.get(first).await;
+    assert_eq!((d.status, d.attempts), (DeliveryStatus::Pending, 32));
+    assert_eq!(
+        (d.last_status, e.get(second).await.job_id),
+        (Some(500), None)
+    );
+    assert_eq!(e.run(first).await, Ok(Some(DeliveryStatus::Failed)));
+    assert_eq!(
+        e.get(first).await.last_error.as_deref(),
+        Some("answered 500")
+    );
+    let counts: Vec<_> = bodies(&r).iter().map(|b| b["retryCount"].clone()).collect();
+    assert_eq!(counts, (0..33).map(Value::from).collect::<Vec<_>>());
+    // A run too many does nothing.
+    assert_eq!(e.run(first).await, Ok(None));
+    assert_eq!(r.requests().len(), 33);
+
+    r.answer(StatusCode::NO_CONTENT);
+    assert!(e.get(second).await.job_id.is_some());
+    assert_eq!(e.run(second).await, Ok(Some(DeliveryStatus::Delivered)));
+    assert_eq!(e.get(second).await.last_status, Some(204));
+
+    logs_assert(|lines: &[&str]| {
+        let gave_up = lines.iter().filter(|l| l.contains("giving up"));
+        match (gave_up.count(), lines.iter().any(|l| l.contains("marker"))) {
+            (1, false) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    });
+}
+
+#[tokio::test]
+async fn without_acknowledgement_there_is_one_attempt() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let once = Settings {
+        requires_acknowledgement: false,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&once).await;
+    let id = e.one(target).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)));
+    assert_eq!(r.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_target_that_is_not_allowed_fails_at_once() {
+    let e = env_with(ConnectConfig::default()).await;
+    let target = e.configure(&settings("https://10.0.0.1/")).await;
+    let id = e.one(target).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)));
+    let d = e.get(id).await;
+    assert_eq!(d.last_error.as_deref(), Some("target not allowed"));
+}
+
+/// Runs that die after the attempt was counted use the attempts up.
+#[tokio::test]
+async fn crashes_count_as_attempts() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let id = e.one(target).await;
+    let mut tx = e.store.begin().await.unwrap();
+    for _ in 0..33 {
+        tx.start_attempt(e.account.id, id).await.unwrap().unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)));
+    assert_eq!(r.connections(), 0);
+}
+
+#[tokio::test]
+async fn events_of_a_receiver_that_is_gone_are_dropped() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let deleted = e.configure(&settings(&r.url("/old"))).await;
+    let off = e.configure(&settings(&r.url("/off"))).await;
+    let waiting = [e.one(deleted).await, e.one(off).await];
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.delete_connect_config(e.account.id, 1).await.unwrap());
+    tx.commit().await.unwrap();
+    e.update(off, |row| row.enabled = false).await;
+    let new = e.configure(&settings(&r.url("/new"))).await;
+    assert_ne!(new, deleted);
+    // An envelope's own receiver without its settings.
+    let own = e.one(ConnectTarget::Envelope).await;
+    for id in [waiting[0], waiting[1], own] {
+        assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Dropped)));
+    }
+    assert_eq!(r.connections(), 0);
+}
+
+/// Each attempt uses the configuration as it is then.
+#[tokio::test]
+async fn a_changed_url_is_used_by_the_next_attempt() {
+    let e = env().await;
+    let old = Receiver::start(StatusCode::NOT_FOUND).await;
+    let new = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&old.url("/"))).await;
+    let id = e.one(target).await;
+    assert!(e.run(id).await.is_err());
+    let changed = serde_json::to_value(settings(&new.url("/"))).unwrap();
+    e.update(target, |row| row.settings = changed).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
+    assert_eq!(bodies(&new)[0]["retryCount"], 1);
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn messages_are_signed_with_every_key() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let signed = Settings {
+        include_hmac: true,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&signed).await;
+    // Without a key: unsigned, and one warning for the receiver.
+    for _ in 0..2 {
+        let id = e.one(target).await;
+        assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
+    }
+    logs_assert(|lines: &[&str]| {
+        match lines.iter().filter(|l| l.contains("go unsigned")).count() {
+            1 => Ok(()),
+            n => Err(format!("{n} warnings")),
+        }
+    });
+    e.add_key("one", &e.keys).await;
+    e.add_key("two", &e.keys).await;
+    let id = e.one(target).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
+    let got = r.requests();
+    let header = |n: usize, name| got[n].headers.get(name).map(|v| v.to_str().unwrap());
+    assert_eq!(header(1, "x-docusign-signature-1"), None);
+    for (name, key) in [
+        ("x-docusign-signature-1", "one"),
+        ("x-docusign-signature-2", "two"),
+    ] {
+        let expected = signature(key.as_bytes(), &got[2].body);
+        assert_eq!(header(2, name), Some(expected.as_str()));
+    }
+}
+
+/// Never unsigned where a signature was asked for, and not for ever: what
+/// cannot be read fails the attempt, and the attempts run out.
+#[tokio::test]
+async fn what_cannot_be_read_fails_the_attempt() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let signed = Settings {
+        include_hmac: true,
+        ..settings(&r.url("/"))
+    };
+    e.add_key("lost", &KeyRing::new(MasterKey::generate()))
+        .await;
+    let bad_key = e.configure(&signed).await;
+    let bad_settings = e.configure(&settings("x")).await;
+    e.update(bad_settings, |row| row.settings = json!({})).await;
+    let mut ids = vec![e.one(bad_key).await, e.one(bad_settings).await];
+
+    let with_documents = Settings {
+        include_documents: true,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&with_documents).await;
+    let envelope = e.envelope().await;
+    let event = (ConnectEvent::EnvelopeSent, None);
+    ids.push(e.append(envelope, target, event, Some(&json!({}))).await);
+    std::fs::remove_dir_all(e.dir.path().join("blobs")).unwrap();
+
+    let whats = ["an HMAC key", "the stored settings", "a document"];
+    for (id, what) in ids.into_iter().zip(whats) {
+        let error = format!("{what} cannot be read");
+        for _ in 1..33 {
+            assert_eq!(e.run(id).await, Err(DeliverError::Retry(error.clone())));
+        }
+        assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)), "{what}");
+    }
+    assert_eq!(r.connections(), 0);
+}
+
+#[tokio::test]
+async fn documents_go_along_if_they_fit() {
+    let snapshot = json!({"envelopeDocuments": [{"documentId": "1", "name": "a.pdf"}]});
+    for (max_payload_bytes, whole) in [(10_000, true), (400, false), (10, false)] {
+        let e = env_with(ConnectConfig {
+            allow_private_targets: true,
+            max_payload_bytes,
+            ..ConnectConfig::default()
+        })
+        .await;
+        let r = Receiver::start(StatusCode::OK).await;
+        let with_documents = Settings {
+            include_documents: true,
+            ..settings(&r.url("/"))
+        };
+        let target = e.configure(&with_documents).await;
+        let envelope = e.envelope().await;
+        let event = (ConnectEvent::EnvelopeSent, None);
+        let id = e.append(envelope, target, event, Some(&snapshot)).await;
+        assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Delivered)));
+        let data = &bodies(&r)[0]["data"];
+        let document = &data["envelopeSummary"]["envelopeDocuments"][0];
+        assert_eq!(document["name"], "a.pdf");
+        assert_eq!(document.get("PDFBytes").is_some(), whole);
+        assert_eq!(data.get("documentsOmitted").is_none(), whole);
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_names_nothing_ends() {
+    let e = env().await;
+    assert_eq!(e.run(Uuid::new_v4()).await, Ok(None));
+    let bad = json!({"deliveryId": "x"});
+    let done = e
+        .deliverer
+        .deliver(&*e.store, &e.blobs, &e.keys, &bad)
+        .await;
+    assert_eq!(done, Err(DeliverError::BadPayload));
+}

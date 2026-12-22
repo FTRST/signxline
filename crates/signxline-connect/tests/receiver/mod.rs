@@ -23,6 +23,7 @@ pub struct Receiver {
     addr: SocketAddr,
     got: Arc<Mutex<Vec<Got>>>,
     connections: Arc<AtomicUsize>,
+    status: Arc<Mutex<StatusCode>>,
 }
 
 impl Receiver {
@@ -41,6 +42,8 @@ impl Receiver {
         let listener = listener.tap_io(move |_| {
             count.fetch_add(1, Ordering::SeqCst);
         });
+        let status = Arc::new(Mutex::new(status));
+        let answered = status.clone();
         let (log, location) = (got.clone(), location.to_owned());
         let app = Router::new().fallback(move |req: Request| async move {
             let (parts, body) = req.into_parts();
@@ -50,7 +53,7 @@ impl Receiver {
                 headers: parts.headers,
                 body,
             });
-            let mut answer = Response::builder().status(status);
+            let mut answer = Response::builder().status(*answered.lock().unwrap());
             if !location.is_empty() {
                 answer = answer.header(header::LOCATION, location);
             }
@@ -61,7 +64,13 @@ impl Receiver {
             addr,
             got,
             connections,
+            status,
         }
+    }
+
+    /// Answers with `status` from now on.
+    pub fn answer(&self, status: StatusCode) {
+        *self.status.lock().unwrap() = status;
     }
 
     pub fn port(&self) -> u16 {

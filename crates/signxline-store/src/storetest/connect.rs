@@ -685,3 +685,54 @@ pub(super) async fn converted_document_keeps_its_source(store: Arc<dyn Store>) {
     assert!(tx.insert_document(a, &v, e, &new).await.unwrap());
     assert_eq!(tx.documents(a, &v, e).await.unwrap(), [converted, new]);
 }
+
+/// The clean-up takes the ended Connect jobs along, and no other.
+pub(super) async fn ended_connect_jobs_deleted(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let old = now() - time::Duration::days(2);
+    let mut tx = store.begin().await.unwrap();
+    let mut ids = Vec::new();
+    for kind in ["connect.repair", "connect.repair", "other"] {
+        let job = NewJob {
+            kind: kind.to_owned(),
+            run_at: Some(old),
+            ..NewJob::default()
+        };
+        ids.push(tx.enqueue_job(job).await.unwrap());
+    }
+    tx.commit().await.unwrap();
+    let minute = Duration::from_secs(60);
+    for kinds in [["connect.repair"], ["other"]] {
+        let job = store
+            .claim_jobs("w", &kinds, 1, minute)
+            .await
+            .unwrap()
+            .remove(0);
+        let token = lease(job.clone());
+        store.complete_job(job.id, &token).await.unwrap();
+    }
+    let mut tx = store.begin().await.unwrap();
+    tx.delete_finished_deliveries(old).await.unwrap();
+    tx.commit().await.unwrap();
+    for id in &ids {
+        assert!(
+            store.get_job(*id).await.unwrap().is_some(),
+            "not old enough"
+        );
+    }
+    let mut tx = store.begin().await.unwrap();
+    tx.delete_finished_deliveries(now()).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut left = Vec::new();
+    for id in ids {
+        if let Some(job) = store.get_job(id).await.unwrap() {
+            left.push((job.kind, job.status));
+        }
+    }
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    let expected = [
+        ("connect.repair".to_owned(), JobStatus::Queued),
+        ("other".to_owned(), JobStatus::Done),
+    ];
+    assert_eq!(left, expected);
+}

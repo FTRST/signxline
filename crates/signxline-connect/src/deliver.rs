@@ -1,0 +1,382 @@
+//! The delivery job (spec §7.5, §7.6): sends one message, the head of its
+//! stream, and hands the stream on.
+//!
+//! **Attempts.** One is counted, and committed, before the request, so that a
+//! message whose attempts end in a crash still runs out of them. The receiver
+//! can therefore get a message again after a crash between its answer and the
+//! commit: at least once, never silently not at all.
+//!
+//! **Errors.** While its delivery is pending the job always asks to be run
+//! again. It ends for good only with its delivery.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Mutex, PoisonError};
+
+use serde::Deserialize;
+use serde_json::Value;
+use signxline_core::{AccountId, KeyRing, SecretPurpose, UserId};
+use signxline_store::{
+    Account, BlobMeta, Blobs, ConnectTarget, DeliveryRow, DeliveryStatus, Store, StoreError, Tx,
+    Viewer,
+};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::client::{Attempt, Client, NOT_ALLOWED};
+use crate::config::ConnectConfig;
+use crate::payload::{Message, documents_fit};
+use crate::settings::Settings;
+
+/// The attempts of a delivery whose receiver wants failures tried again: on
+/// the store's backoff the last is about 23.4 hours after the first (D-0176).
+pub const MAX_ATTEMPTS: u32 = 33;
+
+/// The most receivers remembered as warned about.
+const MAX_WARNED: usize = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeliverError {
+    /// The delivery is still pending: run the job again.
+    Retry(String),
+    /// The job names no delivery at all.
+    BadPayload,
+}
+
+impl From<StoreError> for DeliverError {
+    fn from(e: StoreError) -> Self {
+        DeliverError::Retry(format!("store: {e}"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Payload {
+    account_id: AccountId,
+    delivery_id: Uuid,
+}
+
+/// Sends deliveries. One serves the whole process.
+pub struct Deliverer {
+    client: Client,
+    max_payload_bytes: u64,
+    /// Receivers that asked for signatures while the account had no key.
+    warned: Mutex<HashSet<(AccountId, ConnectTarget)>>,
+}
+
+/// What a message is made of, read in one transaction.
+struct Parts {
+    account: Account,
+    sender: UserId,
+    snapshot: Option<Value>,
+    /// The account's HMAC secrets, when signatures are asked for.
+    secrets: Vec<Vec<u8>>,
+    /// The documents to read; none if they cannot fit or nobody asked.
+    documents: Option<Vec<(u32, BlobMeta)>>,
+}
+
+enum Begun {
+    /// Sent or given up already, or purged with its envelope.
+    Nothing,
+    /// Its receiver is gone or turned off.
+    Drop(DeliveryRow),
+    /// It has no attempts left: the last ended without a result.
+    Spent(DeliveryRow),
+    /// An attempt was counted. Settings that do not parse fail it.
+    Attempt(DeliveryRow, Option<Settings>),
+}
+
+/// Why a message could not be put together.
+enum Unmade {
+    Store(StoreError),
+    /// A failed attempt like any other: it may be mended by the next.
+    Failed(String),
+}
+
+impl From<StoreError> for Unmade {
+    fn from(e: StoreError) -> Self {
+        Unmade::Store(e)
+    }
+}
+
+fn unreadable(what: &str) -> Unmade {
+    Unmade::Failed(format!("{what} cannot be read"))
+}
+
+impl Deliverer {
+    pub fn new(client: Client, config: &ConnectConfig) -> Deliverer {
+        Deliverer {
+            client,
+            max_payload_bytes: config.max_payload_bytes,
+            warned: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Runs a `connect.deliver` job. Returns how its delivery ended, or
+    /// `None` when there was nothing to do.
+    pub async fn deliver(
+        &self,
+        store: &dyn Store,
+        blobs: &Blobs,
+        keys: &KeyRing,
+        payload: &Value,
+    ) -> Result<Option<DeliveryStatus>, DeliverError> {
+        let payload = Payload::deserialize(payload).map_err(|_| DeliverError::BadPayload)?;
+        let (delivery, settings) = match begin(store, &payload).await? {
+            Begun::Nothing => return Ok(None),
+            Begun::Drop(delivery) => {
+                return end(store, &delivery, DeliveryStatus::Dropped, None, None).await;
+            }
+            Begun::Spent(delivery) => {
+                let error = "the last attempt did not finish";
+                return self.give_up(store, &delivery, None, error).await;
+            }
+            Begun::Attempt(delivery, settings) => (delivery, settings),
+        };
+        let attempt = match &settings {
+            Some(settings) => self.attempt(store, blobs, keys, &delivery, settings).await,
+            None => Err(unreadable("the stored settings")),
+        };
+        let attempt = match attempt {
+            Ok(attempt) => attempt,
+            Err(Unmade::Store(e)) => return Err(e.into()),
+            Err(Unmade::Failed(error)) => Attempt::Failed {
+                status: None,
+                error,
+            },
+        };
+        match attempt {
+            Attempt::Delivered(status) => {
+                end(
+                    store,
+                    &delivery,
+                    DeliveryStatus::Delivered,
+                    Some(status),
+                    None,
+                )
+                .await
+            }
+            Attempt::Refused => self.give_up(store, &delivery, None, NOT_ALLOWED).await,
+            Attempt::Failed { status, error }
+                if delivery.attempts >= max_attempts(settings.as_ref()) =>
+            {
+                self.give_up(store, &delivery, status, &error).await
+            }
+            Attempt::Failed { status, error } => {
+                let mut tx = store.begin().await?;
+                tx.record_failure(delivery.account_id, delivery.id, status, &error)
+                    .await?;
+                tx.commit().await?;
+                Err(DeliverError::Retry(error))
+            }
+        }
+    }
+
+    /// Puts the message together and posts it.
+    async fn attempt(
+        &self,
+        store: &dyn Store,
+        blobs: &Blobs,
+        keys: &KeyRing,
+        delivery: &DeliveryRow,
+        settings: &Settings,
+    ) -> Result<Attempt, Unmade> {
+        let mut tx = store.begin().await?;
+        let parts = self.parts(&mut *tx, keys, delivery, settings).await?;
+        tx.rollback().await?;
+        let body = self.body(blobs, delivery, settings, &parts).await?;
+        Ok(self.client.post(&settings.url, body, &parts.secrets).await)
+    }
+
+    async fn parts(
+        &self,
+        tx: &mut (dyn Tx + '_),
+        keys: &KeyRing,
+        delivery: &DeliveryRow,
+        settings: &Settings,
+    ) -> Result<Parts, Unmade> {
+        let (account_id, envelope_id) = (delivery.account_id, delivery.envelope_id);
+        // The worker acts for no user: it sees the account's envelopes as an
+        // admin does.
+        let viewer = Viewer {
+            user: UserId::new(),
+            admin: true,
+        };
+        let account = tx.get_account(account_id).await?;
+        let envelope = tx.get_envelope(account_id, envelope_id, &viewer).await?;
+        let (Some(account), Some(envelope)) = (account, envelope) else {
+            return Err(unreadable("the envelope"));
+        };
+        let snapshot = match delivery.snapshot_id {
+            Some(id) => tx.get_connect_snapshot(account_id, id).await?,
+            None => None,
+        };
+        let mut secrets = Vec::new();
+        if settings.include_hmac {
+            for key in tx.hmac_keys(account_id).await? {
+                let purpose = SecretPurpose::ConnectHmac;
+                let secret = keys
+                    .open_secret(purpose, &key.id.to_string(), &key.secret)
+                    .map_err(|_| unreadable("an HMAC key"))?;
+                secrets.push(secret);
+            }
+            if secrets.is_empty() {
+                self.warn_unsigned(delivery);
+            }
+        }
+        let mut documents = None;
+        if settings.wants_documents() && snapshot.is_some() {
+            let rows = tx.documents(account_id, &viewer, envelope_id).await?;
+            if documents_fit(rows.iter().map(|d| d.size), self.max_payload_bytes) {
+                let mut metas = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let meta = tx.get_blob_meta(account_id, row.blob_id).await?;
+                    let meta = meta.ok_or_else(|| unreadable("a document"))?;
+                    metas.push((row.document_id, meta));
+                }
+                documents = Some(metas);
+            }
+        }
+        Ok(Parts {
+            account,
+            sender: envelope.sender_user_id,
+            snapshot,
+            secrets,
+            documents,
+        })
+    }
+
+    async fn body(
+        &self,
+        blobs: &Blobs,
+        delivery: &DeliveryRow,
+        settings: &Settings,
+        parts: &Parts,
+    ) -> Result<Vec<u8>, Unmade> {
+        let mut documents = None;
+        if let Some(metas) = &parts.documents {
+            let mut read = BTreeMap::new();
+            for (id, meta) in metas {
+                let bytes = blobs.get(&parts.account, meta).await;
+                read.insert(*id, bytes.map_err(|_| unreadable("a document"))?);
+            }
+            documents = Some(read);
+        }
+        let message = Message {
+            event: delivery.event,
+            account: delivery.account_id,
+            sender: parts.sender,
+            envelope: delivery.envelope_id,
+            recipient_id: delivery.recipient_id,
+            configuration_id: match delivery.target {
+                ConnectTarget::Config(id) => Some(id),
+                ConnectTarget::Envelope => None,
+            },
+            occurred_at: delivery.occurred_at,
+            retry_count: delivery.attempts.saturating_sub(1),
+            settings,
+            snapshot: parts.snapshot.as_ref(),
+        };
+        message
+            .body(documents.as_ref(), self.max_payload_bytes)
+            .map_err(|e| Unmade::Failed(e.to_string()))
+    }
+
+    /// Ends the delivery as failed, and says so in the log.
+    async fn give_up(
+        &self,
+        store: &dyn Store,
+        delivery: &DeliveryRow,
+        status: Option<u16>,
+        error: &str,
+    ) -> Result<Option<DeliveryStatus>, DeliverError> {
+        let ended = end(store, delivery, DeliveryStatus::Failed, status, Some(error)).await?;
+        if ended.is_some() {
+            tracing::warn!(
+                account = %delivery.account_id,
+                envelope = %delivery.envelope_id,
+                target = ?delivery.target,
+                event = delivery.event.as_str(),
+                attempts = delivery.attempts,
+                last_status = status,
+                error,
+                "a Connect message was not delivered; giving up"
+            );
+        }
+        Ok(ended)
+    }
+
+    fn warn_unsigned(&self, delivery: &DeliveryRow) {
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        let receiver = (delivery.account_id, delivery.target);
+        if warned.len() < MAX_WARNED && warned.insert(receiver) {
+            tracing::warn!(
+                account = %delivery.account_id,
+                target = ?delivery.target,
+                "a Connect receiver asks for HMAC signatures, but the account has no key; \
+                 its messages go unsigned"
+            );
+        }
+    }
+}
+
+/// Reads what to do, and counts the attempt if there is to be one.
+async fn begin(store: &dyn Store, payload: &Payload) -> Result<Begun, StoreError> {
+    let account_id = payload.account_id;
+    let mut tx = store.begin().await?;
+    let Some(mut delivery) = tx.get_delivery(account_id, payload.delivery_id).await? else {
+        return Ok(Begun::Nothing);
+    };
+    if delivery.status != DeliveryStatus::Pending {
+        return Ok(Begun::Nothing);
+    }
+    let settings = match delivery.target {
+        ConnectTarget::Config(id) => {
+            let config = tx.get_connect_config(account_id, id).await?;
+            config.filter(|c| c.enabled).map(|c| c.settings)
+        }
+        ConnectTarget::Envelope => {
+            tx.get_event_notification(account_id, delivery.envelope_id)
+                .await?
+        }
+    };
+    let Some(settings) = settings else {
+        return Ok(Begun::Drop(delivery));
+    };
+    let settings = Settings::deserialize(&settings).ok();
+    if delivery.attempts >= max_attempts(settings.as_ref()) {
+        return Ok(Begun::Spent(delivery));
+    }
+    let Some(attempts) = tx.start_attempt(account_id, delivery.id).await? else {
+        return Ok(Begun::Nothing);
+    };
+    tx.commit().await?;
+    delivery.attempts = attempts;
+    Ok(Begun::Attempt(delivery, settings))
+}
+
+/// `settings` is `None` when they do not parse.
+fn max_attempts(settings: Option<&Settings>) -> u32 {
+    if settings.is_none_or(|s| s.requires_acknowledgement) {
+        MAX_ATTEMPTS
+    } else {
+        1
+    }
+}
+
+/// Ends the delivery; `None` if another run did before.
+async fn end(
+    store: &dyn Store,
+    delivery: &DeliveryRow,
+    outcome: DeliveryStatus,
+    status: Option<u16>,
+    error: Option<&str>,
+) -> Result<Option<DeliveryStatus>, DeliverError> {
+    let now = OffsetDateTime::now_utc();
+    let (account, id) = (delivery.account_id, delivery.id);
+    let mut tx = store.begin().await?;
+    let ended = tx
+        .finish_delivery(account, id, outcome, status, error, now)
+        .await?;
+    tx.commit().await?;
+    Ok(ended.then_some(outcome))
+}

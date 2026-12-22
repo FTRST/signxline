@@ -300,8 +300,9 @@ pub trait ConnectTx: Send {
     /// running, at most `max` of them, and returns how many it was. A stream
     /// another transaction holds is left for the next call.
     async fn repair_streams(&mut self, max: u32) -> Result<u32, StoreError>;
-    /// Deletes the deliveries finished before `before`, and the snapshots no
-    /// delivery is left for. Returns how many deliveries.
+    /// Deletes the deliveries finished before `before`, the snapshots no
+    /// delivery is left for, and the ended jobs of every `connect.` kind last
+    /// due before then. Returns how many deliveries.
     async fn delete_finished_deliveries(
         &mut self,
         before: OffsetDateTime,

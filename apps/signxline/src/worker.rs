@@ -1,7 +1,12 @@
 //! The worker pool: claims jobs of the kinds it has handlers for, runs them
 //! with a lease it renews, and records how each ended. A pool with the
 //! handler for [`CLEANUP_KIND`] also enqueues that job once an hour; one with
-//! the handler for [`SWEEP_KIND`] enqueues the blob sweep once a day.
+//! the handler for [`SWEEP_KIND`] enqueues the blob sweep once a day; one
+//! with those of Connect's own chores, [`REPAIR_KIND`] and
+//! [`CONNECT_CLEANUP_KIND`], enqueues them every five minutes and once a day.
+//!
+//! Webhook messages have a pool of their own ([`connect_handlers`]): a few
+//! receivers that hang must not keep the other jobs waiting.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -10,8 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use signxline_api::ApiConfig;
 use signxline_api::jobs::{self, JobFailure};
+use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer};
 use signxline_core::JobId;
-use signxline_store::{Job, NewJob, Store, StoreError};
+use signxline_store::{CONNECT_DELIVER_KIND, Job, NewJob, Store, StoreError};
 use time::{OffsetDateTime, Time, UtcOffset};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +44,21 @@ pub use signxline_api::jobs::{PURGE_KIND, SWEEP_KIND};
 /// How long after the start of each UTC day the pool enqueues the sweep of
 /// the day after it.
 const SWEEP_DELAY: Duration = Duration::from_secs(60);
+
+/// The job kind that gives a job to each stream of webhook messages that has
+/// lost its own (Plan 1.7 spec §7.6).
+pub const REPAIR_KIND: &str = "connect.repair";
+
+const REPAIR_PERIOD: Duration = Duration::from_secs(5 * 60);
+
+/// How many streams the repair takes in one transaction.
+const REPAIR_CHUNK: u32 = 100;
+
+/// The job kind that deletes the finished webhook messages older than
+/// `connect.retention_days`.
+pub const CONNECT_CLEANUP_KIND: &str = "connect.cleanup";
+
+const CONNECT_CLEANUP_PERIOD: Duration = Duration::from_secs(86_400);
 
 /// Runs one kind of job. Jobs run at least once, so handlers must be
 /// idempotent.
@@ -89,6 +110,16 @@ impl WorkerPool {
             .handlers
             .contains_key(SWEEP_KIND)
             .then(|| tokio::spawn(schedule_sweep(self.app.store.clone(), shutdown.clone())));
+        let mut periodic = JoinSet::new();
+        for (kind, period) in [
+            (REPAIR_KIND, REPAIR_PERIOD),
+            (CONNECT_CLEANUP_KIND, CONNECT_CLEANUP_PERIOD),
+        ] {
+            if self.handlers.contains_key(kind) {
+                let store = self.app.store.clone();
+                periodic.spawn(schedule_periodic(store, kind, period, shutdown.clone()));
+            }
+        }
         let mut running = JoinSet::new();
         loop {
             while running.try_join_next().is_some() {}
@@ -142,6 +173,8 @@ impl WorkerPool {
             // So does this one.
             let _ = sweeper.await;
         }
+        // And these.
+        while periodic.join_next().await.is_some() {}
     }
 }
 
@@ -194,13 +227,98 @@ impl JobHandler for SweepHandler {
     }
 }
 
-/// The handlers of `serve`. The sweep's is there only when
+/// Sends webhook messages ([`Deliverer::deliver`]) and counts how they ended.
+struct DeliverHandler(Deliverer);
+
+#[async_trait]
+impl JobHandler for DeliverHandler {
+    async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        let ended = self
+            .0
+            .deliver(&*app.store, &app.blobs, &app.keys, &job.payload)
+            .await;
+        let result = match &ended {
+            Ok(Some(status)) => status.as_str(),
+            Ok(None) => return Ok(()),
+            Err(DeliverError::Retry(_)) => "retried",
+            Err(DeliverError::BadPayload) => {
+                let error = "the delivery job's payload is not valid";
+                return Err(JobError::Permanent(error.to_owned()));
+            }
+        };
+        metrics::counter!("signxline_connect_deliveries_total", "result" => result).increment(1);
+        match ended {
+            Err(DeliverError::Retry(error)) => Err(JobError::Retry(error)),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Runs `repair_streams` until nothing is left to repair.
+pub struct RepairHandler;
+
+#[async_trait]
+impl JobHandler for RepairHandler {
+    async fn run(&self, app: &App, _job: &Job) -> Result<(), JobError> {
+        let mut repaired = 0;
+        loop {
+            let mut tx = app.store.begin().await.map_err(store_error)?;
+            let n = tx.repair_streams(REPAIR_CHUNK).await.map_err(store_error)?;
+            tx.commit().await.map_err(store_error)?;
+            repaired += n;
+            if n == 0 {
+                break;
+            }
+        }
+        if repaired > 0 {
+            tracing::warn!(repaired, "Connect messages without a job got a new one");
+        }
+        Ok(())
+    }
+}
+
+/// Deletes the webhook messages finished more than `connect.retention_days`
+/// ago.
+pub struct ConnectCleanupHandler;
+
+#[async_trait]
+impl JobHandler for ConnectCleanupHandler {
+    async fn run(&self, app: &App, _job: &Job) -> Result<(), JobError> {
+        let kept = time::Duration::days(app.config.connect.retention_days.into());
+        let before = OffsetDateTime::now_utc() - kept;
+        let mut tx = app.store.begin().await.map_err(store_error)?;
+        let deleted = tx.delete_finished_deliveries(before).await;
+        let deleted = deleted.map_err(store_error)?;
+        tx.commit().await.map_err(store_error)?;
+        tracing::info!(deleted, "finished Connect messages deleted");
+        Ok(())
+    }
+}
+
+fn store_error(e: StoreError) -> JobError {
+    JobError::Retry(format!("store: {e}"))
+}
+
+/// The handlers of `serve`'s second pool, of `connect.workers` workers: it
+/// sends webhook messages and does nothing else.
+pub fn connect_handlers(
+    config: &ConnectConfig,
+) -> anyhow::Result<HashMap<&'static str, Arc<dyn JobHandler>>> {
+    let deliverer = Deliverer::new(Client::new(config)?, config);
+    let handler: Arc<dyn JobHandler> = Arc::new(DeliverHandler(deliverer));
+    Ok(HashMap::from([(CONNECT_DELIVER_KIND, handler)]))
+}
+
+/// The handlers of `serve`'s first pool, all but [`connect_handlers`]. The
+/// sweep's is there only when
 /// `api.sweep_orphans` is on: without a handler the pool neither enqueues the
 /// sweep nor runs one enqueued before.
 pub fn handlers(api: &ApiConfig) -> HashMap<&'static str, Arc<dyn JobHandler>> {
     let mut handlers: HashMap<&'static str, Arc<dyn JobHandler>> = HashMap::new();
     handlers.insert(CLEANUP_KIND, Arc::new(CleanupHandler));
     handlers.insert(PURGE_KIND, Arc::new(PurgeHandler));
+    handlers.insert(REPAIR_KIND, Arc::new(RepairHandler));
+    handlers.insert(CONNECT_CLEANUP_KIND, Arc::new(ConnectCleanupHandler));
     if api.sweep_orphans {
         handlers.insert(SWEEP_KIND, Arc::new(SweepHandler));
     }
@@ -339,6 +457,66 @@ async fn schedule_sweep(store: Arc<dyn Store>, shutdown: CancellationToken) {
         let wait = next_sweep_day(now)
             .and_then(|day| Duration::try_from(day - now).ok())
             .map_or(Duration::from_secs(86_400), |d| d + SWEEP_DELAY);
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// The first whole `period` since the Unix epoch after `now`.
+pub fn next_period(period: Duration, now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let period = i64::try_from(period.as_secs()).ok().filter(|p| *p > 0)?;
+    let next = now.unix_timestamp().div_euclid(period) + 1;
+    OffsetDateTime::from_unix_timestamp(next.checked_mul(period)?).ok()
+}
+
+/// Enqueues the job `kind` for the next `period`, with an empty-object
+/// payload and the default attempts. Its dedupe key names that time, so that
+/// every worker may enqueue it.
+pub async fn enqueue_periodic(
+    store: &dyn Store,
+    kind: &'static str,
+    period: Duration,
+    now: OffsetDateTime,
+) -> Result<JobId, StoreError> {
+    let at = next_period(period, now)
+        .ok_or_else(|| StoreError::Db(format!("the next {kind} is out of range")))?;
+    let mut tx = store.begin().await?;
+    let id = tx
+        .enqueue_job(NewJob {
+            kind: kind.to_owned(),
+            payload: serde_json::json!({}),
+            run_at: Some(at),
+            dedupe_key: Some(format!("{kind}:{}", at.unix_timestamp())),
+            ..NewJob::default()
+        })
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Enqueues `kind` at once for the next `period`, then again a second into
+/// each, until `shutdown` is cancelled, as [`schedule_cleanup`] does the
+/// clean-up. An error is logged and never stops the pool.
+async fn schedule_periodic(
+    store: Arc<dyn Store>,
+    kind: &'static str,
+    period: Duration,
+    shutdown: CancellationToken,
+) {
+    loop {
+        let now = OffsetDateTime::now_utc();
+        let enqueued = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = enqueue_periodic(&*store, kind, period, now) => r,
+        };
+        if let Err(e) = enqueued {
+            tracing::warn!(error = %e, kind, "enqueueing a periodic job failed");
+        }
+        let wait = next_period(period, now)
+            .and_then(|at| Duration::try_from(at - now).ok())
+            .map_or(period, |d| d + Duration::from_secs(1));
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(wait) => {}

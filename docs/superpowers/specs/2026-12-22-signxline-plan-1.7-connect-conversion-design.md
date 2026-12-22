@@ -453,6 +453,10 @@ documented guarantees (retried, nothing lost, order kept) with design
   failing one (§7.5). DocuSign holds back the whole configuration;
   signxline holds back only that envelope, so one envelope's bad payload
   can't stop a receiver getting every other envelope's events (D-0178).
+- A daily `connect.cleanup` job deletes deliveries finished more than
+  `connect.retention_days` ago, their snapshots, and the ended jobs of every
+  `connect.` kind. Nothing else deletes ended jobs, and Connect adds one per
+  message.
 - After the last attempt the head delivery is marked `failed`, logged at
   `warn` with the envelope ID, target and last status, counted in
   `signxline_connect_deliveries_total{result="failed"}`, and the next
@@ -479,6 +483,9 @@ documented guarantees (retried, nothing lost, order kept) with design
 - If any address of a name is refused, the target is refused.
 - The scheme is checked on every attempt too, so an `http` URL saved while
   private targets were allowed stops working once they are not.
+- An attempt also fails, and counts, when the message can't be put together:
+  an HMAC key, a document or the stored settings can't be read. A message is
+  never sent unsigned because its key can't be opened.
 - A refused target is `failed` at once with
   `last_error = "target not allowed"`.
 - When a configuration is saved or an envelope created, the URL's form and an

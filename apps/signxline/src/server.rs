@@ -140,7 +140,9 @@ async fn track(mut req: Request, next: Next) -> Response {
 }
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
-/// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
+/// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
+/// worker pool; the second sends webhook messages
+/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get up to 30 s. With
 /// any role it first refuses `api` ranges that
 /// [`check_api`](crate::config::check_api) refuses; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
@@ -251,12 +253,22 @@ async fn run(
         });
     }
     if role != ServeRole::Api {
-        let pool = WorkerPool::new(app.clone(), handlers, 4);
-        let stop = shutdown.clone();
-        tasks.spawn(async move {
-            pool.run(stop).await;
-            Ok(())
-        });
+        let connect = app.config.connect;
+        let pools = [
+            WorkerPool::new(app.clone(), handlers, 4),
+            WorkerPool::new(
+                app.clone(),
+                crate::worker::connect_handlers(&connect)?,
+                usize::try_from(connect.workers)?,
+            ),
+        ];
+        for pool in pools {
+            let stop = shutdown.clone();
+            tasks.spawn(async move {
+                pool.run(stop).await;
+                Ok(())
+            });
+        }
     }
     let signals = tokio::spawn(cancel_on_signal(shutdown.clone()));
     let mut result = Ok(());

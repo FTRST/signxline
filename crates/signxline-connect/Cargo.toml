@@ -14,10 +14,15 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signxline-core.workspace = true
+signxline-store.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+tempfile.workspace = true
+tracing-test = { workspace = true, features = ["no-env-filter"] }
