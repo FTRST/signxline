@@ -22,7 +22,8 @@ Connect jobs in a worker pool of their own.
 ("the spec"). Where the two differ, the spec wins and the plan is corrected.
 
 **How this was written:** with Claude Opus 5.6, without the Superpowers
-plugin, from the spec and the code on upstream `main` at `2f6c2f4`.
+plugin, from the spec and the code on upstream `main` at `2f6c2f4`, then
+reviewed by a separate Opus 5.6 pass, whose findings are worked in.
 
 ## Global Constraints
 
@@ -56,8 +57,10 @@ messages are not part of it (spec §13).
 
 ### Task 1: Core: Connect effects
 
-**Files:** modify `crates/signxline-core/src/envelope.rs`; create
-`crates/signxline-core/src/connect.rs`; modify `crates/signxline-core/src/lib.rs`.
+**Files:** modify `crates/signxline-core/src/{envelope,lib}.rs`,
+`crates/signxline-core/tests/envelope.rs`,
+`crates/signxline-api/src/{write,envelopes,audit}.rs`; create
+`crates/signxline-core/src/connect.rs`, `crates/signxline-core/tests/connect.rs`.
 
 - [ ] In `connect.rs`, add `ConnectEvent` with the ten events of design §11,
   `as_str` and `parse` as `EnvelopeStatus` has them.
@@ -68,9 +71,8 @@ messages are not part of it (spec §13).
   delivery, last signer with an unreached carbon copy, add, change and remove
   of a recipient on an open envelope, a recipient sent twice, a move to the
   bin, void, decline. Each row compares the full ordered event list.
-- [ ] Emit the effects. `route` compares recipient statuses before and after
-  itself, so every caller reports activations the same way. Sort by the order
-  spec §7.1 gives.
+- [ ] Emit the effects at the end of `apply`, by comparing the state before and
+  after it, so no branch can leave one out. Sort by the order spec §7.1 gives.
 - [ ] Add a test that `AuthenticationFailed` changes no state, yields one audit
   and one Connect effect, and is refused for a carbon copy or a closed envelope.
 - [ ] `write.rs` and `envelopes.rs` don't handle the new effect yet, and
@@ -79,9 +81,11 @@ messages are not part of it (spec §13).
 - [ ] Run `cargo test -p signxline-core -p signxline-api`. Commit
   `feat(core): Connect effects of envelope transitions`.
 
-### Task 2: Core: event matching and the HMAC key purpose
+### Task 2: Event matching, HMAC key purpose and the address guard
 
-**Files:** modify `crates/signxline-core/src/connect.rs`, `crypto.rs`.
+**Files:** modify `crates/signxline-core/src/{connect,crypto}.rs`, the root
+`Cargo.toml`; create `crates/signxline-connect/` (`Cargo.toml`, `src/lib.rs`,
+`config.rs`, `guard.rs`).
 
 - [ ] Add `UserFilter { all, users, excluded }` with `matches(sender)`, and
   `Subscription { events, .. }` with `wants(event)`. Unknown event names are
@@ -90,21 +94,27 @@ messages are not part of it (spec §13).
   excluded and not listed.
 - [ ] Add `SecretPurpose::ConnectHmac` (`"connect-hmac"`). Extend the existing
   purpose tests so a secret sealed for it opens for no other purpose.
-- [ ] Commit `feat(core): Connect subscriptions and HMAC secret purpose`.
+- [ ] `config.rs`: `ConnectConfig` with the settings of spec §9.
+- [ ] `guard.rs`: `allowed(IpAddr) -> bool` and `check_url(&str, &ConnectConfig)`
+  (scheme, length, user info, IP host). Test over a table with an address
+  inside and one just outside every range of spec §7.7, `::` included.
+- [ ] Commit `feat(connect): subscriptions, HMAC secret purpose, address guard`.
 
 ### Task 3: Store: migration, configurations, streams, documents
 
 **Files:** create `NNNN_connect.sql` in both migration folders; modify
 `crates/signxline-store/src/{lib,envelopes}.rs`, `sqlite/mod.rs`,
-`postgres/mod.rs`, `storetest/mod.rs`; create
-`crates/signxline-store/src/connect.rs`.
+`postgres/mod.rs`, `storetest/mod.rs`,
+`crates/signxline-api/tests/common/mod.rs` (`FaultTx` lists every `Tx`
+method); create `crates/signxline-store/src/connect.rs`.
 
 - [ ] Write the tables of spec §6, with foreign keys that cascade from
   `envelope`, and the two new columns of `document`.
 - [ ] `Tx` methods for configurations (insert, update, delete, get, list) and
   HMAC keys (insert, list, delete by index), each taking the account ID.
   Insert of a configuration (limit 20) and of a key (limit 2) lock the account
-  row first.
+  row first; the configuration takes its `connectId` from `next_connect_id`.
+- [ ] Insert and get for `connect_snapshot` and `envelope_event_notification`.
 - [ ] `Tx::append_delivery(new) -> seq`:
   1. upsert `connect_stream`, adding 1 to `next_seq`, `RETURNING` it (this
      locks the row on PostgreSQL);
@@ -115,15 +125,20 @@ messages are not part of it (spec §13).
 - [ ] `Tx::finish_delivery(id, outcome)`: lock the stream row, change the row
   only if it is `pending`, then enqueue the job of the next pending `seq`.
   A second call changes and enqueues nothing.
-- [ ] `Tx::record_attempt(id, status, error)`, `Tx::get_delivery(id)`,
+- [ ] `Tx::start_attempt(id)` (counts it, before the `POST`),
+  `Tx::record_failure(id, status, error)`, `Tx::get_delivery(id)`,
+  `Tx::repair_streams()` (spec §7.6),
   `Tx::delete_finished_deliveries(before)` (snapshots go with their last
   delivery).
 - [ ] `Tx::store_converted_document(..)`: PDF into `blob_id`, the old blob into
-  `source_blob_id`, no blob returned for deletion.
+  `source_blob_id`, no blob returned for deletion. `DocumentRow` and
+  `insert_document` take an optional source too, for a create that sends.
 - [ ] `storetest` cases: account isolation of every method; the limits under
   two concurrent inserts; `delivery_chain_never_strands`, which runs
   `append_delivery` and `finish_delivery` against each other 200 times and
-  checks that a pending head always has a queued job; `finish_twice`;
+  checks that a pending head always has a queued job; `finish_twice`; a job
+  used up by lost leases, after which `repair_streams` restarts the stream; a
+  `connectId` not reused after a delete;
   `converted_document_keeps_its_source`.
 - [ ] Run `make test` and `make test-pg`. Commit
   `feat(store): Connect tables and delivery streams`.
@@ -131,13 +146,19 @@ messages are not part of it (spec §13).
 ### Task 4: `/connect` operations
 
 **Files:** modify `api/operations.yaml`, `api/esignature.yaml` (generated),
-`crates/signxline-api/src/{routes,fields,lib}.rs`; create
+`crates/signxline-api/Cargo.toml`,
+`crates/signxline-api/src/{routes,fields,lib,state}.rs`,
+`apps/signxline/src/{config,server}.rs`, `examples/dev.yaml`,
+`apps/signxline/tests/{config,isolation}.rs`; create
 `crates/signxline-api/src/connect.rs`, `crates/signxline-api/tests/connect.rs`.
 
+- [ ] Add the `connect` section of spec §9 with range checks, and pass it into
+  `ApiState`.
 - [ ] Add the eight operations with their reference pages; run `make api`.
   `routes_match_contract` now fails with eight operations that have no route.
 - [ ] Add them to `Operation`, `ROUTES` and `handler_for`, with the small body
-  limit on `POST` and `PUT`.
+  limit on `POST` and `PUT`. Add their isolation cases in the same step: the
+  suite's `case(op)` has no wildcard arm, so it doesn't compile without them.
 - [ ] Write one parser for both `connectCustomConfiguration` and
   `eventNotification`, applying spec §5: honoured, ignored and refused fields.
 - [ ] Tests over HTTP, checked against the contract: create, read, update,
@@ -155,10 +176,11 @@ messages are not part of it (spec §13).
 **Files:** modify `crates/signxline-api/src/{write,envelopes,fields,connect}.rs`,
 `crates/signxline-api/tests/{connect,envelopes}.rs`.
 
-- [ ] Store `eventNotification` at create. Take it off `IGNORED_FIELDS` for the
-  create; it stays ignored in a `PUT` of an envelope.
+- [ ] Store `eventNotification` at create. `IGNORED_FIELDS` is shared by three
+  checks, so give the create a list of its own without the field; it stays
+  ignored in a `PUT` of an envelope and of its documents. Test all three.
 - [ ] Add `connect::enqueue(tx, envelope, events)`: match the targets, write one
-  snapshot if any target asks for a summary, call `append_delivery` per event
+  snapshot of all that any target asks for, call `append_delivery` per event
   and target. Return at once, with no further query, when nothing matches.
 - [ ] Call it from both the create in `envelopes.rs` and `attempt` in
   `write.rs`, after the envelope's rows are written, and remove Task 1's
@@ -171,21 +193,21 @@ messages are not part of it (spec §13).
 
 ### Task 6: `signxline-connect`: message, signature, guarded client
 
-**Files:** create `crates/signxline-connect/` (`Cargo.toml`, `src/lib.rs`,
-`payload.rs`, `sign.rs`, `guard.rs`, `client.rs`); modify the root `Cargo.toml`.
+**Files:** create `crates/signxline-connect/src/{payload,sign,client}.rs`;
+modify its `Cargo.toml` and `src/lib.rs`, and the root `Cargo.toml`.
 
 - [ ] `payload.rs`: build the body of spec §7.3. Test each event against a
-  checked-in JSON file, and the size cap dropping documents only.
+  checked-in JSON file, the size cap dropping documents only, and two targets
+  with different settings on one void: each gets only what it asked for.
 - [ ] `sign.rs`: base64(HMAC-SHA256(secret, body)) with `aws-lc-rs`. Test with
   the vectors of RFC 4231.
-- [ ] `guard.rs`: `allowed(IpAddr) -> bool`, tested over a table with at least
-  one address inside and one just outside every range of spec §7.7.
-- [ ] `client.rs`: check the URL's host when it is an IP literal, then send
+- [ ] `client.rs`: run `check_url` before every request, then send
   through a `reqwest` client with the filtering DNS hook, no redirects, no
-  proxy and the timeout.
+  proxy, the timeout, and `https_only` unless private targets are allowed.
 - [ ] Tests that must fail without the guard: `https://127.0.0.1/`,
   `https://[::1]/`, `https://[::ffff:10.0.0.1]/`, `https://2130706433/`, and a
-  name that the test resolver points at `10.0.0.1`. A redirect is a failed
+  name that the test resolver points at `10.0.0.1`, and an `http` URL saved
+  while private targets were allowed. A redirect is a failed
   attempt and its target gets no request.
 - [ ] Check the `Cargo.lock` diff. Commit
   `feat(connect): signed messages and a guarded client`.
@@ -193,24 +215,30 @@ messages are not part of it (spec §13).
 ### Task 7: Delivery job, worker pool, clean-up
 
 **Files:** create `crates/signxline-connect/src/deliver.rs`; modify
-`apps/signxline/src/{worker,server,config,lib}.rs`, `examples/dev.yaml`,
-`apps/signxline/tests/{worker,config}.rs`; create
+`apps/signxline/src/{worker,server,lib}.rs`,
+`apps/signxline/tests/worker.rs`; create
 `apps/signxline/tests/connect.rs`.
 
-- [ ] Add the `connect` section of spec §9 with range checks.
 - [ ] `deliver`: load the delivery (not pending: done); read the target
-  (gone or disabled: `dropped`); build, sign, post; then `finish_delivery`, or
-  `record_attempt` and a retry. It ends as `failed` after 33 attempts, after
+  (gone or disabled: `dropped`); `start_attempt`; build, sign, post; then
+  `finish_delivery`, or `record_failure` and a retry. Never `Permanent` while
+  the delivery is pending. It ends as `failed` after 33 attempts, after
   one when acknowledgement is not required, and at once for a refused address.
   Jobs are enqueued with 168 attempts.
 - [ ] Run `connect.deliver` in a second `WorkerPool` of `connect.workers`.
-  Split `handlers` so no pool has the other's kinds.
-- [ ] Add the daily `connect.cleanup` job, scheduled as the blob sweep is.
+  Build that pool inside `server::run`, so the `serve` functions keep their
+  signatures, and no pool has the other's kinds.
+- [ ] Add `signxline_connect_deliveries_total` by `result`; the `warn` line of
+  a failed delivery, without the URL's query; and one warning per
+  configuration that asks for HMAC with no key. Test each.
+- [ ] Add the daily `connect.cleanup` job, scheduled as the blob sweep is, and
+  `connect.repair` every five minutes.
 - [ ] End-to-end tests with a loopback receiver and
   `allow_private_targets: true`: done-when 2 of the spec, signatures included;
   a `500` then a `200`; order kept while the first event fails; a dead
   receiver doesn't delay another; an event written while the previous one is
-  being sent still arrives.
+  being sent still arrives; a deleted configuration's waiting event is dropped
+  and a new configuration's receiver gets nothing of it.
 - [ ] Drive `Delivered`, `Completed`, `Declined` and `AuthenticationFailed`
   through the core and store, and check they arrive (done-when 3).
 - [ ] Commit `feat(connect): delivery job with its own workers`.
@@ -218,7 +246,7 @@ messages are not part of it (spec §13).
 ### Task 8: `signxline-convert`
 
 **Files:** create `crates/signxline-convert/` (`Cargo.toml`, `src/lib.rs`,
-`gotenberg.rs`, `form.rs`).
+`gotenberg.rs`, `form.rs`); modify the root `Cargo.toml`.
 
 - [ ] The `Converter` trait and `NoConverter` of spec §8.1.
 - [ ] `form.rs`: a multipart writer with a random boundary and fixed file
@@ -238,6 +266,9 @@ their tests.
   default. Every existing `UNSUPPORTED_FILE_TYPE` test must pass unchanged.
 - [ ] With a fake converter, a `docx` is accepted on create and on both document
   `PUT`s, and a `pdf` without its header is still refused.
+- [ ] Carry the extension through `Spec` and `next_row`, which hard-codes
+  `pdf`, and choose the stored content type from it. Test `GET` of a draft's
+  `docx` after a create and after each `PUT`.
 - [ ] Commit `feat(api): accept convertible documents`.
 
 ### Task 10: Conversion on send
@@ -248,7 +279,9 @@ their tests.
 
 - [ ] One budget function: `min(send_budget_secs + 20 × non-PDF, 120)`.
 - [ ] Create with `status=sent`: convert, put the PDF blobs, then the
-  transaction. Sending a draft: the same between its two transactions, written
+  transaction, which writes each converted document with its source.
+  `Rows::build` pairs documents and blobs one to one today; give it a PDF and
+  an optional source for each. Sending a draft: the same between its two transactions, written
   with `store_converted_document`. PDF blobs are deleted when the write fails
   before its commit.
 - [ ] Tests: PDF and original are both stored in both paths; a failed
@@ -260,23 +293,26 @@ their tests.
 ### Task 11: Tests against a real Gotenberg
 
 **Files:** modify `Makefile`, `.github/workflows/ci.yml`; create
-`crates/signxline-convert/tests/gotenberg.rs` and small original fixtures.
+`crates/signxline-convert/tests/gotenberg.rs`,
+`apps/signxline/tests/convert.rs` and small original fixtures.
 
-- [ ] `make test-convert`: a Gotenberg image pinned by digest, on a Docker
-  network with no way out, as `test-s3` pins its image.
+- [ ] `make test-convert`: a Gotenberg image pinned by digest, on an internal
+  Docker network, with the tests run from a container on that network (an
+  internal network may publish no port to the host; check first).
 - [ ] Convert HTML, `docx`, `xlsx` and `png`. Check with `signxline-pdf` (a
   dev-dependency) that the first three hold searchable text.
+- [ ] Done-when 5 through the whole server: create and send with HTML, `docx`
+  and `xlsx`, and send such a draft; both blobs exist and the envelope is sent.
 - [ ] An HTML file and an `.rtf` holding HTML both link a listener on the test
-  host; the listener must get no request.
+  host. On an ordinary network the listener must get a request, which shows
+  the test can fail; on the internal one it must get none.
 - [ ] Commit `test(convert): run against Gotenberg`.
 
-### Task 12: Isolation, logs, documentation
+### Task 12: Logs and documentation
 
-**Files:** modify `apps/signxline/tests/{isolation,logs_envelopes}.rs`,
+**Files:** modify `apps/signxline/tests/logs_envelopes.rs`,
 `docs/compat/{decisions,matrix}.md`, `README.md`.
 
-- [ ] Every new operation in the isolation suite, each refusal paired with the
-  call that succeeds.
 - [ ] A log test with markers in an HMAC secret, a document and a URL query.
 - [ ] Write D-0170 to D-0178, amend D-0005 for `eventNotification`, and update
   the matrix rows that say "until Plan 1.7".

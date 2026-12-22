@@ -186,7 +186,9 @@ Added to `api/operations.yaml` and extracted (design §2.2):
   password.
 - At most 20 configurations per account (the limit the JSON SIM page
   gives); the 21st is refused (D-0171).
-- `connectId` is a positive integer as a string, assigned by the server.
+- `connectId` is a positive integer as a string, assigned by the server from
+  a counter on the account that never goes back. A reused ID would send a
+  deleted configuration's waiting events to the new one's receiver.
 - **HMAC keys** (reference pages `createConnectSecret`,
   `getConnectSecret`, `deleteConnectSecret`):
   - `POST /connect/secret` creates a key and answers `201`. It fails when
@@ -243,11 +245,14 @@ both folders, numbered at merge.
 - `connect_delivery`: `id`, `account_id`, `envelope_id`, `target`, `seq`,
   `event`, `recipient_id`, `occurred_at`, `snapshot_id`, `status`
   (`pending`, `delivered`, `failed`, `dropped`), `attempts`, `last_status`,
-  `last_error`, `finished_at`. Unique `(envelope_id, target, seq)`.
+  `last_error`, `job_id`, `finished_at`. Unique
+  `(envelope_id, target, seq)`.
 - Finished deliveries and their snapshots are deleted after
   `connect.retention_days` (30) by a daily job.
+- `account` gains `next_connect_id`.
 - `document` gains `source_blob_id` (nullable, unique) and
-  `source_extension`. Until the send, a non-PDF draft document has its
+  `source_extension`. After conversion `size`, `sha256` and `file_extension`
+  describe the PDF. Until the send, a non-PDF draft document has its
   original in `blob_id`. The send puts the PDF in `blob_id` and the original
   in `source_blob_id`. This needs its own store write:
   `replace_document` returns the old blob for deletion, which here would
@@ -347,6 +352,9 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   deliveries describe the event, not the envelope as it is later. Document
   bytes are not copied into the snapshot; they are attached when the body
   is built, since a sent envelope's documents don't change.
+- One snapshot serves every target of a transition, so it holds all that any
+  of them asked for. Each body is then cut down to what its own target asked
+  for. `voidedReason` is left out unless `includeEnvelopeVoidReason` is true.
 - A body larger than `connect.max_payload_bytes` (default 25 MB) drops
   the documents and sets a `documentsOmitted` note (D-0175); the summary
   stays.
@@ -417,8 +425,14 @@ documented guarantees (retried, nothing lost, order kept) with design
 - The 33 are counted in the delivery's own `attempts`, not the job's. A job
   whose lease runs out on its last attempt is failed by the store without
   its handler running, which would leave the delivery pending and block its
-  stream for ever. The job's `max_attempts` is 168, like the purge's, so
-  crashes and store outages don't use up a delivery's attempts.
+  stream for ever. The job's `max_attempts` is 168, like the purge's.
+- That alone isn't enough: a run that dies is claimed again when its lease
+  ends, with no backoff, so 168 crashes take under three hours. Two rules
+  close the gap. An attempt is counted *before* its `POST`, so a message that
+  kills the worker still ends as `failed` after 33. And a repair job, every
+  five minutes, finds streams whose first pending delivery has no queued or
+  running job and, with the stream locked, enqueues one. The handler never
+  ends its job for good while its delivery is pending.
 - Later deliveries of the same envelope and target wait behind the
   failing one (§7.5). DocuSign holds back the whole configuration;
   signxline holds back only that envelope, so one envelope's bad payload
@@ -440,10 +454,14 @@ documented guarantees (retried, nothing lost, order kept) with design
   `hyper-util` skips the resolver, so `https://169.254.169.254/` would pass
   a guard that lives only there. The parsed URL's host is therefore checked
   first, before every request.
-- Refused: loopback, `0.0.0.0/8`, private (RFC 1918, `fc00::/7`),
-  link-local, multicast, broadcast, reserved, `100.64.0.0/10`, and IPv6
-  forms that carry such an IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`,
-  6to4). If any address of a name is refused, the target is refused.
+- IPv4: every range that IANA's special-purpose registry lists as not
+  globally reachable is refused, and so are multicast and `240.0.0.0/4`.
+- IPv6: only `2000::/3` is allowed, less `2001::/23`, `2001:db8::/32` and
+  `2002::/16`. That leaves out `::`, `::1`, `fc00::/7`, `fe80::/10`,
+  `fec0::/10`, multicast, IPv4-mapped and both NAT64 prefixes.
+- If any address of a name is refused, the target is refused.
+- The scheme is checked on every attempt too, so an `http` URL saved while
+  private targets were allowed stops working once they are not.
 - A refused target is `failed` at once with
   `last_error = "target not allowed"`.
 - When a configuration is saved or an envelope created, the URL's form and an
@@ -521,7 +539,8 @@ are accepted only because design §2.3 lists `png` and `jpg`.
   the PDF stored as `blob_id` and the original as `source_blob_id`, then
   all documents go to the `Preparer`.
 - A draft keeps its originals until it is sent; `GET` of a draft's
-  document returns the original. A send of such a draft when the sidecar is
+  document returns the original, as `application/octet-stream` when it isn't
+  a PDF. A send of such a draft when the sidecar is
   no longer configured is `UNSUPPORTED_FILE_TYPE`.
 
 ## 9. Configuration
