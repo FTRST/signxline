@@ -55,6 +55,7 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, RawPathParams, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use signxline_connect::Settings;
 use signxline_core::envelope::{
     Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, Transition,
     TransitionError, apply,
@@ -67,6 +68,7 @@ use signxline_store::{
 };
 use time::{OffsetDateTime, UtcOffset};
 
+use crate::connect;
 use crate::custom_fields::NewCustomField;
 use crate::error::ApiError;
 use crate::guard::Caller;
@@ -111,8 +113,12 @@ pub async fn create_envelope(
     let (raw, mut parts) = read_definition(req).await?;
     let ignored = crate::fields::check_fields(&raw)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let definition: EnvelopeDefinition = parse_json(&raw)?;
+    let mut definition: EnvelopeDefinition = parse_json(&raw)?;
     drop(raw);
+    let notification = match definition.event_notification.take() {
+        Some(input) => input.into_settings(state.connect.allow_private_targets)?,
+        None => None,
+    };
     let checked = check_definition(definition)?;
     let now = now_millis(&*state.oauth.clock);
 
@@ -150,6 +156,7 @@ pub async fn create_envelope(
         transform_pdf_fields,
         recipients,
         custom_fields,
+        notification,
         draft,
         sent,
     };
@@ -290,6 +297,8 @@ struct NewEnvelope {
     transform_pdf_fields: bool,
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
+    /// The envelope's `eventNotification`.
+    notification: Option<Settings>,
     draft: EnvelopeState,
     sent: Option<Transition>,
 }
@@ -345,6 +354,22 @@ async fn finish(
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     write_rows(&mut *tx, caller, &rows, metas, &audit).await?;
+    if let Some(settings) = &new.notification {
+        connect::store_notification(&mut *tx, &target, settings).await?;
+    }
+    let events: Vec<_> = new
+        .sent
+        .iter()
+        .flat_map(|sent| &sent.effects)
+        .filter_map(|effect| match effect {
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => Some((*event, *recipient_id)),
+            _ => None,
+        })
+        .collect();
+    connect::enqueue(&mut *tx, &target, rows.envelope.sender_user_id, &events).await?;
     tx.commit()
         .await
         .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
@@ -507,7 +532,7 @@ fn audit_events(
     );
     let mut events = vec![(audit_effect(CREATE_ACTION, create), new.draft.status)];
     if let Some(sent) = &new.sent {
-        // Task 5 of Plan 1.7 enqueues the Connect effects.
+        // `finish` enqueues the Connect effects.
         events.extend(
             sent.effects
                 .iter()

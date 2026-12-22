@@ -2,15 +2,19 @@
 
 mod common;
 
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use axum::http::{Method, StatusCode, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{Env, REST_HOST, account_path, env, error_code};
+use common::{CommitMode, Env, REST_HOST, account_path, env, error_code, inline_doc, pdf, person};
 use serde_json::{Value, json};
 use signxline_api::ApiError;
-use signxline_api::connect::parse_notification;
-use signxline_core::SecretPurpose;
-use signxline_store::Role;
+use signxline_api::connect::NotificationInput;
+use signxline_core::{EnvelopeId, SecretPurpose, UserId};
+use signxline_store::{CONNECT_DELIVER_KIND, ConnectTarget, DeliveryRow, DeliveryStatus, Role};
 
 const LIST: &str = "Connect_GetConnectConfigs";
 const CREATE: &str = "Connect_PostConnectConfiguration";
@@ -447,7 +451,11 @@ async fn secrets_are_shown_once_and_go_by_index() {
 
 #[test]
 fn a_notification_follows_the_same_rules() {
-    let parse = |body: Value| parse_notification(&serde_json::to_vec(&body).unwrap(), false);
+    let parse = |body: Value| {
+        let input: NotificationInput = serde_json::from_value(body).unwrap();
+        input.into_settings(false)
+    };
+    assert_eq!(parse(json!({})), Ok(None));
     let base = json!({
         "url": "https://hooks.example.test/",
         "events": ["envelope-sent"],
@@ -455,7 +463,7 @@ fn a_notification_follows_the_same_rules() {
         "includeHMAC": "true",
         "requireAcknowledgment": "false",
     });
-    let settings = parse(base.clone()).unwrap();
+    let settings = parse(base.clone()).unwrap().unwrap();
     assert_eq!(settings.url, "https://hooks.example.test/");
     assert_eq!(settings.events, ["envelope-sent"]);
     assert_eq!(settings.include_data, ["recipients"]);
@@ -503,4 +511,344 @@ fn a_notification_follows_the_same_rules() {
         body["url"] = url;
         assert_eq!(parse(body), Err(ApiError::InvalidRequestParameter));
     }
+}
+
+// -------------------------------------------------------------- deliveries
+
+const ALL_EVENTS: [&str; 5] = [
+    "envelope-sent",
+    "envelope-voided",
+    "recipient-sent",
+    "envelope-corrected",
+    "envelope-completed",
+];
+
+/// An enabled configuration for every sender and [`ALL_EVENTS`], with
+/// `fields` over it: its ID.
+async fn configure(e: &Env, fields: Value) -> u32 {
+    let token = e.token_a(&e.admin_a).await;
+    let mut body = with(json!({"allowEnvelopePublish": "true", "events": ALL_EVENTS}));
+    for (name, value) in fields.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    let (status, answer) = post(e, &token, &body).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    answer["connectId"].as_str().unwrap().parse().unwrap()
+}
+
+/// An envelope with one document and these signers, all in one order.
+fn definition(status: &str, signers: &[u32]) -> Value {
+    let signers: Vec<Value> = signers.iter().map(|id| person(*id, 1)).collect();
+    json!({
+        "status": status,
+        "emailSubject": "Subject",
+        "documents": [inline_doc(1, &pdf(100))],
+        "recipients": {"signers": signers},
+        "customFields": {"textCustomFields": [{"fieldId": "5", "name": "A", "value": "a"}]},
+    })
+}
+
+/// Sends everything that waits, as the worker would: claims each job, takes
+/// its delivery and ends it as delivered. In the order of each stream.
+async fn drain(e: &Env) -> Vec<DeliveryRow> {
+    let mut sent = Vec::new();
+    loop {
+        let lease = Duration::from_secs(60);
+        let kinds = [CONNECT_DELIVER_KIND];
+        let jobs = e.store.claim_jobs("w", &kinds, 100, lease).await.unwrap();
+        if jobs.is_empty() {
+            return sent;
+        }
+        for job in jobs {
+            let account = job.payload["accountId"].as_str().unwrap().parse().unwrap();
+            let id = job.payload["deliveryId"].as_str().unwrap().parse().unwrap();
+            let mut tx = e.store.begin().await.unwrap();
+            sent.push(tx.get_delivery(account, id).await.unwrap().unwrap());
+            let ok = DeliveryStatus::Delivered;
+            let at = common::t0();
+            let done = tx
+                .finish_delivery(account, id, ok, Some(200), None, at)
+                .await;
+            assert!(done.unwrap());
+            tx.commit().await.unwrap();
+        }
+    }
+}
+
+type Got = (&'static str, Option<u32>);
+
+/// The events `target` got, in order.
+fn events_of(sent: &[DeliveryRow], target: ConnectTarget) -> Vec<Got> {
+    sent.iter()
+        .filter(|d| d.target == target)
+        .map(|d| (d.event.as_str(), d.recipient_id))
+        .collect()
+}
+
+async fn snapshot(e: &Env, delivery: &DeliveryRow) -> Value {
+    let mut tx = e.store.begin().await.unwrap();
+    let id = delivery.snapshot_id.unwrap();
+    tx.get_connect_snapshot(e.a.id, id).await.unwrap().unwrap()
+}
+
+async fn put_envelope(e: &Env, token: &str, id: EnvelopeId, body: Value) {
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let (status, answer) = e.on_envelope(op, id, "", token, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+const SENT_TO_TWO: [Got; 3] = [
+    ("envelope-sent", None),
+    ("recipient-sent", Some(1)),
+    ("recipient-sent", Some(2)),
+];
+
+#[tokio::test]
+async fn a_send_queues_its_events_in_order() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let config = ConnectTarget::Config(configure(&e, json!({})).await);
+
+    // Created as sent, with a receiver of its own that wants one event.
+    let mut body = definition("sent", &[2, 1]);
+    body["eventNotification"] = json!({
+        "url": "https://own.example.test/",
+        "events": ["recipient-sent"],
+        "eventData": {"version": "restv2.1"},
+    });
+    let id = e.create_envelope(&token, &body).await;
+    let sent = drain(&e).await;
+    assert!(
+        sent.iter()
+            .all(|d| d.envelope_id == id && d.snapshot_id.is_none())
+    );
+    assert_eq!(events_of(&sent, config), SENT_TO_TWO);
+    assert_eq!(events_of(&sent, ConnectTarget::Envelope), SENT_TO_TWO[1..]);
+
+    // A draft says nothing until it is sent, and then to its own receiver too.
+    body["status"] = json!("created");
+    let id = e.create_envelope(&token, &body).await;
+    assert_eq!(drain(&e).await, []);
+    put_envelope(&e, &token, id, json!({"status": "sent"})).await;
+    let sent = drain(&e).await;
+    assert_eq!(events_of(&sent, config), SENT_TO_TWO);
+    assert_eq!(events_of(&sent, ConnectTarget::Envelope), SENT_TO_TWO[1..]);
+
+    // A signer added after the send, then the void.
+    let added = json!({"signers": [person(3, 1)]});
+    let op = ("Recipients_PostRecipients", Method::POST);
+    let (status, answer) = e
+        .on_envelope(op, id, "/recipients", &token, Some(&added))
+        .await;
+    assert!(status.is_success(), "{answer}");
+    let void = json!({"status": "voided", "voidedReason": "why"});
+    put_envelope(&e, &token, id, void).await;
+    let sent = drain(&e).await;
+    let expected = [("recipient-sent", Some(3)), ("envelope-voided", None)];
+    assert_eq!(events_of(&sent, config), expected);
+
+    // A sent envelope moved to the recycle bin is voided.
+    let id = e.create_envelope(&token, &definition("sent", &[1])).await;
+    drain(&e).await;
+    let path = account_path(e.a.id, "/folders/recyclebin");
+    let body = json!({"envelopeIds": [id.to_string()]});
+    let (status, _, answer) = e
+        .call(
+            "Folders_PutFolderById",
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let sent = drain(&e).await;
+    assert_eq!(events_of(&sent, config), [("envelope-voided", None)]);
+}
+
+#[tokio::test]
+async fn only_receivers_that_asked_get_an_event() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let sender = e.sender_a.id.to_string();
+    let other = UserId::new().to_string();
+    let off = json!({"allowEnvelopePublish": "false"});
+    let only = |id: &str| json!({"allUsers": "false", "userIds": [id]});
+    let except = |id: &str| json!({"allUsersExcept": "true", "userIds": [id]});
+    configure(&e, off).await;
+    configure(&e, only(&other)).await;
+    configure(&e, except(&sender)).await;
+    configure(&e, json!({"events": ["envelope-completed"]})).await;
+    e.create_envelope(&token, &definition("sent", &[1])).await;
+    assert_eq!(e.faults.deliveries.load(Ordering::SeqCst), 0);
+
+    let chosen = [
+        configure(&e, only(&sender)).await,
+        configure(&e, except(&other)).await,
+    ];
+    let id = e.create_envelope(&token, &definition("sent", &[1])).await;
+    let targets: HashSet<_> = drain(&e).await.iter().map(|d| d.target).collect();
+    assert_eq!(targets, HashSet::from(chosen.map(ConnectTarget::Config)));
+
+    // The envelope's sender counts, not the admin who voids it.
+    let admin = e.token_a(&e.admin_a).await;
+    let void = json!({"status": "voided", "voidedReason": "why"});
+    put_envelope(&e, &admin, id, void).await;
+    let targets: HashSet<_> = drain(&e).await.iter().map(|d| d.target).collect();
+    assert_eq!(targets, HashSet::from(chosen.map(ConnectTarget::Config)));
+
+    // Another account's envelope is not A's to tell of.
+    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    let in_b = e.token(&e.sender_a, e.b.id, &["signature"]).await;
+    let path = account_path(e.b.id, "/envelopes");
+    let body = definition("sent", &[1]);
+    let (status, _, answer) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &path,
+            Some(&in_b),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(drain(&e).await, []);
+}
+
+#[tokio::test]
+async fn one_snapshot_holds_what_anyone_asked_for() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let data = |parts: &[&str]| json!({"eventData": {"version": "restv2.1", "includeData": parts}});
+    let bare = configure(&e, json!({})).await;
+    configure(&e, data(&["recipients"])).await;
+    configure(&e, data(&["custom_fields"])).await;
+    let id = e
+        .create_envelope(&token, &definition("sent", &[1, 2]))
+        .await;
+    let sent = drain(&e).await;
+    assert_eq!(sent.len(), 9);
+    let mut ids = HashSet::new();
+    for d in &sent {
+        let bare = d.target == ConnectTarget::Config(bare);
+        assert_eq!(d.snapshot_id.is_none(), bare, "{d:?}");
+        ids.extend(d.snapshot_id);
+    }
+    assert_eq!(ids.len(), 1);
+    let with_one = sent.iter().find(|d| d.snapshot_id.is_some()).unwrap();
+    let summary = snapshot(&e, with_one).await;
+    // As the envelope is after the send.
+    assert_eq!(summary["envelopeId"], id.to_string());
+    assert_eq!(summary["status"], "sent");
+    assert_eq!(summary["recipients"]["signers"][1]["status"], "sent");
+    assert_eq!(summary["customFields"]["textCustomFields"][0]["value"], "a");
+    assert!(summary.get("envelopeDocuments").is_none());
+
+    // The void has its own, and the first is as it was.
+    let void = json!({"status": "voided", "voidedReason": "why"});
+    put_envelope(&e, &token, id, void).await;
+    let voided = drain(&e).await;
+    let with_two = voided.iter().find(|d| d.snapshot_id.is_some()).unwrap();
+    assert_eq!(snapshot(&e, with_two).await["voidedReason"], "why");
+    assert_eq!(snapshot(&e, with_one).await, summary);
+}
+
+#[tokio::test]
+async fn a_thousand_recipients_share_one_snapshot() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let parts = json!({"eventData": {"version": "restv2.1", "includeData": ["recipients"]}});
+    configure(&e, parts).await;
+    let ids: Vec<u32> = (1..=1000).collect();
+    e.create_envelope(&token, &definition("sent", &ids)).await;
+    let sent = drain(&e).await;
+    assert_eq!(sent.len(), 1001);
+    let snapshots: HashSet<_> = sent.iter().map(|d| d.snapshot_id).collect();
+    assert_eq!(snapshots.len(), 1);
+}
+
+#[tokio::test]
+async fn a_change_that_is_not_committed_queues_nothing() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    configure(&e, json!({})).await;
+    let draft = e
+        .create_envelope(&token, &definition("created", &[1]))
+        .await;
+    e.faults.set_commit(CommitMode::Fail);
+    let path = account_path(e.a.id, "/envelopes");
+    let body = definition("sent", &[1]);
+    let (status, _, _) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let send = json!({"status": "sent"});
+    let (status, _) = e.on_envelope(op, draft, "", &token, Some(&send)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    e.faults.set_commit(CommitMode::Pass);
+    // Both got as far as queueing their two events.
+    assert_eq!(e.faults.deliveries.load(Ordering::SeqCst), 4);
+    assert_eq!(drain(&e).await, []);
+}
+
+#[tokio::test]
+async fn a_refused_notification_stores_nothing() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let path = account_path(e.a.id, "/envelopes");
+    let legacy = json!({
+        "url": "https://own.example.test/",
+        "envelopeEvents": [{"envelopeEventStatusCode": "Completed"}],
+    });
+    let private = json!({
+        "url": "https://169.254.169.254/",
+        "events": ["envelope-sent"],
+        "eventData": {"version": "restv2.1"},
+    });
+    for (notification, code) in [(legacy, NOT_OFFERED), (private, BAD_PARAM)] {
+        let mut body = definition("sent", &[1]);
+        body["eventNotification"] = notification;
+        let (status, _, answer) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(&body),
+            )
+            .await;
+        assert_refused(&(status, answer), code, code);
+    }
+    assert_eq!((e.envelope_count().await, e.blob_count()), (0, 0));
+}
+
+/// Only the create reads it; an update and new documents ignore it, a legacy
+/// one too (D-0005).
+#[tokio::test]
+async fn a_later_notification_is_ignored() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&token, &definition("created", &[1]))
+        .await;
+    let own = json!({"url": "x", "envelopeEvents": [{"envelopeEventStatusCode": "Sent"}]});
+    let body = json!({"documents": [inline_doc(2, &pdf(20))], "eventNotification": own});
+    let op = ("Documents_PutDocuments", Method::PUT);
+    let (status, answer) = e
+        .on_envelope(op, id, "/documents", &token, Some(&body))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let body = json!({"status": "sent", "eventNotification": own});
+    put_envelope(&e, &token, id, body).await;
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(tx.get_event_notification(e.a.id, id).await.unwrap(), None);
+    tx.rollback().await.unwrap();
+    assert_eq!(drain(&e).await, []);
 }

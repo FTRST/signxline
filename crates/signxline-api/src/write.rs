@@ -5,7 +5,8 @@
 //! (spec §7.3, D-0130), lets a pure function decide on a [`Change`], and
 //! writes the envelope's row with a compare-and-set on its `version`, then
 //! what changes of its recipients, its documents and its custom fields, then
-//! one audit event per effect, and commits. So two concurrent writes cannot
+//! one audit event per effect and the deliveries of its Connect events, and
+//! commits. So two concurrent writes cannot
 //! both win, and the audit chain cannot fork.
 //!
 //! The compare-and-set comes before every other write: on PostgreSQL it
@@ -40,6 +41,7 @@ use signxline_store::{
 };
 use time::OffsetDateTime;
 
+use crate::connect;
 use crate::envelopes::{now_millis, store_error};
 use crate::error::ApiError;
 use crate::guard::Caller;
@@ -536,6 +538,7 @@ where
     // Only the audit effects go on to `audit_rows`, which refuses any other.
     let retention = crate::jobs::draft_retention(&target.state.config);
     let mut events = Vec::with_capacity(change.events.len());
+    let mut connect_events = Vec::new();
     for (effect, status) in change.events {
         match effect {
             Effect::SchedulePurge { deleted_at } => {
@@ -543,11 +546,14 @@ where
                     .await
                     .map_err(store_error)?;
             }
-            // Task 5 of Plan 1.7 enqueues these.
-            Effect::Connect { .. } => {}
+            Effect::Connect {
+                event,
+                recipient_id,
+            } => connect_events.push((event, recipient_id)),
             effect @ Effect::Audit { .. } => events.push((effect, status)),
         }
     }
+    connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     let last = tx
         .last_audit_event(account, &viewer, envelope_id)
         .await
@@ -717,7 +723,8 @@ pub(crate) fn audit_rows(
                     &"a purge cannot be scheduled here",
                 ));
             }
-            // Dropped here, a receiver would never hear of it.
+            // Its callers enqueue it (`connect::enqueue`); dropped here, a
+            // receiver would never hear of it.
             Effect::Connect { .. } => {
                 return Err(ApiError::internal(
                     "write",

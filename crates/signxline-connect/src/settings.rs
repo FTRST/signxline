@@ -22,6 +22,24 @@ pub struct Settings {
     pub requires_acknowledgement: bool,
 }
 
+impl Settings {
+    /// Whether `eventData.includeData` names `part`.
+    pub fn wants(&self, part: &str) -> bool {
+        self.include_data.iter().any(|p| p == part)
+    }
+
+    /// Whether the envelope's documents go along.
+    pub fn wants_documents(&self) -> bool {
+        self.include_documents || self.wants("documents")
+    }
+
+    /// Whether messages carry an `envelopeSummary`: when any part of it is
+    /// asked for, the void reason included.
+    pub fn wants_summary(&self) -> bool {
+        !self.include_data.is_empty() || self.include_documents || self.include_void_reason
+    }
+}
+
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Settings")

@@ -184,7 +184,9 @@ Added to `api/operations.yaml` and extracted (design §2.2):
 - **`allUsersExcept: true`** turns `userIds` into an exclusion list.
   Ignoring it would send exactly the wrong users' envelopes. `allUsers`
   false with no `userIds` is `INVALID_REQUEST_PARAMETER`.
-- **`eventNotification`** follows the same rules. D-0005 accepts and ignores
+- **`eventNotification`** follows the same rules. It is read by the create
+  only; `PUT` of an envelope and of its documents still ignore it. An empty
+  object asks for nothing. D-0005 accepts and ignores
   it today, so a create that carries a legacy (aggregate or XML)
   `eventNotification` succeeds now and is refused after this plan, as design
   §11 asks. D-0171 records the change to D-0005.
@@ -352,7 +354,7 @@ Following `connect.schema-v2.json` and the JSON SIM page:
 - `retryCount` is the delivery's attempts so far, 0 on the first.
   `generatedDateTime` is the time of the event and does not change.
 - `envelopeSummary` is present when `includeData` asks for any part of
-  it, and holds the envelope as `GET /envelopes/{id}` would answer at the
+  it, or when documents or the void reason are asked for, and holds the envelope as `GET /envelopes/{id}` would answer at the
   time of the event, plus the parts asked for: `recipients`, `tabs` (empty
   until 1.4b stores tabs), `custom_fields`, `documents`
   (`includeData` has `documents`, or `includeDocuments` is true: each

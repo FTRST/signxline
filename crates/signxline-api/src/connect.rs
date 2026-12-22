@@ -1,6 +1,7 @@
 //! Connect configurations and HMAC keys (Plan 1.7 spec §5): the `/connect`
-//! operations, and [`parse_notification`] for an envelope's own
-//! `eventNotification`.
+//! operations, [`NotificationInput`] for an envelope's own
+//! `eventNotification`, and `enqueue`, which queues the events of a change
+//! for the receivers that asked for them.
 //!
 //! **Who.** Every operation, the reads too, needs an admin of the account:
 //! a configuration names a receiver, and the keys sign what it gets. Anyone
@@ -20,6 +21,7 @@
 //! operations, so theirs are signxline's own (D-0173). The key is the
 //! secret's text, not the bytes it encodes.
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::Json;
@@ -31,19 +33,22 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use signxline_connect::Settings;
 use signxline_connect::guard::check_url;
-use signxline_core::connect::UserFilter;
+use signxline_core::connect::{ConnectEvent, Subscription, UserFilter};
 use signxline_core::{SecretPurpose, UserId};
 use signxline_oauth::random;
-use signxline_store::{ConnectConfigRow, HmacKeyRow};
+use signxline_store::{ConnectConfigRow, ConnectTarget, HmacKeyRow, NewDelivery, Tx};
 use uuid::Uuid;
 
-use crate::envelopes::{PathParams, now_millis, optional_json_body, store_error};
+use crate::envelopes::{
+    PathParams, envelope_response, now_millis, optional_json_body, store_error,
+};
 use crate::error::ApiError;
 use crate::fields::asks;
 use crate::guard::Caller;
 use crate::json::parse_json;
 use crate::model::{bool_text, check_count, date_time, opt_str_or_bool, opt_str_or_num};
 use crate::state::ApiState;
+use crate::write::{Fresh, Target};
 
 /// The most configurations of an account (the JSON SIM page's limit).
 pub const MAX_CONFIGS: u32 = 20;
@@ -62,7 +67,7 @@ type Params = Result<RawPathParams, RawPathParamsRejection>;
 // ------------------------------------------------------------- requests
 
 /// The contract's `connectEventData`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EventData {
     #[serde(default)]
@@ -273,7 +278,7 @@ impl ConfigInput {
         at: time::OffsetDateTime,
         allow_private: bool,
     ) -> Result<ConnectConfigRow, ApiError> {
-        let settings = old.as_ref().map(stored_settings).transpose()?;
+        let settings = old.as_ref().map(|r| from_json(&r.settings)).transpose()?;
         let settings = self.common().settings(settings, allow_private)?;
         match self.configuration_type.as_deref() {
             Some("custom") => {}
@@ -285,8 +290,7 @@ impl ConfigInput {
             None if old.is_some() => {}
             _ => return Err(ApiError::InvalidRequestParameter),
         }
-        let settings = serde_json::to_value(&settings)
-            .map_err(|_| ApiError::internal("connect", &"the settings do not serialize"))?;
+        let settings = to_json(&settings)?;
         let given_users = self
             .user_ids
             .map(|ids| {
@@ -322,10 +326,10 @@ impl ConfigInput {
 }
 
 /// The contract's `eventNotification`. The `bool`s are refused when they ask
-/// for something.
-#[derive(Default, Deserialize)]
+/// for something. `Debug` shows nothing of it: the URL may hold a token.
+#[derive(Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct NotificationInput {
+pub struct NotificationInput {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -360,33 +364,155 @@ struct NotificationInput {
     include_oauth: bool,
 }
 
-/// The settings of an `eventNotification`, given as the JSON object it is in
-/// the envelope definition, by the rules of a configuration.
-pub fn parse_notification(body: &[u8], allow_private: bool) -> Result<Settings, ApiError> {
-    let input: NotificationInput = parse_json(body)?;
-    Common {
-        refused: first(&[
-            (input.use_soap_interface, "useSoapInterface"),
-            (input.envelope_events, "envelopeEvents"),
-            (input.recipient_events, "recipientEvents"),
-            (input.sign_message, "signMessageWithX509Cert"),
-            (
-                input.include_certificate_with_soap,
-                "includeCertificateWithSoap",
-            ),
-            (input.include_oauth, "includeOAuth"),
-        ]),
-        delivery_mode: input.delivery_mode,
-        event_data: input.event_data,
-        url: input.url,
-        events: input.events,
-        include_documents: input.include_documents,
-        include_certificate: input.include_certificate_of_completion,
-        include_void_reason: input.include_envelope_void_reason,
-        include_hmac: input.include_hmac,
-        requires_acknowledgement: input.require_acknowledgment,
+impl fmt::Debug for NotificationInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationInput").finish_non_exhaustive()
     }
-    .settings(None, allow_private)
+}
+
+impl NotificationInput {
+    /// The settings, by the rules of a configuration. An empty object asks
+    /// for nothing: `None`.
+    pub fn into_settings(self, allow_private: bool) -> Result<Option<Settings>, ApiError> {
+        if self == NotificationInput::default() {
+            return Ok(None);
+        }
+        Common {
+            refused: first(&[
+                (self.use_soap_interface, "useSoapInterface"),
+                (self.envelope_events, "envelopeEvents"),
+                (self.recipient_events, "recipientEvents"),
+                (self.sign_message, "signMessageWithX509Cert"),
+                (
+                    self.include_certificate_with_soap,
+                    "includeCertificateWithSoap",
+                ),
+                (self.include_oauth, "includeOAuth"),
+            ]),
+            delivery_mode: self.delivery_mode,
+            event_data: self.event_data,
+            url: self.url,
+            events: self.events,
+            include_documents: self.include_documents,
+            include_certificate: self.include_certificate_of_completion,
+            include_void_reason: self.include_envelope_void_reason,
+            include_hmac: self.include_hmac,
+            requires_acknowledgement: self.require_acknowledgment,
+        }
+        .settings(None, allow_private)
+        .map(Some)
+    }
+}
+
+// ------------------------------------------------------------ deliveries
+
+/// Stores a new envelope's own notification settings in `tx`.
+pub(crate) async fn store_notification(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    settings: &Settings,
+) -> Result<(), ApiError> {
+    let account = target.caller.account.id;
+    let stored = tx
+        .insert_event_notification(account, target.envelope_id, &to_json(settings)?)
+        .await
+        .map_err(store_error)?;
+    if stored {
+        Ok(())
+    } else {
+        Err(ApiError::internal("connect", &"the envelope is not there"))
+    }
+}
+
+/// Queues `events`, in order, for every receiver that asked for them, in the
+/// transaction of the change that caused them: they go out if and only if it
+/// commits. `sender` is the envelope's, not the caller. Call it after the
+/// envelope's rows are written, since it reads them.
+///
+/// Receivers that want a summary share one snapshot of the envelope with all
+/// that any of them asked for; each message is cut to its receiver's own
+/// settings when it is built (spec §7.3).
+pub(crate) async fn enqueue(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    sender: UserId,
+    events: &[(ConnectEvent, Option<u32>)],
+) -> Result<(), ApiError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let account = target.caller.account.id;
+    let envelope_id = target.envelope_id;
+    let mut receivers = Vec::new();
+    for row in tx.connect_configs(account).await.map_err(store_error)? {
+        if row.enabled && row.users.matches(sender) {
+            let to = ConnectTarget::Config(row.connect_id);
+            receivers.push((to, from_json(&row.settings)?));
+        }
+    }
+    let own = tx.get_event_notification(account, envelope_id).await;
+    if let Some(settings) = own.map_err(store_error)? {
+        receivers.push((ConnectTarget::Envelope, from_json(&settings)?));
+    }
+    let mut wanted = Vec::new();
+    for (to, mut settings) in receivers {
+        let asked = Subscription {
+            events: std::mem::take(&mut settings.events),
+        };
+        let events: Vec<_> = events.iter().filter(|(e, _)| asked.wants(*e)).collect();
+        if !events.is_empty() {
+            wanted.push((to, settings, events));
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+
+    let any = |f: fn(&Settings) -> bool| wanted.iter().any(|(_, s, _)| f(s));
+    let snapshot = if any(Settings::wants_summary) {
+        let now = Fresh::read(&mut *tx, target).await?;
+        let summary = envelope_response(
+            &now.envelope,
+            any(|s| s.wants("recipients") || s.wants("tabs")).then_some(&*now.recipients),
+            any(Settings::wants_documents).then_some(&*now.documents),
+            any(|s| s.wants("custom_fields")).then_some(&*now.custom_fields),
+        )?;
+        tx.insert_connect_snapshot(account, envelope_id, &to_json(&summary)?)
+            .await
+            .map_err(store_error)?
+    } else {
+        None
+    };
+    for (to, settings, events) in wanted {
+        for &(event, recipient_id) in events {
+            let delivery = NewDelivery {
+                account_id: account,
+                envelope_id,
+                target: to,
+                event,
+                recipient_id,
+                occurred_at: target.now,
+                snapshot_id: snapshot.filter(|_| settings.wants_summary()),
+            };
+            tx.append_delivery(&delivery)
+                .await
+                .map_err(store_error)?
+                .ok_or_else(|| ApiError::internal("connect", &"the envelope is not there"))?;
+        }
+    }
+    Ok(())
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<serde_json::Value, ApiError> {
+    serde_json::to_value(value)
+        .map_err(|_| ApiError::internal("connect", &"a value does not serialize"))
+}
+
+/// Stored settings. Ones that do not parse are a fault, logged without their
+/// contents.
+fn from_json(value: &serde_json::Value) -> Result<Settings, ApiError> {
+    Settings::deserialize(value)
+        .map_err(|_| ApiError::internal("connect", &"stored settings do not parse"))
 }
 
 // ------------------------------------------------------------ responses
@@ -430,15 +556,8 @@ struct EventDataResponse {
     include_data: Vec<String>,
 }
 
-/// The settings of a stored row. Settings that do not parse are a fault,
-/// logged without their contents.
-fn stored_settings(row: &ConnectConfigRow) -> Result<Settings, ApiError> {
-    Settings::deserialize(&row.settings)
-        .map_err(|_| ApiError::internal("connect", &"stored settings do not parse"))
-}
-
 fn response(row: &ConnectConfigRow) -> Result<ConfigResponse, ApiError> {
-    let settings = stored_settings(row)?;
+    let settings = from_json(&row.settings)?;
     Ok(ConfigResponse {
         connect_id: row.connect_id.to_string(),
         configuration_type: "custom",

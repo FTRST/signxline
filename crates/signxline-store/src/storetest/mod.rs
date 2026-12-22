@@ -4092,6 +4092,8 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
             .await
             .unwrap()
     );
+    let settings = json!({"url": "https://hooks.example/"});
+    assert!(tx.insert_event_notification(a, e, &settings).await.unwrap());
     tx.commit().await.unwrap();
 
     // The metas of both documents, by document ID.
@@ -4122,6 +4124,7 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
     assert!(tx.recipients(a, &v, e).await.unwrap().is_empty());
     assert!(tx.documents(a, &v, e).await.unwrap().is_empty());
     assert!(tx.custom_fields(a, &v, e).await.unwrap().is_empty());
+    assert_eq!(tx.get_event_notification(a, e).await.unwrap(), None);
     tx.rollback().await.unwrap();
 }
 

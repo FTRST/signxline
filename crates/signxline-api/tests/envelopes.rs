@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::{CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, error_code, t0};
 use serde_json::{Value, json};
-use signxline_api::fields::{IGNORED_FIELDS, REFUSED_FIELDS};
+use signxline_api::fields::{IGNORED_ON_CREATE, REFUSED_FIELDS};
 use signxline_api::model::{DocumentInput, EnvelopeDefinition};
 use signxline_api::recipients::RecipientInput;
 use signxline_api::{ApiConfig, ApiError, ApiState, Prepared, PreparedInput, Preparer};
@@ -834,7 +834,7 @@ async fn ignored_fields_accepted_and_logged_once() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let mut body = json!({"documents": [doc(1, &pdf(100))]});
-    for field in IGNORED_FIELDS {
+    for field in IGNORED_ON_CREATE {
         body[field] = json!({"anything": [1, 2]});
     }
     for _ in 0..2 {
@@ -851,13 +851,13 @@ async fn ignored_fields_accepted_and_logged_once() {
             .iter()
             .filter(|line| line.contains("ignored request field"))
             .collect();
-        for field in IGNORED_FIELDS {
+        for field in IGNORED_ON_CREATE {
             let n = logged.iter().filter(|line| has_word(line, field)).count();
             if n != 1 {
                 return Err(format!("{field} logged {n} times"));
             }
         }
-        if logged.len() != IGNORED_FIELDS.len() {
+        if logged.len() != IGNORED_ON_CREATE.len() {
             return Err(format!("{} ignored-field lines", logged.len()));
         }
         if logged.iter().any(|line| has_word(line, "somethingNew")) {

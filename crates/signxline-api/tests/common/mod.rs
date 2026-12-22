@@ -753,6 +753,9 @@ pub struct Faults {
     release: Notify,
     /// How many `insert_envelope` calls there were.
     pub insert_envelope_calls: AtomicUsize,
+    /// How many Connect deliveries were added, also in a transaction that
+    /// did not commit.
+    pub deliveries: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
     /// Every job enqueued through the REST state's store, in order, with the
@@ -772,6 +775,7 @@ impl Faults {
             committed: Notify::new(),
             release: Notify::new(),
             insert_envelope_calls: AtomicUsize::new(0),
+            deliveries: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
         }
@@ -965,11 +969,21 @@ macro_rules! fault_tx {
     };
 }
 
-/// Writes the `ConnectTx` impl of [`FaultTx`], which only forwards.
+/// Writes the `ConnectTx` impl of [`FaultTx`]: it forwards, and counts the
+/// deliveries added.
 macro_rules! fault_connect_tx {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> ConnectTx for FaultTx<'a> {
+            /// Counted, committed or not.
+            async fn append_delivery(
+                &mut self,
+                delivery: &NewDelivery,
+            ) -> Result<Option<(Uuid, u64)>, StoreError> {
+                self.faults.deliveries.fetch_add(1, Ordering::SeqCst);
+                self.inner.append_delivery(delivery).await
+            }
+
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.inner.$name($($arg),*).await
@@ -992,7 +1006,6 @@ fault_connect_tx! {
     get_event_notification(account: AccountId, envelope: EnvelopeId) -> Result<Option<Value>, StoreError>;
     insert_connect_snapshot(account: AccountId, envelope: EnvelopeId, summary: &Value) -> Result<Option<Uuid>, StoreError>;
     get_connect_snapshot(account: AccountId, id: Uuid) -> Result<Option<Value>, StoreError>;
-    append_delivery(delivery: &NewDelivery) -> Result<Option<(Uuid, u64)>, StoreError>;
     get_delivery(account: AccountId, id: Uuid) -> Result<Option<DeliveryRow>, StoreError>;
     start_attempt(account: AccountId, id: Uuid) -> Result<Option<u32>, StoreError>;
     record_failure(account: AccountId, id: Uuid, status: Option<u16>, error: &str) -> Result<bool, StoreError>;
