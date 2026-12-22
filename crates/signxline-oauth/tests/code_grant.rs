@@ -189,6 +189,22 @@ async fn set_status(e: &Env, user: &User, status: UserStatus) {
     tx.commit().await.unwrap();
 }
 
+/// Sets the scopes `key` allows to `allowed`, as an administrator taking a
+/// scope off the key would. The store has no call for that yet, so this
+/// writes the row of the test's own SQLite file.
+async fn set_allowed(e: &Env, key: IntegrationKeyId, allowed: &[&str]) {
+    let url = format!("sqlite://{}", e._dir.path().join("db.sqlite").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let done = sqlx::query("UPDATE integration_key SET allowed_scopes = ? WHERE id = ?")
+        .bind(serde_json::to_string(allowed).unwrap())
+        .bind(key.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1, "the key's row");
+    pool.close().await;
+}
+
 /// A new unused code of `key` for `user` with `scopes`, `REDIRECT` and
 /// `challenge`, valid for 2 minutes from the clock's time; the code.
 async fn store_code(
@@ -1117,6 +1133,57 @@ async fn disabled_user_refresh_refused() {
     assert_error(&res, OAuthError::InvalidGrant, "refresh, active again");
     let res = exchange(&e, auth, &code, REDIRECT, None).await;
     assert_error(&res, OAuthError::InvalidGrant, "the code, active again");
+}
+
+#[tokio::test]
+async fn withdrawn_scope_code_refused() {
+    let (e, key, user) = ready().await;
+    let auth = Auth::Basic(key, SECRET);
+    let code = store_code(&e, key, user.id, &["signature", "impersonation"], None).await;
+    // The control holds only scopes that stay on the key.
+    let control = store_code(&e, key, user.id, &["signature"], None).await;
+    set_allowed(&e, key, &["signature", "extended"]).await;
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    assert_error(
+        &res,
+        OAuthError::InvalidGrant,
+        "a code with a withdrawn scope",
+    );
+    assert!(stored_code(&e, &code).await.is_none(), "the code is used");
+    let res = exchange(&e, auth, &control, REDIRECT, None).await;
+    let t = tokens(&e, &res, "the control").await;
+    assert_eq!(t.scope, "signature");
+    // Burnt: with the scope back on the key, the code still gets nothing.
+    set_allowed(&e, key, &["signature", "impersonation", "extended"]).await;
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    assert_error(&res, OAuthError::InvalidGrant, "the code, scope back");
+}
+
+#[tokio::test]
+async fn withdrawn_scope_refresh_refused() {
+    let (e, key, user) = ready().await;
+    let auth = Auth::Basic(key, SECRET);
+    let first = issue(&e, key, user.id, &["signature", "impersonation"]).await;
+    // The control holds only scopes that stay on the key.
+    let control = issue(&e, key, user.id, &["signature"]).await;
+    set_allowed(&e, key, &["signature", "extended"]).await;
+    let res = refresh(&e, auth, &first.refresh, None).await;
+    assert_error(
+        &res,
+        OAuthError::InvalidGrant,
+        "a token with a withdrawn scope",
+    );
+    assert!(
+        refresh_row(&e, &first.refresh).await.is_none(),
+        "the token is used"
+    );
+    let res = refresh(&e, auth, &control.refresh, None).await;
+    let t = tokens(&e, &res, "the control").await;
+    assert_eq!(t.scope, "signature");
+    // Burnt: with the scope back on the key, the token still gets nothing.
+    set_allowed(&e, key, &["signature", "impersonation", "extended"]).await;
+    let res = refresh(&e, auth, &first.refresh, None).await;
+    assert_error(&res, OAuthError::InvalidGrant, "the token, scope back");
 }
 
 #[tokio::test]

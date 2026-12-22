@@ -3245,6 +3245,7 @@ dependencies = [
  "sha2",
  "signxline-core",
  "signxline-store",
+ "sqlx",
  "tempfile",
  "thiserror",
  "time",
