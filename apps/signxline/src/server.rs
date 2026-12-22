@@ -38,6 +38,7 @@ pub fn router(app: Arc<App>) -> Router {
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
+        app.config.connect,
     ));
     let oauth = signxline_oauth::router(shared);
     let api = signxline_api::router(api_state);
@@ -179,6 +180,7 @@ async fn run(
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
     // Every role: the worker's jobs read `api` too.
     crate::config::check_api(&app.config.api)?;
+    crate::config::check_connect(&app.config.connect)?;
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
         // A certificate or key that cannot be read stops start-up here,

@@ -5,7 +5,8 @@
 
 use figment::Jail;
 use signxline::config::{
-    ApiConfig, Config, HostsConfig, Mode, TlsConfig, check_serve_config, dev_http, load_config,
+    ApiConfig, Config, ConnectConfig, HostsConfig, Mode, TlsConfig, check_serve_config, dev_http,
+    load_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -539,6 +540,55 @@ fn unknown_key_in_hosts_errors() {
         jail.create_file("c.yaml", "hosts:\n  oath: [auth.example]\n")?;
         let err = load_config(Some("c.yaml".as_ref())).unwrap_err();
         assert!(err.to_string().contains("oath"), "{err}");
+        Ok(())
+    });
+}
+
+/// The ranges of `connect` (Plan 1.7 spec §9): each refusal names its key,
+/// and the edges pass.
+#[test]
+fn connect_limits_checked() {
+    fn set(c: &mut ConnectConfig, key: &str, value: u64) {
+        match key {
+            "max_payload_bytes" => c.max_payload_bytes = value,
+            "timeout_secs" => c.timeout_secs = value,
+            "workers" => c.workers = value.try_into().unwrap(),
+            "retention_days" => c.retention_days = value.try_into().unwrap(),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(serving().connect, ConnectConfig::default());
+    for (key, max) in [
+        ("max_payload_bytes", 1 << 30),
+        ("timeout_secs", 120),
+        ("workers", 64),
+        ("retention_days", 3650),
+    ] {
+        for (value, fine) in [(0, false), (1, true), (max, true), (max + 1, false)] {
+            let mut c = serving();
+            set(&mut c.connect, key, value);
+            if fine {
+                check_serve_config(&c).unwrap();
+            } else {
+                assert!(
+                    refused(&c).contains(&format!("connect.{key}")),
+                    "{key} {value}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn connect_section_loads() {
+    Jail::expect_with(|jail| {
+        jail.create_file("c.yaml", "connect:\n  timeout_secs: 10\n")?;
+        let cfg = load_config(Some("c.yaml".as_ref())).unwrap();
+        let expected = ConnectConfig {
+            timeout_secs: 10,
+            ..ConnectConfig::default()
+        };
+        assert_eq!(cfg.connect, expected);
         Ok(())
     });
 }

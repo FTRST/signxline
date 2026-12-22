@@ -33,6 +33,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use signxline_api::{ApiConfig, ApiState, Preparer, router};
 use signxline_apitool::Contract;
+use signxline_connect::ConnectConfig;
 use signxline_core::audit::{AuditRecord, verify_chain};
 use signxline_core::{
     AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret,
@@ -152,7 +153,13 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
         inner: store.clone(),
         faults: faults.clone(),
     });
-    let mut state = ApiState::new(oauth.clone(), api_store, blobs, config);
+    let mut state = ApiState::new(
+        oauth.clone(),
+        api_store,
+        blobs,
+        config,
+        ConnectConfig::default(),
+    );
     if let Some(preparer) = preparer {
         state.preparer = preparer;
     }

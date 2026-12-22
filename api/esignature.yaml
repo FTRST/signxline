@@ -5245,6 +5245,124 @@ definitions:
       value:
         type: string
     type: object
+  connectConfigResults:
+    properties:
+      configurations:
+        items:
+          $ref: '#/definitions/connectCustomConfiguration'
+        type: array
+      totalRecords:
+        type: string
+    type: object
+  connectCustomConfiguration:
+    properties:
+      allUsers:
+        type: string
+      allUsersExcept:
+        type: string
+      allowEnvelopePublish:
+        type: string
+      allowSalesforcePublish:
+        type: string
+      configurationType:
+        type: string
+      connectId:
+        type: string
+      deliveryMode:
+        type: string
+      disabledBy:
+        type: string
+      enableLog:
+        type: string
+      enableOAuthPerConfiguration:
+        type: string
+      envelopeEvents:
+        items:
+          type: string
+        type: array
+      eventData:
+        $ref: '#/definitions/connectEventData'
+      events:
+        items:
+          type: string
+        type: array
+      externalFolderId:
+        type: string
+      externalFolderLabel:
+        type: string
+      groupIds:
+        items:
+          type: string
+        type: array
+      includeCertSoapHeader:
+        type: string
+      includeCertificateOfCompletion:
+        type: string
+      includeDocumentFields:
+        type: string
+      includeDocuments:
+        type: string
+      includeEnvelopeVoidReason:
+        type: string
+      includeHMAC:
+        type: string
+      includeOAuth:
+        type: string
+      includeSenderAccountasCustomField:
+        type: string
+      includeTimeZoneInformation:
+        type: string
+      integratorManaged:
+        type: string
+      name:
+        type: string
+      oAuthConfiguration:
+        $ref: '#/definitions/connectOAuthConfig'
+      password:
+        type: string
+      pausePublish:
+        type: string
+      recipientEvents:
+        items:
+          type: string
+        type: array
+      requireMutualTls:
+        type: string
+      requiresAcknowledgement:
+        type: string
+      salesforceApiVersion:
+        type: string
+      salesforceAuthcode:
+        type: string
+      salesforceCallBackUrl:
+        type: string
+      salesforceDocumentsAsContentFiles:
+        type: string
+      senderOverride:
+        type: string
+      senderSelectableItems:
+        items:
+          type: string
+        type: array
+      sfObjects:
+        items:
+          $ref: '#/definitions/connectSalesforceObject'
+        type: array
+      signMessageWithX509Certificate:
+        type: string
+      soapNamespace:
+        type: string
+      urlToPublishTo:
+        type: string
+      useSoapInterface:
+        type: string
+      userIds:
+        items:
+          type: string
+        type: array
+      userName:
+        type: string
+    type: object
   connectEventData:
     properties:
       format:
@@ -5255,6 +5373,65 @@ definitions:
         type: array
       version:
         type: string
+    type: object
+  connectOAuthConfig:
+    properties:
+      authorizationServerUrl:
+        type: string
+      clientId:
+        type: string
+      clientSecret:
+        type: string
+      customParameters:
+        additionalProperties:
+          type: string
+        type: object
+      scope:
+        type: string
+    type: object
+  connectSalesforceField:
+    properties:
+      dsAttribute:
+        type: string
+      dsLink:
+        type: string
+      dsNode:
+        type: string
+      id:
+        type: string
+      sfField:
+        type: string
+      sfFieldName:
+        type: string
+      sfFolder:
+        type: string
+      sfLockedValue:
+        type: string
+    type: object
+  connectSalesforceObject:
+    properties:
+      active:
+        type: string
+      description:
+        type: string
+      id:
+        type: string
+      insert:
+        type: string
+      onCompleteOnly:
+        type: string
+      selectFields:
+        items:
+          $ref: '#/definitions/connectSalesforceField'
+        type: array
+      sfObject:
+        type: string
+      sfObjectName:
+        type: string
+      updateFields:
+        items:
+          $ref: '#/definitions/connectSalesforceField'
+        type: array
     type: object
   connectedData:
     properties:
@@ -16534,6 +16711,184 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accounts/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/connect:
+    get:
+      operationId: Connect_GetConnectConfigs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/connectConfigResults'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Connect_PostConnectConfiguration
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: connectCustomConfiguration
+        required: false
+        schema:
+          $ref: '#/definitions/connectCustomConfiguration'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/connectCustomConfiguration'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Connect_PutConnectConfiguration
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: connectCustomConfiguration
+        required: false
+        schema:
+          $ref: '#/definitions/connectCustomConfiguration'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/connectCustomConfiguration'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/connect/secret:
+    get:
+      operationId: ConnectHMAC_GetConnectSecret
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/getconnectsecret/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: ConnectHMAC_CreateConnectSecret
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      responses:
+        '201': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/createconnectsecret/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/connect/secret/{keyId}:
+    delete:
+      operationId: ConnectHMAC_DeleteConnectSecret
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: keyId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/deleteconnectsecret/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/connect/{connectId}:
+    delete:
+      operationId: Connect_DeleteConnectConfig
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: connectId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Connect_GetConnectConfig
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: connectId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/connectConfigResults'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/connect/connectconfigurations/get/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

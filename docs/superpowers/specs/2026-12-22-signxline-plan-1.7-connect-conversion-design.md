@@ -169,11 +169,18 @@ Added to `api/operations.yaml` and extracted (design §2.2):
   lists) are refused the same way, and so is a missing `version`, which
   the published spec defines as XML. The code is
   `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field.
+- **`PUT` changes the fields it is given** and keeps the others, `eventData`
+  as a whole. The reference page doesn't say (D-0171). Replacing everything
+  would switch a configuration off, and drop its waiting events, whenever
+  `allowEnvelopePublish` is left out of a rename. An unknown `connectId` is
+  `INVALID_REQUEST_PARAMETER`.
 - **Security settings are refused, not ignored,** when they ask for
   something: `requireMutualTls`, `signMessageWithX509Certificate`,
-  `includeOAuth`, `enableOAuthPerConfiguration`, and their
-  `eventNotification` counterparts. A caller must not believe a delivery is
-  protected in a way it is not.
+  `includeOAuth`, `enableOAuthPerConfiguration`, `oAuthConfiguration`,
+  `password`, `includeCertSoapHeader`, and their `eventNotification`
+  counterparts. A caller must not believe a delivery is protected in a way
+  it is not. `pausePublish` and `groupIds` are refused for the same reason:
+  ignoring them would send what the caller meant to hold back.
 - **`allUsersExcept: true`** turns `userIds` into an exclusion list.
   Ignoring it would send exactly the wrong users' envelopes. `allUsers`
   false with no `userIds` is `INVALID_REQUEST_PARAMETER`.
@@ -194,6 +201,7 @@ Added to `api/operations.yaml` and extracted (design §2.2):
   - `POST /connect/secret` creates a key and answers `201`. It fails when
     the account already has 2 keys (design §11; the HMAC page allows up to
     100 headers, D-0173).
+  - The key is the secret's text as shown, not the bytes it encodes.
   - `GET /connect/secret` lists the account's keys, "truncated to
     preserve security": each secret shows only its first four characters,
     as the HMAC set-up page says the UI does. The full secret is shown only

@@ -15,6 +15,7 @@ use axum::routing::{MethodRouter, delete, get, post, put};
 
 use crate::account;
 use crate::audit;
+use crate::connect;
 use crate::custom_fields;
 use crate::disclosure;
 use crate::documents;
@@ -70,6 +71,14 @@ pub enum Operation {
     FoldersGetFolders,
     FoldersGetFolderItems,
     FoldersPutFolderById,
+    ConnectGetConnectConfigs,
+    ConnectPostConnectConfiguration,
+    ConnectPutConnectConfiguration,
+    ConnectGetConnectConfig,
+    ConnectDeleteConnectConfig,
+    ConnectHmacGetConnectSecret,
+    ConnectHmacCreateConnectSecret,
+    ConnectHmacDeleteConnectSecret,
 }
 
 impl Operation {
@@ -115,6 +124,14 @@ impl Operation {
             Operation::FoldersGetFolders => "Folders_GetFolders",
             Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
             Operation::FoldersPutFolderById => "Folders_PutFolderById",
+            Operation::ConnectGetConnectConfigs => "Connect_GetConnectConfigs",
+            Operation::ConnectPostConnectConfiguration => "Connect_PostConnectConfiguration",
+            Operation::ConnectPutConnectConfiguration => "Connect_PutConnectConfiguration",
+            Operation::ConnectGetConnectConfig => "Connect_GetConnectConfig",
+            Operation::ConnectDeleteConnectConfig => "Connect_DeleteConnectConfig",
+            Operation::ConnectHmacGetConnectSecret => "ConnectHMAC_GetConnectSecret",
+            Operation::ConnectHmacCreateConnectSecret => "ConnectHMAC_CreateConnectSecret",
+            Operation::ConnectHmacDeleteConnectSecret => "ConnectHMAC_DeleteConnectSecret",
         }
     }
 }
@@ -256,6 +273,42 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/folders/{folderId}",
         Operation::FoldersPutFolderById,
     ),
+    (Method::GET, "/connect", Operation::ConnectGetConnectConfigs),
+    (
+        Method::POST,
+        "/connect",
+        Operation::ConnectPostConnectConfiguration,
+    ),
+    (
+        Method::PUT,
+        "/connect",
+        Operation::ConnectPutConnectConfiguration,
+    ),
+    (
+        Method::GET,
+        "/connect/{connectId}",
+        Operation::ConnectGetConnectConfig,
+    ),
+    (
+        Method::DELETE,
+        "/connect/{connectId}",
+        Operation::ConnectDeleteConnectConfig,
+    ),
+    (
+        Method::GET,
+        "/connect/secret",
+        Operation::ConnectHmacGetConnectSecret,
+    ),
+    (
+        Method::POST,
+        "/connect/secret",
+        Operation::ConnectHmacCreateConnectSecret,
+    ),
+    (
+        Method::DELETE,
+        "/connect/secret/{keyId}",
+        Operation::ConnectHmacDeleteConnectSecret,
+    ),
 ];
 
 /// The REST routes, answering only on the REST hosts (D-0132). As the
@@ -352,6 +405,14 @@ fn handler_for(
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),
         Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
+        Operation::ConnectGetConnectConfigs => get(connect::list_configs),
+        Operation::ConnectPostConnectConfiguration => post(connect::create_config).layer(small),
+        Operation::ConnectPutConnectConfiguration => put(connect::update_config).layer(small),
+        Operation::ConnectGetConnectConfig => get(connect::get_config),
+        Operation::ConnectDeleteConnectConfig => delete(connect::delete_config),
+        Operation::ConnectHmacGetConnectSecret => get(connect::list_secrets),
+        Operation::ConnectHmacCreateConnectSecret => post(connect::create_secret),
+        Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
     }
 }
 

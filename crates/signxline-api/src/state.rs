@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use signxline_connect::ConnectConfig;
 use signxline_oauth::OAuthState;
 use signxline_store::{Blobs, Store};
 
@@ -19,6 +20,7 @@ pub struct ApiState {
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
     pub config: ApiConfig,
+    pub connect: ConnectConfig,
     /// Preparation of documents on send (spec §8.4).
     pub preparer: Arc<dyn Preparer>,
     /// The ignored fields already logged in this process (D-0005).
@@ -33,12 +35,14 @@ impl ApiState {
         store: Arc<dyn Store>,
         blobs: Blobs,
         config: ApiConfig,
+        connect: ConnectConfig,
     ) -> ApiState {
         ApiState {
             oauth,
             store,
             blobs,
             config,
+            connect,
             preparer: Arc::new(HeaderCheck),
             ignored: IgnoredFieldLog::default(),
         }
@@ -49,6 +53,7 @@ impl fmt::Debug for ApiState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ApiState")
             .field("config", &self.config)
+            .field("connect", &self.connect)
             .finish_non_exhaustive()
     }
 }
