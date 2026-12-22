@@ -45,11 +45,12 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse, Consent,
-    CustomFieldRow, DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, InstanceInfo,
-    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewJob, Purge,
-    RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
-    StoreError, Tx, User, UserStatus, Viewer,
+    Account, AuditEventRow, AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, CodeUse,
+    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus,
+    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, HmacKeyRow, InstanceInfo,
+    IntegrationKey, Job, KeyPurpose, LoginSession, Membership, Migration, NewDelivery, NewJob,
+    Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey,
+    Store, StoreError, Tx, User, UserStatus, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -957,6 +958,42 @@ macro_rules! fault_tx {
     };
 }
 
+/// Writes the `ConnectTx` impl of [`FaultTx`], which only forwards.
+macro_rules! fault_connect_tx {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl<'a> ConnectTx for FaultTx<'a> {
+            $(
+                async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+        }
+    };
+}
+
+fault_connect_tx! {
+    insert_connect_config(config: &ConnectConfigRow, max: u32) -> Result<Option<u32>, StoreError>;
+    update_connect_config(config: &ConnectConfigRow) -> Result<bool, StoreError>;
+    delete_connect_config(account: AccountId, connect_id: u32) -> Result<bool, StoreError>;
+    get_connect_config(account: AccountId, connect_id: u32) -> Result<Option<ConnectConfigRow>, StoreError>;
+    connect_configs(account: AccountId) -> Result<Vec<ConnectConfigRow>, StoreError>;
+    insert_hmac_key(key: &HmacKeyRow, max: u32) -> Result<bool, StoreError>;
+    hmac_keys(account: AccountId) -> Result<Vec<HmacKeyRow>, StoreError>;
+    delete_hmac_key(account: AccountId, index: u32) -> Result<bool, StoreError>;
+    insert_event_notification(account: AccountId, envelope: EnvelopeId, settings: &Value) -> Result<bool, StoreError>;
+    get_event_notification(account: AccountId, envelope: EnvelopeId) -> Result<Option<Value>, StoreError>;
+    insert_connect_snapshot(account: AccountId, envelope: EnvelopeId, summary: &Value) -> Result<Option<Uuid>, StoreError>;
+    get_connect_snapshot(account: AccountId, id: Uuid) -> Result<Option<Value>, StoreError>;
+    append_delivery(delivery: &NewDelivery) -> Result<Option<(Uuid, u64)>, StoreError>;
+    get_delivery(account: AccountId, id: Uuid) -> Result<Option<DeliveryRow>, StoreError>;
+    start_attempt(account: AccountId, id: Uuid) -> Result<Option<u32>, StoreError>;
+    record_failure(account: AccountId, id: Uuid, status: Option<u16>, error: &str) -> Result<bool, StoreError>;
+    finish_delivery(account: AccountId, id: Uuid, outcome: DeliveryStatus, status: Option<u16>, error: Option<&str>, at: OffsetDateTime) -> Result<bool, StoreError>;
+    repair_streams(max: u32) -> Result<u32, StoreError>;
+    delete_finished_deliveries(before: OffsetDateTime) -> Result<u64, StoreError>;
+}
+
 fault_tx! {
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
@@ -1045,6 +1082,12 @@ fault_tx! {
         envelope: EnvelopeId,
         document: &DocumentRow,
     ) -> Result<Option<BlobMeta>, StoreError>;
+    store_converted_document(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<bool, StoreError>;
     delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
         -> Result<Option<BlobMeta>, StoreError>;
     custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)

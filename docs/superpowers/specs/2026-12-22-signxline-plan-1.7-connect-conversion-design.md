@@ -221,18 +221,19 @@ Added to `api/operations.yaml` and extracted (design §2.2):
 Logical model of design §4, physical schema here. One new migration in
 both folders, numbered at merge.
 
-- `connect_config`: `account_id`, `connect_id`, `name`, `url`,
-  `all_users`, `user_ids` (JSON), `users_excluded`, `requires_ack`, `enabled`, `events` (JSON), `include_data`
-  (JSON), `include_documents`, `include_certificate`,
-  `include_void_reason`, `hmac`, `created_at`, `updated_at`. Unique
-  `(account_id, connect_id)`.
+- `connect_config`: `account_id`, `connect_id`, `name`, `enabled`,
+  `all_users`, `users_excluded`, `user_ids` (JSON), `settings` (JSON),
+  `created_at`, `updated_at`. Primary key `(account_id, connect_id)`.
+  `settings` holds the URL, events, include options, HMAC and
+  acknowledgement flags. The store never reads it, and an
+  `eventNotification` is stored in the same form.
 - `hmac_key`: `id` (GUID, internal only), `account_id`, `secret`
   (sealed with `KeyRing::seal_secret` under a new `SecretPurpose`, owner the
   key's `id`, D-0122), `prefix` (the first four characters, for `GET`),
-  `created_at`. The API's `keyId` is the row's one-based position by
-  `created_at`, then `id`, worked out on read.
-- `envelope_event_notification`: `envelope_id` (primary key), the same
-  fields as a configuration minus the user filter, stored at create.
+  `seq`, `created_at`. The API's `keyId` is the row's one-based position by
+  `seq`, worked out on read; two keys can share a `created_at`.
+- `envelope_event_notification`: `envelope_id` (primary key) and
+  `settings` (JSON), stored at create.
   `PUT` of the envelope does not change it.
 - `connect_stream`: `envelope_id`, `target` (`config:<connectId>` or
   `envelope`), `next_seq`. Primary key `(envelope_id, target)`. Its row is
@@ -375,11 +376,14 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   (envelope, target) with a dedupe key, loses events: a dedupe key also
   matches a *running* job, so an event committed just after that job's last
   read enqueues nothing and is never sent. Instead:
-  - Writing a delivery locks the `connect_stream` row, takes `next_seq`, and
-    enqueues a `connect.deliver` job only if no earlier delivery of the
-    stream is pending.
+  - The rule: a stream's *head*, its first pending delivery, has a job that is
+    queued or running, and no other delivery has.
+  - Writing a delivery locks the `connect_stream` row, takes `next_seq`, then
+    restores the rule: it enqueues a `connect.deliver` job if the head has no
+    live one.
   - Finishing a delivery (delivered, failed or dropped) locks the same row
-    and, in the same transaction, enqueues the job of the next pending one.
+    and restores the rule in the same transaction. So does the repair job of
+    §7.6, and any new event does for its own stream.
   - Both hold the lock, so one of them always sees the other. On SQLite the
     single writer gives the same guarantee. A `storetest` case runs the two
     against each other on both drivers.

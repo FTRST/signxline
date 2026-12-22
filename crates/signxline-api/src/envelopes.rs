@@ -430,6 +430,7 @@ impl Rows {
                 blob_id: meta.id,
                 size: meta.size,
                 sha256: meta.sha256,
+                source: None,
             })
             .collect();
         let mut recipients = Vec::with_capacity(new.recipients.len());

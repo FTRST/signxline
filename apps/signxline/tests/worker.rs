@@ -516,6 +516,7 @@ async fn pool_runs_purge_and_sweep() {
         blob_id: meta.id,
         size: meta.size,
         sha256: meta.sha256,
+        source: None,
     };
     assert!(
         tx.insert_document(account.id, &viewer, envelope.id, &document)

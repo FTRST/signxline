@@ -61,6 +61,31 @@ pub struct DocumentRow {
     pub blob_id: BlobId,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// What the document was converted from. The rest of the row is then
+    /// about the PDF.
+    pub source: Option<SourceDocument>,
+}
+
+/// The original of a converted document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDocument {
+    pub blob_id: BlobId,
+    pub file_extension: String,
+}
+
+/// A document's source from its two columns, which are set together.
+pub(crate) fn source_from_db(
+    blob_id: Option<String>,
+    file_extension: Option<String>,
+) -> Result<Option<SourceDocument>, StoreError> {
+    match (blob_id, file_extension) {
+        (None, None) => Ok(None),
+        (Some(blob_id), Some(file_extension)) => Ok(Some(SourceDocument {
+            blob_id: crate::time_text::id(&blob_id)?,
+            file_extension,
+        })),
+        _ => Err(StoreError::Db("bad document source in the database".into())),
+    }
 }
 
 /// A recipient of an envelope. `Debug` shows the access code hash only as

@@ -5,6 +5,8 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
+mod connect;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -29,6 +31,8 @@ use crate::{
     RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
     StoreError, User, UserStatus, Viewer, migration_checksum,
 };
+
+use connect::*;
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -127,6 +131,18 @@ const CASES: &[(&str, Case)] = cases![
     purge_removes_children_and_blob_rows,
     purge_keeps_audit_events,
     restore_races_purge,
+    connect_config_roundtrip_and_scope,
+    connect_id_never_reused,
+    connect_limits_hold_concurrently,
+    hmac_keys_go_by_index,
+    notification_and_snapshot_scoped,
+    deliveries_go_out_one_by_one,
+    delivery_attempts_and_end,
+    delivery_chain_never_strands,
+    repair_restarts_a_stream,
+    rolled_back_delivery_leaves_nothing,
+    finished_deliveries_deleted,
+    converted_document_keeps_its_source,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,
@@ -2493,6 +2509,7 @@ fn document(envelope: EnvelopeId, document_id: u32, order: u32, blob: &BlobMeta)
         blob_id: blob.id,
         size: blob.size,
         sha256: blob.sha256,
+        source: None,
     }
 }
 

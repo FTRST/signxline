@@ -667,6 +667,7 @@ fn next_row(
         blob_id: meta.id,
         size: meta.size,
         sha256: meta.sha256,
+        source: None,
     })
 }
 

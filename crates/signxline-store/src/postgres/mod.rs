@@ -1,5 +1,7 @@
 //! The PostgreSQL driver.
 
+mod connect;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
@@ -19,7 +21,7 @@ use uuid::Uuid;
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
     envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
-    u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
+    source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -58,6 +60,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "envelopes",
         sql: include_str!("../../migrations/postgres/0004_envelopes.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "connect",
+        sql: include_str!("../../migrations/postgres/0005_connect.sql"),
     },
 ];
 
@@ -585,7 +592,7 @@ const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version,
      purge_state, transform_pdf_fields";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
-     d.file_extension, d.blob_id, d.size, d.sha256";
+     d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
 
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
@@ -661,6 +668,7 @@ fn document_row(r: &PgRow) -> Result<DocumentRow, StoreError> {
         blob_id: id(&r.try_get::<String, _>("blob_id")?)?,
         size: u64_from_db(r.try_get("size")?)?,
         sha256: hash32(r.try_get("sha256")?)?,
+        source: source_from_db(r.try_get("source_blob_id")?, r.try_get("source_extension")?)?,
     })
 }
 
@@ -1928,10 +1936,13 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "INSERT INTO document (envelope_id, document_id, doc_order, name,
-                                       file_extension, blob_id, size, sha256)
-                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10
+                                       file_extension, blob_id, size, sha256,
+                                       source_blob_id, source_extension)
+                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10, $12, $13
                  FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $11
-                 WHERE {VISIBLE}"
+                 WHERE {VISIBLE}
+                   AND ($12 IS NULL OR EXISTS (SELECT 1 FROM blob s
+                                               WHERE s.id = $12 AND s.account_id = e.account_id))"
             ),
             account,
             envelope,
@@ -1944,6 +1955,8 @@ impl Tx for PgTx {
         .bind(u64_to_db(d.size)?)
         .bind(d.sha256.to_vec())
         .bind(d.blob_id.to_string())
+        .bind(d.source.as_ref().map(|s| s.blob_id.to_string()))
+        .bind(d.source.as_ref().map(|s| &s.file_extension))
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -1995,6 +2008,38 @@ impl Tx for PgTx {
         }
         delete_blob_row(&mut self.tx, account, old.id).await?;
         Ok(Some(old))
+    }
+
+    async fn store_converted_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        d: &DocumentRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(d.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "UPDATE document SET
+                    source_blob_id = blob_id, source_extension = file_extension,
+                    file_extension = $5, blob_id = $6, size = $7, sha256 = $8
+                 WHERE envelope_id = $2 AND document_id = $9 AND source_blob_id IS NULL
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = document.envelope_id AND {VISIBLE})
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $6 AND b.account_id = $1)"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(&d.file_extension)
+        .bind(d.blob_id.to_string())
+        .bind(u64_to_db(d.size)?)
+        .bind(d.sha256.to_vec())
+        .bind(u32_to_i32(d.document_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn delete_document(
