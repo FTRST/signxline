@@ -1,6 +1,8 @@
 //! The Connect effects of every action (Plan 1.7 spec §7.1, D-0170).
 
+use signxline_core::UserId;
 use signxline_core::connect::ConnectEvent::{self, *};
+use signxline_core::connect::{Subscription, UserFilter};
 use signxline_core::envelope::{
     Action, Effect, EnvelopeState, Folder, RecipientKind, RecipientState, TransitionError, apply,
 };
@@ -267,5 +269,43 @@ fn authentication_failure_needs_an_active_recipient() {
     ] {
         let action = Action::AuthenticationFailed { recipient_id };
         assert_eq!(apply(state, &action, t(1)).unwrap_err(), expected, "{name}");
+    }
+}
+
+#[test]
+fn a_subscription_wants_the_events_it_lists() {
+    let listed = |names: &[&str]| Subscription {
+        events: names.iter().map(|n| (*n).to_owned()).collect(),
+    };
+    // Names signxline never sends are kept and match nothing.
+    let some = listed(&["envelope-sent", "envelope-corrected", "recipient-sent"]);
+    let wanted: Vec<_> = ConnectEvent::ALL
+        .into_iter()
+        .filter(|e| some.wants(*e))
+        .collect();
+    assert_eq!(wanted, [EnvelopeSent, RecipientSent]);
+    assert!(!listed(&[]).wants(EnvelopeSent));
+}
+
+#[test]
+fn a_user_filter_matches_the_sender() {
+    let (listed, other) = (UserId::new(), UserId::new());
+    // (all users, except the listed ones): matches the listed, another.
+    for (all, except, matches) in [
+        (false, false, [true, false]),
+        (false, true, [false, true]),
+        (true, false, [true, true]),
+        (true, true, [false, true]),
+    ] {
+        let filter = UserFilter {
+            all,
+            except,
+            users: vec![listed],
+        };
+        assert_eq!(
+            [filter.matches(listed), filter.matches(other)],
+            matches,
+            "all {all}, except {except}"
+        );
     }
 }

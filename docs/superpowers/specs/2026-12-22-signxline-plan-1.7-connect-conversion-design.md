@@ -455,9 +455,10 @@ documented guarantees (retried, nothing lost, order kept) with design
   a guard that lives only there. The parsed URL's host is therefore checked
   first, before every request.
 - IPv4: every range that IANA's special-purpose registry lists as not
-  globally reachable is refused, and so are multicast and `240.0.0.0/4`.
-- IPv6: only `2000::/3` is allowed, less `2001::/23`, `2001:db8::/32` and
-  `2002::/16`. That leaves out `::`, `::1`, `fc00::/7`, `fe80::/10`,
+  globally reachable is refused, and so are multicast, `240.0.0.0/4` and the
+  deprecated `192.88.99.0/24`.
+- IPv6: only `2000::/3` is allowed, less `2001::/23`, `2001:db8::/32`,
+  `2002::/16` and `3fff::/20`. That leaves out `::`, `::1`, `fc00::/7`, `fe80::/10`,
   `fec0::/10`, multicast, IPv4-mapped and both NAT64 prefixes.
 - If any address of a name is refused, the target is refused.
 - The scheme is checked on every attempt too, so an `http` URL saved while

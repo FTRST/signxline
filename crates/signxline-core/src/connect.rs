@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::UserId;
 use crate::envelope::{Action, EnvelopeState, RecipientState};
 
 /// An event a receiver can be told of (design §11).
@@ -52,6 +53,43 @@ impl ConnectEvent {
 
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|event| event.as_str() == s)
+    }
+}
+
+/// The events a receiver asked for, by their documented names. Names of
+/// events signxline never sends are kept as they came and match nothing
+/// (Plan 1.7 spec §2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Subscription {
+    pub events: Vec<String>,
+}
+
+impl Subscription {
+    pub fn wants(&self, event: ConnectEvent) -> bool {
+        self.events.iter().any(|name| name == event.as_str())
+    }
+}
+
+/// Whose envelopes an account's configuration is about (Plan 1.7 spec §5).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserFilter {
+    /// `allUsers`.
+    pub all: bool,
+    /// `allUsersExcept`: `users` are left out rather than chosen. It counts
+    /// with `all` too, so that a listed user is never sent by mistake.
+    pub except: bool,
+    /// `userIds`.
+    pub users: Vec<UserId>,
+}
+
+impl UserFilter {
+    pub fn matches(&self, sender: UserId) -> bool {
+        let listed = self.users.contains(&sender);
+        if self.except {
+            !listed
+        } else {
+            self.all || listed
+        }
     }
 }
 
