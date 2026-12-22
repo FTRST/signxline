@@ -11,8 +11,8 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,12 @@ const H2_MAX_CONCURRENT_STREAMS: u32 = 200;
 const H2_MAX_PENDING_ACCEPT_RESET_STREAMS: usize = 20;
 const H2_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
 
+/// The largest piece of a response body handed to hyper at once. A request
+/// counts as in flight until hyper takes the last piece, and hyper takes
+/// one only when it has room, so a client that stops reading leaves at most
+/// hyper's own buffer and one such piece unsent and uncounted.
+const RESPONSE_CHUNK: usize = 16 * 1024;
+
 /// How long requests in flight get after shutdown, as the jobs get.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -77,7 +83,8 @@ pub struct ConnLimits {
     /// How long a connection may stay open with no request in flight.
     pub idle_timeout: Duration,
     /// How long a request body may make its handler wait for its next
-    /// part before the request gets `408 Request Timeout`.
+    /// part, with no part of any other body read on the connection either,
+    /// before the request gets `408 Request Timeout`.
     pub body_timeout: Duration,
     /// How long one request may stay in flight, until its response body is
     /// sent in full or dropped, before its connection is dropped.
@@ -170,8 +177,9 @@ fn reason(e: &pem::Error) -> String {
 /// nothing never holds up the accept loop), then HTTP/1 or HTTP/2. A
 /// connection with no request in flight for `limits.idle_timeout` is closed
 /// (for HTTP/2 with a GOAWAY). A request body that makes its handler wait
-/// `limits.body_timeout` for its next part fails, and an error response to
-/// that request becomes `408 Request Timeout`. A connection with a request
+/// `limits.body_timeout` for its next part, while no other body on the
+/// connection moves either, fails, and an error response to that request
+/// gets the status `408 Request Timeout`. A connection with a request
 /// in flight for `limits.request_timeout` is dropped, with every request on
 /// it. Each request gets `ConnectInfo(peer)`; each
 /// response gets `Strict-Transport-Security`. On shutdown the loop stops
@@ -248,23 +256,31 @@ pub async fn serve_tls(
             let (in_flight_tx, in_flight) = watch::channel(Starts::new());
             let in_flight_tx = Arc::new(in_flight_tx);
             let next_id = Arc::new(AtomicU64::new(0));
+            let progress = Progress::default();
             let router = TowerToHyperService::new(router);
             let service = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let guard = InFlight::start(&in_flight_tx, &next_id);
                 let stalled = Arc::new(AtomicBool::new(false));
                 let http1 = req.version() != Version::HTTP_2;
-                let mut req = req
-                    .map(|inner| Body::new(StallBody::new(inner, body_timeout, stalled.clone())));
+                let mut req = req.map(|inner| {
+                    Body::new(StallBody::new(
+                        inner,
+                        body_timeout,
+                        stalled.clone(),
+                        progress.clone(),
+                    ))
+                });
                 req.extensions_mut().insert(ConnectInfo(peer));
                 let response = router.call(req);
                 async move {
                     let mut res = response.await?;
                     // The body stalled and the handler failed: say why. A
-                    // handler that got past the stall keeps its answer.
+                    // handler that got past the stall keeps its answer. The
+                    // error's body and headers (`x-request-id`) stay.
                     if stalled.load(Ordering::Acquire)
                         && (res.status().is_client_error() || res.status().is_server_error())
                     {
-                        res = request_timeout_response(http1);
+                        mark_request_timeout(&mut res, http1);
                     }
                     res.headers_mut().insert(
                         header::STRICT_TRANSPORT_SECURITY,
@@ -272,6 +288,7 @@ pub async fn serve_tls(
                     );
                     Ok::<_, Infallible>(res.map(|inner| GuardedBody {
                         inner,
+                        rest: Bytes::new(),
                         _guard: guard,
                     }))
                 }
@@ -442,22 +459,40 @@ impl Drop for InFlight {
     }
 }
 
-/// The answer to a request whose body stalled: `408` with no body; on
-/// HTTP/1 also `Connection: close`, which HTTP/2 does not allow.
-fn request_timeout_response(http1: bool) -> Response<Body> {
-    let mut res = Response::new(Body::empty());
+/// Makes a handler's error answer to a request whose body stalled a `408`;
+/// on HTTP/1 also `Connection: close`, which HTTP/2 does not allow.
+fn mark_request_timeout(res: &mut Response<Body>, http1: bool) {
     *res.status_mut() = StatusCode::REQUEST_TIMEOUT;
     if http1 {
         res.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
-    res
+}
+
+/// When a part of any request body was last read on one connection. HTTP/2
+/// streams share the connection's bandwidth, so one body may wait while
+/// another arrives.
+#[derive(Clone, Default)]
+struct Progress(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl Progress {
+    fn mark(&self) {
+        *self.0.lock().expect("never poisoned") = Some(tokio::time::Instant::now());
+    }
+
+    /// `timeout` after the last part read, if that is still to come.
+    fn deadline(&self, timeout: Duration) -> Option<tokio::time::Instant> {
+        let last = *self.0.lock().expect("never poisoned");
+        last.and_then(|at| at.checked_add(timeout))
+            .filter(|at| *at > tokio::time::Instant::now())
+    }
 }
 
 /// A request body that fails when its handler waits `timeout` for its next
 /// part. Only waiting counts: the timer starts when a read finds nothing
 /// ready and stops with the next frame, so a handler that reads late or
-/// slowly is never cut off, nor is a body that keeps arriving. On the
+/// slowly is never cut off, nor is a body that keeps arriving, nor one that
+/// waits while another body on the connection is being read. On the
 /// stall it sets `stalled`, yields one error and then ends; it never reads
 /// the connection again.
 struct StallBody {
@@ -465,16 +500,23 @@ struct StallBody {
     timeout: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
     stalled: Arc<AtomicBool>,
+    progress: Progress,
     ended: bool,
 }
 
 impl StallBody {
-    fn new(inner: Incoming, timeout: Duration, stalled: Arc<AtomicBool>) -> Self {
+    fn new(
+        inner: Incoming,
+        timeout: Duration,
+        stalled: Arc<AtomicBool>,
+        progress: Progress,
+    ) -> Self {
         StallBody {
             inner,
             timeout,
             waiting: None,
             stalled,
+            progress,
             ended: false,
         }
     }
@@ -495,6 +537,9 @@ impl HttpBody for StallBody {
         }
         if let Poll::Ready(frame) = Pin::new(&mut this.inner).poll_frame(cx) {
             this.waiting = None;
+            if matches!(frame, Some(Ok(_))) {
+                this.progress.mark();
+            }
             return Poll::Ready(frame.map(|frame| frame.map_err(Into::into)));
         }
         let timeout = this.timeout;
@@ -503,7 +548,11 @@ impl HttpBody for StallBody {
         let waiting = this
             .waiting
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
-        if waiting.as_mut().poll(cx).is_ready() {
+        while waiting.as_mut().poll(cx).is_ready() {
+            if let Some(deadline) = this.progress.deadline(timeout) {
+                waiting.as_mut().reset(deadline);
+                continue;
+            }
             this.waiting = None;
             this.ended = true;
             this.stalled.store(true, Ordering::Release);
@@ -528,10 +577,15 @@ impl HttpBody for StallBody {
 }
 
 /// A response body that keeps its request counted as in flight until the
-/// body is sent in full or dropped. Frames, the end of the stream and the
-/// size hint (so `Content-Length`) are the inner body's own.
+/// body is sent in full or dropped. Data goes out in pieces of at most
+/// `RESPONSE_CHUNK`: handed over whole, a large body would end the count
+/// while the client had read none of it. The size hint (so
+/// `Content-Length`) is the inner body's, with what is left of its last
+/// frame.
 struct GuardedBody {
     inner: Body,
+    /// What is left of the inner body's last data frame.
+    rest: Bytes,
     _guard: InFlight,
 }
 
@@ -544,15 +598,33 @@ impl HttpBody for GuardedBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         // `axum::body::Body` is `Unpin`, and so is this type.
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let this = &mut *self;
+        if this.rest.is_empty() {
+            match std::task::ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => this.rest = data,
+                    Err(trailers) => return Poll::Ready(Some(Ok(trailers))),
+                },
+                end => return Poll::Ready(end),
+            }
+        }
+        let piece = this.rest.split_to(this.rest.len().min(RESPONSE_CHUNK));
+        Poll::Ready(Some(Ok(Frame::data(piece))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.rest.is_empty() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let rest = self.rest.len() as u64;
+        let inner = self.inner.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(rest));
+        if let Some(upper) = inner.upper().and_then(|upper| upper.checked_add(rest)) {
+            hint.set_upper(upper);
+        }
+        hint
     }
 }
 

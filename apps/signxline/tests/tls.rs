@@ -107,7 +107,7 @@ where
         .expect("an answer in time")
         .unwrap();
     let (parts, body) = res.into_parts();
-    let body = to_bytes(Body::new(body), 1 << 20).await.unwrap();
+    let body = to_bytes(Body::new(body), 1 << 26).await.unwrap();
     (
         parts.status,
         parts.headers,
@@ -884,6 +884,21 @@ fn timeout_router() -> Router {
         .route("/echo", post(|body: Bytes| async move { body }))
         .route("/hang", get(std::future::pending::<&'static str>))
         .route("/endless", get(|| async { Body::new(Endless) }))
+        .route("/big", get(|| async { Bytes::from(vec![7u8; BIG]) }))
+        .route("/refuse", post(refuse))
+}
+
+/// The size of `/big`'s response, one chunk as a document download is: far
+/// above what the sockets and hyper buffer.
+const BIG: usize = 25 * 1024 * 1024;
+
+/// Reads the body; a failed read is a 400 with a body and a header.
+async fn refuse(req: Request<Body>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match to_bytes(req.into_body(), usize::MAX).await {
+        Ok(body) => body.into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, [("x-request-id", "abc")], "why").into_response(),
+    }
 }
 
 /// A response body that never ends: 64 KiB of zeros at a time.
@@ -919,6 +934,36 @@ impl HttpBody for Stuck {
         }
         self.sent = true;
         Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"ab")))))
+    }
+}
+
+/// A request body that sends one byte every 200 ms, `left` in all.
+struct Trickle {
+    left: usize,
+    tick: tokio::time::Interval,
+}
+
+impl Trickle {
+    fn new(left: usize) -> Self {
+        let tick = tokio::time::interval(Duration::from_millis(200));
+        Trickle { left, tick }
+    }
+}
+
+impl HttpBody for Trickle {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        std::task::ready!(self.tick.poll_tick(cx));
+        self.left -= 1;
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
     }
 }
 
@@ -1109,5 +1154,109 @@ async fn h2_incomplete_head_is_closed() {
         "closed after {:?}, before the idle timeout",
         sent.elapsed()
     );
+    server.stop().await;
+}
+
+/// A stalled body's `408` keeps the handler's error body and headers.
+#[tokio::test]
+async fn stalled_body_keeps_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let limits = request_limits(Duration::from_secs(1), Duration::from_secs(60));
+    let server = start_tls(timeout_router(), &tls, limits).await;
+    let mut stream = tls_connect(server.addr, default_client(&files)).await;
+    stream
+        .write_all(b"POST /refuse HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nab")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    let answer = read_until_closed(&mut stream).await;
+    assert!(answer.starts_with("HTTP/1.1 408 "), "{answer}");
+    assert!(answer.contains("\r\nx-request-id: abc\r\n"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\nwhy"), "{answer}");
+    server.stop().await;
+}
+
+/// A large response in one chunk that an HTTP/1 client does not read ends
+/// at the request limit; read at once, it arrives whole.
+#[tokio::test]
+async fn unread_large_response_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let limits = request_limits(Duration::from_secs(60), Duration::from_secs(3));
+    let server = start_tls(timeout_router(), &tls, limits).await;
+    let get_big = b"GET /big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+
+    let mut stream = tls_connect(server.addr, default_client(&files)).await;
+    stream.write_all(get_big).await.unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let answer = read_until_closed(&mut stream).await;
+    assert!(answer.starts_with("HTTP/1.1 200 "));
+    assert!(answer.len() < BIG, "the whole response was still sent");
+
+    // Control: the whole body, with its length.
+    let stream = tls_connect(server.addr, default_client(&files)).await;
+    let (status, headers, body) = get_over(stream, "/big").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-length"], BIG.to_string().as_str());
+    assert_eq!(body.len(), BIG);
+    server.stop().await;
+}
+
+/// The same over HTTP/2, where small requests keep the connection from
+/// being idle: the unread response still ends it.
+#[tokio::test]
+async fn h2_unread_large_response_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let limits = request_limits(Duration::from_secs(60), Duration::from_secs(2));
+    let server = start_tls(timeout_router(), &tls, limits).await;
+    let (mut sender, conn) = h2_connect(server.addr, &files).await;
+    let req = Request::get("https://localhost/big")
+        .body(Body::empty())
+        .unwrap();
+    let unread = sender.send_request(req).await.unwrap();
+    let sent = Instant::now();
+    while !conn.is_finished() {
+        assert!(sent.elapsed() < WAIT, "still open past the request limit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let req = Request::get("https://localhost/healthz")
+            .body(Body::empty())
+            .unwrap();
+        let _ = sender.send_request(req).await;
+    }
+    drop(unread);
+    server.stop().await;
+}
+
+/// Over HTTP/2 a body that waits while another on the connection arrives
+/// is not stalled; once nothing arrives, it is.
+#[tokio::test]
+async fn h2_body_waits_for_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let (files, tls) = certs(dir.path());
+    let limit = Duration::from_secs(1);
+    let limits = request_limits(limit, Duration::from_secs(60));
+    let server = start_tls(timeout_router(), &tls, limits).await;
+    let (sender, _conn) = h2_connect(server.addr, &files).await;
+    let post = |body: Body| {
+        let mut sender = sender.clone();
+        let req = Request::post("https://localhost/echo").body(body).unwrap();
+        async move {
+            let res = tokio::time::timeout(WAIT, sender.send_request(req)).await;
+            (
+                res.expect("an answer in time").unwrap().status(),
+                Instant::now(),
+            )
+        }
+    };
+    let ((slow, slow_at), (stuck, stuck_at)) = tokio::join!(
+        post(Body::new(Trickle::new(12))),
+        post(Body::new(Stuck { sent: false })),
+    );
+    assert_eq!(slow, StatusCode::OK);
+    assert_eq!(stuck, StatusCode::REQUEST_TIMEOUT);
+    assert!(stuck_at > slow_at, "cut off while another body arrived");
     server.stop().await;
 }

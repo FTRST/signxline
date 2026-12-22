@@ -382,8 +382,11 @@ for either setting.
 Requests in flight are limited too (#54). A request body that makes its
 handler wait `server.request_body_timeout_secs` (default 60) for its
 next part fails, and the request gets `408 Request Timeout` (with
-`Connection: close` on HTTP/1); a body that keeps arriving, however
-slowly, is not cut off. A request in flight for
+`Connection: close` on HTTP/1; the handler's error body and headers
+stay); a body that keeps arriving, however slowly, is not cut off, nor is
+one that waits while another body on the same HTTP/2 connection arrives.
+Response bodies go to hyper in 16 KiB pieces, so that a large response
+the client does not read stays in flight. A request in flight for
 `server.request_timeout_secs` (default 1800), from when it reaches the
 service until its response body is sent in full or dropped, loses its
 connection, on HTTP/2 with the other requests on it: this covers a body

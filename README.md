@@ -102,7 +102,8 @@ key for the JWT grant.
   (default 60) closes a TLS connection that has had no request in flight
   for that long. `server.request_body_timeout_secs` (default 60) answers
   `408 Request Timeout` to a request whose body stops arriving for that
-  long; a body that keeps arriving, however slowly, is not cut off.
+  long; a body that keeps arriving, however slowly, is not cut off, nor on
+  HTTP/2 one that waits while another on the same connection arrives.
   `server.request_timeout_secs` (default 1800) drops the connection of a
   request still in flight after that long, until its response is sent in
   full: a slow body, a hung handler or a client that stops reading the

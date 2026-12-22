@@ -62,7 +62,8 @@ pub struct ServerConfig {
     /// Seconds the server waits for the next part of a request body while
     /// the request's handler reads it; a body that stalls that long gets
     /// `408 Request Timeout`. A body that keeps arriving, however slowly,
-    /// is never cut off by it. Used on the TLS listener only; `serve`
+    /// is never cut off by it, nor one that waits while another body on the
+    /// same HTTP/2 connection arrives. Used on the TLS listener only; `serve`
     /// refuses 0.
     #[serde(default = "default_request_body_timeout_secs")]
     pub request_body_timeout_secs: u64,
