@@ -23,8 +23,8 @@
   Gotenberg's public documentation (Gotenberg is MIT and runs only as a
   separate process).
 - **Decision IDs:** D-0170 to D-0179.
-- **How this was written:** by hand on Claude Opus 5.5, as CONTRIBUTING §3
-  asks for the model and effort; the pull request says so.
+- **How this was written:** drafted and then reviewed against the code with
+  Claude Opus 5.6, without the Superpowers plugin; the pull request says so.
 
 ## 1. Goal
 
@@ -80,6 +80,8 @@ configured, and are refused with the documented error when not.
   `envelope-corrected`, `envelope-deleted`, `envelope-purge`,
   `recipient-resent`, template, click, SMS and the rest. They are accepted
   in a configuration's `events` list and never fire (matrix).
+- **OCR or field detection in images.** An image is placed on a page as it
+  is; its text is never read (§8.1).
 - **The certificate of completion** in a payload: accepted and left out
   until Plan 1.6 builds the certificate (D-0172).
 - **Triggering** delivered, completed, declined or authentication-failed:
@@ -152,9 +154,10 @@ Added to `api/operations.yaml` and extracted (design §2.2):
   disclosure writes of Plan 1.3 do. Reads too: a configuration names a
   receiver URL, and a key list is account security.
 - **Configurations** (`connectCustomConfiguration`): honoured fields are
-  `name`, `urlToPublishTo`, `allUsers`, `userIds`, `allowEnvelopePublish`
-  (the enabled switch), `deliveryMode` (`SIM` only), `eventData`
-  (`format: json`, `version: restv2.1`, `includeData`), `events`,
+  `name`, `urlToPublishTo`, `allUsers`, `userIds`, `allUsersExcept`,
+  `allowEnvelopePublish` (the enabled switch, default false),
+  `deliveryMode` (`SIM` only), `eventData` (`version: restv2.1`, `format`
+  absent or `json`, `includeData`), `events`,
   `includeHMAC`, `includeDocuments`, `includeCertificateOfCompletion`,
   `includeEnvelopeVoidReason`, `requiresAcknowledgement` (decides the
   retries, §7.6). `configurationType` must be `custom`. Every other
@@ -162,7 +165,24 @@ Added to `api/operations.yaml` and extracted (design §2.2):
   format this plan doesn't send (`useSoapInterface: true`, `deliveryMode`
   other than `SIM`, `eventData.format` other than `json`), which are
   refused (D-0171). `envelopeEvents`/`recipientEvents` (the aggregate
-  lists) are refused the same way.
+  lists) are refused the same way, and so is a missing `version`, which
+  the published spec defines as XML. The code is
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field.
+- **Security settings are refused, not ignored,** when they ask for
+  something: `requireMutualTls`, `signMessageWithX509Certificate`,
+  `includeOAuth`, `enableOAuthPerConfiguration`, and their
+  `eventNotification` counterparts. A caller must not believe a delivery is
+  protected in a way it is not.
+- **`allUsersExcept: true`** turns `userIds` into an exclusion list.
+  Ignoring it would send exactly the wrong users' envelopes. `allUsers`
+  false with no `userIds` is `INVALID_REQUEST_PARAMETER`.
+- **`eventNotification`** follows the same rules. D-0005 accepts and ignores
+  it today, so a create that carries a legacy (aggregate or XML)
+  `eventNotification` succeeds now and is refused after this plan, as design
+  §11 asks. D-0171 records the change to D-0005.
+- An `includeData` entry that is empty (the documentation's own example has
+  `[""]`) is skipped. URLs are at most 4096 bytes and hold no user name or
+  password.
 - At most 20 configurations per account (the limit the JSON SIM page
   gives); the 21st is refused (D-0171).
 - `connectId` is a positive integer as a string, assigned by the server.
@@ -185,8 +205,13 @@ Added to `api/operations.yaml` and extracted (design §2.2):
     their examples). The bodies are signxline's own and are logged in
     D-0173: `POST` answers `{"keyId": "<index>", "secret": "<full>",
     "createdDateTime": "..."}`, `GET` answers `{"secrets": [{"keyId",
-    "secret" (truncated), "createdDateTime"}]}`. The SDKs return these
-    operations' bodies untyped, so no SDK depends on a shape.
+    "secret" (truncated), "createdDateTime"}]}`. The Node and Python SDKs declare no
+    return type for `createConnectSecret`, so they don't fix a shape; the
+    Java and C# SDKs are still to be checked. See §13, follow-up 1.
+  - Deleting by index is not safe to retry: a repeated `DELETE …/1` removes
+    the next key. That is the documented behaviour, noted in the matrix.
+  - The two-key limit is checked with the account's row locked, so two
+    concurrent creates can't both pass.
 
 ## 6. Data model
 
@@ -194,27 +219,38 @@ Logical model of design §4, physical schema here. One new migration in
 both folders, numbered at merge.
 
 - `connect_config`: `account_id`, `connect_id`, `name`, `url`,
-  `all_users`, `user_ids` (JSON), `enabled`, `events` (JSON), `include_data`
+  `all_users`, `user_ids` (JSON), `users_excluded`, `requires_ack`, `enabled`, `events` (JSON), `include_data`
   (JSON), `include_documents`, `include_certificate`,
   `include_void_reason`, `hmac`, `created_at`, `updated_at`. Unique
   `(account_id, connect_id)`.
 - `hmac_key`: `id` (GUID, internal only), `account_id`, `secret`
-  (sealed with the account key, as TOTP secrets are, D-0122), `prefix`
-  (the first four characters, for `GET`), `created_at`. The API's `keyId`
-  is the row's one-based position by `created_at`, worked out on read.
+  (sealed with `KeyRing::seal_secret` under a new `SecretPurpose`, owner the
+  key's `id`, D-0122), `prefix` (the first four characters, for `GET`),
+  `created_at`. The API's `keyId` is the row's one-based position by
+  `created_at`, then `id`, worked out on read.
 - `envelope_event_notification`: `envelope_id` (primary key), the same
   fields as a configuration minus the user filter, stored at create.
-  `PUT` of the envelope does not change it once sent.
-- `connect_delivery`: `id`, `account_id`, `envelope_id`, `target`
-  (`config:<connectId>` or `envelope`), `seq` (per envelope and target),
-  `event`, `recipient_id`, `occurred_at`, `snapshot_blob` (the envelope
-  summary at the time of the event, §7.3), `status` (`pending`,
-  `delivered`, `failed`), `attempts`, `last_status`, `last_error`,
-  `delivered_at`. Unique `(envelope_id, target, seq)`.
-- `document` gains `source_blob_id` (nullable): set only for a converted
-  document. `blob_id` stays the PDF everything else reads, so 1.3's and
-  1.4b's code keep working; the original is kept for the archive (design
-  §7).
+  `PUT` of the envelope does not change it.
+- `connect_stream`: `envelope_id`, `target` (`config:<connectId>` or
+  `envelope`), `next_seq`. Primary key `(envelope_id, target)`. Its row is
+  the lock of §7.5.
+- `connect_snapshot`: `id`, `envelope_id`, `summary` (JSON text). One per
+  transition, shared by all its deliveries: a send to 1000 recipients makes
+  1001 events, and a copy of the summary for each would be hundreds of
+  megabytes in one transaction. It is a column, not a blob, because blobs
+  are never written while a transaction is open.
+- `connect_delivery`: `id`, `account_id`, `envelope_id`, `target`, `seq`,
+  `event`, `recipient_id`, `occurred_at`, `snapshot_id`, `status`
+  (`pending`, `delivered`, `failed`, `dropped`), `attempts`, `last_status`,
+  `last_error`, `finished_at`. Unique `(envelope_id, target, seq)`.
+- Finished deliveries and their snapshots are deleted after
+  `connect.retention_days` (30) by a daily job.
+- `document` gains `source_blob_id` (nullable, unique) and
+  `source_extension`. Until the send, a non-PDF draft document has its
+  original in `blob_id`. The send puts the PDF in `blob_id` and the original
+  in `source_blob_id`. This needs its own store write:
+  `replace_document` returns the old blob for deletion, which here would
+  delete the original.
 
 ## 7. Connect behaviour
 
@@ -235,21 +271,41 @@ recipient_id }` next to the audit effects, for each event of design §11:
 
 The last row needs an action 1.5 doesn't have yet; this plan adds
 `Action::AuthenticationFailed { recipient_id }`, which changes no status and
-yields only the effect, so 1.5 calls it rather than inventing its own.
+yields the Connect effect and an audit effect (design §9.4), so 1.5 calls it
+rather than inventing its own.
 
-`write.rs` turns each `Effect::Connect` into one `connect_delivery` row
-per matching target (§7.2), and one delivery job per (envelope, target)
-(§7.5), in the same transaction as the change. Nothing is matched or
-built in the worker that the transaction could have decided.
+Cases the table above does not show, each with a core test:
+
+- A certified delivery completes on view, so its `Delivered` yields
+  `recipient-delivered`, `envelope-delivered` (the first time),
+  `recipient-completed`, and what routing does next, `envelope-completed`
+  included.
+- Adding, changing or removing a recipient of an open envelope can activate
+  others: `recipient-sent` for each. A recipient put back to `created` and
+  activated again gets a second `recipient-sent`.
+- Moving an open envelope to the recycle bin voids it: `envelope-voided`.
+- A carbon copy never reached before the envelope completes gets
+  `recipient-sent`, then `recipient-completed`.
+
+**Order within one transition:** what the acting recipient did, then the
+envelope's `sent` or `delivered`, then `recipient-sent` by routing order and
+recipient ID, then carbon copies' completion, then `envelope-completed`,
+`-declined` or `-voided` last.
+
+Effects are consumed in **two** places today: `write.rs` for existing
+envelopes, and the create in `envelopes.rs`, which is the usual way to send.
+`audit_rows` refuses any effect but an audit one, so an unhandled Connect
+effect would fail every create with `status=sent`. Both call one function
+that writes the delivery rows and jobs in the transaction of the change.
+Targets are matched in that transaction, never in the worker.
 
 ### 7.2 Which targets get an event
 
 - Every enabled account configuration whose `events` list has the event
   and whose user filter matches the envelope's sender (`allUsers`, or the
-  sender in `userIds`).
-- The envelope's `eventNotification`, if it lists the event. An
-  `eventNotification` whose `url` fails the SSRF check is refused at create
-  with `INVALID_REQUEST_PARAMETER` rather than failing silently later.
+  sender in `userIds`, or not in it with `allUsersExcept`).
+- The envelope's `eventNotification`, if it lists the event. Its
+  `url` is checked at create as §7.7 says.
 - The same receiver URL configured twice gets the event twice; signxline
   does not deduplicate by URL.
 
@@ -276,13 +332,17 @@ Following `connect.schema-v2.json` and the JSON SIM page:
 ```
 
 - `configurationId` is the `connectId`, or absent for `eventNotification`
-  (D-0174). `recipientId` only on recipient events.
+  (D-0174). `recipientId` only on recipient events; it is the caller's
+  `recipientId`, as in the page's `recipient-sent` example, not the GUID.
+- `retryCount` is the delivery's attempts so far, 0 on the first.
+  `generatedDateTime` is the time of the event and does not change.
 - `envelopeSummary` is present when `includeData` asks for any part of
   it, and holds the envelope as `GET /envelopes/{id}` would answer at the
   time of the event, plus the parts asked for: `recipients`, `tabs` (empty
   until 1.4b stores tabs), `custom_fields`, `documents`
-  (`includeDocuments`: each document's PDF, base64). That snapshot is
-  written to a blob in the event's transaction, so retries and late
+  (`includeData` has `documents`, or `includeDocuments` is true: each
+  document's PDF, base64). That snapshot is stored in the event's
+  transaction (`connect_snapshot`), so retries and late
   deliveries describe the event, not the envelope as it is later. Document
   bytes are not copied into the snapshot; they are attached when the body
   is built, since a sent envelope's documents don't change.
@@ -302,11 +362,26 @@ Following `connect.schema-v2.json` and the JSON SIM page:
 
 ### 7.5 Delivery and ordering
 
-- One job kind, `connect.deliver`, with dedupe key
-  `connect:<envelopeId>:<target>`. It sends that target's pending
-  deliveries of the envelope in `seq` order and stops at the first that
-  fails, which it retries. So order is kept per envelope and target, and
-  a dead receiver never holds up another target.
+- **One job per delivery, chained.** The obvious design, one job per
+  (envelope, target) with a dedupe key, loses events: a dedupe key also
+  matches a *running* job, so an event committed just after that job's last
+  read enqueues nothing and is never sent. Instead:
+  - Writing a delivery locks the `connect_stream` row, takes `next_seq`, and
+    enqueues a `connect.deliver` job only if no earlier delivery of the
+    stream is pending.
+  - Finishing a delivery (delivered, failed or dropped) locks the same row
+    and, in the same transaction, enqueues the job of the next pending one.
+  - Both hold the lock, so one of them always sees the other. On SQLite the
+    single writer gives the same guarantee. A `storetest` case runs the two
+    against each other on both drivers.
+- Order is therefore kept per envelope and target, and a dead receiver never
+  holds up another target or envelope.
+- **Its own worker pool.** `serve` runs four workers for every job kind, and
+  four receivers that hang would stop all other jobs for 30 s at a time.
+  Connect jobs get a second `WorkerPool` of `connect.workers` (default 8).
+- **Configuration changes:** each attempt reads the configuration as it is
+  then (URL, HMAC, enabled). Pending deliveries of a deleted or disabled
+  configuration are `dropped`.
 - `POST`, `Content-Type: application/json`, no redirects followed, no
   proxy. Any 2xx is delivered; anything else, a timeout or a connection
   error is a failed attempt.
@@ -316,8 +391,8 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   (D-0176).
 - The handler is idempotent: a delivery already `delivered` is skipped.
   At-least-once means a receiver can see an event twice after a crash
-  between the `POST` and the commit; DocuSign documents the same for its
-  own retries.
+  between the `POST` and the commit. The compatibility docs tell receivers
+  to expect that.
 
 ### 7.6 Retries (D-0176, D-0178)
 
@@ -335,18 +410,22 @@ documented guarantees (retried, nothing lost, order kept) with design
 §11's schedule instead of the daily one:
 
 - The store's backoff is `min(5 s × 2^(n−1), 1 h)`. The first 10 waits add
-  up to 5,115 s; each one after that is 1 h. A delivery job therefore has
-  `max_attempts = 33`: the last attempt comes about 23.4 hours after the
-  first, the longest schedule within design §11's 24 hours.
+  up to 5,115 s; each one after that is 1 h. 33 attempts therefore put
+  the last one about 23.4 hours of waiting after the first (23.7 with every
+  attempt timing out), the longest schedule within design §11's 24 hours.
+- The 33 are counted in the delivery's own `attempts`, not the job's. A job
+  whose lease runs out on its last attempt is failed by the store without
+  its handler running, which would leave the delivery pending and block its
+  stream for ever. The job's `max_attempts` is 168, like the purge's, so
+  crashes and store outages don't use up a delivery's attempts.
 - Later deliveries of the same envelope and target wait behind the
   failing one (§7.5). DocuSign holds back the whole configuration;
   signxline holds back only that envelope, so one envelope's bad payload
   can't stop a receiver getting every other envelope's events (D-0178).
 - After the last attempt the head delivery is marked `failed`, logged at
   `warn` with the envelope ID, target and last status, counted in
-  `signxline_connect_deliveries_total{result="failed"}`, and the job moves
-  on to the next delivery of that envelope and target with a fresh attempt
-  count.
+  `signxline_connect_deliveries_total{result="failed"}`, and the next
+  delivery's job is enqueued, with attempts of its own.
 - The field is required by the reference page. When a caller leaves it
   out, signxline treats it as `true` (D-0178): silently dropping events is
   the worse failure, and design §11 and the brief ask for retries.
@@ -354,14 +433,24 @@ documented guarantees (retried, nothing lost, order kept) with design
 ### 7.7 SSRF guard
 
 - Only `https` URLs, and `http` only when `allow_private_targets` is on.
-- The host is resolved once per attempt, every address is checked, and
-  the connection goes to a checked address (no second lookup). Refused:
-  loopback, private (RFC 1918, `fc00::/7`), link-local, unspecified,
-  multicast, broadcast, `100.64.0.0/10`, and IPv4-mapped forms of these.
-- A refused target fails the attempt as permanent; the delivery is
-  `failed` at once with `last_error = "target not allowed"`.
-- The check runs at configuration save and at envelope create (so the
-  caller hears about it) and again on every attempt (DNS can change).
+- **Two checks, because one is not enough.** The client's DNS hook filters
+  the addresses a name resolves to, and the connection goes to one of those
+  (no second lookup). But for a URL whose host is already an IP address,
+  `hyper-util` skips the resolver, so `https://169.254.169.254/` would pass
+  a guard that lives only there. The parsed URL's host is therefore checked
+  first, before every request.
+- Refused: loopback, `0.0.0.0/8`, private (RFC 1918, `fc00::/7`),
+  link-local, multicast, broadcast, reserved, `100.64.0.0/10`, and IPv6
+  forms that carry such an IPv4 address (IPv4-mapped, NAT64 `64:ff9b::/96`,
+  6to4). If any address of a name is refused, the target is refused.
+- A refused target is `failed` at once with
+  `last_error = "target not allowed"`.
+- When a configuration is saved or an envelope created, the URL's form and an
+  IP host are checked and refused with `INVALID_REQUEST_PARAMETER`. Names
+  are not looked up then, so a DNS outage can't fail a create; every
+  attempt checks them.
+- The guard is for Connect only. `convert.gotenberg_url` is the operator's
+  setting and is normally a private address.
 
 ## 8. Conversion
 
@@ -393,14 +482,15 @@ call sets `exportFormFields=true` (Gotenberg's default, set explicitly),
 so a Word form's fields become AcroForm fields, which
 `transformPdfFields` turns into tabs. An image has no text: its PDF is one
 picture per page, anchors find nothing, and tabs on it are placed by
-coordinates. Finding fields in a picture (OCR, layout detection) is out of
-scope.
+coordinates. signxline never runs OCR or layout detection: it costs a lot
+of computing, and a misread word in an agreement is worse than none. Images
+are accepted only because design §2.3 lists `png` and `jpg`.
 
 ### 8.2 Gotenberg client
 
 - `POST {gotenberg_url}/forms/chromium/convert/html` with the document as
   `index.html`, and `POST {gotenberg_url}/forms/libreoffice/convert` with
-  the document under its name and extension.
+  the document as `document.<extension>`.
 - No document may fetch anything (design §7: `data:` URIs only). The
   Chromium call sets `failOnResourceLoadingFailed=true`. That alone isn't
   enough: Gotenberg's docs say LibreOffice reads the format from the
@@ -413,19 +503,25 @@ scope.
   fetches nothing.
 - 30 s timeout per document. A timeout or a non-2xx answers
   `UNABLE_TO_LOAD_DOCUMENT` with the `documentId` (D-0006's mapping).
-- The result must start with `%PDF-`, then goes through the `Preparer`
-  like any uploaded PDF.
+- The multipart body is built in `signxline-convert`, with file names of
+  signxline's own (`document.<extension>`), never the caller's.
+- The answer is read up to `convert.max_output_bytes` (50 MB), must start
+  with `%PDF-`, then goes through the `Preparer` like any uploaded PDF.
 
 ### 8.3 Where it runs
 
-- Intake asks the converter whether it accepts the extension; that is the
-  only change to intake's refusal.
-- On send (inline, within the send budget of design §19: 30 s plus 20 s
-  per non-PDF document, cap 120 s), each non-PDF document is converted,
+- Intake (`intake.rs`) and the single-document `PUT` (`documents.rs`) ask
+  the converter whether it accepts the extension, and check the `%PDF-`
+  header only of documents that say they are PDFs. Today both check it on
+  every document.
+- On send, inline. The budget becomes `api.send_budget_secs` (30) plus 20 s
+  per non-PDF document, capped at 120 s (design §6.2); today it is the fixed
+  setting. Each non-PDF document is converted,
   the PDF stored as `blob_id` and the original as `source_blob_id`, then
   all documents go to the `Preparer`.
 - A draft keeps its originals until it is sent; `GET` of a draft's
-  document returns the original.
+  document returns the original. A send of such a draft when the sidecar is
+  no longer configured is `UNSUPPORTED_FILE_TYPE`.
 
 ## 9. Configuration
 
@@ -434,9 +530,12 @@ connect:
   allow_private_targets: false
   max_payload_bytes: 26214400
   timeout_secs: 30
+  workers: 8
+  retention_days: 30
 convert:
   gotenberg_url: null          # e.g. http://gotenberg:3000
   timeout_secs: 30
+  max_output_bytes: 52428800
 ```
 
 With `SIGNXLINE_*` overrides as for every section. `examples/dev.yaml`
@@ -464,16 +563,13 @@ gets both sections with the defaults.
 
 None left. Settled 2026-12-22:
 
-1. **HTTP client: `reqwest`.** It is already in `Cargo.lock` (0.13.5,
-   through `object_store`), on the same `hyper`, `hyper-util`, `rustls`
-   and `tokio` the server uses, so it adds no new package. Only features
-   may be added (`multipart` for Gotenberg), checked with `make deny`.
-   Tokio is the runtime under both options, not a client. The SSRF guard
-   (§7.7) uses reqwest's `dns_resolver` hook to resolve and filter
-   addresses itself, `redirect::Policy::none()` and `no_proxy()`, so a
-   `HTTPS_PROXY` in the environment can't route around the guard. reqwest
-   also leaves room for Connect's mutual TLS and OAuth (later items)
-   without changing client.
+1. **HTTP client: `reqwest`** (§14 has the reasons for the pull request).
+   It is already in `Cargo.lock` (0.13.5, through `object_store`), on the
+   `hyper`, `rustls` and `tokio` the server uses. Its `multipart` feature is
+   *not* turned on: it would add `mime_guess` and `unicase`, for the one
+   small form §8.2 sends. The client uses `redirect::Policy::none()` and
+   `no_proxy()`, so an `HTTPS_PROXY` in the environment can't route around
+   the guard of §7.7.
 2. **Images:** through the sidecar (§8.1, D-0177).
 3. **Secret responses:** §5.
 4. **`requiresAcknowledgement`:** §7.6 (D-0178).
@@ -483,11 +579,36 @@ None left. Settled 2026-12-22:
 | ID | Decision |
 |----|----------|
 | D-0170 | Connect events are effects of the core state machine; events 1.5 and 1.6 reach are delivered by this plan's code and tested at the core and store level |
-| D-0171 | Formats and fields refused vs ignored on a configuration; 20 configurations per account |
+| D-0171 | Formats and fields refused vs ignored, security settings refused; amends D-0005 for a legacy `eventNotification`; 20 configurations per account |
 | D-0172 | `includeCertificateOfCompletion` is accepted and omitted until Plan 1.6 |
 | D-0173 | Two HMAC keys; `keyId` is the one-based index; response bodies of the secret operations; `includeHMAC` with no key sends unsigned and warns |
 | D-0174 | `configurationId` absent for envelope-level notifications |
 | D-0175 | Payload cap drops documents first |
-| D-0176 | Retry schedule: 33 attempts on the store's backoff, ~23.4 h; failure handling; 30 s timeout against the documented 100 s |
+| D-0176 | One chained job per delivery; retry schedule: 33 attempts on the store's backoff, ~23.4 h; failure handling; 30 s timeout against the documented 100 s |
 | D-0177 | Images go through the sidecar, not a local wrap; `exportFormFields=true`; the sidecar runs without outbound network |
 | D-0178 | `requiresAcknowledgement`: false is never retried, true (and absent) uses the 24-hour schedule and holds back per envelope and target, not per configuration |
+
+## 13. Follow-ups
+
+Tasks that don't block this plan:
+
+1. **Bodies of `/connect/secret`.** signxline aims to answer exactly as
+   DocuSign does, and the public pages show no body for these operations.
+   Ours (§5) are a placeholder until someone with a permitted public source
+   (`CLEAN_ROOM.md`) can confirm the real ones. Check the Java and C# SDKs
+   first.
+2. **More than two HMAC keys.** Design §11 says 2, the HMAC page up to 100.
+   Raising the limit is the maintainer's call.
+3. **Legacy Connect messages** (`envelopeEvents`, aggregate, XML), if
+   integrations need them.
+
+## 14. Notes for the pull request
+
+**Why `reqwest` for outgoing HTTP:**
+
+- No new package: it is already built into the server through
+  `object_store`, on the same `hyper`, `rustls` and `tokio`. The pull
+  request shows that `Cargo.lock` gains only signxline's own two crates.
+- One HTTP stack to patch and audit, and none of our own connection code.
+- Room for what Connect may need later: mutual TLS, OAuth and proxies.
+- It allows the SSRF guard: a DNS hook, no redirects, no proxy.
