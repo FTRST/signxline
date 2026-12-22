@@ -114,6 +114,35 @@ ln -s postgres "$mig/postgresql"
 git add -A && git commit -qm symlinked-folder
 expect symlinked-folder main 1 "$mig/postgresql is outside the driver folders" "postgres/0001"
 expect symlinked-folder main 1 "=1 migration problem(s); 0 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+# The migrations folder itself as a symlink or submodule fails up front, by
+# name, not as deleted migrations.
+git checkout -q -b folder-symlink main
+git mv "$mig" db-migrations
+ln -s ../../db-migrations "$mig"
+git add -A && git commit -qm folder-symlink
+expect folder-symlink main 1 "$mig must be a real directory on folder-symlink, but it is a symlink (120000)" "was deleted"
+expect folder-symlink main 1 "=1 migration problem(s); 0 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+git checkout -q -b folder-submodule main
+git rm -rq "$mig"
+git update-index --add --cacheinfo 160000,"$(git rev-parse main)","$mig"
+git commit -qm folder-submodule
+expect folder-submodule main 1 "$mig must be a real directory on folder-submodule, but it is a submodule (160000)" "was deleted"
+expect folder-submodule main 1 "=1 migration problem(s); 0 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+# The same for a folder above it.
+git checkout -q -b parent-symlink main
+git mv crates/signxline-store store-real
+mkdir -p crates
+ln -s ../store-real crates/signxline-store
+git add -A && git commit -qm parent-symlink
+expect parent-symlink main 1 "crates/signxline-store must be a real directory on parent-symlink, but it is a symlink (120000)" "was deleted"
+expect parent-symlink main 1 "=1 migration problem(s); 0 new migration(s). See CONTRIBUTING.md, \"Migration numbers\"." ""
+# A file where the folder should be.
+git checkout -q -b folder-file main
+git rm -rq "$mig"
+mkdir -p "$(dirname "$mig")"
+echo "-- not a folder" > "$mig"
+git add -A && git commit -qm folder-file
+expect folder-file main 1 "$mig must be a real directory on folder-file, but it is a file (100644)" "was deleted"
 run_case top-level-file main 1 "$mig/0003_u.sql is outside the driver folders" "" -- "$mig/0003_u.sql"
 # A name git quotes is reported as such, not as outside the driver folders.
 run_case quoted-name main 1 "holds a character outside" "is outside the driver folders" -- "$mig/sqlite/0003_é.sql" "$mig/postgres/0003_e.sql"
