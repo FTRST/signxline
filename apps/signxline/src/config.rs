@@ -59,6 +59,22 @@ pub struct ServerConfig {
     /// listener only; `serve` refuses 0.
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// Seconds the server waits for the next part of a request body while
+    /// the request's handler reads it; a body that stalls that long gets
+    /// `408 Request Timeout`. A body that keeps arriving, however slowly,
+    /// is never cut off by it. Used on the TLS listener only; `serve`
+    /// refuses 0.
+    #[serde(default = "default_request_body_timeout_secs")]
+    pub request_body_timeout_secs: u64,
+    /// Seconds one request may stay in flight, from when it reaches the
+    /// service until its response body is sent in full or dropped: a body
+    /// that never quite stalls, a handler that hangs and a client that
+    /// stops reading the response all end there, with the connection
+    /// closed (on HTTP/2, with the other requests on it). Allow for the
+    /// largest request body at the slowest upload rate to be served. Used
+    /// on the TLS listener only; `serve` refuses 0.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
 }
 
 fn default_max_connections() -> u32 {
@@ -67,6 +83,14 @@ fn default_max_connections() -> u32 {
 
 fn default_idle_timeout_secs() -> u64 {
     60
+}
+
+fn default_request_body_timeout_secs() -> u64 {
+    60
+}
+
+fn default_request_timeout_secs() -> u64 {
+    1800
 }
 
 /// The PEM files `serve` reads at start-up: the certificate chain (the
@@ -148,6 +172,8 @@ impl Default for Config {
                 tls: None,
                 max_connections: default_max_connections(),
                 idle_timeout_secs: default_idle_timeout_secs(),
+                request_body_timeout_secs: default_request_body_timeout_secs(),
+                request_timeout_secs: default_request_timeout_secs(),
             },
             store: StoreConfig {
                 url: "sqlite://signxline.db?mode=rwc".to_owned(),
@@ -213,8 +239,10 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 
 /// What `serve` with role `api` or `all` needs beyond what every command
 /// needs (spec §6): both host lists, each name once per list and a bare
-/// host name; `server.max_connections` and `server.idle_timeout_secs` above
-/// 0 (checked with or without TLS, though only the TLS listener uses them);
+/// host name; `server.max_connections`, `server.idle_timeout_secs`,
+/// `server.request_body_timeout_secs` and `server.request_timeout_secs`
+/// above 0 (checked with or without TLS, though only the TLS listener uses
+/// them);
 /// the ranges of `api` (`check_api`); and `server.tls`, which only `dev`
 /// mode on a loopback address may leave out. One name may be in both lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
@@ -230,6 +258,20 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
         return Err(ConfigError::Invalid(
             "server.idle_timeout_secs is 0; it needs at least 1 so that a connection can \
              carry a request"
+                .into(),
+        ));
+    }
+    if config.server.request_body_timeout_secs == 0 {
+        return Err(ConfigError::Invalid(
+            "server.request_body_timeout_secs is 0; it needs at least 1 so that a request \
+             body can arrive"
+                .into(),
+        ));
+    }
+    if config.server.request_timeout_secs == 0 {
+        return Err(ConfigError::Invalid(
+            "server.request_timeout_secs is 0; it needs at least 1 so that a request can \
+             be served"
                 .into(),
         ));
     }

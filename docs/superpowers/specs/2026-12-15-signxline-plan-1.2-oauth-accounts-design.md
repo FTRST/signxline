@@ -377,12 +377,29 @@ for `server.idle_timeout_secs` (default 60). HTTP/2 has no header timeout,
 and a peer that answers keep-alive pings could otherwise hold a file
 descriptor forever; enough such peers would use up the process's open
 files, and then no client could connect (PR 50 review). `serve` refuses 0
-for either setting. The cap protects the process's open files, not
-availability: the limit is for all clients together, and a request in
-flight has no time limit, so one client that opens many requests and
-never finishes them (a body that never comes, a response it never reads)
-can still hold every connection. A proxy with per-client limits in front
-of the listener covers that until signxline has request timeouts.
+for either setting.
+
+Requests in flight are limited too (#54). A request body that makes its
+handler wait `server.request_body_timeout_secs` (default 60) for its
+next part fails, and the request gets `408 Request Timeout` (with
+`Connection: close` on HTTP/1); a body that keeps arriving, however
+slowly, is not cut off. A request in flight for
+`server.request_timeout_secs` (default 1800), from when it reaches the
+service until its response body is sent in full or dropped, loses its
+connection, on HTTP/2 with the other requests on it: this covers a body
+that never quite stalls, a handler that hangs and a client that stops
+reading the response. The default fits the largest request body of the
+default `api` limits (about 141 MB) at about 0.63 Mbit/s; raise it with
+`api.envelope_max_bytes`. HTTP/1 request heads have 10 s. An HTTP/2
+stream whose head never completes never reaches the service, so it is
+not in flight and the idle timeout closes a connection that holds
+nothing else; the HTTP/2 limits are set explicitly (16 KiB per request
+head, 200 streams at once, 20 streams reset before they are served, 1024
+reset by the server). `serve` refuses 0 for either timeout. All these
+limits are for the TLS listener only, and they are for all clients
+together: one client can still hold a connection for up to the request
+timeout, and many connections at once. A proxy with per-client limits in
+front of a listener exposed to the internet covers that.
 
 ### 8.2 `signxline dev certs`
 
