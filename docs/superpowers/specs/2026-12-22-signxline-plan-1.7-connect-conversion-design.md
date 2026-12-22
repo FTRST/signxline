@@ -132,8 +132,9 @@ configured, and are refused with the documented error when not.
 | `signxline-api` | the `/connect` operations, `eventNotification` parsing and storage, turning `Effect::Connect` into deliveries in the write's transaction, wiring the `Converter` into intake and send |
 | `apps/signxline` | `connect` and `convert` configuration sections, the worker registering the delivery job, metrics |
 
-`signxline-connect` and `signxline-convert` depend on `signxline-core` and
-not on `signxline-api`, so `api` depends on them, not the other way round.
+`signxline-connect` depends on `signxline-core` and `signxline-store`;
+`signxline-convert` on no other signxline crate. Neither depends on
+`signxline-api`, which depends on them.
 
 ## 5. Operations
 
@@ -599,8 +600,15 @@ Tasks that don't block this plan:
    first.
 2. **More than two HMAC keys.** Design §11 says 2, the HMAC page up to 100.
    Raising the limit is the maintainer's call.
-3. **Legacy Connect messages** (`envelopeEvents`, aggregate, XML), if
-   integrations need them.
+3. **Legacy Connect messages** (`envelopeEvents`/`recipientEvents`,
+   aggregate). Refused in this plan; support is proposed in a separate pull
+   request after this one merges.
+4. **When an envelope becomes `delivered`.** DocuSign's "Webhook event
+   triggers" page (read 2026-12-22) says `envelope-delivered` is sent when
+   *all* recipients have opened the envelope. The state machine merged with
+   Plan 1.3 changes the status when the *first* one does, and this plan's
+   event follows the status. No operation reaches it before Plan 1.5, so it
+   should be settled with the maintainer before then.
 
 ## 14. Notes for the pull request
 
