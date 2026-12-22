@@ -1,17 +1,26 @@
 //! The PostgreSQL driver.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use signxline_core::{AccountId, BlobId, IntegrationKeyId, JobId, SealedSecret, UserId};
+use signxline_core::audit::AuditRecord;
+use signxline_core::envelope::{EnvelopeStatus, Folder};
+use signxline_core::{
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, SealedSecret, Secret, UserId,
+};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow};
 use sqlx::types::Json;
-use sqlx::{Connection, Postgres, Row, Transaction};
+use sqlx::{Connection, Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::envelopes::{
+    BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
+    envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
+    u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
+};
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
 use crate::oauth::{
@@ -20,10 +29,11 @@ use crate::oauth::{
 };
 use crate::time_text::id;
 use crate::{
-    Account, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, Driver, InstanceInfo,
-    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
+    Account, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, CustomFieldRow,
+    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, InstanceInfo, IntegrationKey,
+    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, Purge, RecipientRow,
     RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError, Tx,
-    User, UserStatus,
+    User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -43,6 +53,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "oauth",
         sql: include_str!("../../migrations/postgres/0003_oauth.sql"),
+    },
+    Migration {
+        version: 4,
+        name: "envelopes",
+        sql: include_str!("../../migrations/postgres/0004_envelopes.sql"),
     },
 ];
 
@@ -560,6 +575,268 @@ fn login_session_row(r: &PgRow) -> Result<LoginSession, StoreError> {
         totp_passed: r.try_get("totp_passed")?,
         totp_failures: failures_from_db(i64::from(r.try_get::<i32, _>("totp_failures")?))?,
     })
+}
+
+// ------------------------------------------------------------- envelopes
+
+const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
+     deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
+     last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
+     purge_state, transform_pdf_fields";
+
+const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
+     d.file_extension, d.blob_id, d.size, d.sha256";
+
+const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
+     r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
+     r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
+     r.declined_at";
+
+const CUSTOM_FIELD_COLUMNS: &str =
+    "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
+
+const AUDIT_COLUMNS: &str = "a.account_id, a.envelope_id, a.seq, a.at, a.actor_user_id,
+     a.actor_name, a.action, a.details, a.client_ip, a.envelope_status, a.prev_hash, a.hash";
+
+const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type,
+     b.wrapped_dek, b.storage_key, b.created_at";
+
+/// The envelope `e` is the account's and visible to the viewer: its sender,
+/// or an admin. Its parameters are always `$1` to `$4`, bound first by
+/// [`visible_query`]; a statement's own parameters start at `$5`.
+const VISIBLE: &str = "e.account_id = $1 AND e.id = $2 AND ($3 OR e.sender_user_id = $4)";
+
+type PgQuery<'q> = sqlx::query::Query<'q, Postgres, <Postgres as sqlx::Database>::Arguments>;
+
+/// `sql`, with the parameters of [`VISIBLE`] bound.
+fn visible_query(
+    sql: String,
+    account: AccountId,
+    envelope: EnvelopeId,
+    viewer: &Viewer,
+) -> PgQuery<'static> {
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .bind(viewer.admin)
+        .bind(viewer.user.to_string())
+}
+
+fn order_from_db(n: Option<i32>) -> Result<Option<u32>, StoreError> {
+    n.map(|n| u32_from_db(i64::from(n))).transpose()
+}
+
+fn envelope_row(r: &PgRow) -> Result<EnvelopeRow, StoreError> {
+    Ok(EnvelopeRow {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        account_id: id(&r.try_get::<String, _>("account_id")?)?,
+        sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
+        status: envelope_status(&r.try_get::<String, _>("status")?)?,
+        version: u64_from_db(r.try_get("version")?)?,
+        folder: folder(&r.try_get::<String, _>("folder")?)?,
+        deleted_at: r.try_get("deleted_at")?,
+        created_at: r.try_get("created_at")?,
+        sent_at: r.try_get("sent_at")?,
+        delivered_at: r.try_get("delivered_at")?,
+        completed_at: r.try_get("completed_at")?,
+        declined_at: r.try_get("declined_at")?,
+        voided_at: r.try_get("voided_at")?,
+        last_status_at: r.try_get("last_status_at")?,
+        email_subject: r.try_get("email_subject")?,
+        email_blurb: r.try_get("email_blurb")?,
+        current_routing_order: order_from_db(r.try_get("current_routing_order")?)?,
+        voided_reason: r.try_get("voided_reason")?,
+        purge_state: r.try_get("purge_state")?,
+        transform_pdf_fields: r.try_get("transform_pdf_fields")?,
+    })
+}
+
+fn document_row(r: &PgRow) -> Result<DocumentRow, StoreError> {
+    Ok(DocumentRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        document_id: u32_from_db(i64::from(r.try_get::<i32, _>("document_id")?))?,
+        order: u32_from_db(i64::from(r.try_get::<i32, _>("doc_order")?))?,
+        name: r.try_get("name")?,
+        file_extension: r.try_get("file_extension")?,
+        blob_id: id(&r.try_get::<String, _>("blob_id")?)?,
+        size: u64_from_db(r.try_get("size")?)?,
+        sha256: hash32(r.try_get("sha256")?)?,
+    })
+}
+
+fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
+    Ok(RecipientRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        recipient_id: u32_from_db(i64::from(r.try_get::<i32, _>("recipient_id")?))?,
+        recipient_id_guid: id(&r.try_get::<String, _>("recipient_id_guid")?)?,
+        kind: recipient_kind(&r.try_get::<String, _>("kind")?)?,
+        routing_order: u32_from_db(i64::from(r.try_get::<i32, _>("routing_order")?))?,
+        name: r.try_get("name")?,
+        email: r.try_get("email")?,
+        client_user_id: r.try_get("client_user_id")?,
+        access_code_hash: r
+            .try_get::<Option<String>, _>("access_code_hash")?
+            .map(Secret),
+        note: r.try_get("note")?,
+        email_subject: r.try_get("email_subject")?,
+        email_body: r.try_get("email_body")?,
+        status: recipient_status(&r.try_get::<String, _>("status")?)?,
+        sent_at: r.try_get("sent_at")?,
+        delivered_at: r.try_get("delivered_at")?,
+        completed_at: r.try_get("completed_at")?,
+        declined_at: r.try_get("declined_at")?,
+    })
+}
+
+fn custom_field_row(r: &PgRow) -> Result<CustomFieldRow, StoreError> {
+    Ok(CustomFieldRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        field_id: u32_from_db(i64::from(r.try_get::<i32, _>("field_id")?))?,
+        kind: r.try_get("kind")?,
+        name: r.try_get("name")?,
+        value: r.try_get("value")?,
+        show: r.try_get("show")?,
+        required: r.try_get("required")?,
+        list_items: r.try_get::<Json<Vec<String>>, _>("list_items")?.0,
+    })
+}
+
+fn audit_row(r: &PgRow) -> Result<AuditEventRow, StoreError> {
+    Ok(AuditEventRow {
+        account_id: id(&r.try_get::<String, _>("account_id")?)?,
+        record: AuditRecord {
+            envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+            seq: u64_from_db(r.try_get("seq")?)?,
+            at: r.try_get("at")?,
+            actor: actor_from_db(r.try_get("actor_user_id")?, r.try_get("actor_name")?)?,
+            action: r.try_get("action")?,
+            details: r.try_get::<Json<BTreeMap<String, String>>, _>("details")?.0,
+            client_ip: r.try_get("client_ip")?,
+            envelope_status: envelope_status(&r.try_get::<String, _>("envelope_status")?)?,
+            prev_hash: hash32(r.try_get("prev_hash")?)?,
+        },
+        hash: hash32(r.try_get("hash")?)?,
+    })
+}
+
+/// The meta of the blob of the document, if the envelope is visible, with
+/// the document's blob in the envelope's account. Locks the document row
+/// until the transaction ends, so nothing changes it in between.
+async fn document_blob(
+    conn: &mut PgConnection,
+    account: AccountId,
+    viewer: &Viewer,
+    envelope: EnvelopeId,
+    document_id: u32,
+) -> Result<Option<BlobMeta>, StoreError> {
+    visible_query(
+        format!(
+            "SELECT {BLOB_COLUMNS}
+             FROM document d
+             JOIN envelope e ON e.id = d.envelope_id
+             JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
+             WHERE {VISIBLE} AND d.document_id = $5
+             FOR UPDATE OF d"
+        ),
+        account,
+        envelope,
+        viewer,
+    )
+    .bind(u32_to_i32(document_id)?)
+    .fetch_optional(&mut *conn)
+    .await?
+    .as_ref()
+    .map(blob_row)
+    .transpose()
+}
+
+/// Deletes the `blob` row `blob` of the account.
+async fn delete_blob_row(
+    conn: &mut PgConnection,
+    account: AccountId,
+    blob: BlobId,
+) -> Result<(), StoreError> {
+    sqlx::query("DELETE FROM blob WHERE account_id = $1 AND id = $2")
+        .bind(account.to_string())
+        .bind(blob.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+fn purge_state_row(r: &PgRow) -> Result<PurgeState, StoreError> {
+    Ok((
+        envelope_status(&r.try_get::<String, _>("status")?)?,
+        folder(&r.try_get::<String, _>("folder")?)?,
+        r.try_get("deleted_at")?,
+    ))
+}
+
+fn disclosure_row(r: &PgRow) -> Result<DisclosureRow, StoreError> {
+    Ok(DisclosureRow {
+        account_id: id(&r.try_get::<String, _>("account_id")?)?,
+        lang: r.try_get("lang")?,
+        fields: r.try_get::<Json<serde_json::Value>, _>("fields")?.0,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+/// Appends the `WHERE` of `list_envelopes`: the account, the viewer (its
+/// sender, or an admin) and each filter of `f`, every value a bound
+/// parameter.
+fn push_list_where(
+    q: &mut QueryBuilder<Postgres>,
+    account: AccountId,
+    viewer: &Viewer,
+    f: &EnvelopeFilter,
+) {
+    q.push(" WHERE account_id = ")
+        .push_bind(account.to_string())
+        .push(" AND (")
+        .push_bind(viewer.admin)
+        .push(" OR sender_user_id = ")
+        .push_bind(viewer.user.to_string())
+        .push(")");
+    if let Some(from) = f.from {
+        q.push(" AND last_status_at >= ").push_bind(from);
+    }
+    if let Some(to) = f.to {
+        q.push(" AND last_status_at < ").push_bind(to);
+    }
+    if let Some(statuses) = &f.statuses {
+        push_in(q, "status", statuses.iter().map(|s| s.as_str().to_owned()));
+    }
+    if let Some(ids) = &f.ids {
+        push_in(q, "id", ids.iter().map(|e| e.to_string()));
+    }
+    match &f.folders {
+        // The recycle bin only when it is named (D-0004).
+        None => {
+            q.push(" AND folder <> ")
+                .push_bind(Folder::RecycleBin.as_str());
+        }
+        Some(folders) => push_in(q, "folder", folders.iter().map(|f| f.as_str().to_owned())),
+    }
+}
+
+/// Appends ` AND <column> IN ($n, …)`, one bound parameter per value. An
+/// empty list matches nothing.
+fn push_in(
+    q: &mut QueryBuilder<Postgres>,
+    column: &'static str,
+    values: impl Iterator<Item = String>,
+) {
+    let mut values = values.peekable();
+    if values.peek().is_none() {
+        q.push(" AND FALSE");
+        return;
+    }
+    q.push(" AND ").push(column).push(" IN (");
+    let mut list = q.separated(", ");
+    for v in values {
+        list.push_bind(v);
+    }
+    list.push_unseparated(")");
 }
 
 /// Inserts `k` as a live key with `sql`, which names the columns in
@@ -1378,6 +1655,747 @@ impl Tx for PgTx {
         .await?
         .rows_affected();
         Ok(deleted)
+    }
+
+    async fn insert_envelope(
+        &mut self,
+        account: AccountId,
+        e: &EnvelopeRow,
+    ) -> Result<(), StoreError> {
+        check_account(e.account_id, account)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO envelope ({ENVELOPE_COLUMNS})
+             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     $17, $18, $19)"
+        )))
+        .bind(e.id.to_string())
+        .bind(account.to_string())
+        .bind(e.sender_user_id.to_string())
+        .bind(e.status.as_str())
+        .bind(e.folder.as_str())
+        .bind(e.deleted_at)
+        .bind(e.created_at)
+        .bind(e.sent_at)
+        .bind(e.delivered_at)
+        .bind(e.completed_at)
+        .bind(e.declined_at)
+        .bind(e.voided_at)
+        .bind(e.last_status_at)
+        .bind(&e.email_subject)
+        .bind(&e.email_blurb)
+        .bind(e.current_routing_order.map(u32_to_i32).transpose()?)
+        .bind(&e.voided_reason)
+        .bind(&e.purge_state)
+        .bind(e.transform_pdf_fields)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_envelope(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<EnvelopeRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT {ENVELOPE_COLUMNS} FROM envelope e
+                 WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(envelope_row)
+        .transpose()
+    }
+
+    async fn update_envelope_if_version(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        row: &EnvelopeRow,
+        expected: u64,
+    ) -> Result<bool, StoreError> {
+        check_account(row.account_id, account)?;
+        let done = visible_query(
+            format!(
+                "UPDATE envelope e SET
+                    status = $5, folder = $6, deleted_at = $7, sent_at = $8,
+                    delivered_at = $9, completed_at = $10, declined_at = $11,
+                    voided_at = $12, last_status_at = $13, email_subject = $14,
+                    email_blurb = $15, current_routing_order = $16, voided_reason = $17,
+                    purge_state = $18, transform_pdf_fields = $19,
+                    version = e.version + 1
+                 WHERE {VISIBLE} AND e.version = $20"
+            ),
+            account,
+            row.id,
+            viewer,
+        )
+        .bind(row.status.as_str())
+        .bind(row.folder.as_str())
+        .bind(row.deleted_at)
+        .bind(row.sent_at)
+        .bind(row.delivered_at)
+        .bind(row.completed_at)
+        .bind(row.declined_at)
+        .bind(row.voided_at)
+        .bind(row.last_status_at)
+        .bind(&row.email_subject)
+        .bind(&row.email_blurb)
+        .bind(row.current_routing_order.map(u32_to_i32).transpose()?)
+        .bind(&row.voided_reason)
+        .bind(&row.purge_state)
+        .bind(row.transform_pdf_fields)
+        .bind(u64_to_db(expected)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn recipients(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<RecipientRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT {RECIPIENT_COLUMNS}
+                 FROM recipient r JOIN envelope e ON e.id = r.envelope_id
+                 WHERE {VISIBLE}
+                 ORDER BY r.routing_order, r.recipient_id"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(recipient_row)
+        .collect()
+    }
+
+    async fn insert_recipient(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        r: &RecipientRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(r.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "INSERT INTO recipient (envelope_id, recipient_id, recipient_id_guid, kind,
+                                        routing_order, name, email, client_user_id,
+                                        access_code_hash, note, email_subject, email_body,
+                                        status, sent_at, delivered_at, completed_at,
+                                        declined_at)
+                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                        $19, $20
+                 FROM envelope e WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(r.recipient_id)?)
+        .bind(r.recipient_id_guid.to_string())
+        .bind(r.kind.as_str())
+        .bind(u32_to_i32(r.routing_order)?)
+        .bind(&r.name)
+        .bind(&r.email)
+        .bind(&r.client_user_id)
+        .bind(r.access_code_hash.as_ref().map(Secret::expose))
+        .bind(&r.note)
+        .bind(&r.email_subject)
+        .bind(&r.email_body)
+        .bind(r.status.as_str())
+        .bind(r.sent_at)
+        .bind(r.delivered_at)
+        .bind(r.completed_at)
+        .bind(r.declined_at)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_recipient(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        r: &RecipientRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(r.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "UPDATE recipient SET
+                    kind = $5, routing_order = $6, name = $7, email = $8,
+                    client_user_id = $9, access_code_hash = $10, note = $11,
+                    email_subject = $12, email_body = $13, status = $14, sent_at = $15,
+                    delivered_at = $16, completed_at = $17, declined_at = $18
+                 WHERE envelope_id = $2 AND recipient_id = $19
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = recipient.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(r.kind.as_str())
+        .bind(u32_to_i32(r.routing_order)?)
+        .bind(&r.name)
+        .bind(&r.email)
+        .bind(&r.client_user_id)
+        .bind(r.access_code_hash.as_ref().map(Secret::expose))
+        .bind(&r.note)
+        .bind(&r.email_subject)
+        .bind(&r.email_body)
+        .bind(r.status.as_str())
+        .bind(r.sent_at)
+        .bind(r.delivered_at)
+        .bind(r.completed_at)
+        .bind(r.declined_at)
+        .bind(u32_to_i32(r.recipient_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_recipient(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        recipient_id: u32,
+    ) -> Result<bool, StoreError> {
+        let done = visible_query(
+            format!(
+                "DELETE FROM recipient
+                 WHERE envelope_id = $2 AND recipient_id = $5
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = recipient.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(recipient_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn documents(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<DocumentRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT {DOCUMENT_COLUMNS}
+                 FROM document d JOIN envelope e ON e.id = d.envelope_id
+                 WHERE {VISIBLE}
+                 ORDER BY d.doc_order, d.document_id"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(document_row)
+        .collect()
+    }
+
+    async fn insert_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        d: &DocumentRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(d.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "INSERT INTO document (envelope_id, document_id, doc_order, name,
+                                       file_extension, blob_id, size, sha256)
+                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10
+                 FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $11
+                 WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(d.document_id)?)
+        .bind(u32_to_i32(d.order)?)
+        .bind(&d.name)
+        .bind(&d.file_extension)
+        .bind(u64_to_db(d.size)?)
+        .bind(d.sha256.to_vec())
+        .bind(d.blob_id.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn replace_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        d: &DocumentRow,
+    ) -> Result<Option<BlobMeta>, StoreError> {
+        check_envelope(d.envelope_id, envelope)?;
+        let Some(old) =
+            document_blob(&mut self.tx, account, viewer, envelope, d.document_id).await?
+        else {
+            return Ok(None);
+        };
+        if old.id == d.blob_id {
+            return Err(StoreError::Db(
+                "a replaced document needs a new blob".into(),
+            ));
+        }
+        let done = visible_query(
+            format!(
+                "UPDATE document SET
+                    doc_order = $5, name = $6, file_extension = $7, blob_id = $8,
+                    size = $9, sha256 = $10
+                 WHERE envelope_id = $2 AND document_id = $11
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = document.envelope_id AND {VISIBLE})
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $8 AND b.account_id = $1)"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(d.order)?)
+        .bind(&d.name)
+        .bind(&d.file_extension)
+        .bind(d.blob_id.to_string())
+        .bind(u64_to_db(d.size)?)
+        .bind(d.sha256.to_vec())
+        .bind(u32_to_i32(d.document_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Ok(None);
+        }
+        delete_blob_row(&mut self.tx, account, old.id).await?;
+        Ok(Some(old))
+    }
+
+    async fn delete_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<Option<BlobMeta>, StoreError> {
+        let Some(old) = document_blob(&mut self.tx, account, viewer, envelope, document_id).await?
+        else {
+            return Ok(None);
+        };
+        let done = visible_query(
+            format!(
+                "DELETE FROM document
+                 WHERE envelope_id = $2 AND document_id = $5
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = document.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(document_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() != 1 {
+            return Ok(None);
+        }
+        delete_blob_row(&mut self.tx, account, old.id).await?;
+        Ok(Some(old))
+    }
+
+    async fn custom_fields(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<CustomFieldRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT {CUSTOM_FIELD_COLUMNS}
+                 FROM custom_field c JOIN envelope e ON e.id = c.envelope_id
+                 WHERE {VISIBLE}
+                 ORDER BY c.field_id"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(custom_field_row)
+        .collect()
+    }
+
+    async fn insert_custom_field(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        f: &CustomFieldRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(f.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "INSERT INTO custom_field (envelope_id, field_id, kind, name, value, show,
+                                           required, list_items)
+                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11
+                 FROM envelope e WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(f.field_id)?)
+        .bind(&f.kind)
+        .bind(&f.name)
+        .bind(&f.value)
+        .bind(f.show)
+        .bind(f.required)
+        .bind(Json(&f.list_items))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_custom_field(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        f: &CustomFieldRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(f.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "UPDATE custom_field SET
+                    kind = $5, name = $6, value = $7, show = $8, required = $9,
+                    list_items = $10
+                 WHERE envelope_id = $2 AND field_id = $11
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = custom_field.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(&f.kind)
+        .bind(&f.name)
+        .bind(&f.value)
+        .bind(f.show)
+        .bind(f.required)
+        .bind(Json(&f.list_items))
+        .bind(u32_to_i32(f.field_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn delete_custom_field(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        field_id: u32,
+    ) -> Result<bool, StoreError> {
+        let done = visible_query(
+            format!(
+                "DELETE FROM custom_field
+                 WHERE envelope_id = $2 AND field_id = $5
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = custom_field.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(field_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn append_audit_event(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        event: &AuditEventRow,
+    ) -> Result<bool, StoreError> {
+        check_account(event.account_id, account)?;
+        let r = &event.record;
+        let (actor_user_id, actor_name) = actor_to_db(&r.actor);
+        let done = visible_query(
+            format!(
+                "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
+                                          actor_name, action, details, client_ip,
+                                          envelope_status, prev_hash, hash)
+                 SELECT e.account_id, e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+                 FROM envelope e WHERE {VISIBLE}"
+            ),
+            account,
+            r.envelope_id,
+            viewer,
+        )
+        .bind(u64_to_db(r.seq)?)
+        .bind(r.at)
+        .bind(actor_user_id)
+        .bind(actor_name)
+        .bind(&r.action)
+        .bind(Json(&r.details))
+        .bind(&r.client_ip)
+        .bind(r.envelope_status.as_str())
+        .bind(r.prev_hash.to_vec())
+        .bind(event.hash.to_vec())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn last_audit_event(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Option<AuditEventRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT {AUDIT_COLUMNS}
+                 FROM audit_event a
+                 JOIN envelope e ON e.id = a.envelope_id AND e.account_id = a.account_id
+                 WHERE {VISIBLE}
+                 ORDER BY a.seq DESC LIMIT 1"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(audit_row)
+        .transpose()
+    }
+
+    async fn audit_events(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+    ) -> Result<Vec<AuditEventRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT {AUDIT_COLUMNS}
+                 FROM audit_event a
+                 JOIN envelope e ON e.id = a.envelope_id AND e.account_id = a.account_id
+                 WHERE {VISIBLE}
+                 ORDER BY a.seq"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(audit_row)
+        .collect()
+    }
+
+    async fn list_envelopes(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &EnvelopeFilter,
+    ) -> Result<(Vec<EnvelopeRow>, u64), StoreError> {
+        let mut q =
+            QueryBuilder::<Postgres>::new(format!("SELECT {ENVELOPE_COLUMNS} FROM envelope"));
+        push_list_where(&mut q, account, viewer, filter);
+        // IDs compare byte by byte, as on SQLite, whatever the collation.
+        q.push(r#" ORDER BY last_status_at, id COLLATE "C" LIMIT "#)
+            .push_bind(i64::from(filter.count))
+            .push(" OFFSET ")
+            .push_bind(i64::from(filter.start));
+        let rows = q
+            .build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(envelope_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        // A statement of its own: under READ COMMITTED it can count a change
+        // committed between the two statements.
+        let mut c = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM envelope");
+        push_list_where(&mut c, account, viewer, filter);
+        let total: i64 = c
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok((rows, u64_from_db(total)?))
+    }
+
+    async fn get_disclosure(
+        &mut self,
+        account: AccountId,
+        lang: &str,
+    ) -> Result<Option<DisclosureRow>, StoreError> {
+        sqlx::query(
+            "SELECT account_id, lang, fields, updated_at FROM consumer_disclosure
+             WHERE account_id = $1 AND lang = $2",
+        )
+        .bind(account.to_string())
+        .bind(lang)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(disclosure_row)
+        .transpose()
+    }
+
+    async fn put_disclosure(
+        &mut self,
+        account: AccountId,
+        d: &DisclosureRow,
+    ) -> Result<(), StoreError> {
+        check_account(d.account_id, account)?;
+        sqlx::query(
+            "INSERT INTO consumer_disclosure (account_id, lang, fields, updated_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (account_id, lang) DO UPDATE SET
+                fields = excluded.fields, updated_at = excluded.updated_at",
+        )
+        .bind(account.to_string())
+        .bind(&d.lang)
+        .bind(Json(&d.fields))
+        .bind(d.updated_at)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn purge_draft(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+        deleted_at: OffsetDateTime,
+        retention: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Purge, StoreError> {
+        let cutoff = purge_cutoff(now, retention)?;
+        // Holds the envelope's row lock until the transaction ends, whatever
+        // its state: no document can be added to it meanwhile (the foreign
+        // key's share lock waits), and a restore or other change that
+        // committed before is seen by every statement below. This decides
+        // nothing: the conditional DELETE does.
+        sqlx::query("SELECT 1 FROM envelope WHERE account_id = $1 AND id = $2 FOR UPDATE")
+            .bind(account.to_string())
+            .bind(envelope.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+        // Locks the document rows too, so none is replaced or deleted before
+        // the DELETE below takes them with the envelope.
+        let metas = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {BLOB_COLUMNS}
+             FROM document d
+             JOIN envelope e ON e.id = d.envelope_id
+             JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
+             WHERE e.account_id = $1 AND e.id = $2
+             ORDER BY d.document_id
+             FOR UPDATE OF d"
+        )))
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_all(&mut *self.tx)
+        .await?
+        .iter()
+        .map(blob_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        // The one statement that decides. Its children go by cascade; audit
+        // events have no foreign key and stay.
+        let done = sqlx::query(
+            "DELETE FROM envelope
+             WHERE account_id = $1 AND id = $2 AND status = $3 AND folder = $4
+               AND deleted_at IS NOT NULL AND deleted_at <= $5",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .bind(EnvelopeStatus::Created.as_str())
+        .bind(Folder::RecycleBin.as_str())
+        .bind(cutoff)
+        .execute(&mut *self.tx)
+        .await?;
+        if done.rows_affected() == 1 {
+            for m in &metas {
+                delete_blob_row(&mut self.tx, account, m.id).await?;
+            }
+            return Ok(Purge::Purged(metas));
+        }
+        // Only tells "not due yet" from "nothing to do"; nothing changed.
+        let found = sqlx::query(
+            "SELECT status, folder, deleted_at FROM envelope WHERE account_id = $1 AND id = $2",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(purge_state_row)
+        .transpose()?;
+        Ok(purge_miss(found, deleted_at))
+    }
+
+    async fn blob_ids_present(
+        &mut self,
+        blobs: &[(AccountId, BlobId)],
+    ) -> Result<HashSet<BlobId>, StoreError> {
+        let mut present = HashSet::new();
+        for chunk in blobs.chunks(BLOB_CHECK_CHUNK) {
+            let mut q = QueryBuilder::<Postgres>::new("SELECT id FROM blob WHERE ");
+            {
+                let mut pairs = q.separated(" OR ");
+                for (account, blob) in chunk {
+                    pairs
+                        .push("(account_id = ")
+                        .push_bind_unseparated(account.to_string())
+                        .push_unseparated(" AND id = ")
+                        .push_bind_unseparated(blob.to_string())
+                        .push_unseparated(")");
+                }
+            }
+            let ids = q
+                .build_query_scalar::<String>()
+                .fetch_all(&mut *self.tx)
+                .await?;
+            for found in ids {
+                present.insert(id(&found)?);
+            }
+        }
+        Ok(present)
     }
 
     async fn commit(self: Box<Self>) -> Result<(), StoreError> {

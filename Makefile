@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-corpus fuzz lint deny desktop-lint desktop-test desktop-deny \
+.PHONY: dev test test-pg test-s3 test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test
 
@@ -75,6 +75,34 @@ lint:
 
 deny:
 	cargo deny check
+
+# The API contract (api/README.md). Fetches DocuSign's MIT-licensed spec at the
+# pinned commit into api/.cache/, checks its SHA-256 against api/README.md,
+# then writes api/esignature.yaml (`api`) or compares it (`api-check`).
+# Needs the network; not part of `make test` or CI.
+API_SPEC_COMMIT := 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+API_SPEC_FILE := esignature.rest.swagger-v2.1.json
+API_SPEC := api/.cache/$(API_SPEC_FILE)
+
+$(API_SPEC):
+	@mkdir -p api/.cache
+	curl -fsSL -o $@.part \
+		https://raw.githubusercontent.com/docusign/OpenAPI-Specifications/$(API_SPEC_COMMIT)/$(API_SPEC_FILE)
+	mv $@.part $@
+
+api-spec: $(API_SPEC)
+	@want=$$(sed -n 's|^\([0-9a-f]\{64\}\)  $(API_SPEC)$$|\1|p' api/README.md); \
+	have=$$(sha256sum $(API_SPEC) | cut -d' ' -f1); \
+	if [ -n "$$want" ] && [ "$$want" = "$$have" ]; then echo "$(API_SPEC): OK"; \
+	else echo "$(API_SPEC): SHA-256 does not match api/README.md" >&2; exit 1; fi
+
+api: api-spec
+	cargo run -q -p signxline-apitool -- extract --spec $(API_SPEC) \
+		--operations api/operations.yaml --out api/esignature.yaml
+
+api-check: api-spec
+	cargo run -q -p signxline-apitool -- check --spec $(API_SPEC) \
+		--operations api/operations.yaml --contract api/esignature.yaml
 
 # The desktop app is a workspace of its own. Only the targets below need Node
 # and, on Linux, the development packages of GTK and WebKitGTK.

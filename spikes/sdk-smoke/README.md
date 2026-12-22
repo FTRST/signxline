@@ -1,10 +1,10 @@
-# SDK smoke kit (Plan 1.2, Task 17)
+# SDK smoke kit (Plan 1.2, Task 17; Plan 1.3, Task 14)
 
 A hand-run check that DocuSign's official SDKs, used as test clients, can
-get a token from signxline and read `/oauth/userinfo` with it, and that a
-plain HTTP client can complete signxline's authorization code flow. It is
-the "SDK smoke" item of the Plan 1.2 spec (§11) and Step 1 of Task 17 of
-the Plan 1.2 implementation plan.
+get a token from signxline, read `/oauth/userinfo` with it and work with an
+envelope, and that a plain HTTP client can complete signxline's authorization
+code flow. It is the "SDK smoke" item of the Plan 1.2 spec (§11) and of the
+Plan 1.3 spec (§10).
 
 ## What it checks, and why
 
@@ -16,8 +16,17 @@ the Plan 1.2 implementation plan.
   calls the SDK's userinfo method with that token. It passes when userinfo
   names user A (`sub`) and lists the seeded account. These are the same
   SDK versions Spike D used (`docs/superpowers/spikes/2026-11-06-spike-d-sdk-hosts.md`).
-  DocuSign's example suites are not run: they need the REST API, which is
-  Plan 1.3.
+  DocuSign's example suites are not run.
+- **Envelope calls, per SDK (Plan 1.3).** With that token each client creates
+  a draft with a one-page PDF made in the program, one signer and one custom
+  field, sends it, gets it, lists the status changes of the last hour, lists
+  the envelope's recipients, documents and custom fields, moves it to the
+  recycle bin and moves it back to `sentitems`. It checks each answer: the
+  statuses, the signer, the document and the field it sent, that the list
+  leaves the envelope out while it is in the bin and `folder_ids=recyclebin`
+  shows it, and that it comes back `voided`, as D-0004 decides for an envelope
+  in process. Nothing is mailed. For Node, Python and Java this is part of the
+  one `PASS`.
 - **C# and D-0007.** Spike D recorded that the C# SDK 8.5.0 labels its
   RS256 signature with the `alg` value
   `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`. Under D-0007 as
@@ -26,6 +35,10 @@ the Plan 1.2 implementation plan.
   that answer and reports `EXPECTED-REFUSAL`. That result is **never a
   pass** of the C# SDK, and it is not a failure to be fixed in the code. A
   successful C# grant is reported as `UNEXPECTED-PASS` and fails the run.
+  So the C# SDK cannot get a token itself. For its envelope calls `run.sh`
+  first runs the plain-HTTP code flow for user A
+  (`run-codeflow.sh handoff`), and the client sets that access token as the
+  bearer header. Their result is a line of its own, `SMOKE csharp-envelopes`.
 - **Consent (D-0008).** The JWT grant needs the user's consent to cover
   `impersonation`. The seed records both users' consent to
   `signature impersonation` for the integration key.
@@ -69,7 +82,8 @@ its own throwaway container, the way Spike D found works for that runtime:
 ## Secrets and certificates
 
 Everything secret is made per run inside the containers, into the Docker
-volume `signxline-smoke-state`, and removed with it (`docker volume rm`) at
+volume `signxline-smoke-state` (the C# runner's access token into
+`signxline-smoke-handoff`), and removed with it (`docker volume rm`) at
 the end of every run, also a failed one: the master key, the configuration, the
 SQLite database, the CA with its key and the server certificate, the JWT
 RSA key pair, both users' passwords, user B's TOTP secret and the client
@@ -81,7 +95,9 @@ password, TOTP code, secret, code or token; the kit does not check its logs
 for them itself, so after a run check by hand, for example
 `grep -l -E 'eyJ[A-Za-z0-9_-]{10,}|BEGIN RSA PRIVATE|BEGIN PRIVATE|otpauth://|client_secret=' "$SMOKE_LOGS"/*.log`
 (no output expected). Each runner mounts the whole state volume read-only;
-it is a throwaway test client on the internal network.
+it is a throwaway test client on the internal network. Only the container
+that gets the C# runner's token can write the handoff volume; the C# runner
+mounts it read-only and the others do not mount it.
 
 ## Prerequisites
 
@@ -119,17 +135,19 @@ bash spikes/sdk-smoke/run.sh node codeflow   # some only (never a full result)
 ```
 
 `run.sh` builds the runner images (`docker build -t signxline-smoke-<lang>`),
-removes anything an earlier run left, creates the network and the volume,
+removes anything an earlier run left, creates the network and the volumes,
 runs `setup`, starts signxline (container `signxline-smoke-server`, with
-the network aliases), runs each runner in turn in a `--rm` container, saves
+the network aliases), runs each runner in turn in a `--rm` container (before
+`csharp`, the code flow that gets its token), saves
 the logs to `${SMOKE_LOGS:-${TMPDIR:-/tmp}/signxline-sdk-smoke}`
 (`build.log`, `setup.log`, `server.log` from `docker logs`, `cleanup.log`,
-one log per runner), removes the containers, the network and the volume
+`csharp-token.log`, one log per runner), removes the containers, the network
+and the volumes
 (also when the run fails), and prints the `SMOKE` lines. Exit status: `0` only for a full
-run in which node, python, java and both code flows pass and csharp is
-`EXPECTED-REFUSAL invalid_grant`; `1` when a runner did not meet that; `2`
-when the kit could not run; `3` when only some runners were named and all
-of them met it.
+run in which node, python, java and both code flows pass, csharp is
+`EXPECTED-REFUSAL invalid_grant` and csharp-envelopes is `PASS`; `1` when a
+runner did not meet that; `2` when the kit could not run; `3` when only some
+runners were named and all of them met it.
 
 The kit is run by hand, one run at a time (the names are fixed, so a second
 run at the same time would remove the first one's containers). CI runs it
@@ -145,7 +163,7 @@ with the same key, user and consent.
 ## Files
 
 - `run.sh`: the host wrapper; it creates and removes the network, the
-  volume and every container with the plain Docker CLI.
+  volumes and every container with the plain Docker CLI.
 - `setup-keys.sh`: the JWT key pair; `server.sh`: signxline's per-run
   set-up, then `serve --role api` on `0.0.0.0:443` with TLS.
 - `common.sh`: the start of every runner (wait, isolation, TLS pre-check);
@@ -163,7 +181,24 @@ account or service is contacted.
 
 ## Results
 
-Filled in after each run by hand (Task 17, Step 2). The run below: signxline at commit b07e80c (debug build), `bash spikes/sdk-smoke/run.sh`, exit 0.
+Filled in after each run by hand.
+
+Plan 1.3 (Task 14), the envelope calls: signxline at commit fdde31a (debug
+build), `bash spikes/sdk-smoke/run.sh`, exit 0, 2026-12-21 (UTC). The same run
+repeated the token and userinfo results of the Plan 1.2 table below.
+
+| SDK | Version | Envelope calls |
+|---|---|---|
+| Node `docusign-esign` | 8.5.0 | PASS, all nine steps |
+| Python `docusign-esign` | 5.4.0 | PASS, all nine steps |
+| Java `docusign-esign-java` | 6.4.0 | PASS, all nine steps |
+| C# `DocuSign.eSign.dll` | 8.5.0 | PASS, all nine steps, with the code flow's token; its own JWT grant stays `EXPECTED-REFUSAL` |
+
+The nine steps: create a draft, send, get, list status changes, list
+recipients, list documents, list custom fields, move to the recycle bin, move
+back.
+
+Plan 1.2 (Task 17, Step 2): signxline at commit b07e80c (debug build), `bash spikes/sdk-smoke/run.sh`, exit 0.
 
 | SDK / client | Version | Result | Date |
 |---|---|---|---|

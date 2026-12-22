@@ -8,8 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use signxline::config::{LogConfig, LogFormat};
+use signxline::config::{HostsConfig, LogConfig, LogFormat};
 use signxline::server::{metrics_router, router};
+use signxline::{Boot, bootstrap};
+use signxline_core::{AccountId, IntegrationKeyId, UserId};
+use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
+use signxline_store::{Account, Membership, Role, User, UserStatus};
+use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
 async fn get(
@@ -102,6 +107,99 @@ async fn oauth_routes_merged_behind_host_check() {
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert!(res.headers().get("allow").is_none());
+}
+
+/// The REST routes are merged into the API router (Plan 1.3 Task 6):
+/// served on a REST host, with a request ID; `404` with an empty body on an
+/// OAuth host (D-0132); without a token, Plan 1.2's `401`.
+#[tokio::test]
+async fn serve_merges_restapi() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.hosts = HostsConfig {
+        oauth: vec!["auth.example".to_owned()],
+        rest: vec!["api.example".to_owned()],
+    };
+    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    // The first token signing key, as `serve` makes it before it listens.
+    TokenKeys::ensure_first(&*app.store, &app.keys, &SystemClock)
+        .await
+        .unwrap();
+
+    // An account with one member, and a `signature` token for the member.
+    let now = OffsetDateTime::now_utc();
+    let account = AccountId::new();
+    let user = User {
+        id: UserId::new(),
+        email: "rest@example.test".to_owned(),
+        name: "Rest User".to_owned(),
+        password_hash: None,
+        status: UserStatus::Active,
+        created_at: now,
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    tx.upsert_account(&Account {
+        id: account,
+        name: "Primary".to_owned(),
+        wrapped_key: app.keys.new_account_key().1,
+        settings: serde_json::json!({}),
+        created_at: now,
+    })
+    .await
+    .unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    tx.upsert_membership(&Membership {
+        user_id: user.id,
+        account_id: account,
+        is_default: true,
+        role: Role::Sender,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let keys = TokenKeys::new(app.store.clone(), app.keys.clone(), Arc::new(SystemClock));
+    let signer = keys.signer().await.unwrap();
+    let claims = AccessClaims {
+        iss: "https://auth.example".to_owned(),
+        sub: user.id,
+        scope: "signature".to_owned(),
+        iat: now,
+        exp: now + Duration::hours(1),
+        client_id: IntegrationKeyId::new(),
+        jti: random::token().expose().to_owned(),
+        accounts: vec![account],
+    };
+    let token = token::issue(&signer, &claims).unwrap().expose().to_owned();
+
+    let http = router(app);
+    let path = format!("/restapi/v2.1/accounts/{account}");
+    let send = |host: &str, token: Option<&str>| {
+        let mut req = Request::get(path.as_str()).header("host", host);
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        http.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+
+    let res = send("api.example", Some(&token)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(res.headers().get("x-request-id").is_some());
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(body["accountIdGuid"], account.to_string());
+
+    let res = send("auth.example", Some(&token)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(res.headers().get("x-request-id").is_some());
+    assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
+
+    let res = send("api.example", None).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        res.headers().get("www-authenticate").map(|v| v.as_bytes()),
+        Some(&b"Bearer"[..])
+    );
+    assert!(to_bytes(res.into_body(), 1 << 20).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -203,4 +301,30 @@ fn redaction_drops_secret_fields() {
             "{format:?}: {out}"
         );
     }
+}
+
+/// The worker role checks the `api` ranges too: its purge job reads the
+/// draft retention, and `check_serve_config` runs for `api` and `all` only.
+#[tokio::test]
+async fn worker_checks_api_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.api.draft_retention_days = 0;
+    let app = std::sync::Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    // Already cancelled: without the check the worker stops at once with
+    // `Ok`, and the test fails rather than hangs.
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+    let err = signxline::server::serve(
+        app,
+        signxline::ServeRole::Worker,
+        std::collections::HashMap::new(),
+        shutdown,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("api.draft_retention_days"),
+        "{err}"
+    );
 }

@@ -986,6 +986,29 @@ async fn serve_refuses_config_before_first_key() {
     drop(port);
 }
 
+/// A worker refuses `api` ranges at start-up too (exit 2), naming the
+/// setting. The time-out makes a worker that starts fail the test, not hang it.
+#[test]
+fn worker_refused_api_config_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Some(KEY_A));
+    signxline(&cfg).arg("migrate").assert().success();
+    let mut yaml = std::fs::read_to_string(&cfg).unwrap();
+    yaml.push_str("api:\n  draft_retention_days: 0\n");
+    std::fs::write(&cfg, yaml).unwrap();
+    let out = signxline(&cfg)
+        .args(["serve", "--role", "worker"])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("api.draft_retention_days"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// The binary exits 2 on a refused `serve` configuration, like its other
 /// start-up refusals, and names the setting.
 #[test]

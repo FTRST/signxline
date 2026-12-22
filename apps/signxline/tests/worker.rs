@@ -1,19 +1,25 @@
-//! The worker pool: claims, runs, retries and graceful shutdown.
+//! The worker pool: claims, runs, retries and graceful shutdown; the
+//! scheduled jobs and the jobs of the recycle bin and the blob store.
 
 mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use signxline::App;
 use signxline::worker::{
-    CLEANUP_KIND, CleanupHandler, JobError, JobHandler, WorkerPool, enqueue_cleanup,
-    next_cleanup_hour,
+    CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PURGE_KIND, PurgeHandler, SWEEP_KIND,
+    SweepHandler, WorkerPool, enqueue_cleanup, enqueue_sweep, next_cleanup_hour, next_sweep_day,
 };
-use signxline_core::{JobId, UserId};
-use signxline_store::{Job, JobStatus, LoginSession, NewJob, User, UserStatus};
+use signxline_core::envelope::{EnvelopeStatus, Folder};
+use signxline_core::{AccountId, EnvelopeId, JobId, UserId};
+use signxline_store::{
+    Account, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob, Role,
+    User, UserStatus, Viewer,
+};
+use time::format_description::well_known::Rfc3339;
 use time::{Date, Month, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 
@@ -362,4 +368,212 @@ async fn cleanup_job_deletes_expired() {
 
     assert!(!session_exists(&app, expired).await);
     assert!(session_exists(&app, live).await);
+}
+
+// ------------------------------------- the purge and the blob sweep
+
+/// 2026-12-`day` at midnight UTC.
+fn midnight(day: u8) -> OffsetDateTime {
+    Date::from_calendar_date(2026, Month::December, day)
+        .unwrap()
+        .midnight()
+        .assume_utc()
+}
+
+/// The sweep deletes what this database does not know, so it runs only where
+/// the operator asked for it.
+#[test]
+fn sweep_is_off_by_default() {
+    let mut api = signxline_api::ApiConfig::default();
+    let off = signxline::worker::handlers(&api);
+    assert!(!off.contains_key(SWEEP_KIND));
+    assert!(off.contains_key(PURGE_KIND) && off.contains_key(CLEANUP_KIND));
+    api.sweep_orphans = true;
+    assert!(signxline::worker::handlers(&api).contains_key(SWEEP_KIND));
+}
+
+#[tokio::test]
+async fn sweep_enqueued_once_per_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let store = &*app.store;
+
+    assert_eq!(next_sweep_day(utc(0, 0, 0)), Some(midnight(17)));
+    assert_eq!(next_sweep_day(utc(23, 59, 59)), Some(midnight(17)));
+
+    // Two workers on the same day: one job, for the next midnight.
+    let first = enqueue_sweep(store, utc(0, 0, 0)).await.unwrap();
+    let later = enqueue_sweep(store, utc(23, 59, 59)).await.unwrap();
+    assert_eq!(first, later);
+    let job = store.get_job(first).await.unwrap().unwrap();
+    assert_eq!(job.kind, SWEEP_KIND);
+    assert_eq!(job.status, JobStatus::Queued);
+    assert_eq!(job.run_at, midnight(17));
+    assert_eq!(job.payload, serde_json::json!({}));
+    assert_eq!(job.attempts, 0);
+
+    // The dedupe key names that day.
+    let mut tx = store.begin().await.unwrap();
+    let same = tx
+        .enqueue_job(NewJob {
+            kind: SWEEP_KIND.to_owned(),
+            dedupe_key: Some("blobs.sweep:2026-12-17".to_owned()),
+            ..NewJob::default()
+        })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(same, first);
+
+    // The next day: a second job.
+    let next = enqueue_sweep(store, midnight(17)).await.unwrap();
+    assert_ne!(next, first);
+    let job = store.get_job(next).await.unwrap().unwrap();
+    assert_eq!((job.kind.as_str(), job.run_at), (SWEEP_KIND, midnight(18)));
+}
+
+/// A time in whole milliseconds, as the stores keep it.
+fn whole_millis(t: OffsetDateTime) -> OffsetDateTime {
+    t.replace_nanosecond(u32::from(t.millisecond()) * 1_000_000)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pool_runs_purge_and_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let now = whole_millis(OffsetDateTime::now_utc());
+    let account = Account {
+        id: AccountId::new(),
+        name: "Account".to_owned(),
+        wrapped_key: app.keys.new_account_key().1,
+        settings: serde_json::json!({}),
+        created_at: now,
+    };
+    let user = User {
+        id: UserId::new(),
+        email: "sender@example.test".to_owned(),
+        name: "Sender".to_owned(),
+        password_hash: None,
+        status: UserStatus::Active,
+        created_at: now,
+    };
+    let viewer = Viewer {
+        user: user.id,
+        admin: false,
+    };
+    let content = b"%PDF-1.7\nthrowaway".to_vec();
+
+    // A draft deleted a day more than the retention ago, with a document.
+    let meta = app
+        .blobs
+        .put(&account, "application/pdf", &content)
+        .await
+        .unwrap();
+    let retention = signxline_api::jobs::draft_retention(&app.config.api);
+    let deleted_at = now - time::Duration::try_from(retention).unwrap() - time::Duration::days(1);
+    let envelope = EnvelopeRow {
+        id: EnvelopeId::new(),
+        account_id: account.id,
+        sender_user_id: user.id,
+        status: EnvelopeStatus::Created,
+        version: 1,
+        folder: Folder::RecycleBin,
+        deleted_at: Some(deleted_at),
+        created_at: deleted_at,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+        voided_at: None,
+        last_status_at: deleted_at,
+        email_subject: String::new(),
+        email_blurb: String::new(),
+        current_routing_order: None,
+        voided_reason: None,
+        purge_state: "unpurged".to_owned(),
+        transform_pdf_fields: false,
+    };
+    let mut tx = app.store.begin().await.unwrap();
+    tx.upsert_account(&account).await.unwrap();
+    tx.upsert_user(&user).await.unwrap();
+    tx.upsert_membership(&Membership {
+        user_id: user.id,
+        account_id: account.id,
+        is_default: true,
+        role: Role::Sender,
+    })
+    .await
+    .unwrap();
+    tx.insert_envelope(account.id, &envelope).await.unwrap();
+    tx.insert_blob_meta(&meta).await.unwrap();
+    let document = DocumentRow {
+        envelope_id: envelope.id,
+        document_id: 1,
+        order: 1,
+        name: "doc1.pdf".to_owned(),
+        file_extension: "pdf".to_owned(),
+        blob_id: meta.id,
+        size: meta.size,
+        sha256: meta.sha256,
+    };
+    assert!(
+        tx.insert_document(account.id, &viewer, envelope.id, &document)
+            .await
+            .unwrap()
+    );
+    let purge_id = tx
+        .enqueue_job(NewJob {
+            kind: PURGE_KIND.to_owned(),
+            payload: serde_json::json!({
+                "accountId": account.id.to_string(),
+                "envelopeId": envelope.id.to_string(),
+                "deletedAt": deleted_at.format(&Rfc3339).unwrap(),
+            }),
+            ..NewJob::default()
+        })
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let document_object = dir.path().join("blobs").join(&meta.storage_key);
+    assert!(document_object.exists());
+
+    // An object with no `blob` row, two days old.
+    let orphan = app
+        .blobs
+        .put(&account, "application/pdf", &content)
+        .await
+        .unwrap();
+    let orphan_object = dir.path().join("blobs").join(&orphan.storage_key);
+    std::fs::File::options()
+        .write(true)
+        .open(&orphan_object)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(2 * 86_400))
+        .unwrap();
+    let sweep_id = enqueue(&app, SWEEP_KIND).await;
+
+    let mut handlers: HashMap<&'static str, Arc<dyn JobHandler>> = HashMap::new();
+    handlers.insert(PURGE_KIND, Arc::new(PurgeHandler));
+    handlers.insert(SWEEP_KIND, Arc::new(SweepHandler));
+    let pool = WorkerPool::new(app.clone(), handlers, 4);
+    let token = CancellationToken::new();
+    let run = tokio::spawn(pool.run(token.clone()));
+    let purged = wait_for(&app, purge_id, |j| j.status == JobStatus::Done).await;
+    let swept = wait_for(&app, sweep_id, |j| j.status == JobStatus::Done).await;
+    assert_eq!((purged.attempts, swept.attempts), (1, 1));
+    token.cancel();
+    run.await.unwrap();
+
+    let mut tx = app.store.begin().await.unwrap();
+    let left = tx
+        .get_envelope(account.id, envelope.id, &viewer)
+        .await
+        .unwrap();
+    let blob_row = tx.get_blob_meta(account.id, meta.id).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert!(left.is_none());
+    assert!(blob_row.is_none());
+    assert!(!document_object.exists());
+    assert!(!orphan_object.exists());
 }

@@ -1,0 +1,191 @@
+//! Who calls an operation (spec §7.3): the [`Caller`] extractor runs Plan
+//! 1.2's [`AccountGuard`], requires the `signature` scope (D-0131), reads
+//! the account and works out the [`Viewer`] every envelope read and write
+//! is filtered by (D-0130).
+
+use std::fmt;
+use std::sync::Arc;
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
+use signxline_core::AccountId;
+use signxline_core::oauth::Scope;
+use signxline_oauth::{AccountGuard, AuthError};
+use signxline_store::{Account, Role, Store, StoreError, Viewer};
+
+use crate::error::ApiError;
+use crate::state::ApiState;
+
+/// The caller of an operation: a user with a valid access token that holds
+/// `signature`, a member now of the account the path names, and that
+/// account. `Debug` shows the user ID, the account ID and whether the user
+/// is an admin, never the user's email or the account's wrapped key.
+#[derive(Clone)]
+pub struct Caller {
+    pub guard: AccountGuard,
+    /// The user, and whether the user is an admin of the account.
+    pub viewer: Viewer,
+    pub account: Account,
+}
+
+impl fmt::Debug for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Caller")
+            .field("user", &self.viewer.user.to_string())
+            .field("account", &self.account.id.to_string())
+            .field("admin", &self.viewer.admin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why [`Caller`] refused a request. A missing or invalid token keeps Plan
+/// 1.2's answer (`401`, empty body, its `WWW-Authenticate` challenge);
+/// everything else is an [`ApiError`].
+#[derive(Debug)]
+pub enum CallerRejection {
+    Auth(AuthError),
+    Api(ApiError),
+}
+
+impl From<ApiError> for CallerRejection {
+    fn from(e: ApiError) -> Self {
+        CallerRejection::Api(e)
+    }
+}
+
+impl IntoResponse for CallerRejection {
+    fn into_response(self) -> Response {
+        match self {
+            CallerRejection::Auth(e) => e.into_response(),
+            CallerRejection::Api(e) => e.into_response(),
+        }
+    }
+}
+
+impl FromRequestParts<Arc<ApiState>> for Caller {
+    type Rejection = CallerRejection;
+
+    /// The account guard first, on the OAuth state, so that a request
+    /// without valid credentials is refused as Plan 1.2 refuses it. The
+    /// guard's account refusal becomes `USER_AUTHENTICATION_FAILED` with a
+    /// body (design §5.4), as does a token without `signature` (D-0131) and
+    /// an account that is gone (fail closed). A fault is `500`.
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ApiState>,
+    ) -> Result<Self, Self::Rejection> {
+        let guard = AccountGuard::from_request_parts(parts, &state.oauth)
+            .await
+            .map_err(|e| match e {
+                AuthError::MissingToken | AuthError::InvalidToken => CallerRejection::Auth(e),
+                AuthError::UserAuthenticationFailed => {
+                    CallerRejection::Api(ApiError::UserAuthenticationFailed)
+                }
+                // The guard logged the cause.
+                AuthError::ServerError => CallerRejection::Api(ApiError::Internal),
+            })?;
+        if !guard.principal.scopes.contains(Scope::Signature.as_str()) {
+            return Err(ApiError::UserAuthenticationFailed.into());
+        }
+        let account = read_account(&*state.store, guard.account_id)
+            .await
+            .map_err(|e| ApiError::internal("store", &e))?
+            .ok_or(ApiError::UserAuthenticationFailed)?;
+        let admin = guard
+            .principal
+            .accounts
+            .iter()
+            .any(|m| m.account_id == guard.account_id && m.role == Role::Admin);
+        let viewer = Viewer {
+            user: guard.principal.user.id,
+            admin,
+        };
+        Ok(Caller {
+            guard,
+            viewer,
+            account,
+        })
+    }
+}
+
+/// The account `id`, in one transaction that ends before this returns.
+async fn read_account(store: &dyn Store, id: AccountId) -> Result<Option<Account>, StoreError> {
+    let mut tx = store.begin().await?;
+    let account = tx.get_account(id).await?;
+    tx.rollback().await?;
+    Ok(account)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::json;
+    use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, Secret, UserId};
+    use signxline_oauth::{AccountGuard, Principal};
+    use signxline_store::{Account, Membership, Role, User, UserStatus, Viewer};
+    use time::OffsetDateTime;
+
+    use super::Caller;
+
+    /// Lead 5 of the Task 6 review: `Debug` names the user, the account and
+    /// the admin flag, and holds neither the email nor the wrapped key.
+    #[test]
+    fn caller_debug_hides_email_and_key() {
+        let at = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let ring = KeyRing::new(MasterKey::generate());
+        let account = Account {
+            id: AccountId::new(),
+            name: "Account A".to_owned(),
+            wrapped_key: ring.new_account_key().1,
+            settings: json!({}),
+            created_at: at,
+        };
+        let user = User {
+            id: UserId::new(),
+            email: "hidden-address@example.test".to_owned(),
+            name: "Hidden Name".to_owned(),
+            password_hash: Some(Secret("$argon2id$hidden-hash".to_owned())),
+            status: UserStatus::Active,
+            created_at: at,
+        };
+        let caller = Caller {
+            guard: AccountGuard {
+                principal: Principal {
+                    user: user.clone(),
+                    scopes: BTreeSet::from(["signature".to_owned()]),
+                    accounts: vec![Membership {
+                        user_id: user.id,
+                        account_id: account.id,
+                        is_default: true,
+                        role: Role::Admin,
+                    }],
+                    client_id: IntegrationKeyId::new(),
+                },
+                account_id: account.id,
+            },
+            viewer: Viewer {
+                user: user.id,
+                admin: true,
+            },
+            account: account.clone(),
+        };
+        let shown = format!("{caller:?}");
+        assert!(shown.contains(&user.id.to_string()), "{shown}");
+        assert!(shown.contains(&account.id.to_string()), "{shown}");
+        assert!(shown.contains("admin: true"), "{shown}");
+        for hidden in [
+            "hidden-address",
+            "example.test",
+            "Hidden Name",
+            "hidden-hash",
+            "kek_id",
+            "ciphertext",
+            "nonce",
+            account.wrapped_key.kek_id.as_str(),
+        ] {
+            assert!(!shown.contains(hidden), "{hidden} in {shown}");
+        }
+    }
+}

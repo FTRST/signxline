@@ -1,0 +1,9 @@
+# The operations of the mini fixture spec (invented names, not DocuSign's).
+- operationId: Widgets_PostWidget
+  method: POST
+  path: /v2.1/accounts/{accountId}/widgets
+  docs: https://docs.example.invalid/widgets/post
+- operationId: Widgets_GetWidget
+  method: get
+  path: /v2.1/accounts/{accountId}/widgets/{widgetId}
+  docs: https://docs.example.invalid/widgets/get

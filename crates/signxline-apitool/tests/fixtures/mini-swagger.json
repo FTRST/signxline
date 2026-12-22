@@ -1,0 +1,174 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Mini widget API",
+    "description": "A tiny made-up API for the tests of signxline-apitool.",
+    "version": "v2.1"
+  },
+  "host": "widgets.example.invalid",
+  "basePath": "/restapi",
+  "schemes": ["https"],
+  "consumes": ["application/json"],
+  "produces": ["application/json"],
+  "tags": [
+    { "name": "Widgets", "description": "Everything about widgets." }
+  ],
+  "paths": {
+    "/v2.1/accounts/{accountId}/widgets": {
+      "post": {
+        "tags": ["Widgets"],
+        "summary": "Builds a widget.",
+        "description": "Builds a widget out of the parts in the request.",
+        "operationId": "Widgets_PostWidget",
+        "consumes": ["application/json"],
+        "produces": ["application/json"],
+        "parameters": [
+          {
+            "name": "accountId",
+            "in": "path",
+            "description": "The account that owns the widget.",
+            "required": true,
+            "type": "string",
+            "x-ds-foo": "path-parameter"
+          },
+          {
+            "name": "widgetRequest",
+            "in": "body",
+            "required": false,
+            "schema": { "$ref": "#/definitions/widgetRequest" }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The widget was built.",
+            "schema": { "$ref": "#/definitions/widgetSummary" },
+            "headers": {
+              "X-Widget-Count": { "type": "integer", "description": "How many widgets." }
+            }
+          },
+          "400": {
+            "description": "The request was not understood.",
+            "schema": { "$ref": "#/definitions/errorDetails" }
+          }
+        },
+        "x-ds-methodname": "buildWidget",
+        "x-ds-foo": "operation",
+        "zzUnknownKey": { "anything": true }
+      }
+    },
+    "/v2.1/accounts/{accountId}/widgets/{widgetId}": {
+      "get": {
+        "tags": ["Widgets"],
+        "summary": "Reads a widget.",
+        "operationId": "Widgets_GetWidget",
+        "parameters": [
+          { "name": "accountId", "in": "path", "required": true, "type": "string" },
+          { "name": "widgetId", "in": "path", "required": true, "type": "string", "format": "uuid" },
+          {
+            "name": "include",
+            "in": "query",
+            "description": "Extra parts to read.",
+            "required": false,
+            "type": "array",
+            "items": { "type": "string", "enum": ["parts", "notes"], "example": "parts" },
+            "collectionFormat": "csv"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The widget.",
+            "schema": { "$ref": "#/definitions/widget" }
+          },
+          "400": {
+            "description": "The request was not understood.",
+            "schema": { "$ref": "#/definitions/errorDetails" }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Throws a widget away.",
+        "operationId": "Widgets_DeleteWidget",
+        "parameters": [],
+        "responses": {
+          "200": { "description": "Gone." }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "widgetRequest": {
+      "type": "object",
+      "description": "What to build.",
+      "properties": {
+        "label": { "type": "string", "description": "A label for the widget.", "example": "blue" },
+        "parts": {
+          "type": "array",
+          "description": "The parts to use.",
+          "items": { "$ref": "#/definitions/widgetPart" }
+        }
+      },
+      "x-ds-definition-name": "widgetRequest"
+    },
+    "widgetPart": {
+      "type": "object",
+      "title": "Part",
+      "properties": {
+        "partId": { "type": "string" },
+        "count": { "type": "integer", "format": "int32", "x-ds-foo": "count" }
+      }
+    },
+    "widgetSummary": {
+      "type": "object",
+      "title": "Summary",
+      "description": "A short view of a widget.",
+      "properties": {
+        "widgetId": { "type": "string" },
+        "status": { "type": "string", "enum": ["built", "shipped"] },
+        "description": { "type": "string", "description": "A property that is literally named description." }
+      },
+      "example": { "widgetId": "w-1", "status": "built" }
+    },
+    "widget": {
+      "type": "object",
+      "properties": {
+        "widgetId": { "type": "string" },
+        "weight": { "type": "number" },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "description": "One label." }
+        },
+        "recipients": { "$ref": "#/definitions/widgetRecipients" }
+      }
+    },
+    "widgetRecipients": {
+      "type": "object",
+      "properties": {
+        "signers": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/widgetSigner" }
+        }
+      }
+    },
+    "widgetSigner": {
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "routingOrder": { "type": "integer" },
+        "active": { "type": "boolean" }
+      }
+    },
+    "errorDetails": {
+      "type": "object",
+      "properties": {
+        "errorCode": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "unusedThing": {
+      "type": "object",
+      "properties": {
+        "nobody": { "type": "string" }
+      }
+    }
+  }
+}

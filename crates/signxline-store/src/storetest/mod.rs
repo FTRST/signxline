@@ -5,14 +5,17 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
+use signxline_core::audit::{Actor, AuditEvent, audit_hash, next_record, verify_chain};
+use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientKind, RecipientStatus};
 use signxline_core::{
-    AccountId, BlobId, IntegrationKeyId, JobId, KeyRing, MasterKey, SealedSecret, Secret, UserId,
+    AccountId, BlobId, EnvelopeId, IntegrationKeyId, JobId, KeyRing, MasterKey, RecipientIdGuid,
+    SealedSecret, Secret, UserId,
 };
 use time::OffsetDateTime;
 use tokio::sync::{Barrier, oneshot};
@@ -20,10 +23,11 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
-    Account, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, Driver, IntegrationKey, Job,
-    JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob,
-    RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store, StoreError, User,
-    UserStatus, migration_checksum,
+    Account, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent, CustomFieldRow,
+    DisclosureRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeRow, IntegrationKey, Job,
+    JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob, Purge,
+    RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
+    StoreError, User, UserStatus, Viewer, migration_checksum,
 };
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -96,6 +100,33 @@ const CASES: &[(&str, Case)] = cases![
     mark_totp_passed_once,
     totp_failures_count,
     delete_expired_oauth_keeps_live_rows,
+    envelope_roundtrip,
+    envelope_reads_filter_by_viewer,
+    envelope_version_cas,
+    children_scoped_to_account,
+    children_filter_by_viewer,
+    recipient_ids_unique_in_envelope,
+    recipient_update_and_delete,
+    document_insert_replace_delete,
+    custom_field_name_unique,
+    custom_field_update_and_delete,
+    audit_roundtrip_in_order,
+    last_audit_event_is_highest_seq,
+    audit_seq_unique,
+    envelope_times_compare_across_fractions,
+    document_blob_used_once,
+    list_filters_by_viewer_in_sql,
+    list_orders_and_pages,
+    list_filters_dates_status_ids_folders,
+    list_hides_bin_unless_named,
+    blob_ids_present_scoped,
+    envelope_version_cas_once_concurrently,
+    custom_field_edits_cas_once_concurrently,
+    disclosure_upsert_and_scope,
+    purge_needs_bin_draft_and_age,
+    purge_removes_children_and_blob_rows,
+    purge_keeps_audit_events,
+    restore_races_purge,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,
@@ -2330,4 +2361,1836 @@ async fn delete_expired_oauth_keeps_live_rows(store: Arc<dyn Store>) {
         RefreshUse::Live(live_token.clone())
     );
     tx.commit().await.unwrap();
+}
+
+// -------------------------------------------------------------- envelopes
+
+fn ms(n: i64) -> time::Duration {
+    time::Duration::milliseconds(n)
+}
+
+/// An account with a sender, an admin and another member who is neither.
+struct Team {
+    account: Account,
+    sender: User,
+    admin: User,
+    other: User,
+}
+
+impl Team {
+    fn sender(&self) -> Viewer {
+        Viewer {
+            user: self.sender.id,
+            admin: false,
+        }
+    }
+
+    fn admin(&self) -> Viewer {
+        Viewer {
+            user: self.admin.id,
+            admin: true,
+        }
+    }
+
+    fn other(&self) -> Viewer {
+        Viewer {
+            user: self.other.id,
+            admin: false,
+        }
+    }
+}
+
+async fn team(store: &Arc<dyn Store>, name: &str) -> Team {
+    let email = || format!("{}@example.test", Uuid::new_v4());
+    let t = Team {
+        account: account(name),
+        sender: user(&email()),
+        admin: user(&email()),
+        other: user(&email()),
+    };
+    put_account(store, &t.account).await;
+    for u in [&t.sender, &t.admin, &t.other] {
+        put_user(store, u).await;
+    }
+    t
+}
+
+/// A draft with every optional field empty.
+fn envelope(t: &Team, at: OffsetDateTime) -> EnvelopeRow {
+    EnvelopeRow {
+        id: EnvelopeId::new(),
+        account_id: t.account.id,
+        sender_user_id: t.sender.id,
+        status: EnvelopeStatus::Created,
+        version: 1,
+        folder: Folder::Draft,
+        deleted_at: None,
+        created_at: at,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+        voided_at: None,
+        last_status_at: at,
+        email_subject: "Please sign".to_owned(),
+        email_blurb: "A blurb".to_owned(),
+        current_routing_order: None,
+        voided_reason: None,
+        purge_state: "unpurged".to_owned(),
+        transform_pdf_fields: false,
+    }
+}
+
+async fn put_envelope(store: &Arc<dyn Store>, e: &EnvelopeRow) {
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(e.account_id, e).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> RecipientRow {
+    RecipientRow {
+        envelope_id: envelope,
+        recipient_id,
+        recipient_id_guid: RecipientIdGuid::new(),
+        kind: RecipientKind::Signer,
+        routing_order,
+        name: format!("Recipient {recipient_id}"),
+        email: format!("r{recipient_id}@example.test"),
+        client_user_id: None,
+        access_code_hash: None,
+        note: None,
+        email_subject: None,
+        email_body: None,
+        status: RecipientStatus::Created,
+        sent_at: None,
+        delivered_at: None,
+        completed_at: None,
+        declined_at: None,
+    }
+}
+
+fn blob_meta(a: &Account) -> BlobMeta {
+    let id = BlobId::new();
+    BlobMeta {
+        id,
+        account_id: a.id,
+        sha256: hash(),
+        size: 4321,
+        content_type: "application/pdf".to_owned(),
+        wrapped_dek: a.wrapped_key.clone(),
+        storage_key: format!("{}/{}", a.id, id),
+        created_at: now(),
+    }
+}
+
+fn document(envelope: EnvelopeId, document_id: u32, order: u32, blob: &BlobMeta) -> DocumentRow {
+    DocumentRow {
+        envelope_id: envelope,
+        document_id,
+        order,
+        name: format!("Document {document_id}"),
+        file_extension: "pdf".to_owned(),
+        blob_id: blob.id,
+        size: blob.size,
+        sha256: blob.sha256,
+    }
+}
+
+fn custom_field(envelope: EnvelopeId, field_id: u32, name: &str) -> CustomFieldRow {
+    CustomFieldRow {
+        envelope_id: envelope,
+        field_id,
+        kind: "text".to_owned(),
+        name: name.to_owned(),
+        value: "a value".to_owned(),
+        show: true,
+        required: false,
+        list_items: Vec::new(),
+    }
+}
+
+/// The next event of a valid chain, after `prev`.
+fn audit_event(
+    account: AccountId,
+    envelope: EnvelopeId,
+    prev: Option<&AuditEventRow>,
+    at: OffsetDateTime,
+    actor: Actor,
+    client_ip: Option<&str>,
+) -> AuditEventRow {
+    let record = next_record(
+        prev.map(|p| (&p.record, p.hash)),
+        AuditEvent {
+            envelope_id: envelope,
+            at,
+            actor,
+            action: "Changed".to_owned(),
+            details: BTreeMap::from([
+                ("documentId".to_owned(), "1".to_owned()),
+                ("recipientId".to_owned(), "2".to_owned()),
+            ]),
+            client_ip: client_ip.map(str::to_owned),
+            envelope_status: EnvelopeStatus::Created,
+        },
+    );
+    AuditEventRow {
+        account_id: account,
+        hash: audit_hash(&record).unwrap(),
+        record,
+    }
+}
+
+fn system_event(
+    account: AccountId,
+    envelope: EnvelopeId,
+    prev: Option<&AuditEventRow>,
+) -> AuditEventRow {
+    audit_event(account, envelope, prev, now(), Actor::System, None)
+}
+
+fn is_conflict<T>(result: &Result<T, StoreError>) -> bool {
+    matches!(result, Err(StoreError::Conflict(_)))
+}
+
+async fn envelope_roundtrip(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    // Millisecond fractions, so that a column that dropped them would show.
+    let base = now() + ms(123);
+    let mut full = envelope(&t, base);
+    full.status = EnvelopeStatus::Voided;
+    full.folder = Folder::RecycleBin;
+    full.deleted_at = Some(base + ms(7_007));
+    full.sent_at = Some(base + ms(1_001));
+    full.delivered_at = Some(base + ms(2_002));
+    full.completed_at = Some(base + ms(3_003));
+    full.declined_at = Some(base + ms(4_004));
+    full.voided_at = Some(base + ms(5_005));
+    full.last_status_at = base + ms(5_005);
+    full.current_routing_order = Some(2);
+    full.voided_reason = Some("Deleted by sender".to_owned());
+    full.transform_pdf_fields = true;
+    // Ignored: a new envelope starts at version 1.
+    full.version = 9;
+    let empty = envelope(&t, base);
+
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &full).await.unwrap();
+    tx.insert_envelope(t.account.id, &empty).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.get_envelope(t.account.id, full.id, &t.sender())
+            .await
+            .unwrap(),
+        Some(EnvelopeRow {
+            version: 1,
+            ..full.clone()
+        })
+    );
+    assert_eq!(
+        tx.get_envelope(t.account.id, empty.id, &t.sender())
+            .await
+            .unwrap(),
+        Some(empty.clone())
+    );
+    // A row of another account than the call's is refused.
+    let result = tx
+        .insert_envelope(AccountId::new(), &envelope(&t, base))
+        .await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    let result = tx.insert_envelope(t.account.id, &empty).await;
+    assert!(is_conflict(&result), "{result:?}");
+}
+
+async fn envelope_reads_filter_by_viewer(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (t, o) = (team(&store, "A").await, team(&store, "B").await);
+    let e = envelope(&t, now());
+    put_envelope(&store, &e).await;
+    let mut tx = store.begin().await.unwrap();
+    for (account, viewer, visible) in [
+        (t.account.id, t.sender(), true),
+        (t.account.id, t.admin(), true),
+        (t.account.id, t.other(), false),
+        // Another account's ID: nothing, for its admin or for the sender.
+        (o.account.id, o.admin(), false),
+        (o.account.id, t.sender(), false),
+    ] {
+        assert_eq!(
+            tx.get_envelope(account, e.id, &viewer).await.unwrap(),
+            visible.then(|| e.clone()),
+            "{viewer:?}"
+        );
+    }
+    assert_eq!(
+        tx.get_envelope(t.account.id, EnvelopeId::new(), &t.admin())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+async fn envelope_version_cas(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (t, o) = (team(&store, "A").await, team(&store, "B").await);
+    let base = now();
+    let e = envelope(&t, base);
+    put_envelope(&store, &e).await;
+
+    let mut sent = e.clone();
+    sent.status = EnvelopeStatus::Sent;
+    sent.folder = Folder::SentItems;
+    sent.sent_at = Some(base + ms(250));
+    sent.last_status_at = base + ms(250);
+    sent.current_routing_order = Some(1);
+    sent.email_subject = "Changed".to_owned();
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_envelope_if_version(t.account.id, &t.sender(), &sent, 1)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let v2 = EnvelopeRow {
+        version: 2,
+        ..sent.clone()
+    };
+    assert_eq!(
+        tx.get_envelope(t.account.id, e.id, &t.sender())
+            .await
+            .unwrap(),
+        Some(v2.clone())
+    );
+    let mut third = sent.clone();
+    third.email_subject = "Third".to_owned();
+    // A stale version, a member who may not see it, another account.
+    assert!(
+        !tx.update_envelope_if_version(t.account.id, &t.sender(), &third, 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.update_envelope_if_version(t.account.id, &t.other(), &third, 2)
+            .await
+            .unwrap()
+    );
+    let foreign = EnvelopeRow {
+        account_id: o.account.id,
+        ..third.clone()
+    };
+    assert!(
+        !tx.update_envelope_if_version(o.account.id, &o.admin(), &foreign, 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.get_envelope(t.account.id, e.id, &t.sender())
+            .await
+            .unwrap(),
+        Some(v2)
+    );
+    // An admin may; the sender and the creation time never change.
+    let mut moved = third.clone();
+    moved.sender_user_id = t.other.id;
+    moved.created_at = base + ms(9_000);
+    assert!(
+        tx.update_envelope_if_version(t.account.id, &t.admin(), &moved, 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.get_envelope(t.account.id, e.id, &t.sender())
+            .await
+            .unwrap(),
+        Some(EnvelopeRow {
+            version: 3,
+            sender_user_id: t.sender.id,
+            created_at: e.created_at,
+            ..third
+        })
+    );
+    tx.commit().await.unwrap();
+}
+
+/// An envelope with one row of each child kind, stored by its sender.
+struct Children {
+    team: Team,
+    envelope: EnvelopeRow,
+    recipient: RecipientRow,
+    document: DocumentRow,
+    blob: BlobMeta,
+    /// A second blob of the account, which no document uses.
+    spare: BlobMeta,
+    field: CustomFieldRow,
+    event: AuditEventRow,
+}
+
+async fn children(store: &Arc<dyn Store>, name: &str) -> Children {
+    let team = team(store, name).await;
+    let envelope = envelope(&team, now());
+    let (blob, spare) = (blob_meta(&team.account), blob_meta(&team.account));
+    let c = Children {
+        recipient: recipient(envelope.id, 1, 1),
+        document: document(envelope.id, 1, 1, &blob),
+        field: custom_field(envelope.id, 1, "Field"),
+        event: system_event(team.account.id, envelope.id, None),
+        team,
+        envelope,
+        blob,
+        spare,
+    };
+    let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &c.envelope).await.unwrap();
+    tx.insert_blob_meta(&c.blob).await.unwrap();
+    tx.insert_blob_meta(&c.spare).await.unwrap();
+    assert!(tx.insert_recipient(a, &v, e, &c.recipient).await.unwrap());
+    assert!(tx.insert_document(a, &v, e, &c.document).await.unwrap());
+    assert!(tx.insert_custom_field(a, &v, e, &c.field).await.unwrap());
+    assert!(tx.append_audit_event(a, &v, &c.event).await.unwrap());
+    tx.commit().await.unwrap();
+    c
+}
+
+/// The children read back unchanged through the sender.
+async fn assert_children_unchanged(store: &Arc<dyn Store>, c: &Children) {
+    let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.recipients(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.recipient)
+    );
+    assert_eq!(
+        tx.documents(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.document)
+    );
+    assert_eq!(
+        tx.custom_fields(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.field)
+    );
+    assert_eq!(
+        tx.audit_events(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.event)
+    );
+    assert_eq!(
+        tx.last_audit_event(a, &v, e).await.unwrap(),
+        Some(c.event.clone())
+    );
+    assert_eq!(
+        tx.get_blob_meta(a, c.blob.id).await.unwrap(),
+        Some(c.blob.clone())
+    );
+    assert_eq!(
+        tx.get_blob_meta(a, c.spare.id).await.unwrap(),
+        Some(c.spare.clone())
+    );
+    assert_eq!(
+        tx.get_envelope(a, e, &v).await.unwrap(),
+        Some(c.envelope.clone())
+    );
+    tx.commit().await.unwrap();
+}
+
+/// Every child read with `account` and `viewer` finds nothing, and every
+/// child write changes nothing.
+async fn assert_children_hidden(
+    store: &Arc<dyn Store>,
+    c: &Children,
+    account: AccountId,
+    viewer: Viewer,
+) {
+    let e = c.envelope.id;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.recipients(account, &viewer, e).await.unwrap().is_empty());
+    assert!(tx.documents(account, &viewer, e).await.unwrap().is_empty());
+    assert!(
+        tx.custom_fields(account, &viewer, e)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tx.audit_events(account, &viewer, e)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        tx.last_audit_event(account, &viewer, e).await.unwrap(),
+        None
+    );
+
+    let new_recipient = recipient(e, 2, 1);
+    assert!(
+        !tx.insert_recipient(account, &viewer, e, &new_recipient)
+            .await
+            .unwrap()
+    );
+    let mut renamed = c.recipient.clone();
+    renamed.name = "Changed".to_owned();
+    assert!(
+        !tx.update_recipient(account, &viewer, e, &renamed)
+            .await
+            .unwrap()
+    );
+    assert!(!tx.delete_recipient(account, &viewer, e, 1).await.unwrap());
+
+    assert!(
+        !tx.insert_document(account, &viewer, e, &document(e, 2, 2, &c.spare))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.replace_document(account, &viewer, e, &document(e, 1, 1, &c.spare))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.delete_document(account, &viewer, e, 1).await.unwrap(),
+        None
+    );
+
+    assert!(
+        !tx.insert_custom_field(account, &viewer, e, &custom_field(e, 2, "Other"))
+            .await
+            .unwrap()
+    );
+    let mut changed = c.field.clone();
+    changed.value = "changed".to_owned();
+    assert!(
+        !tx.update_custom_field(account, &viewer, e, &changed)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.delete_custom_field(account, &viewer, e, 1)
+            .await
+            .unwrap()
+    );
+
+    let next = system_event(account, e, Some(&c.event));
+    assert!(
+        !tx.append_audit_event(account, &viewer, &next)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_children_unchanged(store, c).await;
+}
+
+async fn children_scoped_to_account(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    let o = team(&store, "B").await;
+    assert_children_unchanged(&store, &c).await;
+    // Another account's admin, and the sender himself, under the other
+    // account's ID: only the account filter stops them.
+    assert_children_hidden(&store, &c, o.account.id, o.admin()).await;
+    assert_children_hidden(&store, &c, o.account.id, c.team.sender()).await;
+}
+
+async fn children_filter_by_viewer(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let c = children(&store, "A").await;
+    // A member of the account who is neither the sender nor an admin.
+    assert_children_hidden(&store, &c, c.team.account.id, c.team.other()).await;
+    // An admin sees them.
+    let (a, v, e) = (c.team.account.id, c.team.admin(), c.envelope.id);
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.recipients(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.recipient)
+    );
+    assert_eq!(
+        tx.documents(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.document)
+    );
+    assert_eq!(
+        tx.custom_fields(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.field)
+    );
+    assert_eq!(
+        tx.audit_events(a, &v, e).await.unwrap(),
+        std::slice::from_ref(&c.event)
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn recipient_ids_unique_in_envelope(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let (e1, e2) = (envelope(&t, now()), envelope(&t, now()));
+    let (a, v) = (t.account.id, t.sender());
+    let first = recipient(e1.id, 1, 1);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e1).await.unwrap();
+    tx.insert_envelope(a, &e2).await.unwrap();
+    assert!(tx.insert_recipient(a, &v, e1.id, &first).await.unwrap());
+    tx.commit().await.unwrap();
+
+    // Each conflict in a transaction of its own: on PostgreSQL an error
+    // ends the transaction.
+    let mut tx = store.begin().await.unwrap();
+    let result = tx
+        .insert_recipient(a, &v, e1.id, &recipient(e1.id, 1, 2))
+        .await;
+    assert!(is_conflict(&result), "same recipient ID: {result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let same_guid = RecipientRow {
+        recipient_id_guid: first.recipient_id_guid,
+        ..recipient(e2.id, 7, 1)
+    };
+    let result = tx.insert_recipient(a, &v, e2.id, &same_guid).await;
+    assert!(is_conflict(&result), "same GUID: {result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let elsewhere = recipient(e2.id, 1, 1);
+    assert!(tx.insert_recipient(a, &v, e2.id, &elsewhere).await.unwrap());
+    assert_eq!(tx.recipients(a, &v, e2.id).await.unwrap(), [elsewhere]);
+    assert_eq!(tx.recipients(a, &v, e1.id).await.unwrap(), [first]);
+    tx.commit().await.unwrap();
+}
+
+async fn recipient_update_and_delete(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let e = envelope(&t, now());
+    let (a, v) = (t.account.id, t.sender());
+    let (r1, r2, r3) = (
+        recipient(e.id, 1, 2),
+        recipient(e.id, 2, 1),
+        recipient(e.id, 3, 1),
+    );
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e).await.unwrap();
+    for r in [&r1, &r2, &r3] {
+        assert!(tx.insert_recipient(a, &v, e.id, r).await.unwrap());
+    }
+    // By routing order, then recipient ID.
+    assert_eq!(
+        tx.recipients(a, &v, e.id).await.unwrap(),
+        [r2.clone(), r3.clone(), r1.clone()]
+    );
+
+    let mut changed = r1.clone();
+    changed.recipient_id_guid = RecipientIdGuid::new();
+    changed.kind = RecipientKind::CarbonCopy;
+    changed.routing_order = 1;
+    changed.name = "Changed".to_owned();
+    changed.email = "changed@example.test".to_owned();
+    changed.client_user_id = Some("client-1".to_owned());
+    changed.access_code_hash = Some(Secret("$argon2id$test-hash".to_owned()));
+    changed.note = Some("A note".to_owned());
+    changed.email_subject = Some("Subject".to_owned());
+    changed.email_body = Some("Body".to_owned());
+    changed.status = RecipientStatus::Completed;
+    changed.sent_at = Some(now() + ms(111));
+    changed.delivered_at = Some(now() + ms(222));
+    changed.completed_at = Some(now() + ms(333));
+    changed.declined_at = Some(now() + ms(444));
+    assert!(tx.update_recipient(a, &v, e.id, &changed).await.unwrap());
+    // The GUID stays.
+    let updated = RecipientRow {
+        recipient_id_guid: r1.recipient_id_guid,
+        ..changed.clone()
+    };
+    assert_eq!(
+        tx.recipients(a, &v, e.id).await.unwrap(),
+        [updated.clone(), r2.clone(), r3.clone()]
+    );
+    assert!(
+        !tx.update_recipient(a, &v, e.id, &recipient(e.id, 9, 1))
+            .await
+            .unwrap()
+    );
+
+    assert!(tx.delete_recipient(a, &v, e.id, 2).await.unwrap());
+    assert!(!tx.delete_recipient(a, &v, e.id, 2).await.unwrap());
+    assert_eq!(tx.recipients(a, &v, e.id).await.unwrap(), [updated, r3]);
+    tx.commit().await.unwrap();
+}
+
+async fn document_insert_replace_delete(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (t, o) = (team(&store, "A").await, team(&store, "B").await);
+    let e = envelope(&t, now());
+    let (a, v) = (t.account.id, t.sender());
+    let (b1, b2, b3) = (
+        blob_meta(&t.account),
+        blob_meta(&t.account),
+        blob_meta(&t.account),
+    );
+    let foreign = blob_meta(&o.account);
+    let (d1, d2) = (document(e.id, 1, 2, &b1), document(e.id, 2, 1, &b2));
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e).await.unwrap();
+    for b in [&b1, &b2, &b3, &foreign] {
+        tx.insert_blob_meta(b).await.unwrap();
+    }
+    assert!(tx.insert_document(a, &v, e.id, &d1).await.unwrap());
+    assert!(tx.insert_document(a, &v, e.id, &d2).await.unwrap());
+    // A blob of another account is never a document of this one.
+    assert!(
+        !tx.insert_document(a, &v, e.id, &document(e.id, 3, 3, &foreign))
+            .await
+            .unwrap()
+    );
+    // By order, then document ID.
+    assert_eq!(
+        tx.documents(a, &v, e.id).await.unwrap(),
+        [d2.clone(), d1.clone()]
+    );
+
+    let mut new1 = document(e.id, 1, 3, &b3);
+    new1.name = "Replaced".to_owned();
+    new1.file_extension = "docx".to_owned();
+    assert_eq!(
+        tx.replace_document(a, &v, e.id, &new1).await.unwrap(),
+        Some(b1.clone())
+    );
+    assert_eq!(tx.get_blob_meta(a, b1.id).await.unwrap(), None);
+    assert_eq!(
+        tx.documents(a, &v, e.id).await.unwrap(),
+        [d2.clone(), new1.clone()]
+    );
+    assert_eq!(
+        tx.replace_document(a, &v, e.id, &document(e.id, 9, 1, &b1))
+            .await
+            .unwrap(),
+        None
+    );
+    // A new blob of another account: nothing changes.
+    assert_eq!(
+        tx.replace_document(a, &v, e.id, &document(e.id, 2, 1, &foreign))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(tx.get_blob_meta(a, b2.id).await.unwrap(), Some(b2.clone()));
+
+    assert_eq!(
+        tx.delete_document(a, &v, e.id, 2).await.unwrap(),
+        Some(b2.clone())
+    );
+    assert_eq!(tx.get_blob_meta(a, b2.id).await.unwrap(), None);
+    assert_eq!(tx.delete_document(a, &v, e.id, 2).await.unwrap(), None);
+    assert_eq!(tx.delete_document(a, &v, e.id, 9).await.unwrap(), None);
+    assert_eq!(
+        tx.documents(a, &v, e.id).await.unwrap(),
+        std::slice::from_ref(&new1)
+    );
+    assert_eq!(tx.get_blob_meta(a, b3.id).await.unwrap(), Some(b3.clone()));
+    // Replacing a document with the blob it has is refused.
+    let result = tx.replace_document(a, &v, e.id, &new1).await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+}
+
+async fn custom_field_name_unique(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let (e1, e2) = (envelope(&t, now()), envelope(&t, now()));
+    let (a, v) = (t.account.id, t.sender());
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e1).await.unwrap();
+    tx.insert_envelope(a, &e2).await.unwrap();
+    assert!(
+        tx.insert_custom_field(a, &v, e1.id, &custom_field(e1.id, 1, "Color"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_custom_field(a, &v, e1.id, &custom_field(e1.id, 2, "Size"))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    for (field, what) in [
+        (custom_field(e1.id, 3, "Color"), "same name"),
+        (custom_field(e1.id, 1, "Weight"), "same field ID"),
+    ] {
+        let mut tx = store.begin().await.unwrap();
+        let result = tx.insert_custom_field(a, &v, e1.id, &field).await;
+        assert!(is_conflict(&result), "{what}: {result:?}");
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = store.begin().await.unwrap();
+    let result = tx
+        .update_custom_field(a, &v, e1.id, &custom_field(e1.id, 2, "Color"))
+        .await;
+    assert!(is_conflict(&result), "renamed to a taken name: {result:?}");
+    tx.rollback().await.unwrap();
+
+    // The same name and ID in another envelope are free.
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.insert_custom_field(a, &v, e2.id, &custom_field(e2.id, 1, "Color"))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn custom_field_update_and_delete(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let e = envelope(&t, now());
+    let (a, v) = (t.account.id, t.sender());
+    let (f1, f2) = (custom_field(e.id, 1, "A"), custom_field(e.id, 2, "B"));
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e).await.unwrap();
+    // Inserted out of order: they read back by field ID.
+    assert!(tx.insert_custom_field(a, &v, e.id, &f2).await.unwrap());
+    assert!(tx.insert_custom_field(a, &v, e.id, &f1).await.unwrap());
+    assert_eq!(
+        tx.custom_fields(a, &v, e.id).await.unwrap(),
+        [f1.clone(), f2.clone()]
+    );
+
+    let changed = CustomFieldRow {
+        kind: "list".to_owned(),
+        name: "A2".to_owned(),
+        value: "y".to_owned(),
+        show: false,
+        required: true,
+        list_items: vec!["x".to_owned(), "y".to_owned()],
+        ..f1.clone()
+    };
+    assert!(tx.update_custom_field(a, &v, e.id, &changed).await.unwrap());
+    assert!(
+        !tx.update_custom_field(a, &v, e.id, &custom_field(e.id, 9, "Z"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.custom_fields(a, &v, e.id).await.unwrap(),
+        [changed.clone(), f2.clone()]
+    );
+    assert!(tx.delete_custom_field(a, &v, e.id, 2).await.unwrap());
+    assert!(!tx.delete_custom_field(a, &v, e.id, 2).await.unwrap());
+    assert_eq!(tx.custom_fields(a, &v, e.id).await.unwrap(), [changed]);
+    tx.commit().await.unwrap();
+}
+
+async fn audit_roundtrip_in_order(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let e = envelope(&t, now());
+    let (a, v) = (t.account.id, t.sender());
+    let base = now();
+    let sender = Actor::User {
+        id: t.sender.id,
+        name: "A Sender".to_owned(),
+    };
+    let ev1 = audit_event(a, e.id, None, base + ms(100), sender, Some("192.0.2.7"));
+    let ev2 = audit_event(
+        a,
+        e.id,
+        Some(&ev1),
+        base + ms(1_250),
+        Actor::System,
+        Some("2001:db8::1"),
+    );
+    let ev3 = audit_event(
+        a,
+        e.id,
+        Some(&ev2),
+        base + ms(2_999),
+        Actor::User {
+            id: t.admin.id,
+            name: "An Admin".to_owned(),
+        },
+        None,
+    );
+    assert_eq!(ev2.record.actor, Actor::System);
+    assert_eq!(ev3.record.client_ip, None);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e).await.unwrap();
+    for ev in [&ev2, &ev1, &ev3] {
+        assert!(tx.append_audit_event(a, &v, ev).await.unwrap());
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let events = tx.audit_events(a, &v, e.id).await.unwrap();
+    assert_eq!(events, [ev1, ev2, ev3]);
+    let chain: Vec<_> = events.iter().map(|r| (r.record.clone(), r.hash)).collect();
+    assert_eq!(verify_chain(&chain), Ok(()));
+    tx.commit().await.unwrap();
+}
+
+async fn last_audit_event_is_highest_seq(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let (e, other) = (envelope(&t, now()), envelope(&t, now()));
+    let (a, v) = (t.account.id, t.sender());
+    let ev1 = system_event(a, e.id, None);
+    let ev2 = system_event(a, e.id, Some(&ev1));
+    let ev3 = system_event(a, e.id, Some(&ev2));
+    // A longer chain on another envelope, which must not count.
+    let mut others = vec![system_event(a, other.id, None)];
+    for _ in 0..4 {
+        let next = system_event(a, other.id, others.last());
+        others.push(next);
+    }
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e).await.unwrap();
+    tx.insert_envelope(a, &other).await.unwrap();
+    assert_eq!(tx.last_audit_event(a, &v, e.id).await.unwrap(), None);
+    for ev in [&ev1, &ev3, &ev2] {
+        assert!(tx.append_audit_event(a, &v, ev).await.unwrap());
+    }
+    for ev in &others {
+        assert!(tx.append_audit_event(a, &v, ev).await.unwrap());
+    }
+    assert_eq!(tx.last_audit_event(a, &v, e.id).await.unwrap(), Some(ev3));
+    assert_eq!(
+        tx.last_audit_event(a, &v, other.id).await.unwrap(),
+        others.last().cloned()
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn audit_seq_unique(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let (e1, e2) = (envelope(&t, now()), envelope(&t, now()));
+    let (a, v) = (t.account.id, t.sender());
+    let first = system_event(a, e1.id, None);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e1).await.unwrap();
+    tx.insert_envelope(a, &e2).await.unwrap();
+    assert!(tx.append_audit_event(a, &v, &first).await.unwrap());
+    tx.commit().await.unwrap();
+
+    // Another event with seq 1 on the same envelope.
+    let again = audit_event(
+        a,
+        e1.id,
+        None,
+        now() + ms(5),
+        Actor::System,
+        Some("192.0.2.9"),
+    );
+    assert_eq!(again.record.seq, 1);
+    let mut tx = store.begin().await.unwrap();
+    let result = tx.append_audit_event(a, &v, &again).await;
+    assert!(is_conflict(&result), "{result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let elsewhere = system_event(a, e2.id, None);
+    assert!(tx.append_audit_event(a, &v, &elsewhere).await.unwrap());
+    assert_eq!(tx.audit_events(a, &v, e1.id).await.unwrap(), [first]);
+    assert_eq!(tx.audit_events(a, &v, e2.id).await.unwrap(), [elsewhere]);
+    tx.commit().await.unwrap();
+}
+
+/// `last_status_at` keeps fractions of a second on both drivers, so the
+/// column compares as time: T+0.9 s reads back before T+1.1 s, each exactly.
+/// (No method of this task compares it in SQL yet; the lists of the next
+/// task do.)
+async fn envelope_times_compare_across_fractions(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let base = now();
+    let mut early = envelope(&t, base);
+    early.last_status_at = base + ms(900);
+    let mut late = envelope(&t, base);
+    late.last_status_at = base + ms(1_100);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &late).await.unwrap();
+    tx.insert_envelope(t.account.id, &early).await.unwrap();
+    let read = |e: Option<EnvelopeRow>| e.unwrap().last_status_at;
+    let got_early = read(
+        tx.get_envelope(t.account.id, early.id, &t.sender())
+            .await
+            .unwrap(),
+    );
+    let got_late = read(
+        tx.get_envelope(t.account.id, late.id, &t.sender())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(got_early, early.last_status_at);
+    assert_eq!(got_late, late.last_status_at);
+    assert!(got_early < got_late);
+    tx.commit().await.unwrap();
+}
+
+/// A blob backs at most one document: neither an insert nor a replace can
+/// point a second document, in another envelope of the same account and
+/// sender, at a blob already in use.
+async fn document_blob_used_once(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let (x, y) = (envelope(&t, now()), envelope(&t, now()));
+    let (a, v) = (t.account.id, t.sender());
+    let (blob_a, blob_b) = (blob_meta(&t.account), blob_meta(&t.account));
+    let in_x = document(x.id, 1, 1, &blob_a);
+    let in_y = document(y.id, 1, 1, &blob_b);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &x).await.unwrap();
+    tx.insert_envelope(a, &y).await.unwrap();
+    tx.insert_blob_meta(&blob_a).await.unwrap();
+    tx.insert_blob_meta(&blob_b).await.unwrap();
+    assert!(tx.insert_document(a, &v, x.id, &in_x).await.unwrap());
+    assert!(tx.insert_document(a, &v, y.id, &in_y).await.unwrap());
+    tx.commit().await.unwrap();
+
+    // Each conflict in a transaction of its own: on PostgreSQL an error
+    // ends the transaction.
+    let mut tx = store.begin().await.unwrap();
+    let result = tx
+        .insert_document(a, &v, y.id, &document(y.id, 2, 2, &blob_a))
+        .await;
+    assert!(is_conflict(&result), "insert: {result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let result = tx
+        .replace_document(a, &v, y.id, &document(y.id, 1, 1, &blob_a))
+        .await;
+    assert!(is_conflict(&result), "replace: {result:?}");
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.get_blob_meta(a, blob_b.id).await.unwrap(),
+        Some(blob_b.clone())
+    );
+    assert_eq!(
+        tx.get_blob_meta(a, blob_a.id).await.unwrap(),
+        Some(blob_a.clone())
+    );
+    assert_eq!(tx.documents(a, &v, y.id).await.unwrap(), [in_y]);
+    assert_eq!(tx.documents(a, &v, x.id).await.unwrap(), [in_x]);
+    tx.commit().await.unwrap();
+}
+
+// ------------------------------------------ lists, disclosure and the purge
+
+/// Every envelope outside the recycle bin, up to 100.
+fn all() -> EnvelopeFilter {
+    EnvelopeFilter {
+        count: 100,
+        ..EnvelopeFilter::default()
+    }
+}
+
+/// The IDs `list_envelopes` returns, in its order, and its total.
+async fn list_ids(
+    store: &Arc<dyn Store>,
+    account: AccountId,
+    viewer: &Viewer,
+    filter: &EnvelopeFilter,
+) -> (Vec<EnvelopeId>, u64) {
+    let mut tx = store.begin().await.unwrap();
+    let (rows, total) = tx.list_envelopes(account, viewer, filter).await.unwrap();
+    tx.commit().await.unwrap();
+    (rows.iter().map(|e| e.id).collect(), total)
+}
+
+async fn list_filters_by_viewer_in_sql(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (t, o) = (team(&store, "A").await, team(&store, "B").await);
+    let base = now();
+    let s1 = envelope(&t, base + ms(100));
+    let s2 = envelope(&t, base + ms(200));
+    let by_admin = EnvelopeRow {
+        sender_user_id: t.admin.id,
+        ..envelope(&t, base + ms(300))
+    };
+    let foreign = envelope(&o, base + ms(150));
+    for e in [&s1, &s2, &by_admin, &foreign] {
+        put_envelope(&store, e).await;
+    }
+    for (account, viewer, expected) in [
+        (t.account.id, t.sender(), vec![s1.id, s2.id]),
+        (t.account.id, t.admin(), vec![s1.id, s2.id, by_admin.id]),
+        (t.account.id, t.other(), vec![]),
+        (o.account.id, o.admin(), vec![foreign.id]),
+        (o.account.id, o.sender(), vec![foreign.id]),
+        // Under another account's ID the sender sees nothing: that
+        // account's envelopes are not his, and his are not under that ID.
+        (o.account.id, t.sender(), vec![]),
+    ] {
+        let total = expected.len() as u64;
+        assert_eq!(
+            list_ids(&store, account, &viewer, &all()).await,
+            (expected, total),
+            "{viewer:?}"
+        );
+    }
+    // The filter is in the statement, before the page: the sender's first
+    // row, and a total that counts only the sender's two.
+    let first = EnvelopeFilter { count: 1, ..all() };
+    assert_eq!(
+        list_ids(&store, t.account.id, &t.sender(), &first).await,
+        (vec![s1.id], 2)
+    );
+    let second = EnvelopeFilter {
+        start: 1,
+        count: 1,
+        ..all()
+    };
+    assert_eq!(
+        list_ids(&store, t.account.id, &t.sender(), &second).await,
+        (vec![s2.id], 2)
+    );
+    // The rows come back whole.
+    let mut tx = store.begin().await.unwrap();
+    let listed = tx
+        .list_envelopes(t.account.id, &t.admin(), &all())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(listed, (vec![s1, s2, by_admin], 3));
+}
+
+async fn list_orders_and_pages(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let base = now();
+    // Two share a time: their IDs order them.
+    let mut rows: Vec<EnvelopeRow> = [900, 100, 500, 500, 1_100]
+        .into_iter()
+        .map(|n| envelope(&t, base + ms(n)))
+        .collect();
+    for e in &rows {
+        put_envelope(&store, e).await;
+    }
+    rows.sort_by_key(|e| (e.last_status_at, e.id));
+    assert_eq!(rows[1].last_status_at, rows[2].last_status_at);
+    assert!(rows[1].id < rows[2].id);
+    let order: Vec<EnvelopeId> = rows.iter().map(|e| e.id).collect();
+    let (a, v) = (t.account.id, t.sender());
+    let page = |start, count| EnvelopeFilter {
+        start,
+        count,
+        ..all()
+    };
+    assert_eq!(list_ids(&store, a, &v, &all()).await, (order.clone(), 5));
+    assert_eq!(
+        list_ids(&store, a, &v, &page(0, 2)).await,
+        (order[0..2].to_vec(), 5)
+    );
+    assert_eq!(
+        list_ids(&store, a, &v, &page(2, 2)).await,
+        (order[2..4].to_vec(), 5)
+    );
+    assert_eq!(
+        list_ids(&store, a, &v, &page(4, 2)).await,
+        (order[4..].to_vec(), 5)
+    );
+    assert_eq!(list_ids(&store, a, &v, &page(5, 2)).await, (vec![], 5));
+    assert_eq!(
+        list_ids(&store, a, &v, &page(0, 0)).await,
+        (vec![], 5),
+        "no rows, the total still counted"
+    );
+}
+
+async fn list_filters_dates_status_ids_folders(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let base = now();
+    let at = |n| base + ms(n);
+    let state = |n, status, folder| EnvelopeRow {
+        status,
+        folder,
+        ..envelope(&t, at(n))
+    };
+    // 0.9 s and 1.1 s: only a time column orders them across the second.
+    let draft = state(900, EnvelopeStatus::Created, Folder::Draft);
+    let sent = state(1_100, EnvelopeStatus::Sent, Folder::SentItems);
+    let completed = state(2_000, EnvelopeStatus::Completed, Folder::SentItems);
+    let restored = state(3_000, EnvelopeStatus::Voided, Folder::Inbox);
+    let in_bin = EnvelopeRow {
+        deleted_at: Some(at(1_000)),
+        ..state(1_000, EnvelopeStatus::Created, Folder::RecycleBin)
+    };
+    for e in [&draft, &sent, &completed, &restored, &in_bin] {
+        put_envelope(&store, e).await;
+    }
+    let expect = |list: &[&EnvelopeRow]| -> (Vec<EnvelopeId>, u64) {
+        (list.iter().map(|e| e.id).collect(), list.len() as u64)
+    };
+    let cases = [
+        (
+            "from is inclusive",
+            EnvelopeFilter {
+                from: Some(at(1_100)),
+                ..all()
+            },
+            expect(&[&sent, &completed, &restored]),
+        ),
+        (
+            "to is exclusive",
+            EnvelopeFilter {
+                to: Some(at(2_000)),
+                ..all()
+            },
+            expect(&[&draft, &sent]),
+        ),
+        (
+            "from and to",
+            EnvelopeFilter {
+                from: Some(at(900)),
+                to: Some(at(1_100)),
+                ..all()
+            },
+            expect(&[&draft]),
+        ),
+        (
+            "statuses",
+            EnvelopeFilter {
+                statuses: Some(vec![EnvelopeStatus::Sent, EnvelopeStatus::Completed]),
+                ..all()
+            },
+            expect(&[&sent, &completed]),
+        ),
+        (
+            "no status",
+            EnvelopeFilter {
+                statuses: Some(vec![]),
+                ..all()
+            },
+            expect(&[]),
+        ),
+        (
+            "ids",
+            EnvelopeFilter {
+                ids: Some(vec![restored.id, EnvelopeId::new(), draft.id]),
+                ..all()
+            },
+            expect(&[&draft, &restored]),
+        ),
+        (
+            "no id",
+            EnvelopeFilter {
+                ids: Some(vec![]),
+                ..all()
+            },
+            expect(&[]),
+        ),
+        (
+            "folder",
+            EnvelopeFilter {
+                folders: Some(vec![Folder::SentItems]),
+                ..all()
+            },
+            expect(&[&sent, &completed]),
+        ),
+        (
+            "two folders",
+            EnvelopeFilter {
+                folders: Some(vec![Folder::Draft, Folder::Inbox]),
+                ..all()
+            },
+            expect(&[&draft, &restored]),
+        ),
+        (
+            "no folder",
+            EnvelopeFilter {
+                folders: Some(vec![]),
+                ..all()
+            },
+            expect(&[]),
+        ),
+        (
+            "all at once",
+            EnvelopeFilter {
+                from: Some(at(1_000)),
+                to: Some(at(3_000)),
+                statuses: Some(vec![EnvelopeStatus::Created, EnvelopeStatus::Completed]),
+                ids: Some(vec![in_bin.id, completed.id, sent.id]),
+                folders: Some(vec![Folder::RecycleBin, Folder::SentItems]),
+                ..all()
+            },
+            expect(&[&in_bin, &completed]),
+        ),
+    ];
+    for (what, filter, expected) in cases {
+        assert_eq!(
+            list_ids(&store, t.account.id, &t.admin(), &filter).await,
+            expected,
+            "{what}"
+        );
+    }
+}
+
+async fn list_hides_bin_unless_named(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let base = now();
+    let draft = envelope(&t, base + ms(100));
+    let bin_draft = EnvelopeRow {
+        folder: Folder::RecycleBin,
+        deleted_at: Some(base + ms(200)),
+        ..envelope(&t, base + ms(200))
+    };
+    let bin_voided = EnvelopeRow {
+        status: EnvelopeStatus::Voided,
+        folder: Folder::RecycleBin,
+        voided_at: Some(base + ms(300)),
+        voided_reason: Some("Deleted by sender".to_owned()),
+        ..envelope(&t, base + ms(300))
+    };
+    for e in [&draft, &bin_draft, &bin_voided] {
+        put_envelope(&store, e).await;
+    }
+    let bin = Some(vec![Folder::RecycleBin]);
+    for (filter, expected) in [
+        (all(), vec![draft.id]),
+        (
+            EnvelopeFilter {
+                folders: bin.clone(),
+                ..all()
+            },
+            vec![bin_draft.id, bin_voided.id],
+        ),
+        (
+            EnvelopeFilter {
+                folders: Some(vec![Folder::Draft, Folder::RecycleBin]),
+                ..all()
+            },
+            vec![draft.id, bin_draft.id, bin_voided.id],
+        ),
+        // Named by ID, or by status, an envelope in the bin stays hidden.
+        (
+            EnvelopeFilter {
+                ids: Some(vec![bin_draft.id, draft.id]),
+                ..all()
+            },
+            vec![draft.id],
+        ),
+        (
+            EnvelopeFilter {
+                statuses: Some(vec![EnvelopeStatus::Voided]),
+                ..all()
+            },
+            vec![],
+        ),
+        (
+            EnvelopeFilter {
+                ids: Some(vec![bin_draft.id]),
+                folders: bin.clone(),
+                ..all()
+            },
+            vec![bin_draft.id],
+        ),
+    ] {
+        let total = expected.len() as u64;
+        assert_eq!(
+            list_ids(&store, t.account.id, &t.sender(), &filter).await,
+            (expected, total),
+            "{filter:?}"
+        );
+    }
+}
+
+async fn blob_ids_present_scoped(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (a, b) = (account("A"), account("B"));
+    put_account(&store, &a).await;
+    put_account(&store, &b).await;
+    let (a1, a2, b1) = (blob_meta(&a), blob_meta(&a), blob_meta(&b));
+    let mut tx = store.begin().await.unwrap();
+    for m in [&a1, &a2, &b1] {
+        tx.insert_blob_meta(m).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let absent = BlobId::new();
+    let mut tx = store.begin().await.unwrap();
+    for (asked, expected) in [
+        (
+            vec![(a.id, a1.id), (a.id, a2.id), (a.id, absent)],
+            vec![a1.id, a2.id],
+        ),
+        // A present ID of another account is not present for this one.
+        (vec![(a.id, b1.id)], vec![]),
+        (vec![(b.id, a1.id), (b.id, a2.id)], vec![]),
+        (vec![(a.id, b1.id), (b.id, b1.id)], vec![b1.id]),
+        (vec![], vec![]),
+    ] {
+        assert_eq!(
+            tx.blob_ids_present(&asked).await.unwrap(),
+            expected.into_iter().collect::<HashSet<_>>(),
+            "{asked:?}"
+        );
+    }
+    // More pairs than one statement checks.
+    let many: Vec<_> = (0..1_000)
+        .map(|_| (a.id, BlobId::new()))
+        .chain([(b.id, a1.id), (a.id, a2.id)])
+        .collect();
+    assert_eq!(
+        tx.blob_ids_present(&many).await.unwrap(),
+        HashSet::from([a2.id])
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn envelope_version_cas_once_concurrently(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let e = envelope(&t, now());
+    put_envelope(&store, &e).await;
+    let (a, v) = (t.account.id, t.sender());
+    for version in 1..=5u64 {
+        let gate = overlap_gate(&store);
+        let tasks: Vec<_> = (0..2)
+            .map(|n| {
+                let (store, gate) = (store.clone(), gate.clone());
+                let row = EnvelopeRow {
+                    email_subject: format!("version {version}, writer {n}"),
+                    ..e.clone()
+                };
+                tokio::spawn(async move {
+                    let mut tx = store.begin().await.unwrap();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                    let won = tx
+                        .update_envelope_if_version(a, &v, &row, version)
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                    (won, row.email_subject)
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (won, subject) = timeout(RACE_WAIT, task).await.expect("deadlock").unwrap();
+            if won {
+                winners.push(subject);
+            }
+        }
+        assert_eq!(winners.len(), 1, "version {version}: {winners:?}");
+        let mut tx = store.begin().await.unwrap();
+        let stored = tx.get_envelope(a, e.id, &v).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            (stored.version, &stored.email_subject),
+            (version + 1, &winners[0])
+        );
+    }
+}
+
+/// Two edits of one custom field, each with the envelope's compare-and-set
+/// in its transaction (spec §8.1): one commits, the other's set fails and
+/// it rolls back, so the stored field is the winner's.
+async fn custom_field_edits_cas_once_concurrently(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let e = envelope(&t, now());
+    let field = custom_field(e.id, 1, "Field");
+    let (a, v) = (t.account.id, t.sender());
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(a, &e).await.unwrap();
+    assert!(tx.insert_custom_field(a, &v, e.id, &field).await.unwrap());
+    tx.commit().await.unwrap();
+    for version in 1..=5u64 {
+        let gate = overlap_gate(&store);
+        let tasks: Vec<_> = (0..2)
+            .map(|n| {
+                let (store, gate, row) = (store.clone(), gate.clone(), e.clone());
+                let edit = CustomFieldRow {
+                    value: format!("version {version}, writer {n}"),
+                    ..field.clone()
+                };
+                tokio::spawn(async move {
+                    let mut tx = store.begin().await.unwrap();
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
+                    assert!(tx.update_custom_field(a, &v, row.id, &edit).await.unwrap());
+                    let won = tx
+                        .update_envelope_if_version(a, &v, &row, version)
+                        .await
+                        .unwrap();
+                    if won {
+                        tx.commit().await.unwrap();
+                    } else {
+                        tx.rollback().await.unwrap();
+                    }
+                    (won, edit.value)
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for task in tasks {
+            let (won, value) = timeout(RACE_WAIT, task).await.expect("deadlock").unwrap();
+            if won {
+                winners.push(value);
+            }
+        }
+        assert_eq!(winners.len(), 1, "version {version}: {winners:?}");
+        let mut tx = store.begin().await.unwrap();
+        assert_eq!(
+            tx.custom_fields(a, &v, e.id).await.unwrap(),
+            [CustomFieldRow {
+                value: winners[0].clone(),
+                ..field.clone()
+            }]
+        );
+        assert_eq!(
+            tx.get_envelope(a, e.id, &v).await.unwrap().unwrap().version,
+            version + 1
+        );
+        tx.commit().await.unwrap();
+    }
+}
+
+async fn disclosure_upsert_and_scope(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let (a, b) = (account("A"), account("B"));
+    put_account(&store, &a).await;
+    put_account(&store, &b).await;
+    let base = now();
+    let row = |account: AccountId, lang: &str, company: &str, at: OffsetDateTime| DisclosureRow {
+        account_id: account,
+        lang: lang.to_owned(),
+        fields: json!({ "companyName": company, "mustAgreeToEsign": "true" }),
+        updated_at: at,
+    };
+    let a_en = row(a.id, "en", "A Co", base + ms(100));
+    let a_de = row(a.id, "de", "A GmbH", base + ms(200));
+    let b_en = row(b.id, "en", "B Co", base + ms(300));
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_disclosure(a.id, "en").await.unwrap(), None);
+    for d in [&a_en, &a_de, &b_en] {
+        tx.put_disclosure(d.account_id, d).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.get_disclosure(a.id, "en").await.unwrap(),
+        Some(a_en.clone())
+    );
+    assert_eq!(
+        tx.get_disclosure(a.id, "de").await.unwrap(),
+        Some(a_de.clone())
+    );
+    assert_eq!(
+        tx.get_disclosure(b.id, "en").await.unwrap(),
+        Some(b_en.clone())
+    );
+    // Each account has its own: B has no German one, A no French one.
+    assert_eq!(tx.get_disclosure(b.id, "de").await.unwrap(), None);
+    assert_eq!(tx.get_disclosure(a.id, "fr").await.unwrap(), None);
+    // The upsert replaces A's English one, and only that.
+    let a_en_again = row(a.id, "en", "A Company", base + ms(1_400));
+    tx.put_disclosure(a.id, &a_en_again).await.unwrap();
+    assert_eq!(
+        tx.get_disclosure(a.id, "en").await.unwrap(),
+        Some(a_en_again)
+    );
+    assert_eq!(tx.get_disclosure(a.id, "de").await.unwrap(), Some(a_de));
+    assert_eq!(
+        tx.get_disclosure(b.id, "en").await.unwrap(),
+        Some(b_en.clone())
+    );
+    // A row of another account than the call's is refused.
+    let result = tx
+        .put_disclosure(a.id, &row(b.id, "en", "Taken over", base))
+        .await;
+    assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
+    assert_eq!(tx.get_disclosure(b.id, "en").await.unwrap(), Some(b_en));
+    tx.commit().await.unwrap();
+}
+
+/// The draft retention the purge cases use.
+const RETENTION: Duration = Duration::from_secs(30 * DAY as u64);
+
+/// `deleted_at` plus [`RETENTION`]: the first time the purge is due.
+fn due(deleted_at: OffsetDateTime) -> OffsetDateTime {
+    deleted_at + time::Duration::days(30)
+}
+
+/// [`children`], with the draft moved to the recycle bin at `deleted_at` by
+/// its sender. Its `envelope` is the stored row (version 2).
+async fn binned(store: &Arc<dyn Store>, name: &str, deleted_at: OffsetDateTime) -> Children {
+    let mut c = children(store, name).await;
+    let moved = EnvelopeRow {
+        folder: Folder::RecycleBin,
+        deleted_at: Some(deleted_at),
+        ..c.envelope.clone()
+    };
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.update_envelope_if_version(c.team.account.id, &c.team.sender(), &moved, 1)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    c.envelope = EnvelopeRow {
+        version: 2,
+        ..moved
+    };
+    c
+}
+
+/// Runs `purge_draft` with [`RETENTION`] in a transaction of its own.
+async fn purge(
+    store: &Arc<dyn Store>,
+    account: AccountId,
+    envelope: EnvelopeId,
+    deleted_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> Purge {
+    let mut tx = store.begin().await.unwrap();
+    let result = tx
+        .purge_draft(account, envelope, deleted_at, RETENTION, now)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    result
+}
+
+async fn purge_needs_bin_draft_and_age(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    // A millisecond fraction, which both drivers keep.
+    let d = now() + ms(250);
+    let c = binned(&store, "A", d).await;
+    let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
+    let o = team(&store, "B").await;
+    assert_eq!(
+        purge(&store, a, e, d, due(d) - ms(1)).await,
+        Purge::NotDue { deleted_at: d },
+        "one millisecond early"
+    );
+    assert_eq!(
+        purge(&store, o.account.id, e, d, due(d)).await,
+        Purge::Gone,
+        "another account's ID"
+    );
+    // The job of an earlier deletion, due for its own time: this deletion
+    // is not due yet, and it is not that job's.
+    let earlier = d - time::Duration::days(1);
+    assert_eq!(
+        purge(&store, a, e, earlier, due(earlier)).await,
+        Purge::Gone,
+        "an earlier deletion's job"
+    );
+    assert_children_unchanged(&store, &c).await;
+
+    assert_eq!(
+        purge(&store, a, e, d, due(d)).await,
+        Purge::Purged(vec![c.blob.clone()]),
+        "exactly due"
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_envelope(a, e, &v).await.unwrap(), None);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        purge(&store, a, e, d, due(d)).await,
+        Purge::Gone,
+        "purged already"
+    );
+
+    // Anything but a draft in the bin with a deletion time is never purged,
+    // however late.
+    let late = due(d) + time::Duration::days(365);
+    let t = &c.team;
+    let kept = [
+        envelope(t, now()),
+        EnvelopeRow {
+            deleted_at: Some(d),
+            ..envelope(t, now())
+        },
+        EnvelopeRow {
+            folder: Folder::RecycleBin,
+            ..envelope(t, now())
+        },
+        EnvelopeRow {
+            status: EnvelopeStatus::Voided,
+            folder: Folder::RecycleBin,
+            deleted_at: Some(d),
+            voided_at: Some(d),
+            voided_reason: Some("Deleted by sender".to_owned()),
+            ..envelope(t, now())
+        },
+        EnvelopeRow {
+            status: EnvelopeStatus::Completed,
+            folder: Folder::RecycleBin,
+            deleted_at: Some(d),
+            completed_at: Some(d),
+            ..envelope(t, now())
+        },
+    ];
+    for x in &kept {
+        put_envelope(&store, x).await;
+        assert_eq!(purge(&store, a, x.id, d, late).await, Purge::Gone, "{x:?}");
+        let mut tx = store.begin().await.unwrap();
+        assert_eq!(tx.get_envelope(a, x.id, &v).await.unwrap(), Some(x.clone()));
+        tx.commit().await.unwrap();
+    }
+}
+
+async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let d = now() + ms(250);
+    let c = binned(&store, "A", d).await;
+    let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
+    // A second document, recipient and field; and another envelope whose
+    // document stays.
+    let second_blob = blob_meta(&c.team.account);
+    let other = envelope(&c.team, now());
+    let other_blob = blob_meta(&c.team.account);
+    let other_doc = document(other.id, 1, 1, &other_blob);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_blob_meta(&second_blob).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 2, 2, &second_blob))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_custom_field(a, &v, e, &custom_field(e, 2, "Other"))
+            .await
+            .unwrap()
+    );
+    tx.insert_envelope(a, &other).await.unwrap();
+    tx.insert_blob_meta(&other_blob).await.unwrap();
+    assert!(
+        tx.insert_document(a, &v, other.id, &other_doc)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    // The metas of both documents, by document ID.
+    assert_eq!(
+        purge(&store, a, e, d, due(d)).await,
+        Purge::Purged(vec![c.blob.clone(), second_blob.clone()])
+    );
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.get_envelope(a, e, &v).await.unwrap(), None);
+    assert_eq!(tx.get_blob_meta(a, c.blob.id).await.unwrap(), None);
+    assert_eq!(tx.get_blob_meta(a, second_blob.id).await.unwrap(), None);
+    // The account's unused blob and the other envelope's stay.
+    assert_eq!(
+        tx.get_blob_meta(a, c.spare.id).await.unwrap(),
+        Some(c.spare.clone())
+    );
+    assert_eq!(
+        tx.get_blob_meta(a, other_blob.id).await.unwrap(),
+        Some(other_blob.clone())
+    );
+    assert_eq!(tx.documents(a, &v, other.id).await.unwrap(), [other_doc]);
+    // An envelope with the purged ID has no children: they went with it.
+    let same_id = EnvelopeRow {
+        id: e,
+        ..envelope(&c.team, now())
+    };
+    tx.insert_envelope(a, &same_id).await.unwrap();
+    assert!(tx.recipients(a, &v, e).await.unwrap().is_empty());
+    assert!(tx.documents(a, &v, e).await.unwrap().is_empty());
+    assert!(tx.custom_fields(a, &v, e).await.unwrap().is_empty());
+    tx.rollback().await.unwrap();
+}
+
+async fn purge_keeps_audit_events(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let d = now() + ms(250);
+    let c = binned(&store, "A", d).await;
+    let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
+    let ev2 = system_event(a, e, Some(&c.event));
+    let ev3 = system_event(a, e, Some(&ev2));
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.append_audit_event(a, &v, &ev2).await.unwrap());
+    assert!(tx.append_audit_event(a, &v, &ev3).await.unwrap());
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        purge(&store, a, e, d, due(d)).await,
+        Purge::Purged(vec![c.blob.clone()])
+    );
+    let mut tx = store.begin().await.unwrap();
+    // Without the envelope no read finds them...
+    assert!(tx.audit_events(a, &v, e).await.unwrap().is_empty());
+    // ...but they are stored still: an envelope with the same ID in the
+    // same account reads them back, unchanged and still a valid chain.
+    let same_id = EnvelopeRow {
+        id: e,
+        ..envelope(&c.team, now())
+    };
+    tx.insert_envelope(a, &same_id).await.unwrap();
+    let events = tx.audit_events(a, &v, e).await.unwrap();
+    assert_eq!(events, [c.event.clone(), ev2, ev3]);
+    let chain: Vec<_> = events.iter().map(|r| (r.record.clone(), r.hash)).collect();
+    assert_eq!(verify_chain(&chain), Ok(()));
+    tx.rollback().await.unwrap();
+}
+
+/// A restore that commits first makes the purge, due by then, find nothing
+/// to do. The purge starts while the restore's transaction is open: on
+/// SQLite its `BEGIN IMMEDIATE` waits for the restore's commit; on
+/// PostgreSQL it waits on the envelope's row lock and then sees the restore.
+async fn restore_races_purge(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let d = now() + ms(250);
+    let c = binned(&store, "A", d).await;
+    let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
+    let restored = EnvelopeRow {
+        folder: Folder::Draft,
+        deleted_at: None,
+        ..c.envelope.clone()
+    };
+    let (updated, wait) = oneshot::channel();
+    let restore = {
+        let (store, restored) = (store.clone(), restored.clone());
+        tokio::spawn(async move {
+            let mut tx = store.begin().await.unwrap();
+            let won = tx
+                .update_envelope_if_version(a, &v, &restored, 2)
+                .await
+                .unwrap();
+            updated.send(()).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.commit().await.unwrap();
+            won
+        })
+    };
+    let purging = {
+        let store = store.clone();
+        tokio::spawn(async move {
+            wait.await.unwrap();
+            let mut tx = store.begin().await.unwrap();
+            let result = tx.purge_draft(a, e, d, RETENTION, due(d)).await.unwrap();
+            tx.commit().await.unwrap();
+            result
+        })
+    };
+    let restored_first = timeout(RACE_WAIT, restore).await.expect("restore deadlock");
+    let purged = timeout(RACE_WAIT, purging).await.expect("purge deadlock");
+    assert!(restored_first.unwrap(), "the restore's compare-and-set");
+    assert_eq!(purged.unwrap(), Purge::Gone, "the restore committed first");
+    // The draft is back, with every child and blob row.
+    let back = Children {
+        envelope: EnvelopeRow {
+            version: 3,
+            ..restored
+        },
+        ..c
+    };
+    assert_children_unchanged(&store, &back).await;
 }

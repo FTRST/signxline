@@ -1,0 +1,5 @@
+PLACEHOLDER: this is signxline's default disclosure about electronic records and signatures. The administrator of this account has not replaced it with the account's own text yet, and should do so before documents are sent for signing.
+
+The sender of this envelope would like to give you documents and ask for your signature electronically instead of on paper. You may ask the sender for a paper copy of any of these documents at any time.
+
+You may also withdraw your consent to receiving and signing documents electronically at any time. To ask for paper copies or to withdraw your consent, contact the sender.

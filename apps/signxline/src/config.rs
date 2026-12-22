@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use signxline_core::Secret;
 use signxline_store::BlobConfig;
 
+pub use signxline_api::ApiConfig;
 pub use signxline_oauth::{HostsConfig, LimitsConfig};
 
 /// The whole configuration. Its `Debug` output never shows a secret.
@@ -28,6 +29,13 @@ pub struct Config {
     pub hosts: HostsConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// The REST API's limits (Plan 1.3 spec §9.3). [`check_api`] checks
+    /// their ranges. `serve` runs it for every role, the worker included
+    /// (its jobs read `api`): once at the CLI's start-up, before tracing
+    /// starts, and again in `server::run`; [`check_serve_config`], which
+    /// role `api` or `all` runs as well, calls it too.
+    #[serde(default)]
+    pub api: ApiConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,6 +162,7 @@ impl Default for Config {
             },
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
+            api: ApiConfig::default(),
         }
     }
 }
@@ -206,11 +215,12 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
 /// needs (spec §6): both host lists, each name once per list and a bare
 /// host name; `server.max_connections` and `server.idle_timeout_secs` above
 /// 0 (checked with or without TLS, though only the TLS listener uses them);
-/// and `server.tls`, which only `dev` mode on a loopback address may leave
-/// out. One name may be in both lists.
+/// the ranges of `api` (`check_api`); and `server.tls`, which only `dev`
+/// mode on a loopback address may leave out. One name may be in both lists.
 pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
+    check_api(&config.api)?;
     if config.server.max_connections == 0 {
         return Err(ConfigError::Invalid(
             "server.max_connections is 0; it needs at least 1 so that a client can connect".into(),
@@ -248,6 +258,43 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
 pub fn dev_http(config: &Config) -> bool {
     config.server.mode == Mode::Dev && config.server.tls.is_none()
 }
+
+/// The ranges of `api` (Plan 1.3 spec §9.3): `api.envelope_max_bytes` up
+/// to [`MAX_ENVELOPE_BYTES`] (a request body is read into memory whole),
+/// `api.document_max_bytes` from 1 to `api.envelope_max_bytes`,
+/// `api.draft_retention_days` from 1 to 3650 and `api.send_budget_secs`
+/// from 1 to 120. Every role of `serve` checks them, the worker too: its
+/// purge job reads the retention.
+pub fn check_api(api: &ApiConfig) -> Result<(), ConfigError> {
+    if api.envelope_max_bytes > MAX_ENVELOPE_BYTES {
+        return Err(ConfigError::Invalid(format!(
+            "api.envelope_max_bytes is {}; it needs at most {MAX_ENVELOPE_BYTES} (1 GiB)",
+            api.envelope_max_bytes
+        )));
+    }
+    if api.document_max_bytes == 0 || api.document_max_bytes > api.envelope_max_bytes {
+        return Err(ConfigError::Invalid(format!(
+            "api.document_max_bytes is {}; it needs 1 to api.envelope_max_bytes ({})",
+            api.document_max_bytes, api.envelope_max_bytes
+        )));
+    }
+    if !(1..=3650).contains(&api.draft_retention_days) {
+        return Err(ConfigError::Invalid(format!(
+            "api.draft_retention_days is {}; it needs 1 to 3650",
+            api.draft_retention_days
+        )));
+    }
+    if !(1..=120).contains(&api.send_budget_secs) {
+        return Err(ConfigError::Invalid(format!(
+            "api.send_budget_secs is {}; it needs 1 to 120",
+            api.send_budget_secs
+        )));
+    }
+    Ok(())
+}
+
+/// The largest `api.envelope_max_bytes`: 1 GiB.
+pub const MAX_ENVELOPE_BYTES: u64 = 1 << 30;
 
 /// `hosts` is not empty and holds each name once (without case), each a
 /// bare host name.

@@ -14,6 +14,10 @@ only this run's CA trusted:
 Prints `SMOKE codeflow-password PASS|FAIL <reason>` and
 `SMOKE codeflow-totp PASS|FAIL <reason>`. It prints status codes and
 results only: never a password, TOTP code, secret, cookie, code or token.
+
+With the argument `handoff` it runs user A's flow only and writes the access
+token to /handoff/access_token, for the C# runner, whose SDK cannot get one
+itself (D-0007). It then prints one `HANDOFF` line and no `SMOKE` line.
 """
 
 import base64
@@ -33,6 +37,7 @@ from html.parser import HTMLParser
 HOST = "account-d.docusign.com"
 CA = "/state/tls/ca.crt"
 SECRETS = "/state/secrets"
+TOKEN_FILE = "/handoff/access_token"
 
 
 class Failed(Exception):
@@ -177,6 +182,7 @@ def token_request(browser, auth, form):
 
 
 def run_flow(label, run, email, password, otpauth):
+    """Runs one user's flow and returns the access token of its refresh."""
     client_id = run["client_id"]
     redirect_uri = run["redirect_uri"]
     b = Browser()
@@ -280,9 +286,43 @@ def run_flow(label, run, email, password, otpauth):
     accounts = [a.get("account_id") for a in info.get("accounts") or [] if isinstance(a, dict)]
     expect(run["account_id"] in accounts, "userinfo: the seeded account is not listed")
     log(f"{label}: userinfo names the user and {len(accounts)} account(s), the seeded one among them")
+    return second["access_token"]
+
+
+def run_of(user_var):
+    return {
+        "client_id": env("SMOKE_CLIENT_ID"),
+        "redirect_uri": env("SMOKE_REDIRECT_URI"),
+        "account_id": env("SMOKE_ACCOUNT_ID"),
+        "user_id": env(user_var),
+        "client_secret": read_secret("client.secret"),
+    }
+
+
+def handoff():
+    try:
+        token = run_flow("handoff", run_of("SMOKE_USER_A_ID"), env("SMOKE_USER_A_EMAIL"),
+                         read_secret("user-a.password"), None)
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(token)
+    except Failed as e:
+        log(f"HANDOFF FAIL {e}")
+        return 1
+    except Exception as e:
+        # The type only: an exception's text could hold a value.
+        log(f"HANDOFF FAIL unexpected {type(e).__name__}")
+        return 1
+    log("HANDOFF ok (an access token was written for the C# runner; not printed)")
+    return 0
 
 
 def main():
+    if sys.argv[1:] == ["handoff"]:
+        return handoff()
+    if sys.argv[1:]:
+        log("codeflow.py: unknown argument (known: handoff)")
+        return 2
     results = []
     flows = [
         ("codeflow-password", "SMOKE_USER_A_ID", "SMOKE_USER_A_EMAIL", "user-a.password", None),
@@ -290,13 +330,7 @@ def main():
     ]
     for label, user_var, email_var, password_file, otpauth_file in flows:
         try:
-            run = {
-                "client_id": env("SMOKE_CLIENT_ID"),
-                "redirect_uri": env("SMOKE_REDIRECT_URI"),
-                "account_id": env("SMOKE_ACCOUNT_ID"),
-                "user_id": env(user_var),
-                "client_secret": read_secret("client.secret"),
-            }
+            run = run_of(user_var)
             otpauth = read_secret(otpauth_file) if otpauth_file else None
             run_flow(label, run, env(email_var), read_secret(password_file), otpauth)
             results.append((label, True, "PASS"))
