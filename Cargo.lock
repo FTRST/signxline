@@ -3222,9 +3222,16 @@ dependencies = [
 name = "signxline-connect"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "reqwest",
  "serde",
  "serde_json",
+ "signxline-core",
  "thiserror",
+ "time",
+ "tokio",
  "url",
 ]
 

@@ -367,14 +367,16 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   of them asked for. Each body is then cut down to what its own target asked
   for. `voidedReason` is left out unless `includeEnvelopeVoidReason` is true.
 - A body larger than `connect.max_payload_bytes` (default 25 MB) drops
-  the documents and sets a `documentsOmitted` note (D-0175); the summary
-  stays.
+  the documents' bytes and sets `data.documentsOmitted` (D-0175); the
+  summary stays, with the documents' names. The bytes are in
+  `envelopeDocuments[].PDFBytes`, as on the JSON SIM page.
 
 ### 7.4 HMAC
 
 - With `includeHMAC` set and at least one active key, each delivery
   carries `X-DocuSign-Signature-<n>` for the account's active keys in
-  creation order: base64(HMAC-SHA256(secret, exact body bytes)).
+  creation order: base64(HMAC-SHA256(secret, exact body bytes)). The secret is the key's
+  text in UTF-8, as in the samples of "How to validate an HMAC signature".
 - The body is built once per attempt (`retryCount` changes), then signed;
   the bytes signed are the bytes sent.
 - With `includeHMAC` and no active key, the delivery goes unsigned and a

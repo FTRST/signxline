@@ -8,9 +8,16 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+reqwest.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+signxline-core.workspace = true
 thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
