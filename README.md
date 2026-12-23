@@ -37,6 +37,10 @@ by plan:
   it to the recycle bin and back ([`spikes/sdk-smoke`](spikes/sdk-smoke/README.md));
   the C# SDK does so with a token from another client (D-0007). Nobody can sign yet: there is no signing page
   and no email. [The matrix](docs/compat/matrix.md) lists what differs.
+- Plan 1.7 (Connect and conversion) is built. Webhooks can be set up for an
+  account or for one envelope; their JSON messages are signed, kept in order
+  and tried again. With a Gotenberg sidecar, HTML, Office and image files are
+  converted to PDF when they are sent.
 - Plan 1.4a (the PDF engine library) is in progress, in
   [`crates/signxline-pdf`](crates/signxline-pdf/README.md). Nothing uses it
   yet.
@@ -133,6 +137,24 @@ key for the JWT grant.
   staging clone, for example) uses the same bucket or directory, and after
   you restore an older backup: the documents added since that backup would
   look orphaned and be deleted.
+- **Webhooks (Connect).** The worker sends them, so a deployment needs a
+  process of role `worker` or `all`. Receivers must have an `https` URL with a
+  public address; `connect.allow_private_targets: true` lifts both rules, for
+  development only. No redirect is followed and no proxy used. `connect` also
+  sets the time per attempt (`timeout_secs`, 30), the largest message
+  (`max_payload_bytes`, 25 MiB), how many are sent at once (`workers`, 8) and
+  how long finished ones are kept (`retention_days`, 30). The metric
+  `signxline_connect_deliveries_total` counts them by `result`.
+- **Conversion.** `convert.gotenberg_url` names a
+  [Gotenberg](https://gotenberg.dev) server that turns other files into PDFs;
+  without it only PDFs are accepted. **Run it on a network without a way out:**
+  a document can link to addresses and Gotenberg would fetch them, your
+  internal ones included. signxline cannot check this. With Docker, use a
+  network made with `docker network create --internal`, joined by Gotenberg and
+  signxline, and give only signxline a second network. `make test-convert`
+  shows such a set-up. `convert` also sets the time per document
+  (`timeout_secs`, 30) and the largest PDF taken (`max_output_bytes`, 50 MiB).
+  A send may take up to 120 s when it converts.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

@@ -130,7 +130,7 @@ configured, and are refused with the documented error when not.
 | `signxline-convert` (new) | the `Converter` trait, the Gotenberg client, the no-sidecar converter |
 | `signxline-store` | tables and methods of §6 on both drivers, `storetest` |
 | `signxline-api` | the `/connect` operations, `eventNotification` parsing and storage, turning `Effect::Connect` into deliveries in the write's transaction, wiring the `Converter` into intake and send |
-| `apps/signxline` | `connect` and `convert` configuration sections, the worker registering the delivery job, metrics |
+| `apps/signxline` | `connect` and `convert` configuration sections, the worker registering the delivery job, metrics; `connect_configs` in `signxline seed` (design §5.4), known by account and name, each entry the whole configuration |
 
 `signxline-connect` depends on `signxline-core` and `signxline-store`;
 `signxline-convert` on no other signxline crate. Neither depends on

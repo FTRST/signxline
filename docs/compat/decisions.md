@@ -201,8 +201,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
   - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
-    `eventNotification` (until Plan 1.7) and `envelopeIdStamping` (until
-    Plan 1.4b). The log names the field, never its value, once per account
+    `eventNotification` in a `PUT` of an envelope or its documents (a
+    create reads it, D-0171) and `envelopeIdStamping` (until Plan 1.4b). The log names the field, never its value, once per account
     and field in each process. A process remembers at most 10 000 such
     pairs; after that it logs no new ones.
   - **Looked at and ignored.** Leaving these out changes none of the three:
@@ -984,3 +984,148 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   boxes and rotations and doesn't apply `/UserUnit`, so any other rule would
   put tabs off the image. Rewriting a file breaks its signatures anyway, and a
   signature that is left in it would look valid to a reader who doesn't check.
+
+## D-0170: Connect events are effects of the state machine
+
+- **Status:** Proposed.
+- **Context:** Webhook events must match what happened to the envelope, also
+  for changes that only later plans can make.
+- **Sources:** Sub-project 1 design §3.3 and §11; developers.docusign.com `/platform/webhooks/connect/`,
+  "JSON SIM event model", read 2026-12-22.
+- **Decision:** The core state machine says which events a change causes. They
+  are stored in the transaction of the change, so an event exists if and only
+  if its change does. The events are `envelope-sent`, `-delivered`,
+  `-completed`, `-declined`, `-voided`, and `recipient-sent`, `-delivered`,
+  `-completed`, `-declined`, `-authenticationfailed`. Other names are accepted
+  in a list and never fire. Until Plans 1.5 and 1.6 only `envelope-sent`,
+  `recipient-sent` and `envelope-voided` can be reached over HTTP.
+- **Rationale:** One place decides, and later plans need no webhook code.
+
+## D-0171: Connect fields that are read, refused or ignored
+
+- **Status:** Proposed. Amends D-0005 for `eventNotification`.
+- **Context:** A configuration has many fields for formats and protections
+  signxline does not have. The reference page for the update does not say what
+  happens to a field that is left out.
+- **Sources:** The published spec, `connectCustomConfiguration` and
+  `eventNotification`; developers.docusign.com
+  `/docs/esign-rest-api/reference/connect/connectconfigurations/`; the JSON SIM
+  page (20 configurations per account); all read 2026-12-22.
+- **Decision:**
+  - **Only JSON SIM is sent.** SOAP, XML, `envelopeEvents`, `recipientEvents`,
+    another `deliveryMode` and a missing `eventData.version` (documented as
+    XML) are `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field.
+  - **Refused the same way when they ask for something:** `password`,
+    `pausePublish`, `groupIds`, mutual TLS, X.509 signing, OAuth and the SOAP
+    certificate header.
+  - **`eventNotification`** follows the same rules in a create. A legacy one,
+    which D-0005 ignored, now fails the create.
+  - **`PUT /connect` changes only the fields it is given.** A list that is
+    given replaces the stored one, and `eventData` is replaced whole. This is
+    signxline's choice, not confirmed behaviour.
+  - An account has at most 20 configurations; one more is
+    `INVALID_REQUEST_PARAMETER`. A `connectId` is never used again.
+  - Events waiting for a configuration that is deleted or turned off are
+    dropped.
+- **Rationale:** Nobody should believe that a webhook is protected or paused
+  when it is not. Replacing everything would turn a webhook off, and drop its
+  waiting events, on a mere rename.
+
+## D-0172: The certificate of completion in a message
+
+- **Status:** Proposed.
+- **Context:** `includeCertificateOfCompletion` asks for a document that Plan
+  1.6 builds.
+- **Sources:** The published spec; sub-project 1 design §11.
+- **Decision:** The field is stored and answered; the certificate is left out
+  of messages until Plan 1.6.
+- **Rationale:** The rest of the message is still useful, and no envelope can
+  be completed before then.
+
+## D-0173: HMAC keys
+
+- **Status:** Proposed. The response bodies need confirming.
+- **Context:** The public pages give no response body for `/connect/secret`.
+- **Sources:** developers.docusign.com `/platform/webhooks/connect/`, "Using HMAC
+  Security" and "How to validate an HMAC signature"; developers.docusign.com
+  `/docs/esign-rest-api/reference/connect/connectconfigurations/`, the pages
+  `createConnectSecret`, `getConnectSecret` and `deleteConnectSecret`; read
+  2026-12-22; sub-project 1 design §11.
+- **Decision:**
+  - The signature is base64(HMAC-SHA256(key, body)) in
+    `X-DocuSign-Signature-1` and `-2`. The key is the secret's text in UTF-8.
+  - An account has at most 2 keys, where the public page allows 100.
+  - `POST` answers `keyId`, `secret` and `createdDateTime`, and is the only
+    answer with the whole secret. `GET` answers `secrets`, each with its first
+    four characters. These bodies are signxline's own.
+  - `keyId` is the key's place in the list, from 1, oldest first. After a
+    delete the next key takes its place, so a repeated delete removes that one.
+  - `includeHMAC` without a key sends unsigned and logs a warning. A key that
+    cannot be read fails the attempt instead.
+- **Rationale:** Two keys are enough to change one without a gap.
+
+## D-0174: `configurationId` of an envelope's own webhook
+
+- **Status:** Proposed.
+- **Context:** Messages name their configuration, and an `eventNotification`
+  has none.
+- **Sources:** The JSON SIM page, read 2026-12-22.
+- **Decision:** `configurationId` is left out of those messages.
+- **Rationale:** An invented ID could be taken for a real configuration.
+
+## D-0175: Messages that are too large
+
+- **Status:** Proposed.
+- **Context:** Documents can make a message larger than a receiver takes.
+- **Sources:** Sub-project 1 design §11. The public pages read do not cover it.
+- **Decision:** Over `connect.max_payload_bytes` (25 MiB) the documents' bytes
+  are left out and `data.documentsOmitted` is true. The rest is sent.
+- **Rationale:** The receiver still learns of the event and can fetch the
+  documents.
+
+## D-0176: Order, retries and time limits of messages
+
+- **Status:** Proposed.
+- **Context:** Receivers fail, and later events must not overtake earlier ones.
+- **Sources:** developers.docusign.com `/platform/webhooks/connect/`, read 2026-12-22;
+  sub-project 1 design §11.
+- **Decision:** The events of one envelope to one receiver go out one at a
+  time, in order. A failed message is tried up to 33 times over about 23.4
+  hours, then given up, and the next one goes. Only a 2xx answer counts;
+  redirects are not followed. An attempt has 30 s
+  (`connect.timeout_secs`), where the documentation gives 100 s. A message can
+  arrive more than once. A receiver whose address is not allowed fails at once.
+- **Rationale:** One dead receiver delays only its own envelope's events.
+
+## D-0177: Conversion to PDF
+
+- **Status:** Proposed.
+- **Context:** The API takes many file formats, and signing needs a PDF.
+- **Sources:** Sub-project 1 design §2.3 and §7; Gotenberg's public
+  documentation, read 2026-12-22.
+- **Decision:**
+  - A Gotenberg sidecar converts `html`, `htm`, `docx`, `doc`, `xlsx`, `xls`,
+    `pptx`, `odt`, `rtf`, `txt`, `png` and `jpg`. Without one they are
+    `UNSUPPORTED_FILE_TYPE`.
+  - A document is converted when its envelope is sent. The original is kept,
+    and a draft serves the original. A document that cannot be converted is
+    `UNABLE_TO_LOAD_DOCUMENT` with its ID, and nothing is sent.
+  - A send has `api.send_budget_secs` plus 20 s for each document to convert,
+    at most 120 s.
+  - Images become a page without text; nothing is read from them.
+  - Form fields of Office files stay form fields.
+  - The sidecar must run without outbound network, which signxline cannot check.
+- **Rationale:** The server never opens an untrusted Office file or image
+  itself. Text read from images costs much and can be wrong, which matters in
+  an agreement.
+
+## D-0178: `requiresAcknowledgement`
+
+- **Status:** Proposed.
+- **Context:** The field decides whether a failed message is tried again.
+- **Sources:** The published spec, `connectCustomConfiguration`; the JSON SIM
+  page, read 2026-12-22.
+- **Decision:** `false` means one attempt. `true`, or no value, means the
+  retries of D-0176. A failing message holds back only the later events of its
+  own envelope to that receiver.
+- **Rationale:** Losing events silently is the worse default.
