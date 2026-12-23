@@ -280,10 +280,12 @@ async fn unsupported_fields_are_refused_by_name() {
         ("password", json!("x")),
         ("pausePublish", json!("true")),
         ("groupIds", json!(["1"])),
+        ("integratorManaged", json!("true")),
         ("deliveryMode", json!("Aggregate")),
         ("configurationType", json!("salesforce")),
         ("eventData.version", json!({"version": "xml"})),
         ("eventData.version", json!({"includeData": []})),
+        ("eventData.version", json!({"version": ""})),
         (
             "eventData.format",
             json!({"version": "restv2.1", "format": "xml"}),
@@ -311,7 +313,9 @@ async fn unsupported_fields_are_refused_by_name() {
         "requireMutualTls": "false",
         "password": "",
         "groupIds": [],
-        "eventData": {"version": "restv2.1", "includeData": [""]},
+        "integratorManaged": "false",
+        "deliveryMode": "",
+        "eventData": {"version": "restv2.1", "format": " ", "includeData": [""]},
     }));
     let (status, body) = post(&e, &token, &neutral).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -375,6 +379,41 @@ async fn an_update_locks_the_configuration() {
     assert_eq!(locks(), 0);
     let (status, _) = put(&e, &token, &json!({"connectId": "1", "name": "y"})).await;
     assert_eq!((status, locks()), (StatusCode::OK, 1));
+}
+
+/// A client that sends back all it got can turn a configuration off, though
+/// its URL is not one that could be saved today.
+#[tokio::test]
+async fn a_stored_url_can_be_sent_back() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    post(&e, &token, &minimal()).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let mut row = tx.get_connect_config(e.a.id, 1).await.unwrap().unwrap();
+    row.enabled = true;
+    row.settings["url"] = json!("http://10.0.0.1/hook");
+    assert!(tx.update_connect_config(&row).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut whole = get(&e, &token, "1").await.1["configurations"][0].clone();
+    whole["allowEnvelopePublish"] = json!("false");
+    let (status, body) = put(&e, &token, &whole).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["allowEnvelopePublish"], "false");
+    whole["urlToPublishTo"] = json!("http://10.0.0.1/other");
+    let refused = put(&e, &token, &whole).await;
+    assert_refused(&refused, "INVALID_REQUEST_PARAMETER", "another one");
+}
+
+/// Operations signxline doesn't have are not found, rather than bad IDs.
+#[tokio::test]
+async fn operations_not_offered_are_not_found() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    for word in ["logs", "failures", "oauth"] {
+        for answer in [get(&e, &token, word).await, delete(&e, &token, word).await] {
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{word}: {}", answer.1);
+        }
+    }
 }
 
 /// The settings are read at every change and every attempt, so their texts
@@ -543,6 +582,7 @@ fn a_notification_follows_the_same_rules() {
             json!("true"),
         ),
         ("includeOAuth", "includeOAuth", json!("true")),
+        ("integratorManaged", "integratorManaged", json!("true")),
         ("deliveryMode", "deliveryMode", json!("Aggregate")),
         ("eventData.version", "eventData", json!({})),
     ] {

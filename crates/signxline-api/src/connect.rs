@@ -118,19 +118,22 @@ impl Common {
         if let Some(field) = self.refused {
             return Err(not_offered(field));
         }
-        let is = |given: &Option<String>, word: &str| {
-            given.as_ref().is_none_or(|v| v.eq_ignore_ascii_case(word))
+        let is = |given: &str, word: &str| given.trim().eq_ignore_ascii_case(word);
+        // Blank text asks for nothing (D-0005).
+        let is_or_blank = |given: &Option<String>, word: &str| {
+            let given = given.as_deref().unwrap_or_default();
+            given.trim().is_empty() || is(given, word)
         };
-        if !is(&self.delivery_mode, "SIM") {
+        if !is_or_blank(&self.delivery_mode, "SIM") {
             return Err(not_offered("deliveryMode"));
         }
         // Without a version the documented format is XML.
         let include_data = match self.event_data {
             Some(data) => {
-                if data.version.is_none() || !is(&data.version, VERSION) {
+                if !data.version.is_some_and(|version| is(&version, VERSION)) {
                     return Err(not_offered("eventData.version"));
                 }
-                if !is(&data.format, "json") {
+                if !is_or_blank(&data.format, "json") {
                     return Err(not_offered("eventData.format"));
                 }
                 let mut parts = data.include_data.unwrap_or_default();
@@ -141,7 +144,9 @@ impl Common {
             None if old.is_none() => return Err(not_offered("eventData.version")),
             None => None,
         };
-        if let Some(url) = &self.url {
+        // As stored is as good as not given: a client may send back all it got.
+        let new = |url: &&String| old.as_ref().is_none_or(|old| old.url != **url);
+        if let Some(url) = self.url.as_ref().filter(new) {
             check_url(url, allow_private).map_err(|_| ApiError::InvalidRequestParameter)?;
         }
         for list in [&self.events, &include_data].into_iter().flatten() {
@@ -252,6 +257,8 @@ struct ConfigInput {
     pause_publish: bool,
     #[serde(default, deserialize_with = "asks")]
     group_ids: bool,
+    #[serde(default, deserialize_with = "asks")]
+    integrator_managed: bool,
 }
 
 impl ConfigInput {
@@ -271,6 +278,7 @@ impl ConfigInput {
                 (self.password, "password"),
                 (self.pause_publish, "pausePublish"),
                 (self.group_ids, "groupIds"),
+                (self.integrator_managed, "integratorManaged"),
             ]),
             delivery_mode: self.delivery_mode.take(),
             event_data: self.event_data.take(),
@@ -393,6 +401,8 @@ pub struct NotificationInput {
     include_certificate_with_soap: bool,
     #[serde(default, rename = "includeOAuth", deserialize_with = "asks")]
     include_oauth: bool,
+    #[serde(default, deserialize_with = "asks")]
+    integrator_managed: bool,
 }
 
 impl fmt::Debug for NotificationInput {
@@ -419,6 +429,7 @@ impl NotificationInput {
                     "includeCertificateWithSoap",
                 ),
                 (self.include_oauth, "includeOAuth"),
+                (self.integrator_managed, "integratorManaged"),
             ]),
             delivery_mode: self.delivery_mode,
             event_data: self.event_data,
@@ -657,6 +668,10 @@ fn number(raw: &str) -> Result<u32, ApiError> {
     }
 }
 
+/// Documented addresses beside `/connect/{connectId}` whose operations
+/// signxline doesn't have.
+const NOT_OFFERED: [&str; 3] = ["failures", "logs", "oauth"];
+
 fn path_number(params: &PathParams, name: &'static str) -> Result<u32, ApiError> {
     let params = params
         .as_ref()
@@ -666,6 +681,9 @@ fn path_number(params: &PathParams, name: &'static str) -> Result<u32, ApiError>
         .find(|(key, _)| *key == name)
         .map(|(_, value)| value)
         .ok_or_else(|| ApiError::internal("route", &"a path parameter is missing"))?;
+    if name == "connectId" && NOT_OFFERED.contains(&raw) {
+        return Err(ApiError::ResourceNotFound);
+    }
     number(raw)
 }
 

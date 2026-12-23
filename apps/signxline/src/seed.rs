@@ -52,7 +52,10 @@ pub struct SeedConnectConfig {
     pub url: Secret,
     #[serde(default = "yes")]
     pub enabled: bool,
-    /// The senders whose envelopes count; all when absent.
+    /// The senders whose envelopes count; all when absent. `users:` with
+    /// nothing after it is refused: whoever removed the last ID did not mean
+    /// everybody.
+    #[serde(default, deserialize_with = "some_users")]
     pub users: Option<Vec<UserId>>,
     pub events: Vec<String>,
     #[serde(default)]
@@ -69,6 +72,18 @@ pub struct SeedConnectConfig {
 
 fn yes() -> bool {
     true
+}
+
+fn some_users<'de, D>(deserializer: D) -> Result<Option<Vec<UserId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let users = Option::<Vec<UserId>>::deserialize(deserializer)?;
+    if users.as_ref().is_none_or(Vec::is_empty) {
+        let what = "`users` names nobody; leave it out for the envelopes of all senders";
+        return Err(serde::de::Error::custom(what));
+    }
+    Ok(users)
 }
 
 /// An integration key. It has no secret field: an unknown field such as
@@ -290,8 +305,9 @@ fn connect_row(
     new_config(c.account, input, now, allow_private).map_err(|_| {
         connect_error(
             c,
-            "the name, the URL or the list of users is not valid; the URL must be https \
-             and public unless connect.allow_private_targets is on",
+            "the name, the URL, the number of users, events or include_data entries, or \
+             the length of one is not valid; the URL must be https and public unless \
+             connect.allow_private_targets is on",
         )
     })
 }

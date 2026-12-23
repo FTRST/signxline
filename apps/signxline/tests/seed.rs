@@ -625,7 +625,11 @@ async fn seed_connect_configs() {
     for bad in [
         connect_yaml("Other", "http://hooks.example.com/?token=marker", ""),
         connect_yaml("Other", "https://10.0.0.1/?token=marker", ""),
-        connect_yaml("Other", url, "    users: []\n"),
+        connect_yaml(
+            "Other",
+            url,
+            &format!("    include_data: [{}]\n", "x".repeat(101)),
+        ),
         connect_yaml("Other", url, "").replace(&account, &format!("  - account: {A2}\n")),
         twice,
     ] {
@@ -634,6 +638,12 @@ async fn seed_connect_configs() {
         assert!(!error.contains("marker"), "{error}");
     }
     assert_eq!(configs().await.len(), 1);
+    for nobody in ["users:", "users: []", "users: null"] {
+        let nobody = connect_yaml("Other", url, &format!("    {nobody}\n"));
+        let error = parse_seed(&nobody).unwrap_err().to_string();
+        assert!(error.contains("names nobody"), "{error}");
+        assert!(!error.contains("marker"), "{error}");
+    }
     let typo = parse_seed(&connect_yaml("Other", url, "    include_hmca: true\n"));
     assert!(typo.unwrap_err().to_string().contains("include_hmca"));
     let shown = format!("{:?}", parse_seed(&signed).unwrap());

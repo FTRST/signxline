@@ -1012,14 +1012,30 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Sources:** The published spec, `connectCustomConfiguration` and
   `eventNotification`; developers.docusign.com
   `/docs/esign-rest-api/reference/connect/connectconfigurations/`; the JSON SIM
-  page (20 configurations per account); all read 2026-12-22.
+  page (20 configurations per account); all read 2026-12-22. "Managing HMAC for
+  multiple accounts" (`integratorManaged`), read 2026-12-23.
 - **Decision:**
   - **Only JSON SIM is sent.** SOAP, XML, `envelopeEvents`, `recipientEvents`,
     another `deliveryMode` and a missing `eventData.version` (documented as
     XML) are `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the field.
   - **Refused the same way when they ask for something:** `password`,
-    `pausePublish`, `groupIds`, mutual TLS, X.509 signing, OAuth and the SOAP
-    certificate header.
+    `pausePublish`, `groupIds`, mutual TLS, X.509 signing, OAuth, the SOAP
+    certificate header, `integratorManaged` (signing with the keys of another
+    account), and the `configurationType`s `customrecipient`, `salesforce` and
+    `eOriginal`.
+  - **Accepted without effect:** `enableLog` and `loggingEnabled`,
+    `includeDocumentFields`, `includeTimeZoneInformation` and
+    `includeTimeZone`, `includeSenderAccountasCustomField` and
+    `includeSenderAccountAsCustomField`, `soapNamespace` and `soapNameSpace`,
+    `userName`, `disabledBy`, `senderOverride`, `senderSelectableItems`, and
+    the fields of Salesforce and of external folders.
+  - **`includeData`** sends `recipients`, `documents` and `custom_fields`;
+    `tabs` adds the recipients, whose tabs come with Plan 1.4b. Any other
+    entry, as `attachments`, `folders`, `payment_tabs` or `powerform`, is
+    stored and answered but adds nothing.
+  - `userIds` are not checked against the account's members.
+  - `/connect/failures`, `/connect/logs` and `/connect/oauth` belong to
+    operations signxline doesn't have: `404`.
   - **`eventNotification`** follows the same rules in a create. A legacy one,
     which D-0005 ignored, now fails the create.
   - **`PUT /connect` changes only the fields it is given.** A list that is
@@ -1030,8 +1046,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - Events waiting for a configuration that is deleted or turned off are
     dropped.
   - A name may have 500 bytes, a URL 4096 and an entry of `events` or
-    `includeData` 100. More is `INVALID_REQUEST_PARAMETER`; the public pages
-    give no limits.
+    `includeData` 100, and those two lists and `userIds` 1000 entries. More is
+    `INVALID_REQUEST_PARAMETER`. The 4096 bytes are the published spec's; the
+    other limits are signxline's.
 - **Rationale:** Nobody should believe that a webhook is protected or paused
   when it is not. Replacing everything would turn a webhook off, and drop its
   waiting events, on a mere rename.
@@ -1114,6 +1131,11 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   workers go first to the receiver with the fewest at work.
 - **Rationale:** One dead receiver delays only its own envelope's events, and
   several together delay the others by a few attempts at most.
+- **Difference:** The page's "Retry mechanism" (read 2026-12-23) tries again
+  after 5, 10, 20 and 40 minutes, one and two hours and a day, then daily for
+  15 days. signxline tries more often at first and stops after a day, as
+  design §11 says, so a receiver that is down for longer loses events that
+  DocuSign would still send.
 
 ## D-0177: Conversion to PDF
 
