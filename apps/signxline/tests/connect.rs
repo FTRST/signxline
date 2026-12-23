@@ -6,102 +6,51 @@ mod common;
 mod receiver;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Deref;
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{Method, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use common::rest::{Rest, rest};
 use receiver::{Got, Receiver};
 use serde_json::{Value, json};
-use signxline::server::{router, serve};
+use signxline::server::serve;
 use signxline::worker::{
     CONNECT_CLEANUP_KIND, ConnectCleanupHandler, JobHandler, REPAIR_KIND, RepairHandler,
     connect_handlers, enqueue_periodic, handlers, next_period,
 };
-use signxline::{App, Boot, ServeRole, bootstrap, telemetry};
+use signxline::{ServeRole, telemetry};
 use signxline_api::ApiConfig;
 use signxline_connect::sign::signature;
-use signxline_core::{AccountId, IntegrationKeyId, UserId};
-use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
-use signxline_store::{
-    Account, CONNECT_DELIVER_KIND, DeliveryStatus, Job, Membership, Role, User, UserStatus,
-};
+use signxline_store::{CONNECT_DELIVER_KIND, DeliveryStatus, Job};
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceExt;
 
 struct Env {
-    _dir: tempfile::TempDir,
-    app: Arc<App>,
-    http: Router,
-    account: AccountId,
-    token: String,
+    rest: Rest,
     stop: CancellationToken,
     workers: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
-/// A migrated app with an account and its admin. The workers are not running.
+impl Deref for Env {
+    type Target = Rest;
+
+    fn deref(&self) -> &Rest {
+        &self.rest
+    }
+}
+
+/// The workers are not running.
 async fn env() -> Env {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = common::config(dir.path());
-    config.connect.allow_private_targets = true;
-    config.connect.timeout_secs = 3;
-    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
-    TokenKeys::ensure_first(&*app.store, &app.keys, &SystemClock)
-        .await
-        .unwrap();
-    let now = OffsetDateTime::now_utc();
-    let account = AccountId::new();
-    let user = User {
-        id: UserId::new(),
-        email: "admin@example.test".to_owned(),
-        name: "Admin".to_owned(),
-        password_hash: None,
-        status: UserStatus::Active,
-        created_at: now,
-    };
-    let mut tx = app.store.begin().await.unwrap();
-    tx.upsert_account(&Account {
-        id: account,
-        name: "Primary".to_owned(),
-        wrapped_key: app.keys.new_account_key().1,
-        settings: json!({}),
-        created_at: now,
+    let rest = rest(|config| {
+        config.connect.allow_private_targets = true;
+        config.connect.timeout_secs = 3;
     })
-    .await
-    .unwrap();
-    tx.upsert_user(&user).await.unwrap();
-    tx.upsert_membership(&Membership {
-        user_id: user.id,
-        account_id: account,
-        is_default: true,
-        role: Role::Admin,
-    })
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    let keys = TokenKeys::new(app.store.clone(), app.keys.clone(), Arc::new(SystemClock));
-    let claims = AccessClaims {
-        iss: "https://localhost".to_owned(),
-        sub: user.id,
-        scope: "signature".to_owned(),
-        iat: now,
-        exp: now + time::Duration::hours(1),
-        client_id: IntegrationKeyId::new(),
-        jti: random::token().expose().to_owned(),
-        accounts: vec![account],
-    };
-    let token = token::issue(&keys.signer().await.unwrap(), &claims).unwrap();
+    .await;
     Env {
-        _dir: dir,
-        http: router(app.clone()),
-        app,
-        account,
-        token: token.expose().to_owned(),
+        rest,
         stop: CancellationToken::new(),
         workers: None,
     }
@@ -118,24 +67,6 @@ impl Env {
     async fn finish(self) {
         self.stop.cancel();
         self.workers.unwrap().await.unwrap().unwrap();
-    }
-
-    async fn call(&self, method: Method, rest: &str, body: Value) -> Value {
-        let uri = format!("/restapi/v2.1/accounts/{}{rest}", self.account);
-        let req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("host", "localhost")
-            .header("authorization", format!("Bearer {}", self.token))
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        let res = self.http.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(status.is_success(), "{rest}: {status} {text}");
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
     }
 
     async fn configure(&self, url: &str) {
@@ -316,12 +247,13 @@ async fn repair_and_cleanup_run() {
     let hour = time::Duration::hours(1);
     let next = again[0].payload["deliveryId"].clone();
     assert_eq!(next, job.payload["deliveryId"]);
+    let account = e.account;
     let finish = |id, ago| async move {
         let at = OffsetDateTime::now_utc() - ago;
         let ok = DeliveryStatus::Delivered;
         let mut tx = store.begin().await.unwrap();
         let done = tx
-            .finish_delivery(e.account, id, ok, Some(200), None, at)
+            .finish_delivery(account, id, ok, Some(200), None, at)
             .await;
         assert!(done.unwrap());
         tx.commit().await.unwrap();

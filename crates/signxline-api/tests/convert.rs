@@ -5,6 +5,7 @@ mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -19,6 +20,7 @@ use signxline_convert::{ConvertError, ConvertInput, Converter};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::EnvelopeStatus;
 use signxline_store::SourceDocument;
+use tokio::time::Instant;
 
 const OTHER: &str = "application/octet-stream";
 
@@ -28,6 +30,8 @@ struct FakeConverter {
     seen: Mutex<Vec<String>>,
     /// Accepts nothing, as without a sidecar.
     gone: AtomicBool,
+    /// How long the last endless conversion was waited for.
+    waited: Mutex<Duration>,
 }
 
 #[async_trait]
@@ -44,7 +48,7 @@ impl Converter for FakeConverter {
         if input.bytes.starts_with(b"endless") {
             // No test waits: the paused clock jumps to the deadline.
             tokio::time::pause();
-            let _resume = Resume;
+            let _resume = Resume(&self.waited, Instant::now());
             std::future::pending::<()>().await;
         }
         Ok(converted(&input.bytes).into())
@@ -52,10 +56,11 @@ impl Converter for FakeConverter {
 }
 
 /// Lets the clock run again once the conversion is given up.
-struct Resume;
+struct Resume<'a>(&'a Mutex<Duration>, Instant);
 
-impl Drop for Resume {
+impl Drop for Resume<'_> {
     fn drop(&mut self) {
+        *self.0.lock().unwrap() = self.1.elapsed();
         tokio::time::resume();
     }
 }
@@ -279,7 +284,8 @@ async fn a_sent_draft_is_converted() {
 /// send stays, and the draft is as it was.
 #[tokio::test]
 async fn a_failed_conversion_changes_nothing() {
-    let e = converting(Arc::new(FakeConverter::default())).await;
+    let converter = Arc::new(FakeConverter::default());
+    let e = converting(converter.clone()).await;
     let token = e.token_a(&e.sender_a).await;
     let mut blobs = 0;
     for content in [&b"broken"[..], b"endless"] {
@@ -304,6 +310,9 @@ async fn a_failed_conversion_changes_nothing() {
         assert_eq!(download(&e, &token, id, 1).await.1, b"word");
         assert_eq!(e.blob_count(), blobs);
     }
+    // 30 s, and 20 s for each of the two.
+    let waited = converter.waited.lock().unwrap().as_secs_f64();
+    assert!((65.0..=70.1).contains(&waited), "{waited}");
 }
 
 /// The sidecar was taken out of the configuration after the draft was made.

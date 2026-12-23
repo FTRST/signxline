@@ -19,4 +19,5 @@ uuid.workspace = true
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 serde_json.workspace = true
+signxline-pdf = { path = "../signxline-pdf" }
 tokio.workspace = true

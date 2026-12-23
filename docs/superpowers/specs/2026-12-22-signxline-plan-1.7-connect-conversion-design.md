@@ -536,9 +536,10 @@ are accepted only because design §2.3 lists `png` and `jpg`.
   the document as `document.<extension>`.
 - No document may fetch anything (design §7: `data:` URIs only). The
   Chromium call sets `failOnResourceLoadingFailed=true`. That alone isn't
-  enough: Gotenberg's docs say LibreOffice reads the format from the
-  content, so an `.rtf` holding HTML converts as HTML and requests the
-  style sheets it links. The sidecar must therefore run with outbound
+  enough: a page's address is fetched before it can fail, and its scripts
+  run. LibreOffice reads the format from the content, so an `.rtf` holding
+  HTML converts as HTML; Gotenberg 9.16 refuses the style sheets such a
+  file links, which earlier versions may not. The sidecar must therefore run with outbound
   network denied (Gotenberg's "Restrict outbound requests" page, and a
   container network with no egress). signxline can't enforce the
   sidecar's network, so the `convert` docs and the compose example do,
