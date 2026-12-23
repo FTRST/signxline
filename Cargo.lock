@@ -3166,6 +3166,7 @@ dependencies = [
  "serde_norway",
  "signxline-api",
  "signxline-connect",
+ "signxline-convert",
  "signxline-core",
  "signxline-oauth",
  "signxline-store",

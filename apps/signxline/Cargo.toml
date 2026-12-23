@@ -24,6 +24,7 @@ serde_json.workspace = true
 serde_norway.workspace = true
 signxline-api.workspace = true
 signxline-connect.workspace = true
+signxline-convert.workspace = true
 signxline-core.workspace = true
 signxline-oauth.workspace = true
 signxline-store.workspace = true

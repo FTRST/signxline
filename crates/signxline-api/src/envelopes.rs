@@ -11,15 +11,16 @@
 //! checked (`status` `created` or `sent`, documents, recipients, custom
 //! fields); a send is checked against the core state machine; the documents
 //! are received within the limits and put as blobs; access codes are hashed
-//! with argon2id in `spawn_blocking`; a send prepares the documents under
-//! `tokio::time::timeout(api.send_budget_secs)`; then one transaction writes
+//! with argon2id in `spawn_blocking`; a send converts the documents
+//! that are not PDFs and prepares them all within a budget
+//! ([`send_budget`]), and puts the new PDFs as blobs beside the originals; then one transaction writes
 //! the envelope, its blob metas, documents, recipients and custom fields and
 //! the audit events of the core transitions (`create`, then `send`), and
 //! commits. Decoding, hashing, blob writes and preparation never run while a
 //! transaction is open.
 //!
 //! Every failure before `commit` is called deletes the blobs the request
-//! put, and nothing is committed. From the call to `commit` on nothing is
+//! put, converted PDFs included, and nothing is committed. From the call to `commit` on nothing is
 //! deleted, whether `commit` fails or the request's future is dropped (the
 //! client went away): the commit may have been applied, and the sweep
 //! (Task 10) removes objects whose `blob` rows never landed. A new envelope
@@ -36,7 +37,7 @@
 //! only, until there is mail), and `emailSubject` and `emailBlurb` change on a
 //! draft that is not in the recycle bin. Every write goes through
 //! `write.rs` (D-0137); a request that changes nothing writes nothing.
-//! A send prepares the documents between two transactions: the first reads
+//! A send converts and prepares the documents between two transactions: the first reads
 //! them at version `v`, the second commits only if the envelope still has
 //! version `v`. If it does not, the documents may have changed, so the whole
 //! send runs once more, and then answers `ENVELOPE_INVALID_STATUS`.
@@ -56,7 +57,7 @@ use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, RawPathParams, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use signxline_connect::Settings;
-use signxline_convert::Converter;
+use signxline_convert::{ConvertError, ConvertInput, Converter};
 use signxline_core::envelope::{
     Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, Transition,
     TransitionError, apply,
@@ -65,15 +66,18 @@ use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
-    AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow, StoreError, Tx,
+    Account, AuditEventRow, BlobMeta, CustomFieldRow, DocumentRow, EnvelopeRow, RecipientRow,
+    SourceDocument, StoreError, Tx,
 };
 use time::{OffsetDateTime, UtcOffset};
+use tokio::time::{Instant, timeout_at};
 
+use crate::config::ApiConfig;
 use crate::connect;
 use crate::custom_fields::NewCustomField;
 use crate::error::ApiError;
 use crate::guard::Caller;
-use crate::intake::{self, DocumentSpec, Received};
+use crate::intake::{self, DocumentSpec, PDF, PDF_CONTENT_TYPE, Received};
 use crate::json::{content_type_is, json_body, parse_json};
 use crate::model::{
     EnvelopeDefinition, EnvelopeResponse, EnvelopeSummary, EnvelopeUpdate, EnvelopeUpdateSummary,
@@ -83,7 +87,8 @@ use crate::prepare::PreparedInput;
 use crate::recipients::NewRecipient;
 use crate::state::ApiState;
 use crate::write::{
-    Change, Fresh, Retry, Target, WriteError, audit_effect, audit_rows, write_envelope,
+    Change, DocumentWrite, Fresh, Retry, Target, WriteError, audit_effect, audit_rows,
+    write_envelope,
 };
 
 /// The path parameter that names the envelope.
@@ -307,8 +312,8 @@ struct NewEnvelope {
     sent: Option<Transition>,
 }
 
-/// The rest of a create, after the blobs are put: hashing, preparation and
-/// the one transaction.
+/// The rest of a create, after the blobs are put: hashing, conversion and
+/// preparation, the blobs of the PDFs converted, and the one transaction.
 async fn finish(
     state: &ApiState,
     caller: &Caller,
@@ -323,6 +328,7 @@ async fn finish(
             None => None,
         });
     }
+    let mut pdfs = vec![None; received.len()];
     if new.sent.is_some() {
         let inputs: Vec<PreparedInput> = received
             .iter()
@@ -332,15 +338,34 @@ async fn finish(
                 bytes: doc.bytes.clone(),
             })
             .collect();
-        prepare(state, &inputs).await?;
+        pdfs = put_pdfs(state, &caller.account, prepare(state, inputs).await?).await?;
         // Preparation may take long: the envelope is created and sent now,
         // so the transition is made again with this time.
         new.now = now_millis(&*state.oauth.clock);
+    }
+    let written = write_new(state, caller, new, received, metas, &pdfs, hashes).await;
+    if let Err(Failure::BeforeCommit(_)) = &written {
+        discard_pdfs(state, pdfs).await;
+    }
+    written
+}
+
+/// The transaction of a create. `pdfs` has the blob of each document that
+/// was converted.
+async fn write_new(
+    state: &ApiState,
+    caller: &Caller,
+    mut new: NewEnvelope,
+    received: &[Received],
+    metas: &[BlobMeta],
+    pdfs: &[Option<BlobMeta>],
+    hashes: Vec<Option<Secret>>,
+) -> Result<EnvelopeSummary, Failure> {
+    if new.sent.is_some() {
         new.sent = Some(apply(&new.draft, &Action::Send, new.now).map_err(transition_error)?);
     }
-
     let envelope_id = EnvelopeId::new();
-    let rows = Rows::build(caller, envelope_id, &new, received, metas, hashes)?;
+    let rows = Rows::build(caller, envelope_id, &new, received, metas, pdfs, hashes)?;
     let summary = EnvelopeSummary {
         envelope_id: envelope_id.to_string(),
         status: rows.envelope.status.as_str().to_owned(),
@@ -357,7 +382,8 @@ async fn finish(
     let audit = audit_events(&target, &new, received)?;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    write_rows(&mut *tx, caller, &rows, metas, &audit).await?;
+    let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
+    write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
     if let Some(settings) = &new.notification {
         connect::store_notification(&mut *tx, &target, settings).await?;
     }
@@ -388,18 +414,122 @@ pub(crate) async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
         .map_err(|e| ApiError::internal("access code hash", &e))
 }
 
-/// Runs the preparer on the documents within `api.send_budget_secs`; a
-/// timeout is `UNABLE_TO_LOAD_DOCUMENT` with the first document's ID
-/// (D-0006), a refusal is the preparer's error.
-async fn prepare(state: &ApiState, inputs: &[PreparedInput]) -> Result<(), ApiError> {
-    let budget = Duration::from_secs(state.config.send_budget_secs);
-    match tokio::time::timeout(budget, state.preparer.prepare(inputs)).await {
-        Ok(Ok(_prepared)) => Ok(()),
+/// The most seconds a send may take, however many documents it converts.
+const MAX_SEND_BUDGET: u64 = 120;
+
+/// What each document to convert adds to the budget, in seconds.
+const CONVERT_BUDGET: u64 = 20;
+
+/// How long a send may convert and prepare: `api.send_budget_secs`, more for
+/// each document to convert, up to [`MAX_SEND_BUDGET`] (design §6.2).
+fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
+    let more = CONVERT_BUDGET.saturating_mul(to_convert as u64);
+    Duration::from_secs(
+        config
+            .send_budget_secs
+            .saturating_add(more)
+            .min(MAX_SEND_BUDGET),
+    )
+}
+
+/// Converts the documents that are not PDFs, one after the other, then runs
+/// the preparer on all, both within [`send_budget`]. Gives the new PDF of
+/// each document, `None` for one that was a PDF.
+///
+/// A document the converter doesn't accept (its sidecar is gone since the
+/// draft was made) is `UNSUPPORTED_FILE_TYPE`, before any is converted. One
+/// that fails or runs out of time is `UNABLE_TO_LOAD_DOCUMENT` with its ID;
+/// when the preparer runs out of time it is the first document's (D-0006).
+async fn prepare(
+    state: &ApiState,
+    mut inputs: Vec<PreparedInput>,
+) -> Result<Vec<Option<Bytes>>, ApiError> {
+    let is_pdf = |doc: &PreparedInput| doc.file_extension == PDF;
+    for doc in &inputs {
+        intake::check_extension(&*state.converter, &doc.file_extension)?;
+    }
+    let to_convert = inputs.iter().filter(|doc| !is_pdf(doc)).count();
+    let deadline = Instant::now() + send_budget(&state.config, to_convert);
+
+    let mut pdfs = Vec::with_capacity(inputs.len());
+    for doc in &mut inputs {
+        if is_pdf(doc) {
+            pdfs.push(None);
+            continue;
+        }
+        let document_id = doc.document_id;
+        let input = ConvertInput {
+            file_extension: std::mem::replace(&mut doc.file_extension, PDF.to_owned()),
+            bytes: std::mem::take(&mut doc.bytes),
+        };
+        let converted = timeout_at(deadline, state.converter.convert(&input))
+            .await
+            .unwrap_or(Err(ConvertError::TimedOut));
+        match converted {
+            Ok(pdf) => {
+                doc.bytes = pdf.clone();
+                pdfs.push(Some(pdf));
+            }
+            Err(e) => {
+                let file_extension = input.file_extension;
+                tracing::warn!(document_id, file_extension, error = %e, "a document was not converted");
+                return Err(ApiError::UnableToLoadDocument { document_id });
+            }
+        }
+    }
+    match timeout_at(deadline, state.preparer.prepare(&inputs)).await {
+        Ok(Ok(_prepared)) => Ok(pdfs),
         Ok(Err((err, _document_id))) => Err(err),
         Err(_elapsed) => {
             let document_id = inputs.first().map_or(0, |doc| doc.document_id);
             Err(ApiError::UnableToLoadDocument { document_id })
         }
+    }
+}
+
+/// Puts the blobs of the PDFs [`prepare`] made, each beside its document's
+/// place. If one fails, those before it are deleted.
+async fn put_pdfs(
+    state: &ApiState,
+    account: &Account,
+    pdfs: Vec<Option<Bytes>>,
+) -> Result<Vec<Option<BlobMeta>>, ApiError> {
+    let mut metas = Vec::with_capacity(pdfs.len());
+    for pdf in pdfs {
+        let Some(pdf) = pdf else {
+            metas.push(None);
+            continue;
+        };
+        match state.blobs.put(account, PDF_CONTENT_TYPE, &pdf).await {
+            Ok(meta) => metas.push(Some(meta)),
+            Err(e) => {
+                let err = ApiError::internal("blob put", &e);
+                discard_pdfs(state, metas).await;
+                return Err(err);
+            }
+        }
+    }
+    Ok(metas)
+}
+
+async fn discard_pdfs(state: &ApiState, metas: Vec<Option<BlobMeta>>) {
+    let metas: Vec<BlobMeta> = metas.into_iter().flatten().collect();
+    intake::discard(&state.blobs, &metas).await;
+}
+
+/// The row of a document that was converted to `pdf`: about the PDF, with
+/// what it was before as its source. The name stays.
+fn converted_row(row: DocumentRow, pdf: &BlobMeta) -> DocumentRow {
+    DocumentRow {
+        file_extension: PDF.to_owned(),
+        blob_id: pdf.id,
+        size: pdf.size,
+        sha256: pdf.sha256,
+        source: Some(SourceDocument {
+            blob_id: row.blob_id,
+            file_extension: row.file_extension,
+        }),
+        ..row
     }
 }
 
@@ -418,6 +548,7 @@ impl Rows {
         new: &NewEnvelope,
         received: &[Received],
         metas: &[BlobMeta],
+        pdfs: &[Option<BlobMeta>],
         hashes: Vec<Option<Secret>>,
     ) -> Result<Rows, ApiError> {
         let fin = new.sent.as_ref().map_or(&new.draft, |t| &t.state);
@@ -444,22 +575,32 @@ impl Rows {
             purge_state: UNPURGED.to_owned(),
             transform_pdf_fields: new.transform_pdf_fields,
         };
-        if received.len() != metas.len() || new.recipients.len() != hashes.len() {
+        if received.len() != metas.len()
+            || received.len() != pdfs.len()
+            || new.recipients.len() != hashes.len()
+        {
             return Err(ApiError::internal("create", &"rows and their parts differ"));
         }
         let documents = received
             .iter()
             .zip(metas)
-            .map(|(doc, meta)| DocumentRow {
-                envelope_id,
-                document_id: doc.document_id,
-                order: doc.order,
-                name: doc.name.clone(),
-                file_extension: doc.file_extension.clone(),
-                blob_id: meta.id,
-                size: meta.size,
-                sha256: meta.sha256,
-                source: None,
+            .zip(pdfs)
+            .map(|((doc, meta), pdf)| {
+                let row = DocumentRow {
+                    envelope_id,
+                    document_id: doc.document_id,
+                    order: doc.order,
+                    name: doc.name.clone(),
+                    file_extension: doc.file_extension.clone(),
+                    blob_id: meta.id,
+                    size: meta.size,
+                    sha256: meta.sha256,
+                    source: None,
+                };
+                match pdf {
+                    Some(pdf) => converted_row(row, pdf),
+                    None => row,
+                }
             })
             .collect();
         let mut recipients = Vec::with_capacity(new.recipients.len());
@@ -553,7 +694,7 @@ async fn write_rows(
     tx: &mut (dyn Tx + '_),
     caller: &Caller,
     rows: &Rows,
-    metas: &[BlobMeta],
+    metas: &[&BlobMeta],
     audit: &[AuditEventRow],
 ) -> Result<(), ApiError> {
     let account = caller.account.id;
@@ -942,7 +1083,7 @@ async fn send_once(
             bytes: Bytes::from(bytes),
         });
     }
-    prepare(state, &inputs).await?;
+    let pdfs = put_pdfs(state, account, prepare(state, inputs).await?).await?;
 
     // Preparation may take long: the envelope is sent now, not when the
     // request came in.
@@ -953,10 +1094,24 @@ async fn send_once(
         now: now_millis(&*state.oauth.clock),
         client_ip: target.client_ip.clone(),
     };
-    write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
-        update.change(fresh, write.now)
+    // The version is that of `fresh`, so its documents are the ones converted.
+    let written = write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
+        let mut change = update.change(fresh, write.now)?;
+        for (doc, pdf) in fresh.documents.iter().zip(&pdfs) {
+            if let Some(pdf) = pdf {
+                change.documents.push(DocumentWrite::Convert {
+                    row: converted_row(doc.clone(), pdf),
+                    meta: Box::new(pdf.clone()),
+                });
+            }
+        }
+        Ok(change)
     })
-    .await
+    .await;
+    if let Err(WriteError::Lost | WriteError::Refused(_)) = &written {
+        discard_pdfs(state, pdfs).await;
+    }
+    written
 }
 
 /// Why a document of the envelope at `version` could not be read. A replaced
@@ -978,7 +1133,8 @@ async fn unreadable(
 mod tests {
     use signxline_core::envelope::TransitionError;
 
-    use super::transition_error;
+    use super::{send_budget, transition_error};
+    use crate::config::ApiConfig;
     use crate::error::ApiError;
 
     #[test]
@@ -1005,5 +1161,18 @@ mod tests {
             let err: ApiError = transition_error(e);
             assert_eq!(err.code(), code, "{e:?}");
         }
+    }
+
+    #[test]
+    fn each_conversion_adds_to_the_budget() {
+        let budget = |send_budget_secs, to_convert| {
+            let config = ApiConfig {
+                send_budget_secs,
+                ..ApiConfig::default()
+            };
+            send_budget(&config, to_convert).as_secs()
+        };
+        assert_eq!([budget(30, 0), budget(30, 1), budget(30, 4)], [30, 50, 110]);
+        assert_eq!([budget(30, 5), budget(120, 0), budget(1, 1000)], [120; 3]);
     }
 }

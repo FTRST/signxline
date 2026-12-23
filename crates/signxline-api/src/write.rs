@@ -258,6 +258,13 @@ pub(crate) enum DocumentWrite {
         row: DocumentRow,
         meta: Box<BlobMeta>,
     },
+    /// Points the document with the row's ID at the PDF it was converted to,
+    /// and keeps the original as its source. `meta` is the PDF's blob, whose
+    /// object is there already.
+    Convert {
+        row: DocumentRow,
+        meta: Box<BlobMeta>,
+    },
     /// Deletes the document with this ID.
     Delete(u32),
 }
@@ -647,6 +654,14 @@ async fn write_documents(
                         .map_err(store_error)?;
                     done(written, "a document was not added")?;
                 }
+            }
+            DocumentWrite::Convert { row, meta } => {
+                tx.insert_blob_meta(meta).await.map_err(store_error)?;
+                let written = tx
+                    .store_converted_document(account, &viewer, envelope_id, row)
+                    .await
+                    .map_err(store_error)?;
+                done(written, "a converted document was not written")?;
             }
             DocumentWrite::Delete(document_id) => {
                 let old = tx

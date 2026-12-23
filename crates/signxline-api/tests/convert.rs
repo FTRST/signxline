@@ -3,18 +3,22 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::{
-    Env, REST_HOST, account_path, assert_code, env, env_built, inline_doc, item_code, pdf, person,
+    CommitMode, Env, REST_HOST, account_path, assert_code, env, env_built, inline_doc, item_code,
+    pdf, person,
 };
 use serde_json::{Value, json};
 use signxline_api::ApiConfig;
 use signxline_convert::{ConvertError, ConvertInput, Converter};
 use signxline_core::EnvelopeId;
+use signxline_core::envelope::EnvelopeStatus;
+use signxline_store::SourceDocument;
 
 const OTHER: &str = "application/octet-stream";
 
@@ -22,18 +26,37 @@ const OTHER: &str = "application/octet-stream";
 #[derive(Default)]
 struct FakeConverter {
     seen: Mutex<Vec<String>>,
+    /// Accepts nothing, as without a sidecar.
+    gone: AtomicBool,
 }
 
 #[async_trait]
 impl Converter for FakeConverter {
     fn accepts(&self, file_extension: &str) -> bool {
-        ["docx", "html"].contains(&file_extension)
+        !self.gone.load(Ordering::SeqCst) && ["docx", "html"].contains(&file_extension)
     }
 
     async fn convert(&self, input: &ConvertInput) -> Result<Bytes, ConvertError> {
-        let mut seen = self.seen.lock().unwrap();
-        seen.push(input.file_extension.clone());
+        self.seen.lock().unwrap().push(input.file_extension.clone());
+        if input.bytes.starts_with(b"broken") {
+            return Err(ConvertError::Status(500));
+        }
+        if input.bytes.starts_with(b"endless") {
+            // No test waits: the paused clock jumps to the deadline.
+            tokio::time::pause();
+            let _resume = Resume;
+            std::future::pending::<()>().await;
+        }
         Ok(converted(&input.bytes).into())
+    }
+}
+
+/// Lets the clock run again once the conversion is given up.
+struct Resume;
+
+impl Drop for Resume {
+    fn drop(&mut self) {
+        tokio::time::resume();
     }
 }
 
@@ -167,4 +190,181 @@ async fn what_is_not_accepted_is_refused() {
         assert_code(&(status, answer), code);
         assert_eq!((e.envelope_count().await, e.blob_count()), (0, 0));
     }
+}
+
+// ------------------------------------------------------------------- send
+
+async fn post(e: &Env, token: &str, body: &Value) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, "/envelopes");
+    let op = "Envelopes_PostEnvelopes";
+    let (status, _, answer) = e
+        .call(op, Method::POST, &path, Some(token), Some(body))
+        .await;
+    (status, answer)
+}
+
+async fn send(e: &Env, token: &str, id: EnvelopeId) -> (StatusCode, Value) {
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let body = json!({"status": "sent"});
+    e.on_envelope(op, id, "", token, Some(&body)).await
+}
+
+/// Two documents to convert around one that is a PDF.
+fn mixed() -> Value {
+    json!([
+        named(1, "a.docx", b"word"),
+        named(2, "b.pdf", &pdf(50)),
+        named(3, "c.html", b"<p>"),
+    ])
+}
+
+/// The envelope of [`mixed`] is sent: PDFs, and the originals beside them.
+async fn assert_converted(e: &Env, token: &str, id: EnvelopeId) {
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
+    let documents = e.read_documents(id).await;
+    assert_eq!(documents.len(), 3);
+    for (row, (name, original)) in documents.iter().zip([
+        ("a.docx", Some(("docx", &b"word"[..]))),
+        ("b.pdf", None),
+        ("c.html", Some(("html", &b"<p>"[..]))),
+    ]) {
+        assert_eq!(
+            (row.name.as_str(), row.file_extension.as_str()),
+            (name, "pdf")
+        );
+        let content = original.map_or(pdf(50), |(_, bytes)| converted(bytes));
+        assert_eq!(row.size, content.len() as u64);
+        let served = download(e, token, id, row.document_id).await;
+        assert_eq!(served, ("application/pdf".to_owned(), content));
+        let Some((extension, bytes)) = original else {
+            assert_eq!(row.source, None);
+            continue;
+        };
+        let SourceDocument {
+            blob_id,
+            file_extension,
+        } = row.source.clone().unwrap();
+        assert_eq!(file_extension, extension);
+        let meta = e.read_blob_meta(blob_id).await.unwrap();
+        assert_eq!(e.api.blobs.get(&e.a, &meta).await.unwrap(), bytes);
+    }
+    assert_eq!(e.blob_count(), 5);
+}
+
+#[tokio::test]
+async fn a_create_and_send_converts() {
+    let e = converting(Arc::new(FakeConverter::default())).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&token, &definition("sent", mixed()))
+        .await;
+    assert_converted(&e, &token, id).await;
+}
+
+#[tokio::test]
+async fn a_sent_draft_is_converted() {
+    let converter = Arc::new(FakeConverter::default());
+    let e = converting(converter.clone()).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&token, &definition("created", mixed()))
+        .await;
+    let (status, answer) = send(&e, &token, id).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_converted(&e, &token, id).await;
+    assert_eq!(*converter.seen.lock().unwrap(), ["docx", "html"]);
+}
+
+/// A document that fails, or runs the budget out, is named; nothing of the
+/// send stays, and the draft is as it was.
+#[tokio::test]
+async fn a_failed_conversion_changes_nothing() {
+    let e = converting(Arc::new(FakeConverter::default())).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut blobs = 0;
+    for content in [&b"broken"[..], b"endless"] {
+        let documents = json!([named(1, "a.docx", b"word"), named(7, "b.docx", content)]);
+        let assert_named = |got: &(StatusCode, Value)| {
+            assert_code(got, "UNABLE_TO_LOAD_DOCUMENT");
+            assert_eq!(got.1["message"], "Document 7 could not be loaded.");
+        };
+        assert_named(&post(&e, &token, &definition("sent", documents.clone())).await);
+        assert_eq!(e.blob_count(), blobs);
+
+        let id = e
+            .create_envelope(&token, &definition("created", documents))
+            .await;
+        blobs += 2;
+        let before = (e.read_envelope(id).await, e.read_documents(id).await);
+        assert_named(&send(&e, &token, id).await);
+        assert_eq!(
+            (e.read_envelope(id).await, e.read_documents(id).await),
+            before
+        );
+        assert_eq!(download(&e, &token, id, 1).await.1, b"word");
+        assert_eq!(e.blob_count(), blobs);
+    }
+}
+
+/// The sidecar was taken out of the configuration after the draft was made.
+#[tokio::test]
+async fn a_draft_without_its_converter_is_refused() {
+    let converter = Arc::new(FakeConverter::default());
+    let e = converting(converter.clone()).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&token, &definition("created", mixed()))
+        .await;
+    converter.gone.store(true, Ordering::SeqCst);
+    assert_code(&send(&e, &token, id).await, "UNSUPPORTED_FILE_TYPE");
+    assert!(converter.seen.lock().unwrap().is_empty());
+    assert_eq!((e.read_envelope(id).await.version, e.blob_count()), (1, 3));
+}
+
+#[tokio::test]
+async fn a_lost_or_failed_write_leaves_no_stray_pdf() {
+    let converter = Arc::new(FakeConverter::default());
+    let e = converting(converter.clone()).await;
+    let token = e.token_a(&e.sender_a).await;
+    e.faults.fail_insert_envelope.store(true, Ordering::SeqCst);
+    let (status, _) = post(&e, &token, &definition("sent", mixed())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(e.faults.blobs_at_insert.load(Ordering::SeqCst), 5);
+    assert_eq!(e.blob_count(), 0);
+    e.faults.fail_insert_envelope.store(false, Ordering::SeqCst);
+
+    // Loses every time: the PDFs of each run go.
+    let id = e
+        .create_envelope(&token, &definition("created", mixed()))
+        .await;
+    converter.seen.lock().unwrap().clear();
+    e.faults.lose_updates.store(2, Ordering::SeqCst);
+    assert_code(&send(&e, &token, id).await, "ENVELOPE_INVALID_STATUS");
+    assert_eq!(converter.seen.lock().unwrap().len(), 4);
+    assert_eq!(e.blob_count(), 3);
+    // Loses once: only the PDFs of the run that won are there.
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    assert_eq!(send(&e, &token, id).await.0, StatusCode::OK);
+    assert_converted(&e, &token, id).await;
+}
+
+/// A failed commit may have been applied, so its PDFs stay.
+#[tokio::test]
+async fn a_failed_commit_keeps_the_pdfs() {
+    let e = converting(Arc::new(FakeConverter::default())).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&token, &definition("created", mixed()))
+        .await;
+    e.faults.set_commit(CommitMode::Fail);
+    let (status, _) = send(&e, &token, id).await;
+    assert_eq!(
+        (status, e.blob_count()),
+        (StatusCode::INTERNAL_SERVER_ERROR, 5)
+    );
+    let (status, _) = post(&e, &token, &definition("sent", mixed())).await;
+    assert_eq!(
+        (status, e.blob_count()),
+        (StatusCode::INTERNAL_SERVER_ERROR, 10)
+    );
 }

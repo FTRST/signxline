@@ -14,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use signxline_api::ApiState;
+use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -33,15 +34,20 @@ const REQUEST_ID: &str = "x-request-id";
 pub fn router(app: Arc<App>) -> Router {
     telemetry::metrics_handle();
     let shared = Arc::new(oauth_state(&app));
-    let api_state = Arc::new(ApiState::new(
+    let mut api_state = ApiState::new(
         shared.clone(),
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
         app.config.connect,
-    ));
+    );
+    match converter(&app.config.convert) {
+        Ok(converter) => api_state.converter = converter,
+        // `serve` has refused to start on it already.
+        Err(e) => tracing::error!(error = %e, "no document can be converted"),
+    }
     let oauth = signxline_oauth::router(shared);
-    let api = signxline_api::router(api_state);
+    let api = signxline_api::router(Arc::new(api_state));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -50,6 +56,15 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(api)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
+}
+
+/// The converter of `convert`: a client of the sidecar, or one that accepts
+/// nothing without `convert.gotenberg_url`.
+fn converter(config: &ConvertConfig) -> anyhow::Result<Arc<dyn Converter>> {
+    Ok(match config.base_url()? {
+        Some(url) => Arc::new(Gotenberg::new(url, config)?),
+        None => Arc::new(NoConverter),
+    })
 }
 
 /// The OAuth routes' state, from the app: the system clock, and plain HTTP
@@ -185,6 +200,7 @@ async fn run(
     crate::config::check_connect(&app.config.connect)?;
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
+        converter(&app.config.convert)?;
         // A certificate or key that cannot be read stops start-up here,
         // with nothing made or bound yet (spec §8.1).
         let tls = match &app.config.server.tls {

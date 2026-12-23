@@ -562,6 +562,8 @@ are accepted only because design §2.3 lists `png` and `jpg`.
   setting. Each non-PDF document is converted,
   the PDF stored as `blob_id` and the original as `source_blob_id`, then
   all documents go to the `Preparer`.
+- The converted PDFs' blobs are put before the transaction and deleted if
+  it fails before its commit. A document keeps its name (`a.docx`).
 - A draft keeps its originals until it is sent; `GET` of a draft's
   document returns the original, as `application/octet-stream` when it isn't
   a PDF. A send of such a draft when the sidecar is

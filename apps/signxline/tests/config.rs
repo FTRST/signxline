@@ -5,8 +5,8 @@
 
 use figment::Jail;
 use signxline::config::{
-    ApiConfig, Config, ConnectConfig, HostsConfig, Mode, TlsConfig, check_serve_config, dev_http,
-    load_config,
+    ApiConfig, Config, ConnectConfig, ConvertConfig, HostsConfig, Mode, TlsConfig,
+    check_serve_config, dev_http, load_config,
 };
 
 const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -591,4 +591,45 @@ fn connect_section_loads() {
         assert_eq!(cfg.connect, expected);
         Ok(())
     });
+}
+
+/// `convert`: each refusal names its key, never the URL, and the edges pass.
+#[test]
+fn convert_checked() {
+    let with = |change: fn(&mut ConvertConfig)| {
+        let mut c = serving();
+        change(&mut c.convert);
+        c
+    };
+    assert_eq!(serving().convert, ConvertConfig::default());
+    for fine in [
+        with(|c| c.gotenberg_url = Some("http://gotenberg:3000".to_owned())),
+        with(|c| c.timeout_secs = 1),
+        with(|c| c.timeout_secs = 120),
+        with(|c| c.max_output_bytes = 1),
+        with(|c| c.max_output_bytes = 1 << 30),
+    ] {
+        check_serve_config(&fine).unwrap();
+    }
+    for (key, bad) in [
+        (
+            "gotenberg_url",
+            with(|c| c.gotenberg_url = Some(String::new())),
+        ),
+        (
+            "gotenberg_url",
+            with(|c| c.gotenberg_url = Some("http://ann:marker@gotenberg/".to_owned())),
+        ),
+        ("timeout_secs", with(|c| c.timeout_secs = 0)),
+        ("timeout_secs", with(|c| c.timeout_secs = 121)),
+        ("max_output_bytes", with(|c| c.max_output_bytes = 0)),
+        (
+            "max_output_bytes",
+            with(|c| c.max_output_bytes = (1 << 30) + 1),
+        ),
+    ] {
+        let error = refused(&bad);
+        assert!(error.contains(&format!("convert.{key}")), "{error}");
+        assert!(!error.contains("marker"), "{error}");
+    }
 }
