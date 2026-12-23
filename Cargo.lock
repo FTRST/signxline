@@ -3194,6 +3194,7 @@ dependencies = [
  "serde_path_to_error",
  "signxline-apitool",
  "signxline-connect",
+ "signxline-convert",
  "signxline-core",
  "signxline-oauth",
  "signxline-store",

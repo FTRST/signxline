@@ -2,7 +2,7 @@
 //! `…/documents` and `…/documents/{documentId}`.
 //!
 //! **Read.** The list gives metadata. One document is its stored bytes,
-//! which are the caller's and had only a header check, so they are served as
+//! which are the caller's and had a header check at most, so they are served as
 //! an attachment that a browser neither sniffs nor runs. The downloads of
 //! Plan 1.6 (`combined`, `archive`, `certificate`) are refused by name.
 //!
@@ -41,6 +41,7 @@ use axum::extract::rejection::{
 use axum::extract::{FromRequest, Query, RawPathParams, Request, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
+use signxline_convert::Converter;
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{CALLER_ID_MAX, caller_id};
 use signxline_store::{BlobError, BlobMeta, DocumentRow};
@@ -49,13 +50,12 @@ use crate::envelopes::{client_ip, optional_json_body, path_envelope_id, path_par
 use crate::error::{ApiError, ErrorDetails};
 use crate::fields::check_documents_fields;
 use crate::guard::Caller;
-use crate::intake::{self, PDF, PDF_CONTENT_TYPE};
+use crate::intake::{self, OTHER_CONTENT_TYPE, PDF_CONTENT_TYPE};
 use crate::json::{content_type_is, parse_json};
 use crate::model::{
     DocumentInput, DocumentQuery, DocumentRefs, DocumentsDefinition, EnvelopeDocumentResponse,
     EnvelopeDocumentsResult, FailedDocument, Item, MAX_ITEMS, check_count, envelope_uri, failed_id,
 };
-use crate::prepare::PDF_HEADER;
 use crate::state::ApiState;
 use crate::write::{Change, DocumentWrite, Fresh, Retry, Target, WriteError, write_envelope};
 
@@ -72,7 +72,7 @@ const DOWNLOADS: [&str; 3] = ["combined", "archive", CERTIFICATE];
 const CERTIFICATE: &str = "certificate";
 
 /// What `PUT …/documents/{documentId}` takes as a body.
-const BINARY_CONTENT_TYPES: [&str; 2] = [PDF_CONTENT_TYPE, "application/octet-stream"];
+const BINARY_CONTENT_TYPES: [&str; 2] = [PDF_CONTENT_TYPE, OTHER_CONTENT_TYPE];
 
 /// A document of a request: as stored, or why it was not applied.
 pub type DocumentItem = Item<EnvelopeDocumentResponse, FailedDocument>;
@@ -143,20 +143,23 @@ pub async fn get_document(
     let asked = asked_document(path_param(&params, DOCUMENT_ID_PARAM)?, query);
 
     let first = read_stored(&state, &caller, envelope_id, &asked).await?;
-    let bytes = match first.bytes(&state, &caller).await {
-        Ok(bytes) => bytes,
+    let (stored, bytes) = match first.bytes(&state, &caller).await {
+        Ok(bytes) => (first, bytes),
         Err(cause) => {
             let now = read_stored(&state, &caller, envelope_id, &asked).await?;
             if now.row.blob_id == first.row.blob_id {
                 return Err(ApiError::internal("blob get", &cause));
             }
-            now.bytes(&state, &caller)
+            let bytes = now
+                .bytes(&state, &caller)
                 .await
-                .map_err(|e| ApiError::internal("blob get", &e))?
+                .map_err(|e| ApiError::internal("blob get", &e))?;
+            (now, bytes)
         }
     };
+    let content_type = intake::content_type(&stored.row.file_extension);
     let headers = [
-        (header::CONTENT_TYPE, PDF_CONTENT_TYPE),
+        (header::CONTENT_TYPE, content_type),
         (header::CONTENT_DISPOSITION, "attachment"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (
@@ -257,7 +260,7 @@ pub async fn put_documents(
         .documents
         .into_iter()
         .flatten()
-        .map(|document| Listed::new(document, &mut seen))
+        .map(|document| Listed::new(document, &mut seen, &*state.converter))
         .collect();
     check_count(&listed)?;
 
@@ -334,12 +337,12 @@ pub async fn put_document(
     fresh.check_documents_open()?;
     let document_id = caller_id(raw_id).map_err(|_| ApiError::InvalidRequestParameter)?;
     let name = intake::request_file_name(req.headers())?;
-    if intake::file_extension(None, name.as_deref().unwrap_or_default()) != PDF {
-        return Err(ApiError::UnsupportedFileType);
-    }
+    let file_extension = intake::file_extension(None, name.as_deref().unwrap_or_default());
+    intake::check_extension(&*state.converter, &file_extension)?;
     let spec = Spec {
         document_id,
         name,
+        file_extension,
         order: None,
         transform_pdf_fields: false,
     };
@@ -415,6 +418,8 @@ struct Spec {
     document_id: u32,
     /// `None`: the stored name, or an empty one.
     name: Option<String>,
+    /// Of the new content; the stored document's plays no part.
+    file_extension: String,
     /// `None`: the stored order, or the next one.
     order: Option<u32>,
     transform_pdf_fields: bool,
@@ -423,12 +428,15 @@ struct Spec {
 impl Spec {
     /// `document` checked as far as it can be without its content and the
     /// envelope.
-    fn new(document: DocumentInput, seen: &mut HashSet<u32>) -> Result<Spec, ApiError> {
+    fn new(
+        document: DocumentInput,
+        seen: &mut HashSet<u32>,
+        converter: &dyn Converter,
+    ) -> Result<Spec, ApiError> {
         let document_id = checked_id(document.document_id.as_deref(), seen)?;
         let name = document.name.as_deref().unwrap_or_default();
-        if intake::file_extension(document.file_extension.as_deref(), name) != PDF {
-            return Err(ApiError::UnsupportedFileType);
-        }
+        let file_extension = intake::file_extension(document.file_extension.as_deref(), name);
+        intake::check_extension(converter, &file_extension)?;
         let order = match document.order.as_deref() {
             None | Some("") => None,
             Some(raw) => Some(caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?),
@@ -436,6 +444,7 @@ impl Spec {
         Ok(Spec {
             document_id,
             name: document.name,
+            file_extension,
             order,
             transform_pdf_fields: document.transform_pdf_fields.unwrap_or(false),
         })
@@ -452,25 +461,27 @@ struct Listed {
 }
 
 impl Listed {
-    fn new(mut document: DocumentInput, seen: &mut HashSet<u32>) -> Listed {
+    fn new(
+        mut document: DocumentInput,
+        seen: &mut HashSet<u32>,
+        converter: &dyn Converter,
+    ) -> Listed {
         let base64 = document.document_base64.take();
         Listed {
             shown: failed_id(document.document_id.as_deref()),
-            spec: Spec::new(document, seen),
+            spec: Spec::new(document, seen, converter),
             base64: base64.filter(|text| !text.is_empty()),
         }
     }
 }
 
-/// `spec` with its content, which must be there and start as a PDF does.
+/// `spec` with its content, which must be there and, for a PDF, start as one.
 fn with_content(spec: Spec, bytes: Bytes) -> Result<(Spec, Bytes), ApiError> {
     let document_id = spec.document_id;
     if bytes.is_empty() {
         return Err(ApiError::NoDocumentReceived { document_id });
     }
-    if !bytes.starts_with(PDF_HEADER) {
-        return Err(ApiError::PdfValidationFailed { document_id });
-    }
+    intake::check_content(document_id, &spec.file_extension, &bytes)?;
     Ok((spec, bytes))
 }
 
@@ -525,7 +536,8 @@ async fn store(
     for document in documents {
         items.push(match document {
             Ok((spec, bytes)) => {
-                let put = blobs.put(&target.caller.account, PDF_CONTENT_TYPE, &bytes);
+                let content_type = intake::content_type(&spec.file_extension);
+                let put = blobs.put(&target.caller.account, content_type, &bytes);
                 match put.await {
                     Ok(meta) => {
                         metas.push(meta.clone());
@@ -663,7 +675,7 @@ fn next_row(
         document_id: spec.document_id,
         order,
         name,
-        file_extension: PDF.to_owned(),
+        file_extension: spec.file_extension.clone(),
         blob_id: meta.id,
         size: meta.size,
         sha256: meta.sha256,
@@ -743,7 +755,7 @@ mod tests {
             json!({"documentId": "3", "order": "0"}),
         ] {
             let document = serde_json::from_value(document).unwrap();
-            errors.push(Spec::new(document, &mut seen).err());
+            errors.push(Spec::new(document, &mut seen, &signxline_convert::NoConverter).err());
         }
         assert_eq!(
             errors,

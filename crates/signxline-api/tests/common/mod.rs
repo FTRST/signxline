@@ -111,6 +111,16 @@ pub async fn env_with(config: ApiConfig) -> Env {
 /// The environment with `config`, and `preparer` in place of the default
 /// [`signxline_api::HeaderCheck`] when given.
 pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) -> Env {
+    env_built(config, |state| {
+        if let Some(preparer) = preparer {
+            state.preparer = preparer;
+        }
+    })
+    .await
+}
+
+/// The environment with `config`, and `change` made to the REST state.
+pub async fn env_built(config: ApiConfig, change: impl FnOnce(&mut ApiState)) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -160,9 +170,7 @@ pub async fn env_full(config: ApiConfig, preparer: Option<Arc<dyn Preparer>>) ->
         config,
         ConnectConfig::default(),
     );
-    if let Some(preparer) = preparer {
-        state.preparer = preparer;
-    }
+    change(&mut state);
     let api = Arc::new(state);
     let app = router(api.clone());
     let contract = Contract::load(&contract_path()).unwrap();

@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 signxline-connect.workspace = true
+signxline-convert.workspace = true
 signxline-core.workspace = true
 signxline-oauth.workspace = true
 signxline-store.workspace = true

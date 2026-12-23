@@ -56,6 +56,7 @@ use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{ConnectInfo, FromRequest, Multipart, Query, RawPathParams, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use signxline_connect::Settings;
+use signxline_convert::Converter;
 use signxline_core::envelope::{
     Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, Transition,
     TransitionError, apply,
@@ -119,7 +120,7 @@ pub async fn create_envelope(
         Some(input) => input.into_settings(state.connect.allow_private_targets)?,
         None => None,
     };
-    let checked = check_definition(definition)?;
+    let checked = check_definition(definition, &*state.converter)?;
     let now = now_millis(&*state.oauth.clock);
 
     // The core first: a send that cannot happen writes no blob.
@@ -218,7 +219,10 @@ struct CheckedDefinition {
 /// `status` (`created` when absent, or `sent`; anything else is
 /// `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
 /// documents, recipients and custom fields.
-fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError> {
+fn check_definition(
+    d: EnvelopeDefinition,
+    converter: &dyn Converter,
+) -> Result<CheckedDefinition, ApiError> {
     let send = match d.status.as_deref() {
         None | Some("created") => false,
         Some("sent") => true,
@@ -227,7 +231,7 @@ fn check_definition(d: EnvelopeDefinition) -> Result<CheckedDefinition, ApiError
     if d.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    let documents = intake::check_documents(d.documents.unwrap_or_default())?;
+    let documents = intake::check_documents(d.documents.unwrap_or_default(), converter)?;
     let recipients = crate::recipients::check_new(d.recipients)?;
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
     let transform_pdf_fields = documents.iter().any(|doc| doc.transform_pdf_fields);
