@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::http::{Method, Request};
+use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use signxline::config::Config;
 use signxline::server::router;
@@ -90,6 +90,12 @@ pub async fn rest(change: impl FnOnce(&mut Config)) -> Rest {
 impl Rest {
     /// Calls `rest` of the account, which must succeed: its answer.
     pub async fn call(&self, method: Method, rest: &str, body: Value) -> Value {
+        let (status, answer) = self.send(method, rest, body).await;
+        assert!(status.is_success(), "{rest}: {status} {answer}");
+        answer
+    }
+
+    pub async fn send(&self, method: Method, rest: &str, body: Value) -> (StatusCode, Value) {
         let uri = format!("/restapi/v2.1/accounts/{}{rest}", self.account);
         let req = Request::builder()
             .method(method)
@@ -102,8 +108,7 @@ impl Rest {
         let res = self.http.clone().oneshot(req).await.unwrap();
         let status = res.status();
         let bytes = to_bytes(res.into_body(), 1 << 20).await.unwrap();
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(status.is_success(), "{rest}: {status} {text}");
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        let answer = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, answer)
     }
 }

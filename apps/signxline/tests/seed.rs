@@ -572,3 +572,70 @@ fn credentials_longer_than_login_accepts_are_refused() {
     assert!(matches!(check_email(&email), Err(AdminError::EmailTooLong)));
     assert!(check_email("user@example.com").is_ok());
 }
+
+fn connect_yaml(name: &str, url: &str, more: &str) -> String {
+    format!(
+        "accounts:
+  - id: {A1}
+    name: Example Co
+connect_configs:
+  - account: {A1}
+    name: {name}
+    url: {url}
+    events: [envelope-sent]
+{more}"
+    )
+}
+
+#[tokio::test]
+async fn seed_connect_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let apply = |yaml: String| {
+        let app = &app;
+        async move { apply_seed(app, &parse_seed(&yaml).unwrap()).await }
+    };
+    let configs = || async {
+        let mut tx = app.store.begin().await.unwrap();
+        tx.connect_configs(A1.parse().unwrap()).await.unwrap()
+    };
+    let url = "https://hooks.example.com/in?token=marker";
+    let signed = connect_yaml("Orders", url, "    include_hmac: true\n");
+    assert_eq!(apply(signed.clone()).await.unwrap(), report(2, 0, 0));
+    assert_eq!(apply(signed.clone()).await.unwrap(), report(0, 0, 2));
+    let first = configs().await.remove(0);
+    assert!(first.enabled && first.users.all);
+    assert_eq!(first.settings["url"], url);
+    assert_eq!(first.settings["include_hmac"], true);
+
+    // The entry is the whole configuration; the ID stays.
+    let plain = connect_yaml("Orders", url, "    enabled: false\n");
+    assert_eq!(apply(plain).await.unwrap(), report(0, 1, 1));
+    let changed = configs().await.remove(0);
+    assert_eq!(changed.connect_id, first.connect_id);
+    assert!(!changed.enabled);
+    assert_eq!(changed.settings["include_hmac"], false);
+
+    // Refused whole, without the URL in the message.
+    let account = format!("  - account: {A1}\n");
+    let twice = signed.replace(
+        "connect_configs:\n",
+        &format!("connect_configs:\n{account}    name: Orders\n    url: {url}\n    events: []\n"),
+    );
+    for bad in [
+        connect_yaml("Other", "http://hooks.example.com/?token=marker", ""),
+        connect_yaml("Other", "https://10.0.0.1/?token=marker", ""),
+        connect_yaml("Other", url, "    users: []\n"),
+        connect_yaml("Other", url, "").replace(&account, &format!("  - account: {A2}\n")),
+        twice,
+    ] {
+        let error = apply(bad).await.unwrap_err().to_string();
+        assert!(error.contains("Connect configuration"), "{error}");
+        assert!(!error.contains("marker"), "{error}");
+    }
+    assert_eq!(configs().await.len(), 1);
+    let typo = parse_seed(&connect_yaml("Other", url, "    include_hmca: true\n"));
+    assert!(typo.unwrap_err().to_string().contains("include_hmca"));
+    let shown = format!("{:?}", parse_seed(&signed).unwrap());
+    assert!(!shown.contains("marker"), "{shown}");
+}

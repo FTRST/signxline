@@ -325,6 +325,19 @@ impl ConfigInput {
     }
 }
 
+/// A new configuration from the JSON of a `connectCustomConfiguration`, by
+/// the rules of the create. For `signxline seed`; the caller stores it.
+pub fn new_config(
+    account: signxline_core::AccountId,
+    input: serde_json::Value,
+    at: time::OffsetDateTime,
+    allow_private: bool,
+) -> Result<ConnectConfigRow, ApiError> {
+    ConfigInput::deserialize(input)
+        .map_err(|_| ApiError::InvalidRequestParameter)?
+        .into_row(account, None, at, allow_private)
+}
+
 /// The contract's `eventNotification`. The `bool`s are refused when they ask
 /// for something. `Debug` shows nothing of it: the URL may hold a token.
 #[derive(Default, PartialEq, Eq, Deserialize)]
