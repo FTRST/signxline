@@ -15,10 +15,10 @@ S3_KEY := signxline
 S3_SECRET := signxline-test-secret
 S3_BUCKET := signxline-test
 
-# Gotenberg (MIT; LibreOffice and Chromium inside it), and socat, which only
-# passes connections on. Both run as processes of their own, in tests only.
+# Gotenberg (MIT; LibreOffice and Chromium inside it), and Caddy (Apache-2.0),
+# which only passes requests on. Both run as processes of their own, in tests only.
 CONVERT_IMAGE := docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d
-CONVERT_PROXY_IMAGE := docker.io/alpine/socat@sha256:9377a8c05fe81402d2f68885eb417d485c02c1456b9ca6b8b60ce09064252908
+CONVERT_PROXY_IMAGE := docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 CONVERT_NAME := signxline-test-convert
 CONVERT_PORT ?= 53000
 CONVERT_OPEN_PORT ?= 53001
@@ -76,7 +76,7 @@ test-convert:
 	docker run -d --name $(CONVERT_NAME) --network $(CONVERT_NAME) \
 		--add-host host.docker.internal:host-gateway $(CONVERT_IMAGE) >/dev/null; \
 	docker create --name $(CONVERT_NAME)-proxy -p 127.0.0.1:$(CONVERT_PORT):3000 \
-		$(CONVERT_PROXY_IMAGE) TCP-LISTEN:3000,fork,reuseaddr TCP:$(CONVERT_NAME):3000 >/dev/null; \
+		$(CONVERT_PROXY_IMAGE) caddy reverse-proxy --from http://:3000 --to $(CONVERT_NAME):3000 >/dev/null; \
 	docker network connect $(CONVERT_NAME) $(CONVERT_NAME)-proxy; \
 	docker start $(CONVERT_NAME)-proxy >/dev/null; \
 	docker run -d --name $(CONVERT_NAME)-open -p 127.0.0.1:$(CONVERT_OPEN_PORT):3000 \

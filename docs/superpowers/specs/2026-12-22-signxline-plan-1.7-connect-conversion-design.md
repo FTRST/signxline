@@ -2,9 +2,7 @@
 
 - **Item:** [#9](https://github.com/occupysaas/signxline/issues/9), brief
   [`docs/paths/plan-1.7-connect-conversion.md`](../../paths/plan-1.7-connect-conversion.md)
-- **Status:** draft. The claim on #9 is requested and not yet confirmed;
-  work goes ahead on the claimant's fork in the meantime, at the
-  claimant's own risk of a decline.
+- **Status:** implemented. The claim on #9 is confirmed.
 - **Sources:** [sub-project 1 design](2026-11-06-signxline-sp1-core-api-design.md)
   §2.2, §2.3, §3, §4, §7, §11, §13, §14, §16 and §17;
   [breakdown §2](2026-11-06-signxline-breakdown-estimates.md); the
