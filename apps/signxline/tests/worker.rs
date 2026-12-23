@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use signxline::App;
 use signxline::worker::{
-    CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PURGE_KIND, PurgeHandler, SWEEP_KIND,
-    SweepHandler, WorkerPool, enqueue_cleanup, enqueue_sweep, next_cleanup_hour, next_sweep_day,
+    CLEANUP_KIND, CONNECT_CLEANUP_KIND, CleanupHandler, JobError, JobHandler, PURGE_KIND,
+    PurgeHandler, REPAIR_KIND, SWEEP_KIND, SweepHandler, WorkerPool, enqueue_cleanup,
+    enqueue_sweep, handlers, next_cleanup_hour, next_period, next_sweep_day,
 };
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, JobId, UserId};
@@ -247,6 +248,36 @@ fn keys_between(before: OffsetDateTime, after: OffsetDateTime) -> Vec<String> {
         keys.push(last);
     }
     keys
+}
+
+/// Streams whose job died, and what is past the retention, depend on it.
+#[tokio::test]
+async fn connects_chores_are_scheduled() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let pool = WorkerPool::new(app.clone(), handlers(&app.config.api), 4);
+    let token = CancellationToken::new();
+    let run = tokio::spawn(pool.run(token.clone()));
+    let before = OffsetDateTime::now_utc();
+    for (kind, period) in [(REPAIR_KIND, 300), (CONNECT_CLEANUP_KIND, 86_400)] {
+        let period = Duration::from_secs(period);
+        let mut found = None;
+        for _ in 0..100 {
+            // Two keys if a period begins meanwhile.
+            for now in [before, OffsetDateTime::now_utc()] {
+                let at = next_period(period, now).unwrap().unix_timestamp();
+                let job = job_with_key(&app, &format!("{kind}:{at}")).await;
+                found = found.or(job);
+            }
+            if found.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(found.expect(kind).kind, kind);
+    }
+    token.cancel();
+    run.await.unwrap();
 }
 
 #[tokio::test]

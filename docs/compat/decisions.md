@@ -1107,8 +1107,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Decision:** Over `connect.max_payload_bytes` (25 MiB) the documents' bytes
   are left out and `data.documentsOmitted` is true. If the message is still
   too large, `envelopeSummary` is left out as well and
-  `data.summaryOmitted` is true. A message describes its event, so the same
-  flags mark what its receiver began to ask for only later.
+  `data.summaryOmitted` is true. A message describes its event. If its
+  receiver began to ask for the documents or the summary only later, the same
+  flags say that they are missing. Recipients and custom fields asked for later
+  are missing without a flag.
 - **Rationale:** The receiver still learns of the event and can fetch the
   documents.
 
@@ -1126,7 +1128,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   redirects are not followed. An attempt has 30 s
   (`connect.timeout_secs`), where the documentation gives 100 s. A message can
   arrive more than once. A receiver whose address is not allowed fails at once.
-  At most half of `connect.workers` work for one receiver at once, where the
+  At most half of `connect.workers`, rounded up, work for one receiver at once, where the
   envelopes' own webhooks of an account count as one receiver, and free
   workers go first to the receiver with the fewest at work.
 - **Rationale:** One dead receiver delays only its own envelope's events, and
@@ -1153,7 +1155,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - A new content of a draft's document is read by the `fileExtension` or
     `name` that comes with it, and as a PDF without either; the stored name
     plays no part.
-  - HTML that links to anything outside itself can't be converted.
+  - HTML that loads a picture, style sheet or script data from elsewhere can't
+    be converted. A link to click on is no hindrance, and a frame of another
+    site stays empty.
   - A document is converted when its envelope is sent. The original is kept,
     and a draft serves the original. A document that cannot be converted is
     `UNABLE_TO_LOAD_DOCUMENT` with its ID, and nothing is sent.

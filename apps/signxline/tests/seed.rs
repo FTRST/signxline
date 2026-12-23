@@ -644,6 +644,13 @@ async fn seed_connect_configs() {
         assert!(error.contains("names nobody"), "{error}");
         assert!(!error.contains("marker"), "{error}");
     }
+    // The API allows two of one name; the seed can't tell which is meant.
+    let twin = configs().await.remove(0);
+    let mut tx = app.store.begin().await.unwrap();
+    tx.insert_connect_config(&twin, 20).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    let error = apply(signed.clone()).await.unwrap_err().to_string();
+    assert!(error.contains("several of this name"), "{error}");
     let typo = parse_seed(&connect_yaml("Other", url, "    include_hmca: true\n"));
     assert!(typo.unwrap_err().to_string().contains("include_hmca"));
     let shown = format!("{:?}", parse_seed(&signed).unwrap());

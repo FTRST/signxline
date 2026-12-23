@@ -614,6 +614,15 @@ async fn a_store_error_costs_no_attempt() {
 /// ever.
 #[tokio::test]
 async fn a_damaged_row_is_given_up_after_a_while() {
+    for damage in [
+        "UPDATE connect_snapshot SET summary = '{'",
+        "UPDATE connect_config SET settings = '{'",
+    ] {
+        damaged(damage).await;
+    }
+}
+
+async fn damaged(damage: &'static str) {
     let e = env().await;
     let r = Receiver::start(StatusCode::OK).await;
     let with_summary = Settings {
@@ -634,8 +643,7 @@ async fn a_damaged_row_is_given_up_after_a_while() {
     }
     let url = format!("sqlite://{}", e.dir.path().join("db").display());
     let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-    let damage = sqlx::query("UPDATE connect_snapshot SET summary = '{'");
-    damage.execute(&pool).await.unwrap();
+    sqlx::query(damage).execute(&pool).await.unwrap();
     assert!(matches!(e.run(ids[0]).await, Err(DeliverError::Retry(_))));
     let d = e.get(ids[0]).await;
     assert_eq!((d.status, d.attempts), (DeliveryStatus::Pending, 0));

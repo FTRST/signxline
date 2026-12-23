@@ -145,6 +145,7 @@ const CASES: &[(&str, Case)] = cases![
     ended_connect_jobs_deleted,
     concurrent_config_updates_keep_both,
     lanes_share_the_workers,
+    accounts_have_lanes_of_their_own,
     a_backlog_does_not_go_first,
     converted_document_keeps_its_source,
 ];
@@ -623,13 +624,15 @@ async fn lanes_share_the_workers(store: Arc<dyn Store>) {
     let (names, first) = claim(2, 2, LEASE).await;
     assert_eq!(names, ["a1", "b1"]);
     let b1 = &first[1..];
-    assert_eq!(claim(9, 2, SHORT).await.0, ["a2", "b2"]);
+    // Longer than the calls until the sleep take on a busy machine.
+    let held = Duration::from_secs(3);
+    assert_eq!(claim(9, 2, held).await.0, ["a2", "b2"]);
     assert!(claim(9, 2, LEASE).await.0.is_empty());
     // One that ended, or whose lease did, makes room.
     let token = lease(b1[0].clone());
     store.complete_job(b1[0].id, &token).await.unwrap();
     assert!(claim(9, 2, LEASE).await.0.is_empty());
-    tokio::time::sleep(SHORT * 3).await;
+    tokio::time::sleep(held + SHORT).await;
     assert_eq!(claim(9, 2, LEASE).await.0, ["a2", "b2"]);
     assert_eq!(claim(9, u32::MAX, LEASE).await.0, ["a3", "a4"]);
 }

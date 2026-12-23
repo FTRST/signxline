@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
 use axum::middleware;
-use axum::routing::{MethodRouter, delete, get, post, put};
+use axum::routing::{MethodRouter, any, delete, get, post, put};
 
 use crate::account;
 use crate::audit;
@@ -37,6 +37,10 @@ pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
 /// ample for what they read: a subject, a blurb and a reason, 1000 envelope
 /// IDs (about 40 KB), or a list of recipients or fields.
 const SMALL_BODY_LIMIT: usize = 1 << 20;
+
+/// Documented paths of operations signxline doesn't have (D-0171) that
+/// `/connect/{connectId}` would match.
+const NOT_OFFERED: [&str; 3] = ["/connect/failures", "/connect/logs", "/connect/oauth"];
 
 /// One operation of the contract, named after its `operationId` without
 /// the `_`.
@@ -328,16 +332,20 @@ pub fn router(state: Arc<ApiState>) -> Router {
 }
 
 /// The routes of [`ROUTES`] by method, without the host check. A path no
-/// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed); a known
+/// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed), and so is one
+/// of [`NOT_OFFERED`]; a known
 /// path with another method is axum's `405` with `Allow`. Bodies are
 /// limited to `api`'s [`body_limit`](crate::config::ApiConfig::body_limit),
 /// and to less where [`handler_for`] says so.
 fn inner(state: Arc<ApiState>) -> Router {
     let body_limit = state.config.body_limit();
     let document_limit = usize::try_from(state.config.document_max_bytes).unwrap_or(usize::MAX);
+    let not_offered = NOT_OFFERED.iter().fold(Router::new(), |router, path| {
+        router.route(&format!("{ACCOUNT_PREFIX}{path}"), any(resource_not_found))
+    });
     ROUTES
         .iter()
-        .fold(Router::new(), |router, (_, path, op)| {
+        .fold(not_offered, |router, (_, path, op)| {
             router.route(
                 &format!("{ACCOUNT_PREFIX}{path}"),
                 handler_for(*op, body_limit, document_limit),

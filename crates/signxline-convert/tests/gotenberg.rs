@@ -151,8 +151,10 @@ async fn services_of_the_docker_host_are_out_of_reach() {
         let page = format!("<link rel=\"stylesheet\" href=\"{host}/a.css\"><p>text</p>");
         input("html", page.as_bytes())
     };
-    // That the service answers at all. Once in some 200 runs the first try
-    // failed, for a reason not found; `make test-convert` shows the logs.
+    // That the service answers at all. Gotenberg fetches through a proxy of
+    // its own, which dials once: a connection that is refused or reset, as
+    // seen once in some 200 runs, fails the page. The logs that
+    // `make test-convert` prints name the reason.
     let there = page("SIGNXLINE_TEST_GOTENBERG_OPEN_HOST");
     let mut reached = open.convert(&there, u64::MAX).await;
     for _ in 0..2 {

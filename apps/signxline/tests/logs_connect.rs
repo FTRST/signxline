@@ -15,9 +15,9 @@ use base64::engine::general_purpose::STANDARD;
 use common::rest::rest;
 use receiver::Receiver;
 use serde_json::json;
-use signxline::ServeRole;
 use signxline::server::serve;
 use signxline::worker::handlers;
+use signxline::{ServeRole, telemetry};
 use signxline_oauth::random;
 use tokio_util::sync::CancellationToken;
 
@@ -89,6 +89,9 @@ async fn failures_log_no_secret() {
     for line in ["giving up", "a document was not converted"] {
         assert!(log.contains(line), "the log lacks {line:?}");
     }
+    let metrics = telemetry::metrics_handle().render();
+    let line = "signxline_connect_deliveries_total{result=\"failed\"} 1";
+    assert!(metrics.contains(line), "{metrics}");
     let got = hook.requests();
     assert_eq!(got.len(), 1);
     let signature = got[0].headers["x-docusign-signature-1"].to_str().unwrap();

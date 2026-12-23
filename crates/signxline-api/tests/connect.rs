@@ -283,6 +283,8 @@ async fn unsupported_fields_are_refused_by_name() {
         ("integratorManaged", json!("true")),
         ("deliveryMode", json!("Aggregate")),
         ("configurationType", json!("salesforce")),
+        ("configurationType", json!("customrecipient")),
+        ("configurationType", json!("eOriginal")),
         ("eventData.version", json!({"version": "xml"})),
         ("eventData.version", json!({"includeData": []})),
         ("eventData.version", json!({"version": ""})),
@@ -341,6 +343,7 @@ async fn bad_values_are_refused() {
         json!({"allUsers": "false", "allUsersExcept": "true"}),
         json!({"userIds": ["nobody"]}),
         json!({"events": vec!["envelope-sent"; 1001]}),
+        json!({"userIds": vec![e.sender_a.id.to_string(); 1001]}),
     ] {
         let answer = post(&e, &token, &with(fields.clone())).await;
         assert_refused(&answer, BAD_PARAM, &fields.to_string());
@@ -404,14 +407,33 @@ async fn a_stored_url_can_be_sent_back() {
     assert_refused(&refused, "INVALID_REQUEST_PARAMETER", "another one");
 }
 
+/// A configuration is small, whatever the limit for documents.
+#[tokio::test]
+async fn a_large_body_is_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let body = with(json!({"name": "x".repeat(1 << 20)}));
+    let answer = post(&e, &token, &body).await;
+    assert_eq!(answer.0, StatusCode::PAYLOAD_TOO_LARGE, "{}", answer.1);
+}
+
 /// Operations signxline doesn't have are not found, rather than bad IDs.
 #[tokio::test]
 async fn operations_not_offered_are_not_found() {
     let e = env().await;
     let token = e.token_a(&e.admin_a).await;
     for word in ["logs", "failures", "oauth"] {
-        for answer in [get(&e, &token, word).await, delete(&e, &token, word).await] {
-            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{word}: {}", answer.1);
+        let path = account_path(e.a.id, &format!("/connect/{word}"));
+        for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+            let (status, _, body) = e
+                .send(REST_HOST, method.clone(), &path, Some(&token), None)
+                .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {word}");
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("RESOURCE_NOT_FOUND"),
+                "{method} {word}: {body}"
+            );
         }
     }
 }
@@ -550,7 +572,11 @@ fn a_notification_follows_the_same_rules() {
         "includeHMAC": "true",
         "requireAcknowledgment": "false",
     });
+    // The URL may hold a token.
+    let input: NotificationInput = serde_json::from_value(base.clone()).unwrap();
+    assert!(!format!("{input:?}").contains("hooks.example"));
     let settings = parse(base.clone()).unwrap().unwrap();
+    assert!(!format!("{settings:?}").contains("hooks.example"));
     assert_eq!(settings.url, "https://hooks.example.test/");
     assert_eq!(settings.events, ["envelope-sent"]);
     assert_eq!(settings.include_data, ["recipients"]);

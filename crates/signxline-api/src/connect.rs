@@ -668,10 +668,6 @@ fn number(raw: &str) -> Result<u32, ApiError> {
     }
 }
 
-/// Documented addresses beside `/connect/{connectId}` whose operations
-/// signxline doesn't have.
-const NOT_OFFERED: [&str; 3] = ["failures", "logs", "oauth"];
-
 fn path_number(params: &PathParams, name: &'static str) -> Result<u32, ApiError> {
     let params = params
         .as_ref()
@@ -681,9 +677,6 @@ fn path_number(params: &PathParams, name: &'static str) -> Result<u32, ApiError>
         .find(|(key, _)| *key == name)
         .map(|(_, value)| value)
         .ok_or_else(|| ApiError::internal("route", &"a path parameter is missing"))?;
-    if name == "connectId" && NOT_OFFERED.contains(&raw) {
-        return Err(ApiError::ResourceNotFound);
-    }
     number(raw)
 }
 

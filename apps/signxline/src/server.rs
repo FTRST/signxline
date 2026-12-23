@@ -161,9 +161,10 @@ async fn track(mut req: Request, next: Next) -> Response {
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
 /// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
 /// worker pool; the second sends webhook messages
-/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get up to 30 s. With
-/// any role it first refuses `api` ranges that
-/// [`check_api`](crate::config::check_api) refuses; with role `api` or
+/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
+/// up to 30 s. With any role it first refuses the `api` and `connect` ranges
+/// that [`check_api`](crate::config::check_api) and
+/// [`check_connect`](crate::config::check_connect) refuse; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read, before it creates
 /// or binds anything. The API is

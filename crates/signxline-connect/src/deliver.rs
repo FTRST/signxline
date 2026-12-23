@@ -16,8 +16,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use signxline_core::{AccountId, KeyRing, SecretPurpose, UserId};
 use signxline_store::{
-    Account, BlobMeta, Blobs, ConnectTarget, DeliveryRow, DeliveryStatus, Store, StoreError, Tx,
-    Viewer,
+    Account, BlobMeta, Blobs, CONNECT_DELIVER_MAX_ATTEMPTS, ConnectTarget, DeliveryRow,
+    DeliveryStatus, Store, StoreError, Tx, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -86,9 +86,9 @@ enum Begun {
     Drop(DeliveryRow),
     /// It has no attempts left: the last ended without a result.
     Spent(DeliveryRow),
-    /// An attempt was counted: its settings and what the message is made of,
-    /// or why that can't be read, which fails the attempt.
-    Attempt(DeliveryRow, Option<Settings>, Result<Box<Parts>, String>),
+    /// An attempt was counted, of at most this many: what the message is made
+    /// of, or why that can't be read, which fails the attempt.
+    Attempt(DeliveryRow, u32, Result<Box<(Settings, Parts)>, String>),
     /// The store can't read it, and it is too old to go on trying.
     Unreadable(DeliveryRow, StoreError),
 }
@@ -135,7 +135,7 @@ impl Deliverer {
         payload: &Value,
     ) -> Result<Option<DeliveryStatus>, DeliverError> {
         let payload = Payload::deserialize(payload).map_err(|_| DeliverError::BadPayload)?;
-        let (delivery, settings, parts) = match self.begin(store, keys, &payload).await? {
+        let (delivery, max_attempts, read) = match self.begin(store, keys, &payload).await? {
             Begun::Nothing => return Ok(None),
             Begun::Drop(delivery) => {
                 return end(store, &delivery, DeliveryStatus::Dropped, None, None).await;
@@ -151,12 +151,11 @@ impl Deliverer {
                 let error = format!("store: {e}");
                 return self.give_up(store, &delivery, None, &error).await;
             }
-            Begun::Attempt(delivery, settings, parts) => (delivery, settings, parts),
+            Begun::Attempt(delivery, max_attempts, read) => (delivery, max_attempts, read),
         };
-        let attempt = match (&settings, parts) {
-            (Some(settings), Ok(parts)) => self.attempt(blobs, &delivery, settings, &parts).await,
-            (_, Err(error)) => Err(error),
-            (None, Ok(_)) => Err(unreadable("the stored settings")),
+        let attempt = match read {
+            Ok(read) => self.attempt(blobs, &delivery, &read.0, &read.1).await,
+            Err(error) => Err(error),
         };
         let attempt = attempt.unwrap_or_else(|error| Attempt::Failed {
             status: None,
@@ -175,7 +174,7 @@ impl Deliverer {
             }
             Attempt::Refused => self.give_up(store, &delivery, None, NOT_ALLOWED).await,
             Attempt::Failed { status, error }
-                if delivery.attempts >= max_attempts(settings.as_ref()) || is_old(&delivery) =>
+                if delivery.attempts >= max_attempts || is_old(&delivery) =>
             {
                 self.give_up(store, &delivery, status, &error).await
             }
@@ -218,34 +217,30 @@ impl Deliverer {
         if delivery.status != DeliveryStatus::Pending {
             return Ok(Begun::Nothing);
         }
-        let settings = match delivery.target {
-            ConnectTarget::Config(id) => {
-                let config = tx.get_connect_config(account_id, id).await?;
-                config.filter(|c| c.enabled).map(|c| c.settings)
-            }
-            ConnectTarget::Envelope => {
-                tx.get_event_notification(account_id, delivery.envelope_id)
-                    .await?
-            }
+        let settings = match stored_settings(&mut *tx, &delivery).await {
+            Ok(Some(settings)) => Settings::deserialize(&settings).ok(),
+            Ok(None) => return Ok(Begun::Drop(delivery)),
+            // Not for ever, or a row that can't be read would block its stream.
+            Err(e) if is_old(&delivery) => return Ok(Begun::Unreadable(delivery, e)),
+            Err(e) => return Err(e),
         };
-        let Some(settings) = settings else {
-            return Ok(Begun::Drop(delivery));
-        };
-        let settings = Settings::deserialize(&settings).ok();
-        if delivery.attempts >= max_attempts(settings.as_ref()) {
+        let max_attempts = max_attempts(settings.as_ref());
+        if delivery.attempts >= max_attempts {
             return Ok(Begun::Spent(delivery));
         }
         let Some(attempts) = tx.start_attempt(account_id, delivery.id).await? else {
             return Ok(Begun::Nothing);
         };
-        let parts = match &settings {
-            Some(settings) => self.parts(&mut *tx, keys, &delivery, settings).await,
+        let read = match settings {
+            Some(settings) => {
+                let parts = self.parts(&mut *tx, keys, &delivery, &settings).await;
+                parts.map(|parts| Box::new((settings, parts)))
+            }
             None => Err(Unmade::Failed(unreadable("the stored settings"))),
         };
-        let parts = match parts {
-            Ok(parts) => Ok(Box::new(parts)),
+        let read = match read {
+            Ok(read) => Ok(read),
             Err(Unmade::Failed(error)) => Err(error),
-            // Not for ever, or a row that can't be read would block its stream.
             Err(Unmade::Store(e)) if is_old(&delivery) => {
                 return Ok(Begun::Unreadable(delivery, e));
             }
@@ -253,7 +248,7 @@ impl Deliverer {
         };
         tx.commit().await?;
         delivery.attempts = attempts;
-        Ok(Begun::Attempt(delivery, settings, parts))
+        Ok(Begun::Attempt(delivery, max_attempts, read))
     }
 
     async fn parts(
@@ -388,10 +383,32 @@ impl Deliverer {
     }
 }
 
+/// The settings of its receiver as they are now; `None` if that is gone or
+/// turned off.
+async fn stored_settings(
+    tx: &mut (dyn Tx + '_),
+    delivery: &DeliveryRow,
+) -> Result<Option<Value>, StoreError> {
+    let account_id = delivery.account_id;
+    match delivery.target {
+        ConnectTarget::Config(id) => {
+            let config = tx.get_connect_config(account_id, id).await?;
+            Ok(config.filter(|c| c.enabled).map(|c| c.settings))
+        }
+        ConnectTarget::Envelope => {
+            tx.get_event_notification(account_id, delivery.envelope_id)
+                .await
+        }
+    }
+}
+
 /// Whether its next failure is its last ([`MAX_AGE`]).
 fn is_old(delivery: &DeliveryRow) -> bool {
     OffsetDateTime::now_utc() - delivery.occurred_at > MAX_AGE
 }
+
+// The job must not end first; the store counts its runs too.
+const _: () = assert!(CONNECT_DELIVER_MAX_ATTEMPTS > 2 * MAX_ATTEMPTS);
 
 /// `settings` is `None` when they do not parse.
 fn max_attempts(settings: Option<&Settings>) -> u32 {

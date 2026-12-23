@@ -397,6 +397,19 @@ pub(super) async fn deliveries_go_out_one_by_one(store: Arc<dyn Store>) {
     assert_eq!(claimed(&store, minute).await[0].0, again);
 }
 
+/// The first configuration of each account has the same ID, but not the same
+/// lane, or one account's dead receiver would hold up the others.
+pub(super) async fn accounts_have_lanes_of_their_own(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    for _ in 0..2 {
+        let stream = Stream::new(&store, ConnectTarget::Config(1)).await;
+        stream.append().await;
+    }
+    let kinds = [CONNECT_DELIVER_KIND];
+    let claimed = store.claim_jobs_shared("w", &kinds, 10, 1, LEASE).await;
+    assert_eq!(claimed.unwrap().len(), 2);
+}
+
 pub(super) async fn delivery_attempts_and_end(store: Arc<dyn Store>) {
     migrated(&store).await;
     let s = Stream::new(&store, ConnectTarget::Config(1)).await;

@@ -40,7 +40,10 @@ struct FakeConverter {
 impl Converter for FakeConverter {
     fn accepts(&self, file_extension: &str) -> bool {
         !self.gone.load(Ordering::SeqCst)
-            && ["rtf", "html", "docx", "png"].contains(&file_extension)
+            && [
+                "rtf", "html", "docx", "xlsx", "pptx", "odt", "png", "jpg", "jpeg",
+            ]
+            .contains(&file_extension)
     }
 
     async fn convert(&self, input: &ConvertInput, max_bytes: u64) -> Result<Bytes, ConvertError> {
@@ -363,7 +366,13 @@ async fn content_must_be_of_its_format() {
     for (name, content, accepted) in [
         ("a.docx", &b"{\"error\":\"not found\"}"[..], false),
         ("a.docx", b"PK\x03\x04 and more", true),
+        ("a.xlsx", b"<html>", false),
+        ("a.pptx", b"<html>", false),
+        ("a.odt", b"<html>", false),
         ("a.png", b"GIF89a", false),
+        ("a.jpg", b"GIF89a", false),
+        ("a.jpeg", b"GIF89a", false),
+        ("a.jpeg", b"\xff\xd8\xff\xe0 and more", true),
         ("a.png", b"\x89PNG\r\n\x1a\n and more", true),
     ] {
         let body = definition("created", json!([named(7, name, content)]));

@@ -28,6 +28,8 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+const CONTENT: &[u8] = b"%PDF-1.7 content";
+
 struct Env {
     rest: Rest,
     stop: CancellationToken,
@@ -95,7 +97,7 @@ impl Env {
             "documents": [{
                 "documentId": "1",
                 "name": "a.pdf",
-                "documentBase64": STANDARD.encode(b"%PDF-1.7 content"),
+                "documentBase64": STANDARD.encode(CONTENT),
             }],
             "recipients": {"signers": [{
                 "recipientId": "1", "routingOrder": "1",
@@ -156,6 +158,7 @@ async fn both_kinds_of_receiver_get_signed_events() {
             "includeHMAC": "true",
             "events": COURSE,
             "eventData": {"version": "restv2.1"},
+            "includeDocuments": "true",
             "includeEnvelopeVoidReason": "true",
         }))
         .await;
@@ -178,6 +181,8 @@ async fn both_kinds_of_receiver_get_signed_events() {
         assert_eq!(summary["status"], "voided");
         assert_eq!(summary.get("recipients").is_some(), configured);
         assert_eq!(summary.get("voidedReason").is_some(), !configured);
+        let pdf = summary["envelopeDocuments"][0]["PDFBytes"].as_str();
+        assert_eq!(pdf, (!configured).then_some(&*STANDARD.encode(CONTENT)));
         // What was sent first says how the envelope was then.
         let summary = &parse(&got[0])["data"]["envelopeSummary"];
         assert_eq!(summary["status"], "sent");
@@ -255,11 +260,54 @@ async fn hanging_receivers_leave_room_for_others() {
     e.finish().await;
 }
 
+/// One worker, so the second receiver waits until the first one's time is up.
+#[tokio::test]
+async fn the_number_of_workers_and_the_time_limit_count() {
+    let mut e = env_with(|config| {
+        config.connect.workers = 1;
+        config.connect.timeout_secs = 3;
+    })
+    .await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", silent.local_addr().unwrap());
+    for _ in 0..2 {
+        e.configure(&url).await;
+    }
+    e.send(Value::Null).await;
+    e.work();
+    let next = async || {
+        let wait = Duration::from_secs(20);
+        let accepted = tokio::time::timeout(wait, silent.accept()).await;
+        (
+            accepted.expect("a request").unwrap(),
+            std::time::Instant::now(),
+        )
+    };
+    let (_first, start) = next().await;
+    let (_second, then) = next().await;
+    let waited = then - start;
+    // Well under the default of 30 s.
+    assert!(waited > Duration::from_secs(2), "{waited:?}");
+    e.finish().await;
+}
+
+#[tokio::test]
+async fn the_largest_message_counts() {
+    let mut e = env_with(|config| config.connect.max_payload_bytes = 1).await;
+    let r = Receiver::start(StatusCode::OK).await;
+    e.configure(&r.url("/")).await;
+    e.work();
+    e.send(Value::Null).await;
+    let got = wait_for(&r, 1).await;
+    assert_eq!(parse(&got[0])["data"]["summaryOmitted"], true);
+    e.finish().await;
+}
+
 /// A stream whose job died is started again; what is finished goes after the
 /// retention.
 #[tokio::test]
 async fn repair_and_cleanup_run() {
-    let e = env().await;
+    let e = env_with(|config| config.connect.retention_days = 5).await;
     let r = Receiver::start(StatusCode::OK).await;
     e.configure(&r.url("/")).await;
     e.send(Value::Null).await;

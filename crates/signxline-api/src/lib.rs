@@ -9,8 +9,8 @@
 //! documents, custom fields and audit events (spec §8.2, §8.3, §8.6), and
 //! the account's consumer disclosure (spec §8.7), and its Connect
 //! configurations and HMAC keys (Plan 1.7). It depends on `signxline-core`,
-//! `signxline-store`, `signxline-oauth` and `signxline-connect`, never on
-//! `apps/signxline` or `signxline-pdf`.
+//! `signxline-store`, `signxline-oauth`, `signxline-connect` and
+//! `signxline-convert`, never on `apps/signxline` or `signxline-pdf`.
 
 pub mod account;
 pub mod audit;

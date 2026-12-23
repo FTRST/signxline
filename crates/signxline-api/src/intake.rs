@@ -21,8 +21,10 @@
 //! one twice, or naming one that has `documentBase64` is
 //! `INVALID_REQUEST_PARAMETER`; a listed document with no content is
 //! `NO_DOCUMENT_RECEIVED`, and so is an empty one that is no `pdf`. A `pdf`
-//! that does not start with `%PDF-` is `PDF_VALIDATION_FAILED`; another
-//! format is checked by its conversion, on send. Every step runs outside any transaction.
+//! that does not start with `%PDF-` is `PDF_VALIDATION_FAILED`, and an Office
+//! file or picture that does not start as its format does
+//! `UNABLE_TO_LOAD_DOCUMENT`; the rest shows when it is converted, on send.
+//! Every step runs outside any transaction.
 //!
 //! [`put_all`] writes the blobs; [`discard`] deletes
 //! them again. Clean-up is explicit, never in `Drop`: a request deletes the

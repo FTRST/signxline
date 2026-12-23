@@ -475,7 +475,7 @@ impl Listed {
     }
 }
 
-/// `spec` with its content, which must be there and, for a PDF, start as one.
+/// `spec` with its content, which must be there and start as its format does.
 fn with_content(spec: Spec, bytes: Bytes) -> Result<(Spec, Bytes), ApiError> {
     let document_id = spec.document_id;
     if bytes.is_empty() {

@@ -160,7 +160,7 @@ Added to `api/operations.yaml` and extracted (design §2.2):
   `includeHMAC`, `includeDocuments`, `includeCertificateOfCompletion`,
   `includeEnvelopeVoidReason`, `requiresAcknowledgement` (decides the
   retries, §7.6). `configurationType` must be `custom`. Every other
-  field is accepted and ignored (matrix), except the ones that ask for a
+  field is accepted and ignored (D-0171), except the ones below and those that ask for a
   format this plan doesn't send (`useSoapInterface: true`, `deliveryMode`
   other than `SIM`, `eventData.format` other than `json`), which are
   refused (D-0171). `envelopeEvents`/`recipientEvents` (the aggregate
@@ -175,8 +175,8 @@ Added to `api/operations.yaml` and extracted (design §2.2):
 - **Security settings are refused, not ignored,** when they ask for
   something: `requireMutualTls`, `signMessageWithX509Certificate`,
   `includeOAuth`, `enableOAuthPerConfiguration`, `oAuthConfiguration`,
-  `password`, `includeCertSoapHeader`, and their `eventNotification`
-  counterparts. A caller must not believe a delivery is protected in a way
+  `password`, `includeCertSoapHeader`, `integratorManaged`, and their
+  `eventNotification` counterparts. A caller must not believe a delivery is protected in a way
   it is not. `pausePublish` and `groupIds` are refused for the same reason:
   ignoring them would send what the caller meant to hold back.
 - **`allUsersExcept: true`** turns `userIds` into an exclusion list.
@@ -408,7 +408,7 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   with one dead receiver that has many envelopes waiting. Each job has a
   *lane* (`job.lane`): its account and target, where all `envelope` targets
   of an account are one lane, since senders choose their URLs. A lane gets at
-  most half of `connect.workers`, counted over all processes, and the lanes
+  most half of `connect.workers`, rounded up and counted over all processes, and the lanes
   with the fewest running go first, in random order among equals
   (`Store::claim_jobs_shared`). With dead lanes on every worker a healthy one
   waits a few attempts, however long the backlogs. Within the
@@ -535,8 +535,8 @@ pub trait Converter: Send + Sync {
   keeps refusing every non-PDF with `UNSUPPORTED_FILE_TYPE`, the
   documented fallback (design §7).
 - `Gotenberg` (with a URL): accepts `html`, `htm` (Chromium route) and
-  `docx`, `doc`, `xlsx`, `xls`, `pptx`, `odt`, `rtf`, `txt`, `png`, `jpg`
-  (LibreOffice route; Gotenberg's LibreOffice page lists all of these).
+  `docx`, `doc`, `xlsx`, `xls`, `pptx`, `odt`, `rtf`, `txt`, `png`, `jpg`,
+  `jpeg` (LibreOffice route; Gotenberg's LibreOffice page lists all of these).
   Images go through the sidecar too, so the server never decodes an
   uploaded image (design §13, D-0177).
 
@@ -578,14 +578,13 @@ are accepted only because design §2.3 lists `png` and `jpg`.
 ### 8.3 Where it runs
 
 - Intake (`intake.rs`) and the single-document `PUT` (`documents.rs`) ask
-  the converter whether it accepts the extension, and check the `%PDF-`
-  header only of documents that say they are PDFs. Today both check it on
-  every document.
+  the converter whether it accepts the extension, and check how a document
+  begins by that extension: PDFs, the zipped Office formats and pictures.
 - On send, inline. The budget becomes `api.send_budget_secs` (30) plus 20 s
   per non-PDF document, capped at 120 s (design §6.2); today it is the fixed
   setting. Each non-PDF document is converted,
-  the PDF stored as `blob_id` and the original as `source_blob_id`, then
-  all documents go to the `Preparer`.
+  then all go to the `Preparer`, then the PDF is stored as `blob_id` and the
+  original as `source_blob_id`.
 - Less than 1 KB of HTML can make a PDF of 48 MB, so the PDFs of an envelope,
   converted ones included, keep to `api.envelope_max_bytes` together. Each
   conversion gets what is left as its limit.

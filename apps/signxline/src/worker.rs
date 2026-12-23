@@ -7,7 +7,7 @@
 //!
 //! Webhook messages have a pool of their own ([`connect_handlers`]): a few
 //! receivers that hang must not keep the other jobs waiting. Nor each other:
-//! one receiver gets at most half of its workers.
+//! one receiver gets at most half of its workers, rounded up.
 
 use std::collections::HashMap;
 use std::sync::Arc;

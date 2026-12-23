@@ -28,6 +28,32 @@ const DOCUMENTS: [(&str, &str, &[u8]); 3] = [
     ),
 ];
 
+/// The server gives its converter the limits of `convert`.
+#[tokio::test]
+async fn the_time_limit_of_the_configuration_counts() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
+    let e = rest(|config| {
+        config.convert.gotenberg_url = Some(url);
+        config.convert.timeout_secs = 1;
+    })
+    .await;
+    let body = json!({
+        "status": "sent",
+        "documents": [{
+            "documentId": "1", "name": "a.txt", "documentBase64": STANDARD.encode("text"),
+        }],
+        "recipients": {"signers": [{
+            "recipientId": "1", "name": "Ann", "email": "ann@example.test",
+        }]},
+    });
+    let start = std::time::Instant::now();
+    let (_, answer) = e.send(Method::POST, "/envelopes", body).await;
+    assert_eq!(answer["errorCode"], "UNABLE_TO_LOAD_DOCUMENT");
+    // The default is 30 s.
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+}
+
 #[tokio::test]
 async fn html_word_and_excel_are_sent_as_pdfs() {
     let Ok(url) = std::env::var("SIGNXLINE_TEST_GOTENBERG_URL") else {
