@@ -1,0 +1,78 @@
+//! Conversion of documents to PDF (Plan 1.7 spec §8). signxline converts
+//! nothing itself: [`Gotenberg`] has a sidecar do it, a process of its own,
+//! and without one [`NoConverter`] accepts nothing.
+//!
+//! **The sidecar must run without outbound network.** A document can link to
+//! addresses, and the sidecar would fetch them. signxline cannot see or
+//! enforce that; whoever runs the sidecar must.
+
+mod config;
+mod form;
+mod gotenberg;
+
+use std::fmt;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+
+pub use config::{ConvertConfig, UrlError};
+pub use gotenberg::Gotenberg;
+
+/// A document to convert. `Debug` shows its content's length only.
+#[derive(Clone)]
+pub struct ConvertInput {
+    /// Lower case, without the dot.
+    pub file_extension: String,
+    pub bytes: Bytes,
+}
+
+impl fmt::Debug for ConvertInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConvertInput")
+            .field("file_extension", &self.file_extension)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Why there is no PDF. It holds nothing of the document or the sidecar's
+/// address.
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertError {
+    #[error("the format is not one the converter accepts")]
+    Unsupported,
+    #[error("the converter did not answer in time")]
+    TimedOut,
+    #[error("the converter could not be reached")]
+    Unreachable,
+    #[error("the converter answered {0}")]
+    Status(u16),
+    #[error("the converter's answer is not a PDF")]
+    NotPdf,
+    #[error("the PDF is larger than convert.max_output_bytes")]
+    TooLarge,
+}
+
+/// Turns documents into PDFs.
+#[async_trait]
+pub trait Converter: Send + Sync {
+    /// Whether it takes documents of this extension (lower case, without the
+    /// dot). Never for `pdf`, which needs no conversion.
+    fn accepts(&self, file_extension: &str) -> bool;
+    async fn convert(&self, input: &ConvertInput) -> Result<Bytes, ConvertError>;
+}
+
+/// The converter when no sidecar is configured.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoConverter;
+
+#[async_trait]
+impl Converter for NoConverter {
+    fn accepts(&self, _: &str) -> bool {
+        false
+    }
+
+    async fn convert(&self, _: &ConvertInput) -> Result<Bytes, ConvertError> {
+        Err(ConvertError::Unsupported)
+    }
+}

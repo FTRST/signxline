@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-api", "apps/signxline"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-api", "apps/signxline"]
 exclude = ["spikes", "crates/signxline-pdf/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -18,6 +18,7 @@ signxline-store = { path = "crates/signxline-store" }
 signxline-oauth = { path = "crates/signxline-oauth" }
 signxline-apitool = { path = "crates/signxline-apitool" }
 signxline-connect = { path = "crates/signxline-connect" }
+signxline-convert = { path = "crates/signxline-convert" }
 signxline-api = { path = "crates/signxline-api" }
 
 tokio = { version = "1.54", features = ["full"] }
@@ -50,6 +51,7 @@ tracing-subscriber = { version = "0.3", features = ["json"] }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 async-trait = "0.1"
+bytes = "1"
 thiserror = "2"
 url = "2.5"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
