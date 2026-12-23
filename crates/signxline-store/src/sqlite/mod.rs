@@ -233,7 +233,8 @@ impl Store for SqliteStore {
         .execute(&mut *tx)
         .await?;
         // `place`: how many of its lane run or come before it, and itself. A
-        // job without a lane has 0.
+        // job without a lane has 0. Lanes with the same place go in random
+        // order: by age, the ones with a long backlog would always win.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH busy AS (
                 SELECT lane, COUNT(*) AS n FROM job
@@ -255,7 +256,7 @@ impl Store for SqliteStore {
                 attempts = attempts + 1
              WHERE id IN (
                 SELECT id FROM placed WHERE place <= ?6
-                ORDER BY place, run_at, id
+                ORDER BY place, CASE WHEN place > 0 THEN random() END, run_at, id
                 LIMIT ?5)
              RETURNING {JOB_COLUMNS}"
         )))

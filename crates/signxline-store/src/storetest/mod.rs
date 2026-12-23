@@ -145,6 +145,7 @@ const CASES: &[(&str, Case)] = cases![
     ended_connect_jobs_deleted,
     concurrent_config_updates_keep_both,
     lanes_share_the_workers,
+    a_backlog_does_not_go_first,
     converted_document_keeps_its_source,
 ];
 
@@ -617,10 +618,11 @@ async fn lanes_share_the_workers(store: Arc<dyn Store>) {
             (names, jobs)
         }
     };
-    assert_eq!(claim(4, 2, LEASE).await.0, ["a1", "-1", "-2", "-3"]);
-    // `a` has one running, so `b` goes first; then each has its two.
-    let (names, b1) = claim(1, 2, LEASE).await;
-    assert_eq!(names, ["b1"]);
+    assert_eq!(claim(3, 2, LEASE).await.0, ["-1", "-2", "-3"]);
+    // Each lane its first before any its second, in either order.
+    let (names, first) = claim(2, 2, LEASE).await;
+    assert_eq!(names, ["a1", "b1"]);
+    let b1 = &first[1..];
     assert_eq!(claim(9, 2, SHORT).await.0, ["a2", "b2"]);
     assert!(claim(9, 2, LEASE).await.0.is_empty());
     // One that ended, or whose lease did, makes room.
@@ -630,6 +632,44 @@ async fn lanes_share_the_workers(store: Arc<dyn Store>) {
     tokio::time::sleep(SHORT * 3).await;
     assert_eq!(claim(9, 2, LEASE).await.0, ["a2", "b2"]);
     assert_eq!(claim(9, u32::MAX, LEASE).await.0, ["a3", "a4"]);
+}
+
+/// As many dead lanes as workers, each with a backlog older than the job of a
+/// healthy one: that job goes soon, not after the backlogs.
+async fn a_backlog_does_not_go_first(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut tx = store.begin().await.unwrap();
+    for n in 0..200 {
+        let new = NewJob {
+            run_at: Some(start + time::Duration::seconds(n)),
+            lane: Some(format!("dead {}", n % 8)),
+            ..job("k")
+        };
+        tx.enqueue_job(new).await.unwrap();
+    }
+    let new = NewJob {
+        lane: Some("healthy".to_owned()),
+        run_at: Some(start + time::Duration::minutes(30)),
+        ..job("k")
+    };
+    let healthy = tx.enqueue_job(new).await.unwrap();
+    tx.commit().await.unwrap();
+    let claim = |max| store.claim_jobs_shared("w", &["k"], max, 4, LEASE);
+    let mut running = std::collections::VecDeque::from(claim(8).await.unwrap());
+    let mut ended = 0;
+    while running.iter().all(|j| j.id != healthy) {
+        let done = running.pop_front().unwrap();
+        store
+            .complete_job(done.id, &lease(done.clone()))
+            .await
+            .unwrap();
+        ended += 1;
+        running.extend(claim(1).await.unwrap());
+    }
+    // Each time it has one chance in nine or better: this fails once in
+    // twenty million runs.
+    assert!(ended < 143, "{ended} of the backlog went first");
 }
 
 async fn expired_lease_reclaimed(store: Arc<dyn Store>) {

@@ -116,6 +116,8 @@ fn a_summary_is_cut_to_its_receivers_settings() {
     };
     assert_eq!(parts(settings(&[])), [""; 0]);
     assert_eq!(parts(settings(&["recipients"])), ["recipients"]);
+    // In any case, as the other words of a configuration.
+    assert_eq!(parts(settings(&[" Recipients"])), ["recipients"]);
     assert_eq!(parts(settings(&["tabs"])), ["recipients"]);
     assert_eq!(parts(settings(&["custom_fields"])), ["customFields"]);
     assert_eq!(parts(settings(&["documents"])), ["envelopeDocuments"]);
@@ -159,6 +161,34 @@ fn documents_go_along_unless_too_large() {
     let m = message(ConnectEvent::EnvelopeSent, &settings, Some(&snapshot));
     let text = String::from_utf8(m.body(Some(&documents), MAX).unwrap()).unwrap();
     assert!(!text.contains("b25l") && !text.contains("documentsOmitted"));
+}
+
+/// The settings are those of the attempt, the snapshot of the event. What
+/// was asked for in between isn't there, and the body says so.
+#[test]
+fn what_was_asked_for_later_is_flagged() {
+    let flags = |parts: &[&str], snapshot: Option<&Value>| {
+        let settings = settings(parts);
+        let m = message(ConnectEvent::EnvelopeSent, &settings, snapshot);
+        let documents = BTreeMap::from([(1, b"one".to_vec())]);
+        let data = &parse(m.body(Some(&documents), MAX).unwrap())["data"];
+        let has = |name| data.get(name).is_some();
+        (
+            has("envelopeSummary"),
+            has("documentsOmitted"),
+            has("summaryOmitted"),
+        )
+    };
+    let mut without = snapshot();
+    without.as_object_mut().unwrap().remove("envelopeDocuments");
+    assert_eq!(
+        flags(&["Documents"], Some(&snapshot())),
+        (true, false, false)
+    );
+    assert_eq!(flags(&["documents"], Some(&without)), (true, true, false));
+    assert_eq!(flags(&["documents"], None), (false, true, true));
+    assert_eq!(flags(&["recipients"], None), (false, false, true));
+    assert_eq!(flags(&[], None), (false, false, false));
 }
 
 /// The rest of a summary can be too large as well: a long message to the

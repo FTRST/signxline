@@ -145,7 +145,9 @@ key for the JWT grant.
   (`max_payload_bytes`, 25 MiB), how many are sent at once (`workers`, 8, of which
   one receiver gets at most half) and
   how long finished ones are kept (`retention_days`, 30). The metric
-  `signxline_connect_deliveries_total` counts them by `result`.
+  `signxline_connect_deliveries_total` counts them by `result`. With several
+  hosts keep their clocks in step: the leases of jobs depend on it, and a
+  clock that runs ahead makes messages go out twice.
 - **Conversion.** `convert.gotenberg_url` names a
   [Gotenberg](https://gotenberg.dev) server that turns other files into PDFs;
   without it only PDFs are accepted. **Run it on a network without a way out:**

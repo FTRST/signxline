@@ -91,7 +91,9 @@ pub trait Store: Send + Sync {
     /// [`claim_jobs`](Self::claim_jobs) that keeps one lane
     /// ([`NewJob::lane`]) from holding up the others: a lane gets no job
     /// while `per_lane` of its jobs are running, whoever runs them, and the
-    /// lanes with the fewest go first. Workers that claim at the same moment
+    /// lanes with the fewest go first, in random order among equals, so that
+    /// a lane's wait does not grow with the others' backlogs. Workers that
+    /// claim at the same moment
     /// can go over `per_lane` between them.
     async fn claim_jobs_shared(
         &self,

@@ -234,7 +234,8 @@ impl Store for PgStore {
         .await?;
         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
         // `place`: how many of its lane run or come before it, and itself. A
-        // job without a lane has 0.
+        // job without a lane has 0. Lanes with the same place go in random
+        // order: by age, the ones with a long backlog would always win.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "WITH busy AS (
                 SELECT lane, COUNT(*) AS n FROM job
@@ -259,7 +260,7 @@ impl Store for PgStore {
                 WHERE placed.place <= $6
                   AND ((j.status = 'queued' AND j.run_at <= $4)
                     OR (j.status = 'running' AND j.locked_until < $4))
-                ORDER BY placed.place, placed.run_at, placed.id
+                ORDER BY placed.place, CASE WHEN placed.place > 0 THEN random() END, placed.run_at, placed.id
                 LIMIT $5
                 FOR UPDATE OF j SKIP LOCKED))
              RETURNING {JOB_COLUMNS}"

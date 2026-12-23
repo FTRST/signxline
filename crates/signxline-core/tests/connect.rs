@@ -103,9 +103,9 @@ fn connect_effects_of_each_action() {
             after(vec![signer(3, 2), signer(2, 1), signer(1, 1)], &[]),
             Send,
             vec![
-                (EnvelopeSent, None),
                 (RecipientSent, Some(1)),
                 (RecipientSent, Some(2)),
+                (EnvelopeSent, None),
             ],
         ),
         (
@@ -150,6 +150,17 @@ fn connect_effects_of_each_action() {
                 (RecipientCompleted, Some(1)),
                 (EnvelopeDelivered, None),
                 (EnvelopeCompleted, None),
+            ],
+        ),
+        (
+            "certified delivery that activates the next order",
+            after(vec![certified(1, 1), signer(2, 2)], &[Send]),
+            delivered(1),
+            vec![
+                (RecipientDelivered, Some(1)),
+                (RecipientCompleted, Some(1)),
+                (RecipientSent, Some(2)),
+                (EnvelopeDelivered, None),
             ],
         ),
         (
@@ -285,6 +296,7 @@ fn a_subscription_wants_the_events_it_lists() {
         .collect();
     assert_eq!(wanted, [EnvelopeSent, RecipientSent]);
     assert!(!listed(&[]).wants(EnvelopeSent));
+    assert!(listed(&[" Envelope-SENT"]).wants(EnvelopeSent));
 }
 
 #[test]

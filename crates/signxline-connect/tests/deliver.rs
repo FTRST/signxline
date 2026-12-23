@@ -4,6 +4,7 @@
 mod receiver;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -15,11 +16,11 @@ use signxline_core::connect::{ConnectEvent, UserFilter};
 use signxline_core::envelope::{
     Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientKind, RecipientState, apply,
 };
-use signxline_core::{AccountId, EnvelopeId, KeyRing, MasterKey, SecretPurpose, UserId};
+use signxline_core::{AccountId, EnvelopeId, JobId, KeyRing, MasterKey, SecretPurpose, UserId};
 use signxline_store::{
     Account, BlobConfig, Blobs, CONNECT_DELIVER_KIND, ConnectConfigRow, ConnectTarget, DeliveryRow,
-    DeliveryStatus, DocumentRow, EnvelopeRow, HmacKeyRow, NewDelivery, Store, User, UserStatus,
-    Viewer, store_from_url,
+    DeliveryStatus, DocumentRow, Driver, EnvelopeRow, HmacKeyRow, InstanceInfo, Job, Migration,
+    NewDelivery, SchemaState, Store, StoreError, Tx, User, UserStatus, Viewer, store_from_url,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -527,6 +528,141 @@ async fn messages_are_signed_with_every_key() {
         let expected = signature(key.as_bytes(), &got[2].body);
         assert_eq!(header(2, name), Some(expected.as_str()));
     }
+}
+
+/// A store whose `n`th `begin` from now fails, once.
+struct Failing {
+    inner: Arc<dyn Store>,
+    fails_in: AtomicUsize,
+}
+
+macro_rules! failing {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait::async_trait]
+        impl Store for Failing {
+            fn driver(&self) -> Driver {
+                self.inner.driver()
+            }
+
+            fn migrations(&self) -> &'static [Migration] {
+                self.inner.migrations()
+            }
+
+            async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+                if self.fails_in.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    return Err(StoreError::Db("no connection".to_owned()));
+                }
+                self.inner.begin().await
+            }
+
+            $(async fn $name(&self, $($arg: $ty),*) -> $ret {
+                self.inner.$name($($arg),*).await
+            })*
+        }
+    };
+}
+
+failing! {
+    check_schema(migrations: &[Migration]) -> Result<SchemaState, StoreError>;
+    migrate_with(migrations: &[Migration]) -> Result<u32, StoreError>;
+    ping() -> Result<(), StoreError>;
+    instance() -> Result<Option<InstanceInfo>, StoreError>;
+    init_instance(id: &str) -> Result<(), StoreError>;
+    claim_jobs_shared(w: &str, kinds: &[&str], max: u32, per_lane: u32, lease: Duration) -> Result<Vec<Job>, StoreError>;
+    heartbeat(id: JobId, token: &str, lease: Duration) -> Result<(), StoreError>;
+    complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
+    fail_job(id: JobId, token: &str, error: &str, permanent: bool) -> Result<(), StoreError>;
+    get_job(id: JobId) -> Result<Option<Job>, StoreError>;
+}
+
+/// Wherever the store fails once, a receiver that gets a single attempt gets
+/// it, once, and it counts as what it was.
+#[tokio::test]
+async fn a_store_error_costs_no_attempt() {
+    for fails_in in 1..=4 {
+        let e = env().await;
+        let r = Receiver::start(StatusCode::OK).await;
+        let once = Settings {
+            requires_acknowledgement: false,
+            include_hmac: true,
+            ..settings(&r.url("/"))
+        };
+        e.add_key("one", &e.keys).await;
+        let target = e.configure(&once).await;
+        let id = e.one(target).await;
+        let store = Failing {
+            inner: e.store.clone(),
+            fails_in: AtomicUsize::new(fails_in),
+        };
+        let account = e.account.id.to_string();
+        let payload = json!({ "accountId": account, "deliveryId": id.to_string() });
+        for _ in 0..2 {
+            let deliverer = &e.deliverer;
+            let _ = deliverer.deliver(&store, &e.blobs, &e.keys, &payload).await;
+        }
+        let d = e.get(id).await;
+        assert_eq!(
+            (d.status, d.attempts),
+            (DeliveryStatus::Delivered, 1),
+            "{fails_in}"
+        );
+        assert_eq!(r.requests().len(), 1, "{fails_in}");
+    }
+}
+
+/// A row that can't be read is tried again, but does not block its stream for
+/// ever.
+#[tokio::test]
+async fn a_damaged_row_is_given_up_after_a_while() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let with_summary = Settings {
+        include_data: vec!["recipients".to_owned()],
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&with_summary).await;
+    let mut ids = Vec::new();
+    for days in [0, 4] {
+        let envelope = e.envelope().await;
+        let event = (ConnectEvent::EnvelopeSent, None);
+        let then = at() - time::Duration::days(days);
+        let empty = json!({});
+        let id = e
+            .append_at(envelope, target, event, Some(&empty), then)
+            .await;
+        ids.push(id);
+    }
+    let url = format!("sqlite://{}", e.dir.path().join("db").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let damage = sqlx::query("UPDATE connect_snapshot SET summary = '{'");
+    damage.execute(&pool).await.unwrap();
+    assert!(matches!(e.run(ids[0]).await, Err(DeliverError::Retry(_))));
+    let d = e.get(ids[0]).await;
+    assert_eq!((d.status, d.attempts), (DeliveryStatus::Pending, 0));
+    assert_eq!(e.run(ids[1]).await, Ok(Some(DeliveryStatus::Failed)));
+    assert_eq!(r.connections(), 0);
+}
+
+/// Acknowledgement turned off after a failure: no further attempt, and the
+/// failure stays on record.
+#[tokio::test]
+async fn giving_up_keeps_the_last_failure() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::BAD_GATEWAY).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let id = e.one(target).await;
+    assert!(e.run(id).await.is_err());
+    let once = Settings {
+        requires_acknowledgement: false,
+        ..settings(&r.url("/"))
+    };
+    let once = serde_json::to_value(once).unwrap();
+    e.update(target, |row| row.settings = once).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Failed)));
+    let d = e.get(id).await;
+    assert_eq!(d.last_status, Some(502));
+    assert_eq!(d.last_error.as_deref(), Some("answered 502"));
+    assert_eq!(r.requests().len(), 1);
 }
 
 /// Never unsigned where a signature was asked for, and not for ever: what

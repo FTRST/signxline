@@ -302,10 +302,15 @@ Cases the table above does not show, each with a core test:
 - A carbon copy never reached before the envelope completes gets
   `recipient-sent`, then `recipient-completed`.
 
-**Order within one transition:** what the acting recipient did, then the
-envelope's `sent` or `delivered`, then `recipient-sent` by routing order and
-recipient ID, then carbon copies' completion, then `envelope-completed`,
-`-declined` or `-voided` last.
+**Order within one transition:** recipients first, as the public page "Webhook
+event triggers" has it ("Timing of envelope and recipient events"): what the
+acting recipient did, then `recipient-sent` by routing order and recipient ID,
+then carbon copies' completion. Then the envelope's own event or events:
+`sent`, `delivered`, `completed`, `declined` or `voided`.
+
+A request that adds, changes or removes several recipients makes one
+transition for each, and a later one can undo what an earlier one did. Its
+events are those between the state before the first and after the last.
 
 Effects are consumed in **two** places today: `write.rs` for existing
 envelopes, and the create in `envelopes.rs`, which is the usual way to send.
@@ -404,7 +409,9 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   *lane* (`job.lane`): its account and target, where all `envelope` targets
   of an account are one lane, since senders choose their URLs. A lane gets at
   most half of `connect.workers`, counted over all processes, and the lanes
-  with the fewest running go first (`Store::claim_jobs_shared`). Within the
+  with the fewest running go first, in random order among equals
+  (`Store::claim_jobs_shared`). With dead lanes on every worker a healthy one
+  waits a few attempts, however long the backlogs. Within the
   `envelope` lane a dead receiver can still delay the others of its account.
 - **Its own worker pool.** `serve` runs four workers for every job kind, and
   four receivers that hang would stop all other jobs for 30 s at a time.
@@ -447,6 +454,9 @@ documented guarantees (retried, nothing lost, order kept) with design
   whose lease runs out on its last attempt is failed by the store without
   its handler running, which would leave the delivery pending and block its
   stream for ever. The job's `max_attempts` is 168, like the purge's.
+- The attempt is counted and the message's parts are read in one
+  transaction, so an error of the store costs no attempt. Past three days
+  the message is given up instead.
 - That alone isn't enough: a run that dies is claimed again when its lease
   ends, with no backoff, so 168 crashes take under three hours. Two rules
   close the gap. An attempt is counted *before* its `POST`, so a message that

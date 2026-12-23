@@ -997,7 +997,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   if its change does. The events are `envelope-sent`, `-delivered`,
   `-completed`, `-declined`, `-voided`, and `recipient-sent`, `-delivered`,
   `-completed`, `-declined`, `-authenticationfailed`. Other names are accepted
-  in a list and never fire. Until Plans 1.5 and 1.6 only `envelope-sent`,
+  in a list and never fire. Upper and lower case don't matter. Of one change,
+  recipients' events come before the envelope's, as the public page "Webhook
+  event triggers" says of `recipient-sent` and `envelope-sent`. Until Plans 1.5 and 1.6 only `envelope-sent`,
   `recipient-sent` and `envelope-voided` can be reached over HTTP.
 - **Rationale:** One place decides, and later plans need no webhook code.
 
@@ -1027,7 +1029,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `INVALID_REQUEST_PARAMETER`. A `connectId` is never used again.
   - Events waiting for a configuration that is deleted or turned off are
     dropped.
-  - A name may have 500 bytes, a URL 2048 and an entry of `events` or
+  - A name may have 500 bytes, a URL 4096 and an entry of `events` or
     `includeData` 100. More is `INVALID_REQUEST_PARAMETER`; the public pages
     give no limits.
 - **Rationale:** Nobody should believe that a webhook is protected or paused
@@ -1088,7 +1090,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Decision:** Over `connect.max_payload_bytes` (25 MiB) the documents' bytes
   are left out and `data.documentsOmitted` is true. If the message is still
   too large, `envelopeSummary` is left out as well and
-  `data.summaryOmitted` is true.
+  `data.summaryOmitted` is true. A message describes its event, so the same
+  flags mark what its receiver began to ask for only later.
 - **Rationale:** The receiver still learns of the event and can fetch the
   documents.
 
@@ -1109,7 +1112,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   At most half of `connect.workers` work for one receiver at once, where the
   envelopes' own webhooks of an account count as one receiver, and free
   workers go first to the receiver with the fewest at work.
-- **Rationale:** One dead receiver delays only its own envelope's events.
+- **Rationale:** One dead receiver delays only its own envelope's events, and
+  several together delay the others by a few attempts at most.
 
 ## D-0177: Conversion to PDF
 

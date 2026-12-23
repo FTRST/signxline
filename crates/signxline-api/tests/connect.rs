@@ -390,7 +390,7 @@ async fn long_texts_are_refused() {
     let data = |len| json!({"version": "restv2.1", "includeData": ["x".repeat(len)]});
     for (field, longest, longer) in [
         ("name", json!("x".repeat(500)), json!("x".repeat(501))),
-        ("urlToPublishTo", json!(url(2048)), json!(url(2049))),
+        ("urlToPublishTo", json!(url(4096)), json!(url(4097))),
         ("events", json!(["x".repeat(100)]), json!(["x".repeat(101)])),
         ("eventData", data(100), data(101)),
     ] {
@@ -646,9 +646,9 @@ async fn put_envelope(e: &Env, token: &str, id: EnvelopeId, body: Value) {
 }
 
 const SENT_TO_TWO: [Got; 3] = [
-    ("envelope-sent", None),
     ("recipient-sent", Some(1)),
     ("recipient-sent", Some(2)),
+    ("envelope-sent", None),
 ];
 
 #[tokio::test]
@@ -671,7 +671,7 @@ async fn a_send_queues_its_events_in_order() {
             .all(|d| d.envelope_id == id && d.snapshot_id.is_none())
     );
     assert_eq!(events_of(&sent, config), SENT_TO_TWO);
-    assert_eq!(events_of(&sent, ConnectTarget::Envelope), SENT_TO_TWO[1..]);
+    assert_eq!(events_of(&sent, ConnectTarget::Envelope), SENT_TO_TWO[..2]);
 
     // A draft says nothing until it is sent, and then to its own receiver too.
     body["status"] = json!("created");
@@ -680,7 +680,7 @@ async fn a_send_queues_its_events_in_order() {
     put_envelope(&e, &token, id, json!({"status": "sent"})).await;
     let sent = drain(&e).await;
     assert_eq!(events_of(&sent, config), SENT_TO_TWO);
-    assert_eq!(events_of(&sent, ConnectTarget::Envelope), SENT_TO_TWO[1..]);
+    assert_eq!(events_of(&sent, ConnectTarget::Envelope), SENT_TO_TWO[..2]);
 
     // A signer added after the send, then the void.
     let added = json!({"signers": [person(3, 1)]});
@@ -712,6 +712,84 @@ async fn a_send_queues_its_events_in_order() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     let sent = drain(&e).await;
     assert_eq!(events_of(&sent, config), [("envelope-voided", None)]);
+}
+
+/// The items of a request are made one after the other, and a later one can
+/// undo what an earlier one did. Receivers hear of the outcome only.
+#[tokio::test]
+async fn a_request_with_many_recipients_tells_of_its_outcome() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    configure(&e, json!({})).await;
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let put = ("Recipients_PutRecipients", Method::PUT);
+    let delete = ("Recipients_DeleteRecipients", Method::DELETE);
+    // Recipients as (ID, routing order).
+    type People<'a> = &'a [(u32, u32)];
+    let cases: [(&str, People, _, People, &[u32]); 5] = [
+        (
+            "the first two go",
+            &[(1, 1), (2, 2), (3, 3)],
+            delete,
+            &[(1, 1), (2, 2)],
+            &[3],
+        ),
+        (
+            "the order is reversed",
+            &[(1, 1), (2, 2), (3, 3)],
+            put.clone(),
+            &[(1, 3), (2, 2), (3, 1)],
+            &[3],
+        ),
+        (
+            "all move back",
+            &[(1, 1), (2, 2)],
+            put,
+            &[(1, 3), (2, 4)],
+            &[],
+        ),
+        (
+            "two before the current one",
+            &[(1, 5)],
+            post.clone(),
+            &[(2, 3), (3, 2)],
+            &[3],
+        ),
+        (
+            "two beside the current one",
+            &[(1, 1)],
+            post,
+            &[(3, 1), (2, 1)],
+            &[2, 3],
+        ),
+    ];
+    let signers = |people: People| -> Vec<Value> {
+        people
+            .iter()
+            .map(|(id, order)| person(*id, *order))
+            .collect()
+    };
+    for (name, before, op, change, activated) in cases {
+        let mut body = definition("sent", &[]);
+        body["recipients"]["signers"] = json!(signers(before));
+        let id = e.create_envelope(&token, &body).await;
+        drain(&e).await;
+        let change = json!({ "signers": signers(change) });
+        let (status, answer) = e
+            .on_envelope(op, id, "/recipients", &token, Some(&change))
+            .await;
+        assert!(status.is_success(), "{name}: {answer}");
+        let sent = drain(&e).await;
+        let expected: Vec<Got> = activated
+            .iter()
+            .map(|id| ("recipient-sent", Some(*id)))
+            .collect();
+        assert_eq!(
+            events_of(&sent, ConnectTarget::Config(1)),
+            expected,
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

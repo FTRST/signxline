@@ -55,25 +55,32 @@ impl Message<'_> {
     /// for them. When it would be larger than `max` bytes, or `documents` is
     /// `None`, their bytes are left out and `data.documentsOmitted` says so.
     /// If it is still larger, the summary goes too, and
-    /// `data.summaryOmitted` says so (D-0175).
+    /// `data.summaryOmitted` says so (D-0175). The flags are set too when a
+    /// receiver began to ask for either after the event, whose snapshot then
+    /// lacks it.
     pub fn body(
         &self,
         documents: Option<&BTreeMap<u32, Vec<u8>>>,
         max: u64,
     ) -> Result<Vec<u8>, PayloadError> {
         let summary = self.snapshot.filter(|_| self.settings.wants_summary());
-        let wanted = summary.is_some() && self.settings.wants_documents();
+        let wanted = self.settings.wants_documents();
+        let listed = summary.is_some_and(|s| s.get("envelopeDocuments").is_some());
         let fits = |body: &Vec<u8>| body.len() as u64 <= max;
-        if wanted && documents.is_some() {
+        if wanted && listed && documents.is_some() {
             let body = self.build(summary, documents, &[])?;
             if fits(&body) {
                 return Ok(body);
             }
         }
         let omitted: &[&str] = if wanted { &["documentsOmitted"] } else { &[] };
-        let body = self.build(summary, None, omitted)?;
-        if summary.is_none() || fits(&body) {
-            return Ok(body);
+        if summary.is_some() {
+            let body = self.build(summary, None, omitted)?;
+            if fits(&body) {
+                return Ok(body);
+            }
+        } else if !self.settings.wants_summary() {
+            return self.build(None, None, omitted);
         }
         let omitted = [omitted, &["summaryOmitted"]].concat();
         self.build(None, None, &omitted)

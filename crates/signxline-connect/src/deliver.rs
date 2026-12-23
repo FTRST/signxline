@@ -86,8 +86,11 @@ enum Begun {
     Drop(DeliveryRow),
     /// It has no attempts left: the last ended without a result.
     Spent(DeliveryRow),
-    /// An attempt was counted. Settings that do not parse fail it.
-    Attempt(DeliveryRow, Option<Settings>),
+    /// An attempt was counted: its settings and what the message is made of,
+    /// or why that can't be read, which fails the attempt.
+    Attempt(DeliveryRow, Option<Settings>, Result<Box<Parts>, String>),
+    /// The store can't read it, and it is too old to go on trying.
+    Unreadable(DeliveryRow, StoreError),
 }
 
 /// Why a message could not be put together.
@@ -103,8 +106,14 @@ impl From<StoreError> for Unmade {
     }
 }
 
-fn unreadable(what: &str) -> Unmade {
-    Unmade::Failed(format!("{what} cannot be read"))
+impl From<String> for Unmade {
+    fn from(error: String) -> Self {
+        Unmade::Failed(error)
+    }
+}
+
+fn unreadable(what: &str) -> String {
+    format!("{what} cannot be read")
 }
 
 impl Deliverer {
@@ -126,29 +135,33 @@ impl Deliverer {
         payload: &Value,
     ) -> Result<Option<DeliveryStatus>, DeliverError> {
         let payload = Payload::deserialize(payload).map_err(|_| DeliverError::BadPayload)?;
-        let (delivery, settings) = match begin(store, &payload).await? {
+        let (delivery, settings, parts) = match self.begin(store, keys, &payload).await? {
             Begun::Nothing => return Ok(None),
             Begun::Drop(delivery) => {
                 return end(store, &delivery, DeliveryStatus::Dropped, None, None).await;
             }
             Begun::Spent(delivery) => {
-                let error = "the last attempt did not finish";
-                return self.give_up(store, &delivery, None, error).await;
+                // What an earlier attempt noted says more, if one did.
+                let unknown = "the outcome of the last attempt is unknown";
+                let error = delivery.last_error.as_deref().unwrap_or(unknown);
+                let status = delivery.last_status;
+                return self.give_up(store, &delivery, status, error).await;
             }
-            Begun::Attempt(delivery, settings) => (delivery, settings),
+            Begun::Unreadable(delivery, e) => {
+                let error = format!("store: {e}");
+                return self.give_up(store, &delivery, None, &error).await;
+            }
+            Begun::Attempt(delivery, settings, parts) => (delivery, settings, parts),
         };
-        let attempt = match &settings {
-            Some(settings) => self.attempt(store, blobs, keys, &delivery, settings).await,
-            None => Err(unreadable("the stored settings")),
+        let attempt = match (&settings, parts) {
+            (Some(settings), Ok(parts)) => self.attempt(blobs, &delivery, settings, &parts).await,
+            (_, Err(error)) => Err(error),
+            (None, Ok(_)) => Err(unreadable("the stored settings")),
         };
-        let attempt = match attempt {
-            Ok(attempt) => attempt,
-            Err(Unmade::Store(e)) => return Err(e.into()),
-            Err(Unmade::Failed(error)) => Attempt::Failed {
-                status: None,
-                error,
-            },
-        };
+        let attempt = attempt.unwrap_or_else(|error| Attempt::Failed {
+            status: None,
+            error,
+        });
         match attempt {
             Attempt::Delivered(status) => {
                 end(
@@ -162,8 +175,7 @@ impl Deliverer {
             }
             Attempt::Refused => self.give_up(store, &delivery, None, NOT_ALLOWED).await,
             Attempt::Failed { status, error }
-                if delivery.attempts >= max_attempts(settings.as_ref())
-                    || OffsetDateTime::now_utc() - delivery.occurred_at > MAX_AGE =>
+                if delivery.attempts >= max_attempts(settings.as_ref()) || is_old(&delivery) =>
             {
                 self.give_up(store, &delivery, status, &error).await
             }
@@ -180,17 +192,68 @@ impl Deliverer {
     /// Puts the message together and posts it.
     async fn attempt(
         &self,
-        store: &dyn Store,
         blobs: &Blobs,
-        keys: &KeyRing,
         delivery: &DeliveryRow,
         settings: &Settings,
-    ) -> Result<Attempt, Unmade> {
-        let mut tx = store.begin().await?;
-        let parts = self.parts(&mut *tx, keys, delivery, settings).await?;
-        tx.rollback().await?;
-        let body = self.body(blobs, delivery, settings, &parts).await?;
+        parts: &Parts,
+    ) -> Result<Attempt, String> {
+        let body = self.body(blobs, delivery, settings, parts).await?;
         Ok(self.client.post(&settings.url, body, &parts.secrets).await)
+    }
+
+    /// Reads what to do, and counts the attempt if there is to be one. Both in
+    /// one transaction: if the store fails, no attempt was made and none is
+    /// counted, which is what a receiver that gets only one depends on.
+    async fn begin(
+        &self,
+        store: &dyn Store,
+        keys: &KeyRing,
+        payload: &Payload,
+    ) -> Result<Begun, StoreError> {
+        let account_id = payload.account_id;
+        let mut tx = store.begin().await?;
+        let Some(mut delivery) = tx.get_delivery(account_id, payload.delivery_id).await? else {
+            return Ok(Begun::Nothing);
+        };
+        if delivery.status != DeliveryStatus::Pending {
+            return Ok(Begun::Nothing);
+        }
+        let settings = match delivery.target {
+            ConnectTarget::Config(id) => {
+                let config = tx.get_connect_config(account_id, id).await?;
+                config.filter(|c| c.enabled).map(|c| c.settings)
+            }
+            ConnectTarget::Envelope => {
+                tx.get_event_notification(account_id, delivery.envelope_id)
+                    .await?
+            }
+        };
+        let Some(settings) = settings else {
+            return Ok(Begun::Drop(delivery));
+        };
+        let settings = Settings::deserialize(&settings).ok();
+        if delivery.attempts >= max_attempts(settings.as_ref()) {
+            return Ok(Begun::Spent(delivery));
+        }
+        let Some(attempts) = tx.start_attempt(account_id, delivery.id).await? else {
+            return Ok(Begun::Nothing);
+        };
+        let parts = match &settings {
+            Some(settings) => self.parts(&mut *tx, keys, &delivery, settings).await,
+            None => Err(Unmade::Failed(unreadable("the stored settings"))),
+        };
+        let parts = match parts {
+            Ok(parts) => Ok(Box::new(parts)),
+            Err(Unmade::Failed(error)) => Err(error),
+            // Not for ever, or a row that can't be read would block its stream.
+            Err(Unmade::Store(e)) if is_old(&delivery) => {
+                return Ok(Begun::Unreadable(delivery, e));
+            }
+            Err(Unmade::Store(e)) => return Err(e),
+        };
+        tx.commit().await?;
+        delivery.attempts = attempts;
+        Ok(Begun::Attempt(delivery, settings, parts))
     }
 
     async fn parts(
@@ -210,7 +273,7 @@ impl Deliverer {
         let account = tx.get_account(account_id).await?;
         let envelope = tx.get_envelope(account_id, envelope_id, &viewer).await?;
         let (Some(account), Some(envelope)) = (account, envelope) else {
-            return Err(unreadable("the envelope"));
+            return Err(unreadable("the envelope").into());
         };
         let snapshot = match delivery.snapshot_id {
             Some(id) => tx.get_connect_snapshot(account_id, id).await?,
@@ -257,7 +320,7 @@ impl Deliverer {
         delivery: &DeliveryRow,
         settings: &Settings,
         parts: &Parts,
-    ) -> Result<Vec<u8>, Unmade> {
+    ) -> Result<Vec<u8>, String> {
         let mut documents = None;
         if let Some(metas) = &parts.documents {
             let mut read = BTreeMap::new();
@@ -284,7 +347,7 @@ impl Deliverer {
         };
         message
             .body(documents.as_ref(), self.max_payload_bytes)
-            .map_err(|e| Unmade::Failed(e.to_string()))
+            .map_err(|e| e.to_string())
     }
 
     /// Ends the delivery as failed, and says so in the log.
@@ -305,7 +368,7 @@ impl Deliverer {
                 attempts = delivery.attempts,
                 last_status = status,
                 error,
-                "a Connect message was not delivered; giving up"
+                "giving up on a Connect message"
             );
         }
         Ok(ended)
@@ -325,39 +388,9 @@ impl Deliverer {
     }
 }
 
-/// Reads what to do, and counts the attempt if there is to be one.
-async fn begin(store: &dyn Store, payload: &Payload) -> Result<Begun, StoreError> {
-    let account_id = payload.account_id;
-    let mut tx = store.begin().await?;
-    let Some(mut delivery) = tx.get_delivery(account_id, payload.delivery_id).await? else {
-        return Ok(Begun::Nothing);
-    };
-    if delivery.status != DeliveryStatus::Pending {
-        return Ok(Begun::Nothing);
-    }
-    let settings = match delivery.target {
-        ConnectTarget::Config(id) => {
-            let config = tx.get_connect_config(account_id, id).await?;
-            config.filter(|c| c.enabled).map(|c| c.settings)
-        }
-        ConnectTarget::Envelope => {
-            tx.get_event_notification(account_id, delivery.envelope_id)
-                .await?
-        }
-    };
-    let Some(settings) = settings else {
-        return Ok(Begun::Drop(delivery));
-    };
-    let settings = Settings::deserialize(&settings).ok();
-    if delivery.attempts >= max_attempts(settings.as_ref()) {
-        return Ok(Begun::Spent(delivery));
-    }
-    let Some(attempts) = tx.start_attempt(account_id, delivery.id).await? else {
-        return Ok(Begun::Nothing);
-    };
-    tx.commit().await?;
-    delivery.attempts = attempts;
-    Ok(Begun::Attempt(delivery, settings))
+/// Whether its next failure is its last ([`MAX_AGE`]).
+fn is_old(delivery: &DeliveryRow) -> bool {
+    OffsetDateTime::now_utc() - delivery.occurred_at > MAX_AGE
 }
 
 /// `settings` is `None` when they do not parse.
@@ -377,6 +410,33 @@ async fn end(
     status: Option<u16>,
     error: Option<&str>,
 ) -> Result<Option<DeliveryStatus>, DeliverError> {
+    let mut waits = END_RETRIES.iter();
+    loop {
+        let ended = try_end(store, delivery, outcome, status, error).await;
+        match (ended, waits.next()) {
+            (Ok(ended), _) => return Ok(ended.then_some(outcome)),
+            (Err(e), None) => return Err(e.into()),
+            (Err(_), Some(wait)) => tokio::time::sleep(*wait).await,
+        }
+    }
+}
+
+/// The waits before the end of a delivery is written again. It is worth a few
+/// tries: the message is out, and if this is lost it goes out again, or
+/// counts as failed when that was its last attempt.
+const END_RETRIES: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(2),
+];
+
+async fn try_end(
+    store: &dyn Store,
+    delivery: &DeliveryRow,
+    outcome: DeliveryStatus,
+    status: Option<u16>,
+    error: Option<&str>,
+) -> Result<bool, StoreError> {
     let now = OffsetDateTime::now_utc();
     let (account, id) = (delivery.account_id, delivery.id);
     let mut tx = store.begin().await?;
@@ -384,5 +444,5 @@ async fn end(
         .finish_delivery(account, id, outcome, status, error, now)
         .await?;
     tx.commit().await?;
-    Ok(ended.then_some(outcome))
+    Ok(ended)
 }

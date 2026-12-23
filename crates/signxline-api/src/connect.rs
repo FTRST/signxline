@@ -56,11 +56,10 @@ pub const MAX_CONFIGS: u32 = 20;
 /// The most HMAC keys of an account (design §11, D-0173).
 pub const MAX_HMAC_KEYS: u32 = 2;
 
-/// The longest name of a configuration and URL of a receiver, and the longest
-/// entry of `events` and `includeData`, in bytes. The settings are read at
-/// every change of an envelope and at every attempt.
+/// The longest name of a configuration, and the longest entry of `events` and
+/// `includeData`, in bytes. The settings are read at every change of an
+/// envelope and at every attempt. A URL has the limit of [`check_url`].
 const MAX_NAME: usize = 500;
-const MAX_URL: usize = 2048;
 const MAX_ENTRY: usize = 100;
 
 fn check_len(text: &str, max: usize) -> Result<(), ApiError> {
@@ -143,7 +142,6 @@ impl Common {
             None => None,
         };
         if let Some(url) = &self.url {
-            check_len(url, MAX_URL)?;
             check_url(url, allow_private).map_err(|_| ApiError::InvalidRequestParameter)?;
         }
         for list in [&self.events, &include_data].into_iter().flatten() {

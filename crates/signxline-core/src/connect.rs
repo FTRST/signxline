@@ -56,7 +56,8 @@ impl ConnectEvent {
     }
 }
 
-/// The events a receiver asked for, by their documented names. Names of
+/// The events a receiver asked for, by their documented names in any case, as
+/// the other words of a configuration may be. Names of
 /// events signxline never sends are kept as they came and match nothing
 /// (Plan 1.7 spec §2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,7 +67,8 @@ pub struct Subscription {
 
 impl Subscription {
     pub fn wants(&self, event: ConnectEvent) -> bool {
-        self.events.iter().any(|name| name == event.as_str())
+        let named = |name: &String| name.trim().eq_ignore_ascii_case(event.as_str());
+        self.events.iter().any(named)
     }
 }
 
@@ -93,10 +95,13 @@ impl UserFilter {
     }
 }
 
-/// The events of a transition from `before` to `after`, each with its
-/// recipient, in the order receivers get them: what the acting recipient
-/// did, the envelope's `sent` or `delivered`, the recipients activated, the
-/// other recipients completed, then how the envelope ended.
+/// The events of the transition that `action` makes from `before` to
+/// `after`, each with its recipient, in the order receivers get them.
+///
+/// Recipients come first: what the acting one did, those activated, the
+/// others completed. Then what became of the envelope. The public page on
+/// event triggers has `recipient-sent` before `envelope-sent`, and other
+/// related events likewise.
 ///
 /// They are read off the status times that became set, not reported by each
 /// branch of the state machine, so no path through it can leave one out.
@@ -105,74 +110,91 @@ pub(crate) fn events(
     after: &EnvelopeState,
     action: &Action,
 ) -> Vec<(ConnectEvent, Option<u32>)> {
-    use ConnectEvent::*;
-
     let actor = match action {
         // Changes no status, so there is nothing to read it off.
         Action::AuthenticationFailed { recipient_id } => {
-            return vec![(RecipientAuthenticationFailed, Some(*recipient_id))];
+            let event = ConnectEvent::RecipientAuthenticationFailed;
+            return vec![(event, Some(*recipient_id))];
         }
         Action::Delivered { recipient_id }
         | Action::Completed { recipient_id }
         | Action::Declined { recipient_id } => Some(*recipient_id),
         _ => None,
     };
+    between(before, after, actor)
+}
+
+/// The events of several transitions that receivers see as one change, from
+/// the state `before` the first to the one `after` the last. The events of
+/// each would not do: a later one can undo what an earlier one did, as when a
+/// recipient is activated and then removed.
+///
+/// For transitions no recipient makes: adding, changing and removing
+/// recipients.
+pub fn net_events(
+    before: &EnvelopeState,
+    after: &EnvelopeState,
+) -> Vec<(ConnectEvent, Option<u32>)> {
+    between(before, after, None)
+}
+
+fn between(
+    before: &EnvelopeState,
+    after: &EnvelopeState,
+    actor: Option<u32>,
+) -> Vec<(ConnectEvent, Option<u32>)> {
+    use ConnectEvent::*;
 
     let old: BTreeMap<u32, &RecipientState> = before
         .recipients
         .iter()
         .map(|r| (r.recipient_id, r))
         .collect();
+    let was = |r: &RecipientState| {
+        let old = old.get(&r.recipient_id).map(|r| r.status_times);
+        old.unwrap_or_default()
+    };
     let mut recipients: Vec<&RecipientState> = after.recipients.iter().collect();
     recipients.sort_by_key(|r| (r.routing_order, r.recipient_id));
+    let (acting, others): (Vec<_>, Vec<_>) = recipients
+        .into_iter()
+        .partition(|r| Some(r.recipient_id) == actor);
 
     let mut out = Vec::new();
-    for r in recipients.iter().filter(|r| Some(r.recipient_id) == actor) {
-        let was = old.get(&r.recipient_id).map(|r| r.status_times);
-        let was = was.unwrap_or_default();
-        let id = Some(r.recipient_id);
-        if was.delivered.is_none() && r.status_times.delivered.is_some() {
+    for r in acting {
+        let (was, is, id) = (was(r), &r.status_times, Some(r.recipient_id));
+        if was.delivered.is_none() && is.delivered.is_some() {
             out.push((RecipientDelivered, id));
         }
-        if was.completed.is_none() && r.status_times.completed.is_some() {
+        if was.completed.is_none() && is.completed.is_some() {
             out.push((RecipientCompleted, id));
         }
-        if was.declined.is_none() && r.status_times.declined.is_some() {
+        if was.declined.is_none() && is.declined.is_some() {
             out.push((RecipientDeclined, id));
         }
     }
-
-    let (was, is) = (&before.status_times, &after.status_times);
-    if was.sent.is_none() && is.sent.is_some() {
-        out.push((EnvelopeSent, None));
-    }
-    if was.delivered.is_none() && is.delivered.is_some() {
-        out.push((EnvelopeDelivered, None));
-    }
-
-    for r in &recipients {
-        let was = old.get(&r.recipient_id).and_then(|r| r.status_times.sent);
-        if was.is_none() && r.status_times.sent.is_some() {
+    for r in &others {
+        if was(r).sent.is_none() && r.status_times.sent.is_some() {
             out.push((RecipientSent, Some(r.recipient_id)));
         }
     }
-    for r in recipients.iter().filter(|r| Some(r.recipient_id) != actor) {
-        let was = old
-            .get(&r.recipient_id)
-            .and_then(|r| r.status_times.completed);
-        if was.is_none() && r.status_times.completed.is_some() {
+    for r in &others {
+        if was(r).completed.is_none() && r.status_times.completed.is_some() {
             out.push((RecipientCompleted, Some(r.recipient_id)));
         }
     }
 
-    if was.completed.is_none() && is.completed.is_some() {
-        out.push((EnvelopeCompleted, None));
-    }
-    if was.declined.is_none() && is.declined.is_some() {
-        out.push((EnvelopeDeclined, None));
-    }
-    if was.voided.is_none() && is.voided.is_some() {
-        out.push((EnvelopeVoided, None));
+    let (was, is) = (&before.status_times, &after.status_times);
+    for (event, was, is) in [
+        (EnvelopeSent, was.sent, is.sent),
+        (EnvelopeDelivered, was.delivered, is.delivered),
+        (EnvelopeCompleted, was.completed, is.completed),
+        (EnvelopeDeclined, was.declined, is.declined),
+        (EnvelopeVoided, was.voided, is.voided),
+    ] {
+        if was.is_none() && is.is_some() {
+            out.push((event, None));
+        }
     }
     out
 }

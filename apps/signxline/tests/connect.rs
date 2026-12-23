@@ -135,7 +135,7 @@ fn events(got: &[Got]) -> Vec<String> {
     got.iter().map(name).collect()
 }
 
-const COURSE: [&str; 3] = ["envelope-sent", "recipient-sent", "envelope-voided"];
+const COURSE: [&str; 3] = ["recipient-sent", "envelope-sent", "envelope-voided"];
 
 /// Done-when 2.
 #[tokio::test]
@@ -211,7 +211,7 @@ async fn a_failing_receiver_keeps_its_order_and_delays_no_other() {
     assert_eq!(failing.requests().len(), 1);
     failing.answer(StatusCode::OK);
     let got = wait_for(&failing, 4).await;
-    let expected = [&["envelope-sent"], &COURSE[..]].concat();
+    let expected = [&COURSE[..1], &COURSE[..]].concat();
     assert_eq!(events(&got), expected);
     assert_eq!(parse(&got[1])["retryCount"], 1);
     // The same event, not one made anew.

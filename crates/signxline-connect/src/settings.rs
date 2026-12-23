@@ -23,9 +23,10 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Whether `eventData.includeData` names `part`.
+    /// Whether `eventData.includeData` names `part`, in any case.
     pub fn wants(&self, part: &str) -> bool {
-        self.include_data.iter().any(|p| p == part)
+        let mut parts = self.include_data.iter();
+        parts.any(|p| p.trim().eq_ignore_ascii_case(part))
     }
 
     /// Whether the envelope's documents go along.

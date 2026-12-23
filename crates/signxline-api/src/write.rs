@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use signxline_core::EnvelopeId;
 use signxline_core::audit::{Actor, AuditEvent, AuditRecord, audit_hash, next_record};
+use signxline_core::connect::net_events;
 use signxline_core::envelope::{
     Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientState, RecipientTimes, StatusTimes,
     Transition,
@@ -282,6 +283,9 @@ pub(crate) enum CustomFieldWrite {
 pub(crate) struct Change<T> {
     /// The effects in order, each with the envelope's status after it.
     pub(crate) events: Vec<(Effect, EnvelopeStatus)>,
+    /// Whether [`take`](Self::take) made it of several transitions. Their
+    /// Connect events are then those of the whole (`net_events`).
+    several: bool,
     /// The new state. The status, routing order and times of every
     /// recipient's row come from here, an added one's too.
     pub(crate) state: EnvelopeState,
@@ -313,6 +317,7 @@ impl<T> Change<T> {
         let status = state.status;
         Change {
             events: effects.into_iter().map(|e| (e, status)).collect(),
+            several: false,
             state,
             email_subject: None,
             email_blurb: None,
@@ -330,6 +335,7 @@ impl<T> Change<T> {
     pub(crate) fn with<U>(self, value: U) -> Change<U> {
         Change {
             events: self.events,
+            several: self.several,
             state: self.state,
             email_subject: self.email_subject,
             email_blurb: self.email_blurb,
@@ -344,12 +350,14 @@ impl<T> Change<T> {
     }
 
     /// Goes on with the core transition `next`, made from this change's
-    /// state: its state, and its effects after the ones so far.
+    /// state: its state, and its effects after the ones so far. Only for
+    /// transitions that no recipient makes.
     pub(crate) fn take(&mut self, next: Transition) {
         let status = next.state.status;
         self.events
             .extend(next.effects.into_iter().map(|e| (e, status)));
         self.state = next.state;
+        self.several = true;
     }
 
     /// An audit event of one item the core does not know, named by its ID
@@ -559,6 +567,9 @@ where
             } => connect_events.push((event, recipient_id)),
             effect @ Effect::Audit { .. } => events.push((effect, status)),
         }
+    }
+    if change.several {
+        connect_events = net_events(&fresh.state(), &change.state);
     }
     connect::enqueue(&mut *tx, target, envelope.sender_user_id, &connect_events).await?;
     let last = tx
