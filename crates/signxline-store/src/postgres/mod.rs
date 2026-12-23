@@ -214,11 +214,12 @@ impl Store for PgStore {
             })?;
         Ok(())
     }
-    async fn claim_jobs(
+    async fn claim_jobs_shared(
         &self,
         worker: &str,
         kinds: &[&str],
         max: u32,
+        per_lane: u32,
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError> {
         let now = OffsetDateTime::now_utc();
@@ -232,17 +233,35 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await?;
         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
+        // `place`: how many of its lane run or come before it, and itself. A
+        // job without a lane has 0.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE job SET status = 'running', locked_by = $1 || ':' || gen_random_uuid()::text, locked_until = $2,
-                attempts = attempts + 1
-             WHERE id IN (
-                SELECT id FROM job
+            "WITH busy AS (
+                SELECT lane, COUNT(*) AS n FROM job
+                WHERE status = 'running' AND locked_until >= $4 AND lane IS NOT NULL
+                GROUP BY lane),
+             due AS (
+                SELECT id, run_at, lane,
+                       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY run_at, id) AS n
+                FROM job
                 WHERE kind = ANY($3)
                   AND ((status = 'queued' AND run_at <= $4)
-                    OR (status = 'running' AND locked_until < $4))
-                ORDER BY run_at, id
+                    OR (status = 'running' AND locked_until < $4))),
+             placed AS (
+                SELECT due.id, due.run_at,
+                       CASE WHEN due.lane IS NULL THEN 0
+                            ELSE due.n + COALESCE(busy.n, 0) END AS place
+                FROM due LEFT JOIN busy ON busy.lane = due.lane)
+             UPDATE job SET status = 'running', locked_by = $1 || ':' || gen_random_uuid()::text, locked_until = $2,
+                attempts = attempts + 1
+             WHERE id = ANY(ARRAY(
+                SELECT j.id FROM job j JOIN placed ON placed.id = j.id
+                WHERE placed.place <= $6
+                  AND ((j.status = 'queued' AND j.run_at <= $4)
+                    OR (j.status = 'running' AND j.locked_until < $4))
+                ORDER BY placed.place, placed.run_at, placed.id
                 LIMIT $5
-                FOR UPDATE SKIP LOCKED)
+                FOR UPDATE OF j SKIP LOCKED))
              RETURNING {JOB_COLUMNS}"
         )))
         .bind(worker)
@@ -250,6 +269,7 @@ impl Store for PgStore {
         .bind(kinds)
         .bind(now)
         .bind(i64::from(max))
+        .bind(i64::from(per_lane))
         .fetch_all(&self.pool)
         .await?;
         let mut jobs = rows.iter().map(job_row).collect::<Result<Vec<_>, _>>()?;
@@ -376,8 +396,8 @@ async fn enqueue(conn: &mut PgConnection, job: NewJob) -> Result<JobId, StoreErr
         let new_id = JobId::new();
         let inserted = sqlx::query(
             "INSERT INTO job (id, kind, payload, status, attempts, max_attempts, run_at,
-                              dedupe_key, created_at)
-             VALUES ($1, $2, $3, 'queued', 0, $4, $5, $6, $7)
+                              dedupe_key, created_at, lane)
+             VALUES ($1, $2, $3, 'queued', 0, $4, $5, $6, $7, $8)
              ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING",
         )
         .bind(new_id.to_string())
@@ -387,6 +407,7 @@ async fn enqueue(conn: &mut PgConnection, job: NewJob) -> Result<JobId, StoreErr
         .bind(job.run_at.unwrap_or(now))
         .bind(&job.dedupe_key)
         .bind(now)
+        .bind(&job.lane)
         .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() == 1 {

@@ -11,8 +11,8 @@ pub struct ConnectConfig {
     /// private addresses and use `http`. For tests and closed networks only,
     /// since any account admin can then make the server call its neighbours.
     pub allow_private_targets: bool,
-    /// The largest message, in bytes; a larger one is sent without its
-    /// documents (25 MiB).
+    /// The largest message, in bytes (25 MiB); a larger one is sent without
+    /// its documents, then without its summary.
     pub max_payload_bytes: u64,
     /// Seconds one attempt may take, from connecting to the answer.
     pub timeout_secs: u64,

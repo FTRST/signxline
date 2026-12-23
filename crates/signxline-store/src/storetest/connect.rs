@@ -736,3 +736,41 @@ pub(super) async fn ended_connect_jobs_deleted(store: Arc<dyn Store>) {
     ];
     assert_eq!(left, expected);
 }
+
+/// Two updates at once, each of one field, as `PUT /connect` makes them: both
+/// must be there afterwards.
+pub(super) async fn concurrent_config_updates_keep_both(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let a = account("A");
+    let mut tx = store.begin().await.unwrap();
+    tx.upsert_account(&a).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut row = config(a.id, "0");
+    row.enabled = true;
+    let id = put_config(&store, &row, 2).await.unwrap();
+    let change = |change: Box<dyn Fn(&mut ConnectConfigRow) + Send>| {
+        let store = store.clone();
+        async move {
+            let mut tx = store.begin().await.unwrap();
+            let mut row = tx.lock_connect_config(a.id, id).await.unwrap().unwrap();
+            change(&mut row);
+            assert!(tx.update_connect_config(&row).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+    };
+    for round in 1..=50 {
+        let enabled = round % 2 == 0;
+        let name = round.to_string();
+        let expected = (enabled, name.clone());
+        let switch = tokio::spawn(change(Box::new(move |c| c.enabled = enabled)));
+        let rename = tokio::spawn(change(Box::new(move |c| c.name = name.clone())));
+        switch.await.unwrap();
+        rename.await.unwrap();
+        let mut tx = store.begin().await.unwrap();
+        let now = tx.get_connect_config(a.id, id).await.unwrap().unwrap();
+        assert_eq!((now.enabled, now.name), expected);
+    }
+    let mut tx = store.begin().await.unwrap();
+    let other = tx.lock_connect_config(AccountId::new(), id).await;
+    assert_eq!(other.unwrap(), None);
+}

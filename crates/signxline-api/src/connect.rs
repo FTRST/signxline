@@ -56,6 +56,20 @@ pub const MAX_CONFIGS: u32 = 20;
 /// The most HMAC keys of an account (design §11, D-0173).
 pub const MAX_HMAC_KEYS: u32 = 2;
 
+/// The longest name of a configuration and URL of a receiver, and the longest
+/// entry of `events` and `includeData`, in bytes. The settings are read at
+/// every change of an envelope and at every attempt.
+const MAX_NAME: usize = 500;
+const MAX_URL: usize = 2048;
+const MAX_ENTRY: usize = 100;
+
+fn check_len(text: &str, max: usize) -> Result<(), ApiError> {
+    if text.len() > max {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    Ok(())
+}
+
 /// How much of a secret a list shows.
 const PREFIX_LEN: usize = 4;
 
@@ -129,10 +143,13 @@ impl Common {
             None => None,
         };
         if let Some(url) = &self.url {
+            check_len(url, MAX_URL)?;
             check_url(url, allow_private).map_err(|_| ApiError::InvalidRequestParameter)?;
         }
         for list in [&self.events, &include_data].into_iter().flatten() {
             check_count(list)?;
+            list.iter()
+                .try_for_each(|entry| check_len(entry, MAX_ENTRY))?;
         }
         let old = match old {
             Some(old) => old,
@@ -313,7 +330,10 @@ impl ConfigInput {
         });
         row.settings = settings;
         row.updated_at = at;
-        row.name = self.name.unwrap_or(row.name);
+        if let Some(name) = self.name {
+            check_len(&name, MAX_NAME)?;
+            row.name = name;
+        }
         row.enabled = self.allow_envelope_publish.unwrap_or(row.enabled);
         row.users.all = self.all_users.unwrap_or(row.users.all);
         row.users.except = self.all_users_except.unwrap_or(row.users.except);
@@ -712,14 +732,15 @@ pub async fn update_config(
     let id = number(input.connect_id.as_deref().unwrap_or_default())?;
     let account = caller.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let old = tx.get_connect_config(account, id).await;
+    // Locked: two updates at once must not undo each other.
+    let old = tx.lock_connect_config(account, id).await;
     let old = old
         .map_err(store_error)?
         .ok_or(ApiError::InvalidRequestParameter)?;
     let at = now_millis(&*state.oauth.clock);
     let allow_private = state.connect.allow_private_targets;
     let row = input.into_row(account, Some(old), at, allow_private)?;
-    // False: deleted since it was read.
+    // False can't happen while the row is locked.
     if !tx.update_connect_config(&row).await.map_err(store_error)? {
         return Err(ApiError::InvalidRequestParameter);
     }

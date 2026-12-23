@@ -143,6 +143,8 @@ const CASES: &[(&str, Case)] = cases![
     rolled_back_delivery_leaves_nothing,
     finished_deliveries_deleted,
     ended_connect_jobs_deleted,
+    concurrent_config_updates_keep_both,
+    lanes_share_the_workers,
     converted_document_keeps_its_source,
 ];
 
@@ -584,6 +586,50 @@ async fn claim_respects_run_at_and_kind(store: Arc<dyn Store>) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A lane with many due jobs neither takes every worker nor goes before the
+/// others; jobs without a lane know no limit.
+async fn lanes_share_the_workers(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut name_of = std::collections::HashMap::new();
+    for (n, name) in ["a1", "a2", "a3", "a4", "b1", "b2", "-1", "-2", "-3"]
+        .into_iter()
+        .enumerate()
+    {
+        let lane = name.strip_suffix(|c: char| c.is_ascii_digit()).unwrap();
+        let new = NewJob {
+            run_at: Some(start + time::Duration::seconds(n as i64)),
+            lane: (lane != "-").then(|| lane.to_owned()),
+            ..job("k")
+        };
+        name_of.insert(enqueue(&store, new).await, name);
+    }
+    let claim = |max: u32, per_lane: u32, lease: Duration| {
+        let (store, name_of) = (store.clone(), &name_of);
+        async move {
+            let jobs = store
+                .claim_jobs_shared("w", &["k"], max, per_lane, lease)
+                .await;
+            let jobs = jobs.unwrap();
+            let names: Vec<_> = jobs.iter().map(|j| name_of[&j.id]).collect();
+            (names, jobs)
+        }
+    };
+    assert_eq!(claim(4, 2, LEASE).await.0, ["a1", "-1", "-2", "-3"]);
+    // `a` has one running, so `b` goes first; then each has its two.
+    let (names, b1) = claim(1, 2, LEASE).await;
+    assert_eq!(names, ["b1"]);
+    assert_eq!(claim(9, 2, SHORT).await.0, ["a2", "b2"]);
+    assert!(claim(9, 2, LEASE).await.0.is_empty());
+    // One that ended, or whose lease did, makes room.
+    let token = lease(b1[0].clone());
+    store.complete_job(b1[0].id, &token).await.unwrap();
+    assert!(claim(9, 2, LEASE).await.0.is_empty());
+    tokio::time::sleep(SHORT * 3).await;
+    assert_eq!(claim(9, 2, LEASE).await.0, ["a2", "b2"]);
+    assert_eq!(claim(9, u32::MAX, LEASE).await.0, ["a3", "a4"]);
 }
 
 async fn expired_lease_reclaimed(store: Arc<dyn Store>) {

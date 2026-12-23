@@ -54,7 +54,7 @@ impl Converter for Gotenberg {
         HTML.contains(&file_extension) || OFFICE.contains(&file_extension)
     }
 
-    async fn convert(&self, input: &ConvertInput) -> Result<Bytes, ConvertError> {
+    async fn convert(&self, input: &ConvertInput, max_bytes: u64) -> Result<Bytes, ConvertError> {
         let extension = input.file_extension.as_str();
         let (route, form) = if HTML.contains(&extension) {
             let form = Form::new()
@@ -82,9 +82,10 @@ impl Converter for Gotenberg {
             return Err(ConvertError::Status(answer.status().as_u16()));
         }
         // Read piece by piece, so that no more than the cap is ever held.
+        let max_bytes = max_bytes.min(self.max_output_bytes);
         let mut pdf = BytesMut::new();
         while let Some(chunk) = answer.chunk().await.map_err(failure)? {
-            if (pdf.len() + chunk.len()) as u64 > self.max_output_bytes {
+            if (pdf.len() + chunk.len()) as u64 > max_bytes {
                 return Err(ConvertError::TooLarge);
             }
             pdf.extend_from_slice(&chunk);

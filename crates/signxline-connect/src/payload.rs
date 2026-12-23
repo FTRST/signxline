@@ -52,28 +52,38 @@ pub fn documents_fit(sizes: impl IntoIterator<Item = u64>, max: u64) -> bool {
 
 impl Message<'_> {
     /// The body, with `documents` (PDFs by document ID) if its receiver asked
-    /// for them. A body that would be larger than `max` bytes, or `documents`
-    /// being `None`, leaves out their bytes and says so in
-    /// `data.documentsOmitted` (D-0175).
+    /// for them. When it would be larger than `max` bytes, or `documents` is
+    /// `None`, their bytes are left out and `data.documentsOmitted` says so.
+    /// If it is still larger, the summary goes too, and
+    /// `data.summaryOmitted` says so (D-0175).
     pub fn body(
         &self,
         documents: Option<&BTreeMap<u32, Vec<u8>>>,
         max: u64,
     ) -> Result<Vec<u8>, PayloadError> {
-        let wanted = self.settings.wants_documents() && self.snapshot.is_some();
-        if wanted && let Some(documents) = documents {
-            let body = self.build(Some(documents), false)?;
-            if body.len() as u64 <= max {
+        let summary = self.snapshot.filter(|_| self.settings.wants_summary());
+        let wanted = summary.is_some() && self.settings.wants_documents();
+        let fits = |body: &Vec<u8>| body.len() as u64 <= max;
+        if wanted && documents.is_some() {
+            let body = self.build(summary, documents, &[])?;
+            if fits(&body) {
                 return Ok(body);
             }
         }
-        self.build(None, wanted)
+        let omitted: &[&str] = if wanted { &["documentsOmitted"] } else { &[] };
+        let body = self.build(summary, None, omitted)?;
+        if summary.is_none() || fits(&body) {
+            return Ok(body);
+        }
+        let omitted = [omitted, &["summaryOmitted"]].concat();
+        self.build(None, None, &omitted)
     }
 
     fn build(
         &self,
+        summary: Option<&Value>,
         documents: Option<&BTreeMap<u32, Vec<u8>>>,
-        omitted: bool,
+        omitted: &[&str],
     ) -> Result<Vec<u8>, PayloadError> {
         let at = self
             .occurred_at
@@ -87,13 +97,11 @@ impl Message<'_> {
         if let Some(id) = self.recipient_id {
             data.insert("recipientId".into(), json!(id.to_string()));
         }
-        if omitted {
-            data.insert("documentsOmitted".into(), json!(true));
+        for what in omitted {
+            data.insert((*what).into(), json!(true));
         }
-        if let Some(snapshot) = self.snapshot
-            && self.settings.wants_summary()
-        {
-            let summary = snapshot.as_object().ok_or(PayloadError::Snapshot)?;
+        if let Some(summary) = summary {
+            let summary = summary.as_object().ok_or(PayloadError::Snapshot)?;
             let summary = self.summary(summary.clone(), documents);
             data.insert("envelopeSummary".into(), Value::Object(summary));
         }
@@ -106,12 +114,13 @@ impl Message<'_> {
             ),
             "retryCount": self.retry_count,
             "generatedDateTime": at,
-            "data": data,
         });
+        // Moved, where `json!` would copy the documents once more.
+        body["data"] = Value::Object(data);
         if let Some(id) = self.configuration_id {
             body["configurationId"] = json!(id);
         }
-        Ok(body.to_string().into_bytes())
+        serde_json::to_vec(&body).map_err(|_| PayloadError::Snapshot)
     }
 
     /// The snapshot cut down to what this receiver asked for.

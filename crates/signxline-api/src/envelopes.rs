@@ -440,6 +440,11 @@ fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
 /// draft was made) is `UNSUPPORTED_FILE_TYPE`, before any is converted. One
 /// that fails or runs out of time is `UNABLE_TO_LOAD_DOCUMENT` with its ID;
 /// when the preparer runs out of time it is the first document's (D-0006).
+///
+/// The PDFs of an envelope keep to `api.envelope_max_bytes` together, the
+/// converted ones included: a few bytes of HTML can make a PDF of many
+/// megabytes. The document that goes over fails like one that can't be
+/// converted.
 async fn prepare(
     state: &ApiState,
     mut inputs: Vec<PreparedInput>,
@@ -451,6 +456,9 @@ async fn prepare(
     let to_convert = inputs.iter().filter(|doc| !is_pdf(doc)).count();
     let deadline = Instant::now() + send_budget(&state.config, to_convert);
 
+    let given = inputs.iter().filter(|doc| is_pdf(doc));
+    let given = given.map(|doc| doc.bytes.len() as u64).sum();
+    let mut left = state.config.envelope_max_bytes.saturating_sub(given);
     let mut pdfs = Vec::with_capacity(inputs.len());
     for doc in &mut inputs {
         if is_pdf(doc) {
@@ -462,11 +470,16 @@ async fn prepare(
             file_extension: std::mem::replace(&mut doc.file_extension, PDF.to_owned()),
             bytes: std::mem::take(&mut doc.bytes),
         };
-        let converted = timeout_at(deadline, state.converter.convert(&input))
+        let converted = timeout_at(deadline, state.converter.convert(&input, left))
             .await
-            .unwrap_or(Err(ConvertError::TimedOut));
+            .unwrap_or(Err(ConvertError::TimedOut))
+            .and_then(|pdf| match left.checked_sub(pdf.len() as u64) {
+                Some(rest) => Ok((pdf, rest)),
+                None => Err(ConvertError::TooLarge),
+            });
         match converted {
-            Ok(pdf) => {
+            Ok((pdf, rest)) => {
+                left = rest;
                 doc.bytes = pdf.clone();
                 pdfs.push(Some(pdf));
             }

@@ -77,7 +77,10 @@ async fn each_format_takes_its_route() {
     ];
     for extension in ["html", "htm"].into_iter().chain(office) {
         assert!(client.accepts(extension), "{extension}");
-        assert_eq!(client.convert(&input(extension)).await.unwrap(), PDF);
+        assert_eq!(
+            client.convert(&input(extension), u64::MAX).await.unwrap(),
+            PDF
+        );
         let got = got.lock().unwrap().pop().unwrap();
         let boundary = got
             .content_type
@@ -100,7 +103,7 @@ async fn each_format_takes_its_route() {
     }
     for extension in ["pdf", "exe", "DOCX", ""] {
         assert!(!client.accepts(extension), "{extension}");
-        let refused = client.convert(&input(extension)).await;
+        let refused = client.convert(&input(extension), u64::MAX).await;
         assert_eq!(refused, Err(ConvertError::Unsupported));
     }
     assert!(got.lock().unwrap().is_empty());
@@ -121,17 +124,42 @@ async fn failures() {
         (redirect, PDF, 1000, Err(ConvertError::Status(307))),
     ] {
         let (url, got) = fake(status, body, Duration::ZERO).await;
-        assert_eq!(client(&url, max).convert(&input("docx")).await, expected);
+        assert_eq!(
+            client(&url, max).convert(&input("docx"), u64::MAX).await,
+            expected
+        );
         assert_eq!(got.lock().unwrap().len(), 1);
     }
     let (url, _) = fake(StatusCode::OK, PDF, Duration::from_secs(5)).await;
-    let late = client(&url, 1000).convert(&input("html")).await;
+    let late = client(&url, 1000).convert(&input("html"), u64::MAX).await;
     assert_eq!(late, Err(ConvertError::TimedOut));
     let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", nobody.local_addr().unwrap());
     drop(nobody);
-    let gone = client(&url, 1000).convert(&input("html")).await;
+    let gone = client(&url, 1000).convert(&input("html"), u64::MAX).await;
     assert_eq!(gone, Err(ConvertError::Unreachable));
+}
+
+/// The caller's limit holds beside the configured one: the smaller counts.
+#[tokio::test]
+async fn the_smaller_limit_counts() {
+    let (url, _) = fake(StatusCode::OK, PDF, Duration::ZERO).await;
+    let exact = PDF.len() as u64;
+    for (configured, given, fits) in [
+        (1000, exact, true),
+        (1000, exact - 1, false),
+        (exact - 1, 1000, false),
+    ] {
+        let answer = client(&url, configured)
+            .convert(&input("docx"), given)
+            .await;
+        let expected = if fits {
+            Ok(Bytes::from_static(PDF))
+        } else {
+            Err(ConvertError::TooLarge)
+        };
+        assert_eq!(answer, expected, "{configured} {given}");
+    }
 }
 
 #[tokio::test]
@@ -139,7 +167,7 @@ async fn without_a_sidecar_nothing_is_accepted() {
     for extension in ["pdf", "docx", "html"] {
         assert!(!NoConverter.accepts(extension));
     }
-    let refused = NoConverter.convert(&input("docx")).await;
+    let refused = NoConverter.convert(&input("docx"), u64::MAX).await;
     assert_eq!(refused, Err(ConvertError::Unsupported));
 }
 

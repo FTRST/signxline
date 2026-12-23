@@ -176,8 +176,11 @@ pub(crate) fn status_from_db(n: i64) -> Result<u16, StoreError> {
     u16::try_from(n).map_err(|_| StoreError::Db("bad HTTP status in the database".into()))
 }
 
-pub(crate) fn deliver_job(account: &str, delivery: &str) -> NewJob {
+/// The job of a delivery, in the lane of its receiver: the account's
+/// configuration, or all its envelopes' own receivers together.
+pub(crate) fn deliver_job(account: &str, target: &str, delivery: &str) -> NewJob {
     NewJob {
+        lane: Some(format!("connect:{account}:{target}")),
         kind: CONNECT_DELIVER_KIND.to_owned(),
         payload: json!({ "accountId": account, "deliveryId": delivery }),
         max_attempts: CONNECT_DELIVER_MAX_ATTEMPTS,
@@ -209,6 +212,14 @@ pub trait ConnectTx: Send {
         connect_id: u32,
     ) -> Result<bool, StoreError>;
     async fn get_connect_config(
+        &mut self,
+        account: AccountId,
+        connect_id: u32,
+    ) -> Result<Option<ConnectConfigRow>, StoreError>;
+    /// [`get_connect_config`](Self::get_connect_config) for a caller that
+    /// goes on to update it: nobody else can change it until the end of the
+    /// transaction, so no change made in between is lost.
+    async fn lock_connect_config(
         &mut self,
         account: AccountId,
         connect_id: u32,

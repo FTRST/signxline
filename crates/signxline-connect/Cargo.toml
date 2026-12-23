@@ -11,6 +11,8 @@ publish.workspace = true
 aws-lc-rs.workspace = true
 base64.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signxline-core.workspace = true
@@ -24,5 +26,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+rcgen.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
 tracing-test = { workspace = true, features = ["no-env-filter"] }

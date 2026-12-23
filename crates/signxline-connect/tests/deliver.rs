@@ -37,7 +37,7 @@ struct Env {
 }
 
 fn at() -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()
+    OffsetDateTime::now_utc()
 }
 
 fn settings(url: &str) -> Settings {
@@ -193,6 +193,19 @@ impl Env {
         (event, recipient_id): (ConnectEvent, Option<u32>),
         snapshot: Option<&Value>,
     ) -> Uuid {
+        let event = (event, recipient_id);
+        self.append_at(envelope, target, event, snapshot, at())
+            .await
+    }
+
+    async fn append_at(
+        &self,
+        envelope: EnvelopeId,
+        target: ConnectTarget,
+        (event, recipient_id): (ConnectEvent, Option<u32>),
+        snapshot: Option<&Value>,
+        occurred_at: OffsetDateTime,
+    ) -> Uuid {
         let account = self.account.id;
         let mut tx = self.store.begin().await.unwrap();
         let snapshot_id = match snapshot {
@@ -208,7 +221,7 @@ impl Env {
             target,
             event,
             recipient_id,
-            occurred_at: at(),
+            occurred_at,
             snapshot_id,
         };
         let (id, _) = tx.append_delivery(&new).await.unwrap().unwrap();
@@ -396,6 +409,27 @@ async fn without_acknowledgement_there_is_one_attempt() {
     assert_eq!(r.requests().len(), 1);
 }
 
+/// The events that waited behind one that was given up are not each tried for
+/// another day. Every event is tried once, however old.
+#[tokio::test]
+async fn an_old_event_is_given_up_at_its_next_failure() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let day = time::Duration::days(1);
+    let mut ids = Vec::new();
+    for age in [day * 4, day * 4, day * 2] {
+        let envelope = e.envelope().await;
+        let event = (ConnectEvent::EnvelopeSent, None);
+        ids.push(e.append_at(envelope, target, event, None, at() - age).await);
+    }
+    assert_eq!(e.run(ids[0]).await, Ok(Some(DeliveryStatus::Failed)));
+    assert!(e.run(ids[2]).await.is_err());
+    assert_eq!(e.get(ids[2]).await.status, DeliveryStatus::Pending);
+    r.answer(StatusCode::OK);
+    assert_eq!(e.run(ids[1]).await, Ok(Some(DeliveryStatus::Delivered)));
+}
+
 #[tokio::test]
 async fn a_target_that_is_not_allowed_fails_at_once() {
     let e = env_with(ConnectConfig::default()).await;
@@ -536,7 +570,8 @@ async fn what_cannot_be_read_fails_the_attempt() {
 #[tokio::test]
 async fn documents_go_along_if_they_fit() {
     let snapshot = json!({"envelopeDocuments": [{"documentId": "1", "name": "a.pdf"}]});
-    for (max_payload_bytes, whole) in [(10_000, true), (400, false), (10, false)] {
+    let mut max_payload_bytes = 10_000;
+    for whole in [true, false] {
         let e = env_with(ConnectConfig {
             allow_private_targets: true,
             max_payload_bytes,
@@ -558,6 +593,8 @@ async fn documents_go_along_if_they_fit() {
         assert_eq!(document["name"], "a.pdf");
         assert_eq!(document.get("PDFBytes").is_some(), whole);
         assert_eq!(data.get("documentsOmitted").is_none(), whole);
+        // Next, a little less than this one was: enough without the bytes.
+        max_payload_bytes = r.requests()[0].body.len() as u64 - 10;
     }
 }
 

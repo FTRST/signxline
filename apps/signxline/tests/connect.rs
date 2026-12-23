@@ -44,9 +44,14 @@ impl Deref for Env {
 
 /// The workers are not running.
 async fn env() -> Env {
+    env_with(|_| {}).await
+}
+
+async fn env_with(change: impl FnOnce(&mut signxline::config::Config)) -> Env {
     let rest = rest(|config| {
         config.connect.allow_private_targets = true;
         config.connect.timeout_secs = 3;
+        change(config);
     })
     .await;
     Env {
@@ -212,6 +217,41 @@ async fn a_failing_receiver_keeps_its_order_and_delays_no_other() {
     // The same event, not one made anew.
     let when = |g: &Got| parse(g)["generatedDateTime"].clone();
     assert_eq!(when(&got[0]), when(&got[1]));
+    e.finish().await;
+}
+
+/// Many envelopes with a receiver that never answers do not keep the
+/// account's configuration waiting for their turn.
+#[tokio::test]
+async fn hanging_receivers_leave_room_for_others() {
+    let mut e = env_with(|config| {
+        config.connect.workers = 2;
+        config.connect.timeout_secs = 8;
+    })
+    .await;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", silent.local_addr().unwrap());
+    for _ in 0..12 {
+        e.send(json!({
+            "url": url,
+            "events": ["envelope-sent"],
+            "eventData": {"version": "restv2.1"},
+        }))
+        .await;
+    }
+    e.work();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let good = Receiver::start(StatusCode::OK).await;
+    e.configure(&good.url("/")).await;
+    let sent = std::time::Instant::now();
+    e.send(Value::Null).await;
+    wait_for(&good, 2).await;
+    // One of the two workers was free all along: no wait for an attempt to end.
+    assert!(
+        sent.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        sent.elapsed()
+    );
     e.finish().await;
 }
 

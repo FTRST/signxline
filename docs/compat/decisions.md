@@ -1027,6 +1027,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `INVALID_REQUEST_PARAMETER`. A `connectId` is never used again.
   - Events waiting for a configuration that is deleted or turned off are
     dropped.
+  - A name may have 500 bytes, a URL 2048 and an entry of `events` or
+    `includeData` 100. More is `INVALID_REQUEST_PARAMETER`; the public pages
+    give no limits.
 - **Rationale:** Nobody should believe that a webhook is protected or paused
   when it is not. Replacing everything would turn a webhook off, and drop its
   waiting events, on a mere rename.
@@ -1062,6 +1065,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     delete the next key takes its place, so a repeated delete removes that one.
   - `includeHMAC` without a key sends unsigned and logs a warning. A key that
     cannot be read fails the attempt instead.
+  - Any sender can ask for signatures in an `eventNotification`, as the field
+    is documented, so a valid signature proves that signxline made a message
+    for this account, not for this receiver. A receiver should also check
+    `configurationId`, which those messages lack.
 - **Rationale:** Two keys are enough to change one without a gap.
 
 ## D-0174: `configurationId` of an envelope's own webhook
@@ -1079,7 +1086,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Context:** Documents can make a message larger than a receiver takes.
 - **Sources:** Sub-project 1 design §11. The public pages read do not cover it.
 - **Decision:** Over `connect.max_payload_bytes` (25 MiB) the documents' bytes
-  are left out and `data.documentsOmitted` is true. The rest is sent.
+  are left out and `data.documentsOmitted` is true. If the message is still
+  too large, `envelopeSummary` is left out as well and
+  `data.summaryOmitted` is true.
 - **Rationale:** The receiver still learns of the event and can fetch the
   documents.
 
@@ -1091,10 +1100,15 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   sub-project 1 design §11.
 - **Decision:** The events of one envelope to one receiver go out one at a
   time, in order. A failed message is tried up to 33 times over about 23.4
-  hours, then given up, and the next one goes. Only a 2xx answer counts;
+  hours, then given up, and the next one goes. An event more than three days
+  old is given up at its next failure, so a receiver that is gone doesn't get
+  a day of attempts for each event in turn. Only a 2xx answer counts;
   redirects are not followed. An attempt has 30 s
   (`connect.timeout_secs`), where the documentation gives 100 s. A message can
   arrive more than once. A receiver whose address is not allowed fails at once.
+  At most half of `connect.workers` work for one receiver at once, where the
+  envelopes' own webhooks of an account count as one receiver, and free
+  workers go first to the receiver with the fewest at work.
 - **Rationale:** One dead receiver delays only its own envelope's events.
 
 ## D-0177: Conversion to PDF
@@ -1112,6 +1126,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `UNABLE_TO_LOAD_DOCUMENT` with its ID, and nothing is sent.
   - A send has `api.send_budget_secs` plus 20 s for each document to convert,
     at most 120 s.
+  - The PDFs of an envelope, converted ones included, keep to
+    `api.envelope_max_bytes` together. The document that goes over is
+    `UNABLE_TO_LOAD_DOCUMENT`.
   - Images become a page without text; nothing is read from them.
   - Form fields of Office files stay form fields.
   - The sidecar must run without outbound network, which signxline cannot check.

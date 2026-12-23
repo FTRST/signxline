@@ -258,7 +258,7 @@ both folders, numbered at merge.
   `(envelope_id, target, seq)`.
 - Finished deliveries and their snapshots are deleted after
   `connect.retention_days` (30) by a daily job.
-- `account` gains `next_connect_id`.
+- `account` gains `next_connect_id`, and `job` gains `lane` (§7.5).
 - `document` gains `source_blob_id` (nullable, unique) and
   `source_extension`. After conversion `size`, `sha256` and `file_extension`
   describe the PDF. Until the send, a non-PDF draft document has its
@@ -366,7 +366,8 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   for. `voidedReason` is left out unless `includeEnvelopeVoidReason` is true.
 - A body larger than `connect.max_payload_bytes` (default 25 MB) drops
   the documents' bytes and sets `data.documentsOmitted` (D-0175); the
-  summary stays, with the documents' names. The bytes are in
+  summary stays, with the documents' names, unless it is too large itself:
+  then it goes too and `data.summaryOmitted` is set. The bytes are in
   `envelopeDocuments[].PDFBytes`, as on the JSON SIM page.
 
 ### 7.4 HMAC
@@ -397,8 +398,14 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   - Both hold the lock, so one of them always sees the other. On SQLite the
     single writer gives the same guarantee. A `storetest` case runs the two
     against each other on both drivers.
-- Order is therefore kept per envelope and target, and a dead receiver never
-  holds up another target or envelope.
+- Order is therefore kept per envelope and target.
+- **Fair shares.** Workers that take the oldest job first would all end up
+  with one dead receiver that has many envelopes waiting. Each job has a
+  *lane* (`job.lane`): its account and target, where all `envelope` targets
+  of an account are one lane, since senders choose their URLs. A lane gets at
+  most half of `connect.workers`, counted over all processes, and the lanes
+  with the fewest running go first (`Store::claim_jobs_shared`). Within the
+  `envelope` lane a dead receiver can still delay the others of its account.
 - **Its own worker pool.** `serve` runs four workers for every job kind, and
   four receivers that hang would stop all other jobs for 30 s at a time.
   Connect jobs get a second `WorkerPool` of `connect.workers` (default 8).
@@ -459,6 +466,9 @@ documented guarantees (retried, nothing lost, order kept) with design
   `warn` with the envelope ID, target and last status, counted in
   `signxline_connect_deliveries_total{result="failed"}`, and the next
   delivery's job is enqueued, with attempts of its own.
+- An event more than three days old is given up at its next failure. Without
+  that, a dead receiver of an envelope with many events would get 23.4 hours
+  of attempts for each in turn, and their rows would stay for years.
 - The field is required by the reference page. When a caller leaves it
   out, signxline treats it as `true` (D-0178): silently dropping events is
   the worse failure, and design §11 and the brief ask for retries.
@@ -479,6 +489,11 @@ documented guarantees (retried, nothing lost, order kept) with design
   `2002::/16` and `3fff::/20`. That leaves out `::`, `::1`, `fc00::/7`, `fe80::/10`,
   `fec0::/10`, multicast, IPv4-mapped and both NAT64 prefixes.
 - If any address of a name is refused, the target is refused.
+- Certificates are checked against the system's roots by `rustls`, not by the
+  operating system: on macOS, and it seems Windows, that fetches the issuer's
+  URL a certificate names, which the receiver chooses.
+- No connection is kept after a message. Senders can name any number of
+  receivers, and idle connections to each would use the process's files up.
 - The scheme is checked on every attempt too, so an `http` URL saved while
   private targets were allowed stops working once they are not.
 - An attempt also fails, and counts, when the message can't be put together:
@@ -502,7 +517,7 @@ documented guarantees (retried, nothing lost, order kept) with design
 pub trait Converter: Send + Sync {
     /// Formats this converter accepts, besides `pdf`.
     fn accepts(&self, file_extension: &str) -> bool;
-    async fn convert(&self, input: &ConvertInput) -> Result<Bytes, ConvertError>;
+    async fn convert(&self, input: &ConvertInput, max_bytes: u64) -> Result<Bytes, ConvertError>;
 }
 ```
 
@@ -561,6 +576,9 @@ are accepted only because design §2.3 lists `png` and `jpg`.
   setting. Each non-PDF document is converted,
   the PDF stored as `blob_id` and the original as `source_blob_id`, then
   all documents go to the `Preparer`.
+- Less than 1 KB of HTML can make a PDF of 48 MB, so the PDFs of an envelope,
+  converted ones included, keep to `api.envelope_max_bytes` together. Each
+  conversion gets what is left as its limit.
 - The converted PDFs' blobs are put before the transaction and deleted if
   it fails before its commit. A document keeps its name (`a.docx`).
 - A draft keeps its originals until it is sent; `GET` of a draft's
@@ -653,6 +671,11 @@ Tasks that don't block this plan:
    Plan 1.3 changes the status when the *first* one does, and this plan's
    event follows the status. No operation reaches it before Plan 1.5, so it
    should be settled with the maintainer before then.
+5. **A sender who leaves the account.** Nothing removes a membership yet. The
+   plan that adds it should decide what happens to the `eventNotification` of
+   that person's open envelopes, which goes on.
+6. **A limit for `emailBlurb`.** It has none since Plan 1.3, and it is part of
+   every snapshot.
 
 ## 14. Notes for the pull request
 

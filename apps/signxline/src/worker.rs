@@ -6,7 +6,8 @@
 //! [`CONNECT_CLEANUP_KIND`], enqueues them every five minutes and once a day.
 //!
 //! Webhook messages have a pool of their own ([`connect_handlers`]): a few
-//! receivers that hang must not keep the other jobs waiting.
+//! receivers that hang must not keep the other jobs waiting. Nor each other:
+//! one receiver gets at most half of its workers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -79,6 +80,7 @@ pub struct WorkerPool {
     app: Arc<App>,
     handlers: Arc<HashMap<&'static str, Arc<dyn JobHandler>>>,
     concurrency: usize,
+    per_lane: u32,
     id: String,
 }
 
@@ -92,8 +94,15 @@ impl WorkerPool {
             app,
             handlers: Arc::new(handlers),
             concurrency: concurrency.max(1),
+            per_lane: u32::MAX,
             id: format!("worker-{}", uuid::Uuid::new_v4().simple()),
         }
+    }
+
+    /// Lets at most `per_lane` jobs of one lane run at once
+    /// ([`Store::claim_jobs_shared`]).
+    pub fn per_lane(self, per_lane: u32) -> WorkerPool {
+        WorkerPool { per_lane, ..self }
     }
 
     /// Claims and runs jobs until `shutdown` is cancelled, then waits up to
@@ -132,7 +141,7 @@ impl WorkerPool {
                 match self
                     .app
                     .store
-                    .claim_jobs(&self.id, &kinds, free as u32, LEASE)
+                    .claim_jobs_shared(&self.id, &kinds, free as u32, self.per_lane, LEASE)
                     .await
                 {
                     Ok(jobs) => {

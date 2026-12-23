@@ -110,7 +110,7 @@ async fn ensure_head_job(
     }
     let delivery: String = head.try_get("id")?;
     let account: String = head.try_get("account_id")?;
-    let job = enqueue(&mut *conn, deliver_job(&account, &delivery)).await?;
+    let job = enqueue(&mut *conn, deliver_job(&account, target, &delivery)).await?;
     sqlx::query("UPDATE connect_delivery SET job_id = $1 WHERE id = $2")
         .bind(job.to_string())
         .bind(&delivery)
@@ -208,6 +208,24 @@ impl ConnectTx for PgTx {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {CONFIG_COLUMNS} FROM connect_config
              WHERE account_id = $1 AND connect_id = $2"
+        )))
+        .bind(account.to_string())
+        .bind(i64::from(connect_id))
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(config_row)
+        .transpose()
+    }
+
+    async fn lock_connect_config(
+        &mut self,
+        account: AccountId,
+        connect_id: u32,
+    ) -> Result<Option<ConnectConfigRow>, StoreError> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {CONFIG_COLUMNS} FROM connect_config
+             WHERE account_id = $1 AND connect_id = $2 FOR UPDATE"
         )))
         .bind(account.to_string())
         .bind(i64::from(connect_id))

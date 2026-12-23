@@ -764,6 +764,8 @@ pub struct Faults {
     /// How many Connect deliveries were added, also in a transaction that
     /// did not commit.
     pub deliveries: AtomicUsize,
+    /// Calls of `lock_connect_config`.
+    pub config_locks: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
     /// Every job enqueued through the REST state's store, in order, with the
@@ -784,6 +786,7 @@ impl Faults {
             release: Notify::new(),
             insert_envelope_calls: AtomicUsize::new(0),
             deliveries: AtomicUsize::new(0),
+            config_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
         }
@@ -885,7 +888,7 @@ fault_store! {
     ping() -> Result<(), StoreError>;
     instance() -> Result<Option<InstanceInfo>, StoreError>;
     init_instance(master_key_id: &str) -> Result<(), StoreError>;
-    claim_jobs(worker: &str, kinds: &[&str], max: u32, lease: StdDuration)
+    claim_jobs_shared(worker: &str, kinds: &[&str], max: u32, per_lane: u32, lease: StdDuration)
         -> Result<Vec<Job>, StoreError>;
     heartbeat(id: JobId, token: &str, lease: StdDuration) -> Result<(), StoreError>;
     complete_job(id: JobId, token: &str) -> Result<(), StoreError>;
@@ -990,6 +993,15 @@ macro_rules! fault_connect_tx {
             ) -> Result<Option<(Uuid, u64)>, StoreError> {
                 self.faults.deliveries.fetch_add(1, Ordering::SeqCst);
                 self.inner.append_delivery(delivery).await
+            }
+
+            async fn lock_connect_config(
+                &mut self,
+                account: AccountId,
+                connect_id: u32,
+            ) -> Result<Option<ConnectConfigRow>, StoreError> {
+                self.faults.config_locks.fetch_add(1, Ordering::SeqCst);
+                self.inner.lock_connect_config(account, connect_id).await
             }
 
             $(

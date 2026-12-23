@@ -63,7 +63,10 @@ async fn documents_keep_their_text() {
         ("txt", b"marker-txt", "marker-txt"),
         ("rtf", b"{\\rtf1 marker-rtf}", "marker-rtf"),
     ] {
-        let pdf = client.convert(&input(extension, content)).await.unwrap();
+        let pdf = client
+            .convert(&input(extension, content), u64::MAX)
+            .await
+            .unwrap();
         let pdf = Document::open(pdf.to_vec()).unwrap();
         assert_eq!(pdf.pages().len(), 1, "{extension}");
         let text = text(&pdf);
@@ -82,7 +85,7 @@ async fn documents_keep_their_text() {
 #[tokio::test]
 async fn an_image_becomes_a_page_without_text() {
     let Some(client) = closed() else { return };
-    let pdf = client.convert(&input("png", PNG)).await.unwrap();
+    let pdf = client.convert(&input("png", PNG), u64::MAX).await.unwrap();
     let pdf = Document::open(pdf.to_vec()).unwrap();
     assert_eq!((pdf.pages().len(), text(&pdf).as_str()), (1, ""));
 }
@@ -122,11 +125,11 @@ async fn a_linked_address_is_not_fetched() {
         );
         let document = input(extension, page.as_bytes());
         // It may convert without the sheet, or fail.
-        let outcome = closed.convert(&document).await;
+        let outcome = closed.convert(&document, u64::MAX).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(*log.lock().unwrap(), [""; 0], "{extension}: {outcome:?}");
 
-        open.convert(&document).await.unwrap();
+        open.convert(&document, u64::MAX).await.unwrap();
         let seen = std::mem::take(&mut *log.lock().unwrap());
         // Gotenberg 9.16 refuses the second by itself, on any network.
         if extension == "html" {

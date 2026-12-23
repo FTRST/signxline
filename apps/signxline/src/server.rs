@@ -276,7 +276,8 @@ async fn run(
                 app.clone(),
                 crate::worker::connect_handlers(&connect)?,
                 usize::try_from(connect.workers)?,
-            ),
+            )
+            .per_lane(connect.workers.div_ceil(2)),
         ];
         for pool in pools {
             let stop = shutdown.clone();

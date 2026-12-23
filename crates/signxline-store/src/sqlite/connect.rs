@@ -110,7 +110,7 @@ async fn ensure_head_job(
     }
     let delivery: String = head.try_get("id")?;
     let account: String = head.try_get("account_id")?;
-    let job = enqueue(&mut *conn, deliver_job(&account, &delivery)).await?;
+    let job = enqueue(&mut *conn, deliver_job(&account, target, &delivery)).await?;
     sqlx::query("UPDATE connect_delivery SET job_id = ?1 WHERE id = ?2")
         .bind(job.to_string())
         .bind(&delivery)
@@ -216,6 +216,15 @@ impl ConnectTx for SqliteTx {
         .as_ref()
         .map(config_row)
         .transpose()
+    }
+
+    async fn lock_connect_config(
+        &mut self,
+        account: AccountId,
+        connect_id: u32,
+    ) -> Result<Option<ConnectConfigRow>, StoreError> {
+        // Every transaction holds the write lock from its start.
+        self.get_connect_config(account, connect_id).await
     }
 
     async fn connect_configs(

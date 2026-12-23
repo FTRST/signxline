@@ -360,6 +360,54 @@ async fn bad_values_are_refused() {
     assert_refused(&put(&e, &token, &change).await, BAD_PARAM, "nobody left");
 }
 
+/// Two updates at once lose nothing only if each locks what it reads
+/// (`concurrent_config_updates_keep_both` in the store's tests).
+#[tokio::test]
+async fn an_update_locks_the_configuration() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    post(&e, &token, &minimal()).await;
+    let locks = || {
+        e.faults
+            .config_locks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(locks(), 0);
+    let (status, _) = put(&e, &token, &json!({"connectId": "1", "name": "y"})).await;
+    assert_eq!((status, locks()), (StatusCode::OK, 1));
+}
+
+/// The settings are read at every change and every attempt, so their texts
+/// have limits, in an envelope's own notification too.
+#[tokio::test]
+async fn long_texts_are_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let url = |len: usize| {
+        let start = "https://hooks.example.test/";
+        format!("{start}{}", "x".repeat(len - start.len()))
+    };
+    let data = |len| json!({"version": "restv2.1", "includeData": ["x".repeat(len)]});
+    for (field, longest, longer) in [
+        ("name", json!("x".repeat(500)), json!("x".repeat(501))),
+        ("urlToPublishTo", json!(url(2048)), json!(url(2049))),
+        ("events", json!(["x".repeat(100)]), json!(["x".repeat(101)])),
+        ("eventData", data(100), data(101)),
+    ] {
+        let (status, body) = post(&e, &token, &with(json!({ field: longest }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{field}: {body}");
+        let refused = post(&e, &token, &with(json!({ field: longer }))).await;
+        assert_refused(&refused, "INVALID_REQUEST_PARAMETER", field);
+    }
+    let long: NotificationInput = serde_json::from_value(json!({
+        "url": "https://hooks.example.test/",
+        "events": ["x".repeat(101)],
+        "eventData": {"version": "restv2.1"},
+    }))
+    .unwrap();
+    assert!(long.into_settings(false).is_err());
+}
+
 #[tokio::test]
 async fn the_21st_configuration_is_refused() {
     let e = env().await;

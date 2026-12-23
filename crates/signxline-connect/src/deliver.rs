@@ -19,7 +19,7 @@ use signxline_store::{
     Account, BlobMeta, Blobs, ConnectTarget, DeliveryRow, DeliveryStatus, Store, StoreError, Tx,
     Viewer,
 };
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::client::{Attempt, Client, NOT_ALLOWED};
@@ -30,6 +30,11 @@ use crate::settings::Settings;
 /// The attempts of a delivery whose receiver wants failures tried again: on
 /// the store's backoff the last is about 23.4 hours after the first (D-0176).
 pub const MAX_ATTEMPTS: u32 = 33;
+
+/// Once an event is this old, its next failure is its last (D-0176). Events
+/// wait for the one before them, so without an end to it a receiver that is
+/// gone would get a day of attempts for each event of an envelope in turn.
+pub const MAX_AGE: Duration = Duration::days(3);
 
 /// The most receivers remembered as warned about.
 const MAX_WARNED: usize = 10_000;
@@ -157,7 +162,8 @@ impl Deliverer {
             }
             Attempt::Refused => self.give_up(store, &delivery, None, NOT_ALLOWED).await,
             Attempt::Failed { status, error }
-                if delivery.attempts >= max_attempts(settings.as_ref()) =>
+                if delivery.attempts >= max_attempts(settings.as_ref())
+                    || OffsetDateTime::now_utc() - delivery.occurred_at > MAX_AGE =>
             {
                 self.give_up(store, &delivery, status, &error).await
             }

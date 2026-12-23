@@ -28,6 +28,8 @@ const OTHER: &str = "application/octet-stream";
 #[derive(Default)]
 struct FakeConverter {
     seen: Mutex<Vec<String>>,
+    /// The limits it was given.
+    allowed: Mutex<Vec<u64>>,
     /// Accepts nothing, as without a sidecar.
     gone: AtomicBool,
     /// How long the last endless conversion was waited for.
@@ -40,7 +42,8 @@ impl Converter for FakeConverter {
         !self.gone.load(Ordering::SeqCst) && ["docx", "html"].contains(&file_extension)
     }
 
-    async fn convert(&self, input: &ConvertInput) -> Result<Bytes, ConvertError> {
+    async fn convert(&self, input: &ConvertInput, max_bytes: u64) -> Result<Bytes, ConvertError> {
+        self.allowed.lock().unwrap().push(max_bytes);
         self.seen.lock().unwrap().push(input.file_extension.clone());
         if input.bytes.starts_with(b"broken") {
             return Err(ConvertError::Status(500));
@@ -313,6 +316,44 @@ async fn a_failed_conversion_changes_nothing() {
     // 30 s, and 20 s for each of the two.
     let waited = converter.waited.lock().unwrap().as_secs_f64();
     assert!((65.0..=70.1).contains(&waited), "{waited}");
+}
+
+/// Small files can make large PDFs, so those count against the envelope's
+/// limit too, together with the PDFs it came with.
+#[tokio::test]
+async fn converted_pdfs_keep_to_the_envelopes_limit() {
+    let converter = Arc::new(FakeConverter::default());
+    let given = converter.clone();
+    let config = ApiConfig {
+        document_max_bytes: 100,
+        envelope_max_bytes: 100,
+        ..ApiConfig::default()
+    };
+    let e = env_built(config, |state| state.converter = given).await;
+    let token = e.token_a(&e.sender_a).await;
+    // Each becomes a PDF of 18 bytes, beside one of 50.
+    let documents = |n: u32| -> Value {
+        let words = (2..n + 2).map(|id| named(id, "a.docx", b"word"));
+        [named(1, "b.pdf", &pdf(50))]
+            .into_iter()
+            .chain(words)
+            .collect()
+    };
+    let id = e
+        .create_envelope(&token, &definition("sent", documents(2)))
+        .await;
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Sent);
+    assert_eq!(*converter.allowed.lock().unwrap(), [50, 32]);
+    let blobs = e.blob_count();
+
+    let answer = post(&e, &token, &definition("sent", documents(3))).await;
+    assert_code(&answer, "UNABLE_TO_LOAD_DOCUMENT");
+    assert_eq!(answer.1["message"], "Document 4 could not be loaded.");
+    let id = e
+        .create_envelope(&token, &definition("created", documents(3)))
+        .await;
+    assert_code(&send(&e, &token, id).await, "UNABLE_TO_LOAD_DOCUMENT");
+    assert_eq!(e.blob_count(), blobs + 4);
 }
 
 /// The sidecar was taken out of the configuration after the draft was made.

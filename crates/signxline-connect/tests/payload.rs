@@ -161,6 +161,33 @@ fn documents_go_along_unless_too_large() {
     assert!(!text.contains("b25l") && !text.contains("documentsOmitted"));
 }
 
+/// The rest of a summary can be too large as well: a long message to the
+/// recipients is in it.
+#[test]
+fn a_summary_goes_when_it_is_too_large() {
+    let mut snapshot = snapshot();
+    snapshot["emailBlurb"] = json!("x".repeat(5000));
+    let documents = BTreeMap::from([(1, b"one".to_vec())]);
+    for (parts, documents_too) in [(&["documents"][..], true), (&["recipients"], false)] {
+        let settings = settings(parts);
+        let m = message(ConnectEvent::RecipientSent, &settings, Some(&snapshot));
+        let body = m.body(Some(&documents), 1000).unwrap();
+        assert!(body.len() <= 1000);
+        let data = &parse(body)["data"];
+        assert_eq!(data["summaryOmitted"], true);
+        assert_eq!(data.get("documentsOmitted").is_some(), documents_too);
+        assert!(data.get("envelopeSummary").is_none());
+        assert_eq!(data["recipientId"], "1");
+        let whole = parse(m.body(Some(&documents), MAX).unwrap());
+        assert!(whole["data"].get("summaryOmitted").is_none());
+    }
+    // Nothing is said to be missing that wasn't asked for.
+    let settings = settings(&[]);
+    let m = message(ConnectEvent::EnvelopeSent, &settings, Some(&snapshot));
+    let text = String::from_utf8(m.body(None, 1).unwrap()).unwrap();
+    assert!(!text.contains("Omitted"));
+}
+
 #[test]
 fn sizes_count_as_base64() {
     assert!(documents_fit([3, 4], 12));

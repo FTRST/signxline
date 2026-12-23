@@ -1,11 +1,14 @@
 //! The `convert` configuration section (spec §9). As with `api`, the app's
 //! `Config` holds it and checks its ranges.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// `convert`: the Gotenberg sidecar.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` shows the URL only once it is known to hold no password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConvertConfig {
     /// The sidecar's base URL, as `http://gotenberg:3000`. Without one only
@@ -24,6 +27,16 @@ impl Default for ConvertConfig {
             timeout_secs: 30,
             max_output_bytes: 52_428_800,
         }
+    }
+}
+
+impl fmt::Debug for ConvertConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConvertConfig")
+            .field("gotenberg_url", &self.base_url())
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .finish()
     }
 }
 
@@ -64,6 +77,24 @@ mod tests {
             ..ConvertConfig::default()
         }
         .base_url()
+    }
+
+    #[test]
+    fn debug_shows_no_password() {
+        let shown = |url: &str| {
+            let gotenberg_url = Some(url.to_owned());
+            format!(
+                "{:?}",
+                ConvertConfig {
+                    gotenberg_url,
+                    ..ConvertConfig::default()
+                }
+            )
+        };
+        assert!(shown("http://gotenberg:3000").contains("http://gotenberg:3000"));
+        for url in ["http://ann:marker@gotenberg/", "marker"] {
+            assert!(!shown(url).contains("marker"), "{}", shown(url));
+        }
     }
 
     #[test]

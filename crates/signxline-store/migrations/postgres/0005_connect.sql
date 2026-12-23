@@ -11,6 +11,10 @@ ALTER TABLE document ADD COLUMN source_blob_id TEXT REFERENCES blob (id);
 ALTER TABLE document ADD COLUMN source_extension TEXT;
 CREATE UNIQUE INDEX document_source_blob ON document (source_blob_id);
 
+-- Jobs that share a limit on how many run at once: the webhook messages to
+-- one receiver, which must not hold up the others.
+ALTER TABLE job ADD COLUMN lane TEXT;
+
 CREATE TABLE connect_config (
     account_id TEXT NOT NULL REFERENCES account (id),
     connect_id BIGINT NOT NULL,

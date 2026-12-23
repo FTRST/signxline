@@ -5,7 +5,9 @@
 //! looked up by the client's own resolver, which refuses it if any address it
 //! has is not allowed, and the connection goes to one of the addresses it
 //! checked: there is no second lookup to answer differently. Redirects are
-//! not followed and proxies not used, since either would go around both.
+//! not followed and proxies not used, since either would go around both. Nor
+//! is the operating system asked to verify certificates: on macOS and Windows
+//! it can fetch the URLs that a receiver's certificate names.
 
 use std::error::Error;
 use std::future::Future;
@@ -15,9 +17,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::Certificate;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::redirect::Policy;
+use rustls::RootCertStore;
 
 use crate::config::ConnectConfig;
 use crate::guard::{allowed, check_url};
@@ -77,7 +81,27 @@ impl Resolve for GuardedResolver {
     }
 }
 
-/// Posts messages to receivers. Clones share their connections.
+/// The system's root certificates. Ones that do not parse are left out;
+/// without any, no `https` receiver can be reached, which is logged here.
+fn system_roots() -> Vec<Certificate> {
+    let mut store = RootCertStore::empty();
+    let found = rustls_native_certs::load_native_certs();
+    let roots: Vec<_> = found
+        .certs
+        .into_iter()
+        .filter(|cert| store.add(cert.clone()).is_ok())
+        .filter_map(|cert| Certificate::from_der(&cert).ok())
+        .collect();
+    if roots.is_empty() {
+        tracing::warn!(
+            errors = ?found.errors,
+            "no root certificates on this system: webhooks to https receivers will fail"
+        );
+    }
+    roots
+}
+
+/// Posts messages to receivers. Each goes over a connection of its own.
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -97,6 +121,10 @@ impl Client {
             .timeout(Duration::from_secs(config.timeout_secs))
             .redirect(Policy::none())
             .no_proxy()
+            .tls_certs_only(system_roots())
+            // Senders choose the receivers: idle connections to ever new ones
+            // would add up until the process has no file left to open.
+            .pool_max_idle_per_host(0)
             .https_only(!allow_private)
             .dns_resolver(GuardedResolver {
                 lookup,

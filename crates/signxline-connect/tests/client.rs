@@ -139,3 +139,69 @@ async fn failures_say_why_without_the_url() {
         .await;
     assert_eq!(sent, failed(None, "could not connect"));
 }
+
+/// Senders can name any number of receivers, so no connection is kept.
+#[tokio::test]
+async fn no_connection_is_kept() {
+    let r = Receiver::start(StatusCode::OK).await;
+    let client = Client::new(&private()).unwrap();
+    for n in 1..4 {
+        let sent = client.post(&r.url("/"), vec![], &[]).await;
+        assert_eq!(sent, Attempt::Delivered(200));
+        assert_eq!(r.connections(), n);
+    }
+}
+
+/// A certificate can name a URL where its issuer's is found. Fetching it
+/// would be a request to an address the receiver chose, past the guard.
+#[tokio::test]
+async fn a_certificates_urls_are_not_fetched() {
+    let named = Receiver::start(StatusCode::OK).await;
+    // authorityInfoAccess: SEQUENCE { SEQUENCE { caIssuers, [6] url } }.
+    let der = |tag: u8, content: &[u8]| -> Vec<u8> {
+        let len = u8::try_from(content.len()).unwrap();
+        assert!(len < 128);
+        [&[tag, len], content].concat()
+    };
+    let ca_issuers = [0x2b, 6, 1, 5, 5, 7, 0x30, 2];
+    let url = named.url("/issuer.cer");
+    let access = [der(6, &ca_issuers), der(0x86, url.as_bytes())].concat();
+    let access = der(0x30, &der(0x30, &access));
+    let oid = [1, 3, 6, 1, 5, 5, 7, 1, 1];
+    let host = "hooks.example.test";
+    let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).unwrap();
+    params.custom_extensions = vec![rcgen::CustomExtension::from_oid_content(&oid, access)];
+    // Signed by an issuer the client has to look for.
+    let mut issuer = rcgen::CertificateParams::new(vec![]).unwrap();
+    issuer.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let issuer = rcgen::Issuer::new(issuer, rcgen::KeyPair::generate().unwrap());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, &issuer).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let refused = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        acceptor.accept(stream).await.is_err()
+    });
+
+    let config = ConnectConfig {
+        timeout_secs: 20,
+        ..private()
+    };
+    let client = Client::with_lookup(&config, answers(&["127.0.0.1"])).unwrap();
+    let sent = client
+        .post(&format!("https://{host}:{port}/"), vec![], &[])
+        .await;
+    assert_eq!(sent, failed(None, "could not connect"));
+    assert!(refused.await.unwrap(), "the certificate was not refused");
+    assert_eq!(named.connections(), 0);
+}

@@ -83,6 +83,23 @@ pub trait Store: Send + Sync {
         kinds: &[&str],
         max: u32,
         lease: Duration,
+    ) -> Result<Vec<Job>, StoreError> {
+        self.claim_jobs_shared(worker, kinds, max, u32::MAX, lease)
+            .await
+    }
+
+    /// [`claim_jobs`](Self::claim_jobs) that keeps one lane
+    /// ([`NewJob::lane`]) from holding up the others: a lane gets no job
+    /// while `per_lane` of its jobs are running, whoever runs them, and the
+    /// lanes with the fewest go first. Workers that claim at the same moment
+    /// can go over `per_lane` between them.
+    async fn claim_jobs_shared(
+        &self,
+        worker: &str,
+        kinds: &[&str],
+        max: u32,
+        per_lane: u32,
+        lease: Duration,
     ) -> Result<Vec<Job>, StoreError>;
 
     /// Extends the claim `token` on job `id` to `lease` from now.

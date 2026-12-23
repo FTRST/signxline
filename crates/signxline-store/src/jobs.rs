@@ -22,6 +22,9 @@ pub struct NewJob {
     /// A key that matches a queued or running job enqueues nothing and
     /// returns that job's ID instead.
     pub dedupe_key: Option<String>,
+    /// Jobs of one lane share what `claim_jobs_shared` allows a lane. One
+    /// without a lane is not limited.
+    pub lane: Option<String>,
 }
 
 impl Default for NewJob {
@@ -32,6 +35,7 @@ impl Default for NewJob {
             run_at: None,
             max_attempts: 10,
             dedupe_key: None,
+            lane: None,
         }
     }
 }

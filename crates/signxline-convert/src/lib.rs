@@ -49,7 +49,7 @@ pub enum ConvertError {
     Status(u16),
     #[error("the converter's answer is not a PDF")]
     NotPdf,
-    #[error("the PDF is larger than convert.max_output_bytes")]
+    #[error("the PDF is larger than allowed")]
     TooLarge,
 }
 
@@ -59,7 +59,9 @@ pub trait Converter: Send + Sync {
     /// Whether it takes documents of this extension (lower case, without the
     /// dot). Never for `pdf`, which needs no conversion.
     fn accepts(&self, file_extension: &str) -> bool;
-    async fn convert(&self, input: &ConvertInput) -> Result<Bytes, ConvertError>;
+    /// The PDF, of at most `max_bytes`; a larger one is
+    /// [`ConvertError::TooLarge`].
+    async fn convert(&self, input: &ConvertInput, max_bytes: u64) -> Result<Bytes, ConvertError>;
 }
 
 /// The converter when no sidecar is configured.
@@ -72,7 +74,7 @@ impl Converter for NoConverter {
         false
     }
 
-    async fn convert(&self, _: &ConvertInput) -> Result<Bytes, ConvertError> {
+    async fn convert(&self, _: &ConvertInput, _: u64) -> Result<Bytes, ConvertError> {
         Err(ConvertError::Unsupported)
     }
 }
