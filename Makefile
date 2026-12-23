@@ -22,7 +22,8 @@ CONVERT_PROXY_IMAGE := docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e78
 CONVERT_NAME := signxline-test-convert
 CONVERT_PORT ?= 53000
 CONVERT_OPEN_PORT ?= 53001
-CONVERT_CLEAN := docker rm -f $(CONVERT_NAME) $(CONVERT_NAME)-proxy $(CONVERT_NAME)-open >/dev/null 2>&1; \
+CONVERT_HOST_PORT ?= 53002
+CONVERT_CLEAN := docker rm -f $(CONVERT_NAME) $(CONVERT_NAME)-proxy $(CONVERT_NAME)-open $(CONVERT_NAME)-host >/dev/null 2>&1; \
 	docker network rm $(CONVERT_NAME) >/dev/null 2>&1
 
 FUZZ_TOOLCHAIN := nightly-2026-11-30
@@ -68,11 +69,18 @@ test-s3:
 # network without a way out, as signxline needs it run; such a network
 # publishes no port, so a proxy that is on it and on the default one does. The
 # second is on the default network and shows what the first is kept from.
-# `host.docker.internal` is this machine, where a test listens.
+# `host.docker.internal` is this machine, where a test listens. An internal
+# network still has an address of the Docker host, its gateway, unless it is
+# `isolated` (Docker 28); `-host` is a service there that must stay out of reach.
 test-convert:
 	@$(CONVERT_CLEAN) || true
 	@trap '$(CONVERT_CLEAN)' EXIT; set -e; \
-	docker network create --internal $(CONVERT_NAME) >/dev/null; \
+	docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated \
+		$(CONVERT_NAME) >/dev/null; \
+	docker run -d --name $(CONVERT_NAME)-host --network host $(CONVERT_PROXY_IMAGE) \
+		caddy respond --listen :$(CONVERT_HOST_PORT) --header 'Content-Type: text/css' \
+		'p { color: red }' >/dev/null; \
+	gateway() { docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' $$1 | sed 's|0/.*|1|'; }; \
 	docker run -d --name $(CONVERT_NAME) --network $(CONVERT_NAME) \
 		--add-host host.docker.internal:host-gateway $(CONVERT_IMAGE) >/dev/null; \
 	docker create --name $(CONVERT_NAME)-proxy -p 127.0.0.1:$(CONVERT_PORT):3000 \
@@ -87,7 +95,10 @@ test-convert:
 	done; \
 	SIGNXLINE_TEST_GOTENBERG_URL=http://127.0.0.1:$(CONVERT_PORT) \
 	SIGNXLINE_TEST_GOTENBERG_OPEN_URL=http://127.0.0.1:$(CONVERT_OPEN_PORT) \
-	cargo test -p signxline-convert --test gotenberg -p signxline --test convert -- --nocapture
+	SIGNXLINE_TEST_GOTENBERG_HOST=http://$$(gateway $(CONVERT_NAME)):$(CONVERT_HOST_PORT) \
+	SIGNXLINE_TEST_GOTENBERG_OPEN_HOST=http://$$(gateway bridge):$(CONVERT_HOST_PORT) \
+	cargo test -p signxline-convert --test gotenberg -p signxline --test convert -- --nocapture \
+	|| { for name in open host; do docker logs --tail 30 $(CONVERT_NAME)-$$name; done; exit 1; }
 
 # Fetch the PDFs of the corpus, check them and run them. Needs the network once.
 # The files that are made in code run in `make test`.

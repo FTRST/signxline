@@ -73,7 +73,7 @@ async fn each_format_takes_its_route() {
     let (url, got) = fake(StatusCode::OK, PDF, Duration::ZERO).await;
     let client = client(&url, 1000);
     let office = [
-        "docx", "doc", "xlsx", "xls", "pptx", "odt", "rtf", "txt", "png", "jpg",
+        "docx", "doc", "xlsx", "xls", "pptx", "odt", "rtf", "txt", "png", "jpg", "jpeg",
     ];
     for extension in ["html", "htm"].into_iter().chain(office) {
         assert!(client.accepts(extension), "{extension}");
@@ -87,7 +87,7 @@ async fn each_format_takes_its_route() {
             .strip_prefix("multipart/form-data; boundary=")
             .unwrap();
         let (path, option, file) = if office.contains(&extension) {
-            let file = format!("document.{extension}");
+            let file = format!("document.{}", extension.replace("jpeg", "jpg"));
             ("libreoffice/convert", "exportFormFields", file)
         } else {
             let option = "failOnResourceLoadingFailed";

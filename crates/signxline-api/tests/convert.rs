@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 const OTHER: &str = "application/octet-stream";
 
-/// Takes `docx` and `html`, and answers with the PDF [`converted`] gives.
+/// Takes a few extensions, and answers with the PDF [`converted`] gives.
 #[derive(Default)]
 struct FakeConverter {
     seen: Mutex<Vec<String>>,
@@ -39,7 +39,8 @@ struct FakeConverter {
 #[async_trait]
 impl Converter for FakeConverter {
     fn accepts(&self, file_extension: &str) -> bool {
-        !self.gone.load(Ordering::SeqCst) && ["docx", "html"].contains(&file_extension)
+        !self.gone.load(Ordering::SeqCst)
+            && ["rtf", "html", "docx", "png"].contains(&file_extension)
     }
 
     async fn convert(&self, input: &ConvertInput, max_bytes: u64) -> Result<Bytes, ConvertError> {
@@ -53,6 +54,11 @@ impl Converter for FakeConverter {
             tokio::time::pause();
             let _resume = Resume(&self.waited, Instant::now());
             std::future::pending::<()>().await;
+        }
+        if input.bytes.starts_with(b"slow") {
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            tokio::time::resume();
         }
         Ok(converted(&input.bytes).into())
     }
@@ -111,7 +117,7 @@ async fn a_draft_keeps_its_originals() {
     let converter = Arc::new(FakeConverter::default());
     let e = converting(converter.clone()).await;
     let token = e.token_a(&e.sender_a).await;
-    let documents = json!([named(1, "a.docx", b"word"), named(2, "b.pdf", &pdf(50))]);
+    let documents = json!([named(1, "a.rtf", b"word"), named(2, "b.pdf", &pdf(50))]);
     let id = e
         .create_envelope(&token, &definition("created", documents))
         .await;
@@ -125,7 +131,7 @@ async fn a_draft_keeps_its_originals() {
     let body = json!({"documents": [
         named(1, "a.pdf", &pdf(60)),
         named(2, "b.html", b"<p>"),
-        named(3, "c.zip", b"PK"),
+        named(3, "c.zip", b"zip"),
         named(4, "d.pdf", b"word"),
     ]});
     let (status, answer) = e
@@ -141,7 +147,7 @@ async fn a_draft_keeps_its_originals() {
 
     let headers = [
         (header::CONTENT_TYPE, OTHER),
-        (header::CONTENT_DISPOSITION, "file; filename=\"new.docx\""),
+        (header::CONTENT_DISPOSITION, "file; filename=\"new.rtf\""),
     ];
     let content = b"new word".to_vec();
     let (status, answer) = e
@@ -158,7 +164,7 @@ async fn a_draft_keeps_its_originals() {
         .into_iter()
         .map(|d| (d.document_id, d.file_extension, d.source))
         .collect();
-    let expected = [(1, "docx".to_owned(), None), (2, "html".to_owned(), None)];
+    let expected = [(1, "rtf".to_owned(), None), (2, "html".to_owned(), None)];
     assert_eq!(extensions, expected);
     assert!(
         converter.seen.lock().unwrap().is_empty(),
@@ -175,12 +181,12 @@ async fn what_is_not_accepted_is_refused() {
         // Without a converter, only PDFs.
         (
             &env().await,
-            named(1, "a.docx", b"word"),
+            named(1, "a.rtf", b"word"),
             "UNSUPPORTED_FILE_TYPE",
         ),
         (
             &accepting,
-            named(1, "a.zip", b"PK"),
+            named(1, "a.zip", b"zip"),
             "UNSUPPORTED_FILE_TYPE",
         ),
         (
@@ -188,7 +194,7 @@ async fn what_is_not_accepted_is_refused() {
             named(1, "a.pdf", b"word"),
             "PDF_VALIDATION_FAILED",
         ),
-        (&accepting, named(1, "a.docx", b""), "NO_DOCUMENT_RECEIVED"),
+        (&accepting, named(1, "a.rtf", b""), "NO_DOCUMENT_RECEIVED"),
     ] {
         let token = e.token_a(&e.sender_a).await;
         let body = definition("created", json!([document]));
@@ -220,7 +226,7 @@ async fn send(e: &Env, token: &str, id: EnvelopeId) -> (StatusCode, Value) {
 /// Two documents to convert around one that is a PDF.
 fn mixed() -> Value {
     json!([
-        named(1, "a.docx", b"word"),
+        named(1, "a.rtf", b"word"),
         named(2, "b.pdf", &pdf(50)),
         named(3, "c.html", b"<p>"),
     ])
@@ -232,7 +238,7 @@ async fn assert_converted(e: &Env, token: &str, id: EnvelopeId) {
     let documents = e.read_documents(id).await;
     assert_eq!(documents.len(), 3);
     for (row, (name, original)) in documents.iter().zip([
-        ("a.docx", Some(("docx", &b"word"[..]))),
+        ("a.rtf", Some(("rtf", &b"word"[..]))),
         ("b.pdf", None),
         ("c.html", Some(("html", &b"<p>"[..]))),
     ]) {
@@ -280,7 +286,7 @@ async fn a_sent_draft_is_converted() {
     let (status, answer) = send(&e, &token, id).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_converted(&e, &token, id).await;
-    assert_eq!(*converter.seen.lock().unwrap(), ["docx", "html"]);
+    assert_eq!(*converter.seen.lock().unwrap(), ["rtf", "html"]);
 }
 
 /// A document that fails, or runs the budget out, is named; nothing of the
@@ -292,7 +298,7 @@ async fn a_failed_conversion_changes_nothing() {
     let token = e.token_a(&e.sender_a).await;
     let mut blobs = 0;
     for content in [&b"broken"[..], b"endless"] {
-        let documents = json!([named(1, "a.docx", b"word"), named(7, "b.docx", content)]);
+        let documents = json!([named(1, "a.rtf", b"word"), named(7, "b.rtf", content)]);
         let assert_named = |got: &(StatusCode, Value)| {
             assert_code(got, "UNABLE_TO_LOAD_DOCUMENT");
             assert_eq!(got.1["message"], "Document 7 could not be loaded.");
@@ -318,6 +324,58 @@ async fn a_failed_conversion_changes_nothing() {
     assert!((65.0..=70.1).contains(&waited), "{waited}");
 }
 
+/// A request ends where it is when its client goes away, without clean-up. A
+/// conversion is when that happens, so nothing is stored before it.
+#[tokio::test]
+async fn a_client_that_leaves_leaves_nothing() {
+    let e = converting(Arc::new(FakeConverter::default())).await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = json!([named(1, "b.pdf", &pdf(50)), named(2, "a.rtf", b"endless")]);
+    let body = definition("sent", documents);
+    let request = post(&e, &token, &body);
+    let left = tokio::time::timeout(Duration::from_secs(20), request).await;
+    assert!(left.is_err());
+    assert_eq!((e.envelope_count().await, e.blob_count()), (0, 0));
+}
+
+/// A send that starts over has what is left of its time, not all of it again.
+#[tokio::test]
+async fn both_runs_of_a_send_share_its_budget() {
+    let converter = Arc::new(FakeConverter::default());
+    let e = converting(converter.clone()).await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = json!([named(1, "a.rtf", b"slow")]);
+    let id = e
+        .create_envelope(&token, &definition("created", documents))
+        .await;
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    // 45 of 50 s, then 45 more.
+    assert_code(&send(&e, &token, id).await, "UNABLE_TO_LOAD_DOCUMENT");
+    assert_eq!(converter.seen.lock().unwrap().len(), 2);
+    assert_eq!(e.blob_count(), 1);
+}
+
+/// What is no Word file or picture at all is refused at once.
+#[tokio::test]
+async fn content_must_be_of_its_format() {
+    let e = converting(Arc::new(FakeConverter::default())).await;
+    let token = e.token_a(&e.sender_a).await;
+    for (name, content, accepted) in [
+        ("a.docx", &b"{\"error\":\"not found\"}"[..], false),
+        ("a.docx", b"PK\x03\x04 and more", true),
+        ("a.png", b"GIF89a", false),
+        ("a.png", b"\x89PNG\r\n\x1a\n and more", true),
+    ] {
+        let body = definition("created", json!([named(7, name, content)]));
+        let answer = post(&e, &token, &body).await;
+        if accepted {
+            assert_eq!(answer.0, StatusCode::CREATED, "{name}: {}", answer.1);
+        } else {
+            assert_code(&answer, "UNABLE_TO_LOAD_DOCUMENT");
+        }
+    }
+}
+
 /// Small files can make large PDFs, so those count against the envelope's
 /// limit too, together with the PDFs it came with.
 #[tokio::test]
@@ -333,7 +391,7 @@ async fn converted_pdfs_keep_to_the_envelopes_limit() {
     let token = e.token_a(&e.sender_a).await;
     // Each becomes a PDF of 18 bytes, beside one of 50.
     let documents = |n: u32| -> Value {
-        let words = (2..n + 2).map(|id| named(id, "a.docx", b"word"));
+        let words = (2..n + 2).map(|id| named(id, "a.rtf", b"word"));
         [named(1, "b.pdf", &pdf(50))]
             .into_iter()
             .chain(words)

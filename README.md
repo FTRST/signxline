@@ -125,13 +125,13 @@ key for the JWT grant.
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
   (`draft_retention_days`, 30) and how long a send may spend preparing its
-  documents (`send_budget_secs`, 30). A request body is read into memory
+  documents (`send_budget_secs`, 30; more when it converts, see below). A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
   needs, plus 1 MiB, so plan the memory for several at once. The worker
   purges deleted drafts, so a deployment without a process of role `worker`
   or `all` keeps them.
-- **Orphaned documents.** A crash can leave a stored object that no envelope
-  uses. With `api.sweep_orphans: true` the worker deletes such objects once a
+- **Orphaned documents.** A crash, or a client that disconnects while its
+  documents are stored, can leave a stored object that no envelope uses. With `api.sweep_orphans: true` the worker deletes such objects once a
   day, when they are older than a day and their account is in this database.
   It is off by default. Keep it off while another copy of the database (a
   staging clone, for example) uses the same bucket or directory, and after
@@ -153,11 +153,18 @@ key for the JWT grant.
   without it only PDFs are accepted. **Run it on a network without a way out:**
   a document can link to addresses and Gotenberg would fetch them, your
   internal ones included. signxline cannot check this. With Docker, use a
-  network made with `docker network create --internal`, joined by Gotenberg and
-  signxline, and give only signxline a second network. `make test-convert`
-  shows such a set-up. `convert` also sets the time per document
-  (`timeout_secs`, 30) and the largest PDF taken (`max_output_bytes`, 50 MiB).
-  A send may take up to 120 s when it converts.
+  network made with `docker network create --internal -o
+  com.docker.network.bridge.gateway_mode_ipv4=isolated`, joined by Gotenberg and
+  signxline, and give only signxline a second network. Without the option, which
+  needs Docker 28 or later, documents can still reach what the Docker host
+  itself serves. `make test-convert` shows such a set-up. HTML that links to a
+  picture or style sheet elsewhere can then not be converted; it must hold them
+  as `data:` URIs. `convert` also sets the time per document (`timeout_secs`,
+  30) and the largest PDF taken (`max_output_bytes`, 50 MiB). For more time per
+  document raise Gotenberg's own `--api-timeout` (30 s) and
+  `api.send_budget_secs` too: a send has that budget plus 20 s for each document
+  to convert, 120 s at most. A shutdown gives running requests 30 s; a send it
+  cuts off has sent nothing.
 - **Test certificates.** `signxline dev certs --out <dir>` writes a
   throwaway CA and a certificate for `localhost` and `127.0.0.1` (or each
   `--name`), and prints how to make each SDK's runtime trust the CA. For

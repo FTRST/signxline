@@ -67,7 +67,7 @@ async fn failures_log_no_secret() {
     };
     let pdf = envelope("a.pdf", format!("%PDF-1.7 {content}"));
     e.call(Method::POST, "/envelopes", pdf).await;
-    let word = envelope("a.docx", content.clone());
+    let word = envelope("a.doc", content.clone());
     let (status, _) = e.send(Method::POST, "/envelopes", word).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(sidecar.requests().len(), 1);

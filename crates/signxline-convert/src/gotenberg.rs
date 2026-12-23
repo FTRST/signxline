@@ -17,7 +17,7 @@ const HTML: &[&str] = &["html", "htm"];
 /// What LibreOffice converts. Images too: signxline never decodes one itself
 /// (D-0177).
 const OFFICE: &[&str] = &[
-    "docx", "doc", "xlsx", "xls", "pptx", "odt", "rtf", "txt", "png", "jpg",
+    "docx", "doc", "xlsx", "xls", "pptx", "odt", "rtf", "txt", "png", "jpg", "jpeg",
 ];
 
 /// Has a Gotenberg sidecar convert documents.
@@ -33,15 +33,19 @@ impl Gotenberg {
     /// [`ConvertConfig::base_url`]'s. The address is the operator's, usually
     /// a private one, so Connect's address guard has no place here.
     pub fn new(base_url: String, config: &ConvertConfig) -> Result<Gotenberg, reqwest::Error> {
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .user_agent(concat!("signxline-convert/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(config.timeout_secs))
             // Documents go to the sidecar and nowhere else.
             .redirect(Policy::none())
-            .no_proxy()
-            .build()?;
+            .no_proxy();
+        if base_url.starts_with("http:") {
+            // Nothing to verify, as no redirect is followed. By default the
+            // client can't be made on a system without root certificates.
+            http = http.tls_certs_only([]);
+        }
         Ok(Gotenberg {
-            http,
+            http: http.build()?,
             base_url,
             max_output_bytes: config.max_output_bytes,
         })
@@ -62,6 +66,11 @@ impl Converter for Gotenberg {
                 .file("index.html", &input.bytes);
             ("chromium/convert/html", form)
         } else if OFFICE.contains(&extension) {
+            let extension = if extension == "jpeg" {
+                "jpg"
+            } else {
+                extension
+            };
             let form = Form::new()
                 .field("exportFormFields", "true")
                 .file(&format!("document.{extension}"), &input.bytes);

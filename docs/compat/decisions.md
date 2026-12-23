@@ -274,7 +274,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Documents:** a listed document without content is
     `NO_DOCUMENT_RECEIVED`. A multipart part that names no listed document
     is `INVALID_REQUEST_PARAMETER`. A preparation that runs past
-    `api.send_budget_secs` is `UNABLE_TO_LOAD_DOCUMENT`, naming the first
+    `api.send_budget_secs` (longer with documents to convert, D-0177) is `UNABLE_TO_LOAD_DOCUMENT`, naming the first
     document.
   - **File type:** without a `fileExtension`, the text after the last dot of
     the name counts only when it is a known file extension, so "Contract
@@ -1145,13 +1145,20 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   documentation, read 2026-12-22.
 - **Decision:**
   - A Gotenberg sidecar converts `html`, `htm`, `docx`, `doc`, `xlsx`, `xls`,
-    `pptx`, `odt`, `rtf`, `txt`, `png` and `jpg`. Without one they are
+    `pptx`, `odt`, `rtf`, `txt`, `png`, `jpg` and `jpeg`. Without one they are
     `UNSUPPORTED_FILE_TYPE`.
+  - A `docx`, `xlsx`, `pptx`, `odt`, `png`, `jpg` or `jpeg` that doesn't begin
+    as its format does is `UNABLE_TO_LOAD_DOCUMENT` when it is received. The
+    converter would print it as text.
+  - A new content of a draft's document is read by the `fileExtension` or
+    `name` that comes with it, and as a PDF without either; the stored name
+    plays no part.
+  - HTML that links to anything outside itself can't be converted.
   - A document is converted when its envelope is sent. The original is kept,
     and a draft serves the original. A document that cannot be converted is
     `UNABLE_TO_LOAD_DOCUMENT` with its ID, and nothing is sent.
   - A send has `api.send_budget_secs` plus 20 s for each document to convert,
-    at most 120 s.
+    at most 120 s, also when it has to start over.
   - The PDFs of an envelope, converted ones included, keep to
     `api.envelope_max_bytes` together. The document that goes over is
     `UNABLE_TO_LOAD_DOCUMENT`.

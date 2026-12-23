@@ -10,20 +10,21 @@
 //! the raw JSON ([`crate::fields`], D-0005); the definition is parsed and
 //! checked (`status` `created` or `sent`, documents, recipients, custom
 //! fields); a send is checked against the core state machine; the documents
-//! are received within the limits and put as blobs; access codes are hashed
-//! with argon2id in `spawn_blocking`; a send converts the documents
-//! that are not PDFs and prepares them all within a budget
-//! ([`send_budget`]), and puts the new PDFs as blobs beside the originals; then one transaction writes
-//! the envelope, its blob metas, documents, recipients and custom fields and
+//! are received within the limits; a send converts those that are not PDFs
+//! and prepares them all within a budget ([`send_budget`]); the documents are
+//! put as blobs, the new PDFs beside their originals; access codes are hashed
+//! with argon2id in `spawn_blocking`; then one transaction writes the envelope, its blob metas, documents, recipients and custom fields and
 //! the audit events of the core transitions (`create`, then `send`), and
 //! commits. Decoding, hashing, blob writes and preparation never run while a
 //! transaction is open.
 //!
 //! Every failure before `commit` is called deletes the blobs the request
-//! put, converted PDFs included, and nothing is committed. From the call to `commit` on nothing is
-//! deleted, whether `commit` fails or the request's future is dropped (the
-//! client went away): the commit may have been applied, and the sweep
-//! (Task 10) removes objects whose `blob` rows never landed. A new envelope
+//! put, converted PDFs included, and nothing is committed. From the call to
+//! `commit` on nothing is deleted: the commit may have been applied. Nor is
+//! anything when the request's future is dropped (the client went away),
+//! which is why the conversion, the one step that takes long, comes before
+//! the first blob. The sweep (Task 10) removes objects whose `blob` rows
+//! never landed. A new envelope
 //! has a new ID, so there is no compare-and-set to retry; a store error,
 //! `Conflict` included, is a server fault (`500`).
 //!
@@ -152,6 +153,16 @@ pub async fn create_envelope(
     } = checked;
     let received = intake::receive(&state.config, documents, parts.as_mut()).await?;
     drop(parts);
+    let pdfs = if sent.is_some() {
+        let inputs = received.iter().map(|doc| PreparedInput {
+            document_id: doc.document_id,
+            file_extension: doc.file_extension.clone(),
+            bytes: doc.bytes.clone(),
+        });
+        prepare(&state, inputs.collect(), Instant::now()).await?
+    } else {
+        vec![None; received.len()]
+    };
     let metas = intake::put_all(&state.blobs, &caller.account, &received).await?;
 
     let new = NewEnvelope {
@@ -166,7 +177,7 @@ pub async fn create_envelope(
         draft,
         sent,
     };
-    match finish(&state, &caller, new, &received, &metas).await {
+    match finish(&state, &caller, new, &received, &metas, pdfs).await {
         Ok(summary) => Ok((StatusCode::CREATED, Json(summary))),
         Err(Failure::BeforeCommit(err)) => {
             intake::discard(&state.blobs, &metas).await;
@@ -312,14 +323,15 @@ struct NewEnvelope {
     sent: Option<Transition>,
 }
 
-/// The rest of a create, after the blobs are put: hashing, conversion and
-/// preparation, the blobs of the PDFs converted, and the one transaction.
+/// The rest of a create, after the blobs of the documents are put: hashing,
+/// the blobs of the PDFs converted, and the one transaction.
 async fn finish(
     state: &ApiState,
     caller: &Caller,
     mut new: NewEnvelope,
     received: &[Received],
     metas: &[BlobMeta],
+    pdfs: Vec<Option<Bytes>>,
 ) -> Result<EnvelopeSummary, Failure> {
     let mut hashes = Vec::with_capacity(new.recipients.len());
     for recipient in &mut new.recipients {
@@ -328,19 +340,10 @@ async fn finish(
             None => None,
         });
     }
-    let mut pdfs = vec![None; received.len()];
+    let pdfs = put_pdfs(state, &caller.account, pdfs).await?;
     if new.sent.is_some() {
-        let inputs: Vec<PreparedInput> = received
-            .iter()
-            .map(|doc| PreparedInput {
-                document_id: doc.document_id,
-                file_extension: doc.file_extension.clone(),
-                bytes: doc.bytes.clone(),
-            })
-            .collect();
-        pdfs = put_pdfs(state, &caller.account, prepare(state, inputs).await?).await?;
-        // Preparation may take long: the envelope is created and sent now,
-        // so the transition is made again with this time.
+        // Preparation may have taken long: the envelope is created and sent
+        // now, so the transition is made again with this time.
         new.now = now_millis(&*state.oauth.clock);
     }
     let written = write_new(state, caller, new, received, metas, &pdfs, hashes).await;
@@ -433,7 +436,7 @@ fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
 }
 
 /// Converts the documents that are not PDFs, one after the other, then runs
-/// the preparer on all, both within [`send_budget`]. Gives the new PDF of
+/// the preparer on all, both within [`send_budget`] of `start`. Gives the new PDF of
 /// each document, `None` for one that was a PDF.
 ///
 /// A document the converter doesn't accept (its sidecar is gone since the
@@ -448,13 +451,14 @@ fn send_budget(config: &ApiConfig, to_convert: usize) -> Duration {
 async fn prepare(
     state: &ApiState,
     mut inputs: Vec<PreparedInput>,
+    start: Instant,
 ) -> Result<Vec<Option<Bytes>>, ApiError> {
     let is_pdf = |doc: &PreparedInput| doc.file_extension == PDF;
     for doc in &inputs {
         intake::check_extension(&*state.converter, &doc.file_extension)?;
     }
     let to_convert = inputs.iter().filter(|doc| !is_pdf(doc)).count();
-    let deadline = Instant::now() + send_budget(&state.config, to_convert);
+    let deadline = start + send_budget(&state.config, to_convert);
 
     let given = inputs.iter().filter(|doc| is_pdf(doc));
     let given = given.map(|doc| doc.bytes.len() as u64).sum();
@@ -1042,13 +1046,15 @@ impl Update {
 }
 
 /// Sends a draft: at most [`SEND_ATTEMPTS`] runs of [`send_once`], each on
-/// fresh rows, then `ENVELOPE_INVALID_STATUS` (D-0137).
+/// fresh rows and all within one budget, then `ENVELOPE_INVALID_STATUS`
+/// (D-0137).
 async fn send_draft(
     target: &Target<'_>,
     update: &Update,
 ) -> Result<EnvelopeUpdateSummary, ApiError> {
+    let start = Instant::now();
     for _ in 0..SEND_ATTEMPTS {
-        match send_once(target, update).await {
+        match send_once(target, update, start).await {
             Err(WriteError::Lost) => {}
             done => return done.map_err(ApiError::from),
         }
@@ -1063,6 +1069,7 @@ async fn send_draft(
 async fn send_once(
     target: &Target<'_>,
     update: &Update,
+    start: Instant,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let state = target.state;
     let account = &target.caller.account;
@@ -1096,7 +1103,7 @@ async fn send_once(
             bytes: Bytes::from(bytes),
         });
     }
-    let pdfs = put_pdfs(state, account, prepare(state, inputs).await?).await?;
+    let pdfs = put_pdfs(state, account, prepare(state, inputs, start).await?).await?;
 
     // Preparation may take long: the envelope is sent now, not when the
     // request came in.

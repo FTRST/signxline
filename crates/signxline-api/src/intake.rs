@@ -102,6 +102,18 @@ pub(crate) fn check_content(
         if bytes.is_empty() {
             return Err(ApiError::NoDocumentReceived { document_id });
         }
+        // LibreOffice goes by the content, and prints what it doesn't know as
+        // text: an error page saved as `.docx` would be sent for signing.
+        let start: &[u8] = match file_extension {
+            "docx" | "xlsx" | "pptx" | "odt" => b"PK\x03\x04",
+            "png" => b"\x89PNG\r\n\x1a\n",
+            "jpg" | "jpeg" => b"\xff\xd8\xff",
+            // `doc` and `xls` often hold RTF, HTML or text, and open.
+            _ => b"",
+        };
+        if !bytes.starts_with(start) {
+            return Err(ApiError::UnableToLoadDocument { document_id });
+        }
     } else if !bytes.starts_with(PDF_HEADER) {
         return Err(ApiError::PdfValidationFailed { document_id });
     }

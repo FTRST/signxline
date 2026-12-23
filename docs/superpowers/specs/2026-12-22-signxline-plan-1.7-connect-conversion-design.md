@@ -565,7 +565,7 @@ are accepted only because design §2.3 lists `png` and `jpg`.
   file links, which earlier versions may not. The sidecar must therefore run with outbound
   network denied (Gotenberg's "Restrict outbound requests" page, and a
   container network with no egress). signxline can't enforce the
-  sidecar's network, so the `convert` docs and the compose example do,
+  sidecar's network, so the README says how,
   and `make test-convert` checks that a document linking an outside URL
   fetches nothing.
 - 30 s timeout per document. A timeout or a non-2xx answers

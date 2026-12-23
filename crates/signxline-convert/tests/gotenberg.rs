@@ -1,10 +1,12 @@
-//! Conversion by a real Gotenberg (`make test-convert`). Without the two
+//! Conversion by a real Gotenberg (`make test-convert`). Without these
 //! variables the tests are skipped:
 //!
 //! - `SIGNXLINE_TEST_GOTENBERG_URL`: one on a network without a way out, as
 //!   signxline needs it run.
 //! - `SIGNXLINE_TEST_GOTENBERG_OPEN_URL`: one on an ordinary network, which
 //!   shows that a document does fetch what it links where nothing stops it.
+//! - `SIGNXLINE_TEST_GOTENBERG_HOST` and `…_OPEN_HOST`: a service of the
+//!   Docker host, at the gateway address of the network of each.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +16,7 @@ use axum::body::Bytes;
 use axum::extract::Request;
 use axum::http::header;
 use axum::serve::ListenerExt;
-use signxline_convert::{ConvertConfig, ConvertInput, Converter, Gotenberg};
+use signxline_convert::{ConvertConfig, ConvertError, ConvertInput, Converter, Gotenberg};
 use signxline_pdf::Document;
 use tokio::net::TcpListener;
 
@@ -135,5 +137,37 @@ async fn a_linked_address_is_not_fetched() {
         if extension == "html" {
             assert!(seen.contains(&"/html.css".to_owned()), "{seen:?}");
         }
+    }
+}
+
+/// The Docker host has an address on most networks, internal ones included,
+/// and with it all that listens there.
+#[tokio::test]
+async fn services_of_the_docker_host_are_out_of_reach() {
+    let Some(closed) = closed() else { return };
+    let open = client("SIGNXLINE_TEST_GOTENBERG_OPEN_URL").unwrap();
+    let page = |variable: &str| {
+        let host = std::env::var(variable).unwrap();
+        let page = format!("<link rel=\"stylesheet\" href=\"{host}/a.css\"><p>text</p>");
+        input("html", page.as_bytes())
+    };
+    // That the service answers at all. Once in some 200 runs the first try
+    // failed, for a reason not found; `make test-convert` shows the logs.
+    let there = page("SIGNXLINE_TEST_GOTENBERG_OPEN_HOST");
+    let mut reached = open.convert(&there, u64::MAX).await;
+    for _ in 0..2 {
+        if reached.is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            reached = open.convert(&there, u64::MAX).await;
+        }
+    }
+    reached.expect("the service answers");
+    let there = page("SIGNXLINE_TEST_GOTENBERG_HOST");
+    for _ in 0..3 {
+        let outcome = closed.convert(&there, u64::MAX).await;
+        assert!(
+            outcome == Err(ConvertError::Status(409)),
+            "reached, or another error"
+        );
     }
 }

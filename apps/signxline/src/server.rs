@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Context;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -62,7 +63,10 @@ pub fn router(app: Arc<App>) -> Router {
 /// nothing without `convert.gotenberg_url`.
 fn converter(config: &ConvertConfig) -> anyhow::Result<Arc<dyn Converter>> {
     Ok(match config.base_url()? {
-        Some(url) => Arc::new(Gotenberg::new(url, config)?),
+        Some(url) => {
+            let what = "convert.gotenberg_url: an https URL needs the system's root certificates";
+            Arc::new(Gotenberg::new(url, config).context(what)?)
+        }
         None => Arc::new(NoConverter),
     })
 }
