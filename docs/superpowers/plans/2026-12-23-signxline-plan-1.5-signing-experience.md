@@ -30,7 +30,8 @@ rounds are worked in. The second round's fixes were not reviewed again.
 
 ## Global Constraints
 
-- Licences: only those `CLEAN_ROOM.md` approves; `deny.toml` unchanged. Every
+- Licences: only those `CLEAN_ROOM.md` approves; `deny.toml` gains only OFL-1.1, for
+  the script fonts (approved 2026-12-23). Every
   new direct dependency is named in the pull request with its licence.
 - Clean room: public documentation, published specs and MIT SDKs only. No
   DocuSign account, signing page or email. UI, wording and assets are original.
