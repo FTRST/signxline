@@ -426,9 +426,11 @@ rule("only_known_keys_are_used", (workflows) => {
 
 rule("workflows_start_only_when_they_should", ({ DESKTOP, RELEASE, PUBLISH }) => {
   assert.deepEqual(Object.keys(DESKTOP.on), ["pull_request", "push"]);
-  // A change of any workflow must start this test, because it reads all of them.
+  // A change of any workflow must start this test, because it reads all of them. One of
+  // the root deny.toml must start deny-config.test.mjs.
   for (const { paths } of Object.values(DESKTOP.on)) {
     assert.ok(paths.includes(".github/workflows/**"));
+    assert.ok(paths.includes("deny.toml"));
   }
   assert.deepEqual(RELEASE.on, { push: { tags: ["desktop-v*"] } });
   assert.deepEqual(PUBLISH.on, { release: { types: ["published"] } });
@@ -1803,6 +1805,7 @@ test("changes_of_the_checks_are_noticed", () => {
   const all = "      - .github/workflows/**\n";
   assertNoticed(file, first(all, "      - .github/workflows/desktop*.yml\n"), start, "paths");
   assertNoticed(file, first(all, ""), start, "no path");
+  assertNoticed(file, first("      - deny.toml\n", ""), start, "no deny.toml");
   assertNoticed(file, first("    timeout-minutes: 60\n", ""), limit, "no time limit");
   assertNoticed(file, first("timeout-minutes: 60", "timeout-minutes: 600"), limit, "a long one");
   assertNoticed(RELEASE_FILE, first("    timeout-minutes: 120\n", ""), limit, "macOS");

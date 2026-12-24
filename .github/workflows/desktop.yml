@@ -7,6 +7,8 @@ on:
       - apps/desktop/**
       - rust-toolchain.toml
       - Makefile
+      # A test compares the desktop app's policy with this one.
+      - deny.toml
       # All workflows, also new ones, because a test reads them.
       - .github/workflows/**
   push:
@@ -15,6 +17,8 @@ on:
       - apps/desktop/**
       - rust-toolchain.toml
       - Makefile
+      # A test compares the desktop app's policy with this one.
+      - deny.toml
       # All workflows, also new ones, because a test reads them.
       - .github/workflows/**
 
