@@ -160,7 +160,9 @@ pub fn project(state: &EnvelopeState, now: OffsetDateTime) -> Option<EnvelopeSta
 
 /// One shaped run, as `krilla` will draw it. None: a character has no glyph.
 pub trait Metrics { fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent>; }
-pub struct Extent { pub advance: f32, pub ascent: f32, pub descent: f32 }
+/// `advance` moves the pen; `ink_*` bound what is visible, from the pen's start.
+pub struct Extent { pub advance: f32, pub ink_left: f32, pub ink_right: f32,
+    pub ascent: f32, pub descent: f32 }
 pub struct FontId { pub sha256: [u8; 32], pub index: u32 } // of the font file's bytes
 pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 pub struct Laid { pub fonts: Vec<FontId>, pub size: f32, pub lines: Vec<Line> }
@@ -186,8 +188,8 @@ pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metr
 
 - [ ] **Step 2:** `cargo test -p signxline-core` — FAIL.
 - [ ] **Step 3:** Implement. Sizes fall in steps of 0.5. The first font in the
-  list that has a character draws it. A line fits only if its shaped width and
-  its height from ascent to descent do.
+  list that has a character draws it. A line fits only if its advance, its
+  ink from left to right, and its height from ascent to descent all do.
 - [ ] **Step 4:** Run again — PASS. **Step 5:** Commit:
   `feat(core): final state and layout of values`.
 
@@ -239,8 +241,9 @@ transaction made the current one first.
   unknown name gives the default; every bundled font covers Latin Extended-A,
   Greek and Cyrillic; an extra folder adds "李"; a broken file in it stops
   `serve` with its name in the message; the same folder gives the same order;
-  `measure` equals the width and height of the ink that `krilla` draws, for
-  kerned, combining and right-to-left runs, within 0.5 points.
+  `measure`'s advance equals that of the run `krilla` shapes, and its ink bounds
+  those of the rendered pixels within 0.5 points, for kerned, combining,
+  overhanging and right-to-left runs and one with a trailing space.
 - [ ] **Step 2:** FAIL. **Step 3:** Choose fonts under OFL-1.1 with metrics that
   match the usual three families; add notices. If Plan 1.8's `Dockerfile` exists,
   add the Noto fonts to it with a check that "李" can be drawn; otherwise 1.8's
@@ -279,7 +282,7 @@ New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearanc
 | `image_keeps_its_shape` | 1600×600 into 100×50: undistorted, bottom left |
 | `only_that_changed` | the object comparison of `rewrite.rs`, with exactly the pages, form, names and metadata excepted |
 | `signed_input` | `Signed` |
-| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `pdfa_claim_removed` set |
+| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `pdfa_claim_removed` set; the completion job then logs it with envelope and document ID (asserted in Task 11's tests) |
 | `tags_stay` | a tagged input keeps its structure tree and its references |
 | `golden_per_tab_type` | one golden render for each tab type of spec §5.2, with bold, a fallback font, a list's `text` and a formatted number |
 | `text_is_searchable` | `Document::text` finds the drawn value |
