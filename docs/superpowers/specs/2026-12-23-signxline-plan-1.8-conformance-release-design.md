@@ -142,11 +142,17 @@ those that use it are **not run**, never passed.
   are four different files. The document has its known text; `combined` the
   pages of all; the certificate names the envelope; the archive is a ZIP with
   exactly the expected files.
-- **Signing.** Every envelope has a subject of its own. The browser waits for
-  the mail with that envelope and recipient, never for "the latest", and uses a
-  fresh profile. Afterwards the harness waits up to 60 seconds for the status
-  `completed`, because sealing comes after the signature (Plan 1.6 spec §4.1).
-  Only then does it download anything.
+- **Signing.** For a recipient with a `clientUserId` (Node's scenario 10 is one)
+  the browser opens the address that the example returned; such recipients get
+  no mail. For the others it waits for the invitation. The examples fix their
+  own subjects, so a subject doesn't tell envelopes apart. Instead each server
+  has a mail folder of its own, suites and drivers run one after another per
+  server, and only mails that arrive after the driver's call, to that recipient,
+  count. There must be exactly one. After signing, the API must show that
+  recipient of that envelope as finished, or the cell fails.
+- The browser uses a fresh profile each time. In both cases the harness then
+  waits up to 60 seconds for the status `completed`, because sealing comes after
+  the signature (Plan 1.6 spec §4.1). Only then does it download anything.
 - **Levels.** 1, 2, 10 and 11 run in every language against two servers: one
   with the test timestamp authority and one without.
 - **Validators** are set up and judged as in the Plan 1.6 spec, §10. veraPDF's
@@ -212,9 +218,10 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 | Weekly | newest example commits and SDKs; opens an issue on failure, blocks nothing |
 
 - Goal: under 15 minutes for Node on a pull request, images from the cache.
-- Workflows have a read-only token and no secrets, so they also run for forks.
-  The weekly issue is written by a second job, which runs none of the examples'
-  code and takes only the list of cells from the first.
+- Every job that fetches, builds, runs or validates has a read-only token and no
+  secrets, so it also runs for forks. Only two jobs may write, and neither runs
+  the examples' code: the weekly report (`issues: write`), which takes only the
+  list of cells from the job before it, and the release (§7.2, step 3).
 - `make conformance LANG=node SCENARIO=1` runs one cell on a contributor's
   machine.
 
