@@ -500,6 +500,7 @@ async fn crashes_count_as_attempts() {
 }
 
 #[tokio::test]
+#[tracing_test::traced_test]
 async fn events_of_a_receiver_that_is_gone_are_dropped() {
     let e = env().await;
     let r = Receiver::start(StatusCode::OK).await;
@@ -514,13 +515,28 @@ async fn events_of_a_receiver_that_is_gone_are_dropped() {
     assert_ne!(new, deleted);
     // An envelope's own receiver without its settings.
     let own = e.one(ConnectTarget::Envelope).await;
-    for id in [waiting[0], waiting[1], own] {
+    for (id, target) in [
+        (waiting[0], "Config(1)"),
+        (waiting[1], "Config(2)"),
+        (own, "Envelope"),
+    ] {
         assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Dropped)));
+        // Once, although a second run finds nothing to do.
+        assert_eq!(e.run(id).await, Ok(None));
+        logs_assert(|lines: &[&str]| {
+            let id = id.to_string();
+            let about: Vec<_> = lines.iter().filter(|l| l.contains(&id)).collect();
+            match about[..] {
+                [line] if line.contains("dropped") && line.contains(target) => Ok(()),
+                _ => Err(format!("{target}: {about:?}")),
+            }
+        });
     }
     assert_eq!(r.connections(), 0);
+    // It may hold a token.
+    assert!(!logs_contain(&r.url("/")));
 }
 
-/// Each attempt uses the configuration as it is then.
 /// The new receiver may be somebody else's, so nothing meant for the old one
 /// goes there. What happens from then on does.
 #[tokio::test]
@@ -675,6 +691,7 @@ async fn slow_storage_ends_an_attempt() {
     assert_eq!((e.get(id).await.attempts, r.connections()), (1, 0));
 }
 
+/// Each attempt uses the configuration as it is then.
 #[tokio::test]
 async fn a_changed_url_is_used_by_the_next_attempt() {
     let e = env().await;

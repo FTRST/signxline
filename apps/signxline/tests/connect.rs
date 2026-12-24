@@ -95,12 +95,16 @@ impl Env {
 
     /// Creates and sends an envelope to one signer.
     async fn send(&self, notification: Value) -> String {
+        self.send_document(CONTENT, notification).await
+    }
+
+    async fn send_document(&self, content: &[u8], notification: Value) -> String {
         let body = json!({
             "status": "sent",
             "documents": [{
                 "documentId": "1",
                 "name": "a.pdf",
-                "documentBase64": STANDARD.encode(CONTENT),
+                "documentBase64": STANDARD.encode(content),
             }],
             "recipients": {"signers": [{
                 "recipientId": "1", "routingOrder": "1",
@@ -346,13 +350,26 @@ async fn the_number_of_workers_and_the_time_limit_count() {
 
 #[tokio::test]
 async fn the_largest_message_counts() {
-    let mut e = env_with(|config| config.connect.max_payload_bytes = 1).await;
+    let mut e = env_with(|config| config.connect.max_payload_bytes = 64 << 10).await;
     let r = Receiver::start(StatusCode::OK).await;
-    e.configure(&r.url("/")).await;
     e.work();
-    e.send(Value::Null).await;
-    let got = wait_for(&r, 1).await;
-    assert_eq!(parse(&got[0])["data"]["summaryOmitted"], true);
+    for (length, fits) in [(1 << 10, true), (64 << 10, false)] {
+        let own = json!({
+            "url": r.url("/"),
+            "events": ["envelope-sent"],
+            "eventData": {"version": "restv2.1"},
+            "includeDocuments": "true",
+        });
+        let content = [b"%PDF-1.7 ", &*vec![b'x'; length]].concat();
+        e.send_document(&content, own).await;
+        let got = wait_for(&r, if fits { 1 } else { 2 }).await;
+        let data = &parse(got.last().unwrap())["data"];
+        let summary = &data["envelopeSummary"];
+        assert_eq!(summary["status"], "sent");
+        let pdf = &summary["envelopeDocuments"][0]["PDFBytes"];
+        assert_eq!(pdf.is_string(), fits, "{length}");
+        assert_eq!(data["documentsOmitted"] == true, !fits, "{length}");
+    }
     e.finish().await;
 }
 

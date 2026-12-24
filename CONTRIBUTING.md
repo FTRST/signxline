@@ -35,7 +35,7 @@ each platform. The server and its checks need none of it.
 | Command | What it does |
 |---------|--------------|
 | `make dev` | Runs the server with `examples/dev.yaml` |
-| `make test` | Runs all tests; PostgreSQL tests are skipped |
+| `make test` | Runs all tests; those that need PostgreSQL, S3 or Gotenberg are skipped, and it says so |
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
 | `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |

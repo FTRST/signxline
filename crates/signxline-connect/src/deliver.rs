@@ -155,7 +155,20 @@ impl Deliverer {
         let (delivery, max_attempts, read) = match self.begin(store, keys, &payload, lease).await? {
             Begun::Nothing => return Ok(None),
             Begun::Drop(delivery) => {
-                return end(store, lease, &delivery, DeliveryStatus::Dropped, None, None).await;
+                let dropped = DeliveryStatus::Dropped;
+                let ended = end(store, lease, &delivery, dropped, None, None).await?;
+                if ended.is_some() {
+                    tracing::info!(
+                        account = %delivery.account_id,
+                        envelope = %delivery.envelope_id,
+                        target = ?delivery.target,
+                        delivery = %delivery.id,
+                        event = delivery.event.as_str(),
+                        "dropped a Connect message: since its event the receiver was deleted or \
+                         turned off, or its users changed"
+                    );
+                }
+                return Ok(ended);
             }
             Begun::Spent(delivery) => {
                 // What an earlier attempt noted says more, if one did.

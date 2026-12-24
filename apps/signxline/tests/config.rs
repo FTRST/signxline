@@ -558,13 +558,13 @@ fn connect_limits_checked() {
         }
     }
     assert_eq!(serving().connect, ConnectConfig::default());
-    for (key, max) in [
-        ("max_payload_bytes", 1 << 30),
-        ("timeout_secs", 120),
-        ("workers", 64),
-        ("retention_days", 3650),
+    for (key, min, max) in [
+        ("max_payload_bytes", 65_536, 1 << 30),
+        ("timeout_secs", 1, 120),
+        ("workers", 1, 64),
+        ("retention_days", 1, 3650),
     ] {
-        for (value, fine) in [(0, false), (1, true), (max, true), (max + 1, false)] {
+        for (value, fine) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
             let mut c = serving();
             set(&mut c.connect, key, value);
             if fine {

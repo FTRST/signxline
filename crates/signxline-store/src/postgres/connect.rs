@@ -124,6 +124,24 @@ async fn ensure_head_job(
     Ok(true)
 }
 
+/// Makes the configuration's jobs that wait for their next try due now.
+async fn end_waits(
+    tx: &mut PgConnection,
+    account: AccountId,
+    connect_id: u32,
+) -> Result<(), StoreError> {
+    let target = ConnectTarget::Config(connect_id).to_db();
+    sqlx::query(
+        "UPDATE job SET run_at = $2
+         WHERE lane = $1 AND status = 'queued' AND run_at > $2",
+    )
+    .bind(lane(&account.to_string(), &target))
+    .bind(OffsetDateTime::now_utc())
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl ConnectTx for PgTx {
     async fn insert_connect_config(
@@ -193,16 +211,8 @@ impl ConnectTx for PgTx {
         .bind(u64_to_db(generation)?)
         .execute(&mut *self.tx)
         .await?;
-        if generation != old.generation {
-            let target = ConnectTarget::Config(c.connect_id).to_db();
-            sqlx::query(
-                "UPDATE job SET run_at = $2
-                 WHERE lane = $1 AND status = 'queued' AND run_at > $2",
-            )
-            .bind(lane(&c.account_id.to_string(), &target))
-            .bind(OffsetDateTime::now_utc())
-            .execute(&mut *self.tx)
-            .await?;
+        if c.ends_waits(&old) {
+            end_waits(&mut self.tx, c.account_id, c.connect_id).await?;
         }
         Ok(true)
     }
@@ -218,6 +228,7 @@ impl ConnectTx for PgTx {
                 .bind(i64::from(connect_id))
                 .execute(&mut *self.tx)
                 .await?;
+        end_waits(&mut self.tx, account, connect_id).await?;
         Ok(done.rows_affected() == 1)
     }
 

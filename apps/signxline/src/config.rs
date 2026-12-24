@@ -350,18 +350,25 @@ pub fn check_api(api: &ApiConfig) -> Result<(), ConfigError> {
 }
 
 /// The ranges of `connect` (Plan 1.7 spec §9). Every role of `serve` checks
-/// them: the API reads `allow_private_targets`, the worker the rest.
+/// them: the API reads `allow_private_targets`, the worker the rest. A
+/// message without documents fits in the smallest `max_payload_bytes`, unless
+/// it has very many recipients.
 pub fn check_connect(connect: &ConnectConfig) -> Result<(), ConfigError> {
     let ranges = [
-        ("max_payload_bytes", connect.max_payload_bytes, 1 << 30),
-        ("timeout_secs", connect.timeout_secs, 120),
-        ("workers", connect.workers.into(), 64),
-        ("retention_days", connect.retention_days.into(), 3650),
+        (
+            "max_payload_bytes",
+            connect.max_payload_bytes,
+            64 << 10,
+            1 << 30,
+        ),
+        ("timeout_secs", connect.timeout_secs, 1, 120),
+        ("workers", connect.workers.into(), 1, 64),
+        ("retention_days", connect.retention_days.into(), 1, 3650),
     ];
-    for (key, value, max) in ranges {
-        if !(1..=max).contains(&value) {
+    for (key, value, min, max) in ranges {
+        if !(min..=max).contains(&value) {
             return Err(ConfigError::Invalid(format!(
-                "connect.{key} is {value}; it needs 1 to {max}"
+                "connect.{key} is {value}; it needs {min} to {max}"
             )));
         }
     }

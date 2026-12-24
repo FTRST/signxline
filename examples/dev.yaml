@@ -29,7 +29,7 @@ hosts:
 # Webhooks (Connect), shown with their defaults.
 # connect:
 #   allow_private_targets: false   # true: http and private addresses, for tests only
-#   max_payload_bytes: 26214400    # a larger message goes without its documents
+#   max_payload_bytes: 26214400    # a larger message goes without its documents; at least 65536
 #   timeout_secs: 30               # one attempt, from connecting to the answer
 #   workers: 8                     # messages sent at once
 #   retention_days: 30             # a finished delivery is deleted after this

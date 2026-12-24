@@ -39,9 +39,15 @@ dev:
 	cargo run -q -p signxline -- --config examples/dev.yaml migrate
 	cargo run -q -p signxline -- --config examples/dev.yaml serve
 
-# Run all tests. PostgreSQL tests are skipped unless SIGNXLINE_TEST_PG_URL is set.
+# Run all tests. Those that need PostgreSQL, S3 or Gotenberg skip themselves unless
+# their variable is set. They count as passed and cargo hides what they print, so the
+# last lines say which were skipped.
 test:
 	cargo test --workspace
+	@need() { [ -n "$$1" ] || echo "SKIPPED, but counted as passed: the tests that need $$2 (run make $$3)"; }; \
+	need "$$SIGNXLINE_TEST_PG_URL" PostgreSQL test-pg; \
+	need "$$SIGNXLINE_TEST_S3_ENDPOINT" S3 test-s3; \
+	need "$$SIGNXLINE_TEST_GOTENBERG_URL" Gotenberg test-convert
 
 # Run all tests, including PostgreSQL ones, against a throwaway postgres:15.
 test-pg:

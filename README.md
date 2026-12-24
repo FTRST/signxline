@@ -142,10 +142,11 @@ key for the JWT grant.
   public address; `connect.allow_private_targets: true` lifts both rules, for
   development only. No redirect is followed and no proxy used. `connect` also
   sets the time per attempt (`timeout_secs`, 30), the largest message
-  (`max_payload_bytes`, 25 MiB), how many are sent at once (`workers`, 8, of which
+  (`max_payload_bytes`, 25 MiB, at least 64 KiB), how many are sent at once (`workers`, 8, of which
   one receiver gets at most half, rounded up) and
   how long finished ones are kept (`retention_days`, 30). The metric
-  `signxline_connect_deliveries_total` counts them by `result`. With several
+  `signxline_connect_deliveries_total` counts them by `result`, and the log has a
+  line for each one that was given up or dropped. With several
   hosts keep their clocks in step: the leases of jobs depend on it, and a
   clock that runs ahead makes messages go out twice.
 - **Conversion.** `convert.gotenberg_url` names a

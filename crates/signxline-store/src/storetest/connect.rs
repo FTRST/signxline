@@ -868,46 +868,73 @@ pub(super) async fn waiting_events_end_with_their_generation(store: Arc<dyn Stor
 }
 
 /// A job that waits for its next try is due at once when its delivery may no
-/// longer go, or it would hold up the events after it.
-pub(super) async fn jobs_of_an_ended_generation_are_due(store: Arc<dyn Store>) {
+/// longer go, or it would hold up the events after it, and when it goes to
+/// another URL. After other changes, and for other receivers, it waits on.
+pub(super) async fn some_changes_end_the_waits(store: Arc<dyn Store>) {
     migrated(&store).await;
-    let s = Stream::new(&store, ConnectTarget::Config(1)).await;
-    let row = ConnectConfigRow {
-        enabled: true,
-        ..config(s.account, "x")
-    };
-    put_config(&store, &row, 2).await.unwrap();
-    put_config(&store, &row, 2).await.unwrap();
-    let other = Stream {
-        target: ConnectTarget::Config(2),
-        ..s.clone()
-    };
-    let id = s.append().await;
-    other.append().await;
-    let minute = Duration::from_secs(60);
-    for (_, job) in claimed(&store, minute).await {
-        let (id, token) = (job.id, lease(job));
-        store.fail_job(id, &token, "down", false).await.unwrap();
-    }
-    let update = |change: fn(&mut ConnectConfigRow)| {
-        let (store, account) = (store.clone(), s.account);
-        async move {
-            let mut tx = store.begin().await.unwrap();
-            let mut row = tx.lock_connect_config(account, 1).await.unwrap().unwrap();
-            change(&mut row);
-            assert!(tx.update_connect_config(&row).await.unwrap());
-            tx.commit().await.unwrap();
+    type Change = fn(&mut ConnectConfigRow);
+    // Without a change the configuration is deleted.
+    let cases: [(&str, Option<Change>, bool); 7] = [
+        ("nothing", Some(|_| {}), false),
+        ("the name", Some(|c| c.name = "y".to_owned()), false),
+        (
+            "other settings",
+            Some(|c| c.settings["events"] = json!(["envelope-voided"])),
+            false,
+        ),
+        (
+            "the URL",
+            Some(|c| c.settings["url"] = json!("https://b.example/")),
+            true,
+        ),
+        ("off", Some(|c| c.enabled = false), true),
+        ("the users", Some(|c| c.users.users.clear()), true),
+        ("deleted", None, true),
+    ];
+    for (name, change, ends) in cases {
+        let s = Stream::new(&store, ConnectTarget::Config(1)).await;
+        let row = ConnectConfigRow {
+            enabled: true,
+            ..config(s.account, "x")
+        };
+        put_config(&store, &row, 2).await.unwrap();
+        put_config(&store, &row, 2).await.unwrap();
+        let other = Stream {
+            target: ConnectTarget::Config(2),
+            ..s.clone()
+        };
+        let id = s.append().await;
+        other.append().await;
+        let minute = Duration::from_secs(60);
+        for (_, job) in claimed(&store, minute).await {
+            let (id, token) = (job.id, lease(job));
+            store.fail_job(id, &token, "down", false).await.unwrap();
         }
-    };
-    update(|c| c.name = "y".to_owned()).await;
-    assert!(claimed(&store, minute).await.is_empty());
-    update(|c| c.enabled = false).await;
-    let due: Vec<Uuid> = claimed(&store, minute)
-        .await
-        .iter()
-        .map(|(id, _)| *id)
-        .collect();
-    assert_eq!(due, [id]);
+        let mut tx = store.begin().await.unwrap();
+        match change {
+            Some(change) => {
+                let row = tx.lock_connect_config(s.account, 1).await.unwrap();
+                let mut row = row.unwrap();
+                change(&mut row);
+                assert!(tx.update_connect_config(&row).await.unwrap());
+            }
+            None => assert!(tx.delete_connect_config(s.account, 1).await.unwrap()),
+        }
+        tx.commit().await.unwrap();
+        let due: Vec<Uuid> = claimed(&store, minute)
+            .await
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(due, if ends { vec![id] } else { vec![] }, "{name}");
+        // The next case must not see what is left of this one.
+        let mut tx = store.begin().await.unwrap();
+        for connect_id in [1, 2] {
+            let _ = tx.delete_connect_config(s.account, connect_id).await;
+        }
+        tx.commit().await.unwrap();
+        claimed(&store, minute).await;
+    }
 }
 
 /// The lease token decides, and nobody claims the job while it is held.

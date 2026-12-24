@@ -28,9 +28,9 @@ pub const CONNECT_DELIVER_KIND: &str = "connect.deliver";
 /// far fewer; this leaves room for runs lost to a crash or a store outage.
 pub const CONNECT_DELIVER_MAX_ATTEMPTS: u32 = 168;
 
-/// An account's Connect configuration. `settings` is opaque to the store;
-/// it holds the receiver's URL, which may hold a token, so `Debug` leaves it
-/// out.
+/// An account's Connect configuration. `settings` is opaque to the store, but
+/// for its `url`, the receiver's. That may hold a token, so `Debug` leaves
+/// them out.
 #[derive(Clone, PartialEq)]
 pub struct ConnectConfigRow {
     pub account_id: AccountId,
@@ -61,6 +61,14 @@ impl ConnectConfigRow {
     pub(crate) fn generation_after(&self, old: &ConnectConfigRow) -> u64 {
         let ends = (old.enabled && !self.enabled) || !old.users.same(&self.users);
         old.generation + u64::from(ends)
+    }
+
+    /// Whether what waits for its next try should not wait once this replaces
+    /// `old`: it may no longer go, or it goes to another URL, perhaps the
+    /// right one at last.
+    pub(crate) fn ends_waits(&self, old: &ConnectConfigRow) -> bool {
+        self.generation_after(old) != old.generation
+            || self.settings.get("url") != old.settings.get("url")
     }
 }
 
@@ -231,13 +239,16 @@ pub trait ConnectTx: Send {
         config: &ConnectConfigRow,
         max: u32,
     ) -> Result<Option<u32>, StoreError>;
-    /// Replaces all but `created_at`. False if there is no such one. If its
-    /// waiting deliveries may no longer go (`DeliveryRow::may_go_to`), their
-    /// jobs are due at once, so that they end and hold up no new ones.
+    /// Replaces all but `created_at`. False if there is no such one. Its
+    /// waiting deliveries are due at once if they may no longer go
+    /// (`DeliveryRow::may_go_to`), so that they end and hold up no new ones,
+    /// and if the URL is another one.
     async fn update_connect_config(
         &mut self,
         config: &ConnectConfigRow,
     ) -> Result<bool, StoreError>;
+    /// False if there is no such one. Its waiting deliveries are due at once,
+    /// to be dropped.
     async fn delete_connect_config(
         &mut self,
         account: AccountId,

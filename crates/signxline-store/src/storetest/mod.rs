@@ -147,7 +147,7 @@ const CASES: &[(&str, Case)] = cases![
     lanes_share_the_workers,
     accounts_have_lanes_of_their_own,
     waiting_events_end_with_their_generation,
-    jobs_of_an_ended_generation_are_due,
+    some_changes_end_the_waits,
     a_transaction_holds_its_job,
     a_name_is_looked_up_and_added_at_once,
     a_backlog_does_not_go_first,

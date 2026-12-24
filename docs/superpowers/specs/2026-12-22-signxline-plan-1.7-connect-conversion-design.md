@@ -425,7 +425,9 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   was matched under, and an attempt needs both to be equal
   (`DeliveryRow::may_go_to`, which also looks at the sender again). The change
   makes the lane's waiting jobs due, so the dropped ones don't hold up new
-  events of their streams.
+  events of their streams. So do a deletion, and a change of the URL, which
+  may be the correction the messages waited for. A line in the log names each
+  dropped message.
 - **Leases:** each transaction of an attempt locks the job's row and checks the
   lease token (`ConnectTx::holds_job`). A run that lost its lease writes
   nothing, even if its message was delivered: another run may be sending the
@@ -611,7 +613,7 @@ are accepted only because design §2.3 lists `png` and `jpg`.
 ```yaml
 connect:
   allow_private_targets: false
-  max_payload_bytes: 26214400
+  max_payload_bytes: 26214400  # at least 65536
   timeout_secs: 30
   workers: 8
   retention_days: 30

@@ -1048,8 +1048,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `INVALID_REQUEST_PARAMETER`. A `connectId` is never used again.
   - Events waiting for a configuration are dropped when it is deleted or turned
     off, or when its users change, also if it is changed back before their
-    next attempt. After a change of the URL alone they go to the new one. An
-    attempt that is already under way is not stopped.
+    next attempt. The log says so for each. After a change of the URL alone
+    they go to the new one, at once (D-0176). An attempt that is already under
+    way is not stopped.
   - A name may have 500 bytes, a URL 4096 and an entry of `events` or
     `includeData` 100, and those two lists and `userIds` 1000 entries. More is
     `INVALID_REQUEST_PARAMETER`. The 4096 bytes are the published spec's; the
@@ -1116,7 +1117,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 - **Sources:** Sub-project 1 design §11. The public pages read do not cover it,
   but for `emailBlurb`: developers.docusign.com
   `/docs/esign-rest-api/reference/envelopes/envelopes/create`, read 2026-12-24.
-- **Decision:** Over `connect.max_payload_bytes` (25 MiB) the documents' bytes
+- **Decision:** Over `connect.max_payload_bytes` (25 MiB; at least 64 KiB) the documents' bytes
   are left out and `data.documentsOmitted` is true. If the message is still
   too large, `envelopeSummary` is left out as well and
   `data.summaryOmitted` is true. A message describes its event. If its
@@ -1140,7 +1141,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   time, in order. A failed message is tried up to 33 times over about 23.4
   hours, then given up, and the next one goes. An event more than three days
   old is given up at its next failure, so a receiver that is gone doesn't get
-  a day of attempts for each event in turn. Only a 2xx answer counts;
+  a day of attempts for each event in turn. When the URL of a configuration
+  changes, its waiting messages are tried at once, so that a corrected URL
+  takes effect without a wait of up to an hour. That try counts like any
+  other. Only a 2xx answer counts;
   redirects are not followed. An attempt has 30 s
   (`connect.timeout_secs`), where the documentation gives 100 s, and as long
   before it to read the documents from storage. A message can
