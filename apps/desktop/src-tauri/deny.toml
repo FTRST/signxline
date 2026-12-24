@@ -39,6 +39,7 @@ allow = [
     "W3C",
     "APAFML",
     "MPL-2.0",
+    "OFL-1.1", # fonts only
 ]
 confidence-threshold = 0.93
 # Allow-list entries no dependency uses yet are expected, not a problem.
