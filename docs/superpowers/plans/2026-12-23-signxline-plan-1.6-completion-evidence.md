@@ -18,6 +18,7 @@ compare-and-set transaction. Keys never enter the worker.
 
 **Written against** `main` at `2f6c2f4` and the specs of Plans 1.4b and 1.5,
 before either merged.
+Reviewed by codex3 on 2026-12-23; its findings are worked in.
 
 ## Start conditions
 
@@ -111,16 +112,18 @@ before either merged.
 This can stop the design, so it comes first. It uses the spike, not product code.
 
 **Files:**
-- Create: `tests/validators/{pyhanko,dss}/Dockerfile`, `tests/validators/dss/`
-  (a small Java main), `tests/validators/validate.sh`
-- Modify: `spikes/pades/src/lib.rs`; Create:
+- Create: `tests/validators/{pyhanko,dss,verapdf}/Dockerfile`,
+  `tests/validators/dss/` (a small Java main), `tests/validators/validate.sh`
+- Modify: `Makefile` (`test-validators`), `spikes/pades/src/lib.rs`; Create:
   `docs/superpowers/spikes/<date>-spike-e-dss.md`
 
 **Interfaces — Produces:**
 `validate.sh <pdf> --trust <dir> --crl <dir> --level B-B|B-T`: runs both
 validators in containers with `--network none`; prints one JSON line per
 validator, `{"validator","verdict","level","timestamp","detail"}`; exit 0 only
-if both give a full pass at exactly that level.
+if both give a full pass at exactly that level. `make test-validators` runs the
+table below; Tasks 8, 10 and 15 add their files to it. A veraPDF image is pinned
+here too.
 
 - [ ] **Step 1:** Images: pyHanko 0.38.2, DSS 6.5.2, pinned with digests and
   lock files. The DSS main loads trust anchors and CRLs from the folders,
@@ -138,6 +141,7 @@ if both give a full pass at exactly that level.
 | one byte changed | `B-B` | not 0 |
 | foreign authority | `B-B` | not 0 |
 | leaf on the CRL | `B-B` | not 0 |
+| timestamp over another hash | `B-T` | not 0 |
 
 - [ ] **Step 4:** If a full pass can't be reached with a CRL, write down what DSS
   reports, **stop**, and take the change of spec §6.2 to the maintainer.
@@ -154,8 +158,10 @@ beside them. Modify: `lib.rs`.
 /// None if someone still has to act or the envelope is final.
 pub fn project(state: &EnvelopeState, now: OffsetDateTime) -> Option<EnvelopeState>;
 
-pub trait Metrics { fn advance(&self, font: FontId, c: char) -> Option<f32>; } // per 1 pt
-pub struct FontId(pub u16);
+/// One shaped run, as `krilla` will draw it. None: a character has no glyph.
+pub trait Metrics { fn measure(&self, font: &FontId, size: f32, run: &str) -> Option<Extent>; }
+pub struct Extent { pub advance: f32, pub ascent: f32, pub descent: f32 }
+pub struct FontId { pub sha256: [u8; 32], pub index: u32 } // of the font file's bytes
 pub struct Area { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 pub struct Laid { pub fonts: Vec<FontId>, pub size: f32, pub lines: Vec<Line> }
 pub struct Line { pub x: f32, pub baseline: f32, pub runs: Vec<(FontId, String)> }
@@ -180,7 +186,8 @@ pub fn lay_out(text: &str, fonts: &[FontId], size: f32, area: Area, m: &dyn Metr
 
 - [ ] **Step 2:** `cargo test -p signxline-core` — FAIL.
 - [ ] **Step 3:** Implement. Sizes fall in steps of 0.5. The first font in the
-  list that has a character draws it.
+  list that has a character draws it. A line fits only if its shaped width and
+  its height from ascent to descent do.
 - [ ] **Step 4:** Run again — PASS. **Step 5:** Commit:
   `feat(core): final state and layout of values`.
 
@@ -200,8 +207,10 @@ seal_authority_current(); insert_seal_authority(..) -> bool; seal_authorities()
 seal_key_current(AccountId); insert_seal_key(..) -> bool; seal_key(id); revoke_seal_key(id, at)
 insert_download_link(..); download_link(&[u8; 32]); insert_download_session(..); download_session(&[u8; 32])
 insert_laid_values(..); laid_values(EnvelopeId)
+keep_font(&[u8; 32], &[u8]); font(&[u8; 32]) -> Option<Vec<u8>>   // one row per font file ever used
+account_dates(AccountId) -> DateSettings; set_account_dates(AccountId, &DateSettings)
 ```
-Columns as in spec §9. The two `insert_seal_*` return `false` when another
+Columns as in spec §9, and a table `font_file` (hash, bytes). The two `insert_seal_*` return `false` when another
 transaction made the current one first.
 
 - [ ] **Step 1: Write the failing cases** in `storetest`: a second
@@ -221,16 +230,21 @@ transaction made the current one first.
 
 **Interfaces — Produces:**
 `Fonts::load(extra: Option<&Path>) -> Result<Fonts, FontError>`;
+`Fonts::with(&self, kept: Vec<Vec<u8>>) -> Fonts`;
 `impl Metrics for Fonts`; `Fonts::chain(name: &str, bold: bool) -> Vec<FontId>`;
-`Fonts::bytes(FontId) -> &[u8]`; `Fonts::sha256(FontId) -> [u8; 32]`.
+`Fonts::bytes(&FontId) -> &[u8]`.
 
 - [ ] **Step 1: Failing tests:** each documented tab font name gives a chain
   whose first font has the metrics class of that name (sans, serif, fixed); an
   unknown name gives the default; every bundled font covers Latin Extended-A,
   Greek and Cyrillic; an extra folder adds "李"; a broken file in it stops
-  `serve` with its name in the message; the same folder gives the same order.
+  `serve` with its name in the message; the same folder gives the same order;
+  `measure` equals the width and height of the ink that `krilla` draws, for
+  kerned, combining and right-to-left runs, within 0.5 points.
 - [ ] **Step 2:** FAIL. **Step 3:** Choose fonts under OFL-1.1 with metrics that
-  match the usual three families; add notices. **Step 4:** PASS.
+  match the usual three families; add notices. If Plan 1.8's `Dockerfile` exists,
+  add the Noto fonts to it with a check that "李" can be drawn; otherwise 1.8's
+  image task does this. **Step 4:** PASS.
 - [ ] **Step 5:** Commit: `feat(fonts): fonts for drawn values`.
 
 ### Task 5: Flatten and draw values
@@ -241,10 +255,10 @@ transaction made the current one first.
 
 **Interfaces — Produces:**
 ```rust
-pub struct Flattened { pub bytes: Vec<u8>, pub attachments_removed: u32 }
+pub struct Flattened { pub bytes: Vec<u8>, pub attachments_removed: u32, pub pdfa_claim_removed: bool }
 impl Document {
     pub fn flatten(&self) -> Result<Flattened, PdfError>;                        // §5.1 1–2
-    pub fn draw(&self, items: &[Drawn], meta: &Meta) -> Result<Vec<u8>, PdfError>; // §5.1 3–4
+    pub fn draw(&self, items: &[Drawn], fonts: &Fonts, meta: &Meta) -> Result<Vec<u8>, PdfError>; // §5.1 3–4
 }
 pub enum Drawn { Text { page: u32, laid: Laid }, Image { page: u32, area: Area, png: Vec<u8> },
     Check { page: u32, area: Area, on: bool }, Radio { page: u32, area: Area, on: bool } }
@@ -265,6 +279,9 @@ New `PdfError`s: `Signed`, `FieldWithoutAppearance`, `AnnotationWithoutAppearanc
 | `image_keeps_its_shape` | 1600×600 into 100×50: undistorted, bottom left |
 | `only_that_changed` | the object comparison of `rewrite.rs`, with exactly the pages, form, names and metadata excepted |
 | `signed_input` | `Signed` |
+| `pdfa_claim_is_gone` | an input that claims PDF/A: no claim in the output, `pdfa_claim_removed` set |
+| `tags_stay` | a tagged input keeps its structure tree and its references |
+| `golden_per_tab_type` | one golden render for each tab type of spec §5.2, with bold, a fallback font, a list's `text` and a formatted number |
 | `text_is_searchable` | `Document::text` finds the drawn value |
 
 - [ ] **Step 2:** `cargo test -p signxline-pdf` — FAIL.
@@ -310,20 +327,29 @@ impl Document {
     pub fn with_space(&self, size: usize, at: OffsetDateTime) -> Result<(Vec<u8>, Space), PdfError>;
     pub fn find_space(&self) -> Result<Space, PdfError>;   // from the effective field alone
 }
-// Renderer (signxline-api)
-async fn finish_files(&self, job: FinishJob) -> Result<Vec<Unsealed>, RenderError>;
-async fn verify_file(&self, bytes: Bytes, expected: Expected) -> Result<Space, RenderError>;
+// Renderer (signxline-api). Both take the same job.
+async fn make_file(&self, job: &FileJob) -> Result<(Vec<u8>, Space), RenderError>;
+async fn verify_file(&self, job: &FileJob, bytes: &[u8]) -> Result<Space, RenderError>;
+pub struct FileJob { pub parts: Vec<Part>, pub fonts: Vec<Vec<u8>>, pub meta: Meta,
+    pub at: OffsetDateTime, pub space: usize }
+pub enum Part { Document { source: Vec<u8>, items: Vec<Drawn> }, Certificate(Vec<u8>) }
 ```
-`FinishJob` holds documents, drawn items, images, fonts, the certificate's bytes
-and which outputs are wanted. `Expected` holds page count, page hashes at 480 px
-and the texts drawn. Fonts and images go in as frames; the worker opens no file.
+One job makes one file: a document, a combined file or the certificate. Making a
+file is **deterministic**: IDs and dates come from the job. So `verify_file`
+needs nothing from the first worker but its bytes. A fresh process makes the file
+again from the same sources, compares all bytes, and finds the space by itself.
+It also renders each page of a combined file against its part (spec §5.3). The
+server compares both `Space`s and signs the very buffer it sent to be verified.
+Fonts and images go in as frames; the worker opens no file.
 
 - [ ] **Step 1: Failing tests:** the entries of spec §6.1 "In the file" are
   there with those exact values; `find_space` equals what `with_space` returned;
   two signature fields, an indirect `/Contents` or a `/ByteRange` that leaves a
-  gap are errors; through the real worker binary: a finished file passes
-  `verify_file`; a worker that names another run of zeros, drops a page or leaves
-  a script in is refused; limits for these calls are separate from those of page
+  gap are errors; the same job gives the same bytes twice, in two processes;
+  through the real worker binary: a finished file passes `verify_file`; a first
+  worker that swaps a page for one with the same text, drops one, leaves a script
+  in, or names another run of zeros is refused; so is a second worker that dies;
+  limits for these calls are separate from those of page
   images and a call over them ends as `RenderError`, with the server unharmed.
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS.
 - [ ] **Step 5:** Commit: `feat(render): finished files with a signature space`.
@@ -376,7 +402,12 @@ tsa_ca_file, certificate_file, key_file, pkcs12_file}`.
   left, none with 366; an authority with less than 5 years left is replaced, and
   the old one's list is still served and renewed; `--revoke` puts the serial on
   the list at once; a job that began with the revoked key fails `still_good`;
-  empty `public_url`: no distribution point; operator files: wrong key, RSA,
+  empty `public_url`: no distribution point; with a moved clock: the list is
+  renewed after 7 days, and a failed renewal logs a warning and raises
+  `signxline_crl_renewal_failed`; an operator certificate that expires while the
+  server runs fails the next job, and warns from 60 days before; stored keys
+  can't be opened with another master key and don't contain the plain key;
+  operator files: wrong key, RSA,
   expired, no signing usage each stop `serve` with a clear message; no key in any
   log or `Debug`.
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS, `make test-pg`.
@@ -395,7 +426,9 @@ characters without a font as `U+XXXX`).
 - [ ] **Step 1: Failing tests:** every fact is found by text extraction; 1 and
   60 recipients, and 100 documents, on as many pages as needed, with none cut
   off; a name with markup is plain text; the same facts give the same bytes; a
-  not completed envelope says "Not completed" on each page; `recorded` never
+  not completed envelope says "Not completed" on each page; the structure tree has
+  title, headings, tables with header cells, language and text for each signature
+  image; `recorded` never
   fails on random strings; the audit hash is there in full; veraPDF accepts the
   sealed file as PDF/A-2b (in `make test-validators`).
 - [ ] **Step 2:** FAIL. **Step 3:** Implement; all wording in one file,
@@ -409,7 +442,17 @@ characters without a font as `U+XXXX`).
 Modify: the finish and `route` callers that leave nobody to act, `jobs.rs`,
 `audit.rs`, the metrics.
 
-**Interfaces — Consumes:** Tasks 2, 3, 7 to 10. **Produces:**
+**Order of making,** since the certificate names the hash of each sealed
+document (spec §6.5):
+
+1. each document: make, verify, seal, hash
+2. the certificate from those hashes: make, verify, seal
+3. `combined` without and with the certificate, from the unsealed parts: make,
+   verify, seal; with one document the first is that document's sealed file
+
+**Interfaces — Consumes:** Tasks 2, 3, 7 to 10. **Produces:** `MailKind::Completed`
+with its recipients (spec §8.1), the `download_link` rows and the queued mails, in
+the last transaction (template and page are Task 14);
 `COMPLETE_KIND = "complete_envelope"`, `NewJob` with dedupe key
 `complete:<envelope>:<version>`; `RESCUE_KIND = "complete_envelope.rescue"`;
 audit actions `completed` and `files_sealed`; command `envelope verify --id`.
@@ -418,12 +461,14 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 
 | Test | Asserts |
 |---|---|
+| `certificate_names_the_final_files` | each document hash read from the certificate equals the SHA-256 of the stored sealed file, with a timestamp too |
 | `completes_once` | two workers at once: one `completed`, one set of files, one mail each |
 | `certificate_holds_the_final_hash` | the hash in it and in each file's metadata is that of the stored `completed` event; `files_sealed` follows directly with every SHA-256 |
 | `starts_again_when_something_changed` | a changed name, and separately an audit event alone, between steps 2 and 4: first files gone, second try completes |
+| `an_added_signer_is_waited_for` | a signer is added between steps 2 and 4: no `completed`; after that signer finishes, one completion with their signature |
 | `a_void_wins` | voided between steps 2 and 4: no `completed`, no files, no mail |
-| `stops_at_every_step` | a failure injected after each step, blob store full included: still `delivered`, then completes |
-| `unclear_commit` | the commit succeeds but reports an error: files kept, next run ends quietly |
+| `stops_before_the_commit` | a failure injected after each step up to the commit, blob store full included: still `delivered`, then completes |
+| `unclear_commit` | the commit succeeds but reports an error: `completed`, files kept, next run ends quietly, one mail each |
 | `tsa_down` | ten failures: `delivered`, metric 1; the rescue completes it when the authority is back |
 | `rescue_finds_old_ones` | an envelope finished before this plan, without a job, completes |
 | `space_too_small` | a long chain: made again with twice the space; above 128 KB the job fails |
@@ -438,12 +483,22 @@ audit actions `completed` and `files_sealed`; command `envelope verify --id`.
 ### Task 12: Refuse early
 
 **Files:** Modify: the preparer (1.4b), the finish (1.5), `prepare.rs`,
-`error.rs`; Test: `crates/signxline-api/tests/prepare_completion.rs`,
+`error.rs`, `cli.rs`, the seed file; Test: `crates/signxline-api/tests/prepare_completion.rs`,
 `crates/signxline-signing/tests/finish.rs`.
 
 **Interfaces — Produces:** `Budget { left: u64 }`, stored with the prepared mark;
 `fn cost(laid: &[Laid], images: &[u64], fonts: &Fonts) -> u64` (each font at full
 size, once per document).
+
+**What the trial makes:** every output of Task 11, in its order, with a test key.
+**With what:** the stored documents; real names, subject and custom data; the
+longest value each tab allows, in the widest glyph of its font; for every signer
+the largest signature and initials images; recorded client text at 256
+characters.
+**When it runs again:** at each send; after the send, in the call that adds or
+changes a recipient or a tab, before its commit. Values already signed keep
+their `Laid`. This is in addition to 1.4b's marks, which stay valid for
+everything else.
 
 - [ ] **Step 1: Failing tests:** each new `PdfError` of Task 5 and 6 at the send
   gives `UNABLE_TO_LOAD_DOCUMENT` for `Signed` and `PDF_VALIDATION_FAILED`
@@ -452,11 +507,17 @@ size, once per document).
   refused, also in a change after the send; at the finish, too long a text and
   one without a glyph give `422` with the field's ID, and nothing is written;
   text over the budget is refused at the field while the largest images of all
-  later signers still fit; **an envelope at every limit at once completes**
+  later signers still fit; a signer or tabs added after the send that no longer
+  fit are refused, and the envelope is unchanged; every corpus file that passes
+  the send completes; `account set` and `seed` store date format and time zone
+  (default `MM/dd/yyyy`, UTC), an unknown zone is refused; a finish at 23:30 UTC
+  shows the next day in `Asia/Tokyo`; a setting changed later leaves a signed
+  date alone; a font removed from the folder or replaced between finish and
+  completion changes nothing; **an envelope at every limit at once completes**
   within the worker's limits.
-- [ ] **Step 2:** FAIL. **Step 3:** Implement: preparation runs `finish_files`
-  and `verify_file` with sample values, and drops the output. The finish stores
-  each value's `Laid`. The signing page shows area and lines from the server.
+- [ ] **Step 2:** FAIL. **Step 3:** Implement: preparation runs the trial through
+  `make_file` and `verify_file`, and drops the output. The finish stores each
+  value's `Laid`, the printed date included, and keeps the fonts used. The signing page shows area and lines from the server.
 - [ ] **Step 4:** PASS. **Step 5:** Commit:
   `feat(api): refuse at the send what can't be completed`.
 
@@ -472,20 +533,22 @@ Modify: `documents.rs`, `routes.rs`, the matrix; 1.7's attachment code if merged
   empty name; `encrypt=true` refused; `Content-Transfer-Encoding: base64`;
   `Content-Disposition` as documented; the certificate in the document list only
   once completed; another account gets the same answer as for an unknown ID;
-  each sealed download adds `downloaded`; a busy worker for unsealed files never
+  a draft with a document that isn't converted: `ENVELOPE_IS_INCOMPLETE` for all
+  three collections; each sealed download adds `downloaded` with the user; a busy worker for unsealed files never
   takes a completion's slot; an event from before completion delivers the
   originals even when sent afterwards, one of a completed envelope the sealed
   files.
-- [ ] **Step 2:** FAIL. **Step 3:** Implement. Sealed files are streamed from
-  blobs. **Step 4:** PASS. **Step 5:** Commit: `feat(api): completed downloads`.
+- [ ] **Step 2:** FAIL. **Step 3:** Implement. `Blobs::get` checks and returns a
+  whole file; a limit on downloads at once keeps the memory bounded. **Step 4:** PASS. **Step 5:** Commit: `feat(api): completed downloads`.
 
 ### Task 14: Mails and the download page
 
 **Files:** Create: `crates/signxline-signing/src/download.rs`,
 `tests/download.rs`, `apps/signing-ui/src/screens/Download.vue`. Modify: the
-done screen, `mail.rs` of core, `templates.rs`, `strings.ts`, e2e tests.
+done screen, `templates.rs`, `strings.ts`, e2e tests.
 
-**Interfaces — Produces:** `MailKind::Completed`; `/signing/d/{token}`,
+**Interfaces — Consumes:** Task 11's mails and links. **Produces:**
+`/signing/d/{token}`,
 `POST /signing/api/download/{open,code}`, `GET /signing/api/download`,
 `GET /signing/api/download/files/{combined|own-copy|<documentId>}`.
 
@@ -495,8 +558,11 @@ done screen, `mail.rs` of core, `templates.rs`, `strings.ts`, e2e tests.
   sender's link ends when their address changes, a recipient's with
   `link_version`, a session with `auth_version`; a completion session can't read
   `own-copy` and the reverse; `own-copy` has "In progress" on each page, and
-  after a void or decline gives nothing; day 91: a page that says the link has
-  ended; tokens in no log. Browser: 390×844, keyboard only, axe, size budget.
+  after a void or decline gives nothing, and after completion the sealed file; an
+  embedded signer gets no such session; minute 21 and another envelope's document
+  ID are refused on every file route; `downloaded` names the recipient; day 91: a page that says the link has
+  ended; tokens in no log. Browser: 390×844, keyboard only, axe, size
+  budget; the line breaks on the signing page equal those in the PDF.
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS, also
   `make signing-ui-lint signing-ui-test`. **Step 5:** Commit:
   `feat(signing): completion mails and download page`.
@@ -507,8 +573,8 @@ done screen, `mail.rs` of core, `templates.rs`, `strings.ts`, e2e tests.
 (`test-validators`), `docs/compat/{decisions,matrix}.md`, SP1 design §10,
 `README.md`, `NOTICE`, `examples/`.
 
-- [ ] **Step 1:** `make test-validators` runs Task 1's script on files made by a
-  running server: each kind of file, B-B and B-T, and spec §10's list of files
+- [ ] **Step 1:** `make test-validators` also runs on files made by a running
+  server: each kind of file, B-B and B-T, and spec §10's list of files
   that must fail. veraPDF: certificate required, documents recorded.
 - [ ] **Step 2:** The workflow: on changes of the crates involved and on `main`;
   read-only token, no secrets, actions pinned by commit.
