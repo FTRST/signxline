@@ -1,6 +1,6 @@
 # signxline — Plan 1.8 Design: Conformance and Release
 
-- **Status:** Draft, for the maintainer's review
+- **Status:** Approved by the maintainer on 2026-12-23, with the answers in §11
 - **Date:** 2026-12-23
 - **Item:** [Plan 1.8](../../paths/plan-1.8-conformance-release.md), issue
   [#10](https://github.com/occupysaas/signxline/issues/10)
@@ -200,7 +200,7 @@ Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
 - a to e are behaviour seen in SDK and example code only. `CLEAN_ROOM.md` wants
   that confirmed by a public page or an authorised account before it is built.
   The plan's first task searches the public pages. For what they don't settle,
-  the maintainer decides (§11). **That an example passes against signxline
+  the maintainer has decided (§11). **That an example passes against signxline
   confirms nothing about DocuSign.**
 - When a scenario fails, the server is fixed. The plan's budget is for small
   fixes. A larger gap is reported, not worked around, and the order of roadmap
@@ -278,7 +278,7 @@ What can start now, on a branch:
 1. the harness, pins, isolation, results, and the checks of §3.2
 2. Node, then the other languages, for scenarios 4 to 7, 12 and 13, with
    envelopes the drivers make from a plain PDF
-3. the fixes of §5 a to e, as they are decided
+3. the fixes of §5 a to e
 4. the image, without the signing app
 
 Results with such stand-in envelopes help development only. They are marked as
@@ -325,20 +325,20 @@ A harness that can't fail proves nothing. In CI, these must turn a cell red:
 | D-0184 | What counts as a pass, and who runs each scenario (§4) |
 | D-0185 | The image: base, user, defaults (§7.1) |
 
-**Questions for the maintainer.** For 1 to 5 the answer is also needed on
-whether your decision is enough where no public page settles it, since the
-clean-room rule asks for a page or an authorised account.
+**The maintainer's answers of 2026-12-23**
 
-1. **D-0007, the C# token.** *Proposed: accept the URI.* The C# suites can't
-   pass otherwise.
-2. **D-0180, names in any case.** *Proposed: yes.*
-3. **D-0181, `Sent`.** *Proposed: yes.*
-4. **D-0182, the unclosed quote.** *Proposed: yes, in this one form.*
-5. **D-0183, folder names.** *Proposed: yes.*
-6. **D-0008,** a token request without `impersonation`, is built but still open
-   on #3. *Proposed: keep it; Java needs it.*
-7. **EU DSS** in CI: the same question as in the Plan 1.6 spec, §13. One answer
-   serves both.
+1. **D-0007, the C# token:** accept the URI as another name for RS256.
+2. **D-0180, names in any case:** yes.
+3. **D-0181, `Sent`:** yes.
+4. **D-0182, the unclosed quote:** yes, in this one form.
+5. **D-0183, folder names:** yes.
+6. **D-0008,** a token request without `impersonation`: keep it.
+7. **EU DSS** may run in CI (`CLEAN_ROOM.md`, "Approved licences").
+
+For 1 to 5 the public pages are searched first. Where they don't settle a point,
+the maintainer's decision stands in for the confirmation that `CLEAN_ROOM.md`
+asks for. Each entry in `decisions.md` says which of the two it rests on. If a
+public page **contradicts** one, the maintainer is asked again.
 
 ## 12. Dependencies
 
