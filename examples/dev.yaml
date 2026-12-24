@@ -26,3 +26,18 @@ hosts:
 #   draft_retention_days: 30       # a deleted draft is purged after this
 #   send_budget_secs: 30           # preparing the documents of one send
 #   sweep_orphans: false           # delete stored objects this database does not know; see README
+# Webhooks (Connect), shown with their defaults.
+# connect:
+#   allow_private_targets: false   # true: http and private addresses, for tests only
+#   max_payload_bytes: 26214400    # a larger message goes without its documents
+#   timeout_secs: 30               # one attempt, from connecting to the answer
+#   workers: 8                     # messages sent at once
+#   retention_days: 30             # a finished delivery is deleted after this
+# Conversion of Word, Excel, HTML and image files to PDF, by a Gotenberg
+# container. Without a URL only PDFs are accepted. A document can link to
+# addresses that Gotenberg would fetch: run it on a network without a way out
+# (see README).
+# convert:
+#   gotenberg_url: http://gotenberg:3000
+#   timeout_secs: 30               # one document; for more raise Gotenberg's --api-timeout too
+#   max_output_bytes: 52428800     # the largest PDF taken from it

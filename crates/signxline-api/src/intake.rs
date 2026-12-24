@@ -4,8 +4,8 @@
 //! [`MAX_ITEMS`](crate::model::MAX_ITEMS) (`INVALID_REQUEST_PARAMETER`); a
 //! `documentId` checked by [`caller_id`] (`INVALID_REQUEST_PARAMETER`) and
 //! unique (`DUPLICATE_DOCUMENT_ID`); `fileExtension` defaulting from `name`
-//! when that ends in a known one ([`KNOWN_EXTENSIONS`]), then `pdf`, and anything but `pdf` refused (`UNSUPPORTED_FILE_TYPE`, until
-//! 1.7 converts); `order` defaulting to the position (from 1).
+//! when that ends in a known one ([`KNOWN_EXTENSIONS`]), then `pdf`, and what is neither `pdf` nor
+//! accepted by the converter refused (`UNSUPPORTED_FILE_TYPE`); `order` defaulting to the position (from 1).
 //!
 //! [`receive`] then gets each document's content, from its `documentBase64`
 //! or from the multipart part that names it, and counts decoded bytes: each
@@ -20,10 +20,13 @@
 //! name in any case); a part without one, naming no listed document, naming
 //! one twice, or naming one that has `documentBase64` is
 //! `INVALID_REQUEST_PARAMETER`; a listed document with no content is
-//! `NO_DOCUMENT_RECEIVED`. Content that does not start with `%PDF-` is
-//! `PDF_VALIDATION_FAILED`. Every step runs outside any transaction.
+//! `NO_DOCUMENT_RECEIVED`, and so is an empty one that is no `pdf`. A `pdf`
+//! that does not start with `%PDF-` is `PDF_VALIDATION_FAILED`, and an Office
+//! file or picture that does not start as its format does
+//! `UNABLE_TO_LOAD_DOCUMENT`; the rest shows when it is converted, on send.
+//! Every step runs outside any transaction.
 //!
-//! [`put_all`] writes the blobs (`application/pdf`); [`discard`] deletes
+//! [`put_all`] writes the blobs; [`discard`] deletes
 //! them again. Clean-up is explicit, never in `Drop`: a request deletes the
 //! blobs it put only for a failure that happens before it calls `commit`, and
 //! the blobs it replaced or removed only after its commit succeeded.
@@ -42,6 +45,7 @@ use axum::extract::multipart::MultipartError;
 use axum::http::{HeaderMap, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
+use signxline_convert::Converter;
 use signxline_core::envelope::caller_id;
 use signxline_store::{Account, BlobMeta, Blobs};
 
@@ -50,7 +54,7 @@ use crate::error::ApiError;
 use crate::model::{DocumentInput, check_count};
 use crate::prepare::PDF_HEADER;
 
-/// The one file extension accepted in this release.
+/// The file extension of documents that need no conversion.
 pub const PDF: &str = "pdf";
 
 /// The endings of a document's name that are read as its file extension.
@@ -63,8 +67,60 @@ const KNOWN_EXTENSIONS: &[&str] = &[
     "webp", "wpd", "wps", "xhtml", "xls", "xlsb", "xlsm", "xlsx", "xml", "xps", "zip",
 ];
 
-/// The content type blobs of documents are stored with.
+/// The content type of a PDF.
 pub const PDF_CONTENT_TYPE: &str = "application/pdf";
+
+/// The content type of any other document, whatever the caller said it was.
+pub const OTHER_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// The content type a document is stored and served with.
+pub fn content_type(file_extension: &str) -> &'static str {
+    if file_extension == PDF {
+        PDF_CONTENT_TYPE
+    } else {
+        OTHER_CONTENT_TYPE
+    }
+}
+
+/// `UNSUPPORTED_FILE_TYPE` for what is neither a PDF nor convertible.
+pub(crate) fn check_extension(
+    converter: &dyn Converter,
+    file_extension: &str,
+) -> Result<(), ApiError> {
+    if file_extension == PDF || converter.accepts(file_extension) {
+        Ok(())
+    } else {
+        Err(ApiError::UnsupportedFileType)
+    }
+}
+
+/// Checks the start of a document's content (module documentation).
+pub(crate) fn check_content(
+    document_id: u32,
+    file_extension: &str,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
+    if file_extension != PDF {
+        if bytes.is_empty() {
+            return Err(ApiError::NoDocumentReceived { document_id });
+        }
+        // LibreOffice goes by the content, and prints what it doesn't know as
+        // text: an error page saved as `.docx` would be sent for signing.
+        let start: &[u8] = match file_extension {
+            "docx" | "xlsx" | "pptx" | "odt" => b"PK\x03\x04",
+            "png" => b"\x89PNG\r\n\x1a\n",
+            "jpg" | "jpeg" => b"\xff\xd8\xff",
+            // `doc` and `xls` often hold RTF, HTML or text, and open.
+            _ => b"",
+        };
+        if !bytes.starts_with(start) {
+            return Err(ApiError::UnableToLoadDocument { document_id });
+        }
+    } else if !bytes.starts_with(PDF_HEADER) {
+        return Err(ApiError::PdfValidationFailed { document_id });
+    }
+    Ok(())
+}
 
 /// One listed document, checked; its content not read yet. `Debug` shows
 /// the length of an inline content's base64 text, never the text.
@@ -118,7 +174,10 @@ impl fmt::Debug for Received {
 }
 
 /// Checks the listed documents (see the module documentation), in order.
-pub fn check_documents(docs: Vec<DocumentInput>) -> Result<Vec<DocumentSpec>, ApiError> {
+pub fn check_documents(
+    docs: Vec<DocumentInput>,
+    converter: &dyn Converter,
+) -> Result<Vec<DocumentSpec>, ApiError> {
     check_count(&docs)?;
     let mut seen = HashSet::new();
     let mut specs = Vec::with_capacity(docs.len());
@@ -130,9 +189,7 @@ pub fn check_documents(docs: Vec<DocumentInput>) -> Result<Vec<DocumentSpec>, Ap
         }
         let name = doc.name.unwrap_or_default();
         let file_extension = file_extension(doc.file_extension.as_deref(), &name);
-        if file_extension != PDF {
-            return Err(ApiError::UnsupportedFileType);
-        }
+        check_extension(converter, &file_extension)?;
         let order = match doc.order.as_deref() {
             None | Some("") => {
                 u32::try_from(i + 1).map_err(|_| ApiError::InvalidRequestParameter)?
@@ -244,9 +301,7 @@ pub async fn receive(
         if bytes.len() as u64 > config.document_max_bytes {
             return Err(ApiError::RequestTooLarge);
         }
-        if !bytes.starts_with(PDF_HEADER) {
-            return Err(ApiError::PdfValidationFailed { document_id });
-        }
+        check_content(document_id, &file_extension, &bytes)?;
         received.push(Received {
             document_id,
             name,
@@ -431,7 +486,8 @@ pub async fn put_all(
 ) -> Result<Vec<BlobMeta>, ApiError> {
     let mut put = Vec::with_capacity(docs.len());
     for doc in docs {
-        match blobs.put(account, PDF_CONTENT_TYPE, &doc.bytes).await {
+        let content_type = content_type(&doc.file_extension);
+        match blobs.put(account, content_type, &doc.bytes).await {
             Ok(meta) => put.push(meta),
             Err(e) => {
                 let err = ApiError::internal("blob put", &e);
@@ -458,6 +514,7 @@ pub async fn discard(blobs: &Blobs, metas: &[BlobMeta]) {
 mod tests {
     use axum::http::HeaderValue;
     use serde_json::json;
+    use signxline_convert::NoConverter;
 
     use super::*;
 
@@ -601,7 +658,7 @@ mod tests {
     fn a_create_lists_at_most_1000_documents() {
         let many = |n: usize| {
             let docs: Vec<_> = (1..=n).map(|i| json!({"documentId": i})).collect();
-            check_documents(input(json!(docs)))
+            check_documents(input(json!(docs)), &NoConverter)
         };
         assert_eq!(many(1000).unwrap().len(), 1000);
         assert_eq!(many(1001).unwrap_err(), ApiError::InvalidRequestParameter);
@@ -613,11 +670,14 @@ mod tests {
 
     #[test]
     fn documents_checked() {
-        let specs = check_documents(input(json!([
-            {"documentId": "3", "name": "a.PDF"},
-            {"documentId": 1, "name": "b", "order": "7", "documentBase64": ""},
-            {"documentId": "2", "name": "c.docx", "fileExtension": ".Pdf"},
-        ])))
+        let specs = check_documents(
+            input(json!([
+                {"documentId": "3", "name": "a.PDF"},
+                {"documentId": 1, "name": "b", "order": "7", "documentBase64": ""},
+                {"documentId": "2", "name": "c.docx", "fileExtension": ".Pdf"},
+            ])),
+            &NoConverter,
+        )
         .unwrap();
         let got: Vec<(u32, &str, u32)> = specs
             .iter()
@@ -627,7 +687,7 @@ mod tests {
         // An empty `documentBase64` is no content.
         assert!(specs[1].base64.is_none());
 
-        let refused = |v| check_documents(input(v)).unwrap_err();
+        let refused = |v| check_documents(input(v), &NoConverter).unwrap_err();
         assert_eq!(
             refused(json!([{"documentId": "1"}, {"documentId": 1}])),
             ApiError::DuplicateDocumentId { document_id: 1 }
@@ -651,9 +711,12 @@ mod tests {
 
     #[test]
     fn debug_holds_no_content() {
-        let specs = check_documents(input(json!([
-            {"documentId": "1", "documentBase64": "SECRET-MARKER"},
-        ])))
+        let specs = check_documents(
+            input(json!([
+                {"documentId": "1", "documentBase64": "SECRET-MARKER"},
+            ])),
+            &NoConverter,
+        )
         .unwrap();
         let shown = format!("{specs:?}");
         assert!(!shown.contains("SECRET-MARKER"), "{shown}");

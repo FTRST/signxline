@@ -12,6 +12,8 @@ use signxline_core::Secret;
 use signxline_store::BlobConfig;
 
 pub use signxline_api::ApiConfig;
+pub use signxline_connect::ConnectConfig;
+pub use signxline_convert::ConvertConfig;
 pub use signxline_oauth::{HostsConfig, LimitsConfig};
 
 /// The whole configuration. Its `Debug` output never shows a secret.
@@ -36,6 +38,13 @@ pub struct Config {
     /// role `api` or `all` runs as well, calls it too.
     #[serde(default)]
     pub api: ApiConfig,
+    /// How webhook messages are delivered (Plan 1.7 spec §9).
+    /// [`check_connect`] checks its ranges wherever [`check_api`] runs.
+    #[serde(default)]
+    pub connect: ConnectConfig,
+    /// The sidecar that converts documents to PDF (Plan 1.7 spec §8).
+    #[serde(default)]
+    pub convert: ConvertConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +199,8 @@ impl Default for Config {
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
             api: ApiConfig::default(),
+            connect: ConnectConfig::default(),
+            convert: ConvertConfig::default(),
         }
     }
 }
@@ -250,6 +261,8 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
     check_api(&config.api)?;
+    check_connect(&config.connect)?;
+    check_convert(&config.convert)?;
     if config.server.max_connections == 0 {
         return Err(ConfigError::Invalid(
             "server.max_connections is 0; it needs at least 1 so that a client can connect".into(),
@@ -332,6 +345,44 @@ pub fn check_api(api: &ApiConfig) -> Result<(), ConfigError> {
             "api.send_budget_secs is {}; it needs 1 to 120",
             api.send_budget_secs
         )));
+    }
+    Ok(())
+}
+
+/// The ranges of `connect` (Plan 1.7 spec §9). Every role of `serve` checks
+/// them: the API reads `allow_private_targets`, the worker the rest.
+pub fn check_connect(connect: &ConnectConfig) -> Result<(), ConfigError> {
+    let ranges = [
+        ("max_payload_bytes", connect.max_payload_bytes, 1 << 30),
+        ("timeout_secs", connect.timeout_secs, 120),
+        ("workers", connect.workers.into(), 64),
+        ("retention_days", connect.retention_days.into(), 3650),
+    ];
+    for (key, value, max) in ranges {
+        if !(1..=max).contains(&value) {
+            return Err(ConfigError::Invalid(format!(
+                "connect.{key} is {value}; it needs 1 to {max}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `convert.gotenberg_url` and the ranges of `convert` (Plan 1.7 spec §9).
+/// Only the API converts, so only it checks them.
+pub fn check_convert(convert: &ConvertConfig) -> Result<(), ConfigError> {
+    let invalid = ConfigError::Invalid;
+    convert.base_url().map_err(|e| invalid(e.to_string()))?;
+    let ranges = [
+        ("timeout_secs", convert.timeout_secs, 120),
+        ("max_output_bytes", convert.max_output_bytes, 1 << 30),
+    ];
+    for (key, value, max) in ranges {
+        if !(1..=max).contains(&value) {
+            return Err(invalid(format!(
+                "convert.{key} is {value}; it needs 1 to {max}"
+            )));
+        }
     }
     Ok(())
 }

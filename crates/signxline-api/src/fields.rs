@@ -29,8 +29,8 @@
 //!   of `documents`, then [`ASKED_ON_RECIPIENT`] on the same recipients as
 //!   above (its last [`ASKED_SIGNER_ONLY`] on a signer only).
 //! - A documented field outside sub-project 1 that changes only presentation
-//!   or notification ([`IGNORED_FIELDS`]; `eventNotification` and
-//!   `envelopeIdStamping` until 1.7 and 1.4b, matrix) is accepted, ignored
+//!   or notification ([`IGNORED_ON_CREATE`]; `envelopeIdStamping` until
+//!   1.4b, matrix) is accepted, ignored
 //!   and logged at `info`, by its name only, once per account and field name
 //!   in each process. [`IgnoredFieldLog`] remembers which pairs were logged.
 //!   Its memory cannot be flooded: at most [`MAX_PAIRS`] pairs are
@@ -187,13 +187,21 @@ pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_ON_RECIPIENT[7],
 ];
 
-/// The ignored fields that are logged, all at the top level of the
-/// definition.
+/// The ignored fields of an update and of `PUT …/documents` that are logged,
+/// all at the top level. `eventNotification` is read by the create only.
 pub const IGNORED_FIELDS: [&str; 5] = [
     "brandId",
     "notification",
     "emailSettings",
     "eventNotification",
+    "envelopeIdStamping",
+];
+
+/// The ignored fields of a create, which does read `eventNotification`.
+pub const IGNORED_ON_CREATE: [&str; 4] = [
+    "brandId",
+    "notification",
+    "emailSettings",
     "envelopeIdStamping",
 ];
 
@@ -204,7 +212,7 @@ pub const REFUSED_ON_UPDATE: [&str; 3] = ["recipients", "envelopeDocuments", "do
 /// Reads the raw definition for the fields of spec §8.8 and the further
 /// refused fields of its rule (module documentation). A refused field is
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it; otherwise the ignored fields
-/// that are present, in the order of [`IGNORED_FIELDS`]. A body that is not
+/// that are present, in the order of [`IGNORED_ON_CREATE`]. A body that is not
 /// JSON, or whose `documents`, `recipients` or recipient lists have the wrong
 /// shape, is `INVALID_REQUEST_BODY` as [`parse_json`] answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
@@ -379,7 +387,7 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
 }
 
 /// Whether the value asks for something ([`Asks`]).
-fn asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(crate) fn asks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
     deserializer.deserialize_any(Asks { neutral: None })
 }
 
@@ -509,8 +517,6 @@ struct DefinitionProbe {
     notification: bool,
     #[serde(default, deserialize_with = "present")]
     email_settings: bool,
-    #[serde(default, deserialize_with = "present")]
-    event_notification: bool,
     #[serde(default, deserialize_with = "present")]
     envelope_id_stamping: bool,
 }
@@ -713,17 +719,16 @@ impl DefinitionProbe {
         first(top, REFUSED_TOP)
     }
 
-    /// The ignored fields present, in the order of [`IGNORED_FIELDS`].
+    /// The ignored fields present, in the order of [`IGNORED_ON_CREATE`].
     fn ignored(&self) -> Vec<&'static str> {
         all(
             [
                 self.brand_id,
                 self.notification,
                 self.email_settings,
-                self.event_notification,
                 self.envelope_id_stamping,
             ],
-            IGNORED_FIELDS,
+            IGNORED_ON_CREATE,
         )
     }
 }
@@ -855,9 +860,9 @@ mod tests {
     use signxline_core::AccountId;
 
     use super::{
-        IGNORED_FIELDS, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS, REFUSED_ON_UPDATE, REFUSED_TOP,
-        RecipientProbe, check_documents_fields, check_fields, check_recipients_fields,
-        check_update_fields,
+        IGNORED_FIELDS, IGNORED_ON_CREATE, IgnoredFieldLog, MAX_PAIRS, REFUSED_FIELDS,
+        REFUSED_ON_UPDATE, REFUSED_TOP, RecipientProbe, check_documents_fields, check_fields,
+        check_recipients_fields, check_update_fields,
     };
     use crate::error::ApiError;
 
@@ -982,11 +987,14 @@ mod tests {
     #[test]
     fn ignored_fields_found_and_others_skipped() {
         let mut body = serde_json::Map::new();
-        for field in IGNORED_FIELDS.iter().rev() {
+        for field in IGNORED_ON_CREATE.iter().rev() {
             body.insert((*field).to_owned(), json!({"a": 1}));
         }
         body.insert("somethingNew".into(), json!([1, {"templateId": "nested"}]));
-        assert_eq!(check(Value::Object(body)).unwrap(), IGNORED_FIELDS.to_vec());
+        assert_eq!(
+            check(Value::Object(body)).unwrap(),
+            IGNORED_ON_CREATE.to_vec()
+        );
         // Only at the top level; inside a recipient they are other fields.
         let body = json!({"recipients": {"signers": [{"brandId": "x", "templateId": "y"}]}});
         assert!(check(body).unwrap().is_empty());

@@ -239,3 +239,26 @@ fn sealed_secret_and_derived_key_formats_are_fixed() {
     );
     assert_eq!(ring.derive_key("csrf").as_slice(), expected.as_ref());
 }
+
+#[test]
+fn a_connect_secret_opens_only_as_one() {
+    let ring = KeyRing::new(MasterKey::generate());
+    let purposes = [
+        SecretPurpose::Totp,
+        SecretPurpose::SigningKey,
+        SecretPurpose::ConnectHmac,
+    ];
+    let sealed = ring.seal_secret(SecretPurpose::ConnectHmac, "key-1", b"hmac");
+    for purpose in purposes {
+        let opened = ring.open_secret(purpose, "key-1", &sealed);
+        assert_eq!(
+            opened.is_ok(),
+            purpose == SecretPurpose::ConnectHmac,
+            "{purpose:?}"
+        );
+    }
+    assert!(
+        ring.open_secret(SecretPurpose::ConnectHmac, "key-2", &sealed)
+            .is_err()
+    );
+}

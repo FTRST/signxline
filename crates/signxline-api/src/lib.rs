@@ -7,13 +7,15 @@
 //! preparation hook (spec §8.4), the ignored and refused fields (spec
 //! §8.8), document intake, the operations on envelopes, their recipients,
 //! documents, custom fields and audit events (spec §8.2, §8.3, §8.6), and
-//! the account's consumer disclosure (spec §8.7). It depends on
-//! `signxline-core`, `signxline-store` and `signxline-oauth`, never on
-//! `apps/signxline` or `signxline-pdf`.
+//! the account's consumer disclosure (spec §8.7), and its Connect
+//! configurations and HMAC keys (Plan 1.7). It depends on `signxline-core`,
+//! `signxline-store`, `signxline-oauth`, `signxline-connect` and
+//! `signxline-convert`, never on `apps/signxline` or `signxline-pdf`.
 
 pub mod account;
 pub mod audit;
 pub mod config;
+pub mod connect;
 pub mod custom_fields;
 pub mod disclosure;
 pub mod documents;

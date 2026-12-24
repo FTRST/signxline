@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Context;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -14,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use signxline_api::ApiState;
+use signxline_convert::{ConvertConfig, Converter, Gotenberg, NoConverter};
 use signxline_oauth::{Clock, Limiter, OAuthState, ScopeLog, SystemClock, TokenKeys};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -33,14 +35,20 @@ const REQUEST_ID: &str = "x-request-id";
 pub fn router(app: Arc<App>) -> Router {
     telemetry::metrics_handle();
     let shared = Arc::new(oauth_state(&app));
-    let api_state = Arc::new(ApiState::new(
+    let mut api_state = ApiState::new(
         shared.clone(),
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
-    ));
+        app.config.connect,
+    );
+    match converter(&app.config.convert) {
+        Ok(converter) => api_state.converter = converter,
+        // `serve` has refused to start on it already.
+        Err(e) => tracing::error!(error = %e, "no document can be converted"),
+    }
     let oauth = signxline_oauth::router(shared);
-    let api = signxline_api::router(api_state);
+    let api = signxline_api::router(Arc::new(api_state));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -49,6 +57,18 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(api)
         .route_layer(middleware::from_fn(keep_route))
         .layer(middleware::from_fn(track))
+}
+
+/// The converter of `convert`: a client of the sidecar, or one that accepts
+/// nothing without `convert.gotenberg_url`.
+fn converter(config: &ConvertConfig) -> anyhow::Result<Arc<dyn Converter>> {
+    Ok(match config.base_url()? {
+        Some(url) => {
+            let what = "convert.gotenberg_url: an https URL needs the system's root certificates";
+            Arc::new(Gotenberg::new(url, config).context(what)?)
+        }
+        None => Arc::new(NoConverter),
+    })
 }
 
 /// The OAuth routes' state, from the app: the system clock, and plain HTTP
@@ -139,9 +159,12 @@ async fn track(mut req: Request, next: Next) -> Response {
 }
 
 /// Runs the API and/or the workers until `shutdown` is cancelled, or until
-/// SIGTERM or Ctrl-C, which cancel it. Jobs in flight get up to 30 s. With
-/// any role it first refuses `api` ranges that
-/// [`check_api`](crate::config::check_api) refuses; with role `api` or
+/// SIGTERM or Ctrl-C, which cancel it. `handlers` are those of the first
+/// worker pool; the second sends webhook messages
+/// ([`connect_handlers`](crate::worker::connect_handlers)). Jobs in flight get
+/// up to 30 s. With any role it first refuses the `api` and `connect` ranges
+/// that [`check_api`](crate::config::check_api) and
+/// [`check_connect`](crate::config::check_connect) refuse; with role `api` or
 /// `all` also a configuration that [`check_serve_config`] refuses, and a
 /// `server.tls` certificate or key that cannot be read, before it creates
 /// or binds anything. The API is
@@ -179,8 +202,10 @@ async fn run(
     let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
     // Every role: the worker's jobs read `api` too.
     crate::config::check_api(&app.config.api)?;
+    crate::config::check_connect(&app.config.connect)?;
     if role != ServeRole::Worker {
         check_serve_config(&app.config)?;
+        converter(&app.config.convert)?;
         // A certificate or key that cannot be read stops start-up here,
         // with nothing made or bound yet (spec §8.1).
         let tls = match &app.config.server.tls {
@@ -249,12 +274,23 @@ async fn run(
         });
     }
     if role != ServeRole::Api {
-        let pool = WorkerPool::new(app.clone(), handlers, 4);
-        let stop = shutdown.clone();
-        tasks.spawn(async move {
-            pool.run(stop).await;
-            Ok(())
-        });
+        let connect = app.config.connect;
+        let pools = [
+            WorkerPool::new(app.clone(), handlers, 4),
+            WorkerPool::new(
+                app.clone(),
+                crate::worker::connect_handlers(&connect)?,
+                usize::try_from(connect.workers)?,
+            )
+            .per_lane(connect.workers.div_ceil(2)),
+        ];
+        for pool in pools {
+            let stop = shutdown.clone();
+            tasks.spawn(async move {
+                pool.run(stop).await;
+                Ok(())
+            });
+        }
     }
     let signals = tokio::spawn(cancel_on_signal(shutdown.clone()));
     let mut result = Ok(());

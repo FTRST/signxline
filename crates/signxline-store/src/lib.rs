@@ -2,6 +2,7 @@
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
 mod blobs;
+mod connect;
 mod envelopes;
 mod error;
 mod jobs;
@@ -27,9 +28,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub use blobs::{BlobConfig, BlobError, Blobs, StaleObject};
+pub use connect::{
+    CONNECT_DELIVER_KIND, CONNECT_DELIVER_MAX_ATTEMPTS, ConnectConfigRow, ConnectTarget, ConnectTx,
+    DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
+};
 pub use envelopes::{
     AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Purge,
-    RecipientRow, Viewer,
+    RecipientRow, SourceDocument, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -78,6 +83,25 @@ pub trait Store: Send + Sync {
         kinds: &[&str],
         max: u32,
         lease: Duration,
+    ) -> Result<Vec<Job>, StoreError> {
+        self.claim_jobs_shared(worker, kinds, max, u32::MAX, lease)
+            .await
+    }
+
+    /// [`claim_jobs`](Self::claim_jobs) that keeps one lane
+    /// ([`NewJob::lane`]) from holding up the others: a lane gets no job
+    /// while `per_lane` of its jobs are running, whoever runs them, and the
+    /// lanes with the fewest go first, in random order among equals, so that
+    /// a lane's wait does not grow with the others' backlogs. Workers that
+    /// claim at the same moment
+    /// can go over `per_lane` between them.
+    async fn claim_jobs_shared(
+        &self,
+        worker: &str,
+        kinds: &[&str],
+        max: u32,
+        per_lane: u32,
+        lease: Duration,
     ) -> Result<Vec<Job>, StoreError>;
 
     /// Extends the claim `token` on job `id` to `lease` from now.
@@ -101,9 +125,10 @@ pub trait Store: Send + Sync {
     async fn get_job(&self, id: JobId) -> Result<Option<Job>, StoreError>;
 }
 
-/// A transaction. Dropping it without `commit` rolls it back.
+/// A transaction. Dropping it without `commit` rolls it back. Its Connect
+/// part is [`ConnectTx`].
 #[async_trait]
-pub trait Tx: Send {
+pub trait Tx: ConnectTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -451,8 +476,8 @@ pub trait Tx: Send {
         viewer: &Viewer,
         envelope: EnvelopeId,
     ) -> Result<Vec<DocumentRow>, StoreError>;
-    /// False if the envelope is not visible or the row's blob is not the
-    /// account's. `Conflict` on a repeated document ID, or on a blob that
+    /// False if the envelope is not visible, or the row's blob or its
+    /// source's is not the account's. `Conflict` on a repeated document ID, or on a blob that
     /// already backs a document (a blob backs at most one).
     async fn insert_document(
         &mut self,
@@ -473,6 +498,19 @@ pub trait Tx: Send {
         envelope: EnvelopeId,
         document: &DocumentRow,
     ) -> Result<Option<BlobMeta>, StoreError>;
+    /// Points the document at the PDF it was converted to, the row's blob
+    /// and metadata, and keeps the blob and extension it had as its source,
+    /// whatever the row's `source` says. No blob is deleted. False, and
+    /// nothing changes, if there is no such document, it has a source
+    /// already, the envelope is not visible or the new blob is not the
+    /// account's.
+    async fn store_converted_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document: &DocumentRow,
+    ) -> Result<bool, StoreError>;
     /// Deletes the document and its `blob` row and returns the blob's meta,
     /// in this transaction. `None` if there is no such document or the
     /// envelope is not visible.

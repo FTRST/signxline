@@ -21,7 +21,8 @@ changes and what every contribution must agree to.
   pinned in `rust-toolchain.toml`, and rustup installs it on first use.
 - **cargo-deny**, for the licence and advisory checks:
   `cargo install --locked cargo-deny`.
-- **Docker** (or Podman), for the PostgreSQL and S3 tests (`make test-pg`, `make test-s3`).
+- **Docker** (or Podman), for the PostgreSQL and S3 tests (`make test-pg`, `make test-s3`), and Docker 28
+  or later for `make test-convert`.
 - **make**.
 
 Only the desktop app in `apps/desktop` needs more: Node 22.12 or later, on
@@ -37,6 +38,7 @@ each platform. The server and its checks need none of it.
 | `make test` | Runs all tests; PostgreSQL tests are skipped |
 | `make test-pg` | Runs all tests against a throwaway `postgres:15` container |
 | `make test-s3` | Runs the blob tests against a throwaway SeaweedFS S3 container |
+| `make test-convert` | Runs the conversion tests against throwaway Gotenberg containers |
 | `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
 | `make fuzz` | Fuzzes `signxline-pdf`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |

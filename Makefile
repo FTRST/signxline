@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus fuzz lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test
 
@@ -14,6 +14,17 @@ S3_PORT ?= 58333
 S3_KEY := signxline
 S3_SECRET := signxline-test-secret
 S3_BUCKET := signxline-test
+
+# Gotenberg (MIT; LibreOffice and Chromium inside it), and Caddy (Apache-2.0),
+# which only passes requests on. Both run as processes of their own, in tests only.
+CONVERT_IMAGE := docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d
+CONVERT_PROXY_IMAGE := docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+CONVERT_NAME := signxline-test-convert
+CONVERT_PORT ?= 53000
+CONVERT_OPEN_PORT ?= 53001
+CONVERT_HOST_PORT ?= 53002
+CONVERT_CLEAN := docker rm -f $(CONVERT_NAME) $(CONVERT_NAME)-proxy $(CONVERT_NAME)-open $(CONVERT_NAME)-host >/dev/null 2>&1; \
+	docker network rm $(CONVERT_NAME) >/dev/null 2>&1
 
 FUZZ_TOOLCHAIN := nightly-2026-11-30
 FUZZ_SECONDS ?= 60
@@ -53,6 +64,41 @@ test-s3:
 	SIGNXLINE_TEST_S3_ENDPOINT=http://127.0.0.1:$(S3_PORT) SIGNXLINE_TEST_S3_BUCKET=$(S3_BUCKET) \
 	SIGNXLINE_TEST_S3_ACCESS_KEY_ID=$(S3_KEY) SIGNXLINE_TEST_S3_SECRET_ACCESS_KEY=$(S3_SECRET) \
 	cargo test -p signxline-store --test blobs
+
+# Run the conversion tests against two throwaway Gotenbergs. The first is on a
+# network without a way out, as signxline needs it run; such a network
+# publishes no port, so a proxy that is on it and on the default one does. The
+# second is on the default network and shows what the first is kept from.
+# `host.docker.internal` is this machine, where a test listens. An internal
+# network still has an address of the Docker host, its gateway, unless it is
+# `isolated` (Docker 28); `-host` is a service there that must stay out of reach.
+test-convert:
+	@$(CONVERT_CLEAN) || true
+	@trap '$(CONVERT_CLEAN)' EXIT; set -e; \
+	docker network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated \
+		$(CONVERT_NAME) >/dev/null; \
+	docker run -d --name $(CONVERT_NAME)-host --network host $(CONVERT_PROXY_IMAGE) \
+		caddy respond --listen :$(CONVERT_HOST_PORT) --header 'Content-Type: text/css' \
+		'p { color: red }' >/dev/null; \
+	gateway() { docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' $$1 | sed 's|0/.*|1|'; }; \
+	docker run -d --name $(CONVERT_NAME) --network $(CONVERT_NAME) \
+		--add-host host.docker.internal:host-gateway $(CONVERT_IMAGE) >/dev/null; \
+	docker create --name $(CONVERT_NAME)-proxy -p 127.0.0.1:$(CONVERT_PORT):3000 \
+		$(CONVERT_PROXY_IMAGE) caddy reverse-proxy --from http://:3000 --to $(CONVERT_NAME):3000 >/dev/null; \
+	docker network connect $(CONVERT_NAME) $(CONVERT_NAME)-proxy; \
+	docker start $(CONVERT_NAME)-proxy >/dev/null; \
+	docker run -d --name $(CONVERT_NAME)-open -p 127.0.0.1:$(CONVERT_OPEN_PORT):3000 \
+		--add-host host.docker.internal:host-gateway $(CONVERT_IMAGE) >/dev/null; \
+	for port in $(CONVERT_PORT) $(CONVERT_OPEN_PORT); do \
+		curl -sf -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors \
+			http://127.0.0.1:$$port/health; \
+	done; \
+	SIGNXLINE_TEST_GOTENBERG_URL=http://127.0.0.1:$(CONVERT_PORT) \
+	SIGNXLINE_TEST_GOTENBERG_OPEN_URL=http://127.0.0.1:$(CONVERT_OPEN_PORT) \
+	SIGNXLINE_TEST_GOTENBERG_HOST=http://$$(gateway $(CONVERT_NAME)):$(CONVERT_HOST_PORT) \
+	SIGNXLINE_TEST_GOTENBERG_OPEN_HOST=http://$$(gateway bridge):$(CONVERT_HOST_PORT) \
+	cargo test -p signxline-convert --test gotenberg -p signxline --test convert -- --nocapture \
+	|| { for name in open host; do docker logs --tail 30 $(CONVERT_NAME)-$$name; done; exit 1; }
 
 # Fetch the PDFs of the corpus, check them and run them. Needs the network once.
 # The files that are made in code run in `make test`.

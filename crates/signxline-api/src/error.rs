@@ -275,7 +275,7 @@ impl ApiError {
                 format!("The custom field does not exist: {field_id}")
             }
             ApiError::UnsupportedFileType => {
-                "Only PDF documents are accepted in this release.".to_owned()
+                "This server does not accept documents of this file type.".to_owned()
             }
             ApiError::RequestTooLarge => {
                 "The request, or a document in it, is larger than this server accepts.".to_owned()

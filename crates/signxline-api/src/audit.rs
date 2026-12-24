@@ -81,6 +81,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "delivered" => "Recipient delivered",
         "completed" => "Recipient completed",
         "declined" => "Recipient declined",
+        "authentication_failed" => "Recipient failed authentication",
         "add_document" => "Document added",
         "replace_document" => "Document replaced",
         "delete_document" => "Document deleted",

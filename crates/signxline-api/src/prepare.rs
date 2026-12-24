@@ -2,9 +2,10 @@
 //! an envelope being sent and returns, per document, a prepared record (its
 //! pages; later its anchors) or an error with the `documentId`. This plan's
 //! [`HeaderCheck`] only checks the PDF header and returns no pages; Plan
-//! 1.4b replaces it with the render worker, 1.7 adds conversion. A create
+//! 1.4b replaces it with the render worker. It gets PDFs only: what is not
+//! one has been converted. A create
 //! with `status=sent` runs it after intake and before its transaction, under
-//! `tokio::time::timeout` of `api.send_budget_secs`; a timeout answers
+//! the send's budget (`api.send_budget_secs`, more with documents to convert); a timeout answers
 //! `UNABLE_TO_LOAD_DOCUMENT` with the first document's `documentId` (Task 7,
 //! D-0006).
 

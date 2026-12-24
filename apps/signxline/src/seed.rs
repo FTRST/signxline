@@ -1,14 +1,18 @@
 //! `signxline seed FILE`: creates or updates accounts, users, memberships,
-//! integration keys with their RSA public keys, and consents, all in one
-//! transaction. Running the same file again changes nothing. A seed holds
-//! no client secret: `integration-key secret add` makes those.
+//! integration keys with their RSA public keys, consents, and Connect
+//! configurations, all in one transaction. Running the same file again
+//! changes nothing. A seed holds no client secret (`integration-key secret
+//! add` makes those) and no HMAC key (`POST /connect/secret` does).
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::Deserialize;
+use signxline_api::connect::{MAX_CONFIGS, new_config};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_store::{
-    Account, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx, User, UserStatus,
+    Account, ConnectConfigRow, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx,
+    User, UserStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -32,6 +36,54 @@ pub struct SeedFile {
     pub integration_keys: Vec<SeedIntegrationKey>,
     #[serde(default)]
     pub consents: Vec<SeedConsent>,
+    #[serde(default)]
+    pub connect_configs: Vec<SeedConnectConfig>,
+}
+
+/// A Connect configuration. The server gives configurations their IDs, so a
+/// seed knows one by its account and name. The entry is the whole
+/// configuration: a field it leaves out has its default, also on an update.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedConnectConfig {
+    pub account: AccountId,
+    pub name: String,
+    /// It may hold a token, so `Debug` doesn't show it.
+    pub url: Secret,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// The senders whose envelopes count; all when absent. `users:` with
+    /// nothing after it is refused: whoever removed the last ID did not mean
+    /// everybody.
+    #[serde(default, deserialize_with = "some_users")]
+    pub users: Option<Vec<UserId>>,
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub include_data: Vec<String>,
+    #[serde(default)]
+    pub include_documents: bool,
+    #[serde(default)]
+    pub include_void_reason: bool,
+    #[serde(default)]
+    pub include_hmac: bool,
+    #[serde(default = "yes")]
+    pub requires_acknowledgement: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn some_users<'de, D>(deserializer: D) -> Result<Option<Vec<UserId>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let users = Option::<Vec<UserId>>::deserialize(deserializer)?;
+    if users.as_ref().is_none_or(Vec::is_empty) {
+        let what = "`users` names nobody; leave it out for the envelopes of all senders";
+        return Err(serde::de::Error::custom(what));
+    }
+    Ok(users)
 }
 
 /// An integration key. It has no secret field: an unknown field such as
@@ -149,6 +201,12 @@ pub enum SeedError {
         #[source]
         source: AdminError,
     },
+    #[error("Connect configuration {name:?} of account {account}: {what}")]
+    Connect {
+        account: AccountId,
+        name: String,
+        what: String,
+    },
     #[error(transparent)]
     Admin(#[from] AdminError),
     #[error(transparent)]
@@ -224,6 +282,77 @@ async fn add_seed_rsa_key(
     }
 }
 
+/// The configuration of an entry, checked as the API checks one.
+fn connect_row(
+    c: &SeedConnectConfig,
+    now: OffsetDateTime,
+    allow_private: bool,
+) -> Result<ConnectConfigRow, SeedError> {
+    let input = serde_json::json!({
+        "configurationType": "custom",
+        "name": c.name,
+        "urlToPublishTo": c.url.expose(),
+        "allowEnvelopePublish": c.enabled,
+        "allUsers": c.users.is_none(),
+        "userIds": c.users,
+        "events": c.events,
+        "eventData": { "version": "restv2.1", "includeData": c.include_data },
+        "includeDocuments": c.include_documents,
+        "includeEnvelopeVoidReason": c.include_void_reason,
+        "includeHMAC": c.include_hmac,
+        "requiresAcknowledgement": c.requires_acknowledgement,
+    });
+    new_config(c.account, input, now, allow_private).map_err(|_| {
+        connect_error(
+            c,
+            "the name, the URL, the number of users, events or include_data entries, or \
+             the length of one is not valid; the URL must be https and public unless \
+             connect.allow_private_targets is on",
+        )
+    })
+}
+
+fn connect_error(c: &SeedConnectConfig, what: &str) -> SeedError {
+    SeedError::Connect {
+        account: c.account,
+        name: c.name.clone(),
+        what: what.to_owned(),
+    }
+}
+
+/// Creates the configuration, or makes the one of its name equal to it.
+async fn seed_connect(
+    tx: &mut (dyn Tx + '_),
+    c: &SeedConnectConfig,
+    mut row: ConnectConfigRow,
+) -> Result<Outcome, SeedError> {
+    if tx.get_account(c.account).await?.is_none() {
+        let what = "the account is in neither the seed nor the database";
+        return Err(connect_error(c, what));
+    }
+    // Locked: two seeds at once must not both add it.
+    let stored = tx.lock_connect_configs(c.account).await?;
+    let mut same_name = stored.into_iter().filter(|s| s.name == row.name);
+    let Some(old) = same_name.next() else {
+        return match tx.insert_connect_config(&row, MAX_CONFIGS).await? {
+            Some(_) => Ok(Outcome::Created),
+            None => Err(connect_error(c, "the account has the most it may have")),
+        };
+    };
+    if same_name.next().is_some() {
+        return Err(connect_error(c, "the account has several of this name"));
+    }
+    row.connect_id = old.connect_id;
+    let same = |a: &ConnectConfigRow, b: &ConnectConfigRow| {
+        a.enabled == b.enabled && a.users == b.users && a.settings == b.settings
+    };
+    if same(&row, &old) {
+        return Ok(Outcome::Unchanged);
+    }
+    tx.update_connect_config(&row).await?;
+    Ok(Outcome::Updated)
+}
+
 /// Applies the seed in one transaction: on any error nothing is written. An
 /// existing account keeps its key; an existing user whose seed entry has no
 /// password keeps its password. An existing integration key must match its
@@ -240,6 +369,15 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         .iter()
         .map(prepare_key)
         .collect::<Result<Vec<_>, _>>()?;
+    let allow_private = app.config.connect.allow_private_targets;
+    let mut names = HashSet::new();
+    let mut connect = Vec::with_capacity(seed.connect_configs.len());
+    for c in &seed.connect_configs {
+        if !names.insert((c.account, c.name.as_str())) {
+            return Err(connect_error(c, "the seed has it twice"));
+        }
+        connect.push((c, connect_row(c, now, allow_private)?));
+    }
     let mut tx = app.store.begin().await?;
 
     for a in &seed.accounts {
@@ -403,6 +541,10 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
             (true, true) => Outcome::Updated,
             (true, false) => Outcome::Created,
         });
+    }
+
+    for (c, row) in connect {
+        report.add(seed_connect(&mut *tx, c, row).await?);
     }
 
     tx.commit().await?;

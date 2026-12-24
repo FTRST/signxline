@@ -23,6 +23,8 @@ serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
 signxline-api.workspace = true
+signxline-connect.workspace = true
+signxline-convert.workspace = true
 signxline-core.workspace = true
 signxline-oauth.workspace = true
 signxline-store.workspace = true
@@ -41,6 +43,9 @@ aws-lc-rs.workspace = true
 base64.workspace = true
 figment = { workspace = true, features = ["test"] }
 hyper = { workspace = true, features = ["client"] }
+signxline-pdf = { path = "../../crates/signxline-pdf" }
+# Schemas for the tests that run on PostgreSQL too.
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }

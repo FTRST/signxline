@@ -5,6 +5,8 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
+mod connect;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -29,6 +31,8 @@ use crate::{
     RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState, SigningKey, Store,
     StoreError, User, UserStatus, Viewer, migration_checksum,
 };
+
+use connect::*;
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -127,6 +131,27 @@ const CASES: &[(&str, Case)] = cases![
     purge_removes_children_and_blob_rows,
     purge_keeps_audit_events,
     restore_races_purge,
+    connect_config_roundtrip_and_scope,
+    connect_id_never_reused,
+    connect_limits_hold_concurrently,
+    hmac_keys_go_by_index,
+    notification_and_snapshot_scoped,
+    deliveries_go_out_one_by_one,
+    delivery_attempts_and_end,
+    delivery_chain_never_strands,
+    repair_restarts_a_stream,
+    rolled_back_delivery_leaves_nothing,
+    finished_deliveries_deleted,
+    ended_connect_jobs_deleted,
+    concurrent_config_updates_keep_both,
+    lanes_share_the_workers,
+    accounts_have_lanes_of_their_own,
+    waiting_events_end_with_their_generation,
+    jobs_of_an_ended_generation_are_due,
+    a_transaction_holds_its_job,
+    a_name_is_looked_up_and_added_at_once,
+    a_backlog_does_not_go_first,
+    converted_document_keeps_its_source,
 ];
 
 /// Runs every case, each on a store from `make`. Panics on the first failure,
@@ -567,6 +592,91 @@ async fn claim_respects_run_at_and_kind(store: Arc<dyn Store>) {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A lane with many due jobs neither takes every worker nor goes before the
+/// others; jobs without a lane know no limit.
+async fn lanes_share_the_workers(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut name_of = std::collections::HashMap::new();
+    for (n, name) in ["a1", "a2", "a3", "a4", "b1", "b2", "-1", "-2", "-3"]
+        .into_iter()
+        .enumerate()
+    {
+        let lane = name.strip_suffix(|c: char| c.is_ascii_digit()).unwrap();
+        let new = NewJob {
+            run_at: Some(start + time::Duration::seconds(n as i64)),
+            lane: (lane != "-").then(|| lane.to_owned()),
+            ..job("k")
+        };
+        name_of.insert(enqueue(&store, new).await, name);
+    }
+    let claim = |max: u32, per_lane: u32, lease: Duration| {
+        let (store, name_of) = (store.clone(), &name_of);
+        async move {
+            let jobs = store
+                .claim_jobs_shared("w", &["k"], max, per_lane, lease)
+                .await;
+            let jobs = jobs.unwrap();
+            let names: Vec<_> = jobs.iter().map(|j| name_of[&j.id]).collect();
+            (names, jobs)
+        }
+    };
+    assert_eq!(claim(3, 2, LEASE).await.0, ["-1", "-2", "-3"]);
+    // Each lane its first before any its second, in either order.
+    let (names, first) = claim(2, 2, LEASE).await;
+    assert_eq!(names, ["a1", "b1"]);
+    let b1 = &first[1..];
+    // Longer than the calls until the sleep take on a busy machine.
+    let held = Duration::from_secs(3);
+    assert_eq!(claim(9, 2, held).await.0, ["a2", "b2"]);
+    assert!(claim(9, 2, LEASE).await.0.is_empty());
+    // One that ended, or whose lease did, makes room.
+    let token = lease(b1[0].clone());
+    store.complete_job(b1[0].id, &token).await.unwrap();
+    assert!(claim(9, 2, LEASE).await.0.is_empty());
+    tokio::time::sleep(held + SHORT).await;
+    assert_eq!(claim(9, 2, LEASE).await.0, ["a2", "b2"]);
+    assert_eq!(claim(9, u32::MAX, LEASE).await.0, ["a3", "a4"]);
+}
+
+/// As many dead lanes as workers, each with a backlog older than the job of a
+/// healthy one: that job goes soon, not after the backlogs.
+async fn a_backlog_does_not_go_first(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let mut tx = store.begin().await.unwrap();
+    for n in 0..200 {
+        let new = NewJob {
+            run_at: Some(start + time::Duration::seconds(n)),
+            lane: Some(format!("dead {}", n % 8)),
+            ..job("k")
+        };
+        tx.enqueue_job(new).await.unwrap();
+    }
+    let new = NewJob {
+        lane: Some("healthy".to_owned()),
+        run_at: Some(start + time::Duration::minutes(30)),
+        ..job("k")
+    };
+    let healthy = tx.enqueue_job(new).await.unwrap();
+    tx.commit().await.unwrap();
+    let claim = |max| store.claim_jobs_shared("w", &["k"], max, 4, LEASE);
+    let mut running = std::collections::VecDeque::from(claim(8).await.unwrap());
+    let mut ended = 0;
+    while running.iter().all(|j| j.id != healthy) {
+        let done = running.pop_front().unwrap();
+        store
+            .complete_job(done.id, &lease(done.clone()))
+            .await
+            .unwrap();
+        ended += 1;
+        running.extend(claim(1).await.unwrap());
+    }
+    // Each time it has one chance in nine or better: this fails once in
+    // twenty million runs.
+    assert!(ended < 143, "{ended} of the backlog went first");
 }
 
 async fn expired_lease_reclaimed(store: Arc<dyn Store>) {
@@ -2493,6 +2603,7 @@ fn document(envelope: EnvelopeId, document_id: u32, order: u32, blob: &BlobMeta)
         blob_id: blob.id,
         size: blob.size,
         sha256: blob.sha256,
+        source: None,
     }
 }
 
@@ -4075,6 +4186,8 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
             .await
             .unwrap()
     );
+    let settings = json!({"url": "https://hooks.example/"});
+    assert!(tx.insert_event_notification(a, e, &settings).await.unwrap());
     tx.commit().await.unwrap();
 
     // The metas of both documents, by document ID.
@@ -4105,6 +4218,7 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
     assert!(tx.recipients(a, &v, e).await.unwrap().is_empty());
     assert!(tx.documents(a, &v, e).await.unwrap().is_empty());
     assert!(tx.custom_fields(a, &v, e).await.unwrap().is_empty());
+    assert_eq!(tx.get_event_notification(a, e).await.unwrap(), None);
     tx.rollback().await.unwrap();
 }
 

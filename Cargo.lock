@@ -3165,9 +3165,13 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "signxline-api",
+ "signxline-connect",
+ "signxline-convert",
  "signxline-core",
  "signxline-oauth",
+ "signxline-pdf",
  "signxline-store",
+ "sqlx",
  "tempfile",
  "thiserror",
  "time",
@@ -3192,6 +3196,8 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "signxline-apitool",
+ "signxline-connect",
+ "signxline-convert",
  "signxline-core",
  "signxline-oauth",
  "signxline-store",
@@ -3214,6 +3220,51 @@ dependencies = [
  "serde_norway",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "signxline-connect"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "aws-lc-rs",
+ "axum",
+ "base64 0.23.1",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "signxline-core",
+ "signxline-store",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-test",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "signxline-convert"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "signxline-pdf",
+ "thiserror",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

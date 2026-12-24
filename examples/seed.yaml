@@ -14,3 +14,14 @@ memberships:
     account: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
     default: true
     role: admin
+# A webhook (Connect configuration), known by its account and name. The entry
+# is the whole configuration: a field left out has its default. `url` must be
+# https and public unless `connect.allow_private_targets` is on. For signed
+# messages make a key with `POST /connect/secret`; a seed holds none.
+# connect_configs:
+#   - account: 0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01
+#     name: Example webhook
+#     url: https://hooks.example.com/in
+#     events: [envelope-sent, envelope-voided]
+#     include_data: [recipients]
+#     include_hmac: true

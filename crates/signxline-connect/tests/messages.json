@@ -1,0 +1,137 @@
+{
+  "envelope-completed": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "envelope-completed",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "envelope-declined": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "envelope-declined",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "envelope-delivered": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "envelope-delivered",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "envelope-sent": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "envelope-sent",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "envelope-voided": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "envelope-voided",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "recipient-authenticationfailed": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "recipientId": "1",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "recipient-authenticationfailed",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "recipient-completed": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "recipientId": "1",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "recipient-completed",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "recipient-declined": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "recipientId": "1",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "recipient-declined",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "recipient-delivered": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "recipientId": "1",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "recipient-delivered",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  },
+  "recipient-sent": {
+    "apiVersion": "v2.1",
+    "configurationId": 3,
+    "data": {
+      "accountId": "00000000-0000-4000-8000-00000000000a",
+      "envelopeId": "00000000-0000-4000-8000-00000000000e",
+      "recipientId": "1",
+      "userId": "00000000-0000-4000-8000-00000000000b"
+    },
+    "event": "recipient-sent",
+    "generatedDateTime": "2027-01-15T08:00:00Z",
+    "retryCount": 0,
+    "uri": "/restapi/v2.1/accounts/00000000-0000-4000-8000-00000000000a/envelopes/00000000-0000-4000-8000-00000000000e"
+  }
+}

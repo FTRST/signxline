@@ -224,6 +224,8 @@ pub enum SecretPurpose {
     Totp,
     /// A token signing key's PKCS#8; the owner is its `kid`.
     SigningKey,
+    /// An account's Connect HMAC key; the owner is the key's ID.
+    ConnectHmac,
 }
 
 impl SecretPurpose {
@@ -234,6 +236,7 @@ impl SecretPurpose {
         match self {
             SecretPurpose::Totp => "totp",
             SecretPurpose::SigningKey => "signing-key",
+            SecretPurpose::ConnectHmac => "connect-hmac",
         }
     }
 }

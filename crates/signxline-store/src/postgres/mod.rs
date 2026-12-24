@@ -1,5 +1,7 @@
 //! The PostgreSQL driver.
 
+mod connect;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
@@ -19,7 +21,7 @@ use uuid::Uuid;
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
     envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
-    u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
+    source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -58,6 +60,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "envelopes",
         sql: include_str!("../../migrations/postgres/0004_envelopes.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "connect",
+        sql: include_str!("../../migrations/postgres/0005_connect.sql"),
     },
 ];
 
@@ -207,11 +214,12 @@ impl Store for PgStore {
             })?;
         Ok(())
     }
-    async fn claim_jobs(
+    async fn claim_jobs_shared(
         &self,
         worker: &str,
         kinds: &[&str],
         max: u32,
+        per_lane: u32,
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError> {
         let now = OffsetDateTime::now_utc();
@@ -225,17 +233,36 @@ impl Store for PgStore {
         .execute(&self.pool)
         .await?;
         let kinds: Vec<String> = kinds.iter().map(|k| (*k).to_owned()).collect();
+        // `place`: how many of its lane run or come before it, and itself. A
+        // job without a lane has 0. Lanes with the same place go in random
+        // order: by age, the ones with a long backlog would always win.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE job SET status = 'running', locked_by = $1 || ':' || gen_random_uuid()::text, locked_until = $2,
-                attempts = attempts + 1
-             WHERE id IN (
-                SELECT id FROM job
+            "WITH busy AS (
+                SELECT lane, COUNT(*) AS n FROM job
+                WHERE status = 'running' AND locked_until >= $4 AND lane IS NOT NULL
+                GROUP BY lane),
+             due AS (
+                SELECT id, run_at, lane,
+                       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY run_at, id) AS n
+                FROM job
                 WHERE kind = ANY($3)
                   AND ((status = 'queued' AND run_at <= $4)
-                    OR (status = 'running' AND locked_until < $4))
-                ORDER BY run_at, id
+                    OR (status = 'running' AND locked_until < $4))),
+             placed AS (
+                SELECT due.id, due.run_at,
+                       CASE WHEN due.lane IS NULL THEN 0
+                            ELSE due.n + COALESCE(busy.n, 0) END AS place
+                FROM due LEFT JOIN busy ON busy.lane = due.lane)
+             UPDATE job SET status = 'running', locked_by = $1 || ':' || gen_random_uuid()::text, locked_until = $2,
+                attempts = attempts + 1
+             WHERE id = ANY(ARRAY(
+                SELECT j.id FROM job j JOIN placed ON placed.id = j.id
+                WHERE placed.place <= $6
+                  AND ((j.status = 'queued' AND j.run_at <= $4)
+                    OR (j.status = 'running' AND j.locked_until < $4))
+                ORDER BY placed.place, CASE WHEN placed.place > 0 THEN random() END, placed.run_at, placed.id
                 LIMIT $5
-                FOR UPDATE SKIP LOCKED)
+                FOR UPDATE OF j SKIP LOCKED))
              RETURNING {JOB_COLUMNS}"
         )))
         .bind(worker)
@@ -243,6 +270,7 @@ impl Store for PgStore {
         .bind(kinds)
         .bind(now)
         .bind(i64::from(max))
+        .bind(i64::from(per_lane))
         .fetch_all(&self.pool)
         .await?;
         let mut jobs = rows.iter().map(job_row).collect::<Result<Vec<_>, _>>()?;
@@ -369,8 +397,8 @@ async fn enqueue(conn: &mut PgConnection, job: NewJob) -> Result<JobId, StoreErr
         let new_id = JobId::new();
         let inserted = sqlx::query(
             "INSERT INTO job (id, kind, payload, status, attempts, max_attempts, run_at,
-                              dedupe_key, created_at)
-             VALUES ($1, $2, $3, 'queued', 0, $4, $5, $6, $7)
+                              dedupe_key, created_at, lane)
+             VALUES ($1, $2, $3, 'queued', 0, $4, $5, $6, $7, $8)
              ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING",
         )
         .bind(new_id.to_string())
@@ -380,6 +408,7 @@ async fn enqueue(conn: &mut PgConnection, job: NewJob) -> Result<JobId, StoreErr
         .bind(job.run_at.unwrap_or(now))
         .bind(&job.dedupe_key)
         .bind(now)
+        .bind(&job.lane)
         .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -585,7 +614,7 @@ const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version,
      purge_state, transform_pdf_fields";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
-     d.file_extension, d.blob_id, d.size, d.sha256";
+     d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
 
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
@@ -661,6 +690,7 @@ fn document_row(r: &PgRow) -> Result<DocumentRow, StoreError> {
         blob_id: id(&r.try_get::<String, _>("blob_id")?)?,
         size: u64_from_db(r.try_get("size")?)?,
         sha256: hash32(r.try_get("sha256")?)?,
+        source: source_from_db(r.try_get("source_blob_id")?, r.try_get("source_extension")?)?,
     })
 }
 
@@ -1928,10 +1958,13 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "INSERT INTO document (envelope_id, document_id, doc_order, name,
-                                       file_extension, blob_id, size, sha256)
-                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10
+                                       file_extension, blob_id, size, sha256,
+                                       source_blob_id, source_extension)
+                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10, $12, $13
                  FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $11
-                 WHERE {VISIBLE}"
+                 WHERE {VISIBLE}
+                   AND ($12 IS NULL OR EXISTS (SELECT 1 FROM blob s
+                                               WHERE s.id = $12 AND s.account_id = e.account_id))"
             ),
             account,
             envelope,
@@ -1944,6 +1977,8 @@ impl Tx for PgTx {
         .bind(u64_to_db(d.size)?)
         .bind(d.sha256.to_vec())
         .bind(d.blob_id.to_string())
+        .bind(d.source.as_ref().map(|s| s.blob_id.to_string()))
+        .bind(d.source.as_ref().map(|s| &s.file_extension))
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -1995,6 +2030,38 @@ impl Tx for PgTx {
         }
         delete_blob_row(&mut self.tx, account, old.id).await?;
         Ok(Some(old))
+    }
+
+    async fn store_converted_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        d: &DocumentRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(d.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "UPDATE document SET
+                    source_blob_id = blob_id, source_extension = file_extension,
+                    file_extension = $5, blob_id = $6, size = $7, sha256 = $8
+                 WHERE envelope_id = $2 AND document_id = $9 AND source_blob_id IS NULL
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = document.envelope_id AND {VISIBLE})
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $6 AND b.account_id = $1)"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(&d.file_extension)
+        .bind(d.blob_id.to_string())
+        .bind(u64_to_db(d.size)?)
+        .bind(d.sha256.to_vec())
+        .bind(u32_to_i32(d.document_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn delete_document(

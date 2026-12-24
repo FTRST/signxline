@@ -11,10 +11,11 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
 use axum::middleware;
-use axum::routing::{MethodRouter, delete, get, post, put};
+use axum::routing::{MethodRouter, any, delete, get, post, put};
 
 use crate::account;
 use crate::audit;
+use crate::connect;
 use crate::custom_fields;
 use crate::disclosure;
 use crate::documents;
@@ -36,6 +37,10 @@ pub const ACCOUNT_PREFIX: &str = "/restapi/v2.1/accounts/{accountId}";
 /// ample for what they read: a subject, a blurb and a reason, 1000 envelope
 /// IDs (about 40 KB), or a list of recipients or fields.
 const SMALL_BODY_LIMIT: usize = 1 << 20;
+
+/// Documented paths of operations signxline doesn't have (D-0171) that
+/// `/connect/{connectId}` would match.
+const NOT_OFFERED: [&str; 3] = ["/connect/failures", "/connect/logs", "/connect/oauth"];
 
 /// One operation of the contract, named after its `operationId` without
 /// the `_`.
@@ -70,6 +75,14 @@ pub enum Operation {
     FoldersGetFolders,
     FoldersGetFolderItems,
     FoldersPutFolderById,
+    ConnectGetConnectConfigs,
+    ConnectPostConnectConfiguration,
+    ConnectPutConnectConfiguration,
+    ConnectGetConnectConfig,
+    ConnectDeleteConnectConfig,
+    ConnectHmacGetConnectSecret,
+    ConnectHmacCreateConnectSecret,
+    ConnectHmacDeleteConnectSecret,
 }
 
 impl Operation {
@@ -115,6 +128,14 @@ impl Operation {
             Operation::FoldersGetFolders => "Folders_GetFolders",
             Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
             Operation::FoldersPutFolderById => "Folders_PutFolderById",
+            Operation::ConnectGetConnectConfigs => "Connect_GetConnectConfigs",
+            Operation::ConnectPostConnectConfiguration => "Connect_PostConnectConfiguration",
+            Operation::ConnectPutConnectConfiguration => "Connect_PutConnectConfiguration",
+            Operation::ConnectGetConnectConfig => "Connect_GetConnectConfig",
+            Operation::ConnectDeleteConnectConfig => "Connect_DeleteConnectConfig",
+            Operation::ConnectHmacGetConnectSecret => "ConnectHMAC_GetConnectSecret",
+            Operation::ConnectHmacCreateConnectSecret => "ConnectHMAC_CreateConnectSecret",
+            Operation::ConnectHmacDeleteConnectSecret => "ConnectHMAC_DeleteConnectSecret",
         }
     }
 }
@@ -256,6 +277,42 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/folders/{folderId}",
         Operation::FoldersPutFolderById,
     ),
+    (Method::GET, "/connect", Operation::ConnectGetConnectConfigs),
+    (
+        Method::POST,
+        "/connect",
+        Operation::ConnectPostConnectConfiguration,
+    ),
+    (
+        Method::PUT,
+        "/connect",
+        Operation::ConnectPutConnectConfiguration,
+    ),
+    (
+        Method::GET,
+        "/connect/{connectId}",
+        Operation::ConnectGetConnectConfig,
+    ),
+    (
+        Method::DELETE,
+        "/connect/{connectId}",
+        Operation::ConnectDeleteConnectConfig,
+    ),
+    (
+        Method::GET,
+        "/connect/secret",
+        Operation::ConnectHmacGetConnectSecret,
+    ),
+    (
+        Method::POST,
+        "/connect/secret",
+        Operation::ConnectHmacCreateConnectSecret,
+    ),
+    (
+        Method::DELETE,
+        "/connect/secret/{keyId}",
+        Operation::ConnectHmacDeleteConnectSecret,
+    ),
 ];
 
 /// The REST routes, answering only on the REST hosts (D-0132). As the
@@ -275,16 +332,20 @@ pub fn router(state: Arc<ApiState>) -> Router {
 }
 
 /// The routes of [`ROUTES`] by method, without the host check. A path no
-/// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed); a known
+/// row matches is `404` `RESOURCE_NOT_FOUND` (no token needed), and so is one
+/// of [`NOT_OFFERED`]; a known
 /// path with another method is axum's `405` with `Allow`. Bodies are
 /// limited to `api`'s [`body_limit`](crate::config::ApiConfig::body_limit),
 /// and to less where [`handler_for`] says so.
 fn inner(state: Arc<ApiState>) -> Router {
     let body_limit = state.config.body_limit();
     let document_limit = usize::try_from(state.config.document_max_bytes).unwrap_or(usize::MAX);
+    let not_offered = NOT_OFFERED.iter().fold(Router::new(), |router, path| {
+        router.route(&format!("{ACCOUNT_PREFIX}{path}"), any(resource_not_found))
+    });
     ROUTES
         .iter()
-        .fold(Router::new(), |router, (_, path, op)| {
+        .fold(not_offered, |router, (_, path, op)| {
             router.route(
                 &format!("{ACCOUNT_PREFIX}{path}"),
                 handler_for(*op, body_limit, document_limit),
@@ -352,6 +413,14 @@ fn handler_for(
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),
         Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
+        Operation::ConnectGetConnectConfigs => get(connect::list_configs),
+        Operation::ConnectPostConnectConfiguration => post(connect::create_config).layer(small),
+        Operation::ConnectPutConnectConfiguration => put(connect::update_config).layer(small),
+        Operation::ConnectGetConnectConfig => get(connect::get_config),
+        Operation::ConnectDeleteConnectConfig => delete(connect::delete_config),
+        Operation::ConnectHmacGetConnectSecret => get(connect::list_secrets),
+        Operation::ConnectHmacCreateConnectSecret => post(connect::create_secret),
+        Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
     }
 }
 

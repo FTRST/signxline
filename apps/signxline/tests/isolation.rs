@@ -42,13 +42,18 @@ use signxline::App;
 use signxline::server::oauth_state;
 use signxline_api::routes::ACCOUNT_PREFIX;
 use signxline_api::{ApiError, ApiState, Operation, ROUTES};
-use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
+use signxline_connect::Settings;
+use signxline_core::connect::UserFilter;
+use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{
     AccessClaims, AccountGuard, Clock, FixedClock, OAuthError, OAuthState, Principal, TokenKeys,
     random, token,
 };
-use signxline_store::{Account, IntegrationKey, Membership, Role, RsaPublicKey, User, UserStatus};
+use signxline_store::{
+    Account, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Role, RsaPublicKey, User,
+    UserStatus,
+};
 use time::OffsetDateTime;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -1074,6 +1079,7 @@ async fn api_env() -> ApiEnv {
         app.store.clone(),
         app.blobs.clone(),
         app.config.api,
+        app.config.connect,
     ));
     let peer = SocketAddr::from(([192, 0, 2, 1], 40000));
     let http = signxline_oauth::router(state.clone())
@@ -1266,9 +1272,9 @@ fn assert_success(res: &Res, what: &str) {
 enum Kind {
     /// An account-level read: every member of the account succeeds.
     AccountRead,
-    /// The disclosure write: an admin only, others get
-    /// `USER_LACKS_PERMISSIONS`.
-    DisclosureWrite,
+    /// The disclosure write and everything of Connect: an admin only, others
+    /// get `USER_LACKS_PERMISSIONS`.
+    AdminOnly,
     /// The create: no envelope in the path or the body.
     Create,
     /// An operation on the one envelope its path names: another account's,
@@ -1343,7 +1349,7 @@ impl Case {
 /// The case of each operation. No `_` arm: an operation without a case does
 /// not compile.
 fn case(op: Operation) -> Case {
-    use Kind::{AccountRead, Create, DisclosureWrite, Envelope, Filtered, Move};
+    use Kind::{AccountRead, AdminOnly, Create, Envelope, Filtered, Move};
     match op {
         Operation::AccountsGetAccount => Case::new(Method::GET, "", AccountRead),
         Operation::ConsumerDisclosureGetConsumerDisclosure => {
@@ -1352,12 +1358,10 @@ fn case(op: Operation) -> Case {
         Operation::ConsumerDisclosureGetConsumerDisclosureLangCode => {
             Case::new(Method::GET, "/consumer_disclosure/{langCode}", AccountRead)
         }
-        Operation::ConsumerDisclosurePutConsumerDisclosure => Case::new(
-            Method::PUT,
-            "/consumer_disclosure/{langCode}",
-            DisclosureWrite,
-        )
-        .body(|_: &str| json!({"companyName": "Isolation Co"})),
+        Operation::ConsumerDisclosurePutConsumerDisclosure => {
+            Case::new(Method::PUT, "/consumer_disclosure/{langCode}", AdminOnly)
+                .body(|_: &str| json!({"companyName": "Isolation Co"}))
+        }
         Operation::EnvelopesGetEnvelopes => {
             Case::new(Method::GET, "/envelopes", Filtered).query("?from_date=2000-01-01")
         }
@@ -1467,6 +1471,35 @@ fn case(op: Operation) -> Case {
         Operation::FoldersPutFolderById => Case::new(Method::PUT, "/folders/{folderId}", Move)
             .folder("recyclebin")
             .body(|id: &str| json!({"envelopeIds": [id]})),
+        Operation::ConnectGetConnectConfigs => Case::new(Method::GET, "/connect", AdminOnly),
+        Operation::ConnectPostConnectConfiguration => {
+            Case::new(Method::POST, "/connect", AdminOnly).body(|_: &str| {
+                json!({
+                    "configurationType": "custom",
+                    "name": "New",
+                    "urlToPublishTo": "https://hooks.example.test/",
+                    "allUsers": "true",
+                    "eventData": {"version": "restv2.1"},
+                })
+            })
+        }
+        Operation::ConnectPutConnectConfiguration => Case::new(Method::PUT, "/connect", AdminOnly)
+            .body(|_: &str| json!({"connectId": "1", "name": "Changed"})),
+        Operation::ConnectGetConnectConfig => {
+            Case::new(Method::GET, "/connect/{connectId}", AdminOnly)
+        }
+        Operation::ConnectDeleteConnectConfig => {
+            Case::new(Method::DELETE, "/connect/{connectId}", AdminOnly)
+        }
+        Operation::ConnectHmacGetConnectSecret => {
+            Case::new(Method::GET, "/connect/secret", AdminOnly)
+        }
+        Operation::ConnectHmacCreateConnectSecret => {
+            Case::new(Method::POST, "/connect/secret", AdminOnly)
+        }
+        Operation::ConnectHmacDeleteConnectSecret => {
+            Case::new(Method::DELETE, "/connect/secret/{keyId}", AdminOnly)
+        }
     }
 }
 
@@ -1479,6 +1512,8 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
+        .replace("{connectId}", "1")
+        .replace("{keyId}", "1")
         .replace("{folderId}", c.folder);
     format!("{path}{}", c.query)
 }
@@ -1500,8 +1535,11 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
 
 /// What a refusal must leave as it was, each with its name: the two
 /// envelopes and their audit events as their senders read them, the
-/// envelopes each account lists, and each account's disclosure.
+/// envelopes each account lists, each account's disclosure, and its Connect
+/// configurations and keys as the store has them.
 async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static str, String)> {
+    let connect_a = connect_state(e, e.a).await;
+    let connect_b = connect_state(e, e.b).await;
     vec![
         (
             "ea's audit events",
@@ -1529,7 +1567,68 @@ async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static s
             "B's disclosure",
             read_ok(e, e.b, "/consumer_disclosure/en", &t.b1).await,
         ),
+        ("A's Connect state", connect_a),
+        ("B's Connect state", connect_b),
     ]
+}
+
+/// The account's Connect configurations and keys.
+async fn connect_state(e: &Env, account: AccountId) -> String {
+    let mut tx = e._app.store.begin().await.unwrap();
+    let configs = tx.connect_configs(account).await.unwrap();
+    let configs: Vec<_> = configs
+        .iter()
+        .map(|c| (c.connect_id, &c.name, c.enabled, &c.users, &c.settings))
+        .collect();
+    let keys: Vec<_> = tx.hmac_keys(account).await.unwrap();
+    let keys: Vec<_> = keys.iter().map(|k| k.id).collect();
+    format!("{configs:?} {keys:?}")
+}
+
+/// The Connect configuration 1 and one HMAC key, which the Connect cases
+/// name. The delete is the last to use the configuration (`ROUTES` order).
+async fn seed_connect(app: &App, account: AccountId) {
+    let mut tx = app.store.begin().await.unwrap();
+    let config = ConnectConfigRow {
+        account_id: account,
+        connect_id: 0,
+        name: "Seeded".to_owned(),
+        enabled: true,
+        users: UserFilter {
+            all: true,
+            ..UserFilter::default()
+        },
+        settings: serde_json::to_value(Settings {
+            url: "https://hooks.example.test/".to_owned(),
+            events: vec![],
+            include_data: vec![],
+            include_documents: false,
+            include_certificate: false,
+            include_void_reason: false,
+            include_hmac: false,
+            requires_acknowledgement: true,
+        })
+        .unwrap(),
+        generation: 1,
+        created_at: t0(),
+        updated_at: t0(),
+    };
+    assert_eq!(
+        tx.insert_connect_config(&config, 20).await.unwrap(),
+        Some(1)
+    );
+    let id = Uuid::new_v4();
+    let key = HmacKeyRow {
+        id,
+        account_id: account,
+        secret: app
+            .keys
+            .seal_secret(SecretPurpose::ConnectHmac, &id.to_string(), b"seeded"),
+        prefix: "seed".to_owned(),
+        created_at: t0(),
+    };
+    assert!(tx.insert_hmac_key(&key, 2).await.unwrap());
+    tx.commit().await.unwrap();
 }
 
 /// One operation: a fresh draft `ea` in A by a1 and `eb` in B by b1; the
@@ -1595,7 +1694,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 );
             }
         }
-        Kind::DisclosureWrite => {
+        Kind::AdminOnly => {
             let res = call(e, c, e.a, &ea, &t.a2).await;
             let what = format!("{name}: a2, not an admin");
             assert_api_error(&res, &ApiError::UserLacksPermissions, &what);
@@ -1630,7 +1729,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 assert_success(&res, &format!("{name}: {who}"));
             }
         }
-        Kind::DisclosureWrite => {
+        Kind::AdminOnly => {
             let res = call(e, c, e.a, &ea, &t.admin_a).await;
             assert_success(&res, &format!("{name}: admin_a"));
         }
@@ -1645,6 +1744,9 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
 async fn every_api_operation_isolated() {
     let x = api_env().await;
     let t = api_tokens(&x).await;
+    for account in [x.e.a, x.e.b] {
+        seed_connect(&x.e._app, account).await;
+    }
     let mut seen = HashSet::new();
     for (method, template, op) in ROUTES {
         let name = op.operation_id();

@@ -1,0 +1,23 @@
+[package]
+name = "signxline-convert"
+description = "signxline conversion of documents to PDF by a Gotenberg sidecar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+serde_json.workspace = true
+signxline-pdf = { path = "../signxline-pdf" }
+tokio.workspace = true

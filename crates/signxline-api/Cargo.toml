@@ -14,19 +14,22 @@ base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+signxline-connect.workspace = true
+signxline-convert.workspace = true
 signxline-core.workspace = true
 signxline-oauth.workspace = true
 signxline-store.workspace = true
 time.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+# For a converter that takes for ever (tests/convert.rs).
+tokio = { workspace = true, features = ["test-util"] }
 # The contract checker, in tests only (plan 1.3, "Global Constraints").
 signxline-apitool.workspace = true
 tempfile.workspace = true
 tower.workspace = true
-# FaultStore spells the Tx methods that take a `Uuid` (tests/common).
-uuid.workspace = true
 # Without the filter, so that the log lines of this crate are captured too.
 tracing-test = { workspace = true, features = ["no-env-filter"] }

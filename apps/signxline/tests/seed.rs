@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use assert_cmd::Command;
 use signxline::admin::{hash_password, verify_password};
@@ -571,4 +572,122 @@ fn credentials_longer_than_login_accepts_are_refused() {
     let email = format!("{}@example.com", "a".repeat(signxline_oauth::MAX_EMAIL_LEN));
     assert!(matches!(check_email(&email), Err(AdminError::EmailTooLong)));
     assert!(check_email("user@example.com").is_ok());
+}
+
+fn connect_yaml(name: &str, url: &str, more: &str) -> String {
+    format!(
+        "accounts:
+  - id: {A1}
+    name: Example Co
+connect_configs:
+  - account: {A1}
+    name: {name}
+    url: {url}
+    events: [envelope-sent]
+{more}"
+    )
+}
+
+#[tokio::test]
+async fn seed_connect_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let apply = |yaml: String| {
+        let app = &app;
+        async move { apply_seed(app, &parse_seed(&yaml).unwrap()).await }
+    };
+    let configs = || async {
+        let mut tx = app.store.begin().await.unwrap();
+        tx.connect_configs(A1.parse().unwrap()).await.unwrap()
+    };
+    let url = "https://hooks.example.com/in?token=marker";
+    let signed = connect_yaml("Orders", url, "    include_hmac: true\n");
+    assert_eq!(apply(signed.clone()).await.unwrap(), report(2, 0, 0));
+    assert_eq!(apply(signed.clone()).await.unwrap(), report(0, 0, 2));
+    let first = configs().await.remove(0);
+    assert!(first.enabled && first.users.all);
+    assert_eq!(first.settings["url"], url);
+    assert_eq!(first.settings["include_hmac"], true);
+
+    // The entry is the whole configuration; the ID stays.
+    let plain = connect_yaml("Orders", url, "    enabled: false\n");
+    assert_eq!(apply(plain).await.unwrap(), report(0, 1, 1));
+    let changed = configs().await.remove(0);
+    assert_eq!(changed.connect_id, first.connect_id);
+    // Events that wait for it are dropped, as with a `PUT`.
+    assert_eq!(changed.generation, first.generation + 1);
+    assert!(!changed.enabled);
+    assert_eq!(changed.settings["include_hmac"], false);
+
+    // Refused whole, without the URL in the message.
+    let account = format!("  - account: {A1}\n");
+    let twice = signed.replace(
+        "connect_configs:\n",
+        &format!("connect_configs:\n{account}    name: Orders\n    url: {url}\n    events: []\n"),
+    );
+    for bad in [
+        connect_yaml("Other", "http://hooks.example.com/?token=marker", ""),
+        connect_yaml("Other", "https://10.0.0.1/?token=marker", ""),
+        connect_yaml(
+            "Other",
+            url,
+            &format!("    include_data: [{}]\n", "x".repeat(101)),
+        ),
+        connect_yaml("Other", url, "").replace(&account, &format!("  - account: {A2}\n")),
+        twice,
+    ] {
+        let error = apply(bad).await.unwrap_err().to_string();
+        assert!(error.contains("Connect configuration"), "{error}");
+        assert!(!error.contains("marker"), "{error}");
+    }
+    assert_eq!(configs().await.len(), 1);
+    for nobody in ["users:", "users: []", "users: null"] {
+        let nobody = connect_yaml("Other", url, &format!("    {nobody}\n"));
+        let error = parse_seed(&nobody).unwrap_err().to_string();
+        assert!(error.contains("names nobody"), "{error}");
+        assert!(!error.contains("marker"), "{error}");
+    }
+    // The API allows two of one name; the seed can't tell which is meant.
+    let twin = configs().await.remove(0);
+    let mut tx = app.store.begin().await.unwrap();
+    tx.insert_connect_config(&twin, 20).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    let error = apply(signed.clone()).await.unwrap_err().to_string();
+    assert!(error.contains("several of this name"), "{error}");
+    let typo = parse_seed(&connect_yaml("Other", url, "    include_hmca: true\n"));
+    assert!(typo.unwrap_err().to_string().contains("include_hmca"));
+    let shown = format!("{:?}", parse_seed(&signed).unwrap());
+    assert!(!shown.contains("marker"), "{shown}");
+}
+
+/// Two at once must not both find that a configuration is missing. SQLite has
+/// one writer at a time anyway.
+#[tokio::test]
+async fn two_seeds_at_once_make_one_configuration() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let url = "https://hooks.example.com/";
+    let start = parse_seed(&connect_yaml("First", url, "")).unwrap();
+    apply_seed(&app, &start).await.unwrap();
+    for n in 0..10 {
+        let seed = || {
+            let app = app.clone();
+            let seed = parse_seed(&connect_yaml(&format!("n{n}"), url, "")).unwrap();
+            tokio::spawn(async move { apply_seed(&app, &seed).await })
+        };
+        let (one, two) = (seed(), seed());
+        one.await.unwrap().unwrap();
+        two.await.unwrap().unwrap();
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let made = tx.connect_configs(A1.parse().unwrap()).await.unwrap();
+    drop(tx);
+    assert_eq!(made.len(), 11);
+    drop(app);
+    schema.drop().await;
 }

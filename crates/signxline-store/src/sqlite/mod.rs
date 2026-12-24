@@ -1,5 +1,7 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+mod connect;
+
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
@@ -20,7 +22,7 @@ use uuid::Uuid;
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
     envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
-    u32_from_db, u64_from_db, u64_to_db,
+    source_from_db, u32_from_db, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -59,6 +61,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "envelopes",
         sql: include_str!("../../migrations/sqlite/0004_envelopes.sql"),
+    },
+    Migration {
+        version: 5,
+        name: "connect",
+        sql: include_str!("../../migrations/sqlite/0005_connect.sql"),
     },
 ];
 
@@ -206,11 +213,12 @@ impl Store for SqliteStore {
             })?;
         Ok(())
     }
-    async fn claim_jobs(
+    async fn claim_jobs_shared(
         &self,
         worker: &str,
         kinds: &[&str],
         max: u32,
+        per_lane: u32,
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError> {
         let now = millis(OffsetDateTime::now_utc());
@@ -224,24 +232,40 @@ impl Store for SqliteStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        // `place`: how many of its lane run or come before it, and itself. A
+        // job without a lane has 0. Lanes with the same place go in random
+        // order: by age, the ones with a long backlog would always win.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE job SET status = 'running', locked_by = ? || ':' || lower(hex(randomblob(16))), locked_until = ?,
+            "WITH busy AS (
+                SELECT lane, COUNT(*) AS n FROM job
+                WHERE status = 'running' AND locked_until >= ?4 AND lane IS NOT NULL
+                GROUP BY lane),
+             due AS (
+                SELECT id, run_at, lane,
+                       ROW_NUMBER() OVER (PARTITION BY lane ORDER BY run_at, id) AS n
+                FROM job
+                WHERE kind IN (SELECT value FROM json_each(?3))
+                  AND ((status = 'queued' AND run_at <= ?4)
+                    OR (status = 'running' AND locked_until < ?4))),
+             placed AS (
+                SELECT due.id, due.run_at,
+                       CASE WHEN due.lane IS NULL THEN 0
+                            ELSE due.n + COALESCE(busy.n, 0) END AS place
+                FROM due LEFT JOIN busy ON busy.lane = due.lane)
+             UPDATE job SET status = 'running', locked_by = ?1 || ':' || lower(hex(randomblob(16))), locked_until = ?2,
                 attempts = attempts + 1
              WHERE id IN (
-                SELECT id FROM job
-                WHERE kind IN (SELECT value FROM json_each(?))
-                  AND ((status = 'queued' AND run_at <= ?)
-                    OR (status = 'running' AND locked_until < ?))
-                ORDER BY run_at, id
-                LIMIT ?)
+                SELECT id FROM placed WHERE place <= ?6
+                ORDER BY place, CASE WHEN place > 0 THEN random() END, run_at, id
+                LIMIT ?5)
              RETURNING {JOB_COLUMNS}"
         )))
         .bind(worker)
         .bind(now + lease_millis(lease)?)
         .bind(to_json(&kinds))
         .bind(now)
-        .bind(now)
         .bind(i64::from(max))
+        .bind(i64::from(per_lane))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -382,8 +406,8 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
         let new_id = JobId::new();
         let inserted = sqlx::query(
             "INSERT INTO job (id, kind, payload, status, attempts, max_attempts, run_at,
-                              dedupe_key, created_at)
-             VALUES (?, ?, ?, 'queued', 0, ?, ?, ?, ?)
+                              dedupe_key, created_at, lane)
+             VALUES (?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?)
              ON CONFLICT (dedupe_key) WHERE status IN ('queued', 'running') DO NOTHING",
         )
         .bind(new_id.to_string())
@@ -393,6 +417,7 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
         .bind(millis(job.run_at.unwrap_or(now)))
         .bind(&job.dedupe_key)
         .bind(millis(now))
+        .bind(&job.lane)
         .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -603,7 +628,7 @@ const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version,
      purge_state, transform_pdf_fields";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
-     d.file_extension, d.blob_id, d.size, d.sha256";
+     d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
 
 const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_guid, r.kind,
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
@@ -686,6 +711,7 @@ fn document_row(r: &SqliteRow) -> Result<DocumentRow, StoreError> {
         blob_id: id(&r.try_get::<String, _>("blob_id")?)?,
         size: u64_from_db(r.try_get("size")?)?,
         sha256: hash32(r.try_get("sha256")?)?,
+        source: source_from_db(r.try_get("source_blob_id")?, r.try_get("source_extension")?)?,
     })
 }
 
@@ -1927,12 +1953,15 @@ impl Tx for SqliteTx {
         d: &DocumentRow,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
+        let source = d.source.as_ref().map(|s| s.blob_id.to_string());
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO document (envelope_id, document_id, doc_order, name, file_extension,
-                                   blob_id, size, sha256)
-             SELECT e.id, ?, ?, ?, ?, b.id, ?, ?
+                                   blob_id, size, sha256, source_blob_id, source_extension)
+             SELECT e.id, ?, ?, ?, ?, b.id, ?, ?, ?, ?
              FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = ?
-             WHERE {VISIBLE}"
+             WHERE {VISIBLE}
+               AND (? IS NULL OR EXISTS (SELECT 1 FROM blob s
+                                         WHERE s.id = ? AND s.account_id = e.account_id))"
         )))
         .bind(i64::from(d.document_id))
         .bind(i64::from(d.order))
@@ -1940,8 +1969,12 @@ impl Tx for SqliteTx {
         .bind(&d.file_extension)
         .bind(u64_to_db(d.size)?)
         .bind(d.sha256.to_vec())
+        .bind(&source)
+        .bind(d.source.as_ref().map(|s| &s.file_extension))
         .bind(d.blob_id.to_string());
         let done = bind_visible(q, account, envelope, viewer)
+            .bind(&source)
+            .bind(&source)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -1993,6 +2026,37 @@ impl Tx for SqliteTx {
         }
         delete_blob_row(&mut self.tx, account, old.id).await?;
         Ok(Some(old))
+    }
+
+    async fn store_converted_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        d: &DocumentRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(d.envelope_id, envelope)?;
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE document SET
+                source_blob_id = blob_id, source_extension = file_extension,
+                file_extension = ?, blob_id = ?, size = ?, sha256 = ?
+             WHERE envelope_id = ? AND document_id = ? AND source_blob_id IS NULL
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = document.envelope_id AND {VISIBLE})
+               AND EXISTS (SELECT 1 FROM blob b WHERE b.id = ? AND b.account_id = ?)"
+        )))
+        .bind(&d.file_extension)
+        .bind(d.blob_id.to_string())
+        .bind(u64_to_db(d.size)?)
+        .bind(d.sha256.to_vec())
+        .bind(envelope.to_string())
+        .bind(i64::from(d.document_id));
+        let done = bind_visible(q, account, envelope, viewer)
+            .bind(d.blob_id.to_string())
+            .bind(account.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn delete_document(
