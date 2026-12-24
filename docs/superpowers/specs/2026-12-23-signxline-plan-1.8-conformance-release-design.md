@@ -22,10 +22,11 @@ changing only the configuration. Then make a server that people can install.
    DocuSign's example code unchanged: 52 results.
 2. For scenarios 1, 2, 10 and 11 a browser signs on a 390×844 viewport, and the
    sealed `combined` PDF gets a full pass in pyHanko and EU DSS, as B-T and as
-   B-B.
+   B-B: 4 scenarios × 4 languages × 2 levels = 32 sealed files.
 3. All of this runs against the Docker image that is released.
 4. The matrix and every entry in `decisions.md` are up to date and reviewed.
 5. Someone with only Docker can start a server by following the README.
+6. The other bars of SP1 design §1.1 hold for the released commit (§7.3).
 
 ### 1.2 Out of scope
 
@@ -71,105 +72,135 @@ with each change of their layout.
 
 ### 3.1 Two phases
 
-1. **Prepare** (with network): fetch the pinned commits, install dependencies
-   from lock files, build images.
-2. **Run** (without): an internal network on which only the harness's own
-   containers exist. `account-d.docusign.com` and `demo.docusign.net` lead to
-   the signxline container. Every run first proves that an outside address
-   can't be reached.
+1. **Prepare** (with network, without secrets): fetch the pinned commits,
+   install dependencies from lock files, build images.
+2. **Run** (without): every container is only on networks that Docker marks
+   `internal`, IPv6 included. `account-d.docusign.com` and
+   `demo.docusign.net` lead to the signxline container.
+
+Before a run the harness reads the networks of each container back from Docker
+and stops if one has another. It also puts a small server of its own on a
+normal network, checks from outside that it answers, and from every runner that
+it can't be reached. An address on the internet proves less, since it may
+simply be down.
 
 Names, certificates and trust are as in D-0001. Authority, keys and accounts
 are made for each run and thrown away.
 
 ### 3.2 Proof that nothing was changed
 
-The runner copies the pinned source, adds only the documented configuration,
-and compares with the pin after the run. Any other difference fails the run.
-The list of added files is in the report.
+- The source is compared with the pinned commit **before** it is compiled, and
+  mounted read-only from then on. Build output goes to a folder of its own, so
+  the compiled examples come from the checked source.
+- Each language has a short list of configuration files that may be added. Any
+  other file, also an ignored one, stops the run.
+- The list and the commit are in the report.
 
 ### 3.3 Settings
 
 - Integration key, user, private key and signer come from the examples' own
   configuration files or environment variables.
-- `signxline seed` makes the matching objects, with consent given.
+- `signxline seed` makes the matching objects, with consent to `signature` and
+  `impersonation`. Java asks for a token with `signature` alone, which signxline
+  accepts (D-0008). Its suite is the check for that decision.
 - The Python suite has `http://localhost:5000/…` as a fixed return address.
   Plan 1.5 allows such an address only in dev mode, so the server under test
-  runs the release image **in dev mode**. A smaller run (scenarios 1 and 3 to 8
-  in Node, with an `https` return address) uses production mode, because that
-  is what people run.
+  runs the release image **in dev mode**. A smaller run in production mode
+  (scenarios 1 to 8 in Node, with an `https` return address) covers what people
+  run.
 - Mail goes to the `log` driver's folder. Plan 1.5 lets only the owner read
   those files, so the browser container runs as the same user.
 
 ## 4. Scenarios
 
-| # | Scenario | Run by | Also checked |
-|---|---|---|---|
-| 1 | Embedded signing | DocuSign's suite, then a driver | signs, validates |
-| 2 | Signing via email | DocuSign's suite, then a driver | HTML and Word converted; signs by the mail's link; validates |
-| 3 | Send binary documents | driver | the three stored documents |
-| 4 | List envelopes | driver | the new envelope is listed |
-| 5 | Envelope info | driver | ID and status |
-| 6 | Envelope recipients | driver | signer and carbon copy |
-| 7 | List envelope documents | driver | names and IDs |
-| 8 | Download a document | driver | a document, `combined`, `archive`, `certificate`; each opens |
-| 9 | Envelope tab data | driver | the values that were signed |
-| 10 | Set tab values | DocuSign's suite, then a driver | salary shown and stored; signs; validates |
-| 11 | Access code | driver | a wrong code, then the right one; signs; validates |
-| 12 | Custom field data | driver | the field of scenario 10 |
-| 13 | Delete and restore | driver | in the bin, then in Sent Items |
+| # | Scenario | Run by | Envelope | Also checked |
+|---|---|---|---|---|
+| 1 | Embedded signing | suite, driver | own | signs, validates |
+| 2 | Signing via email | suite, driver | own | HTML and Word converted; signs by the mail's link; validates |
+| 3 | Send binary documents | driver | own | three stored documents, each with its ID and content |
+| 4 | List envelopes | driver | 1 | it is listed |
+| 5 | Envelope info | driver | 1 | ID and status |
+| 6 | Envelope recipients | driver | 2 | signer and carbon copy |
+| 7 | List envelope documents | driver | 2 | names, IDs, order |
+| 8 | Download a document | driver | 2 | below |
+| 9 | Envelope tab data | driver | 10 | the values that were signed |
+| 10 | Set tab values | suite, driver | own | salary shown and stored; signs; validates |
+| 11 | Access code | driver | own | a wrong code, then the right one; signs; validates |
+| 12 | Custom field data | driver | 10 | the salary field |
+| 13 | Delete and restore | driver | own, sent and unsigned | in the bin, then in Sent Items, and `voided` (D-0004) |
+
+"Suite" is DocuSign's own test. If the scenario that makes an envelope fails,
+those that use it are **not run**, never passed.
 
 - DocuSign's suites check little more than that an ID came back, and stop
   before anyone signs. So the drivers make their own envelope and look at the
   result, also through a second, plain HTTP read.
-- Node's test of scenario 10 is in `test/templateTests.js`, not with the
-  envelope tests.
-- Scenarios 4 to 9 and 12 use envelopes from 1, 2 and 10 of the same language.
-  If one of those fails, they are reported as **not run**, never as passed.
 - **A driver only calls the example.** It gives the arguments that the
   example's own page would give, and contains no copy of its code. Python's
   examples also read a web session; the driver uses Flask's test context.
-- B-T runs in all four languages. B-B is sealed once per language, from
-  scenario 1, by a second server without a timestamp authority.
+- **Scenario 8:** the single document, `combined`, `certificate` and `archive`
+  are four different files. The document has its known text; `combined` the
+  pages of all; the certificate names the envelope; the archive is a ZIP with
+  exactly the expected files.
+- **Signing.** Every envelope has a subject of its own. The browser waits for
+  the mail with that envelope and recipient, never for "the latest", and uses a
+  fresh profile. Afterwards the harness waits up to 60 seconds for the status
+  `completed`, because sealing comes after the signature (Plan 1.6 spec §4.1).
+  Only then does it download anything.
+- **Levels.** 1, 2, 10 and 11 run in every language against two servers: one
+  with the test timestamp authority and one without.
+- **Validators** are set up and judged as in the Plan 1.6 spec, §10. veraPDF's
+  verdict is recorded and stops nothing (SP1 design §1.1).
 
 ### 4.1 Results
 
-Each cell is `pass`, `fail` or `not run`, with the time, a log, and for the
-suites the number of tests that ran. A suite that runs no tests is a failure:
-the spike met one that said "success" after zero tests.
+Each cell is `pass`, `fail` or `not run`, with the time and a log. Links, codes
+and tokens are removed from logs before they are kept.
 
-The report is JSON. `make conformance-matrix` writes the table in `matrix.md`
-from it, with commits and SDK versions, and CI fails if the file differs. A
-person never types a "pass".
+- For the suites, `pins.toml` names the exact tests that must run per language
+  and scenario, those that reach the server. Each must have run and passed. A
+  suite once said "success" in the spike after zero tests, and tests that only
+  build an envelope prove nothing here. Node's test of scenario 10 is in
+  `test/templateTests.js`.
+- The report is JSON. `make conformance-matrix` writes the table in `matrix.md`
+  from a **full run of the pins**, and only from that. A person never types a
+  "pass".
+- A run of one language compares only its own cells with the table. The run
+  before a release needs all 52, each once, none skipped. Weekly runs have
+  their own report.
 
 ## 5. Problems already known
 
-Found by reading the pinned examples against `main`. None has been run yet.
+Found by reading the pinned examples (Node `079c5eb`, Python `1795aa6`, Java
+`e9aa39e`, C# `523695c`) against `main`. None has been run yet.
 
-1. **C# can't sign in.** Its SDK names the token algorithm with a URI that
-   signxline refuses (D-0007). All 13 C# scenarios depend on it. The signature
-   is ordinary RS256.
-2. **Node's access-code example writes field names with capitals:** `Status`,
-   `Signers`, `Name`, `AccessCode`. signxline compares names exactly and
-   ignores unknown ones, so it would make an empty draft, without a word.
-   *Proposed (D-0180):* names in request bodies match without regard to case.
-   The same name twice in one object, in any case, is refused, so that the check
-   and the use can't see different values. This goes into `parse_json` and the
-   probe of refused fields (`fields.rs`), for every operation.
-3. **Folder names.** The Node, Java and C# examples look for a folder called
-   `Sent Items`. signxline gives folders their IDs as names (D-0136), so
-   nothing is found. *Proposed (D-0181):* the names `Draft`, `Inbox`,
-   `Sent Items` and `Recycle Bin`; IDs stay.
-4. **`certificate` in the document list** (scenario 7 and 8): see the Plan 1.6
-   spec, §7.
+| | Problem | Affects | Proposed |
+|---|---|---|---|
+| a | The C# SDK names the token algorithm with a URI, which signxline refuses (D-0007). It is ordinary RS256. | C#: every program that uses the JWT grant, so all its suites | Accept this URI as another name for RS256, and nothing else. The smoke kit in `spikes/sdk-smoke` expects the refusal and changes with it. |
+| b | Field names with capitals: `Status`, `Signers`, `Name`, `DocumentId`. signxline compares names exactly, so the document has no ID and the request is refused. | Node 11 | D-0180: names match in any case |
+| c | `Status` is `Sent`. signxline takes only `sent` and `created`. | Node 11, C# 10 and 11 | D-0181: this value matches in any case |
+| d | A quote that is never closed: `file; filename="a.pdf;documentid=3`. signxline finds no document ID. | C# 3 | D-0182, below |
+| e | The folder is looked up by name: `Sent Items` in C#, `Sent items` in Java, typed by the user in Node. signxline's folders have their IDs as names (D-0136). | Node, Java, C# 13 | D-0183: the names `Draft`, `Inbox`, `Sent Items`, `Recycle Bin`; IDs stay. Java's driver gives the name, which its page also allows. |
+| f | `certificate` in the list of documents | 7, 8 | Plan 1.6 spec §7 |
 
-Points 1 to 3 are behaviour seen only in SDK and example code, which
-`CLEAN_ROOM.md` wants confirmed before it is built. The plan's first task
-searches the public pages; what they don't settle is for the maintainer (§11).
-All three are useful to real programs, not only to the examples.
-
-When a scenario fails, the server is fixed. The plan's budget is for small
-fixes. A larger gap is reported, not worked around. The order of roadmap §9.1
-applies.
+- **D-0180.** Only names that the contract knows are matched, in one place that
+  both the parser and the probe of refused fields (`fields.rs`) use. Names
+  chosen by callers are left alone. The same name twice in one object, in any
+  case, is refused while the text is read, before a map could drop one. So a
+  check and its use can't see different values.
+- **D-0182.** Only if a header's last quote is never closed, a final
+  `;documentid=` with nothing but digits after it counts as the ID. In a correct
+  header a semicolon inside quotes stays part of the name, as now.
+- a to e are behaviour seen in SDK and example code only. `CLEAN_ROOM.md` wants
+  that confirmed by a public page or an authorised account before it is built.
+  The plan's first task searches the public pages. For what they don't settle,
+  the maintainer decides (§11). **That an example passes against signxline
+  confirms nothing about DocuSign.**
+- When a scenario fails, the server is fixed. The plan's budget is for small
+  fixes. A larger gap is reported, not worked around, and the order of roadmap
+  §9.1 applies. If only a change of the example would help, the maintainer
+  decides whether to move the pin or drop the cell, with an entry in
+  `decisions.md`.
 
 ## 6. When it runs
 
@@ -182,7 +213,8 @@ applies.
 
 - Goal: under 15 minutes for Node on a pull request, images from the cache.
 - Workflows have a read-only token and no secrets, so they also run for forks.
-  Only the weekly one may write issues.
+  The weekly issue is written by a second job, which runs none of the examples'
+  code and takes only the list of cells from the first.
 - `make conformance LANG=node SCENARIO=1` runs one cell on a contributor's
   machine.
 
@@ -210,19 +242,27 @@ A tag `server-v*` starts it. The tag must be on `main` and match the version in
    `arm64`.
 2. Collect the image archives, checksums, a list of contents (SBOM) and all
    licence texts.
-3. Make a **draft** release. The maintainer checks it, tries the sealed sample
-   file in Adobe Reader (roadmap §9.1), and publishes it.
+3. Make a **draft** release with the digests of the tested images. The
+   maintainer checks it, tries the sealed sample file in Adobe Reader (roadmap
+   §9.1), and publishes it.
 
-Pushing the image to a registry is a separate job that is switched off by a
-repository variable until the trademark search is done. As in the desktop
-workflow, actions are pinned by commit, and each job has only the rights it
-needs.
+Until the trademark search is done, a repository variable switches off step 3
+and the push to a registry. The images then exist only as files of the workflow
+run. As in the desktop workflow, actions are pinned by commit, and each job has
+only the rights it needs; only step 3 may write.
 
 ### 7.3 Before 1.0
 
 `docs/server-release.md` holds the steps for the maintainer, and what must be
-true before the first public release: the trademark search, and the review of
-the disclosure and certificate wording (roadmap §9.1).
+true before the first public release:
+
+- the trademark search, and the review of the disclosure and certificate
+  wording (roadmap §9.1)
+- the checks that other plans own are green **on the released commit**: the PDF
+  corpus of at least 200 files and fuzzing (1.4a), size, speed and axe of the
+  signing page (1.5), the validators (1.6)
+- someone new gets from a clone to green tests with README and CONTRIBUTING
+  alone (SP1 design §1.1)
 
 ## 8. Order of work
 
@@ -231,8 +271,11 @@ What can start now, on a branch:
 1. the harness, pins, isolation, results, and the checks of §3.2
 2. Node, then the other languages, for scenarios 4 to 7, 12 and 13, with
    envelopes the drivers make from a plain PDF
-3. fixes for §5(2) and (3), and (1) once decided
+3. the fixes of §5 a to e, as they are decided
 4. the image, without the signing app
+
+Results with such stand-in envelopes help development only. They are marked as
+such and never reach the matrix.
 
 | Then, after | Comes |
 |---|---|
@@ -248,7 +291,8 @@ plans.
 ## 9. Reviewing the decisions
 
 Every entry in `decisions.md` gets one of: confirmed by a public page (named),
-confirmed by an example that passes, or signxline's own choice. Entries still
+decided by the maintainer without such a page, or signxline's own choice. An
+example that depends on it is named beside that. Entries still
 "Proposed" are listed for the maintainer, who settles them before 1.0. Each
 difference a caller can notice must be in the matrix.
 
@@ -258,29 +302,36 @@ A harness that can't fail proves nothing. In CI, these must turn a cell red:
 
 - a server that answers scenario 5 with another envelope's ID
 - one changed line in an example
-- a suite filter that matches no test
+- a suite filter that matches no test, or only tests that never call the server
+- a download taken before the envelope is `completed`
 - a sealed file with one changed byte
-- a runner with a way out to the internet
+- a runner on a second, normal network
 
 ## 11. Decisions
 
 | ID | Decision |
 |---|---|
 | D-0180 | Field names match in any case; doubles refused (§5) |
-| D-0181 | Names of the system folders (§5); amends D-0136 |
-| D-0182 | What counts as a pass, and who runs each scenario (§4) |
-| D-0183 | The image: base, user, defaults (§7.1) |
+| D-0181 | The envelope's `status` in a request matches in any case (§5) |
+| D-0182 | The unclosed quote in a multipart header (§5) |
+| D-0183 | Names of the system folders (§5); amends D-0136 |
+| D-0184 | What counts as a pass, and who runs each scenario (§4) |
+| D-0185 | The image: base, user, defaults (§7.1) |
 
-**Questions for the maintainer**
+**Questions for the maintainer.** For 1 to 5 the answer is also needed on
+whether your decision is enough where no public page settles it, since the
+clean-room rule asks for a page or an authorised account.
 
-1. **D-0007, the C# token.** *Proposed: accept the URI as another name for
-   RS256, and nothing else.* It is the same algorithm. Without it no C# program
-   that uses the JWT grant works, and §1.1(1) can't be met.
-2. **D-0180 and D-0181**, if no public page settles them. *Proposed: yes to
-   both.*
-3. **EU DSS is LGPL-2.1**, which `CLEAN_ROOM.md` allows only for system
-   libraries. The same question is in the Plan 1.6 spec. *Proposed: allow it in
-   CI containers that are never shipped.*
+1. **D-0007, the C# token.** *Proposed: accept the URI.* The C# suites can't
+   pass otherwise.
+2. **D-0180, names in any case.** *Proposed: yes.*
+3. **D-0181, `Sent`.** *Proposed: yes.*
+4. **D-0182, the unclosed quote.** *Proposed: yes, in this one form.*
+5. **D-0183, folder names.** *Proposed: yes.*
+6. **D-0008,** a token request without `impersonation`, is built but still open
+   on #3. *Proposed: keep it; Java needs it.*
+7. **EU DSS** in CI: the same question as in the Plan 1.6 spec, §13. One answer
+   serves both.
 
 ## 12. Dependencies
 
