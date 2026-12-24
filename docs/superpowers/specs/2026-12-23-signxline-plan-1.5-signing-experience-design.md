@@ -1,6 +1,6 @@
 # signxline — Plan 1.5 Design: Signing Experience
 
-- **Status:** Draft, for the maintainer's approval
+- **Status:** Approved by the maintainer on 2026-12-23
 - **Date:** 2026-12-23
 - **Item:** [Plan 1.5](../../paths/plan-1.5-signing-experience.md), issue
   [#7](https://github.com/occupysaas/signxline/issues/7)
@@ -114,6 +114,21 @@ D-0006 left this to Plan 1.5. The documented item error is
 `RECIPIENT_UPDATE_FAILED`, so it replaces `ENVELOPE_INVALID_STATUS` for a
 recipient who has opened, signed or declined. Because such a recipient cannot
 be changed, their fields stay as they were shown.
+
+### 4.4 When everyone has signed (amendment, found while planning)
+
+The core of Plan 1.3 makes the envelope `completed` with the last signer's
+finish. Nothing could reach that until now. With this plan it would report an
+envelope as complete, and Connect would announce it, before Plan 1.6 can seal
+anything. So the core no longer does this by itself: the envelope stays
+`delivered`, with every signer `completed`, until a new action `Finalize`.
+Plan 1.6 calls it once the sealed document exists.
+
+### 4.5 The recipient in the audit trail (amendment, found while planning)
+
+An audit event can name a user or the system today. A third kind, the
+recipient, is added, with their GUID and name. Hashes of existing events don't
+change. `Source` is `Signing` in `GET audit_events`. This extends D-0137.
 
 ## 5. Ways in
 
@@ -428,6 +443,7 @@ API changes, with a read-only token and no secrets.
 | D-0153 | Which mails are sent, and when (§7.4) |
 | D-0154 | `RECIPIENT_UPDATE_FAILED` for recipients who acted (§4.3); amends D-0006 |
 | D-0155 | Framed sessions use `SameSite=None; Partitioned` (§5.3) |
+| D-0156 | The envelope waits for `Finalize` (§4.4) |
 
 The same pull request updates SP1 design §6.1 and §9.1, the matrix and the
 README.
