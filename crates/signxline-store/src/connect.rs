@@ -14,7 +14,7 @@ use std::fmt;
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use signxline_core::connect::{ConnectEvent, UserFilter};
-use signxline_core::{AccountId, EnvelopeId, JobId, SealedSecret};
+use signxline_core::{AccountId, EnvelopeId, JobId, SealedSecret, UserId};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -39,6 +39,9 @@ pub struct ConnectConfigRow {
     pub enabled: bool,
     pub users: UserFilter,
     pub settings: Value,
+    /// Goes up when it is turned off or its users change. The store counts
+    /// it; what a caller gives is ignored.
+    pub generation: u64,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
 }
@@ -50,6 +53,14 @@ impl fmt::Debug for ConnectConfigRow {
             .field("connect_id", &self.connect_id)
             .field("enabled", &self.enabled)
             .finish_non_exhaustive()
+    }
+}
+
+impl ConnectConfigRow {
+    /// The generation once this replaces `old`.
+    pub(crate) fn generation_after(&self, old: &ConnectConfigRow) -> u64 {
+        let ends = (old.enabled && !self.enabled) || !old.users.same(&self.users);
+        old.generation + u64::from(ends)
     }
 }
 
@@ -108,6 +119,9 @@ pub struct NewDelivery {
     pub account_id: AccountId,
     pub envelope_id: EnvelopeId,
     pub target: ConnectTarget,
+    /// That of the configuration as the event was matched with it; 0 for the
+    /// envelope's own receiver, which never changes.
+    pub generation: u64,
     pub event: ConnectEvent,
     pub recipient_id: Option<u32>,
     pub occurred_at: OffsetDateTime,
@@ -120,7 +134,7 @@ pub enum DeliveryStatus {
     Delivered,
     /// Given up.
     Failed,
-    /// Its configuration was deleted or turned off.
+    /// Its configuration was deleted or turned off, or its users changed.
     Dropped,
 }
 
@@ -151,6 +165,9 @@ pub struct DeliveryRow {
     pub account_id: AccountId,
     pub envelope_id: EnvelopeId,
     pub target: ConnectTarget,
+    /// The envelope's sender.
+    pub sender: UserId,
+    pub generation: u64,
     /// Its place in the stream, from 1.
     pub seq: u64,
     pub event: ConnectEvent,
@@ -168,6 +185,15 @@ pub struct DeliveryRow {
     pub finished_at: Option<OffsetDateTime>,
 }
 
+impl DeliveryRow {
+    /// Whether it may still go to `config`, its target, as that is now. Not
+    /// if that was turned off or got other users since the event, even if it
+    /// is on again: its receiver may be another one.
+    pub fn may_go_to(&self, config: &ConnectConfigRow) -> bool {
+        config.enabled && config.generation == self.generation && config.users.matches(self.sender)
+    }
+}
+
 pub(crate) fn event_from_db(s: &str) -> Result<ConnectEvent, StoreError> {
     ConnectEvent::parse(s).ok_or_else(|| StoreError::Db(format!("unknown Connect event {s:?}")))
 }
@@ -180,12 +206,16 @@ pub(crate) fn status_from_db(n: i64) -> Result<u16, StoreError> {
 /// configuration, or all its envelopes' own receivers together.
 pub(crate) fn deliver_job(account: &str, target: &str, delivery: &str) -> NewJob {
     NewJob {
-        lane: Some(format!("connect:{account}:{target}")),
+        lane: Some(lane(account, target)),
         kind: CONNECT_DELIVER_KIND.to_owned(),
         payload: json!({ "accountId": account, "deliveryId": delivery }),
         max_attempts: CONNECT_DELIVER_MAX_ATTEMPTS,
         ..NewJob::default()
     }
+}
+
+pub(crate) fn lane(account: &str, target: &str) -> String {
+    format!("connect:{account}:{target}")
 }
 
 /// The Connect part of a [`Tx`](crate::Tx). Every method filters by the
@@ -201,7 +231,9 @@ pub trait ConnectTx: Send {
         config: &ConnectConfigRow,
         max: u32,
     ) -> Result<Option<u32>, StoreError>;
-    /// Replaces all but `created_at`. False if there is no such one.
+    /// Replaces all but `created_at`. False if there is no such one. If its
+    /// waiting deliveries may no longer go (`DeliveryRow::may_go_to`), their
+    /// jobs are due at once, so that they end and hold up no new ones.
     async fn update_connect_config(
         &mut self,
         config: &ConnectConfigRow,
@@ -224,6 +256,13 @@ pub trait ConnectTx: Send {
         account: AccountId,
         connect_id: u32,
     ) -> Result<Option<ConnectConfigRow>, StoreError>;
+    /// [`connect_configs`](Self::connect_configs) for a caller that goes on
+    /// to add one if none has its name: nobody else can add one until the end
+    /// of the transaction.
+    async fn lock_connect_configs(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<ConnectConfigRow>, StoreError>;
     /// The account's configurations by connect ID.
     async fn connect_configs(
         &mut self,
@@ -278,6 +317,9 @@ pub trait ConnectTx: Send {
         account: AccountId,
         id: Uuid,
     ) -> Result<Option<DeliveryRow>, StoreError>;
+    /// Whether the running job `id` is still held with this lease token. If
+    /// so, nobody else can claim it until the end of the transaction.
+    async fn holds_job(&mut self, id: JobId, token: &str) -> Result<bool, StoreError>;
     /// Counts an attempt, before it is made, and returns how many there are
     /// now. `None` if the delivery is not pending.
     async fn start_attempt(
@@ -344,6 +386,7 @@ mod tests {
             enabled: true,
             users: UserFilter::default(),
             settings: json!({ "url": "https://hooks.example/?token=marker" }),
+            generation: 1,
             created_at: at,
             updated_at: at,
         };

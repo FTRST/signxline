@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use assert_cmd::Command;
 use signxline::admin::{hash_password, verify_password};
@@ -613,6 +614,8 @@ async fn seed_connect_configs() {
     assert_eq!(apply(plain).await.unwrap(), report(0, 1, 1));
     let changed = configs().await.remove(0);
     assert_eq!(changed.connect_id, first.connect_id);
+    // Events that wait for it are dropped, as with a `PUT`.
+    assert_eq!(changed.generation, first.generation + 1);
     assert!(!changed.enabled);
     assert_eq!(changed.settings["include_hmac"], false);
 
@@ -655,4 +658,36 @@ async fn seed_connect_configs() {
     assert!(typo.unwrap_err().to_string().contains("include_hmca"));
     let shown = format!("{:?}", parse_seed(&signed).unwrap());
     assert!(!shown.contains("marker"), "{shown}");
+}
+
+/// Two at once must not both find that a configuration is missing. SQLite has
+/// one writer at a time anyway.
+#[tokio::test]
+async fn two_seeds_at_once_make_one_configuration() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = Arc::new(bootstrap(config, Boot::Migrate).await.unwrap());
+    let url = "https://hooks.example.com/";
+    let start = parse_seed(&connect_yaml("First", url, "")).unwrap();
+    apply_seed(&app, &start).await.unwrap();
+    for n in 0..10 {
+        let seed = || {
+            let app = app.clone();
+            let seed = parse_seed(&connect_yaml(&format!("n{n}"), url, "")).unwrap();
+            tokio::spawn(async move { apply_seed(&app, &seed).await })
+        };
+        let (one, two) = (seed(), seed());
+        one.await.unwrap().unwrap();
+        two.await.unwrap().unwrap();
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let made = tx.connect_configs(A1.parse().unwrap()).await.unwrap();
+    drop(tx);
+    assert_eq!(made.len(), 11);
+    drop(app);
+    schema.drop().await;
 }

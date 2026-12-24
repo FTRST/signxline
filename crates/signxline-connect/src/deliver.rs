@@ -14,7 +14,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::Value;
-use signxline_core::{AccountId, KeyRing, SecretPurpose, UserId};
+use signxline_core::{AccountId, JobId, KeyRing, SecretPurpose, UserId};
 use signxline_store::{
     Account, BlobMeta, Blobs, CONNECT_DELIVER_MAX_ATTEMPTS, ConnectTarget, DeliveryRow,
     DeliveryStatus, Store, StoreError, Tx, Viewer,
@@ -45,11 +45,16 @@ pub enum DeliverError {
     Retry(String),
     /// The job names no delivery at all.
     BadPayload,
+    /// Another run has the job by now, and will see to the delivery.
+    LeaseLost,
 }
 
 impl From<StoreError> for DeliverError {
     fn from(e: StoreError) -> Self {
-        DeliverError::Retry(format!("store: {e}"))
+        match e {
+            StoreError::LeaseLost => DeliverError::LeaseLost,
+            e => DeliverError::Retry(format!("store: {e}")),
+        }
     }
 }
 
@@ -60,9 +65,20 @@ struct Payload {
     delivery_id: Uuid,
 }
 
+/// The job that has the delivery to send, and the token of its lease. A run
+/// that lost the lease writes nothing: another one may be sending the same
+/// message, and the next event must wait for that.
+#[derive(Clone, Copy)]
+pub struct Lease<'a> {
+    pub job: JobId,
+    pub token: &'a str,
+}
+
 /// Sends deliveries. One serves the whole process.
 pub struct Deliverer {
     client: Client,
+    /// For reading the documents; the client has the same for the request.
+    timeout: std::time::Duration,
     max_payload_bytes: u64,
     /// Receivers that asked for signatures while the account had no key.
     warned: Mutex<HashSet<(AccountId, ConnectTarget)>>,
@@ -71,7 +87,6 @@ pub struct Deliverer {
 /// What a message is made of, read in one transaction.
 struct Parts {
     account: Account,
-    sender: UserId,
     snapshot: Option<Value>,
     /// The account's HMAC secrets, when signatures are asked for.
     secrets: Vec<Vec<u8>>,
@@ -82,7 +97,7 @@ struct Parts {
 enum Begun {
     /// Sent or given up already, or purged with its envelope.
     Nothing,
-    /// Its receiver is gone or turned off.
+    /// Its receiver is gone, turned off or not the one it was for.
     Drop(DeliveryRow),
     /// It has no attempts left: the last ended without a result.
     Spent(DeliveryRow),
@@ -120,6 +135,7 @@ impl Deliverer {
     pub fn new(client: Client, config: &ConnectConfig) -> Deliverer {
         Deliverer {
             client,
+            timeout: std::time::Duration::from_secs(config.timeout_secs),
             max_payload_bytes: config.max_payload_bytes,
             warned: Mutex::new(HashSet::new()),
         }
@@ -133,23 +149,24 @@ impl Deliverer {
         blobs: &Blobs,
         keys: &KeyRing,
         payload: &Value,
+        lease: Lease<'_>,
     ) -> Result<Option<DeliveryStatus>, DeliverError> {
         let payload = Payload::deserialize(payload).map_err(|_| DeliverError::BadPayload)?;
-        let (delivery, max_attempts, read) = match self.begin(store, keys, &payload).await? {
+        let (delivery, max_attempts, read) = match self.begin(store, keys, &payload, lease).await? {
             Begun::Nothing => return Ok(None),
             Begun::Drop(delivery) => {
-                return end(store, &delivery, DeliveryStatus::Dropped, None, None).await;
+                return end(store, lease, &delivery, DeliveryStatus::Dropped, None, None).await;
             }
             Begun::Spent(delivery) => {
                 // What an earlier attempt noted says more, if one did.
                 let unknown = "the outcome of the last attempt is unknown";
                 let error = delivery.last_error.as_deref().unwrap_or(unknown);
                 let status = delivery.last_status;
-                return self.give_up(store, &delivery, status, error).await;
+                return self.give_up(store, lease, &delivery, status, error).await;
             }
             Begun::Unreadable(delivery, e) => {
                 let error = format!("store: {e}");
-                return self.give_up(store, &delivery, None, &error).await;
+                return self.give_up(store, lease, &delivery, None, &error).await;
             }
             Begun::Attempt(delivery, max_attempts, read) => (delivery, max_attempts, read),
         };
@@ -165,6 +182,7 @@ impl Deliverer {
             Attempt::Delivered(status) => {
                 end(
                     store,
+                    lease,
                     &delivery,
                     DeliveryStatus::Delivered,
                     Some(status),
@@ -172,14 +190,17 @@ impl Deliverer {
                 )
                 .await
             }
-            Attempt::Refused => self.give_up(store, &delivery, None, NOT_ALLOWED).await,
+            Attempt::Refused => {
+                self.give_up(store, lease, &delivery, None, NOT_ALLOWED)
+                    .await
+            }
             Attempt::Failed { status, error }
                 if delivery.attempts >= max_attempts || is_old(&delivery) =>
             {
-                self.give_up(store, &delivery, status, &error).await
+                self.give_up(store, lease, &delivery, status, &error).await
             }
             Attempt::Failed { status, error } => {
-                let mut tx = store.begin().await?;
+                let mut tx = begin_held(store, lease).await?;
                 tx.record_failure(delivery.account_id, delivery.id, status, &error)
                     .await?;
                 tx.commit().await?;
@@ -208,9 +229,10 @@ impl Deliverer {
         store: &dyn Store,
         keys: &KeyRing,
         payload: &Payload,
+        lease: Lease<'_>,
     ) -> Result<Begun, StoreError> {
         let account_id = payload.account_id;
-        let mut tx = store.begin().await?;
+        let mut tx = begin_held(store, lease).await?;
         let Some(mut delivery) = tx.get_delivery(account_id, payload.delivery_id).await? else {
             return Ok(Begun::Nothing);
         };
@@ -266,10 +288,7 @@ impl Deliverer {
             admin: true,
         };
         let account = tx.get_account(account_id).await?;
-        let envelope = tx.get_envelope(account_id, envelope_id, &viewer).await?;
-        let (Some(account), Some(envelope)) = (account, envelope) else {
-            return Err(unreadable("the envelope").into());
-        };
+        let account = account.ok_or_else(|| unreadable("the account"))?;
         let snapshot = match delivery.snapshot_id {
             Some(id) => tx.get_connect_snapshot(account_id, id).await?,
             None => None,
@@ -302,7 +321,6 @@ impl Deliverer {
         }
         Ok(Parts {
             account,
-            sender: envelope.sender_user_id,
             snapshot,
             secrets,
             documents,
@@ -318,17 +336,22 @@ impl Deliverer {
     ) -> Result<Vec<u8>, String> {
         let mut documents = None;
         if let Some(metas) = &parts.documents {
-            let mut read = BTreeMap::new();
-            for (id, meta) in metas {
-                let bytes = blobs.get(&parts.account, meta).await;
-                read.insert(*id, bytes.map_err(|_| unreadable("a document"))?);
-            }
-            documents = Some(read);
+            let read = async {
+                let mut read = BTreeMap::new();
+                for (id, meta) in metas {
+                    let bytes = blobs.get(&parts.account, meta).await;
+                    read.insert(*id, bytes.map_err(|_| unreadable("a document"))?);
+                }
+                Ok::<_, String>(read)
+            };
+            // Storage that hangs must not keep the worker.
+            let read = tokio::time::timeout(self.timeout, read).await;
+            documents = Some(read.map_err(|_| "reading the documents took too long")??);
         }
         let message = Message {
             event: delivery.event,
             account: delivery.account_id,
-            sender: parts.sender,
+            sender: delivery.sender,
             envelope: delivery.envelope_id,
             recipient_id: delivery.recipient_id,
             configuration_id: match delivery.target {
@@ -349,11 +372,20 @@ impl Deliverer {
     async fn give_up(
         &self,
         store: &dyn Store,
+        lease: Lease<'_>,
         delivery: &DeliveryRow,
         status: Option<u16>,
         error: &str,
     ) -> Result<Option<DeliveryStatus>, DeliverError> {
-        let ended = end(store, delivery, DeliveryStatus::Failed, status, Some(error)).await?;
+        let ended = end(
+            store,
+            lease,
+            delivery,
+            DeliveryStatus::Failed,
+            status,
+            Some(error),
+        )
+        .await?;
         if ended.is_some() {
             tracing::warn!(
                 account = %delivery.account_id,
@@ -383,8 +415,20 @@ impl Deliverer {
     }
 }
 
+/// A transaction that ends before anybody else can claim the job of `lease`.
+async fn begin_held<'a>(
+    store: &'a dyn Store,
+    lease: Lease<'_>,
+) -> Result<Box<dyn Tx + 'a>, StoreError> {
+    let mut tx = store.begin().await?;
+    if !tx.holds_job(lease.job, lease.token).await? {
+        return Err(StoreError::LeaseLost);
+    }
+    Ok(tx)
+}
+
 /// The settings of its receiver as they are now; `None` if that is gone or
-/// turned off.
+/// the delivery may no longer go to it.
 async fn stored_settings(
     tx: &mut (dyn Tx + '_),
     delivery: &DeliveryRow,
@@ -393,7 +437,8 @@ async fn stored_settings(
     match delivery.target {
         ConnectTarget::Config(id) => {
             let config = tx.get_connect_config(account_id, id).await?;
-            Ok(config.filter(|c| c.enabled).map(|c| c.settings))
+            let config = config.filter(|c| delivery.may_go_to(c));
+            Ok(config.map(|c| c.settings))
         }
         ConnectTarget::Envelope => {
             tx.get_event_notification(account_id, delivery.envelope_id)
@@ -422,6 +467,7 @@ fn max_attempts(settings: Option<&Settings>) -> u32 {
 /// Ends the delivery; `None` if another run did before.
 async fn end(
     store: &dyn Store,
+    lease: Lease<'_>,
     delivery: &DeliveryRow,
     outcome: DeliveryStatus,
     status: Option<u16>,
@@ -429,10 +475,10 @@ async fn end(
 ) -> Result<Option<DeliveryStatus>, DeliverError> {
     let mut waits = END_RETRIES.iter();
     loop {
-        let ended = try_end(store, delivery, outcome, status, error).await;
+        let ended = try_end(store, lease, delivery, outcome, status, error).await;
         match (ended, waits.next()) {
             (Ok(ended), _) => return Ok(ended.then_some(outcome)),
-            (Err(e), None) => return Err(e.into()),
+            (Err(e @ StoreError::LeaseLost), _) | (Err(e), None) => return Err(e.into()),
             (Err(_), Some(wait)) => tokio::time::sleep(*wait).await,
         }
     }
@@ -449,6 +495,7 @@ const END_RETRIES: [std::time::Duration; 3] = [
 
 async fn try_end(
     store: &dyn Store,
+    lease: Lease<'_>,
     delivery: &DeliveryRow,
     outcome: DeliveryStatus,
     status: Option<u16>,
@@ -456,7 +503,7 @@ async fn try_end(
 ) -> Result<bool, StoreError> {
     let now = OffsetDateTime::now_utc();
     let (account, id) = (delivery.account_id, delivery.id);
-    let mut tx = store.begin().await?;
+    let mut tx = begin_held(store, lease).await?;
     let ended = tx
         .finish_delivery(account, id, outcome, status, error, now)
         .await?;

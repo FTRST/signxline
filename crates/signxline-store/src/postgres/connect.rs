@@ -12,8 +12,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{PgTx, enqueue};
-use crate::connect::{deliver_job, event_from_db, status_from_db};
-use crate::envelopes::{u32_from_db, u64_from_db};
+use crate::connect::{deliver_job, event_from_db, lane, status_from_db};
+use crate::envelopes::{u32_from_db, u64_from_db, u64_to_db};
 use crate::time_text::id;
 use crate::{
     ConnectConfigRow, ConnectTarget, ConnectTx, DeliveryRow, DeliveryStatus, HmacKeyRow,
@@ -21,10 +21,12 @@ use crate::{
 };
 
 const CONFIG_COLUMNS: &str = "account_id, connect_id, name, enabled, all_users, users_excluded,
-     user_ids, settings, created_at, updated_at";
+     user_ids, settings, generation, created_at, updated_at";
 
-const DELIVERY_COLUMNS: &str = "id, account_id, envelope_id, target, seq, event, recipient_id,
-     occurred_at, snapshot_id, status, attempts, last_status, last_error, job_id, finished_at";
+const DELIVERY_COLUMNS: &str =
+    "id, account_id, envelope_id, target, generation, seq, event, recipient_id,
+     occurred_at, snapshot_id, status, attempts, last_status, last_error, job_id, finished_at,
+     (SELECT e.sender_user_id FROM envelope e WHERE e.id = envelope_id) AS sender_user_id";
 
 fn config_row(r: &PgRow) -> Result<ConnectConfigRow, StoreError> {
     Ok(ConnectConfigRow {
@@ -38,6 +40,7 @@ fn config_row(r: &PgRow) -> Result<ConnectConfigRow, StoreError> {
             users: r.try_get::<Json<_>, _>("user_ids")?.0,
         },
         settings: r.try_get::<Json<_>, _>("settings")?.0,
+        generation: u64_from_db(r.try_get("generation")?)?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })
@@ -64,6 +67,8 @@ fn delivery_row(r: &PgRow) -> Result<DeliveryRow, StoreError> {
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
         target: ConnectTarget::from_db(&r.try_get::<String, _>("target")?)?,
+        sender: id(&r.try_get::<String, _>("sender_user_id")?)?,
+        generation: u64_from_db(r.try_get("generation")?)?,
         seq: u64_from_db(r.try_get("seq")?)?,
         event: event_from_db(&r.try_get::<String, _>("event")?)?,
         recipient_id: r
@@ -148,7 +153,7 @@ impl ConnectTx for PgTx {
         }
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO connect_config ({CONFIG_COLUMNS})
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1, $9, $10)"
         )))
         .bind(c.account_id.to_string())
         .bind(connect_id)
@@ -166,10 +171,14 @@ impl ConnectTx for PgTx {
     }
 
     async fn update_connect_config(&mut self, c: &ConnectConfigRow) -> Result<bool, StoreError> {
-        let done = sqlx::query(
+        let Some(old) = self.lock_connect_config(c.account_id, c.connect_id).await? else {
+            return Ok(false);
+        };
+        let generation = c.generation_after(&old);
+        sqlx::query(
             "UPDATE connect_config SET
                 name = $3, enabled = $4, all_users = $5, users_excluded = $6, user_ids = $7,
-                settings = $8, updated_at = $9
+                settings = $8, updated_at = $9, generation = $10
              WHERE account_id = $1 AND connect_id = $2",
         )
         .bind(c.account_id.to_string())
@@ -181,9 +190,21 @@ impl ConnectTx for PgTx {
         .bind(Json(&c.users.users))
         .bind(Json(&c.settings))
         .bind(c.updated_at)
+        .bind(u64_to_db(generation)?)
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if generation != old.generation {
+            let target = ConnectTarget::Config(c.connect_id).to_db();
+            sqlx::query(
+                "UPDATE job SET run_at = $2
+                 WHERE lane = $1 AND status = 'queued' AND run_at > $2",
+            )
+            .bind(lane(&c.account_id.to_string(), &target))
+            .bind(OffsetDateTime::now_utc())
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(true)
     }
 
     async fn delete_connect_config(
@@ -234,6 +255,18 @@ impl ConnectTx for PgTx {
         .as_ref()
         .map(config_row)
         .transpose()
+    }
+
+    async fn lock_connect_configs(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<ConnectConfigRow>, StoreError> {
+        // As an insert does.
+        sqlx::query("SELECT id FROM account WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(account.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+        self.connect_configs(account).await
     }
 
     async fn connect_configs(
@@ -412,8 +445,9 @@ impl ConnectTx for PgTx {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO connect_delivery (id, account_id, envelope_id, target, seq, event,
-                                           recipient_id, occurred_at, snapshot_id, status, attempts)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 0)",
+                                           recipient_id, occurred_at, snapshot_id, generation,
+                                           status, attempts)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 0)",
         )
         .bind(id.to_string())
         .bind(d.account_id.to_string())
@@ -424,6 +458,7 @@ impl ConnectTx for PgTx {
         .bind(d.recipient_id.map(i64::from))
         .bind(d.occurred_at)
         .bind(d.snapshot_id.map(|s| s.to_string()))
+        .bind(u64_to_db(d.generation)?)
         .execute(&mut *self.tx)
         .await?;
         ensure_head_job(&mut self.tx, &envelope, &target).await?;
@@ -445,6 +480,17 @@ impl ConnectTx for PgTx {
         .as_ref()
         .map(delivery_row)
         .transpose()
+    }
+
+    async fn holds_job(&mut self, id: JobId, token: &str) -> Result<bool, StoreError> {
+        let held: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM job WHERE id = $1 AND locked_by = $2 AND status = 'running' FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .bind(token)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(held.is_some())
     }
 
     async fn start_attempt(

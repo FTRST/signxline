@@ -212,13 +212,10 @@ Added to `api/operations.yaml` and extracted (design §2.2):
     `1`. An index past the end answers `INVALID_REQUEST_PARAMETER`.
     Deliveries stop signing with a deleted key at once; the key row is
     deleted, not kept inactive.
-  - The reference pages and the swagger give no response body (`{}` in
-    their examples). The bodies are signxline's own and are logged in
-    D-0173: `POST` answers `{"keyId": "<index>", "secret": "<full>",
-    "createdDateTime": "..."}`, `GET` answers `{"secrets": [{"keyId",
-    "secret" (truncated), "createdDateTime"}]}`. The Node and Python SDKs declare no
-    return type for `createConnectSecret`, so they don't fix a shape; the
-    Java and C# SDKs are still to be checked. See §13, follow-up 1.
+  - The reference pages and the eSignature swagger give no response body. The
+    published Admin API spec has the same operations for an organization, and
+    its `{"secrets": [string]}` is used here (D-0173): `GET` lists the start of
+    each secret, oldest first, and `POST` the new one alone, in full.
   - Deleting by index is not safe to retry: a repeated `DELETE …/1` removes
     the next key. That is the documented behaviour, noted in the matrix.
   - The two-key limit is checked with the account's row locked, so two
@@ -231,7 +228,8 @@ both folders, numbered at merge.
 
 - `connect_config`: `account_id`, `connect_id`, `name`, `enabled`,
   `all_users`, `users_excluded`, `user_ids` (JSON), `settings` (JSON),
-  `created_at`, `updated_at`. Primary key `(account_id, connect_id)`.
+  `generation` (§7.5), `created_at`, `updated_at`. Primary key
+  `(account_id, connect_id)`.
   `settings` holds the URL, events, include options, HMAC and
   acknowledgement flags. The store never reads it, and an
   `eventNotification` is stored in the same form.
@@ -251,7 +249,8 @@ both folders, numbered at merge.
   1001 events, and a copy of the summary for each would be hundreds of
   megabytes in one transaction. It is a column, not a blob, because blobs
   are never written while a transaction is open.
-- `connect_delivery`: `id`, `account_id`, `envelope_id`, `target`, `seq`,
+- `connect_delivery`: `id`, `account_id`, `envelope_id`, `target`,
+  `generation`, `seq`,
   `event`, `recipient_id`, `occurred_at`, `snapshot_id`, `status`
   (`pending`, `delivered`, `failed`, `dropped`), `attempts`, `last_status`,
   `last_error`, `job_id`, `finished_at`. Unique
@@ -372,7 +371,8 @@ Following `connect.schema-v2.json` and the JSON SIM page:
 - A body larger than `connect.max_payload_bytes` (default 25 MB) drops
   the documents' bytes and sets `data.documentsOmitted` (D-0175); the
   summary stays, with the documents' names, unless it is too large itself:
-  then it goes too and `data.summaryOmitted` is set. The bytes are in
+  then it goes too and `data.summaryOmitted` is set. A summary of more than
+  2 MiB is not stored at all, with the same result. The bytes are in
   `envelopeDocuments[].PDFBytes`, as on the JSON SIM page.
 
 ### 7.4 HMAC
@@ -417,15 +417,26 @@ Following `connect.schema-v2.json` and the JSON SIM page:
   four receivers that hang would stop all other jobs for 30 s at a time.
   Connect jobs get a second `WorkerPool` of `connect.workers` (default 8).
 - **Configuration changes:** each attempt reads the configuration as it is
-  then (URL, HMAC, enabled). Pending deliveries of a deleted or disabled
-  configuration are `dropped`.
+  then (URL, HMAC). Pending deliveries are `dropped` when it was deleted or
+  turned off, or its users changed, since the event: the receiver may be
+  another one by now. Reading `enabled` and the users at the attempt is not
+  enough, because a change can be undone before it. So a configuration has a
+  `generation` that goes up with each such change, a delivery keeps the one it
+  was matched under, and an attempt needs both to be equal
+  (`DeliveryRow::may_go_to`, which also looks at the sender again). The change
+  makes the lane's waiting jobs due, so the dropped ones don't hold up new
+  events of their streams.
+- **Leases:** each transaction of an attempt locks the job's row and checks the
+  lease token (`ConnectTx::holds_job`). A run that lost its lease writes
+  nothing, even if its message was delivered: another run may be sending the
+  same one, and the next event must not overtake it.
 - `POST`, `Content-Type: application/json`, no redirects followed, no
   proxy. Any 2xx is delivered; anything else, a timeout or a connection
   error is a failed attempt.
 - Timeout: `connect.timeout_secs`, default 30 s for the whole exchange
   (design §11). The `create` reference page gives receivers 100 s to
   acknowledge; a receiver built for that may need the setting raised
-  (D-0176).
+  (D-0176). Reading the documents from storage has the same limit of its own.
 - The handler is idempotent: a delivery already `delivered` is skipped.
   At-least-once means a receiver can see an event twice after a crash
   between the `POST` and the commit. The compatibility docs tell receivers
@@ -653,7 +664,7 @@ None left. Settled 2026-12-22:
 | D-0170 | Connect events are effects of the core state machine; events 1.5 and 1.6 reach are delivered by this plan's code and tested at the core and store level |
 | D-0171 | Formats and fields refused vs ignored, security settings refused; amends D-0005 for a legacy `eventNotification`; 20 configurations per account |
 | D-0172 | `includeCertificateOfCompletion` is accepted and omitted until Plan 1.6 |
-| D-0173 | Two HMAC keys; `keyId` is the one-based index; response bodies of the secret operations; `includeHMAC` with no key sends unsigned and warns |
+| D-0173 | Two HMAC keys; `keyId` is the one-based index; response bodies of the secret operations, after the Admin API's; `includeHMAC` with no key sends unsigned and warns |
 | D-0174 | `configurationId` absent for envelope-level notifications |
 | D-0175 | Payload cap drops documents first |
 | D-0176 | One chained job per delivery; retry schedule: 33 attempts on the store's backoff, ~23.4 h; failure handling; 30 s timeout against the documented 100 s |
@@ -664,27 +675,24 @@ None left. Settled 2026-12-22:
 
 Tasks that don't block this plan:
 
-1. **Bodies of `/connect/secret`.** signxline aims to answer exactly as
-   DocuSign does, and the public pages show no body for these operations.
-   Ours (§5) are a placeholder until someone with a permitted public source
-   (`CLEAN_ROOM.md`) can confirm the real ones. Check the Java and C# SDKs
-   first.
+1. **Bodies of `/connect/secret`.** Settled for now with the maintainer: the
+   Admin API's published shape (D-0173). A public source for the eSignature
+   operations themselves would still be better.
 2. **More than two HMAC keys.** Design §11 says 2, the HMAC page up to 100.
    Raising the limit is the maintainer's call.
 3. **Legacy Connect messages** (`envelopeEvents`/`recipientEvents`,
    aggregate). Refused in this plan; support is proposed in a separate pull
    request after this one merges.
-4. **When an envelope becomes `delivered`.** DocuSign's "Webhook event
-   triggers" page (read 2026-12-22) says `envelope-delivered` is sent when
-   *all* recipients have opened the envelope. The state machine merged with
-   Plan 1.3 changes the status when the *first* one does, and this plan's
-   event follows the status. No operation reaches it before Plan 1.5, so it
-   should be settled with the maintainer before then.
+4. **When an envelope becomes `delivered`.** The maintainer settled it on
+   2026-12-23: when all recipients who can act have opened it. Plan 1.5
+   changes the state machine, and this plan's event follows the status.
 5. **A sender who leaves the account.** Nothing removes a membership yet. The
    plan that adds it should decide what happens to the `eventNotification` of
    that person's open envelopes, which goes on.
-6. **A limit for `emailBlurb`.** It has none since Plan 1.3, and it is part of
-   every snapshot.
+6. **Retries over 15 days,** as the public page has them, with the three-day
+   age limit. The maintainer kept the 24 hours of design §11 for this plan.
+7. **Claiming with a large backlog.** `claim_jobs_shared` ranks every due job
+   at each claim: about 80 ms with 100,000 of them.
 
 ## 14. Notes for the pull request
 

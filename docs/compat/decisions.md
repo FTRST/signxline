@@ -1043,8 +1043,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     signxline's choice, not confirmed behaviour.
   - An account has at most 20 configurations; one more is
     `INVALID_REQUEST_PARAMETER`. A `connectId` is never used again.
-  - Events waiting for a configuration that is deleted or turned off are
-    dropped.
+  - Events waiting for a configuration are dropped when it is deleted or turned
+    off, or when its users change, also if it is changed back before their
+    next attempt. After a change of the URL alone they go to the new one. An
+    attempt that is already under way is not stopped.
   - A name may have 500 bytes, a URL 4096 and an entry of `events` or
     `includeData` 100, and those two lists and `userIds` 1000 entries. More is
     `INVALID_REQUEST_PARAMETER`. The 4096 bytes are the published spec's; the
@@ -1066,20 +1068,25 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 ## D-0173: HMAC keys
 
-- **Status:** Proposed. The response bodies need confirming.
+- **Status:** Proposed. The maintainer chose the response bodies on 2026-12-23.
 - **Context:** The public pages give no response body for `/connect/secret`.
 - **Sources:** developers.docusign.com `/platform/webhooks/connect/`, "Using HMAC
   Security" and "How to validate an HMAC signature"; developers.docusign.com
   `/docs/esign-rest-api/reference/connect/connectconfigurations/`, the pages
   `createConnectSecret`, `getConnectSecret` and `deleteConnectSecret`; read
-  2026-12-22; sub-project 1 design §11.
+  2026-12-22; sub-project 1 design §11. The published Admin API spec
+  (`admin.rest.swagger-v2.1.json`, same repository and commit as the
+  eSignature one), `OrganizationConnectHmacSecretsResponse`; read 2026-12-24.
 - **Decision:**
   - The signature is base64(HMAC-SHA256(key, body)) in
     `X-DocuSign-Signature-1` and `-2`. The key is the secret's text in UTF-8.
   - An account has at most 2 keys, where the public page allows 100.
-  - `POST` answers `keyId`, `secret` and `createdDateTime`, and is the only
-    answer with the whole secret. `GET` answers `secrets`, each with its first
-    four characters. These bodies are signxline's own.
+  - `GET` answers `{"secrets": ["<start>", …]}`, oldest first, each secret with
+    its first four characters. `POST` answers the same object with the new
+    secret alone, whole, and no other answer shows it. The shape is that of the
+    Admin API's operations of the same name for an organization. That the
+    eSignature operations share it is an inference, and that `POST` answers
+    only the new secret, and whole, is signxline's choice.
   - `keyId` is the key's place in the list, from 1, oldest first. After a
     delete the next key takes its place, so a repeated delete removes that one.
   - `includeHMAC` without a key sends unsigned and logs a warning. A key that
@@ -1103,7 +1110,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
 
 - **Status:** Proposed.
 - **Context:** Documents can make a message larger than a receiver takes.
-- **Sources:** Sub-project 1 design §11. The public pages read do not cover it.
+- **Sources:** Sub-project 1 design §11. The public pages read do not cover it,
+  but for `emailBlurb`: developers.docusign.com
+  `/docs/esign-rest-api/reference/envelopes/envelopes/create`, read 2026-12-24.
 - **Decision:** Over `connect.max_payload_bytes` (25 MiB) the documents' bytes
   are left out and `data.documentsOmitted` is true. If the message is still
   too large, `envelopeSummary` is left out as well and
@@ -1111,6 +1120,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   receiver began to ask for the documents or the summary only later, the same
   flags say that they are missing. Recipients and custom fields asked for later
   are missing without a flag.
+  A summary of more than 2 MiB, without the documents' bytes, is not stored,
+  since every attempt at every message reads it; those messages have
+  `data.summaryOmitted` too. An `emailBlurb` may have 10,000 characters, as the
+  reference says; more is `INVALID_REQUEST_PARAMETER`, also for a draft.
 - **Rationale:** The receiver still learns of the event and can fetch the
   documents.
 
@@ -1126,7 +1139,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   old is given up at its next failure, so a receiver that is gone doesn't get
   a day of attempts for each event in turn. Only a 2xx answer counts;
   redirects are not followed. An attempt has 30 s
-  (`connect.timeout_secs`), where the documentation gives 100 s. A message can
+  (`connect.timeout_secs`), where the documentation gives 100 s, and as long
+  before it to read the documents from storage. A message can
   arrive more than once. A receiver whose address is not allowed fails at once.
   At most half of `connect.workers`, rounded up, work for one receiver at once, where the
   envelopes' own webhooks of an account count as one receiver, and free
@@ -1137,7 +1151,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   after 5, 10, 20 and 40 minutes, one and two hours and a day, then daily for
   15 days. signxline tries more often at first and stops after a day, as
   design §11 says, so a receiver that is down for longer loses events that
-  DocuSign would still send.
+  DocuSign would still send. The maintainer kept the 24 hours on 2026-12-23;
+  matching the 15 days is a follow-up.
 
 ## D-0177: Conversion to PDF
 

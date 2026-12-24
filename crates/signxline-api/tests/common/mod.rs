@@ -1019,6 +1019,8 @@ fault_connect_tx! {
     delete_connect_config(account: AccountId, connect_id: u32) -> Result<bool, StoreError>;
     get_connect_config(account: AccountId, connect_id: u32) -> Result<Option<ConnectConfigRow>, StoreError>;
     connect_configs(account: AccountId) -> Result<Vec<ConnectConfigRow>, StoreError>;
+    lock_connect_configs(account: AccountId) -> Result<Vec<ConnectConfigRow>, StoreError>;
+    holds_job(id: JobId, token: &str) -> Result<bool, StoreError>;
     insert_hmac_key(key: &HmacKeyRow, max: u32) -> Result<bool, StoreError>;
     hmac_keys(account: AccountId) -> Result<Vec<HmacKeyRow>, StoreError>;
     delete_hmac_key(account: AccountId, index: u32) -> Result<bool, StoreError>;

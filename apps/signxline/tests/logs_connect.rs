@@ -39,7 +39,7 @@ async fn failures_log_no_secret() {
     let token = random::token().expose().to_owned();
     let content = random::token().expose().to_owned();
     let key = e.call(Method::POST, "/connect/secret", json!({})).await;
-    let secret = key["secret"].as_str().unwrap().to_owned();
+    let secret = key["secrets"][0].as_str().unwrap().to_owned();
     let configuration = json!({
         "configurationType": "custom",
         "name": "x",

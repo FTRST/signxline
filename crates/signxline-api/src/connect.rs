@@ -46,7 +46,7 @@ use crate::error::ApiError;
 use crate::fields::asks;
 use crate::guard::Caller;
 use crate::json::parse_json;
-use crate::model::{bool_text, check_count, date_time, opt_str_or_bool, opt_str_or_num};
+use crate::model::{bool_text, check_count, opt_str_or_bool, opt_str_or_num};
 use crate::state::ApiState;
 use crate::write::{Fresh, Target};
 
@@ -68,6 +68,11 @@ fn check_len(text: &str, max: usize) -> Result<(), ApiError> {
     }
     Ok(())
 }
+
+/// The largest summary stored for an event, in bytes of JSON (D-0175). Each
+/// attempt at a message reads it whole, whatever the receiver takes. A
+/// summary of a thousand recipients fits.
+const MAX_SUMMARY: usize = 2 << 20;
 
 /// How much of a secret a list shows.
 const PREFIX_LEN: usize = 4;
@@ -331,6 +336,7 @@ impl ConfigInput {
             enabled: false,
             users: UserFilter::default(),
             settings: serde_json::Value::Null,
+            generation: 0,
             created_at: at,
             updated_at: at,
         });
@@ -488,13 +494,13 @@ pub(crate) async fn enqueue(
     let mut receivers = Vec::new();
     for row in tx.connect_configs(account).await.map_err(store_error)? {
         if row.enabled && row.users.matches(sender) {
-            let to = ConnectTarget::Config(row.connect_id);
+            let to = (ConnectTarget::Config(row.connect_id), row.generation);
             receivers.push((to, from_json(&row.settings)?));
         }
     }
     let own = tx.get_event_notification(account, envelope_id).await;
     if let Some(settings) = own.map_err(store_error)? {
-        receivers.push((ConnectTarget::Envelope, from_json(&settings)?));
+        receivers.push(((ConnectTarget::Envelope, 0), from_json(&settings)?));
     }
     let mut wanted = Vec::new();
     for (to, mut settings) in receivers {
@@ -519,18 +525,29 @@ pub(crate) async fn enqueue(
             any(Settings::wants_documents).then_some(&*now.documents),
             any(|s| s.wants("custom_fields")).then_some(&*now.custom_fields),
         )?;
-        tx.insert_connect_snapshot(account, envelope_id, &to_json(&summary)?)
-            .await
-            .map_err(store_error)?
+        if json_fits(&summary, MAX_SUMMARY) {
+            tx.insert_connect_snapshot(account, envelope_id, &to_json(&summary)?)
+                .await
+                .map_err(store_error)?
+        } else {
+            // The messages say so: `data.summaryOmitted`.
+            tracing::warn!(
+                %account,
+                envelope = %envelope_id,
+                "the envelope is too large for its Connect messages; they go without a summary"
+            );
+            None
+        }
     } else {
         None
     };
-    for (to, settings, events) in wanted {
+    for ((receiver, generation), settings, events) in wanted {
         for &(event, recipient_id) in events {
             let delivery = NewDelivery {
                 account_id: account,
                 envelope_id,
-                target: to,
+                target: receiver,
+                generation,
                 event,
                 recipient_id,
                 occurred_at: target.now,
@@ -543,6 +560,24 @@ pub(crate) async fn enqueue(
         }
     }
     Ok(())
+}
+
+/// Whether `value` has at most `max` bytes as JSON. Writes none of it, and
+/// stops at the first byte too many.
+fn json_fits<T: Serialize>(value: &T, max: usize) -> bool {
+    struct Room(usize);
+    impl std::io::Write for Room {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let left = self.0.checked_sub(bytes.len());
+            self.0 = left.ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Room(max), value).is_ok()
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<serde_json::Value, ApiError> {
@@ -631,19 +666,11 @@ fn results(rows: &[ConnectConfigRow]) -> Result<Json<ConfigResults>, ApiError> {
     }))
 }
 
-/// An HMAC key as the operations answer it (D-0173). No `Debug`: `secret`
-/// may be the whole one.
+/// The published `OrganizationConnectHmacSecretsResponse`, taken over for an
+/// account's keys (D-0173). No `Debug`: it may hold a whole secret.
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SecretResponse {
-    key_id: String,
-    secret: String,
-    created_date_time: String,
-}
-
-#[derive(Serialize)]
-pub struct SecretList {
-    secrets: Vec<SecretResponse>,
+pub struct Secrets {
+    secrets: Vec<String>,
 }
 
 // ----------------------------------------------------------- operations
@@ -774,42 +801,25 @@ pub async fn delete_config(
     Ok(StatusCode::OK)
 }
 
-/// `ConnectHMAC_GetConnectSecret`: the keys, each with the start of its
-/// secret only.
+/// `ConnectHMAC_GetConnectSecret`: the start of each key's secret, oldest
+/// first. Its place in the list, from 1, is its `keyId`.
 pub async fn list_secrets(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
-) -> Result<Json<SecretList>, ApiError> {
+) -> Result<Json<Secrets>, ApiError> {
     admin_only(&caller)?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let keys = tx.hmac_keys(caller.account.id).await.map_err(store_error)?;
-    let secrets = keys
-        .into_iter()
-        .zip(1u32..)
-        .map(|(key, index)| {
-            Ok(SecretResponse {
-                key_id: index.to_string(),
-                secret: key.prefix,
-                created_date_time: date_time(key.created_at)?,
-            })
-        })
-        .collect::<Result<_, ApiError>>()?;
-    Ok(Json(SecretList { secrets }))
+    let secrets = keys.into_iter().map(|key| key.prefix).collect();
+    Ok(Json(Secrets { secrets }))
 }
 
-/// `ConnectHMAC_CreateConnectSecret`: a new key, whose secret is shown in
-/// this answer and never again.
+/// `ConnectHMAC_CreateConnectSecret`: a new key. The answer lists its secret
+/// only, and is the only one to show it whole.
 pub async fn create_secret(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
-) -> Result<
-    (
-        StatusCode,
-        [(HeaderName, &'static str); 1],
-        Json<SecretResponse>,
-    ),
-    ApiError,
-> {
+) -> Result<(StatusCode, [(HeaderName, &'static str); 1], Json<Secrets>), ApiError> {
     admin_only(&caller)?;
     let secret = STANDARD.encode(random::bytes::<32>());
     let id = Uuid::new_v4();
@@ -832,16 +842,10 @@ pub async fn create_secret(
     if !added.map_err(store_error)? {
         return Err(ApiError::InvalidRequestParameter);
     }
-    // The newest is the last.
-    let index = tx.hmac_keys(account).await.map_err(store_error)?.len();
-    let answer = SecretResponse {
-        key_id: index.to_string(),
-        secret,
-        created_date_time: date_time(row.created_at)?,
-    };
     tx.commit().await.map_err(store_error)?;
+    let secrets = vec![secret];
     let no_store = [(header::CACHE_CONTROL, "no-store")];
-    Ok((StatusCode::CREATED, no_store, Json(answer)))
+    Ok((StatusCode::CREATED, no_store, Json(Secrets { secrets })))
 }
 
 /// `ConnectHMAC_DeleteConnectSecret`: deletes the key at the one-based index

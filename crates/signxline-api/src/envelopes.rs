@@ -247,6 +247,7 @@ fn check_definition(
     if d.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
+    check_blurb(d.email_blurb.as_deref())?;
     let documents = intake::check_documents(d.documents.unwrap_or_default(), converter)?;
     let recipients = crate::recipients::check_new(d.recipients)?;
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
@@ -260,6 +261,17 @@ fn check_definition(
         custom_fields,
         transform_pdf_fields,
     })
+}
+
+/// The most characters of an `emailBlurb`, as the public reference has it.
+const MAX_BLURB: usize = 10_000;
+
+/// A longer blurb is `INVALID_REQUEST_PARAMETER`.
+fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
+    if blurb.is_some_and(|b| b.chars().nth(MAX_BLURB).is_some()) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    Ok(())
 }
 
 /// The time now: the OAuth state's clock, in UTC, in whole
@@ -968,6 +980,7 @@ fn check_update(query: &UpdateQuery, body: EnvelopeUpdate) -> Result<Update, Api
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
+    check_blurb(body.email_blurb.as_deref())?;
     let resend = match query.resend_envelope.as_deref() {
         None => false,
         Some(raw) if raw.eq_ignore_ascii_case("true") => true,

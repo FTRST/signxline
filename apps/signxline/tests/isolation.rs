@@ -1609,6 +1609,7 @@ async fn seed_connect(app: &App, account: AccountId) {
             requires_acknowledgement: true,
         })
         .unwrap(),
+        generation: 1,
         created_at: t0(),
         updated_at: t0(),
     };

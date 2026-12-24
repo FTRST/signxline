@@ -511,12 +511,11 @@ async fn secrets_are_shown_once_and_go_by_index() {
     let e = env().await;
     let token = e.token_a(&e.admin_a).await;
     let mut secrets = Vec::new();
-    for index in ["1", "2"] {
+    for _ in 0..2 {
         let (status, body) = secret(&e, &token, Method::POST, "").await;
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(body["keyId"], index);
-        assert!(body["createdDateTime"].is_string());
-        let text = body["secret"].as_str().unwrap().to_owned();
+        let text = body["secrets"][0].as_str().unwrap().to_owned();
+        assert_eq!(body, json!({"secrets": [text]}));
         assert_eq!(STANDARD.decode(&text).unwrap().len(), 32);
         secrets.push(text);
     }
@@ -526,12 +525,8 @@ async fn secrets_are_shown_once_and_go_by_index() {
 
     let (status, shown) = secret(&e, &token, Method::GET, "").await;
     assert_eq!(status, StatusCode::OK);
-    let entries = shown["secrets"].as_array().unwrap();
-    assert_eq!(entries.len(), 2);
-    for (n, entry) in entries.iter().enumerate() {
-        assert_eq!(entry["keyId"], (n + 1).to_string());
-        assert_eq!(entry["secret"], secrets[n][..4]);
-    }
+    let starts = [&secrets[0][..4], &secrets[1][..4]];
+    assert_eq!(shown, json!({"secrets": starts}));
 
     // What is stored opens to the secret's text.
     let mut tx = e.store.begin().await.unwrap();
@@ -551,9 +546,7 @@ async fn secrets_are_shown_once_and_go_by_index() {
     let gone = secret(&e, &token, Method::DELETE, "/1").await;
     assert_eq!(gone, (StatusCode::OK, Value::Null));
     let (_, shown) = secret(&e, &token, Method::GET, "").await;
-    assert_eq!(shown["secrets"].as_array().unwrap().len(), 1);
-    assert_eq!(shown["secrets"][0]["keyId"], "1");
-    assert_eq!(shown["secrets"][0]["secret"], secrets[1][..4]);
+    assert_eq!(shown, json!({"secrets": [&secrets[1][..4]]}));
 }
 
 // ------------------------------------------------------- eventNotification
@@ -778,6 +771,50 @@ async fn a_send_queues_its_events_in_order() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     let sent = drain(&e).await;
     assert_eq!(events_of(&sent, config), [("envelope-voided", None)]);
+}
+
+/// Every attempt at every message reads the summary, so it has a limit that
+/// no sender can get around with long texts.
+#[tokio::test]
+async fn a_huge_summary_is_not_stored() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let data = json!({"version": "restv2.1", "includeData": ["recipients"]});
+    configure(&e, json!({"eventData": data})).await;
+    let mut body = definition("sent", &[1, 2, 3, 4, 5]);
+    for (length, stored) in [(300_000, true), (500_000, false)] {
+        for signer in body["recipients"]["signers"].as_array_mut().unwrap() {
+            signer["emailNotification"] = json!({"emailBody": "x".repeat(length)});
+        }
+        e.create_envelope(&token, &body).await;
+        let sent = drain(&e).await;
+        assert_eq!(sent.len(), 6);
+        assert!(
+            sent.iter().all(|d| d.snapshot_id.is_some() == stored),
+            "{length}"
+        );
+    }
+}
+
+/// The limit of the public reference, in characters.
+#[tokio::test]
+async fn an_email_blurb_has_a_limit() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition("created", &[1]);
+    body["emailBlurb"] = json!("é".repeat(10_000));
+    let id = e.create_envelope(&token, &body).await;
+    let path = account_path(e.a.id, "/envelopes");
+    body["emailBlurb"] = json!("é".repeat(10_001));
+    let op = "Envelopes_PostEnvelopes";
+    let (status, _, answer) = e
+        .call(op, Method::POST, &path, Some(&token), Some(&body))
+        .await;
+    assert_refused(&(status, answer), BAD_PARAM, "create");
+    let long = json!({"emailBlurb": body["emailBlurb"]});
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let refused = e.on_envelope(op, id, "", &token, Some(&long)).await;
+    assert_refused(&refused, BAD_PARAM, "update");
 }
 
 /// The items of a request are made one after the other, and a later one can

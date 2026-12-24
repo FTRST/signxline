@@ -3171,6 +3171,7 @@ dependencies = [
  "signxline-oauth",
  "signxline-pdf",
  "signxline-store",
+ "sqlx",
  "tempfile",
  "thiserror",
  "time",

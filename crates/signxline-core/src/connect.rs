@@ -1,7 +1,7 @@
 //! Connect (webhook) events and which of them a transition causes (Plan 1.7
 //! spec §7.1, D-0170).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::UserId;
 use crate::envelope::{Action, EnvelopeState, RecipientState};
@@ -91,6 +91,21 @@ impl UserFilter {
             !listed
         } else {
             self.all || listed
+        }
+    }
+
+    /// Whether both match the same senders, whatever the order of the lists.
+    pub fn same(&self, other: &UserFilter) -> bool {
+        self.normal() == other.normal()
+    }
+
+    /// The listed users, and whether they are the ones left out.
+    fn normal(&self) -> (bool, BTreeSet<UserId>) {
+        let listed = || self.users.iter().copied().collect();
+        match (self.except, self.all) {
+            (true, _) => (true, listed()),
+            (false, true) => (true, BTreeSet::new()),
+            (false, false) => (false, listed()),
         }
     }
 }

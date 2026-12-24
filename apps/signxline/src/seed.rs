@@ -330,7 +330,8 @@ async fn seed_connect(
         let what = "the account is in neither the seed nor the database";
         return Err(connect_error(c, what));
     }
-    let stored = tx.connect_configs(c.account).await?;
+    // Locked: two seeds at once must not both add it.
+    let stored = tx.lock_connect_configs(c.account).await?;
     let mut same_name = stored.into_iter().filter(|s| s.name == row.name);
     let Some(old) = same_name.next() else {
         return match tx.insert_connect_config(&row, MAX_CONFIGS).await? {

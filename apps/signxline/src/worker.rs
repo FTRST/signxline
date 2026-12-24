@@ -16,7 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use signxline_api::ApiConfig;
 use signxline_api::jobs::{self, JobFailure};
-use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer};
+use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Lease};
 use signxline_core::JobId;
 use signxline_store::{CONNECT_DELIVER_KIND, Job, NewJob, Store, StoreError};
 use time::{OffsetDateTime, Time, UtcOffset};
@@ -242,9 +242,13 @@ struct DeliverHandler(Deliverer);
 #[async_trait]
 impl JobHandler for DeliverHandler {
     async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        let lease = Lease {
+            job: job.id,
+            token: job.lease.as_deref().unwrap_or_default(),
+        };
         let ended = self
             .0
-            .deliver(&*app.store, &app.blobs, &app.keys, &job.payload)
+            .deliver(&*app.store, &app.blobs, &app.keys, &job.payload, lease)
             .await;
         let result = match &ended {
             Ok(Some(status)) => status.as_str(),
@@ -253,6 +257,9 @@ impl JobHandler for DeliverHandler {
             Err(DeliverError::BadPayload) => {
                 let error = "the delivery job's payload is not valid";
                 return Err(JobError::Permanent(error.to_owned()));
+            }
+            Err(DeliverError::LeaseLost) => {
+                return Err(JobError::Retry("the lease ran out".to_owned()));
             }
         };
         metrics::counter!("signxline_connect_deliveries_total", "result" => result).increment(1);

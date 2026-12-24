@@ -23,6 +23,7 @@ use signxline::worker::{
 use signxline::{ServeRole, telemetry};
 use signxline_api::ApiConfig;
 use signxline_connect::sign::signature;
+use signxline_core::UserId;
 use signxline_store::{CONNECT_DELIVER_KIND, DeliveryStatus, Job};
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
@@ -76,7 +77,8 @@ impl Env {
         self.workers.unwrap().await.unwrap().unwrap();
     }
 
-    async fn configure(&self, url: &str) {
+    /// Its `connectId`.
+    async fn configure(&self, url: &str) -> Value {
         let body = json!({
             "configurationType": "custom",
             "name": "x",
@@ -87,7 +89,8 @@ impl Env {
             "events": ["envelope-sent", "recipient-sent", "envelope-voided"],
             "eventData": {"version": "restv2.1", "includeData": ["recipients"]},
         });
-        self.call(Method::POST, "/connect", body).await;
+        let made = self.call(Method::POST, "/connect", body).await;
+        made["connectId"].clone()
     }
 
     /// Creates and sends an envelope to one signer.
@@ -148,7 +151,7 @@ async fn both_kinds_of_receiver_get_signed_events() {
     let mut secrets = Vec::new();
     for _ in 0..2 {
         let key = e.call(Method::POST, "/connect/secret", json!({})).await;
-        secrets.push(key["secret"].as_str().unwrap().to_owned());
+        secrets.push(key["secrets"][0].as_str().unwrap().to_owned());
     }
     e.configure(&account.url("/hook")).await;
     e.work();
@@ -222,6 +225,56 @@ async fn a_failing_receiver_keeps_its_order_and_delays_no_other() {
     // The same event, not one made anew.
     let when = |g: &Got| parse(g)["generatedDateTime"].clone();
     assert_eq!(when(&got[0]), when(&got[1]));
+    e.finish().await;
+}
+
+/// What waits when a configuration gets other users, or is turned off and on
+/// again, was not meant for the receiver it has then. On both databases.
+#[tokio::test]
+async fn waiting_events_do_not_go_to_a_changed_configuration() {
+    let someone = UserId::new().to_string();
+    let changes = [
+        // Users who do not include the sender, then everyone again.
+        [
+            json!({"allUsers": "false", "userIds": [someone]}),
+            json!({"allUsers": "true"}),
+        ],
+        [
+            json!({"allowEnvelopePublish": "false"}),
+            json!({"allowEnvelopePublish": "true"}),
+        ],
+    ];
+    for steps in changes {
+        waiting_events_end(&steps, None).await;
+        if let Some(schema) = common::PgSchema::new().await {
+            waiting_events_end(&steps, Some(schema.url())).await;
+            schema.drop().await;
+        }
+    }
+}
+
+async fn waiting_events_end(steps: &[Value], url: Option<String>) {
+    let mut e = env_with(|config| {
+        if let Some(url) = url {
+            config.store.url = url;
+        }
+    })
+    .await;
+    let old = Receiver::start(StatusCode::OK).await;
+    let new = Receiver::start(StatusCode::OK).await;
+    let connect_id = e.configure(&old.url("/")).await;
+    let id = e.send(Value::Null).await;
+    for step in steps {
+        let mut step = step.clone();
+        step["connectId"] = connect_id.clone();
+        step["urlToPublishTo"] = json!(new.url("/"));
+        e.call(Method::PUT, "/connect", step).await;
+    }
+    // Of the same envelope, so behind the ones that waited.
+    e.void(&id).await;
+    e.work();
+    assert_eq!(events(&wait_for(&new, 1).await), ["envelope-voided"]);
+    assert_eq!(old.connections(), 0);
     e.finish().await;
 }
 

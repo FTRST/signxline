@@ -11,16 +11,19 @@ use axum::http::StatusCode;
 use receiver::Receiver;
 use serde_json::{Value, json};
 use signxline_connect::sign::signature;
-use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Settings};
+use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Lease, Settings};
 use signxline_core::connect::{ConnectEvent, UserFilter};
 use signxline_core::envelope::{
     Action, Effect, EnvelopeState, EnvelopeStatus, Folder, RecipientKind, RecipientState, apply,
 };
-use signxline_core::{AccountId, EnvelopeId, JobId, KeyRing, MasterKey, SecretPurpose, UserId};
+use signxline_core::{
+    AccountId, EnvelopeId, JobId, KeyRing, MasterKey, Secret, SecretPurpose, UserId,
+};
 use signxline_store::{
     Account, BlobConfig, Blobs, CONNECT_DELIVER_KIND, ConnectConfigRow, ConnectTarget, DeliveryRow,
     DeliveryStatus, DocumentRow, Driver, EnvelopeRow, HmacKeyRow, InstanceInfo, Job, Migration,
-    NewDelivery, SchemaState, Store, StoreError, Tx, User, UserStatus, Viewer, store_from_url,
+    NewDelivery, NewJob, SchemaState, Store, StoreError, Tx, User, UserStatus, Viewer,
+    store_from_url,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -116,7 +119,11 @@ impl Env {
             connect_id,
             name: "x".to_owned(),
             enabled: true,
-            users: UserFilter::default(),
+            users: UserFilter {
+                all: true,
+                ..UserFilter::default()
+            },
+            generation: 0,
             settings: serde_json::to_value(settings).unwrap(),
             created_at: at(),
             updated_at: at(),
@@ -216,7 +223,15 @@ impl Env {
                 .unwrap(),
             None => None,
         };
+        let generation = match target {
+            ConnectTarget::Config(id) => {
+                let config = tx.get_connect_config(account, id).await.unwrap();
+                config.unwrap().generation
+            }
+            ConnectTarget::Envelope => 0,
+        };
         let new = NewDelivery {
+            generation,
             account_id: account,
             envelope_id: envelope,
             target,
@@ -241,9 +256,29 @@ impl Env {
     async fn run(&self, id: Uuid) -> Result<Option<DeliveryStatus>, DeliverError> {
         let account = self.account.id.to_string();
         let payload = json!({ "accountId": account, "deliveryId": id.to_string() });
+        let job = self.job().await;
         self.deliverer
-            .deliver(&*self.store, &self.blobs, &self.keys, &payload)
+            .deliver(&*self.store, &self.blobs, &self.keys, &payload, held(&job))
             .await
+    }
+
+    /// A running job, to deliver under its lease.
+    async fn job(&self) -> Job {
+        let new = NewJob {
+            kind: "test".to_owned(),
+            max_attempts: 1,
+            ..NewJob::default()
+        };
+        let mut tx = self.store.begin().await.unwrap();
+        tx.enqueue_job(new).await.unwrap();
+        tx.commit().await.unwrap();
+        let minute = Duration::from_secs(60);
+        let mut jobs = self
+            .store
+            .claim_jobs("w", &["test"], 1, minute)
+            .await
+            .unwrap();
+        jobs.remove(0)
     }
 
     async fn get(&self, id: Uuid) -> DeliveryRow {
@@ -280,6 +315,13 @@ impl Env {
         let mut tx = self.store.begin().await.unwrap();
         assert!(tx.insert_hmac_key(&key, 2).await.unwrap());
         tx.commit().await.unwrap();
+    }
+}
+
+fn held(job: &Job) -> Lease<'_> {
+    Lease {
+        job: job.id,
+        token: job.lease.as_deref().unwrap(),
     }
 }
 
@@ -479,6 +521,160 @@ async fn events_of_a_receiver_that_is_gone_are_dropped() {
 }
 
 /// Each attempt uses the configuration as it is then.
+/// The new receiver may be somebody else's, so nothing meant for the old one
+/// goes there. What happens from then on does.
+#[tokio::test]
+async fn waiting_events_do_not_go_to_other_users_receiver() {
+    let e = env().await;
+    let old = Receiver::start(StatusCode::NOT_FOUND).await;
+    let new = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&old.url("/"))).await;
+    let id = e.one(target).await;
+    assert!(e.run(id).await.is_err());
+    let changed = serde_json::to_value(settings(&new.url("/"))).unwrap();
+    let other = UserId::new();
+    e.update(target, |row| {
+        row.settings = changed;
+        row.users = UserFilter {
+            all: false,
+            except: false,
+            users: vec![other],
+        };
+    })
+    .await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Dropped)));
+    let sender = e.sender;
+    e.update(target, |row| row.users.users.push(sender)).await;
+    assert_eq!(new.connections(), 0);
+    let later = e.one(target).await;
+    assert_eq!(e.run(later).await, Ok(Some(DeliveryStatus::Delivered)));
+}
+
+#[tokio::test]
+async fn turning_a_receiver_on_again_brings_nothing_back() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let id = e.one(target).await;
+    e.update(target, |row| row.enabled = false).await;
+    e.update(target, |row| row.enabled = true).await;
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Dropped)));
+    assert_eq!(r.connections(), 0);
+}
+
+/// The sender is looked at for each attempt, not only the generation.
+#[tokio::test]
+async fn an_attempt_checks_the_sender() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let id = e.one(target).await;
+    let url = format!("sqlite://{}", e.dir.path().join("db").display());
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let change = sqlx::query("UPDATE connect_config SET all_users = 0");
+    change.execute(&pool).await.unwrap();
+    assert_eq!(e.run(id).await, Ok(Some(DeliveryStatus::Dropped)));
+    assert_eq!(r.connections(), 0);
+}
+
+/// Another run has the job: this one neither sends nor writes.
+#[tokio::test]
+async fn a_lost_lease_ends_the_run() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let target = e.configure(&settings(&r.url("/"))).await;
+    let id = e.one(target).await;
+    let payload = json!({
+        "accountId": e.account.id.to_string(), "deliveryId": id.to_string(),
+    });
+    let job = e.job().await;
+    let token = held(&job).token;
+    e.store.complete_job(job.id, token).await.unwrap();
+    let run = e
+        .deliverer
+        .deliver(&*e.store, &e.blobs, &e.keys, &payload, held(&job));
+    assert_eq!(run.await, Err(DeliverError::LeaseLost));
+    assert_eq!(r.connections(), 0);
+    let d = e.get(id).await;
+    assert_eq!((d.status, d.attempts), (DeliveryStatus::Pending, 0));
+}
+
+/// Lost while the message was out, whatever the answer: the other run may be
+/// sending it again, and the next event must not overtake that.
+#[tokio::test]
+async fn a_lease_lost_during_an_attempt_records_nothing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for answer in ["200 OK", "500 Internal Server Error", "refused"] {
+        let e = env().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let once = Settings {
+            requires_acknowledgement: answer != "refused",
+            ..settings(&url)
+        };
+        let target = e.configure(&once).await;
+        let id = e.one(target).await;
+        let payload = json!({
+            "accountId": e.account.id.to_string(), "deliveryId": id.to_string(),
+        });
+        let job = e.job().await;
+        let run = e
+            .deliverer
+            .deliver(&*e.store, &e.blobs, &e.keys, &payload, held(&job));
+        let receiver = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+            let token = held(&job).token;
+            e.store.complete_job(job.id, token).await.unwrap();
+            let head = format!("HTTP/1.1 {answer}\r\ncontent-length: 0\r\n\r\n");
+            socket.write_all(head.as_bytes()).await.unwrap();
+        };
+        let (ended, ()) = tokio::join!(run, receiver);
+        assert_eq!(ended, Err(DeliverError::LeaseLost), "{answer}");
+        let d = e.get(id).await;
+        assert_eq!((d.status, d.attempts), (DeliveryStatus::Pending, 1));
+        assert_eq!((d.last_status, d.last_error), (None, None), "{answer}");
+    }
+}
+
+/// Documents come from storage, which can hang like a receiver.
+#[tokio::test]
+async fn slow_storage_ends_an_attempt() {
+    let e = env().await;
+    let r = Receiver::start(StatusCode::OK).await;
+    let with_documents = Settings {
+        include_documents: true,
+        ..settings(&r.url("/"))
+    };
+    let target = e.configure(&with_documents).await;
+    let envelope = e.envelope().await;
+    let event = (ConnectEvent::EnvelopeSent, None);
+    let id = e.append(envelope, target, event, Some(&json!({}))).await;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = BlobConfig::S3 {
+        bucket: "b".to_owned(),
+        endpoint: Some(format!("http://{}", silent.local_addr().unwrap())),
+        region: "r".to_owned(),
+        access_key_id: "a".to_owned(),
+        secret_access_key: Secret("s".to_owned()),
+        path_style: true,
+    };
+    let blobs = Blobs::new(&config, e.keys.clone()).unwrap();
+    let payload = json!({
+        "accountId": e.account.id.to_string(), "deliveryId": id.to_string(),
+    });
+    let job = e.job().await;
+    let start = std::time::Instant::now();
+    let run = e
+        .deliverer
+        .deliver(&*e.store, &blobs, &e.keys, &payload, held(&job));
+    let error = "reading the documents took too long".to_owned();
+    assert_eq!(run.await, Err(DeliverError::Retry(error)));
+    // The limit is 2 s here.
+    assert!(start.elapsed() < Duration::from_secs(15));
+    assert_eq!((e.get(id).await.attempts, r.connections()), (1, 0));
+}
+
 #[tokio::test]
 async fn a_changed_url_is_used_by_the_next_attempt() {
     let e = env().await;
@@ -596,9 +792,12 @@ async fn a_store_error_costs_no_attempt() {
         };
         let account = e.account.id.to_string();
         let payload = json!({ "accountId": account, "deliveryId": id.to_string() });
+        let job = e.job().await;
         for _ in 0..2 {
-            let deliverer = &e.deliverer;
-            let _ = deliverer.deliver(&store, &e.blobs, &e.keys, &payload).await;
+            let (deliverer, lease) = (&e.deliverer, held(&job));
+            let _ = deliverer
+                .deliver(&store, &e.blobs, &e.keys, &payload, lease)
+                .await;
         }
         let d = e.get(id).await;
         assert_eq!(
@@ -747,9 +946,10 @@ async fn a_job_that_names_nothing_ends() {
     let e = env().await;
     assert_eq!(e.run(Uuid::new_v4()).await, Ok(None));
     let bad = json!({"deliveryId": "x"});
+    let job = e.job().await;
     let done = e
         .deliverer
-        .deliver(&*e.store, &e.blobs, &e.keys, &bad)
+        .deliver(&*e.store, &e.blobs, &e.keys, &bad, held(&job))
         .await;
     assert_eq!(done, Err(DeliverError::BadPayload));
 }

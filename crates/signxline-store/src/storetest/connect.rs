@@ -5,8 +5,8 @@ use signxline_core::connect::{ConnectEvent, UserFilter};
 
 use super::*;
 use crate::{
-    CONNECT_DELIVER_KIND, ConnectConfigRow, ConnectTarget, DeliveryRow, DeliveryStatus, HmacKeyRow,
-    NewDelivery, SourceDocument,
+    CONNECT_DELIVER_KIND, ConnectConfigRow, ConnectTarget, DeliveryRow, DeliveryStatus, Driver,
+    HmacKeyRow, NewDelivery, SourceDocument,
 };
 
 /// `n` seconds from a fixed time (`secs` counts from now, so two calls can
@@ -27,6 +27,7 @@ fn config(account: AccountId, name: &str) -> ConnectConfigRow {
             users: vec![UserId::new(), UserId::new()],
         },
         settings: json!({ "url": "https://hooks.example/", "events": ["envelope-sent"] }),
+        generation: 1,
         created_at: at(0),
         updated_at: at(0),
     }
@@ -85,6 +86,7 @@ pub(super) async fn connect_config_roundtrip_and_scope(store: Arc<dyn Store>) {
             users: vec![],
         },
         settings: json!({ "url": "https://other.example/" }),
+        generation: 2,
         updated_at: at(60),
         ..stored
     };
@@ -254,6 +256,7 @@ pub(super) async fn notification_and_snapshot_scoped(store: Arc<dyn Store>) {
 struct Stream {
     store: Arc<dyn Store>,
     account: AccountId,
+    sender: UserId,
     envelope: EnvelopeId,
     target: ConnectTarget,
 }
@@ -266,6 +269,7 @@ impl Stream {
         Stream {
             store: store.clone(),
             account: t.account.id,
+            sender: e.sender_user_id,
             envelope: e.id,
             target,
         }
@@ -276,6 +280,7 @@ impl Stream {
             account_id: self.account,
             envelope_id: self.envelope,
             target: self.target,
+            generation: 1,
             event: ConnectEvent::RecipientSent,
             recipient_id: Some(3),
             occurred_at: at(0) + ms(250),
@@ -358,6 +363,8 @@ pub(super) async fn deliveries_go_out_one_by_one(store: Arc<dyn Store>) {
             account_id: s.account,
             envelope_id: s.envelope,
             target: ConnectTarget::Config(4),
+            sender: s.sender,
+            generation: 1,
             seq: 1,
             event: ConnectEvent::RecipientSent,
             recipient_id: Some(3),
@@ -786,4 +793,178 @@ pub(super) async fn concurrent_config_updates_keep_both(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     let other = tx.lock_connect_config(AccountId::new(), id).await;
     assert_eq!(other.unwrap(), None);
+}
+
+/// A waiting event goes to its configuration as that is by then, but not
+/// after it was turned off or got other users, even if it is on again.
+pub(super) async fn waiting_events_end_with_their_generation(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    type Change = fn(&mut ConnectConfigRow, UserId);
+    let cases: [(&str, &[Change], bool); 9] = [
+        ("nothing", &[|_, _| {}], true),
+        ("another name", &[|c, _| c.name = "y".to_owned()], true),
+        (
+            "another URL",
+            &[|c, _| c.settings = json!({"url": "https://b.example/"})],
+            true,
+        ),
+        ("off", &[|c, _| c.enabled = false], false),
+        (
+            "off, then on",
+            &[|c, _| c.enabled = false, |c, _| c.enabled = true],
+            false,
+        ),
+        (
+            "users in another order",
+            &[|c, _| c.users.users.reverse()],
+            true,
+        ),
+        (
+            "other users",
+            &[|c, _| c.users.users = vec![UserId::new()]],
+            false,
+        ),
+        (
+            "one user more",
+            &[|c, _| c.users.users.push(UserId::new())],
+            false,
+        ),
+        (
+            "other users, then the old ones",
+            &[
+                |c, _| c.users.users = vec![UserId::new()],
+                |c, sender| c.users.users = vec![sender],
+            ],
+            false,
+        ),
+    ];
+    for (name, changes, goes) in cases {
+        let s = Stream::new(&store, ConnectTarget::Config(1)).await;
+        let mut row = config(s.account, "x");
+        row.enabled = true;
+        row.users = UserFilter {
+            all: false,
+            except: false,
+            users: vec![s.sender, UserId::new()],
+        };
+        assert_eq!(put_config(&store, &row, 1).await, Some(1));
+        let id = s.append().await;
+        for change in changes {
+            let mut tx = store.begin().await.unwrap();
+            let mut row = tx.lock_connect_config(s.account, 1).await.unwrap().unwrap();
+            change(&mut row, s.sender);
+            // Whatever the caller says it is.
+            row.generation = 70;
+            assert!(tx.update_connect_config(&row).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+        let mut tx = store.begin().await.unwrap();
+        let now = tx.get_connect_config(s.account, 1).await.unwrap().unwrap();
+        let all = tx.connect_configs(s.account).await.unwrap();
+        drop(tx);
+        assert_eq!(s.get(id).await.may_go_to(&now), goes, "{name}");
+        assert_eq!(all, [now], "{name}");
+    }
+}
+
+/// A job that waits for its next try is due at once when its delivery may no
+/// longer go, or it would hold up the events after it.
+pub(super) async fn jobs_of_an_ended_generation_are_due(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let s = Stream::new(&store, ConnectTarget::Config(1)).await;
+    let row = ConnectConfigRow {
+        enabled: true,
+        ..config(s.account, "x")
+    };
+    put_config(&store, &row, 2).await.unwrap();
+    put_config(&store, &row, 2).await.unwrap();
+    let other = Stream {
+        target: ConnectTarget::Config(2),
+        ..s.clone()
+    };
+    let id = s.append().await;
+    other.append().await;
+    let minute = Duration::from_secs(60);
+    for (_, job) in claimed(&store, minute).await {
+        let (id, token) = (job.id, lease(job));
+        store.fail_job(id, &token, "down", false).await.unwrap();
+    }
+    let update = |change: fn(&mut ConnectConfigRow)| {
+        let (store, account) = (store.clone(), s.account);
+        async move {
+            let mut tx = store.begin().await.unwrap();
+            let mut row = tx.lock_connect_config(account, 1).await.unwrap().unwrap();
+            change(&mut row);
+            assert!(tx.update_connect_config(&row).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+    };
+    update(|c| c.name = "y".to_owned()).await;
+    assert!(claimed(&store, minute).await.is_empty());
+    update(|c| c.enabled = false).await;
+    let due: Vec<Uuid> = claimed(&store, minute)
+        .await
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(due, [id]);
+}
+
+/// The lease token decides, and nobody claims the job while it is held.
+pub(super) async fn a_transaction_holds_its_job(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let s = Stream::new(&store, ConnectTarget::Config(1)).await;
+    s.append().await;
+    let (_, first) = claimed(&store, SHORT).await.remove(0);
+    let holds = |id, token: String| {
+        let store = store.clone();
+        async move {
+            let mut tx = store.begin().await.unwrap();
+            tx.holds_job(id, &token).await.unwrap()
+        }
+    };
+    let old = lease(first.clone());
+    assert!(holds(first.id, old.clone()).await);
+    assert!(!holds(first.id, "another".to_owned()).await);
+    assert!(!holds(JobId::new(), old.clone()).await);
+    tokio::time::sleep(SHORT * 3).await;
+    let mut tx = store.begin().await.unwrap();
+    assert!(tx.holds_job(first.id, &old).await.unwrap());
+    let minute = Duration::from_secs(60);
+    if store.driver() == Driver::Postgres {
+        assert!(
+            claimed(&store, minute).await.is_empty(),
+            "claimed while held"
+        );
+    }
+    // On SQLite nobody else writes meanwhile.
+    tx.commit().await.unwrap();
+    assert_eq!(claimed(&store, minute).await.len(), 1);
+    assert!(!holds(first.id, old).await);
+}
+
+/// As two runs of `signxline seed` do: look for a name, then add it.
+pub(super) async fn a_name_is_looked_up_and_added_at_once(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let a = account("A");
+    put_account(&store, &a).await;
+    for n in 0..20 {
+        let name = format!("n{n}");
+        let seed = || {
+            let (store, row) = (store.clone(), config(a.id, &name));
+            tokio::spawn(async move {
+                let mut tx = store.begin().await.unwrap();
+                let there = tx.lock_connect_configs(row.account_id).await.unwrap();
+                if there.iter().all(|c| c.name != row.name) {
+                    tx.insert_connect_config(&row, 100).await.unwrap().unwrap();
+                }
+                tx.commit().await.unwrap();
+            })
+        };
+        let (one, two) = (seed(), seed());
+        one.await.unwrap();
+        two.await.unwrap();
+    }
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.connect_configs(a.id).await.unwrap().len(), 20);
 }

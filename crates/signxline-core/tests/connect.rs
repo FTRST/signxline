@@ -321,3 +321,22 @@ fn a_user_filter_matches_the_sender() {
         );
     }
 }
+
+#[test]
+fn a_user_filter_is_the_same_if_it_matches_the_same() {
+    let (a, b) = (UserId::new(), UserId::new());
+    let filter = |all, except, users: &[UserId]| UserFilter {
+        all,
+        except,
+        users: users.to_vec(),
+    };
+    let some = filter(false, false, &[a, b]);
+    assert!(some.same(&filter(false, false, &[b, a, b])));
+    assert!(!some.same(&filter(false, false, &[a])));
+    assert!(!some.same(&filter(false, true, &[a, b])));
+    let everyone = filter(true, false, &[]);
+    assert!(everyone.same(&filter(true, false, &[a])));
+    assert!(everyone.same(&filter(false, true, &[])));
+    assert!(!everyone.same(&filter(true, true, &[a])));
+    assert!(!everyone.same(&some));
+}

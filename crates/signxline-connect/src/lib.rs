@@ -10,6 +10,6 @@ pub mod sign;
 
 pub use client::{Attempt, Client};
 pub use config::ConnectConfig;
-pub use deliver::{DeliverError, Deliverer};
+pub use deliver::{DeliverError, Deliverer, Lease};
 pub use payload::Message;
 pub use settings::Settings;

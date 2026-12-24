@@ -16,6 +16,9 @@ CREATE UNIQUE INDEX document_source_blob ON document (source_blob_id);
 -- one receiver, which must not hold up the others.
 ALTER TABLE job ADD COLUMN lane TEXT;
 
+-- `generation` goes up when a configuration is turned off or its users
+-- change. A delivery keeps the one it was made under, and is dropped if that
+-- is over.
 CREATE TABLE connect_config (
     account_id TEXT NOT NULL REFERENCES account (id),
     connect_id INTEGER NOT NULL,
@@ -27,6 +30,7 @@ CREATE TABLE connect_config (
     settings TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
     PRIMARY KEY (account_id, connect_id)
 );
 
@@ -67,6 +71,7 @@ CREATE TABLE connect_delivery (
     account_id TEXT NOT NULL REFERENCES account (id),
     envelope_id TEXT NOT NULL REFERENCES envelope (id) ON DELETE CASCADE,
     target TEXT NOT NULL,
+    generation INTEGER NOT NULL,
     seq INTEGER NOT NULL,
     event TEXT NOT NULL,
     recipient_id INTEGER,
