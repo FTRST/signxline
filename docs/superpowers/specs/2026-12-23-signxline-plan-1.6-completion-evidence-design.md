@@ -1,6 +1,6 @@
 # signxline — Plan 1.6 Design: Completion and Evidence
 
-- **Status:** Draft, for the maintainer's review
+- **Status:** Approved by the maintainer on 2026-12-23, with the answers in §13
 - **Date:** 2026-12-23
 - **Item:** [Plan 1.6](../../paths/plan-1.6-completion-evidence.md), issue
   [#8](https://github.com/occupysaas/signxline/issues/8)
@@ -490,10 +490,9 @@ when it is moved to the recycle bin; its evidence doesn't.
 - `krilla` (MIT or Apache-2.0); `cms`, `x509-cert`, `p256`, `p384` (Apache-2.0
   or MIT; `cms` is a release candidate and is pinned exactly); an RFC 3161
   crate or about 100 lines of our own; `zip` (MIT); a time-zone crate.
-- **Fonts under OFL-1.1.** This licence is **not** on `CLEAN_ROOM.md`'s
-  approved list. Plan 1.5's script fonts need it too.
-- **EU DSS is LGPL-2.1.** It runs only in a CI container and is never shipped,
-  but the list allows LGPL only for system libraries.
+- **Fonts under OFL-1.1**, which Plan 1.5's script fonts need too, and **EU
+  DSS** (LGPL-2.1), which runs only in a CI container and is never shipped.
+  Both were added to `CLEAN_ROOM.md` (§13).
 
 ## 12. Decisions to log
 
@@ -511,23 +510,25 @@ when it is moved to the recycle bin; its evidence doesn't.
 
 The same pull request updates SP1 design §10, the matrix and the README.
 
-## 13. Questions for the maintainer
+## 13. The maintainer's answers
 
-1. **Fonts under OFL-1.1:** may they be bundled? *Proposed: yes, added to
+All were answered with yes on 2026-12-23.
+
+1. **Fonts under OFL-1.1:** may they be bundled? *Yes, added to
    `CLEAN_ROOM.md`.*
 2. **EU DSS (LGPL-2.1):** may it run in CI, in a container that is never
-   shipped? *Proposed: yes.* Without it, §1.1(2) can't be met.
-3. **`combined` without the certificate by default.** *Proposed: yes, as the
+   shipped? *Yes.* Without it, §1.1(2) can't be met.
+3. **`combined` without the certificate by default.** *Yes, as the
    public reference page says (read 2026-12-23).*
-4. **`archive` without the JSON summary.** *Proposed: yes, same page.*
+4. **`archive` without the JSON summary.** *Yes, same page.*
 5. **Refusals at the send:** documents that are already digitally signed, that
-   have form fields or annotations that can't be drawn, or whose layers depend on more than
-   the default view. *Proposed: yes; better than changing what people sign.*
-6. **No PDF/A claim for documents**, only a record in CI. *Proposed: yes.*
+   have form fields or annotations that can't be drawn, or whose layers depend
+   on more than the default view. *Yes; better than changing what people sign.*
+6. **No PDF/A claim for documents**, only a record in CI. *Yes.*
 7. **Completion mail:** also to the sender, but not to embedded recipients,
-   where SP1 design §10 says "every recipient". *Proposed: yes.*
+   where SP1 design §10 says "every recipient". *Yes.*
 8. **The revocation list** needs an address that stays reachable for years.
-   *Proposed: yes by default, with `seal.public_url` empty for private servers.*
+   *Yes by default, with `seal.public_url` empty for private servers.*
 
 ## 14. What other plans must provide
 
