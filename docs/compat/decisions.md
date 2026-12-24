@@ -322,6 +322,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   maintainer was asked on #3 (2026-12-16); while that waits, the
   contributor's ruling of 2026-12-16 lets Plan 1.2 go ahead without the
   alias (Decision). The pull request says so and that #3 is open.
+  **The maintainer decided on 2026-12-23 to accept the alias. Plan 1.8 builds
+  it and rewrites this entry.**
 - **Context:** The C# SDK labels its RS256 JWT with the header
   `alg` `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (the
   System.IdentityModel URI). The signature verified as RSASSA-PKCS1-v1_5 with
@@ -352,6 +354,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   waits, the contributor's ruling of 2026-12-16 builds it as the brief
   decides: the consent must cover `impersonation`, which keeps what the
   documentation protects. The pull request says so and that #3 is open.
+  **The maintainer confirmed the scope rule on 2026-12-23.**
   The lifetimes and the consent rule: decided (Plan 1.2).
 - **Context:** The Java example's eSignature API type requests the scope
   `"signature"` only (`src/main/java/com/docusign/core/model/ApiType.java:8`,
