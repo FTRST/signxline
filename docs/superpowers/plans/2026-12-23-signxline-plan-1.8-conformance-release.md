@@ -17,17 +17,17 @@ unittest, JUnit console, `dotnet test`; pyHanko and EU DSS from Plan 1.6.
 ("spec"). Where the two differ, the spec wins and this plan is corrected.
 
 **Written against** `main` at `2f6c2f4`, before Plans 1.4b, 1.5, 1.6 and 1.7
-merged.
+merged. Reviewed by codex3 on 2026-12-23; its findings are worked in.
 
 ## Start conditions
 
 | Tasks | Need |
 |---|---|
-| 1 to 9 (with stand-in envelopes), 13 without the signing app | nothing |
+| 1 to 10, with stand-in envelopes and an image without the signing app | nothing |
 | scenario 9, tabs | #6 (1.4b) |
 | scenarios 2, 3, 10 | #9 (1.7) |
-| 10 | #7 (1.5) |
-| 11, scenario 8 | #8 (1.6) |
+| 11 | #7 (1.5) |
+| 12, scenario 8 | #8 (1.6) |
 | 14 to 16 | all of them |
 
 After each of the four merges: merge `main` into the branch, and correct this
@@ -58,12 +58,12 @@ plan where the code differs.
 1. **A field name that differs only by case from a refused one**
    (`"TemplateId"`): refused like the known spelling, not ignored. (Task 2)
 2. **A contributor without the images or on a slow network:** `make conformance`
-   says what is missing, and doesn't hang. (Task 4)
+   says what is missing, and doesn't hang. (Task 5)
 3. **A run stopped with Ctrl-C:** containers, networks and keys are removed, and
-   the next run works. (Task 4)
-4. **Two runs on one machine:** they don't share names, mail or ports. (Task 4)
+   the next run works. (Task 5)
+4. **Two runs on one machine:** they don't share names, mail or ports. (Task 5)
 5. **First start of the image without a master key or with an unwritable
-   `/data`:** one clear sentence, no restart loop without a reason. (Task 13)
+   `/data`:** one clear sentence, no restart loop without a reason. (Task 4)
 
 ## Files
 
@@ -104,7 +104,7 @@ plan where the code differs.
 ```rust
 /// The body with every known field name in the contract's spelling.
 /// Two names of one object that are equal in any case are an error.
-pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>, ApiError>;
+pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, ApiError>;
 ```
 `parse_json` calls it once. As all probes of `fields.rs` go through
 `parse_json`, check and use see the same names.
@@ -116,24 +116,31 @@ pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>, ApiError>;
 | `node_access_code_body` | the JSON that the pinned Node example sends, as a fixture, creates a sent envelope with its signer, access code and document |
 | `refused_fields_in_any_case` | every entry of `REFUSED_FIELDS`, `REFUSED_ON_UPDATE` and the `ASKED_*` lists, in capitals: the same answer as in the usual spelling |
 | `doubles` | `{"status":"sent","Status":"created"}` and an exact double: `INVALID_REQUEST_BODY`, at any depth, also with an escaped letter (`"\u0053tatus"`) |
-| `values_are_untouched` | values, unknown names, and names inside free-form maps are byte-equal |
-| `status_in_any_case` | `Sent`, `CREATED` on create and update; `sent ` with a space is refused |
+| `values_are_untouched` | values, unknown names, and a key `Status` inside a free-form map are byte-equal |
+| `status_in_any_case` | `Sent`, `CREATED` on create; `Sent`, `Voided` on update; `CREATED` on an update of a sent envelope is refused like `created`; `sent ` with a space is refused |
 | `error_paths` | the path names the contract's spelling |
 | `limits_hold` | depth and size limits as before; a 25 MB body takes under 1.5 times the time of before |
 
 - [ ] **Step 2:** `cargo test -p signxline-api --test names` — FAIL.
 - [ ] **Step 3:** Implement as a `serde` visitor that writes while it reads, so a
-  double is seen before a map exists. The known names come from the contract
-  through `signxline-apitool`, as a generated sorted list. If two known names
-  differ only by case, the exact spelling wins and the generator says so.
-- [ ] **Step 4:** PASS; the fuzz target of the parser also runs `canonical`.
+  double is seen before a map exists. `signxline-apitool` generates a table per
+  contract type: its field names, and the type of each. The visitor walks this
+  table from the body's type, so a name is only matched where the contract has
+  it. Below a field that the contract gives no type or a free-form map, every key
+  is copied as it is. `parse_json` gets the body's type name through a trait on
+  the request types and probes; both of one operation name the same type.
+  `status` is made lower-case once, and both the action and `expects_draft` in
+  `check_update` use that.
+- [ ] **Step 4:** PASS. Add a fuzz workspace `crates/signxline-api/fuzz` with the
+  target `json` (through `parse_json`), to `make fuzz` and `fuzz.yml`: no panic,
+  and `canonical` twice gives the same as once. Run it for 60 s.
 - [ ] **Step 5:** Commit: `feat(api): match field names in any case`.
 
 ### Task 3: C# token, unclosed quote, folder names
 
 **Files:** Modify: `jwt_grant.rs` (`header_kid`'s check of `alg`), `intake.rs`
 (`part_document_id`), `folders.rs` (`folder_response`), their tests, and
-`spikes/sdk-smoke/{README.md,csharp/Program.cs}`.
+`spikes/sdk-smoke/{README.md,run.sh,csharp/Program.cs}`.
 
 - [ ] **Step 1: Failing tests**
   - `alg`: exactly `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` is taken
@@ -149,10 +156,31 @@ pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>, ApiError>;
     unchanged; a move by ID works, one by name is still refused
 - [ ] **Step 2:** FAIL (and `folders_are_their_names` changes with it).
 - [ ] **Step 3:** Implement. **Step 4:** `make test` PASS. In the smoke kit a
-  successful C# grant is now `PASS`; run `spikes/sdk-smoke/run.sh csharp`.
+  successful C# grant is now `SMOKE csharp PASS`, `runner_ok` in `run.sh` requires
+  that beside `csharp-envelopes PASS`, and a refusal fails; run `spikes/sdk-smoke/run.sh csharp`.
 - [ ] **Step 5:** Commit: `feat: accept what the C# examples send; folder names`.
 
-### Task 4: The harness: sources, network, clean-up
+### Task 4: The image
+
+**Files:** Create: `Dockerfile`, `.dockerignore`, `examples/compose.yaml`,
+`examples/compose.config.yaml`, `scripts/test-image.sh`. Modify: `README.md`.
+
+- [ ] **Step 1: Failing test** `scripts/test-image.sh`: runs with
+  `--read-only --cap-drop ALL --security-opt no-new-privileges` as a non-root
+  user; `/readyz` turns the health check green; no key, password or account
+  inside; missing master key and an unwritable `/data` give one sentence and exit
+  not 0; a hostile PDF hits the worker's limits, and the next request works; the
+  extra fonts are found; Gotenberg in the example can't reach the outside; the
+  README's commands, run as written, start PostgreSQL, Gotenberg and the server
+  with secrets from files only (none in the environment or in `docker inspect`),
+  and an envelope created there is a row in that PostgreSQL.
+- [ ] **Step 2:** FAIL. **Step 3:** Write it: stages signing app, server, Debian
+  slim; base images by digest; both platforms; user 10001; volume `/data`.
+- [ ] **Step 4:** PASS on `amd64`, and a build for `arm64`. The signing app and the
+  fonts come in with Plans 1.5 and 1.6 (Task 12, Step 3). The harness uses only
+  this image. **Step 5:** Commit: `feat: Docker image`.
+
+### Task 5: The harness: sources, network, clean-up
 
 **Files:** Create: `tests/conformance/{pins.toml,compose.yaml,run.mjs}`,
 `lib/{source,network}.mjs`, `lib/*.test.mjs`. Modify: `Makefile`.
@@ -163,30 +191,44 @@ pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>, ApiError>;
   included
 - `checkNetworks(project) → {ok, open: [container]}` from `docker inspect`
 - `probe(project)`: the reachability check of spec §3.1
+- the source check runs before anything is compiled, and the build uses only the
+  checked tree; the runner starts only with that check's result
 - each run has a random project name; keys and certificates in a temporary folder
   with mode 0700
 
 - [ ] **Step 1: Failing tests** (`node --test`): a changed, an added, an ignored
   and a removed file are found; an allowed one isn't; a container on a second
   network is found, and one with `network_mode: host`; the probe fails if the
-  outside server can't be reached by the harness itself; missing images: exit 2
+  outside server can't be reached by the harness itself; a changed Java or C#
+  source file stops the run before the compiler starts; missing images: exit 2
   within 10 s, with the command to run; SIGINT leaves no container, network,
   volume or key; two runs at once don't meet.
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. Source is mounted read-only; build
   output has its own volume. No port is published on the host.
 - [ ] **Step 4:** PASS. **Step 5:** Commit: `test(conformance): harness`.
 
-### Task 5: Results and the matrix
+### Task 6: Results and the matrix
 
 **Files:** Create: `lib/results.mjs`, `lib/results.test.mjs`. Modify:
 `docs/compat/matrix.md` (a marked block), `Makefile` (`conformance-matrix`).
 
-**Interfaces — Produces:** report
-`{"pins":{…},"image":"sha256:…","mode":"dev|prod","standIn":false,"cells":[{"scenario":1,"language":"node","part":"suite|driver","level":"B-T|B-B|null","result":"pass|fail|not_run","reason","seconds","tests":[…]}]}`;
-`toMatrix(report)`, `check(report, {required})`, `redact(text)`.
+**Interfaces — Produces:** a report with **one cell per scenario and language**,
+52 in a full run, each with the runs it needs:
 
-- [ ] **Step 1: Failing tests:** a missing, double or `not_run` cell fails
-  `check` for a release; a cell whose source scenario failed is `not_run`;
+```json
+{"pins": {}, "sources": [{"language": "node", "commit": "…", "added": ["config/…"]}],
+ "image": "sha256:…", "mode": "dev", "kind": "full|partial|weekly|stand_in",
+ "cells": [{"scenario": 1, "language": "node", "result": "pass|fail|not_run", "reason": "",
+   "runs": [{"part": "suite|driver", "level": "B-T|B-B|null", "result": "pass",
+             "seconds": 3, "tests": ["…"], "log": "logs/1-node-driver-bt.txt"}]}]}
+```
+`required(scenario) → [{part, level}]` says which runs a cell needs, from spec
+§4; `toMatrix(report)`; `check(report, {release|languages})`; `redact(text)`.
+
+- [ ] **Step 1: Failing tests:** a cell passes only if every required run is there
+  once and passed: without its suite, or with B-T alone, it fails; a release needs
+  exactly the 52 cells; a Node-only report finds a wrong Node cell in the matrix
+  and ignores the other languages; each run has a log, and it is redacted; a cell whose source scenario failed is `not_run`;
   `toMatrix` refuses a partial, weekly or stand-in report; the same report gives
   the same bytes; a suite result without exactly the pinned tests is `fail`, a
   skipped one too; `redact` removes signing and download links, bearer tokens,
@@ -194,7 +236,7 @@ pub(crate) fn canonical(bytes: &[u8]) -> Result<Vec<u8>, ApiError>;
 - [ ] **Step 2:** FAIL. **Step 3:** Implement. **Step 4:** PASS.
 - [ ] **Step 5:** Commit: `test(conformance): results and matrix`.
 
-### Task 6: Node
+### Task 7: Node
 
 **Files:** Create: `node/{Dockerfile,suite.sh,driver.js}`, `lib/api.mjs`
 (plain HTTP reads). Modify: `pins.toml`, `run.mjs`.
@@ -224,7 +266,7 @@ Pinned tests:
   test there. A larger gap goes to the maintainer (spec §5).
 - [ ] **Step 5:** Commit: `test(conformance): Node`.
 
-### Task 7: Python
+### Task 8: Python
 
 **Files:** Create: `python/{Dockerfile,suite.sh,driver.py}`.
 
@@ -238,7 +280,7 @@ Pinned, in `app/tests/esign_tests.py`: 1 `test_embedded_signing_worker`,
 - [ ] **Step 3:** The same six pass. **Step 4:** Commit:
   `test(conformance): Python`.
 
-### Task 8: Java
+### Task 9: Java
 
 **Files:** Create: `java/{Dockerfile,suite.sh}`, `java/driver/Driver.java`.
 
@@ -259,7 +301,7 @@ Pinned, in `tests.eSignature`:
   `impersonation` is accepted (D-0008). **Step 4:** Commit:
   `test(conformance): Java`.
 
-### Task 9: C#
+### Task 10: C#
 
 **Files:** Create: `csharp/{Dockerfile,suite.sh}`, `csharp/Driver/`.
 
@@ -274,7 +316,7 @@ Pinned, in `launcher-csharp.Tests/eSignatureUnitTests`:
   do (D-0007).
 - [ ] **Step 3:** The six pass. **Step 4:** Commit: `test(conformance): C#`.
 
-### Task 10: Signing (after #7)
+### Task 11: Signing (after #7)
 
 **Files:** Create: `signer/{Dockerfile,sign.mjs}`, `lib/mail.mjs`,
 `lib/mail.test.mjs`.
@@ -290,10 +332,11 @@ Pinned, in `launcher-csharp.Tests/eSignatureUnitTests`:
   is reached with the documented event. Scenario 2: the mail's link. Scenario 11:
   a wrong code is refused, then the right one. Scenario 10: the salary is seen.
 - [ ] **Step 3:** Afterwards the API shows that recipient of that envelope as
-  finished. Scenarios 1, 2, 9, 10 and 11 sign in all four languages.
+  finished. Scenarios 1, 2, 10 and 11 sign in all four languages. Scenario 9 then
+  reads the values of scenario 10's signed envelope and signs nothing.
 - [ ] **Step 4:** Commit: `test(conformance): sign in a browser`.
 
-### Task 11: Sealed files (after #8)
+### Task 12: Sealed files (after #8)
 
 **Files:** Modify: `run.mjs`, `compose.yaml` (second server without a timestamp
 authority, test authority); reuse `tests/validators`.
@@ -302,13 +345,15 @@ authority, test authority); reuse `tests/validators`.
   files are checked as in spec §4.
 - [ ] **Step 2:** `validate.sh` for 1, 2, 10 and 11, both levels, each language:
   32 passes, each by both validators. veraPDF's verdict goes into the report.
-- [ ] **Step 3:** The production run: Node, scenarios 1 to 8, `https` return
+- [ ] **Step 3:** The image now has the signing app and Plan 1.6's fonts:
+  `scripts/test-image.sh` also signs an envelope and draws "李".
+- [ ] **Step 4:** The production run: Node, scenarios 1 to 8, `https` return
   address, `server.mode: prod`.
-- [ ] **Step 4:** Stand-in envelopes are gone from `run.mjs`. A full run gives 52
+- [ ] **Step 5:** Stand-in envelopes are gone from `run.mjs`. A full run gives 52
   passes; `make conformance-matrix` writes the table.
-- [ ] **Step 5:** Commit: `test(conformance): sealed files and matrix`.
+- [ ] **Step 6:** Commit: `test(conformance): sealed files and matrix`.
 
-### Task 12: The harness can fail
+### Task 13: The harness can fail
 
 **Files:** Create: `tests/conformance/selftest.mjs`; Modify: `Makefile`
 (`conformance-selftest`).
@@ -321,23 +366,6 @@ authority, test authority); reuse `tests/validators`.
 - [ ] **Step 2:** Run it; every case is red for its own reason. **Step 3:**
   Commit: `test(conformance): prove that the harness can fail`.
 
-### Task 13: The image
-
-**Files:** Create: `Dockerfile`, `.dockerignore`, `examples/compose.yaml`,
-`examples/compose.config.yaml`, `scripts/test-image.sh`. Modify: `README.md`.
-
-- [ ] **Step 1: Failing test** `scripts/test-image.sh`: runs with
-  `--read-only --cap-drop ALL --security-opt no-new-privileges` as a non-root
-  user; `/readyz` turns the health check green; no key, password or account
-  inside; missing master key and an unwritable `/data` give one sentence and exit
-  not 0; a hostile PDF hits the worker's limits, and the next request works; the
-  extra fonts are found; Gotenberg in the example can't reach the outside; the
-  README's commands, run as written, give a working server.
-- [ ] **Step 2:** FAIL. **Step 3:** Write it: stages signing app, server, Debian
-  slim; base images by digest; both platforms; user 10001; volume `/data`.
-- [ ] **Step 4:** PASS on `amd64`; the short signing on `arm64`. The harness uses
-  this image from now on. **Step 5:** Commit: `feat: Docker image`.
-
 ### Task 14: CI
 
 **Files:** Create: `.github/workflows/{conformance,conformance-weekly}.yml`.
@@ -345,7 +373,7 @@ authority, test authority); reuse `tests/validators`.
 - [ ] **Step 1:** `conformance.yml`: pull requests that touch `crates/`, `apps/`,
   `tests/conformance/` or `Dockerfile`: Node and the self-test. Push to `main`:
   four languages side by side, the production run, then one job that joins the
-  reports and compares the matrix. `permissions: contents: read`, no secrets,
+  reports and compares the matrix. A pull request compares its Node cells. `permissions: contents: read`, no secrets,
   actions by commit, `persist-credentials: false`, image caches keyed by the pins.
 - [ ] **Step 2:** `conformance-weekly.yml`: newest commits and SDKs, read-only.
   A second job with `issues: write` checks out nothing, takes the list of cells
@@ -361,13 +389,16 @@ authority, test authority); reuse `tests/validators`.
 
 - [ ] **Step 1:** On a tag `server-v*`: check that it is on `main` and equals the
   version in `Cargo.toml`; build both images; run the full harness on that
-  `amd64` digest; collect archives, checksums, SBOM and licence texts, those of
+  `amd64` digest, and a short signing on an `arm64` runner with that digest; collect archives, checksums, SBOM and licence texts, those of
   the Debian packages included.
 - [ ] **Step 2:** The draft release (`contents: write`) and the registry push
   (`packages: write`) are separate jobs, both only if the repository variable
-  `SERVER_PUBLISH` is `true`. Each compares the digests with those tested.
-- [ ] **Step 3:** Prove it with `workflow_dispatch` on the branch, publishing off:
-  everything is built and kept as files of the run, nothing is published; a wrong
+  `SERVER_PUBLISH` is `true`. Both need both tests, and compare the digests with
+  those tested.
+- [ ] **Step 3:** `workflow_dispatch` is a rehearsal: it skips the tag check, builds
+  and tests everything, and keeps it as files of the run. The publishing jobs also
+  require a tag event, so a rehearsal can't publish even with the variable set.
+  The tag check is `scripts/check-release-tag.sh`, with tests of its own: a wrong
   version and a commit not on `main` are refused.
 - [ ] **Step 4:** `docs/server-release.md`: spec §7.3, the Adobe Reader check and
   how to switch publishing on. Commit: `ci: server release`.
@@ -377,7 +408,7 @@ authority, test authority); reuse `tests/validators`.
 **Files:** Modify: `docs/compat/{decisions,matrix}.md`, `README.md`,
 `docs/paths/README.md`.
 
-- [ ] **Step 1:** Give every entry in `decisions.md` its basis (spec §9). List
+- [ ] **Step 1:** Write D-0184 and D-0185 (spec §11). Give every entry in `decisions.md` its basis (spec §9). List
   those still "Proposed" for the maintainer, and wait for the answers.
 - [ ] **Step 2:** Compare matrix and code: every refused or ignored field and
   every difference a caller can notice is in it.
