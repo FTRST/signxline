@@ -157,7 +157,8 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
 - [ ] **Step 2:** FAIL (and `folders_are_their_names` changes with it).
 - [ ] **Step 3:** Implement. **Step 4:** `make test` PASS. In the smoke kit a
   successful C# grant is now `SMOKE csharp PASS`, `runner_ok` in `run.sh` requires
-  that beside `csharp-envelopes PASS`, and a refusal fails; run `spikes/sdk-smoke/run.sh csharp`.
+  that beside `csharp-envelopes PASS`, a refusal fails, and the script's messages
+  about an expected refusal (lines 234 and 246) change too; run `spikes/sdk-smoke/run.sh csharp`.
 - [ ] **Step 5:** Commit: `feat: accept what the C# examples send; folder names`.
 
 ### Task 4: The image
@@ -170,14 +171,14 @@ pub(crate) fn canonical(bytes: &[u8], body: ContractType) -> Result<Vec<u8>, Api
   user; `/readyz` turns the health check green; no key, password or account
   inside; missing master key and an unwritable `/data` give one sentence and exit
   not 0; a hostile PDF hits the worker's limits, and the next request works; the
-  extra fonts are found; Gotenberg in the example can't reach the outside; the
+  Gotenberg in the example can't reach the outside; the
   README's commands, run as written, start PostgreSQL, Gotenberg and the server
   with secrets from files only (none in the environment or in `docker inspect`),
   and an envelope created there is a row in that PostgreSQL.
 - [ ] **Step 2:** FAIL. **Step 3:** Write it: stages signing app, server, Debian
   slim; base images by digest; both platforms; user 10001; volume `/data`.
-- [ ] **Step 4:** PASS on `amd64`, and a build for `arm64`. The signing app and the
-  fonts come in with Plans 1.5 and 1.6 (Task 12, Step 3). The harness uses only
+- [ ] **Step 4:** PASS on `amd64`, and a build for `arm64`. The signing app comes
+  in with Task 11, the fonts of Plan 1.6 with Task 12. The harness uses only
   this image. **Step 5:** Commit: `feat: Docker image`.
 
 ### Task 5: The harness: sources, network, clean-up
@@ -324,7 +325,9 @@ Pinned, in `launcher-csharp.Tests/eSignatureUnitTests`:
 **Interfaces — Produces:** `sign({url, accessCode?, wrongCode?, values?, expect})`
 → `{finished, seen}`; `waitForInvitation(folder, since, to)` → link.
 
-- [ ] **Step 1: Failing tests** for the mail part: a half-written file is waited
+- [ ] **Step 1:** Add the signing app's stage to the `Dockerfile`;
+  `scripts/test-image.sh` then also opens the signing page. **Failing tests** for
+  the mail part: a half-written file is waited
   for; an older mail, one for another recipient and a completion mail don't
   count; two matches are an error.
 - [ ] **Step 2:** The browser: 390×844, fresh profile, stable selectors of the
@@ -345,8 +348,8 @@ authority, test authority); reuse `tests/validators`.
   files are checked as in spec §4.
 - [ ] **Step 2:** `validate.sh` for 1, 2, 10 and 11, both levels, each language:
   32 passes, each by both validators. veraPDF's verdict goes into the report.
-- [ ] **Step 3:** The image now has the signing app and Plan 1.6's fonts:
-  `scripts/test-image.sh` also signs an envelope and draws "李".
+- [ ] **Step 3:** Add the Noto fonts of Plan 1.6 to the image, with their notices.
+  `scripts/test-image.sh` also completes an envelope with "李" in a value.
 - [ ] **Step 4:** The production run: Node, scenarios 1 to 8, `https` return
   address, `server.mode: prod`.
 - [ ] **Step 5:** Stand-in envelopes are gone from `run.mjs`. A full run gives 52
@@ -389,7 +392,8 @@ authority, test authority); reuse `tests/validators`.
 
 - [ ] **Step 1:** On a tag `server-v*`: check that it is on `main` and equals the
   version in `Cargo.toml`; build both images; run the full harness on that
-  `amd64` digest, and a short signing on an `arm64` runner with that digest; collect archives, checksums, SBOM and licence texts, those of
+  `amd64` digest, and a short signing on an `arm64` runner with the built
+  `arm64` digest; collect archives, checksums, SBOM and licence texts, those of
   the Debian packages included.
 - [ ] **Step 2:** The draft release (`contents: write`) and the registry push
   (`packages: write`) are separate jobs, both only if the repository variable
