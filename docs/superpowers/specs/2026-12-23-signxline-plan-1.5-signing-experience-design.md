@@ -140,8 +140,14 @@ goes up when their name, email address, `clientUserId` or access code changes.
 - A **session** and a **view** carry the version they were made for and end
   when it changes. Every request checks this, and every write checks it again
   in its own transaction.
-- A **link** is bound to the GUID and the address it was sent to. A new access
-  code therefore doesn't break it, but is asked for.
+- A **link** carries the recipient's `link_version`, which goes up when the
+  address or the `clientUserId` changes, so changing it back revives nothing. A
+  recipient with a `clientUserId` can't use a link at all. A new access code
+  doesn't break a link, but is asked for.
+- **Accepting the disclosure** is undone when the name, address or
+  `clientUserId` changes: someone else may be signing now.
+- Every write checks inside its own transaction that the **session** still
+  exists, hasn't ended, and may take this step.
 
 ## 5. Ways in
 
@@ -156,7 +162,7 @@ goes up when their name, email address, `clientUserId` or access code changes.
 - A link lasts 120 days (`signing.link_days`). Voiding, declining or
   completing the envelope ends it, and so does removing the recipient or
   changing their email address. An invited recipient whose address changes gets
-  an invitation at the new one.
+  an invitation at the new one, and so does one whose `clientUserId` is removed.
 - **`GET` changes nothing.** It returns the app, which opens a session with a
   `POST`. A scanner that only fetches the link leaves no trace, and one that
   runs scripts can at most cause a "link opened" event.
@@ -183,7 +189,7 @@ see the envelope (D-0130).
   both "sent only" and that this event exists for final envelopes; this follows
   the event.
 - **`returnUrl`** is required: `https`, or `http` on a loopback address in dev
-  mode, at most 470 characters. A longer one is refused, where the public page
+  mode, without user name or password, at most 470 characters. A longer one is refused, where the public page
   says it is cut, since a cut URL is a broken one.
 - **`authenticationMethod`** is required. It, `authenticationInstant`,
   `assertionId` and `securityDomain` go into the audit trail for 1.6.
@@ -200,8 +206,10 @@ The URL works once, for 5 minutes. Opening it later, or twice, goes to
 At the end the browser goes to `returnUrl` with `event` set and the rest of the
 query kept. An `event` that was there already is replaced. A framed view goes
 there **inside its frame**: a browser may refuse a frame that navigates the
-window around it without a tap, for example at a timeout. If the URL isn't
-known any more, the app shows that signing has ended.
+window around it without a tap, for example at a timeout. An ended session is
+kept for 24 hours, so that a page that still has its cookie is told where to go,
+also after a reload. Otherwise the app shows that signing has ended. A missing
+cookie is a different error from an ended session.
 
 | Event | When |
 |---|---|
@@ -256,10 +264,11 @@ wins:
 
 | Condition | Step |
 |---|---|
+| the recipient is `created`: someone was put before them | `waiting`; no code can be tried |
 | a code is set and this session hasn't given it | `access_code`, or `locked` |
-| the session came by a view and the recipient has signed, or the envelope is final | `read_only` |
-| the recipient has signed | `done` |
+| this session has the right to read only (below) | `read_only` |
 | the envelope is declined or voided | `declined`, `voided` |
+| the recipient has signed | `done` |
 | the disclosure is required and not accepted | `disclosure` |
 | the recipient is `sent` | `overview` |
 | the recipient is `delivered` | `fields` |
@@ -267,7 +276,12 @@ wins:
 The access code belongs to the session, so each device asks for it. Accepting
 the disclosure belongs to the recipient. Once accepted it stays so, with the
 hash of the text they saw, also if the account changes the text later.
-Certified delivery is `read_only` after Continue until that session ends.
+
+The right to read only is the session's own. A session gets it when it is opened
+by a view and the recipient had signed, or the envelope was final, by then; and
+a certified-delivery session gets it with Continue. A session that was open for
+signing when the envelope was voided doesn't have it, and ends with
+`exception`. A later link to a finished envelope shows nothing.
 
 ### 6.1 Before signing
 
@@ -346,7 +360,10 @@ help while typing.
 - Values are saved as the signer leaves a field, in a table of their own. The
   REST API and Connect see them only after the finish.
 - **What is promised:** a value the app shows as saved is never lost. Saves
-  carry a rising number per field, so a late one can't undo a newer one.
+  carry a rising number per field. The app sends one at a time per field. If
+  another device was faster, the server says so and the app sends its value
+  again with a higher number, so the last to save wins and none is shown as
+  saved that isn't.
   Changing mode, "Finish later" and Finish wait until everything is saved.
   Without a connection the app says what isn't saved and keeps it while the
   page is open. If the session ends meanwhile, a page opened by email link opens
@@ -398,7 +415,7 @@ another recipient's session.
 
 One migration, numbered at merge time:
 
-- `recipient`: `auth_version`, delivery and signing address, browser,
+- `recipient`: `auth_version`, `link_version`, delivery and signing address, browser,
   disclosure acceptance, decline reason, failed codes, locked until, signed hash
 - `signing_link`, `recipient_view`, `signing_session`: hashes and times
 - `signing_value`: saved values, deleted at the finish
@@ -407,8 +424,10 @@ One migration, numbered at merge time:
   made when the mail is sent, from the data as it is then.
 - `audit_event.actor_kind`
 
-All of them refer to the recipient's GUID with `ON DELETE CASCADE`, and take the
-account from the envelope, so the two can't disagree.
+Links, views, sessions, values, adoptions and mails to a recipient refer to the
+recipient's GUID, and mails to the sender to the envelope, each with
+`ON DELETE CASCADE`. The account always comes from the envelope. The audit trail
+refers to nothing: it keeps the GUID and name as they were.
 
 A periodic job deletes expired sessions, views and links.
 
@@ -416,7 +435,7 @@ A periodic job deletes expired sessions, views and links.
 
 | Mail | To | When |
 |---|---|---|
-| Invitation | a recipient who can act and has no `clientUserId` | their turn comes, their address changes, or a resend |
+| Invitation | a recipient who can act and has no `clientUserId` | their turn comes; their address changes or their `clientUserId` is removed while it is their turn; a resend |
 | Declined | the sender, and invited recipients who haven't declined | on a decline |
 | Voided | invited recipients | on a void |
 
@@ -425,7 +444,9 @@ A periodic job deletes expired sessions, views and links.
   mail can come twice.
 - Before sending, the worker checks that the mail still applies. An invitation
   for a voided envelope is dropped.
-- When the retries run out, it logs a warning and adds an audit event.
+- When the retries run out, it logs a warning and adds an audit event, once. A
+  worker that dies on the last try can't do that, so the hourly clean-up does it
+  for mails whose job has failed.
 - Carbon copies get mail at completion (1.6), not before.
 - The subject and body come from the recipient's `emailNotification`, else from
   the envelope. Original HTML and plain-text templates; every value is escaped

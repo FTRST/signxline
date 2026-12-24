@@ -18,7 +18,8 @@ Vite, Vitest; Playwright, axe-core, Lighthouse.
 ("spec"). Where the two differ, the spec wins and this plan is corrected.
 
 **Written against** `main` at `2f6c2f4`, before Plans 1.4b and 1.7 merged.
-Reviewed by codex3 (`gpt-6.3-astra`) on 2026-12-23; its findings are worked in.
+Reviewed twice by codex3 (`gpt-6.3-astra`) on 2026-12-23; the findings of both
+rounds are worked in. The second round's fixes were not reviewed again.
 
 **Execution:** subagent-driven, as the maintainer chose on 2026-12-23.
 
@@ -106,7 +107,9 @@ Reviewed by codex3 (`gpt-6.3-astra`) on 2026-12-23; its findings are worked in.
   `signxline-connect/tests/deliver.rs`); Task 1 changes them.
 - [ ] **Step 3:** If something in the table is missing on `main`, stop and ask
   the maintainer whether 1.5 or 1.4b adds it.
-- [ ] **Step 4:** Commit: `docs(plan): Plan 1.5 after 1.4b`.
+- [ ] **Step 4:** Have a strong model review the changed plan once more, as
+  `CONTRIBUTING.md` asks, and work its findings in.
+- [ ] **Step 5:** Commit: `docs(plan): Plan 1.5 after 1.4b`.
 
 ### Task 1: Core: states and the recipient as actor
 
@@ -170,10 +173,17 @@ pub enum FieldKind { SignHere, InitialHere, DateSigned, FullName, FirstName, Las
     EmailAddress, Email, Company, Title, Text, Number, Numerical, Date, Checkbox,
     RadioGroup, List, Note }
 pub struct Field { pub id: Uuid, pub kind: FieldKind, pub required: bool, pub locked: bool,
-    pub max_length: Option<u32>, pub options: Vec<String>, pub initial: Option<String>,
+    pub max_length: Option<u32>, pub options: Vec<String>, pub initial: Option<Value>,
     pub locale: Option<LocalePolicy> }  // LocalePolicy: 1.4b's type
 /// JSON: a string, a boolean, or {"adopted": "<id>"}.
 pub enum Value { Text(String), Checked(bool), Adopted(Uuid) }
+/// Where a field stands; a radio group has one place per option.
+pub struct Place { pub document: u32, pub page: u32, pub x: f64, pub y: f64,
+    pub width: f64, pub height: f64, pub option: Option<String> }
+pub struct PlacedField { pub field: Field, pub places: Vec<Place> }
+/// What the signer sees: a locked field's or the server's own value, else the
+/// saved one (also a saved "cleared"), else `initial`.
+pub fn effective(field: &Field, saved: Option<&Option<Value>>) -> Option<Value>;
 pub enum ValueError { Locked, WrongType, TooLong, NotANumber, NotADate, NotAnEmail, NotAnOption }
 pub fn check(field: &Field, value: &Value) -> Result<(), ValueError>;
 /// IDs of the required fields without a value, in the order given.
@@ -211,6 +221,8 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
       signed ones included
     - an embedded recipient and a carbon copy get none in any case
     - a recipient put back to `Created` and activated again: a new invitation
+    - an embedded recipient whose turn it is becomes remote: an invitation; the
+      other way round: none
     - activated and removed in one request: none; the same `recipientId` with
       another GUID or another address: an invitation
     - a create that sends (`before` is `None`)
@@ -233,22 +245,25 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
 **Interfaces — Consumes:** Tasks 1 and 2. **Produces:**
 
 ```rust
-pub struct SigningLinkRow { pub token_hash: [u8; 32], pub guid: RecipientIdGuid, pub email: String,
+pub struct SigningLinkRow { pub token_hash: [u8; 32], pub guid: RecipientIdGuid, pub link_version: u32,
     pub created_at: OffsetDateTime, pub expires_at: OffsetDateTime }
 /// Where a recipient is, from the joins; never stored twice.
 pub struct RecipientAt { pub account: AccountId, pub envelope: EnvelopeId, pub recipient: u32,
     pub guid: RecipientIdGuid, pub auth_version: u32 }
+/// What a transaction needs to check a session again.
+pub struct SessionGrant { pub session: Uuid, pub secret_hash: [u8; 32], pub at: RecipientAt }
 pub struct RecipientViewRow { pub token_hash: [u8; 32], pub guid: RecipientIdGuid,
     pub auth_version: u32, pub return_url: String,
     pub frame_ancestors: Vec<String>, pub authentication: serde_json::Value,
     pub created_at: OffsetDateTime, pub expires_at: OffsetDateTime, pub used_at: Option<OffsetDateTime> }
 pub struct SigningSessionRow { pub id: Uuid, pub secret_hash: [u8; 32], pub guid: RecipientIdGuid,
-    pub auth_version: u32, pub view: Option<[u8; 32]>, pub access_ok: bool, pub created_at: OffsetDateTime,
+    pub auth_version: u32, pub view: Option<[u8; 32]>, pub access_ok: bool, pub read_only: bool, pub ended_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime }
 pub enum CodeAttempt { Allowed { attempt: u32 }, Locked { until: OffsetDateTime } }
 pub enum ViewUse { Opened(RecipientViewRow), Spent(RecipientViewRow), Unknown }
-pub struct MailRow { pub id: Uuid, pub account: AccountId, pub envelope: EnvelopeId,
-    pub to: Option<RecipientIdGuid>, // None: the sender
+pub enum MailTarget { Recipient(RecipientIdGuid), Sender(EnvelopeId) }
+pub struct MailRow { pub id: Uuid, pub to: MailTarget,
     pub kind: MailKind, pub status: MailStatus }  // Queued, Sent, Dropped, Failed
 /// Never updated. The newest one is offered for further fields.
 pub struct AdoptedSignatureRow { pub id: Uuid, pub guid: RecipientIdGuid, pub initials: bool,
@@ -256,33 +271,44 @@ pub struct AdoptedSignatureRow { pub id: Uuid, pub guid: RecipientIdGuid, pub in
     pub created_at: OffsetDateTime }
 ```
 
-`RecipientRow` gains `auth_version`, `delivery_ip`, `signing_ip`, `user_agent`,
+`RecipientRow` gains `auth_version`, `link_version`, `delivery_ip`, `signing_ip`, `user_agent`,
 `disclosure: Option<serde_json::Value>`, `decline_reason`, `signed_hash`.
 `update_recipient` raises `auth_version` when the name, address,
 `client_user_id` or access-code hash changes, and then clears the count of
-wrong codes.
+wrong codes. It raises `link_version` when the address or `client_user_id`
+changes, and clears `disclosure` when the name, address or `client_user_id`
+does. **The count of wrong codes and the lock are not in `RecipientRow`**: only
+the two methods below write them, so an envelope write from an earlier read
+can't put old ones back.
 
 New `Tx` methods (all `async`, `Result<_, StoreError>`):
 `insert_signing_link(&SigningLinkRow)`,
 `signing_link([u8; 32], now) -> Option<(SigningLinkRow, RecipientAt)>` (not
-expired, and its `email` is still the recipient's), `insert_recipient_view(&RecipientViewRow)`,
+expired, at the current `link_version`, and the recipient has no
+`client_user_id`), `insert_recipient_view(&RecipientViewRow)`,
 `recipient_view([u8; 32]) -> Option<RecipientViewRow>`,
 `use_recipient_view([u8; 32], now) -> ViewUse`,
 `insert_signing_session(&SigningSessionRow)`,
 `signing_session(Uuid, secret_hash, idle: Duration, now) -> Option<(SigningSessionRow, RecipientAt)>`
-(only at the recipient's current `auth_version`; also moves `last_seen_at`),
+(not ended, at the recipient's current `auth_version`; also moves `last_seen_at`),
+`ended_session(Uuid, secret_hash) -> Option<SigningSessionRow>` (for its
+redirect; kept 24 hours), `grant_read_only(Uuid)`,
 `session_frame_ancestors(Uuid) -> Vec<String>`, `allow_signing_session(Uuid)`,
 `end_signing_session(Uuid)`, `begin_code_attempt(&RecipientAt, now) -> CodeAttempt`,
-`clear_code_attempts(&RecipientAt)`,
-`put_signing_value(&RecipientAt, Uuid, seq: u64, Option<&serde_json::Value>) -> bool`
-(`None` clears; written only while the recipient is `delivered` at this
-`auth_version` and `seq` is higher; takes the recipient's row lock, which the
-finish takes too),
+`accept_code(&RecipientAt, attempt: u32)` (takes `attempt` off the count, so
+later wrong codes stay counted, and lifts the lock if fewer than 5 are left; a
+check that is cancelled stays counted),
+`put_signing_value(&SessionGrant, Uuid, seq: u64, Option<&serde_json::Value>) -> Save`
+with `enum Save { Saved, Behind { seq: u64 }, Refused }` (`None` is kept as a
+row that says "cleared", with its number; the same number with the same value is
+`Saved`; `Refused` unless the session holds and the recipient is `delivered`; takes
+the recipient's row lock, which the finish takes too),
 `signing_values(&RecipientAt) -> Vec<(Uuid, serde_json::Value)>`,
 `delete_signing_values(&RecipientAt)`,
 `insert_adopted_signature(&AdoptedSignatureRow)`, `adopted_signatures(&RecipientAt)`,
 `insert_mail(&MailRow)`,
-`mail(Uuid) -> Option<MailRow>`, `set_mail_status(Uuid, MailStatus)`,
+`mail(Uuid) -> Option<MailRow>`, `finish_mail(Uuid, MailStatus) -> bool` (only from
+`Queued`), `mails_of_failed_jobs() -> Vec<MailRow>` (still `Queued`),
 `delete_expired_signing(now) -> u64`.
 
 In `signxline-api`, now `pub` for `signxline-signing`: `write_envelope`, `Retry`,
@@ -290,47 +316,58 @@ In `signxline-api`, now `pub` for `signxline-signing`: `write_envelope`, `Retry`
 store, blobs and clock, `store_error`, `intake::discard`, and
 
 ```rust
-pub struct Writer { pub account: Account, pub viewer: Viewer, pub actor: Actor, pub signer: Option<RecipientAt> }
-impl Writer { pub fn recipient(account: Account, sender: UserId, at: RecipientAt, name: &str) -> Writer; }
-/// What a signer's change writes besides the envelope's rows.
-pub struct SigningChange { pub recipient: RecipientRow, pub values: Option<BTreeMap<Uuid, Value>> }
+pub struct Writer { pub account: Account, pub viewer: Viewer, pub actor: Actor, pub signer: Option<SessionGrant> }
+impl Writer { pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer; }
+/// What a signer's change writes besides the envelope's rows. With `values`, it
+/// also deletes the saved ones, in the same transaction.
+pub struct SigningChange { pub recipient: RecipientRow, pub values: Option<BTreeMap<Uuid, Value>>,
+    pub session: SessionChange }  // Keep, ReadOnly or End
 ```
 
 - `Target.caller` becomes `Target.writer: &Writer`. The viewer of
   `Writer::recipient` is the envelope's sender, so SQL still limits it to the
-  sender's envelopes. **Its narrower right is `signer`:** in every run of the
-  transaction, `attempt` finds the recipient by GUID and answers
-  `EnvelopeInvalidStatus` unless `auth_version` is the same. `Fresh` never
-  leaves the server: `content.rs` alone turns it into an answer.
+  sender's envelopes. **Its narrower right is `signer`:** every run of the
+  transaction takes the recipient's row lock, reads the session with
+  `signing_session`, and stops with `WriteError::SessionOver` if it doesn't hold.
+  `f` then works out the step from these rows and refuses a wrong one. `Fresh`
+  never leaves the server: `content.rs` alone turns it into an answer.
+- **Lock order everywhere:** envelope, recipient, session, then the rest. SQLite
+  has one writer, so there the order doesn't matter.
 - `Fresh` gains `tabs`, `signing_values` and `adopted`, read when `signer` is
   set, so that `f` decides on rows of the same transaction, on each retry anew.
 - `Change` gains `signing: Option<SigningChange>` and `resend: bool`. `attempt`
   writes, in this order: envelope (compare-and-set), recipients, documents,
   custom fields, tabs and signing rows, audit events, mails, Connect events.
 - What doesn't touch the envelope (saving a value, an adoption, a code attempt)
-  is a transaction of its own with the row lock above.
+  is a transaction of its own with the same lock and the same check of the
+  session and its step. Its audit event, if any, follows through `write_envelope`.
 
 - [ ] **Step 1: Write the failing `storetest` cases**
   - `view_opens_once`: two connections open one view together: one `Opened`,
     one `Spent`; after `expires_at`: `Spent`; an unknown hash: `Unknown`
-  - `link_follows_the_address`: unknown after the recipient's email changes,
-    after `expires_at`, after the recipient is removed, and after another is
+  - `link_follows_the_address`: unknown after the recipient's email changes, also
+    when it changes back, after a `clientUserId` is set, also when it is removed
+    again, after `expires_at`, after the recipient is removed, and after another is
     added with the same `recipientId`; two links of one recipient both work
   - `changes_end_sessions_and_views`: each of name, address, `clientUserId` and
-    access code, set, changed and cleared; a new `note` or order doesn't
+    access code, set, changed and cleared; a new `note` or order doesn't. The
+    first three also clear the disclosure's acceptance, the code doesn't
   - `parallel_codes_all_count`: 8 attempts together: exactly 5 `Allowed`, 3
     `Locked` until `now + 15 min`; after that time, `Allowed { attempt: 1 }`;
-    `clear_code_attempts` after the fifth lifts the lock
+    `accept_code(5)` lifts the lock; `accept_code(1)` after four more wrong ones
+    leaves 3 or more counted, never 0
   - `session_ends`: none after 20 idle minutes, after 12 hours of use, or with
     another secret
-  - `higher_seq_wins`, whatever the order of arrival; `no_value_after_the_finish`:
+  - `higher_seq_wins`, whatever the order of arrival: the loser gets `Behind`; a
+    late save after a clear is `Behind`; the same save twice is `Saved`; `no_value_after_the_finish`:
     a save that waits for the finish's lock writes nothing
   - `old_adoptions_stay`; the blob sweep keeps the blobs of adoptions
   - `recipient_actor_round_trips`; an `audit_event` written before the
     migration still verifies; `actor_kind` other than `recipient`, or without an
     ID, is refused by the database; the append-only triggers still fire
-  - `expired_signing_rows_go`: views 30 days after they expire, links and
-    sessions at once
+  - `expired_signing_rows_go`: views 30 days after they expire, sessions 24 hours
+    after they end, links at once. Removing a recipient removes all its rows and
+    none of the audit trail
 - [ ] **Step 2: Write the failing API tests** in `crates/signxline-api/tests/envelopes.rs`:
   `a_send_queues_invitations` (rows and one `deliver_mail` job each, none for a
   carbon copy or an embedded signer), `a_refused_send_queues_nothing` and
@@ -412,7 +449,8 @@ pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: Str
 - The extractor `Signer { session: SigningSessionRow, writer: Writer, fresh: Fresh, recipient: RecipientRow }`.
 - `deliver::run(state: &SigningState, mailer: &dyn Mailer, job: &Job, now) -> Result<(), JobFailure>`.
   With `job.attempts == job.max_attempts`, a failure is the last: it marks the
-  mail `Failed` and adds `mail_failed`.
+  mail `Failed` and adds `mail_failed`, if `finish_mail` says it was still queued.
+  `deliver::settle_failed(state, now)` does the same for `mails_of_failed_jobs`.
 - `limits::Kind::AccessCodeIp`; `limits.access_code_per_minute`, default 10.
 - `views::return_to(row: &RecipientViewRow, event: &str) -> String`, used by every
   `redirect`. Test `event_keeps_the_query`: `https://a.test/x?s=1#f` becomes
@@ -425,9 +463,10 @@ pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: Str
 | `POST /{id}/access-code` | `{"code"}` → `State` |
 
 `State` is `{"step", "redirect"?, "lockedUntil"?, "idleSeconds", "sender"?, "envelope"?}`.
-`step` is one of `access_code`, `locked`, `disclosure`, `overview`, `fields`,
+`step` is one of `waiting`, `access_code`, `locked`, `disclosure`, `overview`, `fields`,
 `read_only`, `done`, `declined`, `voided`. An error is `{"error": code}` with
-`unknown_link`, `session_over`, `wrong_code`, `wrong_step`, `invalid_value`,
+`unknown_link`, `session_over` (with `redirect`, if there is one), `no_cookie`,
+`wrong_code`, `wrong_step`, `invalid_value`,
 `missing_values`, `bad_image`, `conflict` or `too_many_requests`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -460,12 +499,19 @@ pub fn render(kind: MailKind, to: (&str, &str), vars: &Vars<'_>, message_id: Str
     `Dropped`, nothing sent
   - `giving_up_is_recorded`: a permanent failure, and the twelfth temporary one:
     `Failed`, an audit event `mail_failed` by `System`
+  - `a_worker_dies_on_the_last_try`: the clean-up marks the mail `Failed` with one
+    `mail_failed`; run twice, still one
+  - `not_your_turn_any_more`: a session is open, then a signer is added before
+    this one: every route answers `waiting` and no code attempt is counted
+  - `an_ended_session_knows_its_way`: a view's session after 21 minutes, and after
+    a reload: `session_over` with `redirect`; without the cookie, `no_cookie`
   - `a_stopped_worker_loses_no_mail`: stopped before and after SMTP accepted it:
     sent again after the lease, with the same `message_id`
 - [ ] **Step 2:** `cargo test -p signxline-signing` — FAIL.
 - [ ] **Step 3: Implement.** A code is verified in `spawn_blocking` as typed,
   then lower-cased; new codes are lower-cased in `hash_access_code`, which the
-  create and the recipient operations share. The hourly clean-up job also calls `delete_expired_signing`. A deleted envelope's
+  create and the recipient operations share. The hourly clean-up job also calls `delete_expired_signing` and
+  `settle_failed`. A deleted envelope's
   rows go by `ON DELETE CASCADE`.
 - [ ] **Step 4:** `make lint && make deny && make test-pg` — PASS.
 - [ ] **Step 5:** Commit: `feat(signing): links, sessions, access codes and the mail job`.
@@ -505,6 +551,14 @@ with `invalid_value`.
     shown when either is missing
   - `wire_examples`: one JSON file per kind in `tests/fields/`, which the app's
     unit tests read too
+  - `what_a_fresh_signer_sees`: a prefilled text, a ticked checkbox, a locked field
+    and one that was cleared: `values` holds the `effective` value of each, `seq` 0
+    where nothing was saved. `content_revision` uses the same `PlacedField`s
+  - `another_person_accepts_again`: accepted, then the sender changes the address:
+    the new session's step is `disclosure`
+  - `certified_delivery_reads_only_here`: the session that continued can read; a
+    new one by the same link gets `done`; after a void an open signing session
+    gets `voided` and, by view, `event=exception`
   - `language_follows_the_browser`: `Accept-Language: es, en;q=0.5` with only an
     `en` text gives `en`
   - `certified_delivery_completes_on_continue`, and can still read
@@ -528,7 +582,7 @@ with `invalid_value`.
 
 | Route | Body → answer |
 |---|---|
-| `PUT /values/{field}` | `{"seq", "value": Value \| null}` → `204` |
+| `PUT /values/{field}` | `{"seq", "value": Value \| null}` → `204`, or `409 {"error":"behind","seq"}` |
 | `POST /signatures/{signature\|initials}` | PNG, with `?method=drawn\|typed\|uploaded&font=` → `201 {"id"}` |
 | `GET /signatures/{adoption id}` | the PNG |
 | `POST /finish` | `{"revision", "values": {id: Value}}` → `State`; `409 conflict` for another revision; `422 {"error":"missing_values","fields":[ids]}` |
@@ -548,6 +602,8 @@ with `invalid_value`.
     void after a finish is allowed
   - `another_revision_is_not_signed`: a field moved behind the API's back:
     `conflict`, nothing written
+  - `a_session_that_ended_meanwhile`: finish, save, adopt and code entry, each
+    paused after the extractor while the session ends: nothing is written
   - `the_adoption_shown_is_the_one_signed`: device B adopts anew while A shows
     the old: A's finish has A's image and its hash. Another recipient's ID, or
     initials in a signature field: `invalid_value`
@@ -559,7 +615,8 @@ with `invalid_value`.
   - `only_a_small_png`: refused with `bad_image`: over 1 MiB (cut off while
     reading), 1601 px wide, a JPEG, a truncated PNG, an animated one, a fully
     transparent one, a header that claims 60000×60000 (read before decoding), and
-    a worker that dies or runs out of time. The stored bytes are the worker's, with
+    a worker that dies, or passes 10 s or 256 MiB, or answers with something that
+    isn't a PNG of the same size. The stored bytes are the worker's, with
     no text chunks
   - `decline_before_and_after_continue`: both work; the reason is in the
     sender's mail, not in the other's, the audit or the log
@@ -588,7 +645,8 @@ with `invalid_value`.
   - `matching`: a table over `clientUserId`, `userName`, `email`, `userId` and
     `recipientId`, right and wrong; one without a `clientUserId` on the
     envelope is refused
-  - `return_url`: 470 characters pass and 471 fail; `http://example.test`,
+  - `return_url`: 470 characters pass and 471 fail; `https://u:p@a.test`,
+    `http://example.test`,
     `javascript:…` and a relative one fail
   - `an_old_event_is_replaced`: `?event=x&s=1` gives one `event`, signxline's
   - `frame_ancestors`: only origins pass. These fail: `https://a.test; script-src *`,
@@ -654,7 +712,7 @@ JSON. Steps 4 to 7 need the crate of Task 5.
 **Interfaces — Produces:**
 - `api.ts`: `class ApiError { code: string }`; `open(kind, token)`, `getState()`,
   `sendCode(code)`, `disclosure()`, `accept(hash)`, `goOn()`, `content()`,
-  `saveValue(id, value)`, `putSignature(which, png, method, font?)`,
+  `saveValue(id, seq, value)`, `putSignature(which, png, method, font?)`,
   `finish(revision, values)`, `later()`, `decline(reason)`. `ApiError` also has
   `fields?: string[]`; `putSignature` returns the adoption's ID
 - `session.ts`: `useSession(): { state: Ref<State>, busy: Ref<boolean>, run(call): Promise<void> }`
@@ -668,8 +726,9 @@ JSON. Steps 4 to 7 need the crate of Task 5.
   - `focus moves to the heading` on a step change, and the announcer says it
   - `warning two minutes before the end`: at 18 of 20 idle minutes; "Stay"
     calls `getState`; at 20, `redirect` is followed or the ended screen shown
-  - `blocked cookies`: open succeeds, the next call says `session_over`: the
-    problem screen explains blocked cookies; no second `open`
+  - `blocked cookies`: open succeeds, the next call says `no_cookie`: the
+    problem screen explains blocked cookies; no second `open`. After
+    `session_over`, it follows `redirect` or says that signing has ended
   - `redirect stays in the frame`: `location.replace` of the app's own window
 - [ ] **Step 2:** `make signing-ui-test` — FAIL.
 - [ ] **Step 3:** Implement.
@@ -698,7 +757,9 @@ done: number, total: number, flush(): Promise<boolean> }`. `FieldControl` takes
     of mode; closing the page with something unsaved asks first
   - `a session that ended offline`: opened by link, the app opens a new session
     with the token it kept in memory and saves; by view, it lists what was lost
-  - `saves carry a rising seq`, going on from the one in `content`
+  - `saves carry a rising seq`, going on from the one in `content`, one request at
+    a time per field; after `behind` the value is sent again above the number
+    given, and "saved" shows only after a 204
   - `far pages have no image`: of 200 pages, at most 7 images are in the page
   - `the image fits the screen`: 390 px at 3× asks for 1600, at 1× for 480
   - `targets are 24 px`: a 6 px checkbox has a 24×24 hit area, and two
@@ -739,8 +800,9 @@ pad's width; `smooth(points: Point[]): Path`. `image.ts`:
     if none is left, the system font is
   - `an empty pad can't be adopted`; one dot can
   - `background`: near-white becomes transparent, dark ink stays; a photo of
-    4000×3000 comes out within the limits; a file over 20 MB, or one the browser
-    can't decode, gives a message
+    4000×3000 comes out within the limits; a file over 20 MB, over 50
+    megapixels by its header (read before decoding), or one the browser can't
+    decode, gives a message
   - `keyboard only`: open, type, choose a font, adopt, and focus is back on
     the field
   - `adopted once`: the second signature field takes one tap; "Change" replaces
@@ -781,11 +843,13 @@ pad's width; `smooth(points: Point[]): Path`. `image.ts`:
     animation with reduced motion; page text comes in reading order for a
     document with known text
   - no CSP violation is reported; a field lies within 2 px of its place on the
-    page; the script fonts load
+    page; the script fonts load; an adopted signature shows in its field as an
+    image with a width above 0, also after a reload
   - no request leaves the signing origin but the last one, to `returnUrl`
   - `lighthouse.mjs` against a real session on the field screen, with a document
     of 10 pages and 50 fields; and a tap on a field works within 5 s
-- [ ] **Step 3:** `logs_signing.rs`: the logs of a whole signing hold no token,
+- [ ] **Step 3:** `logs_signing.rs`: the logs of a whole signing, by link and by
+  view, and of refused and failing requests to the same addresses, hold no token,
   code, value, decline reason or image bytes.
 - [ ] **Step 4:** The workflow runs lint, unit, licence, budget, Lighthouse and
   browser jobs on changes to `apps/signing-ui`, `apps/signxline`, `crates/**`,
