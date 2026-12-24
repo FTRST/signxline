@@ -47,7 +47,8 @@ is the first part of signxline that signers see.
 - A signer loses what they entered.
 - A signer signs something other than what they were shown.
 - A mail scanner that follows links "opens" envelopes.
-- A screen reader user is asked to sign a document they cannot read.
+- A screen reader user is asked to sign a page without being told that it can't
+  be read to them.
 
 ## 2. Approaches
 
@@ -130,6 +131,18 @@ An audit event can name a user or the system today. A third kind, the
 recipient, is added, with their GUID and name. Hashes of existing events don't
 change. `Source` is `Signing` in `GET audit_events`. This extends D-0137.
 
+### 4.6 Who a link, a view and a session belong to
+
+They belong to the recipient's GUID, not to the caller's `recipientId`, which
+can be removed and used again. Each recipient also has an `auth_version`, which
+goes up when their name, email address, `clientUserId` or access code changes.
+
+- A **session** and a **view** carry the version they were made for and end
+  when it changes. Every request checks this, and every write checks it again
+  in its own transaction.
+- A **link** is bound to the GUID and the address it was sent to. A new access
+  code therefore doesn't break it, but is asked for.
+
 ## 5. Ways in
 
 ### 5.1 Email link
@@ -142,11 +155,15 @@ change. `Source` is `Signing` in `GET audit_events`. This extends D-0137.
   earlier mail may have arrived.
 - A link lasts 120 days (`signing.link_days`). Voiding, declining or
   completing the envelope ends it, and so does removing the recipient or
-  changing their email address.
+  changing their email address. An invited recipient whose address changes gets
+  an invitation at the new one.
 - **`GET` changes nothing.** It returns the app, which opens a session with a
   `POST`. A scanner that only fetches the link leaves no trace, and one that
   runs scripts can at most cause a "link opened" event.
-- The app then removes the token from the address bar and history.
+- The app then replaces the token in the address bar and history with
+  `/signing/s/<session id>`. The ID is no secret: without the cookie it opens
+  nothing. A reload therefore works, in a frame too, where the page's CSP comes
+  from the session's view.
 - After the signer has finished, the link says so and shows nothing else.
 
 ### 5.2 Embedded view (D-0151)
@@ -170,8 +187,9 @@ see the envelope (D-0130).
   says it is cut, since a cut URL is a broken one.
 - **`authenticationMethod`** is required. It, `authenticationInstant`,
   `assertionId` and `securityDomain` go into the audit trail for 1.6.
-- **`frameAncestors`** must be origins and becomes the page's CSP. Without it,
-  framing is denied.
+- **`frameAncestors`** must be origins: scheme, host and port only, no
+  wildcard, `https` except on loopback in dev mode. They become the page's CSP.
+  Without any, framing is denied.
 - **Accepted without effect, and logged** (D-0005): `pingUrl`,
   `pingFrequency`, `messageOrigins`, `displayFormat`, `xFrameOptions` and
   `clientURLs`.
@@ -179,8 +197,11 @@ see the envelope (D-0130).
 The URL works once, for 5 minutes. Opening it later, or twice, goes to
 `returnUrl` with `ttl_expired`. The row is kept 30 days for that, then deleted.
 
-At the end the browser goes to `returnUrl` with `event` added and the existing
-query kept:
+At the end the browser goes to `returnUrl` with `event` set and the rest of the
+query kept. An `event` that was there already is replaced. A framed view goes
+there **inside its frame**: a browser may refuse a frame that navigates the
+window around it without a tap, for example at a timeout. If the URL isn't
+known any more, the app shows that signing has ended.
 
 | Event | When |
 |---|---|
@@ -205,8 +226,9 @@ Embedded recipients get no email.
   but a browser doesn't send such a cookie from a frame on another site. A view
   with `frameAncestors` therefore uses `SameSite=None; Partitioned`. This is a
   deviation, for framed views only.
-- Every request that changes something needs a custom header and a matching
-  `Origin`, whichever cookie is used.
+- Every request that changes something, opening a session included, needs a
+  custom header and an `Origin` equal to that of `signing.url`, whichever
+  cookie is used. A missing or `null` origin is refused.
 
 ### 5.4 Access code (D-0152)
 
@@ -214,7 +236,9 @@ Embedded recipients get no email.
   included.
 - Five wrong codes in a row lock the recipient for 15 minutes. The count is in
   the database, so that several processes share it, and is raised before the
-  code is checked, so that parallel guesses all count.
+  code is checked, so that parallel guesses all count. Only someone who holds a
+  working link or session can use up attempts. A new code from the sender
+  lifts the lock.
 - A per-address limit, `limits.access_code_per_minute` (10), comes on top.
 - Each wrong and right entry is audited. The code is never logged.
 - Codes are **not case-sensitive**, as the public how-to says. New codes are
@@ -226,6 +250,24 @@ Embedded recipients get no email.
 ```
 link or view → [access code] → [disclosure] → overview → fields → finish → done
 ```
+
+The server works out the step anew for each request; the first line that fits
+wins:
+
+| Condition | Step |
+|---|---|
+| a code is set and this session hasn't given it | `access_code`, or `locked` |
+| the session came by a view and the recipient has signed, or the envelope is final | `read_only` |
+| the recipient has signed | `done` |
+| the envelope is declined or voided | `declined`, `voided` |
+| the disclosure is required and not accepted | `disclosure` |
+| the recipient is `sent` | `overview` |
+| the recipient is `delivered` | `fields` |
+
+The access code belongs to the session, so each device asks for it. Accepting
+the disclosure belongs to the recipient. Once accepted it stays so, with the
+hash of the text they saw, also if the account changes the text later.
+Certified delivery is `read_only` after Continue until that session ends.
 
 ### 6.1 Before signing
 
@@ -296,17 +338,29 @@ help while typing.
   and font are stored too.
 - Typing needs no pointer, so drawing is never the only way.
 - The first adoption is reused in this envelope and can be changed until the
-  finish.
+  finish. **Each adoption has its own ID and never changes**; a field holds the
+  ID. So what one device shows can't be replaced from another.
 
 ### 6.6 Saving and finishing
 
 - Values are saved as the signer leaves a field, in a table of their own. The
-  REST API and Connect see them only after the finish. "Finish later" and a
-  timeout lose nothing.
-- **Finish** sends all values. In one transaction the server checks them
-  again, writes them to the tabs, sets the recipient `completed` with time,
-  address, browser and a SHA-256 of the values, moves the routing on, and queues
-  mail and events.
+  REST API and Connect see them only after the finish.
+- **What is promised:** a value the app shows as saved is never lost. Saves
+  carry a rising number per field, so a late one can't undo a newer one.
+  Changing mode, "Finish later" and Finish wait until everything is saved.
+  Without a connection the app says what isn't saved and keeps it while the
+  page is open. If the session ends meanwhile, a page opened by email link opens
+  a new one and saves then. An embedded view can't, and says so.
+- **Finish** sends all values and the **content revision** the app was given: a
+  SHA-256 over the documents' hashes and this recipient's fields. If it no
+  longer matches, nothing is signed and the app shows the new content. §4.3
+  already forbids such a change; this makes sure of it.
+- In one transaction the server checks everything again, writes the values to
+  the tabs, sets the recipient `completed` with time, address, browser and a
+  SHA-256 of the content revision, the values and the hashes of the signature
+  images, moves the routing on, and queues mail and events.
+- Until 1.6 finalizes it, a fully signed envelope is still `delivered` and can
+  be voided, as any other.
 - A repeated Finish, after a lost answer, gives the same success.
 - If the envelope was voided or declined meanwhile, the app says so and nothing
   is written.
@@ -334,21 +388,27 @@ another recipient's session.
   recommended; sharing one with OAuth or REST works.
 - CSP: own scripts and styles only, no inline ones, `frame-ancestors` from the
   view, nothing from third parties. Also `no-referrer` and `no-store`, except
-  for the app's hashed assets.
-- Tokens, codes, values and signatures are in no log. Requests to `/s/` are
-  logged by route. A test captures the logs of a whole signing and looks for
+  for the app's hashed assets. Page images are not cached by the browser either;
+  the app keeps those it has while it is open.
+- Tokens, codes, values and signatures are in no log. Requests to `/s/` and
+  `/signing/view/` are logged by route. A test captures the logs of a whole signing and looks for
   them.
 
 ### 7.3 Data
 
 One migration, numbered at merge time:
 
-- `recipient`: delivery and signing address, browser, disclosure acceptance,
-  decline reason, failed codes, locked until, values hash
+- `recipient`: `auth_version`, delivery and signing address, browser,
+  disclosure acceptance, decline reason, failed codes, locked until, signed hash
 - `signing_link`, `recipient_view`, `signing_session`: hashes and times
 - `signing_value`: saved values, deleted at the finish
 - `adopted_signature`: as SP1 design §4
-- `email_outbox`: recipient or sender, kind, variables, status; no token
+- `email_outbox`: recipient or sender, kind, status; no token. The text is
+  made when the mail is sent, from the data as it is then.
+- `audit_event.actor_kind`
+
+All of them refer to the recipient's GUID with `ON DELETE CASCADE`, and take the
+account from the envelope, so the two can't disagree.
 
 A periodic job deletes expired sessions, views and links.
 
@@ -356,7 +416,7 @@ A periodic job deletes expired sessions, views and links.
 
 | Mail | To | When |
 |---|---|---|
-| Invitation | a recipient who can act and has no `clientUserId` | their turn comes, or a resend |
+| Invitation | a recipient who can act and has no `clientUserId` | their turn comes, their address changes, or a resend |
 | Declined | the sender, and invited recipients who haven't declined | on a decline |
 | Voided | invited recipients | on a void |
 
@@ -374,7 +434,8 @@ A periodic job deletes expired sessions, views and links.
 
 Configuration, `email`: `driver` (`smtp` or `log`), `from`, host, port, `tls`
 (`starttls` or `implicit`), user, password. Plain SMTP is allowed only to a
-loopback address. `log` writes `.eml` files and is the default in dev mode;
+loopback address. `log` writes `.eml` files that only the owner may read, since
+they hold working links, and is the default in dev mode;
 outside it, `serve` refuses to start without a chosen driver.
 
 ### 7.5 Accessibility
@@ -384,8 +445,9 @@ own:
 
 - **Documents can be read without seeing them.** A page image is an image of
   text. Each page also has its text, extracted by `signxline-pdf`, for screen
-  readers and as a visible "Text of this page". A page without text, such as a
-  scan, says so.
+  readers and as a visible "Text of this page". For a page without text, such
+  as a scan, signxline can't supply it. The overview then says so before
+  Continue, names the pages, and points to the sender (Help) and to Decline.
 - The whole path works by keyboard, also adoption, with visible focus that the
   bar never covers.
 - Every target is at least 24×24 CSS pixels, though a checkbox on a phone-sized
@@ -397,10 +459,15 @@ own:
 
 ### 7.6 Audit events
 
-Link opened, view created, access code right or wrong, recipient locked,
-disclosure accepted, delivered, signature adopted, signed, declined, mail sent
-or given up. The actor is the recipient. Values are not in the trail, only their
-hash, and a decline's reason is left out, since events outlive a purge (D-0137).
+| Event | Actor |
+|---|---|
+| `view_created` | the API's user |
+| `link_opened`, `view_opened`, `access_code_accepted`, `access_code_failed`, `recipient_locked`, `disclosure_accepted` | recipient |
+| `delivered`, `completed`, `declined` (the core's names) | recipient |
+| `signature_adopted`, with the method, written with `completed` | recipient |
+| `mail_sent`, `mail_failed` | system |
+
+Values are not in the trail, only their hash, and a decline's reason is left out, since events outlive a purge (D-0137).
 
 ## 8. Testing
 
