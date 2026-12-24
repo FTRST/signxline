@@ -134,9 +134,10 @@ and the longest value of each tab, and drops the result.
   refused at its field if it has no place or no font (§5.2). The server also
   adds up what all values so far bring into the files: text, images, and every
   font used, at its full size and once per document. This must stay within a
-  reserve that the trial at the send left free. The reserve is large enough for
-  the largest signature images of all signers, so only unusual text can exceed
-  it, and that is refused at the field too.
+  reserve that the trial at the send left free. The largest signature images of
+  every signer are set aside in it from the start, and text can't use that
+  part. So a signature always fits, and only unusual text can exceed the rest;
+  it is refused at the field too.
 - What the server itself records for the certificate can't stop it: browser
   names and what a sender's app states about a signer are cut to 256
   characters, and a character without a font is written as its code.
@@ -160,7 +161,9 @@ In the worker, starting from the working copy **(1.4b)**:
    refused at the send; the spike would have dropped it silently. Other visible
    annotations (comments, stamps, drawings) are drawn into the page in the same
    way and removed, since a reader would paint them over the signatures. Links
-   stay, without a border. One that can't be drawn is refused at the send.
+   stay as bare areas: an appearance or border of their own is drawn into the
+   page too and then taken off the link. An annotation that can't be drawn is
+   refused at the send.
 2. **Active content is removed:** JavaScript, `OpenAction` and other automatic
    actions, launch, submit and import actions, XFA, sound, video, 3D and
    embedded files. Links to web addresses and to places in the document stay.
