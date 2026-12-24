@@ -130,8 +130,16 @@ and the longest value of each tab, and drops the result.
   limits for completion are higher than those for page images.
 - Changes after the send that alter an input (a recipient's name, a new
   recipient, their tabs) are checked in the same way.
-- A signer's text is laid out when they finish, and refused at its field if it
-  has no place or no font (§5.2).
+- **At each finish**, before it is accepted, the signer's text is laid out, and
+  refused at its field if it has no place or no font (§5.2). The server also
+  adds up what all values so far bring into the files: text, images, and every
+  font used, at its full size and once per document. This must stay within a
+  reserve that the trial at the send left free. The reserve is large enough for
+  the largest signature images of all signers, so only unusual text can exceed
+  it, and that is refused at the field too.
+- What the server itself records for the certificate can't stop it: browser
+  names and what a sender's app states about a signer are cut to 256
+  characters, and a character without a font is written as its code.
 - A document that already has a digital signature is refused with
   `UNABLE_TO_LOAD_DOCUMENT`: drawing on it would break that signature, and the
   public troubleshooting page uses the code for this case. 1.4b refuses it
@@ -149,8 +157,10 @@ In the worker, starting from the working copy **(1.4b)**:
 
 1. **Form fields that are left** are drawn as the page images of the signing
    page show them, then removed. A visible field without a usable appearance is
-   refused at the send; the spike would have dropped it silently. Other
-   annotations stay and keep their place below the values.
+   refused at the send; the spike would have dropped it silently. Other visible
+   annotations (comments, stamps, drawings) are drawn into the page in the same
+   way and removed, since a reader would paint them over the signatures. Links
+   stay, without a border. One that can't be drawn is refused at the send.
 2. **Active content is removed:** JavaScript, `OpenAction` and other automatic
    actions, launch, submit and import actions, XFA, sound, video, 3D and
    embedded files. Links to web addresses and to places in the document stay.
@@ -178,10 +188,14 @@ the seal adds.
   ignored, as Plan 1.4b decided.
 - A list prints the `text` of the chosen item, not its `value`; a numerical tab
   prints the formatted number, not `numericalValue`.
-- Text starts on the tab's first line. What doesn't fit its width goes on to
-  the next line, and below the tab if need be. **It is never cut off or left
-  out.** Text that would leave the visible page is refused, at the send or at
-  the signer's field.
+- **Every value has a fixed area**, set at the send and shown to every signer:
+  the tab's width and height. Without a height it is one line; without a width
+  it reaches to the next tab or the edge of the visible page.
+- Text wraps within its area. If it doesn't fit, it gets smaller, down to 6
+  points. If it still doesn't fit, it is refused, at the send or at the
+  signer's field. **It is never cut off, left out, or drawn over anything
+  outside its area,** so nobody's later answer can hide what an earlier signer
+  saw.
 - The rule is in `signxline-core`, and the signing page shows its result. The
   finish stores the lines and the font used, and exactly those are drawn, so a
   later change of fonts moves nothing.
@@ -235,9 +249,12 @@ of zeros. The server then hashes and signs.
 
 **Who checks what.** The server checks bytes only: the space holds nothing but
 zeros between `<` and `>`, and `/ByteRange` covers all the rest. Before that a
-**second, fresh worker** opens the finished file. It checks that the signature
-field in effect is this one, that the pages are those of the source with the
-values on them, and that nothing of §5.1(2) is left.
+**second, fresh worker** opens the finished file, from the server's own copy of
+the bytes. It finds the signature field in effect by itself, without being told
+the first worker's offsets, and returns the place of its `/Contents` and
+`/ByteRange`. **The server signs only if both workers name the same place, and
+only that copy.** The second worker also checks that the pages are those of the
+source with the values on them, and that nothing of §5.1(2) is left.
 
 This keeps the key away from hostile files and catches faults. It doesn't
 protect against someone who has taken over both workers: they could have a
@@ -400,7 +417,8 @@ and buttons for the combined file with the certificate and for each document.
 - Opening needs a tap, so a mail scanner opens nothing. It starts a **download
   session**: the cookie and guards of Plan 1.5's sessions, but of its own kind,
   for 20 minutes. It can read the sealed files of this envelope and nothing
-  else. Every file request checks it.
+  else. Every file request checks it. A recipient's session holds their
+  `auth_version`, as in Plan 1.5, so a changed access code ends it.
 - **A recipient with an access code must enter it here too,** before the
   subject or a file name is shown. The same limits apply.
 - The address is logged by route only, as for signing links.
@@ -408,9 +426,11 @@ and buttons for the combined file with the certificate and for each document.
 ### 8.3 The signer's own copy
 
 The done screen of Plan 1.5 gets a download for signers who came by email.
-Finishing turns their session into a download session. Before completion it
-gives the unsealed `combined` with "In progress" across each page and with the
-values of those who finished; afterwards the sealed one. An embedded signer is
+Finishing ends their signing session and starts a download session of a second
+kind, "own copy", with the same `auth_version` check and 20 minutes. It gives
+one file: the unsealed `combined` with "In progress" across each page and with
+the values of those who finished, or the sealed one once completed. If the
+envelope is declined or voided, it gives nothing more. An embedded signer is
 sent back to the sender's app, which can fetch the files over the API.
 
 ## 9. Data
@@ -423,9 +443,11 @@ One migration, numbered at merge time:
   databases), blob, size, SHA-256
 - `seal_authority` and `seal_key`: certificate, wrapped key, times, revoked at;
   `account.seal_key_id`
-- `download_link` and `download_session`: hash, envelope, recipient with
-  `link_version` or sender with address, times
-- the lines and font of each drawn value
+- `download_link`: hash, envelope, recipient with `link_version` or sender with
+  address, times
+- `download_session`: hash, envelope, kind, recipient with `auth_version` or
+  sender with address, times
+- the area, lines, font and size of each drawn value
 - the account settings of §5.2
 
 The blob rows and `sealed_file` rows are written in the last transaction.
@@ -445,11 +467,12 @@ when it is moved to the recycle bin; its evidence doesn't.
   B-T; each kind of file; and files that must fail: one byte changed, a foreign authority, a
   revoked certificate, a timestamp for another hash.
 - **Values:** golden renders per tab type; long text, every script of the
-  bundled fonts, rotated and cropped pages; the signing page and the PDF break
+  bundled fonts, rotated and cropped pages, annotations under a signature; the signing page and the PDF break
   the same lines.
 - **Merging:** layers, bookmarks and equal object names from the corpus; every
   corpus file that passes the trial at send also completes.
-- **Hostile input:** a worker that names a wrong space, sends a bad
+- **Hostile input:** a first worker that names another space than the one in
+  effect, sends a bad
   `/ByteRange`, or dies; active content of each kind is gone.
 - **Largest allowed envelope:** completes within the worker's limits.
 - **Job:** stop at each step, an audit event in between, two workers at once, finalize against void and
@@ -495,7 +518,7 @@ The same pull request updates SP1 design §10, the matrix and the README.
    public reference page says (read 2026-12-23).*
 4. **`archive` without the JSON summary.** *Proposed: yes, same page.*
 5. **Refusals at the send:** documents that are already digitally signed, that
-   have form fields without an appearance, or whose layers depend on more than
+   have form fields or annotations that can't be drawn, or whose layers depend on more than
    the default view. *Proposed: yes; better than changing what people sign.*
 6. **No PDF/A claim for documents**, only a record in CI. *Proposed: yes.*
 7. **Completion mail:** also to the sender, but not to embedded recipients,
@@ -508,8 +531,9 @@ The same pull request updates SP1 design §10, the matrix and the README.
 - **1.4b:** the worker's protocol must allow requests with several documents
   and with images, and limits that differ per kind of request.
 - **1.5:** `Finalize`; values fixed at the finish, dates included; sessions and
-  links that a download can build on; a hook that lays out a signer's text and
-  can refuse it.
+  links that a download can build on; a check at the finish that lays out a
+  signer's text, adds up its size and can refuse it; the area of each value
+  shown on the page.
 
 ## 15. Left to the builder
 
