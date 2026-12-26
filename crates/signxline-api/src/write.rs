@@ -2539,7 +2539,9 @@ pub(crate) async fn dispatch_due(
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
     let status = fresh.envelope.status;
-    if policy.manual_hold {
+    let sender = fresh.envelope.sender_user_id;
+    let member = still_member(tx, target.account().id, sender).await?;
+    if policy.manual_hold && member {
         // The pause goes on. Its end dispatches at once.
         policy.schedule_ready = true;
         policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
@@ -2547,8 +2549,6 @@ pub(crate) async fn dispatch_due(
         let event = audit_effect("workflow_ready", BTreeMap::new());
         return append_audit(tx, target, vec![(event, status)]).await;
     }
-    let sender = fresh.envelope.sender_user_id;
-    let member = still_member(tx, target.account().id, sender).await?;
     let mut change = fresh.unchanged();
     let (action, reason) = if member {
         let next = signxline_core::workflow::resume(&change.state, target.now)

@@ -461,6 +461,15 @@ pub async fn hand_over(
     if !check_host(&mut *tx, &target, &grant).await? {
         return Err(WriteError::SessionOver);
     }
+    let mut pictures = Vec::new();
+    for adopted in tx
+        .adopted_signatures(&grant.at)
+        .await
+        .map_err(store_error)?
+    {
+        let meta = tx.get_blob_meta(grant.at.account, adopted.blob).await;
+        pictures.extend(meta.map_err(store_error)?);
+    }
     let given = tx.hand_over(&grant, id, hash, state.session_idle, target.now);
     let Some((session, at)) = given.await.map_err(store_error)? else {
         // It isn't the guest's turn any more.
@@ -478,6 +487,7 @@ pub async fn hand_over(
     };
     let writer = signer(&mut *tx, grant, false).await?;
     commit(tx).await?;
+    crate::intake::discard(&state.blobs, &pictures).await;
     Ok(Opened {
         session,
         secret,

@@ -628,6 +628,9 @@ impl SigningTx for SqliteTx {
         let Some(place) = place else {
             return Ok(None);
         };
+        // What an earlier visitor entered is not this guest's.
+        let guid = grant.at.guid.to_string();
+        delete_entered(&mut self.tx, grant.at.account, &guid).await?;
         let at = RecipientAt {
             auth_version: u32_from_db(place.try_get("auth_version")?)?,
             ..grant.at

@@ -11,7 +11,7 @@ use signxline_store::{Role, User, UserStatus};
 use time::Duration;
 
 on_both_databases! {
-    whole_visit, one_guest_at_a_time, code_first, nothing_before_the_steps, host_leaves,
+    whole_visit, one_guest_at_a_time, code_first, nothing_before_the_steps, host_leaves, visits_are_apart,
     mails_go_to_the_host, copies_go_to_the_guest, no_copy_without_an_address, view, two_guests, settled_after_the_handover,
 }
 
@@ -207,7 +207,7 @@ async fn nothing_before_the_steps() {
 async fn host_leaves() {
     let s = signing().await;
     let mut hedda = host(&s).await;
-    sent(&s, vec![guest(1, json!({}))]).await;
+    let id = sent(&s, vec![guest(1, json!({}))]).await;
     let host = s.enter("link", &invited(&s).await).await;
     let guest = hand_over(&s, &host).await;
     hedda.status = UserStatus::Disabled;
@@ -215,6 +215,52 @@ async fn host_leaves() {
     tx.upsert_user(&hedda).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(s.look(&guest).await.error(), "session_over");
+    // What is still said about it isn't theirs to read.
+    s.void(id).await;
+    assert!(s.mails().await.is_empty());
+}
+
+fn png() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut e = png::Encoder::new(&mut bytes, 1, 1);
+    e.set_color(png::ColorType::Rgba);
+    let mut w = e.write_header().unwrap();
+    w.write_image_data(&[10, 20, 30, 255]).unwrap();
+    drop(w);
+    bytes
+}
+
+/// Whoever comes after a visit that was broken off starts with nothing.
+async fn visits_are_apart() {
+    let s = signing().await;
+    host(&s).await;
+    sent(&s, vec![guest(1, json!({}))]).await;
+    let link = invited(&s).await;
+    let first = hand_over(&s, &s.enter("link", &link).await).await;
+    call(&s, &first, "/confirm", Some(json!({}))).await;
+    call(&s, &first, "/continue", Some(json!({}))).await;
+    let path = format!(
+        "/signing/api/sessions/{}/signatures/signature?method=drawn",
+        first.id
+    );
+    let sent = axum::http::Request::post(path)
+        .header("host", common::HOST)
+        .header("origin", common::URL)
+        .header("cookie", &first.cookie)
+        .header("x-signxline-signing", "1")
+        .header("content-type", "image/png")
+        .body(axum::body::Body::from(png()))
+        .unwrap();
+    let made = s.request(sent).await;
+    assert!(made.status.is_success(), "{made:?}");
+    let at = s.grant(&first).await.at;
+    let entered = async || {
+        let mut tx = s.env.store.begin().await.unwrap();
+        tx.adopted_signatures(&at).await.unwrap().len()
+    };
+    assert_eq!(entered().await, 1);
+    hand_over(&s, &s.enter("link", &link).await).await;
+    assert_eq!(entered().await, 0);
 }
 
 async fn mails_go_to_the_host() {

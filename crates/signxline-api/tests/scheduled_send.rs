@@ -8,7 +8,7 @@ use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
 use signxline_store::{DueRow, UserStatus, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {date_variants, dispatch, two_constraints, replaced_when_ready, cancelled, sender_loss, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
+on_both_databases! {date_variants, dispatch, two_constraints, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -335,6 +335,21 @@ async fn sender_loss() {
     assert_eq!(mails.len(), 1);
     assert_eq!(mails[0].kind, MailKind::NotSent);
     assert_eq!(count(&e, id, "workflow_cancel").await, 1);
+}
+
+/// The pause of a planned send doesn't hide that its sender is gone.
+async fn loss_in_a_pause() {
+    let e = env().await;
+    let mut workflow = hour();
+    workflow["workflowStatus"] = json!("paused");
+    let id = armed(&e, workflow).await;
+    disable_sender(&e).await;
+    let row = timers(&e).await.remove(0);
+    e.clock.advance(Duration::hours(1));
+    run(&e, &row).await;
+    let p = policy(&e, id).await;
+    assert_eq!((p.phase.as_str(), p.manual_hold), ("draft", false));
+    assert_eq!(e.faults.mails()[0].kind, MailKind::NotSent);
 }
 
 async fn restricted_loss() {

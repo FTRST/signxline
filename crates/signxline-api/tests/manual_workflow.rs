@@ -9,7 +9,7 @@ use signxline_store::{UserStatus, WorkflowRow};
 use std::sync::atomic::Ordering;
 use time::Duration;
 
-on_both_databases! {first_pause, whole_reset, resume_conflict, next_hold, bin_armed, define_and_send, step_routes, refused_edits, included, sender_gone, restricted_pause,}
+on_both_databases! {first_pause, whole_reset, resume_conflict, next_hold, next_send, bin_armed, define_and_send, step_routes, refused_edits, included, sender_gone, restricted_pause,}
 
 const PUT: (&str, Method) = ("Envelopes_PutEnvelope", Method::PUT);
 const WORKFLOW: &str = "/workflow";
@@ -219,6 +219,27 @@ async fn next_hold() {
     });
     assert_eq!(late.1["errorCode"], FROZEN, "{late:?}");
     assert_eq!(policy(&e, id).await.phase, "waiting");
+}
+
+/// Nor the pause of a later send of the same envelope.
+async fn next_send() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let paused = json!({"workflowStatus":"paused"});
+    let id = e.create_envelope(&t, &body("sent", paused.clone())).await;
+    let body = resume();
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    e.faults.pause_retry.store(true, Ordering::SeqCst);
+    let (late, ()) = tokio::join!(put(&e, id, "", &body), async {
+        e.faults.reached.notified().await;
+        e.clock.advance(time::Duration::seconds(1));
+        assert_eq!(definition(&e, id, Method::PUT, Some(&paused)).await.0, 200);
+        let again = json!({"status":"sent"});
+        assert_eq!(put(&e, id, "", &again).await.0, 200);
+        e.faults.release.notify_one();
+    });
+    assert_eq!(late.1["errorCode"], FROZEN, "{late:?}");
+    assert_eq!(policy(&e, id).await.phase, "armed");
 }
 
 /// Deleting it voids it, and restoring it leaves it void.

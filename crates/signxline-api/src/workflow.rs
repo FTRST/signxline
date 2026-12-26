@@ -364,14 +364,15 @@ pub(crate) fn disarm(p: &mut WorkflowRow) {
 /// A hold that the sender can end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hold {
-    Initial,
+    /// Of the send at this time.
+    Initial(Option<i64>),
     Order(String),
 }
 
 fn hold(f: &Fresh) -> Option<Hold> {
     let p = f.workflow.as_ref()?;
     match p.phase.as_str() {
-        "armed" if p.manual_hold => Some(Hold::Initial),
+        "armed" if p.manual_hold => Some(Hold::Initial(p.armed_at)),
         // The clock ends a delay.
         "waiting" if countdown(Some(p), &f.steps).is_none() => {
             p.current_step_id.clone().map(Hold::Order)
@@ -389,7 +390,7 @@ pub(crate) fn resume_current<T>(
     value: T,
 ) -> Result<Change<T>, ApiError> {
     let current = hold(f).ok_or(Frozen)?;
-    let initial = current == Hold::Initial;
+    let initial = matches!(current, Hold::Initial(_));
     if *seen.get_or_init(|| current.clone()) != current || f.failed() {
         return Err(Frozen);
     }

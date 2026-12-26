@@ -221,7 +221,8 @@ impl Visit {
         Ok(State {
             redirect,
             sender: Some(self.sender(state).await?),
-            envelope: Some(Envelope {
+            // The device goes back to the host.
+            envelope: (event.is_none() || recipient.host.is_none()).then(|| Envelope {
                 subject: own_or(&recipient.email_subject, &fresh.envelope.email_subject),
                 message: own_or(&recipient.email_body, &fresh.envelope.email_blurb),
                 documents: listed,

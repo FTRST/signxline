@@ -230,6 +230,24 @@ impl Held {
         }
     }
 
+    /// False for a mail to a host who is no member any more, or has another
+    /// name or address by now.
+    async fn host_holds(&self, tx: &mut (dyn Tx + '_)) -> Result<bool, JobFailure> {
+        let host = match self.mail.to {
+            MailTarget::Recipient(guid) if self.mail.kind != MailKind::Completed => {
+                self.recipient(guid).and_then(|r| r.host.as_ref())
+            }
+            _ => None,
+        };
+        let Some(host) = host else { return Ok(true) };
+        let account = self.account.id;
+        match signxline_api::hosted::match_host(tx, account, &host.name, &host.email).await {
+            Ok(now) => Ok(now.user == host.user),
+            Err(ApiError::InvalidRequestParameter) => Ok(false),
+            Err(_) => Err(JobFailure::Retry("cannot read the host".into())),
+        }
+    }
+
     /// How the mail ends if it isn't sent any more.
     fn given_up(&self) -> MailEnd {
         match self.in_doubt {
@@ -295,7 +313,7 @@ async fn send(
             != signxline_api::timers::Gate::Live;
     let mut expires = None;
     let notice = matches!(held.mail.kind, MailKind::Reminder | MailKind::Warning);
-    let mut applies = !blocked && held.applies();
+    let mut applies = !blocked && held.applies() && held.host_holds(&mut *tx).await?;
     if applies
         && held.mail.carries_warning
         && let Some(w) = tx

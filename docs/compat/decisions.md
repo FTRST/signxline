@@ -2910,11 +2910,12 @@ session with a new secret, and all other sessions and views of this recipient
 end. The guest gives the access code, if there is one, and says that they are the
 one named. Everything else is as for any signer. No copy stays on the device. A
 visit that was broken off starts again from the host's link, which works until
-the guest has signed. From the handover on, name, address and host are settled.
+the guest has signed. Nothing that an earlier visitor entered or drew is there
+then. From the handover on, name, address and host are settled.
 A new access code ends the visit, and then they can be changed again.
 
 The invitation, reminders, warnings and the notice of a void or a decline go to
-the host. The completed documents go to the guest, if they gave an address. The
+the host, as long as they are a member. The completed documents go to the guest, if they gave an address. The
 invitation waits for one minute. A recipient view made in that minute takes its
 place. The view is asked for with the host's `userName` and `email`, without
 `clientUserId`. If the same host has two guests at once, it needs `recipientId`,
