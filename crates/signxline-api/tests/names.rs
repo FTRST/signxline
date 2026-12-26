@@ -234,10 +234,6 @@ fn refused_fields_in_any_case() {
             assert_refused(check_fields, &json!({ field: "x" }), field);
         }
     }
-    let body = json!({"workflow": {"workflowSteps": [{}, {"recipientRouting": "x"}]}});
-    for check in [check_fields, check_update_fields] {
-        assert_refused(check, &body, "recipientRouting");
-    }
     let body = json!({"workflow": {"scheduledSending": {"bulkListId": "x"}}});
     for check in [check_fields, check_update_fields] {
         assert_refused(check, &body, "bulkListId");

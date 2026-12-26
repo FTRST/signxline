@@ -554,10 +554,7 @@ impl<'de> Deserialize<'de> for LaterWorkflow {
         {
             return Ok(Self(Some("bulkListId")));
         }
-        let steps = value.get("workflowSteps").and_then(|v| v.as_array());
-        let asks = steps.is_some_and(|s| s.iter().any(|s| has(s, "recipientRouting")));
-        let found = asks.then_some("recipientRouting");
-        Ok(Self(found))
+        Ok(Self(None))
     }
 }
 
@@ -1320,7 +1317,7 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
     };
     match field {
         "notification" => Some(Feature::Notice),
-        "workflow" | "recipientRouting" => Some(Feature::Workflow),
+        "workflow" => Some(Feature::Workflow),
         "inPersonSigners" => Some(Feature::Host),
         "enforceSignerVisibility" | "excludedDocuments" | "documentVisibility" => {
             Some(Feature::Visibility)
@@ -1737,24 +1734,13 @@ mod tests {
 
     #[test]
     fn later_parts_of_a_workflow_are_named() {
-        for (workflow, field) in [
-            (
-                json!({"scheduledSending": {"bulkListId": "x"}}),
-                "bulkListId",
-            ),
-            (
-                json!({"workflowSteps": [{"recipientRouting": {"rules": {}}}]}),
-                "recipientRouting",
-            ),
-        ] {
-            let body = json!({ "workflow": workflow });
-            assert_eq!(check(body.clone()).unwrap_err(), refused(field));
-            assert_eq!(check_update(body).unwrap_err(), refused(field));
-        }
+        let body = json!({"workflow": {"scheduledSending": {"bulkListId": "x"}}});
+        assert_eq!(check(body.clone()).unwrap_err(), refused("bulkListId"));
+        assert_eq!(check_update(body).unwrap_err(), refused("bulkListId"));
         for workflow in [
             json!(null),
             json!("x"),
-            json!({"scheduledSending": null, "workflowSteps": [{"delayedRouting": {}}]}),
+            json!({"scheduledSending": null, "workflowSteps": [{"recipientRouting": {"rules": {}}}]}),
         ] {
             let body = json!({ "workflow": workflow });
             assert!(check(body.clone()).is_ok());

@@ -3,6 +3,7 @@
 pub mod access_code;
 pub mod audit;
 pub mod completion;
+pub mod conditions;
 pub mod connect;
 pub mod crypto;
 pub mod email;

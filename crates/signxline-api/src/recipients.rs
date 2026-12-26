@@ -228,7 +228,11 @@ pub struct NewRecipient {
 /// `recipientId` used twice, also across types, is
 /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`; more than [`MAX_ITEMS`] recipients
 /// are `INVALID_REQUEST_PARAMETER`.
-pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, ApiError> {
+/// `slot` is a conditional signer, who may have no address.
+pub fn check_new(
+    input: Option<RecipientsInput>,
+    slot: Option<u32>,
+) -> Result<Vec<NewRecipient>, ApiError> {
     let Some(input) = input else {
         return Ok(Vec::new());
     };
@@ -237,7 +241,7 @@ pub fn check_new(input: Option<RecipientsInput>) -> Result<Vec<NewRecipient>, Ap
     let mut seen = HashSet::new();
     let mut checked = Vec::with_capacity(all.len());
     for (kind, recipient) in all {
-        let recipient = check_one(kind, recipient)?;
+        let recipient = check_any(kind, recipient, slot)?;
         if !seen.insert(recipient.recipient_id) {
             return Err(ApiError::EnvelopeHasDuplicateRecipients);
         }
@@ -264,6 +268,14 @@ pub(crate) fn checked_id(raw: &str) -> Result<u32, ApiError> {
 /// what an answer says in place of a code, and a new recipient has none to
 /// keep.
 pub fn check_one(kind: RecipientKind, input: RecipientInput) -> Result<NewRecipient, ApiError> {
+    check_any(kind, input, None)
+}
+
+fn check_any(
+    kind: RecipientKind,
+    input: RecipientInput,
+    slot: Option<u32>,
+) -> Result<NewRecipient, ApiError> {
     let recipient_id = checked_id(input.recipient_id.as_deref().unwrap_or_default())?;
     if input.require_id_lookup == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
@@ -273,7 +285,8 @@ pub fn check_one(kind: RecipientKind, input: RecipientInput) -> Result<NewRecipi
         return Err(ApiError::InvalidRequestParameter);
     }
     let email = input.email.unwrap_or_default();
-    if !email_is_valid(&email) {
+    let unknown = slot == Some(recipient_id) && email.is_empty();
+    if !unknown && !email_is_valid(&email) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
         });
@@ -1901,7 +1914,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            check_new(Some(all)).unwrap_err(),
+            check_new(Some(all), None).unwrap_err(),
             ApiError::EnvelopeHasDuplicateRecipients
         );
     }

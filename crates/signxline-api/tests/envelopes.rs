@@ -2113,14 +2113,14 @@ async fn update_with_a_workflow_refused() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "created").await;
-    for (steps, code) in [
-        (json!([{}]), "INVALID_REQUEST_BODY"),
+    for (workflow, code) in [
+        (json!({"workflowSteps": [{}]}), "INVALID_REQUEST_BODY"),
         (
-            json!([{"recipientRouting": {"rules": {"a": 1}}}]),
+            json!({"scheduledSending": {"bulkListId": "x"}}),
             "NOT_IMPLEMENTED_IN_THIS_RELEASE",
         ),
     ] {
-        let body = json!({"status": "sent", "workflow": {"workflowSteps": steps}});
+        let body = json!({"status": "sent", "workflow": workflow});
         assert_code(&update(&e, &token, id, "", &body).await, code);
     }
     let row = read_envelope(&e, id).await;

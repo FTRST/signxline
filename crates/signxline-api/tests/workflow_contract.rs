@@ -13,7 +13,7 @@ async fn refuses_every_entry() {
     let token = e.token_a(&e.sender_a).await;
     let path = account_path(e.a.id, "/envelopes");
     for body in [
-        json!({"workflow":{"workflowSteps":[{"recipientRouting":{"rules":{}}}]}}),
+        json!({"workflow":{"scheduledSending":{"bulkListId":"x"}}}),
         json!({"recipients":{"inPersonSigners":null}}),
         json!({"recipients":{"carbonCopies":[{"BULKSENDV2RECIPIENT":true}]}}),
         json!({"customFields":{"textCustomFields":[{"name":"MailingListId","value":"1"}]}}),
@@ -102,7 +102,7 @@ async fn refuses_every_entry() {
             "Envelopes_PutEnvelope",
             Method::PUT,
             "",
-            json!({"workflow":{"workflowSteps":[{"recipientRouting":{"rules":{"a":1}}}]}}),
+            json!({"workflow":{"scheduledSending":{"bulkListId":"x"}}}),
         ),
         (
             "Recipients_PostRecipients",

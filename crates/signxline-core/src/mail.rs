@@ -17,6 +17,8 @@ pub enum MailKind {
     Completed,
     /// To the sender: a planned send went back to a draft.
     NotSent,
+    /// To the sender: no condition held, and a signer was skipped.
+    NoMatch,
 }
 
 /// Whom a mail goes to.

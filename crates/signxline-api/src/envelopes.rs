@@ -168,11 +168,12 @@ pub async fn create_envelope(
         .map(|v| crate::notices::resolve_notification(v, state.config.default_expiry_days))
         .transpose()?;
     let visibility = crate::visibility::definition(&definition)?;
+    let slot = definition.workflow.as_ref().and_then(|w| w.slot());
     let workflow = match definition.workflow.take() {
         Some(input) => Some(input.edit(now_millis(&*state.oauth.clock))?),
         None => None,
     };
-    let checked = check_definition(definition, &*state.converter)?;
+    let checked = check_definition(definition, slot, &*state.converter)?;
     let envelope_id = EnvelopeId::new();
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
@@ -324,6 +325,7 @@ struct CheckedDefinition {
 /// is `false`.
 fn check_definition(
     d: EnvelopeDefinition,
+    slot: Option<u32>,
     converter: &dyn Converter,
 ) -> Result<CheckedDefinition, ApiError> {
     let status = d.status.map(|s| s.to_ascii_lowercase());
@@ -337,7 +339,7 @@ fn check_definition(
     }
     check_blurb(d.email_blurb.as_deref())?;
     let documents = intake::check_documents(d.documents.unwrap_or_default(), converter)?;
-    let recipients = crate::recipients::check_new(d.recipients)?;
+    let recipients = crate::recipients::check_new(d.recipients, slot)?;
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
     let transform_pdf_fields = documents.iter().any(|doc| doc.transform_pdf_fields);
     Ok(CheckedDefinition {
@@ -1277,6 +1279,10 @@ async fn write_rows(
             tx.save_steps(account, envelope_id, w.generation, steps)
                 .await
                 .map_err(store_error)?;
+            if new.sent.is_some() {
+                let mut steps = steps.to_vec();
+                crate::workflow::bind(tx, target, w.generation, &mut steps).await?;
+            }
         }
         if w.send_due.is_some() {
             crate::timers::set_dispatch(tx, &w).await?;

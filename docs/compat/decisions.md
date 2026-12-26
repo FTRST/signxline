@@ -2850,6 +2850,45 @@ admin can void the envelope.
 may be sending back what it read, except for the values that ask for a pause or
 its end.
 
+## D-0255 Conditional recipients
+
+A step with `recipientRouting` chooses its signer by what earlier signers
+answered. `how-to/use-conditional-recipients` shows one rule with two people and
+two conditions on a checkbox. We support one such signer per envelope: by email,
+without `clientUserId`, access code or signing group. Until somebody is chosen,
+the recipient is a placeholder. Its address may be a dummy or missing, and nobody
+writes to it. The step adds no pause of its own.
+
+Limits: eight people, 32 conditions and eight filters per condition. A filter
+names a field of a signer with a lower routing order, by `tabId` or by a
+`tabLabel` that only one of that signer's fields has. It is tied to the field
+when the envelope is sent. Checkboxes know `equals` and `selected`. Text and
+amounts also know `filled` and the four comparisons of numbers. An unchecked box
+is an answer, `false`.
+
+The guide says that every test of a rule has to hold, and its example has
+opposite conditions for two people. So a person is chosen if all conditions
+with their `recipientLabel` hold. If several people qualify, the rule with the
+lowest `order` wins, and in it the person with the lowest condition order. The
+guide doesn't cover this case.
+
+The choice is made once, when the routing order is reached and before a delay
+starts. The audit trail has the result without the address. The people who were
+not chosen show up only in the workflow that senders and admins read. Connect
+messages and certificates leave the placeholder out until somebody is chosen.
+
+If nobody qualifies, the signer is skipped for good and the sender gets a mail.
+Others at the same order still wait for its delay. The documentation we read
+doesn't cover this. As a filter always needs an earlier signer, an envelope can't
+be completed without any signature.
+
+Before the send we try the completion with each person and without any. If one
+of these can't be printed, the send fails. While the choice is open, the
+placeholder, the rules and the fields they use can't be changed.
+
+If the sender's user is disabled or has left the account when the choice is
+made, the invitation waits for them as at the end of a delay (D-0254).
+
 ## D-0257 Document visibility
 
 All local accounts can enable signer visibility when creating an envelope.

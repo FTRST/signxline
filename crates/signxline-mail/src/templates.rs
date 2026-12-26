@@ -81,6 +81,8 @@ fn subject_line(kind: MailKind, vars: &Vars<'_>) -> String {
     } = vars;
     let blank = subject.trim().is_empty();
     match kind {
+        MailKind::NoMatch if blank => "A conditional signer was skipped".into(),
+        MailKind::NoMatch => format!("Signer skipped: {subject}"),
         MailKind::NotSent if blank => "Your documents were not sent".into(),
         MailKind::NotSent => format!("Not sent: {subject}"),
         MailKind::Completed if blank => "Documents completed".into(),
@@ -128,6 +130,14 @@ fn blocks<'a>(
     };
     let mut out = Vec::new();
     match kind {
+        MailKind::NoMatch => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!(
+                "None of the conditions you set for a signer of {what} was met, so nobody was \
+                 asked to sign in that place. Everyone else goes on as planned. If that isn’t \
+                 what you want, void the envelope before it is completed."
+            )));
+        }
         MailKind::NotSent => {
             out.push(greeting(to_name));
             out.push(Paragraph(format!(

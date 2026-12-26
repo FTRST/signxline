@@ -1,4 +1,5 @@
 //! Workflow resources share the envelope's optimistic write and audit.
+use crate::envelopes::store_error;
 use crate::{
     envelopes::{PathParams, path_envelope_id, path_param},
     error::ApiError,
@@ -22,6 +23,10 @@ use signxline_core::{
 use signxline_store::{RecipientRow, StepRow, WorkflowRow};
 use std::sync::{Arc, OnceLock};
 use time::{Date, Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+
+pub(crate) mod conditions;
+use conditions::{Routing, RoutingInput};
+use signxline_core::conditions::BoundFilter;
 
 fn digits(s: &str) -> Result<u32, ApiError> {
     if !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -175,7 +180,6 @@ pub(crate) fn countdown<'a>(
         .current_step_id
         .as_ref()?;
     let s = steps.iter().find(|s| s.step_id == *id)?;
-    delay(s)?;
     Some((s, s.resume_at?))
 }
 
@@ -210,17 +214,12 @@ pub struct StepInput {
     status: Option<String>,
     #[serde(default, deserialize_with = "crate::model::unless_empty")]
     delayed_routing: Option<DelayInput>,
-    #[serde(default, deserialize_with = "crate::fields::asks")]
-    recipient_routing: bool,
+    #[serde(default, deserialize_with = "crate::model::unless_empty")]
+    recipient_routing: Option<RoutingInput>,
 }
 
 impl StepInput {
     fn row(self, now: OffsetDateTime) -> Result<StepRow, ApiError> {
-        if self.recipient_routing {
-            return Err(ApiError::NotImplementedInThisRelease {
-                field: "recipientRouting",
-            });
-        }
         if self.action != "pause_before"
             || self.trigger_on_item != "routing_order"
             || self.status.is_some_and(|s| s != "pending")
@@ -231,7 +230,9 @@ impl StepInput {
         if let Some(delay) = self.delayed_routing {
             rule["delay"] = one_rule(delay.rules, now, false)?;
         }
-        Ok(StepRow {
+        let routing = self.recipient_routing.map(RoutingInput::check);
+        let routing = routing.transpose()?;
+        let mut step = StepRow {
             step_id: uuid::Uuid::new_v4().to_string(),
             routing_order: digits(&self.item_id.ok_or(Invalid)?)?,
             rule,
@@ -241,7 +242,11 @@ impl StepInput {
             completed_at: None,
             selected_rule_order: None,
             selected_label: None,
-        })
+        };
+        if let Some(routing) = routing {
+            routing.store(&mut step)?;
+        }
+        Ok(step)
     }
 }
 
@@ -254,6 +259,65 @@ pub(crate) fn validate_graph(steps: &[StepRow], actors: &[RecipientState]) -> Re
                 .any(|r| r.kind.can_act() && r.routing_order == s.routing_order)
         {
             return Err(Invalid);
+        }
+    }
+    let mut conditional = 0;
+    for s in steps {
+        if let Some(routing) = Routing::of(s)? {
+            conditional += 1;
+            if conditional > 1 || !routing.fits(s.routing_order, actors) {
+                return Err(Invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The step with the conditional signer, and their rules.
+pub(crate) fn conditional(steps: &[StepRow]) -> Result<Option<(&StepRow, Routing)>, ApiError> {
+    for s in steps {
+        if let Some(routing) = Routing::of(s)? {
+            return Ok(Some((s, routing)));
+        }
+    }
+    Ok(None)
+}
+
+/// The signer nobody has been chosen for, yet or at all. Only those who manage
+/// the envelope hear of them.
+pub(crate) fn open_slot(steps: &[StepRow]) -> Result<Option<u32>, ApiError> {
+    let found = conditional(steps)?;
+    Ok(found
+        .filter(|(s, _)| s.selected_label.is_none())
+        .map(|(_, routing)| routing.slot))
+}
+
+/// Ties the conditions to the fields that were placed, when the envelope is
+/// sent. Only the conditional signer may be without an address.
+pub(crate) async fn bind(
+    tx: &mut dyn signxline_store::Tx,
+    target: &Target<'_>,
+    generation: u64,
+    steps: &mut [StepRow],
+) -> Result<(), ApiError> {
+    let (a, v, id) = (target.account().id, target.viewer(), target.envelope_id);
+    let rows = tx.recipients(a, &v, id).await.map_err(store_error)?;
+    let slot = open_slot(steps)?;
+    let mut nobody = rows.iter().filter(|r| r.email.is_empty());
+    if let Some(r) = nobody.find(|r| Some(r.recipient_id) != slot) {
+        return Err(ApiError::InvalidEmailAddressForRecipient {
+            recipient_id: r.recipient_id.to_string(),
+        });
+    }
+    for step in &mut *steps {
+        if let Some(mut routing) = Routing::of(step)? {
+            let tabs = tx.tabs(a, &v, id, &Default::default()).await;
+            routing.bind(step.routing_order, &rows, &tabs.map_err(store_error)?)?;
+            routing.store(step)?;
+            tx.save_steps(a, id, generation, steps)
+                .await
+                .map_err(store_error)?;
+            break;
         }
     }
     Ok(())
@@ -385,6 +449,9 @@ fn step_value(s: &StepRow) -> Result<Value, ApiError> {
     if delay(s).is_some() {
         value["delayedRouting"] = delay_value(s)?;
     }
+    if let Some(routing) = Routing::of(s)? {
+        value["recipientRouting"] = routing.value();
+    }
     Ok(value)
 }
 
@@ -494,6 +561,12 @@ fn edit<T>(f: &Fresh, mut edit: Edit, value: T) -> Result<Change<T>, ApiError> {
     Ok(c)
 }
 impl WorkflowInput {
+    /// The `recipientId` of the conditional signer, who needs no address.
+    pub(crate) fn slot(&self) -> Option<u32> {
+        let mut steps = self.workflow_steps.iter().flatten();
+        steps.find_map(|s| s.recipient_routing.as_ref()?.slot())
+    }
+
     /// Whether it asks to end a hold rather than to describe a workflow.
     pub(crate) fn resumes(&self) -> bool {
         self.workflow_status
@@ -653,7 +726,16 @@ pub fn put_step(
         {
             return Err(Frozen);
         }
+        let routing = Routing::of(s)?;
         *s = new.clone();
+        if f.envelope.sent_at.is_some() {
+            // The recipients were tried and their conditions tied to fields.
+            match (routing, Routing::of(s)?) {
+                (None, None) => {}
+                (Some(old), Some(new)) if old.same(&new) => old.store(s)?,
+                _ => return Err(Frozen),
+            }
+        }
         step_value(s)
     })
 }
@@ -827,6 +909,18 @@ pub(crate) fn check_edit<T>(f: &Fresh, c: &Change<T>) -> Result<(), ApiError> {
             })
         {
             return Err(Frozen);
+        }
+        let open = conditional(&f.steps)?
+            .filter(|(s, _)| s.status != GateState::Released || s.skipped_recipient().is_some());
+        if let Some((s, routing)) = open {
+            let deleted = &c.tab_edits.deleted;
+            let decides = |f: &BoundFilter| deleted.iter().any(|t| t.0 == f.placed_id);
+            let slot = |r: &RecipientRow| r.recipient_id == routing.slot;
+            if c.recipients_changed.iter().any(slot)
+                || (s.status == GateState::Pending && routing.placed().any(decides))
+            {
+                return Err(Frozen);
+            }
         }
     } else if c.definition.is_none() && validate_graph(&f.steps, &c.state.recipients).is_err() {
         return Err(ApiError::RecipientUpdateFailed);

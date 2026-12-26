@@ -354,6 +354,7 @@ impl<'a> Target<'a> {
 }
 
 /// An envelope as it is now, read in one transaction.
+#[derive(Clone)]
 pub struct Fresh {
     pub(crate) steps: Vec<StepRow>,
     pub(crate) access: Vec<signxline_core::visibility::AccessPair>,
@@ -1653,6 +1654,146 @@ async fn still_member(
             .any(|m| m.account_id == account))
 }
 
+/// What the answers made of the conditional signer.
+struct Decision {
+    step_id: String,
+    slot: u32,
+    /// None: no condition held, and the signer is skipped.
+    chosen: Option<(signxline_core::conditions::OptionKey, String, String)>,
+    /// Their turn has come, but the sender is gone.
+    blocked: bool,
+}
+
+impl Decision {
+    /// The slot's row with the chosen person in it.
+    fn signer(&self, fresh: &Fresh) -> Option<RecipientRow> {
+        let (_, name, email) = self.chosen.as_ref()?;
+        let row = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id == self.slot)?;
+        Some(RecipientRow {
+            name: name.clone(),
+            email: email.clone(),
+            ..row.clone()
+        })
+    }
+
+    fn step<'a>(&self, steps: &'a mut [StepRow]) -> Option<&'a mut StepRow> {
+        steps.iter_mut().find(|s| s.step_id == self.step_id)
+    }
+
+    fn record(&self, steps: &mut [StepRow]) -> Result<(), ApiError> {
+        let step = self.step(steps).ok_or(ApiError::Internal)?;
+        if let Some((key, _, _)) = &self.chosen {
+            step.selected_rule_order = Some(key.rule_order);
+            step.selected_label = Some(key.label.clone());
+        }
+        Ok(())
+    }
+
+    /// The timer looks for the sender again, as at the end of a delay.
+    fn block(&self, steps: &mut [StepRow], now: OffsetDateTime) {
+        if self.blocked
+            && let Some(step) = self.step(steps)
+        {
+            step.resume_at = Some(millis(now));
+        }
+    }
+
+    fn audit(&self, status: EnvelopeStatus) -> (Effect, EnvelopeStatus) {
+        let mut details = BTreeMap::from([
+            ("step_id".to_owned(), self.step_id.clone()),
+            ("recipient_id".to_owned(), self.slot.to_string()),
+        ]);
+        let result = match &self.chosen {
+            Some((key, _, _)) => {
+                details.insert("rule_order".into(), key.rule_order.to_string());
+                "chosen"
+            }
+            None => "no_match",
+        };
+        details.insert("result".into(), result.into());
+        (audit_effect("workflow_decision", details), status)
+    }
+}
+
+/// Decides who the conditional signer is once `change` reaches their routing
+/// order, from the answers of everyone who has finished, this change's own
+/// included. It puts what follows into the change's state: they are next, or a
+/// delay runs, or nobody matched and they are skipped.
+async fn decide<T>(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    fresh: &Fresh,
+    change: &mut Change<T>,
+) -> Result<Option<Decision>, ApiError> {
+    use crate::workflow::conditions::Answers;
+    let RoutePhase::Waiting(order) = change.state.route_plan.phase else {
+        return Ok(None);
+    };
+    let reached = crate::workflow::conditional(&fresh.steps)?
+        .filter(|(s, _)| s.routing_order == order && s.status == GateState::Pending);
+    let Some((step, routing)) = reached else {
+        return Ok(None);
+    };
+    let rules = routing.bound().ok_or(ApiError::Internal)?;
+    let (account, viewer) = (target.account().id, target.viewer());
+    let mut tabs = tx
+        .tabs(account, &viewer, target.envelope_id, &TabFilter::default())
+        .await
+        .map_err(store_error)?;
+    if let Some(values) = change.signing.as_ref().and_then(|s| s.values.as_ref()) {
+        for new in signed_tabs::filled(&fresh.tabs, values)? {
+            if let Some(tab) = tabs.iter_mut().find(|t| t.tab_id == new.tab_id) {
+                *tab = new;
+            }
+        }
+    }
+    let answers = Answers::of(&tabs, |id| {
+        let mut people = change.state.recipients.iter();
+        people.any(|r| r.recipient_id == id && r.status_times.completed.is_some())
+    });
+    let key = signxline_core::conditions::choose(|f| answers.get(f), rules);
+    let chosen = match key {
+        Some(key) => {
+            let (key, who) = routing
+                .choices()
+                .find(|(k, _)| *k == key)
+                .ok_or(ApiError::Internal)?;
+            Some((key, who.name.clone(), who.email.clone()))
+        }
+        None => None,
+    };
+    let state = &mut change.state;
+    if chosen.is_none() {
+        state.route_plan.skipped.insert(routing.slot);
+    }
+    let alone = !state.recipients.iter().any(|r| {
+        r.kind.can_act()
+            && r.routing_order == order
+            && !state.route_plan.skipped.contains(&r.recipient_id)
+    });
+    let mut blocked = false;
+    if alone {
+        signxline_core::workflow::enter_order(state, target.now);
+    } else if step.rule.get("delay").is_none() {
+        // They would be invited in the sender's name.
+        blocked = !still_member(tx, account, fresh.envelope.sender_user_id).await?;
+        if !blocked {
+            signxline_core::workflow::release_order(state, order, target.now)
+                .map_err(|_| ApiError::Internal)?;
+        }
+    }
+    change.several = true;
+    Ok(Some(Decision {
+        step_id: step.step_id.clone(),
+        slot: routing.slot,
+        chosen,
+        blocked,
+    }))
+}
+
 async fn write_once<T, F>(
     target: &Target<'_>,
     version: Option<u64>,
@@ -1704,7 +1845,7 @@ where
     } else {
         Held::default()
     };
-    let change = f(&fresh, &held)?;
+    let mut change = f(&fresh, &held)?;
     if fresh.failed() {
         use signxline_core::envelope::Action;
         let action = if fresh.envelope.folder != change.state.folder {
@@ -1732,8 +1873,20 @@ where
         // It goes out in the sender's name. The hold stays.
         return Err(ApiError::WorkflowUpdateNotAllowed.into());
     }
+    let trial = change.trial_mode(fresh.envelope.status);
+    let decision = decide(&mut *tx, target, &fresh, &mut change).await?;
     let envelope = change.envelope(&fresh.envelope, target.now);
-    let recipients = change.recipients(&fresh.recipients)?;
+    let mut recipients = change.recipients(&fresh.recipients)?;
+    if let Some(row) = decision.as_ref().and_then(|d| d.signer(&fresh)) {
+        match recipients
+            .updated
+            .iter_mut()
+            .find(|r| r.recipient_id == row.recipient_id)
+        {
+            Some(r) => (r.name, r.email) = (row.name, row.email),
+            None => recipients.updated.push(row),
+        }
+    }
     // Spec §9.2: only a caller's change of a draft, one that stays a draft,
     // clears or enqueues anything (module documentation).
     let clearing = target.is_caller()
@@ -1752,7 +1905,6 @@ where
         )
         .into());
     }
-    let trial = change.trial_mode(fresh.envelope.status);
     if budget.is_some() && trial != TrialMode::Required {
         return Err(WriteError::Lost);
     }
@@ -1825,7 +1977,14 @@ where
         if change.resume {
             p.manual_hold = false;
         }
+        if let Some(d) = &decision {
+            d.record(&mut steps)?;
+        }
         route_events = advance_steps(&mut steps, &change.state, target.now)?;
+        if let Some(d) = &decision {
+            route_events.insert(0, d.audit(change.state.status));
+            d.block(&mut steps, target.now);
+        }
         set_phase(p, &steps, &change.state)?;
     }
     if steps.iter().any(|step| {
@@ -2055,6 +2214,10 @@ where
     }
     events.extend(route_events);
     append_audit(&mut *tx, target, events).await?;
+    if sending {
+        let generation = policy.as_ref().map_or(0, |p| p.generation);
+        crate::workflow::bind(&mut *tx, target, generation, &mut steps).await?;
+    }
     if trial == TrialMode::Required && target.state.preparer.trial() {
         let accepted = if let Some((prep, run)) = budget {
             let accepted = crate::complete::accept_trial(&mut *tx, target, &prep).await?;
@@ -2069,6 +2232,9 @@ where
             let prep = crate::complete::trial(tx, target, change.deadline).await?;
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
+    }
+    if decision.is_some_and(|d| d.chosen.is_none()) {
+        tell_sender(&mut *tx, target, mail::MailKind::NoMatch).await?;
     }
     commit_route(
         &mut *tx,
@@ -2123,7 +2289,8 @@ pub(crate) fn advance_steps(
         }
         let action = match (step.status, next) {
             (GateState::Pending, GateState::Waiting) => "workflow_trigger",
-            (GateState::Waiting, GateState::Released) => "workflow_release",
+            // A conditional step only waits if it has a delay.
+            (GateState::Pending | GateState::Waiting, GateState::Released) => "workflow_release",
             (GateState::Pending | GateState::Waiting, GateState::Skipped) => "workflow_skip",
             _ => return Err(ApiError::EnvelopeInvalidStatus),
         };
@@ -2144,7 +2311,8 @@ pub(crate) fn advance_steps(
                         "reason".into(),
                         match next {
                             GateState::Waiting => "order_reached",
-                            GateState::Released if step.resume_at.is_some() => "delay_over",
+                            GateState::Released if step.rule.get("delay").is_some() => "delay_over",
+                            GateState::Released if step.rule.get("routing").is_some() => "decided",
                             GateState::Released => "resumed",
                             _ => "no_actor",
                         }
@@ -2345,18 +2513,23 @@ pub(crate) async fn dispatch_due(
     if enforced {
         crate::visibility::after_edit(tx, target, &fresh, true).await?;
     }
-    enqueue_mail(
-        tx,
-        &MailRow {
-            notice: None,
-            carries_warning: false,
-            id: Uuid::new_v4(),
-            to: MailTarget::Sender(target.envelope_id),
-            kind: mail::MailKind::NotSent,
-            status: MailStatus::Queued,
-        },
-    )
-    .await
+    tell_sender(tx, target, mail::MailKind::NotSent).await
+}
+
+async fn tell_sender(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    kind: mail::MailKind,
+) -> Result<(), ApiError> {
+    let row = MailRow {
+        notice: None,
+        carries_warning: false,
+        id: Uuid::new_v4(),
+        to: MailTarget::Sender(target.envelope_id),
+        kind,
+        status: MailStatus::Queued,
+    };
+    enqueue_mail(tx, &row).await
 }
 
 /// The delay of the current step is over: `tx` holds the envelope's lock and has

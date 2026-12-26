@@ -226,6 +226,7 @@ impl Held {
             MailKind::Voided => status == Voided && told,
             MailKind::Completed => status == EnvelopeStatus::Completed && self.same_address,
             MailKind::NotSent => status == EnvelopeStatus::Created,
+            MailKind::NoMatch => matches!(status, Sent | Delivered | EnvelopeStatus::Completed),
         }
     }
 
@@ -419,7 +420,8 @@ async fn send(
         | MailKind::Warning
         | MailKind::Voided
         | MailKind::Completed
-        | MailKind::NotSent => to,
+        | MailKind::NotSent
+        | MailKind::NoMatch => to,
     };
     let subject = to.map_or_else(
         || held.envelope.email_subject.clone(),

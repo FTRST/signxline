@@ -767,6 +767,7 @@ pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
         MailKind::Voided => "voided",
         MailKind::Completed => "completed",
         MailKind::NotSent => "not_sent",
+        MailKind::NoMatch => "no_match",
     }
 }
 
@@ -779,6 +780,7 @@ fn mail_kind_from_db(s: &str) -> Result<MailKind, StoreError> {
         "voided" => Ok(MailKind::Voided),
         "completed" => Ok(MailKind::Completed),
         "not_sent" => Ok(MailKind::NotSent),
+        "no_match" => Ok(MailKind::NoMatch),
         _ => Err(StoreError::Db(format!("unknown mail kind {s:?}"))),
     }
 }

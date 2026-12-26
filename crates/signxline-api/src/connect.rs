@@ -529,7 +529,10 @@ pub(crate) async fn enqueue(
     let restricted = signxline_connect::payload::delivery_scope(false, policy.as_ref())
         == signxline_connect::payload::DeliveryScope::Metadata;
     let snapshot = if !restricted && any(Settings::wants_summary) {
-        let now = Fresh::read_held(&mut *tx, target).await?;
+        let mut now = Fresh::read_held(&mut *tx, target).await?;
+        if let Some(slot) = crate::workflow::open_slot(&now.steps)? {
+            now.recipients.retain(|r| r.recipient_id != slot);
+        }
         // The documents as `GET` embeds them, with their page lists read in
         // this transaction (Plan 1.4b Task 9c).
         let documents = if any(Settings::wants_documents) {

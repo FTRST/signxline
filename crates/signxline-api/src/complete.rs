@@ -60,6 +60,7 @@ pub async fn rescue(store: &dyn Store) -> Result<()> {
 }
 
 type Source = (BlobMeta, Vec<PageRow>, [u8; 32], Option<u32>);
+#[derive(Clone)]
 pub(crate) struct Input {
     laid: Vec<signxline_store::LaidValue>,
     kept: Vec<Vec<u8>>,
@@ -95,6 +96,9 @@ pub(crate) async fn inputs(
     trial: bool,
 ) -> Result<Input> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
+    if !trial && let Some(slot) = crate::workflow::open_slot(&fresh.steps)? {
+        fresh.recipients.retain(|r| r.recipient_id != slot);
+    }
     let sender = tx
         .get_user(fresh.envelope.sender_user_id)
         .await?
@@ -1500,6 +1504,7 @@ pub(crate) async fn trial(
     let (input, key) = trial_input(&mut *tx, t).await?;
     let dates = key.dates.clone();
     tx.rollback().await.map_err(store_error)?;
+    let outcomes = outcomes(&input.fresh)?;
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
     let base = trial_weight(bytes, input.fresh.tabs.len());
@@ -1511,12 +1516,23 @@ pub(crate) async fn trial(
             .acquire_many(weight)
             .await
             .map_err(|_| ApiError::Internal)?;
-        crate::render::TRIAL_WIDTH
-            .scope(width, run_trial(input, t, dates))
-            .await
+        let each = async {
+            let mut least: Option<signxline_store::EnvelopePrepRow> = None;
+            for outcome in &outcomes {
+                let prep = run_trial(outcome.of(&input), t, dates.clone()).await?;
+                if least
+                    .as_ref()
+                    .is_none_or(|l| prep.completion_budget < l.completion_budget)
+                {
+                    least = Some(prep);
+                }
+            }
+            least.ok_or(ApiError::Internal)
+        };
+        crate::render::TRIAL_WIDTH.scope(width, each).await
     };
     let mut prep = if let Some(end) = deadline {
-        let end = end + trial_time(pages);
+        let end = end + trial_time(pages) * outcomes.len() as u32;
         let result = tokio::time::timeout_at(end, work).await.map_err(|_| {
             tracing::warn!(pages, "no time left to try the completion of an envelope");
             ApiError::Busy
@@ -1535,6 +1551,60 @@ pub(crate) async fn trial(
         prep.completion_budget = Some(old.min(new));
     }
     Ok(Box::new(TrialBudget { key, prep }))
+}
+
+/// Who signs in the end, as far as the answers can change it.
+enum Outcome {
+    Settled,
+    Chosen {
+        slot: u32,
+        name: String,
+        email: String,
+    },
+    Skipped(u32),
+}
+
+/// Every one of them has to work out: the signers can't be asked again.
+fn outcomes(f: &Fresh) -> Result<Vec<Outcome>, ApiError> {
+    use signxline_core::workflow::GateState;
+    let Some((step, routing)) = crate::workflow::conditional(&f.steps)? else {
+        return Ok(vec![Outcome::Settled]);
+    };
+    let slot = routing.slot;
+    if step.status != GateState::Pending {
+        let skipped = step.skipped_recipient() == Some(slot);
+        return Ok(vec![if skipped {
+            Outcome::Skipped(slot)
+        } else {
+            Outcome::Settled
+        }]);
+    }
+    let chosen = routing.choices().map(|(_, who)| Outcome::Chosen {
+        slot,
+        name: who.name.clone(),
+        email: who.email.clone(),
+    });
+    Ok(chosen.chain([Outcome::Skipped(slot)]).collect())
+}
+
+impl Outcome {
+    fn of(&self, input: &Input) -> Input {
+        let mut input = input.clone();
+        let f = &mut input.fresh;
+        match self {
+            Outcome::Settled => {}
+            Outcome::Chosen { slot, name, email } => {
+                for r in f.recipients.iter_mut().filter(|r| r.recipient_id == *slot) {
+                    (r.name, r.email) = (name.clone(), email.clone());
+                }
+            }
+            Outcome::Skipped(slot) => {
+                f.recipients.retain(|r| r.recipient_id != *slot);
+                f.tabs.retain(|t| t.recipient_id != *slot);
+            }
+        }
+        input
+    }
 }
 
 /// What the trial adds to the time of a send. Every page is drawn several
