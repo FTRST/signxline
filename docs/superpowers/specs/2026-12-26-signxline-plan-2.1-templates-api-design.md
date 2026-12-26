@@ -1,0 +1,385 @@
+# signxline — Plan 2.1 Design: Templates API
+
+- **Status:** Draft of 2026-12-26. The decisions in §9 are the builder's. The
+  maintainer hasn't seen them, and the claim on #11 isn't confirmed yet. §10
+  lists what the maintainer should look at first. §4 to §7 give the rules; the
+  tables, the SQL and each operation's errors are written down in the next pass,
+  once D-0210 is agreed.
+- **Item:** [Plan 2.1](../../paths/plan-2.1-templates-api.md), issue
+  [#11](https://github.com/occupysaas/signxline/issues/11)
+- **Parent:** [roadmap](2026-11-06-signxline-roadmap-design.md) §3.6 and §7.2;
+  [breakdown](2026-11-06-signxline-breakdown-estimates.md) §3
+- **Beside it:** [Plan 2.2](2026-12-26-signxline-plan-2.2-template-format-design.md)
+  (merged) and [Plan 2.5](2026-12-26-signxline-plan-2.5-workflow-features-design.md)
+  (design merged; its branch `plan-2.5-workflow-features` exists)
+- **Sources:** the code of `main` at `6ff8eed`; DocuSign's MIT-licensed
+  `esignature.rest.swagger-v2.1.json` at commit
+  `858a3ae59b0edbc8beea4fa3a6d7fe803833dd68` (the file of `api/README.md`); the
+  public pages below, read 2026-12-26; the MIT-licensed example programs at
+  the commits of `tests/conformance/pins.toml`; `src/model/Text.js` of the
+  MIT-licensed `docusign-esign-node-client` at tag `v8.5.0`. No DocuSign
+  account or service was looked at.
+  - `/docs/esign-rest-api/esign101/concepts/templates/`, with `creating/`,
+    `composite/` and `sharing/`
+  - `/docs/esign-rest-api/how-to/set-template-tab-values/`
+  - `/docs/esign-rest-api/reference/templates/templates/`
+  - `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`
+- **Decision IDs:** D-0210 to D-0219.
+- **How this was written:** drafted with Claude (Fable 5.2) against the code
+  and the sources above; the pull request says so.
+
+## 1. Purpose
+
+Someone stores a contract once, with the places to sign and the people as
+roles: "buyer", "seller". Each time it is used, a request names the people for
+the roles, and an ordinary envelope comes out. A request can also put several
+stored templates and its own documents together into one envelope.
+
+### 1.1 Done when
+
+1. A template can be created, read, listed, changed and deleted through the
+   API, with its documents, recipients, tabs and custom fields.
+2. `POST /envelopes` with `templateId` and `templateRoles` makes an envelope
+   from a stored template, as a draft or sent.
+3. Tabs sent with a role set the values of the template's tabs.
+4. `POST /envelopes` with `compositeTemplates` makes an envelope from stored
+   templates, inline templates and documents of the request.
+5. Tests of our own send the requests of these four example programs, as each
+   of the four languages builds them, and the envelopes can be signed:
+   "Create a template", "Use a template", "Add a document to a template" and
+   "Set template tab values". Running the programs themselves is Plan 2.6.
+
+### 1.2 Out of scope
+
+- The native template format (Plan 2.2): §8.
+- The console and its views (Plan 2.3), reflowed signing (2.4), workflow,
+  notification, visibility and bulk send on templates (they follow Plan 2.5).
+- Sharing with users and groups (Plan 3.2), brands (3.3).
+- Everything in §3.2.
+
+### 1.3 What would make this a failure
+
+- An envelope made from a template passes a check that the same envelope sent
+  directly wouldn't pass.
+- A template can be sent or signed as if it were an envelope, or shows up in a
+  list of envelopes.
+- A person or a place to sign is left out and nobody is told, other than where
+  the documentation says so (§5.1).
+- A user sees or uses a template of another account or another user.
+
+## 2. Approaches
+
+### 2.1 Where a template is kept (D-0210)
+
+The contract treats a template as an envelope that is not sent. Most of its 72
+operations on templates mirror the operations of a draft: documents, recipients, tabs,
+custom fields, pages, and also lock, notification, workflow and visibility.
+The bodies are the same definitions (`envelopeDefinition`, `templateRecipients`,
+`templateTabs`), and so are the answers (`recipients`, `tabs`,
+`envelopeDocument`).
+
+| | Approach | For | Against |
+|---|---|---|---|
+| A | Tables of their own: `template`, `template_document`, `template_recipient`, `template_tab` and so on | Old servers never see them. Nothing of the envelope code changes. | About 40 store methods twice more in each driver, and `recipients.rs`, `tabs.rs`, `documents.rs`, `custom_fields.rs` and `write.rs` (about 11,000 lines) a second time. Every later feature of envelopes has to be built again for templates. The two drift apart. |
+| B | **A template is a row of `envelope` with a kind, and its documents, recipients, tabs and custom fields are rows of the same tables. Chosen.** | One way to write (`write.rs`, D-0137): the same checks, the same errors, the same audit chain. A template operation is a thin route onto the code of a draft. What Plan 2.5 builds for envelopes comes to templates with a route. | Old servers would take a template for a draft: the migration needs `-- oldest-server: this`, or two releases (§7). Every query on `envelope` must say which kind it means. |
+| C | One row per template that holds its recipients, tabs and fields as JSON | Few store methods. One read gives a consistent template. | The code of a draft works on rows inside a transaction, so its rules for adding, changing and removing would be written again for JSON. A stored format that old servers can damage by writing it back. |
+
+B is chosen because the rules of a draft are the largest part of the work, and
+they are right already. What it costs is named in §7 and §10.
+
+A template is never sent. The core refuses every action but adding, changing
+and removing recipients and moving to and from the recycle bin on a template,
+so that a route wired wrongly can't send one. The store's visibility check
+takes the kind in the same statement as the account and the viewer: an
+envelope operation given a template's ID finds nothing
+(`ENVELOPE_DOES_NOT_EXIST`), and the reverse (`TEMPLATE_DOES_NOT_EXIST`,
+D-0217).
+
+### 2.2 How an envelope is made from templates
+
+| | Approach | |
+|---|---|---|
+| A | Copy the template's rows into a new envelope | Skips the checks of a create. A field that a create refuses could come in through a template. |
+| B | **Turn the request and the templates it names into one plain envelope definition, then run the ordinary create on it. Chosen.** | One path: the refused fields, the limits, the conversion, the preparation, the audit and Connect are those of every envelope. |
+
+The step that puts the definition together is a function without input or
+output of its own: the request and the templates read go in, a definition
+comes out, or an error. It lives in `signxline-core`. `POST /envelopes` calls
+it before its first check, only when the body has `templateId` or
+`compositeTemplates`. Document content of a template is read from its blob and
+handed to the intake as if it had been sent. The envelope gets copies: it never
+depends on a template afterwards.
+
+## 3. Operations
+
+### 3.1 Built
+
+25 operations, each under `/restapi/v2.1/accounts/{accountId}`:
+
+| Area | Operations |
+|---|---|
+| Templates | `Templates_PostTemplates`, `Templates_GetTemplates`, `Templates_GetTemplate`, `Templates_PutTemplate` |
+| Documents | `Documents_GetTemplateDocuments`, `Documents_PutTemplateDocuments`, `Documents_DeleteTemplateDocuments`, `Documents_GetTemplateDocument`, `Documents_PutTemplateDocument` |
+| Recipients | `Recipients_GetTemplateRecipients`, `Recipients_PostTemplateRecipients`, `Recipients_PutTemplateRecipients`, `Recipients_DeleteTemplateRecipients`, `Recipients_DeleteTemplateRecipient` |
+| Tabs of a recipient | `Recipients_GetTemplateRecipientTabs`, `Recipients_PostTemplateRecipientTabs`, `Recipients_PutTemplateRecipientTabs`, `Recipients_DeleteTemplateRecipientTabs` |
+| Tabs of a document | `Tabs_GetTemplateDocumentTabs` |
+| Custom fields | `CustomFields_GetTemplateCustomFields`, `CustomFields_PostTemplateCustomFields`, `CustomFields_PutTemplateCustomFields`, `CustomFields_DeleteTemplateCustomFields` |
+| Pages | `Pages_GetTemplatePageImages`, `Pages_GetTemplatePageImage` |
+| Folders | `Folders_PutFolderById` also takes a template's ID (D-0212) |
+
+On `Envelopes_PostEnvelopes`: `templateId`, `templateRoles` and
+`compositeTemplates`, which are refused today.
+
+Each template operation does what its envelope twin does on a draft, with the
+same body, answer and errors, except where §4 says otherwise. That is the rule
+for everything the documentation leaves open.
+
+`Templates_GetTemplates` reads `search_text` (part of the name, in any case, at
+most 48 characters), `count` and `start_position`, `order` and `order_by`
+(`name`, `modified`, `used`), `folder_types` (only `recyclebin`, also as the
+reference spells it, `recylebin`) and `include` (`recipients`, `documents`,
+`custom_fields`). It ignores the other filters, so a list can hold more than
+such a filter asks for, as the list of envelopes does.
+
+### 3.2 Not offered
+
+These have no route and answer `RESOURCE_NOT_FOUND`, like every operation
+outside the contract:
+
+- Sharing with a group (`Templates_PutTemplatePart`, `Templates_DeleteTemplatePart`)
+- Lock, notification, workflow, scheduled sending, delayed routing and
+  document visibility of a template
+- HTML definitions and previews, the edit view and the recipient preview
+- Document fields, deleting and turning a page, tabs of one page
+- Adding, changing and deleting tabs by document (the envelope has only the
+  read as well)
+- Favourites, automatic matching (`Templates_PutTemplates`,
+  `TemplatesAutoMatch_PutTemplates`)
+- Templates of an envelope that exists: `Templates_GetEnvelopeTemplates`,
+  `Templates_PostEnvelopeTemplates` and the three by document. The audit event
+  of a create names the templates it used, so the read can be built later.
+
+## 4. A template
+
+A template has a `templateId` (ours), a `name`, a `description`, an owner (the
+user who created it), `emailSubject`, `emailBlurb`, documents, recipients with
+their tabs, and custom fields. `created`, `lastModified` and `lastUsed` are
+answered. `pageCount` is answered once the pages of all its documents are
+known.
+
+**Recipients are roles.** A recipient of a template needs a `roleName`, and no
+two of one template have the same one, compared byte for byte. `name` and
+`email` may be left out, each on its own. `templateRequired` is stored (§5.1).
+Everything else is as on a draft: the three types, `routingOrder`,
+`clientUserId`, `accessCode` (hashed), `note`, `emailNotification`, tabs on
+signers only.
+
+A recipient of an envelope keeps its `roleName` from now on, and it is
+answered. Today the field is ignored.
+
+**Not prepared.** A draft is prepared by a job: its anchors are looked for and
+its form fields become tabs. A template isn't, because the document that an
+anchor is looked for in may only come with the request that uses it (§6). Its
+tabs are checked as a draft's are before its preparation. So a tab on a page
+that the document doesn't have, or a PDF that can't be opened, is found when an
+envelope is made, not when the template is stored (D-0218).
+
+**Who.** The owner and the admins of the account see, use, change and delete a
+template, as the sender and the admins do with an envelope (D-0130). `shared`
+is `false`; `true` is refused until Plan 3.2 (D-0216).
+
+**Deleting (D-0212).** The reference speaks of deleted templates and of a bin
+they stay in, but names no operation that deletes one. `PUT
+/folders/recyclebin` with the template's ID in `envelopeIds` deletes it, and a
+move out of the bin brings it back. In the bin a template follows the rules of
+a draft (D-0004): it can't be changed or used, lists leave it out, and it is
+purged after `api.draft_retention_days`.
+
+**Changing.** `Templates_PutTemplate` changes `name`, `description`,
+`emailSubject`, `emailBlurb` and `envelopeIdStamping`. Documents, recipients,
+tabs and custom fields change through their own operations. A change of a
+template never changes an envelope that was made from it.
+
+## 5. An envelope from one template
+
+`templateId` with `templateRoles`. The envelope takes the template's
+documents, recipients, tabs, custom fields, `emailSubject` and `emailBlurb`.
+An `emailSubject` or `emailBlurb` of the request that isn't empty replaces the
+template's. Custom fields of the request are added; one with the name of a
+template's field replaces its value.
+
+`documents` and `recipients` beside `templateId` are refused with
+`INVALID_REQUEST_PARAMETER`: the documentation gives composite templates for
+that. `templateRoles` without `templateId` is refused the same way.
+
+### 5.1 Roles (D-0213)
+
+- A role of the request goes to the template's recipient with the same
+  `roleName`, byte for byte. A role that the template doesn't have, and a role
+  named twice, are `INVALID_REQUEST_PARAMETER` with the path.
+- `name` and `email` come from the request where the template has none. Where
+  both have one and they differ, the request is refused with
+  `INVALID_USERNAME_FOR_RECIPIENT`, as the troubleshooting page says.
+- `clientUserId`, `routingOrder`, `accessCode` and `emailNotification` of the
+  role replace the template's when they are sent.
+- Afterwards each recipient is looked at:
+
+  | Name | Email | |
+  |---|---|---|
+  | yes | yes | A recipient of the envelope |
+  | no | no | Left out with its tabs. If the template says `templateRequired`, `INVALID_USERNAME_FOR_RECIPIENT`. |
+  | no | yes | `INVALID_USERNAME_FOR_RECIPIENT` |
+  | yes | no | `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT` |
+
+  The second row is what the troubleshooting page says: a role without a name
+  and an address "will be dropped if it is not set as required". The audit
+  event of the create names the roles left out.
+- The same holds for a draft. The query parameter `merge_roles_on_draft` is
+  ignored: recipients without a name are never kept.
+
+### 5.2 Tabs sent with a role (D-0214)
+
+The documentation: tabs are matched by label, type and document; names of
+roles and labels are compared with their case; a tab that matches none can be
+added.
+
+- An item matches the tabs of its role's recipient that are in the same list
+  (`textTabs`, `checkboxTabs` and so on) and have the same `tabLabel`, byte for
+  byte. If it has a `documentId`, only tabs on that document. It may match
+  several: each is changed.
+- A radio group matches by `groupName`, and each radio sent the radio with the
+  same `value`.
+- A matched tab is changed as `PUT …/recipients/{recipientId}/tabs` changes a
+  tab of a draft: what is sent replaces what is stored.
+- `signHereTabs`, `initialHereTabs`, `companyTabs`, `envelopeIdTabs` and
+  `fullNameTabs` match only a tab at the same page, `xPosition` and
+  `yPosition`, as the composite page says. Otherwise the item is a new tab.
+- An item that matches nothing and has a place (a position or an anchor) is a
+  new tab of that recipient, checked as any tab.
+- An item that matches nothing and has a `tabLabel` but no place is
+  `INVALID_REQUEST_PARAMETER` with its path: a label typed wrongly would
+  otherwise lose its value without a word.
+- An item with neither a label nor a place is left out and logged like an
+  ignored field. The Node example sends one: it names the fields of its added
+  text tab in a spelling that its SDK drops (`document_id`, `tab_label`,
+  `x_position`), so only `value`, `font`, `width`, `height`, `bold`, `locked`
+  and `required` arrive.
+- A label that begins or ends with `*` is compared as it stands. Matching by
+  pattern isn't built (D-0216).
+
+## 6. An envelope from composite templates (D-0215)
+
+Each item of `compositeTemplates` is put together on its own, then the items
+are joined in their order.
+
+**Inside one item**
+
+- Its templates are applied by `sequence`, from the lowest: `serverTemplates`
+  name stored templates, `inlineTemplates` carry `recipients`, `documents`,
+  `customFields` and `envelope`. `sequence` is a whole number from 1. Without
+  one, or with another value, `INVALID_REQUEST_PARAMETER`. Of two with the same
+  number, a server template comes first, then the order in the request.
+- **Documents.** If the item has `document`, that is its only document. Else
+  the documents are those of the first template in sequence that has any. A
+  `document` takes the place of a server template's document: its tabs go onto
+  it. So with `document`, a server template of the item may have one document
+  at most; more is `INVALID_REQUEST_PARAMETER`, since the tabs of the others
+  would be lost.
+- **Recipients.** A recipient of a later template with the `roleName` of one
+  already there changes it: what is sent replaces what is there, as the
+  composite page says, and its tabs follow §5.2. One without a `roleName`, or
+  with a new one, is added.
+- `emailSubject` and `emailBlurb` of an inline template's `envelope`, and
+  custom fields, replace earlier ones.
+
+**Joined**
+
+- Documents get new `documentId`s from 1, in the order of the items, and
+  recipients new `recipientId`s from 1 in the order they first appear. The
+  documentation says that these IDs change. Tabs follow their document.
+- The rule of §5.1 for names and addresses is applied.
+- Recipients of the same type with the same `name`, `email` and
+  `routingOrder` become one, with all their tabs, as the composite page says.
+  For any other field, the one that has a value gives it. Two different values
+  of `clientUserId`, `accessCode`, `note` or `emailNotification` are
+  `INVALID_REQUEST_PARAMETER`.
+- An `emailSubject` and `emailBlurb` at the top of the request, if not empty,
+  are the envelope's. Else the last ones applied are.
+- `customFields` at the top of the request are ignored and logged, as the
+  documentation says. `documents` and `recipients` at the top beside
+  `compositeTemplates` are `INVALID_REQUEST_PARAMETER`.
+
+**Documents in a multipart request.** A part names its item with
+`compositeTemplateId` in its `Content-Disposition`, beside `documentId`.
+Without it, the `documentId` must fit exactly one `document` of the request.
+
+The result is one definition. From here on it is an ordinary create, with
+`status` `created` or `sent`.
+
+## 7. Storage and upgrade
+
+One migration:
+
+- `envelope.kind`, `envelope` or `template`, with `envelope` as the default
+- `recipient.role_name` and `recipient.template_required`, both may be empty
+- a table `template` with one row per template: `name`, `description`, who
+  changed it last and when, and when it was last used. Using a template
+  writes only `last_used_at` there, so two creates at once don't collide.
+
+Its first line is `-- oldest-server: this`. A server without this plan reads
+no kind: it would list a template as a draft and could send it. CONTRIBUTING
+allows `this` before 1.0, and the changelog must then say that all servers stop
+for the upgrade. The other way takes two releases: the first adds the column
+and reads it, the second adds templates. §10 asks which one.
+
+Limits of our own (D-0218): a request may name 1000 composite templates and
+100 different stored templates. The envelope that comes out has the limits of
+every envelope.
+
+## 8. The native format (D-0219)
+
+Plan 2.2's design leaves it to Plans 2.1 and 2.3 where the server takes a
+native template. This plan doesn't take it: a template here holds documents as
+an envelope does. The contract has no field for the values of a native
+template's variables. The nearest are those of document generation
+(`docGenFormFields`), a feature of its own. Until a plan builds that, a native
+template is filled and rendered before it is uploaded, as
+`apps/signxline/tests/templates.rs` does.
+
+## 9. Decisions
+
+| | Decision | Basis |
+|---|---|---|
+| D-0210 | A template is an envelope of another kind that can't be sent. Its parts are rows of the same tables, written through `write.rs`. | Ours (§2.1) |
+| D-0211 | 25 template operations (§3.1). Each behaves as its twin does on a draft. The list ignores filters it doesn't read. | The contract; the rule is ours |
+| D-0212 | A template is deleted and restored through `PUT /folders/{folderId}`, and follows a draft's rules in the bin. | Ours: the reference names deleted templates and no operation |
+| D-0213 | Roles: matched by `roleName` with its case; a role without name and address is left out unless required; a mismatch is `INVALID_USERNAME_FOR_RECIPIENT`. | Documented (troubleshooting page). Ours: unknown and repeated roles are refused; one `roleName` once per template |
+| D-0214 | Tabs of a role: matched by list, label and document, five types by place; unmatched ones with a place are added. | Documented (composite page, how-to). Ours: a label without a match and without a place is an error; no label and no place is ignored |
+| D-0215 | Composite templates: sequence, one `document` per item, new IDs, equal recipients become one. | Documented (composite page). Ours: the order of equal sequences, one document per server template under `document`, conflicts when recipients are joined, which subject wins |
+| D-0216 | Refused by name: `shared` true, `templateLocked` true on a recipient, `defaultRecipient` true, `pdfMetaDataTemplateSequence`, `allowRecipientRecursion` true. Ignored: `merge_roles_on_draft`, and `templateLocked` and `templateRequired` on tabs, as today. Labels with `*` aren't patterns. A zip of several templates isn't taken: a create reads JSON or multipart only. | Ours (D-0005) |
+| D-0217 | `TEMPLATE_DOES_NOT_EXIST`, `404`, for a template that doesn't exist or that the caller may not see. In a create it names `templateId`. | Ours: the public pages list no code. Our own codes: D-0006 |
+| D-0218 | A template isn't prepared. An envelope gets copies of its documents. Limits of §7. | Ours |
+| D-0219 | No native templates in this plan. | Ours (§8) |
+
+## 10. For the maintainer first
+
+1. **D-0210.** Templates as rows of `envelope`. It changes the visibility
+   check of both store drivers and gives `write.rs` a kind, in files that Plan
+   2.5 is changing now. Is that wanted, or tables of their own (approach A)?
+2. **The upgrade.** `-- oldest-server: this` once, or two releases?
+3. **D-0212.** Deleting through the folders operation is our reading of pages
+   that name no operation.
+4. **D-0213.** A role nobody filled is left out, as documented. That drops a
+   signer without an error. Should signxline refuse instead and differ?
+5. **D-0214.** The item without label and place is ignored for the Node
+   example's sake.
+
+## 11. Next pass
+
+- The migration in both drivers, and each store query that reads `envelope`
+  without the visibility check, with the kind it means
+- Each operation: fields read, refused and ignored, compared with the
+  definitions of `api/esignature.yaml`; its errors
+- The order of work, and the tests: every store method with the wrong kind,
+  the four examples' requests, each row of §5.1 and each rule of §5.2 and §6
+- `docs/compat/decisions.md` entries with their sources, and the matrix
