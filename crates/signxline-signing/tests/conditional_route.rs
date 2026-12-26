@@ -88,10 +88,17 @@ async fn attempt(s: &Signing, method: Method, path: &str, body: &Value) -> (u16,
 
 /// Signs with the link, ticking every box if `tick`.
 async fn sign(s: &Signing, link: &str, tick: bool) {
+    let b = open(s, link).await;
+    finish(s, &b, tick).await;
+}
+async fn open(s: &Signing, link: &str) -> Browser {
     let b = s.enter("link", link).await;
     let step = call(s, &b, "/continue", Some(json!({}))).await;
     assert_eq!(step.body["step"], "fields", "{step:?}");
-    let c = call(s, &b, "/content", None).await.body;
+    b
+}
+async fn finish(s: &Signing, b: &Browser, tick: bool) {
+    let c = call(s, b, "/content", None).await.body;
     let mut values = json!({});
     for f in c["fields"].as_array().unwrap() {
         if f["kind"] == "checkbox" {
@@ -99,7 +106,13 @@ async fn sign(s: &Signing, link: &str, tick: bool) {
         }
     }
     let body = json!({"revision":c["revision"],"values":values});
-    let done = call(s, &b, "/finish", Some(body)).await;
+    // Whoever loses against another signer's write presses the button again.
+    let mut done = call(s, b, "/finish", Some(body.clone())).await;
+    for _ in 0..5 {
+        if done.body["step"] != "done" {
+            done = call(s, b, "/finish", Some(body.clone())).await;
+        }
+    }
     assert_eq!(done.body["step"], "done", "{done:?}");
 }
 /// The links that were just sent, with the address each went to.
@@ -232,7 +245,9 @@ async fn answers_at_once() {
     .await;
     let mut both = links(&s).await;
     both.sort();
-    tokio::join!(sign(&s, &both[0].1, true), sign(&s, &both[1].1, false));
+    let one = open(&s, &both[0].1).await;
+    let two = open(&s, &both[1].1).await;
+    tokio::join!(finish(&s, &one, true), finish(&s, &two, false));
     assert_eq!(s.count(id, "workflow_decision").await, 1);
     let next = links(&s).await;
     assert_eq!(next.len(), 1, "{next:?}");
