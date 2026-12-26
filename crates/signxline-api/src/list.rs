@@ -168,7 +168,7 @@ fn list_filter(query: &ListQuery) -> Result<EnvelopeFilter, ApiError> {
 }
 
 /// The filters both operations have.
-fn common_filter(
+pub(crate) fn common_filter(
     from: Option<&str>,
     to: Option<&str>,
     status: Option<&str>,

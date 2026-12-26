@@ -1513,7 +1513,7 @@ fn case(op: Operation) -> Case {
         Operation::BulkSendV2BatchGetBulkSendBatchStatus => Case::new(
             Method::GET,
             "/bulk_send_batch/{bulkSendBatchId}",
-            Kind::Refused,
+            Kind::Private,
         ),
         Operation::BulkSendV2BatchPutBulkSendBatchStatus => Case::new(
             Method::PUT,
@@ -1530,7 +1530,7 @@ fn case(op: Operation) -> Case {
         Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes => Case::new(
             Method::GET,
             "/bulk_send_batch/{bulkSendBatchId}/envelopes",
-            Kind::Refused,
+            Kind::Private,
         ),
         Operation::BulkSendV2CRUDGetBulkSendLists => {
             Case::new(Method::GET, "/bulk_send_lists", Filtered)
@@ -1557,15 +1557,15 @@ fn case(op: Operation) -> Case {
         Operation::BulkSendV2SendPostBulkSendRequest => Case::new(
             Method::POST,
             "/bulk_send_lists/{bulkSendListId}/send",
-            Kind::Refused,
+            Kind::Private,
         )
-        .body(|_| json!({})),
+        .body(|id| json!({"envelopeOrTemplateId":id})),
         Operation::BulkSendV2TestPostBulkSendTestRequest => Case::new(
             Method::POST,
             "/bulk_send_lists/{bulkSendListId}/test",
-            Kind::Refused,
+            Kind::Private,
         )
-        .body(|_| json!({})),
+        .body(|id| json!({"envelopeOrTemplateId":id})),
         Operation::NotificationGetEnvelopesEnvelopeIdNotification => Case::new(
             Method::GET,
             "/envelopes/{envelopeId}/notification",
@@ -1938,7 +1938,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{langCode}", "en")
         .replace("{pageNumber}", "1")
         .replace("{connectId}", "1")
-        .replace("{bulkSendBatchId}", "1")
+        .replace("{bulkSendBatchId}", envelope)
         .replace("{bulkSendListId}", envelope)
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
@@ -2102,12 +2102,23 @@ async fn seed_list(e: &Env, account: AccountId, id: &str, user: UserId) {
         id: id.parse().unwrap(),
         revision: 1,
         name: "Seeded".to_owned(),
-        copies: "[]".to_owned(),
+        copies: json!([{"recipients":[{"recipientId":"1","name":"Ada","email":"ada@example.test","tabs":[]}],"customFields":[]}]).to_string(),
         created_at: 0,
     };
     tx.insert_bulk_list(Owner { account, user }, &list)
         .await
         .unwrap();
+    let batch = signxline_store::BulkBatch {
+        id: list.id,
+        owner: Owner { account, user },
+        source: id.parse().unwrap(),
+        list: list.id,
+        name: list.name,
+        submitted_at: 0,
+    };
+    tx.insert_batch(&batch).await.unwrap();
+    tx.insert_copy(&batch, 1, batch.source, "{}").await.unwrap();
+    tx.settle_copy(batch.source, None, 1).await.unwrap();
     tx.commit().await.unwrap();
 }
 
@@ -2234,7 +2245,13 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 let res = call(e, c, e.a, list, token).await;
                 assert_api_error(
                     &res,
-                    &ApiError::BulkSendListNotFound,
+                    if name.starts_with("BulkSendV2Batch")
+                        || name.starts_with("BulkSendV2Envelopes")
+                    {
+                        &ApiError::ResourceNotFound
+                    } else {
+                        &ApiError::BulkSendListNotFound
+                    },
                     &format!("{name}: {who}"),
                 );
             }

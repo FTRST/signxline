@@ -2723,6 +2723,7 @@ fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> Rec
         access_code_hash: None,
         note: None,
         email_subject: None,
+        role_name: None,
         email_body: None,
         status: RecipientStatus::Created,
         sent_at: None,

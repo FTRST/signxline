@@ -2844,7 +2844,11 @@ still to come, and PUT of a running delay starts it again from now. DELETE of a
 delay leaves a pause. It is refused once the delay runs, as are changes of a
 step that was reached. If the sender's user is disabled or has left the account
 when a delay ends, the order stays closed. We look again every hour, and an
-admin can void the envelope.
+admin can void the envelope. An order without a step follows the one before it
+even then, as in an envelope without a workflow.
+
+A void or a decline ends every step that is left: they read as `completed`,
+without a `completedDate`.
 
 `workflowStatus`, IDs, dates and progress in a request are ignored where a client
 may be sending back what it read, except for the values that ask for a pause or
@@ -2911,7 +2915,8 @@ end. The guest gives the access code, if there is one, and says that they are th
 one named. Everything else is as for any signer. No copy stays on the device. A
 visit that was broken off starts again from the host's link, which works until
 the guest has signed. Nothing that an earlier visitor entered or drew is there
-then. From the handover on, name, address and host are settled.
+then, and the guest opens the documents again: the recipient is `sent` until
+they do. From the handover on, name, address and host are settled.
 A new access code ends the visit, and then they can be changed again.
 
 The invitation, reminders, warnings and the notice of a void or a decline go to
@@ -2938,3 +2943,38 @@ roles because their recipient definitions allow them. Draft patches are atomic.
 GET reports effective access. Send freezes the matrix and missing pairs deny
 access. Restricted recipients receive individual sealed files only. Managers
 retain the full evidence. Senders must keep shared text free of private details.
+
+## D-0258 Bulk send
+
+A list and its batches belong to one sender. Test checks the list against
+that sender's draft and reserves nothing. Send accepts up to 1,000 copies
+per list and 2,000 queued copies per account. Each copy names every
+recipient once by role or by ID. A role can stand in for a missing name or
+address on a draft. Ordinary send refuses incomplete roles and drafts with
+a mailingListId.
+
+We keep each copy's inputs and freeze the draft until the last copy settles.
+The sender can still read it and can change or delete the list. Each child
+gets its own files, recipients and tabs, with the copy's text and field
+values. We keep visibility, pauses, delays, reminders, expiry and event
+notifications. We drop mailingListId. Access codes, embedded recipients,
+in-person signing, conditional signers and scheduled sending are refused.
+
+Each child goes through ordinary send. A retry uses the same envelope ID.
+A failed send leaves its draft with the sender and does not stop the other
+copies. The batch reports dispatch counts and failure codes. A later void
+or decline does not change a sent count.
+
+## D-0259 Features that meet
+
+Every wait before a send has to end before anything goes out, whichever ends
+first. The deadline of an envelope runs on through pauses, delays and visits. If
+it falls together with anything else, the void wins.
+
+Whoever is chosen for a conditional signer, and a guest who signs in person, sees
+the documents meant for that signer. A host sees none, and has no way in before
+the guest's turn. Reminders go to the host until the guest has signed.
+
+Only the sender and the admins of the account manage an envelope's workflow, and
+only its sender sends it in bulk. Work in the background checks the sender again.
+A sender who has left holds up what still waits for them, never a deadline.

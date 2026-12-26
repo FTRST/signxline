@@ -811,3 +811,14 @@ impl JobHandler for WorkflowHandler {
         tracing::error!(kind=%job.kind,"workflow job exhausted retries");
     }
 }
+
+pub struct BulkHandler(pub Arc<ApiState>);
+
+#[async_trait]
+impl JobHandler for BulkHandler {
+    async fn run(&self, _app: &App, job: &Job) -> Result<(), JobError> {
+        jobs::bulk_job(&self.0, &job.payload, job.attempts >= job.max_attempts)
+            .await
+            .map_err(job_error)
+    }
+}

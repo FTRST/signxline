@@ -805,7 +805,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
-     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email,
+     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name,
      r.handed_at, r.guest_confirmed_at";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
@@ -919,6 +919,7 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
             .map(Secret),
         note: r.try_get("note")?,
         email_subject: r.try_get("email_subject")?,
+        role_name: r.try_get("role_name")?,
         email_body: r.try_get("email_body")?,
         status: recipient_status(&r.try_get::<String, _>("status")?)?,
         sent_at: opt_time(r, "sent_at")?,
@@ -2314,8 +2315,8 @@ impl Tx for SqliteTx {
                                     sent_at, delivered_at, completed_at, declined_at,
                                     delivery_ip, signing_ip, user_agent, decline_reason,
                                     signed_hash, disclosure, host_user_id, host_name,
-                                    host_email)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    host_email, role_name)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -2342,7 +2343,8 @@ impl Tx for SqliteTx {
         .bind(r.disclosure.as_ref().map(to_json))
         .bind(r.host.as_ref().map(|h| h.user.to_string()))
         .bind(r.host.as_ref().map(|h| &h.name))
-        .bind(r.host.as_ref().map(|h| &h.email));
+        .bind(r.host.as_ref().map(|h| &h.email))
+.bind(&r.role_name);
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
@@ -2372,12 +2374,12 @@ impl Tx for SqliteTx {
                 code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                 locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
                 host_user_id = new.host_user_id, host_name = new.host_name,
-                host_email = new.host_email,
+                host_email = new.host_email, role_name = new.role_name,
                 handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                 guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
                           ? AS disclosure, ? AS host_user_id, ? AS host_name,
-                          ? AS host_email) new
+                          ? AS host_email, ? AS role_name) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -2405,6 +2407,7 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| h.user.to_string()))
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
+        .bind(&r.role_name)
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer)

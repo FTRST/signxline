@@ -20,6 +20,7 @@ fn person(id: u32, order: u32) -> RecipientRow {
         access_code_hash: None,
         note: None,
         email_subject: None,
+        role_name: None,
         email_body: None,
         status: RecipientStatus::Created,
         sent_at: None,

@@ -89,7 +89,13 @@ impl RequestBody for BulkSendBatchActionRequest {
     const CONTRACT: ContractType = ContractType::BulkSendBatchActionRequest;
 }
 #[derive(serde::Deserialize)]
-pub(crate) struct BulkSendRequest {}
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BulkSendRequest {
+    pub batch_name: Option<String>,
+    #[serde(flatten)]
+    pub options: std::collections::BTreeMap<String, serde_json::Value>,
+    pub envelope_or_template_id: Option<String>,
+}
 impl RequestBody for BulkSendRequest {
     const CONTRACT: ContractType = ContractType::BulkSendRequest;
 }

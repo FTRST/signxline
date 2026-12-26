@@ -9,20 +9,31 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use signxline_store::{BulkList, BulkListSummary, Owner, Tx};
+use signxline_core::{
+    AccountId, EnvelopeId,
+    envelope::EnvelopeStatus,
+    tabs::{TabType, value_check},
+};
+use signxline_store::{
+    BulkBatch, BulkCopy, BulkList, BulkListSummary, NewJob, Owner, SourceState, StoreError,
+    TabKind, Tx,
+};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::envelopes::{PathParams, now_millis, path_param, store_error};
+use crate::envelopes::{Gathered, PathParams, now_millis, path_param, store_error};
 use crate::error::ApiError;
 use crate::fields::{asks, asks_unless_email};
 use crate::guard::Caller;
 use crate::json::ApiJson;
 use crate::model::{date_time, opt_str_or_num};
-use crate::names::{ContractType, RequestBody};
+use crate::names::{BulkSendRequest, ContractType, RequestBody};
 use crate::recipients::email_is_valid;
 use crate::state::ApiState;
 use crate::write::millis;
+
+mod worker;
+pub use worker::bulk_job;
 
 /// The most copies in a list.
 pub const MAX_COPIES: usize = 1000;
@@ -420,4 +431,387 @@ pub(crate) async fn delete_list(
     let lists = tx.bulk_lists(owner).await.map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
     summaries(owner, lists)
+}
+
+fn check_source(source: &Gathered, list: &BulkList, owner: Owner) -> Result<(), ApiError> {
+    let f = &source.fresh;
+    if f.envelope.sender_user_id != owner.user {
+        return Err(ApiError::BulkSendEnvelopeNotFound);
+    }
+    if f.envelope.status != EnvelopeStatus::Created || f.envelope.deleted_at.is_some() {
+        return Err(ApiError::BulkSendEnvelopeNotInSendableState);
+    }
+    if f.documents.is_empty() {
+        return Err(ApiError::EnvelopeIsIncomplete);
+    }
+    for (asked, field) in [
+        (
+            f.recipients.iter().any(|r| r.access_code_hash.is_some()),
+            "accessCode",
+        ),
+        (
+            f.recipients.iter().any(|r| r.client_user_id.is_some()),
+            "clientUserId",
+        ),
+        (
+            f.recipients.iter().any(|r| r.host.is_some()),
+            "inPersonSigners",
+        ),
+        (
+            crate::workflow::conditional(&f.steps)?.is_some(),
+            "conditionalRecipients",
+        ),
+        (
+            f.workflow
+                .as_ref()
+                .is_some_and(|w| w.definition.get("scheduledSending").is_some()),
+            "scheduledSending",
+        ),
+    ] {
+        if asked {
+            return Err(ApiError::NotImplementedInThisRelease { field });
+        }
+    }
+    if f.custom_fields.iter().any(|field| {
+        field.name.eq_ignore_ascii_case("mailingListId")
+            && !field.value.is_empty()
+            && field.value != list.id.to_string()
+    }) {
+        return invalid();
+    }
+    Ok(())
+}
+
+/// Recipient IDs in copy order. A repeated source role can't identify a person.
+fn map_copy(source: &Gathered, copy: &ListCopy) -> Result<Vec<u32>, ApiError> {
+    let f = &source.fresh;
+    let missing = || ApiError::BulkSendRecipientIdDoesNotExistInEnvelope;
+    if copy.recipients.len() != f.recipients.len() || copy.recipients.is_empty() {
+        return Err(missing());
+    }
+    let mut ids = Vec::new();
+    for person in &copy.recipients {
+        let mut found = f.recipients.iter().filter(|r| match &person.role_name {
+            Some(role) => r
+                .role_name
+                .as_ref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(role)),
+            None => {
+                person.recipient_id.as_ref().and_then(|id| id.parse().ok()) == Some(r.recipient_id)
+            }
+        });
+        let id = found.next().ok_or_else(missing)?.recipient_id;
+        if found.next().is_some() || ids.contains(&id) {
+            return Err(missing());
+        }
+        ids.push(id);
+        for tab in &person.tabs {
+            let text = TabKind::Tab(TabType::Text);
+            if !source
+                .tabs
+                .iter()
+                .any(|t| t.recipient_id == id && t.tab_type == text && t.label == tab.tab_label)
+                && !source.sources.iter().any(|s| {
+                    s.state == SourceState::Pending
+                        && s.recipient_id == id
+                        && s.tab_type == text
+                        && s.fields.label == tab.tab_label
+                })
+            {
+                return Err(ApiError::BulkSendTabLabelDoesNotExistInEnvelope);
+            }
+            if !value_check(TabType::Text, &tab.initial_value) {
+                return invalid();
+            }
+        }
+    }
+    for field in &copy.custom_fields {
+        let Some(row) = f.custom_fields.iter().find(|r| r.name == field.name) else {
+            return invalid();
+        };
+        if field.name.eq_ignore_ascii_case("mailingListId")
+            || (row.kind == "list" && !row.list_items.contains(&field.value))
+        {
+            return invalid();
+        }
+    }
+    crate::envelopes::check_blurb(copy.email_blurb.as_deref())?;
+    Ok(ids)
+}
+
+const LIMIT: i64 = 2000;
+pub const KIND: &str = "bulk.copy";
+
+pub(crate) async fn enqueue(
+    tx: &mut dyn Tx,
+    account: AccountId,
+    child: EnvelopeId,
+) -> Result<(), StoreError> {
+    tx.enqueue_job(NewJob {
+        kind: KIND.into(),
+        payload: json!({"childId":child.to_string()}),
+        dedupe_key: Some(format!("bulk:{child}")),
+        lane: Some(format!("bulk:{account}")),
+        ..NewJob::default()
+    })
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn send_bulk(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<BulkSendRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    submit(&state, &caller, params, input, true).await
+}
+pub(crate) async fn test_bulk(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    ApiJson(input): ApiJson<BulkSendRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    submit(&state, &caller, params, input, false).await
+}
+
+// Only echo parameter names, never arbitrary request text.
+fn unsupported(name: &str) -> ApiError {
+    if name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        ApiError::UnsupportedOption(name.to_owned())
+    } else {
+        ApiError::InvalidRequestParameter
+    }
+}
+
+async fn submit(
+    state: &ApiState,
+    caller: &Caller,
+    params: PathParams,
+    input: BulkSendRequest,
+    send: bool,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    for (name, value) in input.options {
+        if value == true
+            || value == 1
+            || value
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+        {
+            return Err(unsupported(&name));
+        }
+    }
+    let id = list_id(&params)?;
+    let owner = owner(caller);
+    let mut tx = begin(state).await?;
+    let list = tx
+        .bulk_list(owner, id)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::BulkSendListNotFound)?;
+
+    let copies = read_copies(&list)?;
+    let mut errors = Vec::new();
+    let mut details = Vec::new();
+    let writer = caller.writer();
+    let checked = async {
+        if copies.is_empty() {
+            return Err(ApiError::BulkSendEnvelopeListContainsNoCopies);
+        }
+        let envelope = input
+            .envelope_or_template_id
+            .unwrap_or_default()
+            .parse()
+            .map_err(|_| ApiError::BulkSendEnvelopeNotFound)?;
+        let target = crate::write::Target::new(state, &writer, envelope, None);
+        if send {
+            tx.lock_bulk_account(owner.account)
+                .await
+                .map_err(store_error)?;
+            if !tx
+                .lock_envelope(owner.account, &caller.viewer, envelope)
+                .await
+                .map_err(store_error)?
+            {
+                return Err(ApiError::BulkSendEnvelopeNotFound);
+            }
+        }
+        let source = Gathered::read_in(&mut *tx, &target)
+            .await
+            .map_err(|e| match e {
+                ApiError::EnvelopeDoesNotExist => ApiError::BulkSendEnvelopeNotFound,
+                e => e,
+            })?
+            .ok_or(ApiError::Busy)?;
+        check_source(&source, &list, owner)?;
+        if source.frozen {
+            return Err(ApiError::BulkSendEnvelopeNotInSendableState);
+        }
+        for (i, copy) in copies.iter().enumerate() {
+            if let Err(e) = map_copy(&source, copy) {
+                if send {
+                    return Err(e);
+                }
+                errors.push(e.code());
+                details.push(format!("Copy {}: {}", i + 1, e.message()));
+                if errors.len() == 100 {
+                    break;
+                }
+            }
+        }
+        let total = tx.bulk_queued(owner.account).await.map_err(store_error)? + copies.len() as i64;
+        if total > LIMIT {
+            return Err(ApiError::BulkSendAccountHasTooManyQueuedEnvelopes);
+        }
+        Ok((envelope, total))
+    }
+    .await;
+    match checked {
+        Err(e) if !send && e.status().is_client_error() => {
+            if errors.len() < 100 {
+                errors.push(e.code());
+                details.push(e.message());
+            }
+        }
+        Err(e) => return Err(e),
+        Ok((source, total)) if send => {
+            let batch = BulkBatch {
+                id: Uuid::new_v4(),
+                owner,
+                list: id,
+                source,
+                name: input.batch_name.unwrap_or(list.name),
+                submitted_at: millis(now_millis(&*state.oauth.clock)),
+            };
+            tx.insert_batch(&batch).await.map_err(store_error)?;
+            for (i, copy) in copies.iter().enumerate() {
+                let child = EnvelopeId::new();
+                let data =
+                    serde_json::to_string(copy).map_err(|e| ApiError::internal("bulk copy", &e))?;
+                tx.insert_copy(&batch, (i + 1) as i32, child, &data)
+                    .await
+                    .map_err(store_error)?;
+                enqueue(&mut *tx, owner.account, child)
+                    .await
+                    .map_err(store_error)?;
+            }
+            tx.audit_bulk(owner, batch.id, "send", batch.submitted_at)
+                .await
+                .map_err(store_error)?;
+            tx.commit().await.map_err(store_error)?;
+            return Ok((
+                StatusCode::CREATED,
+                Json(
+                    json!({"batchId":batch.id.to_string(),"batchName":batch.name,"batchSize":copies.len().to_string(),"envelopeOrTemplateId":source.to_string(),"queueLimit":LIMIT.to_string(),"totalQueued":total.to_string()}),
+                ),
+            ));
+        }
+        Ok(_) => {}
+    }
+    tx.rollback().await.map_err(store_error)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            json!({"canBeSent":errors.is_empty(),"validationErrors":errors,"validationErrorDetails":details}),
+        ),
+    ))
+}
+
+async fn report(
+    tx: &mut dyn Tx,
+    caller: &Caller,
+    params: &PathParams,
+) -> Result<(BulkBatch, Vec<BulkCopy>), ApiError> {
+    let id = path_param(params, "bulkSendBatchId")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(ApiError::ResourceNotFound)?;
+    tx.bulk_report(owner(caller), id)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::ResourceNotFound)
+}
+
+pub(crate) async fn get_batch(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+) -> Reply {
+    let mut tx = begin(&state).await?;
+    let (batch, rows) = report(&mut *tx, &caller, &params).await?;
+    tx.rollback().await.map_err(store_error)?;
+    let mut errors = vec![];
+    for row in &rows {
+        if let Some(code) = &row.error {
+            let copy: ListCopy = serde_json::from_str(&row.copy)
+                .map_err(|e| ApiError::internal("bulk report", &e))?;
+            let emails: Vec<_> = copy.recipients.iter().map(|r| &r.email).collect();
+            errors.push(json!({"created":time_text(row.settled_at.ok_or(ApiError::Internal)?)?,"envelopeId":row.child.to_string(),"errorMessage":format!("{code}: The copy could not be sent."),"recipientEmails":emails}));
+        }
+    }
+    let count = |state: &str| rows.iter().filter(|r| r.state == state).count().to_string();
+    Ok(Json(json!({
+    "batchId":batch.id.to_string(),"batchName":batch.name,"batchSize":rows.len().to_string(),
+    "queued":count("queued"),"sent":count("sent"),"failed":count("failed"),
+    "ownerUserId":batch.owner.user.to_string(),"senderUserId":batch.owner.user.to_string(),
+    "submittedDate":time_text(batch.submitted_at)?,"bulkErrors":errors,
+    "envelopeIdOrTemplateId":batch.source.to_string(),"envelopesUri":format!("/bulk_send_batch/{}/envelopes",batch.id)
+    })))
+}
+
+pub(crate) async fn get_batch_envelopes(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: PathParams,
+    uri: axum::http::Uri,
+) -> Result<Json<crate::model::EnvelopesInformation>, ApiError> {
+    use crate::model::{EnvelopesInformation, Includes};
+    let mut tx = begin(&state).await?;
+    let (_, copies) = report(&mut *tx, &caller, &params).await?;
+    let mut start = None;
+    let mut count = None;
+    for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        let slot = match key.as_ref() {
+            "start_position" => &mut start,
+            "count" => &mut count,
+            other => return Err(unsupported(other)),
+        };
+        if slot.replace(value).is_some() {
+            return invalid();
+        }
+    }
+    let page = crate::list::common_filter(None, None, None, count.as_deref(), start.as_deref())?;
+    let filter = signxline_store::EnvelopeFilter {
+        ids: Some(copies.iter().map(|c| c.child).collect()),
+        folders: Some(crate::folders::FOLDERS.to_vec()),
+        count: MAX_COPIES as u32,
+        ..Default::default()
+    };
+    let (rows, total) = tx
+        .list_envelopes(caller.account.id, &caller.viewer, &filter)
+        .await
+        .map_err(store_error)?;
+    let by_id: std::collections::HashMap<_, _> = rows.iter().map(|r| (r.id, r)).collect();
+    let mut envelopes = vec![];
+    for row in copies
+        .iter()
+        .filter_map(|c| by_id.get(&c.child))
+        .skip(page.start as usize)
+        .take(page.count as usize)
+    {
+        match crate::envelopes::embedded_response(&mut *tx, &caller, row, Includes::default()).await
+        {
+            Ok(v) => envelopes.push(v),
+            Err(ApiError::EnvelopeDoesNotExist) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tx.rollback().await.map_err(store_error)?;
+    Ok(Json(EnvelopesInformation {
+        result_set_size: envelopes.len().to_string(),
+        total_set_size: total.to_string(),
+        start_position: page.start.to_string(),
+        end_position: crate::list::end_position(page.start, envelopes.len()).to_string(),
+        envelopes,
+    }))
 }

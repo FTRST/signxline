@@ -86,6 +86,7 @@ pub enum ApiError {
     BulkSendEmailAddressNotValid,
     BulkSendRecipientIdsMustBeUnique,
     BulkSendMaxCopiesExceeded,
+    UnsupportedOption(String),
     WorkflowUpdateNotAllowed,
     Unprintable(uuid::Uuid),
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
@@ -278,7 +279,9 @@ impl ApiError {
             ApiError::CustomFieldDoesNotExist { .. } => "CUSTOM_FIELD_DOES_NOT_EXIST",
             ApiError::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
             ApiError::RequestTooLarge => "REQUEST_TOO_LARGE",
-            ApiError::NotImplementedInThisRelease { .. } => "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+            ApiError::UnsupportedOption(_) | ApiError::NotImplementedInThisRelease { .. } => {
+                "NOT_IMPLEMENTED_IN_THIS_RELEASE"
+            }
             ApiError::BulkSendAccountHasTooManyQueuedEnvelopes => {
                 "BULK_SEND_ACCOUNT_HAS_TOO_MANY_QUEUED_ENVELOPES"
             }
@@ -347,6 +350,7 @@ impl ApiError {
             | ApiError::FolderDoesNotExist
             | ApiError::CustomFieldDoesNotExist { .. }
             | ApiError::UnsupportedFileType
+            | ApiError::UnsupportedOption(_)
             | ApiError::NotImplementedInThisRelease { .. }
             | ApiError::BulkSendAccountHasTooManyQueuedEnvelopes
             | ApiError::BulkSendTabLabelDoesNotExistInEnvelope
@@ -491,6 +495,9 @@ impl ApiError {
             }
             ApiError::RequestTooLarge => {
                 "The request, or a document in it, is larger than this server accepts.".to_owned()
+            }
+            ApiError::UnsupportedOption(field) => {
+                format!("This release does not implement: {field}")
             }
             ApiError::NotImplementedInThisRelease { field } => {
                 format!("This release does not implement: {field}")

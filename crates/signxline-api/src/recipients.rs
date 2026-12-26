@@ -5,7 +5,7 @@
 //! The types are `signers`, `carbonCopies` and `certifiedDeliveries`;
 //! `recipientId` is the caller's, a positive integer checked by
 //! [`caller_id`] and unique in the envelope; `recipientIdGuid` is ours;
-//! `name` and a well-shaped `email` are required; an `accessCode` is hashed
+//! A draft role can stand in for a name or address. An `accessCode` is hashed
 //! before it is stored and is only ever answered as `"[omitted]"` (D-0134);
 //! `requireIdLookup=true` is refused. An envelope has at most [`MAX_ITEMS`]
 //! recipients; one more is `INVALID_REQUEST_PARAMETER`.
@@ -205,6 +205,7 @@ pub struct RecipientRef {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientInput {
+    pub role_name: Option<String>,
     #[serde(default, deserialize_with = "opt_strs_or_nums")]
     pub excluded_documents: Option<Vec<String>>,
     #[serde(default, deserialize_with = "opt_str_or_num")]
@@ -315,6 +316,7 @@ pub struct EmailNotificationInput {
 /// `Secret(***)`) until the request hashes it.
 #[derive(Debug)]
 pub struct NewRecipient {
+    pub role_name: Option<String>,
     pub recipient_id: u32,
     pub kind: RecipientKind,
     pub routing_order: u32,
@@ -451,11 +453,13 @@ fn check_any(
         return Err(ApiError::InvalidRequestParameter);
     }
     let name = input.name.unwrap_or_default();
-    if name.trim().is_empty() {
+    let role_name = input.role_name.filter(|s| !s.trim().is_empty());
+    if name.trim().is_empty() && role_name.is_none() {
         return Err(ApiError::InvalidRequestParameter);
     }
     let email = input.email.unwrap_or_default();
-    let unknown = (input.hosted || slot == Some(recipient_id)) && email.is_empty();
+    let unknown =
+        (role_name.is_some() || input.hosted || slot == Some(recipient_id)) && email.is_empty();
     if !unknown && !email_is_valid(&email) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
@@ -481,6 +485,7 @@ fn check_any(
         HostOf::None
     };
     Ok(NewRecipient {
+        role_name,
         host,
         recipient_id,
         kind,
@@ -521,6 +526,8 @@ pub struct RecipientsResponse<R = RecipientResponse> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_name: Option<String>,
     pub recipient_id: String,
     pub recipient_id_guid: String,
     pub recipient_type: String,
@@ -698,6 +705,7 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
     };
     Ok(RecipientResponse {
         recipient_id: row.recipient_id.to_string(),
+        role_name: row.role_name.clone(),
         recipient_id_guid: row.recipient_id_guid.to_string(),
         recipient_type: match host {
             None => recipient_type(row.kind).to_owned(),
@@ -1476,6 +1484,7 @@ fn new_row(
         recipient_id_guid: RecipientIdGuid::new(),
         kind: new.kind,
         routing_order: new.routing_order,
+        role_name: new.role_name,
         name: new.name,
         email: new.email,
         client_user_id: new.client_user_id,
@@ -1510,6 +1519,7 @@ enum CodeChange {
 
 /// The fields of a recipient an update gives; `None` keeps the stored one.
 struct RecipientChange {
+    role_name: Option<String>,
     routing_order: Option<u32>,
     name: Option<String>,
     email: Option<String>,
@@ -1564,6 +1574,7 @@ fn check_change(
         None => (None, None),
     };
     let change = RecipientChange {
+        role_name: input.role_name,
         routing_order,
         name: input.name,
         email: input.email,
@@ -1610,6 +1621,9 @@ impl RecipientChange {
     /// is not set here.
     fn applied_to(&self, row: &RecipientRow) -> RecipientRow {
         let mut next = row.clone();
+        if let Some(role) = &self.role_name {
+            next.role_name = Some(role.clone());
+        }
         if let Some(name) = &self.name {
             next.name = name.clone();
         }
@@ -2013,6 +2027,7 @@ mod tests {
     fn recipient_response_debug_hides_tabs() {
         let recipient = RecipientResponse {
             recipient_id: "1".to_owned(),
+            role_name: None,
             recipient_id_guid: String::new(),
             recipient_type: "signer".to_owned(),
             name: Some("A".to_owned()),

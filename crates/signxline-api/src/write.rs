@@ -221,6 +221,7 @@ pub struct Writer {
     /// Who the audit events name.
     actor: Actor,
     job: Option<JobScope>,
+    pub(crate) bulk: bool,
     /// The session of a recipient who signs, checked in every write.
     signer: Option<SessionGrant>,
 }
@@ -234,6 +235,7 @@ impl Writer {
                 id: viewer.user,
                 name,
             },
+            bulk: false,
             job: None,
             signer: None,
         }
@@ -269,6 +271,7 @@ impl Writer {
                 guid: grant.at.guid,
                 name: name.to_owned(),
             },
+            bulk: false,
             job: None,
             signer: Some(grant),
         }
@@ -283,6 +286,7 @@ impl Writer {
                 admin: false,
             },
             actor: Actor::System,
+            bulk: false,
             job: Some(JobScope { id, version }),
             signer: None,
         }
@@ -297,6 +301,7 @@ impl Writer {
                 admin: true,
             },
             actor: Actor::System,
+            bulk: false,
             job: None,
             signer: None,
         }
@@ -1860,10 +1865,44 @@ where
     if let Some(grant) = &target.writer.signer {
         tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
     }
+    // Settlement and dispatch take the copy lock before the child lock.
+    if target.writer.bulk {
+        if tx
+            .hold_copy(envelope_id)
+            .await
+            .map_err(store_error)?
+            .is_none()
+        {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
+        }
+        if !tx
+            .hold_member(account, viewer.user)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(ApiError::UserLacksPermissions.into());
+        }
+    }
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
+    if fresh.envelope.status == EnvelopeStatus::Created {
+        if !tx
+            .lock_envelope(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(WriteError::Lost);
+        }
+        if tx
+            .bulk_frozen(account, envelope_id)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
+        }
+    }
     if target.writer.signer.is_none()
         && fresh
             .workflow
@@ -1924,6 +1963,15 @@ where
     let decision = decide(&mut *tx, target, &fresh, &mut change).await?;
     let envelope = change.envelope(&fresh.envelope, target.now);
     let mut recipients = change.recipients(&fresh.recipients)?;
+    if envelope.status != EnvelopeStatus::Created
+        && recipients
+            .inserted
+            .iter()
+            .chain(&recipients.updated)
+            .any(|r| r.role_name.is_some() && (r.email.is_empty() || r.name.trim().is_empty()))
+    {
+        return Err(ApiError::EnvelopeIsIncomplete.into());
+    }
     if let Some(row) = decision.as_ref().and_then(|d| d.signer(&fresh)) {
         match recipients
             .updated
@@ -3696,6 +3744,7 @@ mod tests {
             access_code_hash: None,
             note: None,
             email_subject: None,
+            role_name: None,
             email_body: None,
             status: RecipientStatus::Created,
             sent_at: None,

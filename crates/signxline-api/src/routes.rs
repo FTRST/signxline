@@ -721,9 +721,11 @@ fn handler_for(
     let list = DefaultBodyLimit::max(crate::bulk::LIST_LIMIT.min(body_limit));
     let one_document = DefaultBodyLimit::max(document_limit.min(body_limit));
     match op {
+        Operation::BulkSendV2BatchGetBulkSendBatchStatus => get(crate::bulk::get_batch),
+        Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes => {
+            get(crate::bulk::get_batch_envelopes)
+        }
         Operation::BulkSendV2BatchGetBulkSendBatches
-        | Operation::BulkSendV2BatchGetBulkSendBatchStatus
-        | Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
         | Operation::NotificationDefaultsGetNotificationDefaults => {
             get(unsupported).layer(axum::Extension(op))
         }
@@ -742,12 +744,10 @@ fn handler_for(
         Operation::BulkSendV2CRUDPostBulkSendList => post(crate::bulk::post_list).layer(list),
         Operation::BulkSendV2CRUDPutBulkSendList => put(crate::bulk::put_list).layer(list),
         Operation::BulkSendV2CRUDDeleteBulkSendList => delete(crate::bulk::delete_list),
-        Operation::BulkSendV2SendPostBulkSendRequest
-        | Operation::BulkSendV2TestPostBulkSendTestRequest => {
-            post(unsupported_body::<crate::names::BulkSendRequest>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+        Operation::BulkSendV2TestPostBulkSendTestRequest => {
+            post(crate::bulk::test_bulk).layer(small)
         }
+        Operation::BulkSendV2SendPostBulkSendRequest => post(crate::bulk::send_bulk).layer(small),
         Operation::EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition => {
             get(crate::workflow::get_workflow)
         }

@@ -77,9 +77,15 @@ async fn repair_one(state: &ApiState, row: &DueRow) -> Result<bool, StoreError> 
 }
 
 pub async fn repair_due(state: &ApiState, limit: u32) -> Result<usize, StoreError> {
+    let mut tx = state.store.begin().await?;
+    let missing = tx.missing_copies(i64::from(limit)).await?;
+    for &(account, child) in &missing {
+        crate::bulk::enqueue(&mut *tx, account, child).await?;
+    }
+    tx.commit().await?;
     let cutoff = now(state);
     let mut cursor = None;
-    let mut count = 0;
+    let mut count = missing.len();
     let mut error = None;
     loop {
         let mut tx = state.store.begin().await?;

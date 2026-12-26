@@ -1535,6 +1535,16 @@ macro_rules! forward_tx {
 }
 
 forward_tx! { BulkTx,
+lock_bulk_account(account:AccountId)->Result<(),StoreError>;
+insert_batch(batch:&signxline_store::BulkBatch)->Result<(),StoreError>;
+insert_copy(batch:&signxline_store::BulkBatch,ordinal:i32,child:EnvelopeId,copy:&str)->Result<(),StoreError>;
+hold_copy(child:EnvelopeId)->Result<Option<(signxline_store::BulkBatch,signxline_store::BulkCopy)>,StoreError>;
+settle_copy(child:EnvelopeId,error:Option<&str>,at:i64)->Result<(),StoreError>;
+bulk_report(owner:signxline_store::Owner,batch:Uuid)->Result<Option<(signxline_store::BulkBatch,Vec<signxline_store::BulkCopy>)>,StoreError>;
+missing_copies(limit:i64)->Result<Vec<(AccountId,EnvelopeId)>,StoreError>;
+
+bulk_frozen(account: AccountId,source:EnvelopeId)->Result<bool,StoreError>;
+bulk_queued(account: AccountId)->Result<i64,StoreError>;
 bulk_lists(owner: signxline_store::Owner) -> Result<Vec<signxline_store::BulkListSummary>, StoreError>;
 bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<Option<signxline_store::BulkList>, StoreError>;
 insert_bulk_list(owner: signxline_store::Owner, list: &signxline_store::BulkList) -> Result<(), StoreError>;

@@ -16,7 +16,7 @@ async fn refuses_every_entry() {
         json!({"workflow":{"scheduledSending":{"bulkListId":"x"}}}),
         json!({"recipients":{"notaries":null}}),
         json!({"recipients":{"carbonCopies":[{"BULKSENDV2RECIPIENT":true}]}}),
-        json!({"customFields":{"textCustomFields":[{"name":"MailingListId","value":"1"}]}}),
+        json!({"status":"sent","customFields":{"textCustomFields":[{"name":"MailingListId","value":"1"}]}}),
     ] {
         let (status, _, v) = e
             .call(CREATE, Method::POST, &path, Some(&token), Some(&body))
@@ -93,12 +93,6 @@ async fn refuses_every_entry() {
             json!({"signers":[{"bulkSendV2Recipient":true}]}),
         ),
         (
-            "CustomFields_PutCustomFields",
-            Method::PUT,
-            "/custom_fields",
-            json!({"textCustomFields":[{"name":"mailingListId"}]}),
-        ),
-        (
             "Envelopes_PutEnvelope",
             Method::PUT,
             "",
@@ -109,12 +103,6 @@ async fn refuses_every_entry() {
             Method::POST,
             "/recipients",
             json!({"signers":[{"bulkSendV2Recipient":"true"}]}),
-        ),
-        (
-            "CustomFields_PostCustomFields",
-            Method::POST,
-            "/custom_fields",
-            json!({"listCustomFields":[{"name":"mailingListId"}]}),
         ),
     ] {
         let (_, v) = e.on_envelope((op, m), id, rest, &token, Some(&body)).await;
@@ -128,11 +116,6 @@ async fn refuses_every_entry() {
             "/bulk_send_batch",
         ),
         (
-            "BulkSendV2Batch_GetBulkSendBatchStatus",
-            Method::GET,
-            "/bulk_send_batch/{bulkSendBatchId}",
-        ),
-        (
             "BulkSendV2Batch_PutBulkSendBatchStatus",
             Method::PUT,
             "/bulk_send_batch/{bulkSendBatchId}",
@@ -141,21 +124,6 @@ async fn refuses_every_entry() {
             "BulkSendV2Batch_PutBulkSendBatchAction",
             Method::PUT,
             "/bulk_send_batch/{bulkSendBatchId}/{bulkAction}",
-        ),
-        (
-            "BulkSendV2Envelopes_GetBulkSendBatchEnvelopes",
-            Method::GET,
-            "/bulk_send_batch/{bulkSendBatchId}/envelopes",
-        ),
-        (
-            "BulkSendV2Send_PostBulkSendRequest",
-            Method::POST,
-            "/bulk_send_lists/{bulkSendListId}/send",
-        ),
-        (
-            "BulkSendV2Test_PostBulkSendTestRequest",
-            Method::POST,
-            "/bulk_send_lists/{bulkSendListId}/test",
         ),
         (
             "NotificationDefaults_GetNotificationDefaults",
@@ -269,6 +237,10 @@ fn active_operations() {
         RecipientsGetRecipientDocumentVisibility,
         RecipientsPutRecipientDocumentVisibility,
         RecipientsPutRecipientsDocumentVisibility,
+        BulkSendV2TestPostBulkSendTestRequest,
+        BulkSendV2SendPostBulkSendRequest,
+        BulkSendV2BatchGetBulkSendBatchStatus,
+        BulkSendV2EnvelopesGetBulkSendBatchEnvelopes,
         BulkSendV2CRUDGetBulkSendLists,
         BulkSendV2CRUDPostBulkSendList,
         BulkSendV2CRUDGetBulkSendList,

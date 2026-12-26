@@ -141,10 +141,12 @@ one rule on a step, or by its own operations, opens a routing order after a time
 `include=workflow` embeds the workflow. The field stays out of lists
 and Connect messages.
 
-Bulk send lists belong to the user who made them (D-0258). Scheduled lists,
-their template options and webhooks, and sending a list return
-`NOT_IMPLEMENTED_IN_THIS_RELEASE`, including the reserved custom field name `mailingListId`. The same applies to their dedicated operations,
-notification defaults, batch listing, rename and actions. Reads refuse
+Senders can create private bulk lists, test and send their own drafts,
+and read batch status and paged envelopes (D-0258). Drafts accept
+`roleName` and the custom field `mailingListId`. Ordinary send refuses
+linked drafts. Scheduled lists, templates, per-copy webhooks, batch
+listing, rename, actions and notification defaults return
+`NOT_IMPLEMENTED_IN_THIS_RELEASE`. Reads refuse
 `documents_by_userid=true`, `folder_ids=expiring_soon`
 and `order_by=expire`. Legacy top-level expiry
 fields retain D-0005 behaviour. Connect's `eventNotification` is separate.

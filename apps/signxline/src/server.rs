@@ -427,6 +427,10 @@ async fn run(
         });
         let render_jobs = HashMap::from([
             (PREPARE_KIND, prepare),
+            (
+                signxline_api::jobs::BULK_KIND,
+                Arc::new(crate::worker::BulkHandler(state.clone())) as Arc<dyn JobHandler>,
+            ),
             (signxline_api::jobs::COMPLETE_KIND, complete),
         ]);
         let job_workers = app.config.render.job_workers;

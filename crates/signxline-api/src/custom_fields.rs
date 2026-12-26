@@ -75,7 +75,7 @@ impl<F: DeserializeOwned + Default> RequestBody for CustomFieldsInput<F> {
 
 fn read_fields<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
     let body = Body::new(bytes, T::CONTRACT)?;
-    crate::fields::check_mailing(Some(&body.parse()?))?;
+
     body.parse()
 }
 
@@ -434,13 +434,29 @@ impl<F> Named<F> {
     }
 }
 
+fn check_edit(items: &[Named<CustomFieldInput>], fresh: &Fresh) -> Result<(), ApiError> {
+    if fresh.envelope.status != signxline_core::envelope::EnvelopeStatus::Created
+        && items.iter().any(|i| {
+            i.field
+                .name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case("mailingListId"))
+        })
+    {
+        return Err(ApiError::NotImplementedInThisRelease {
+            field: "mailingListId",
+        });
+    }
+    fresh.check_open()
+}
+
 /// Adds the fields of `items` that can be added. Our own IDs start above
 /// every ID of the envelope and every valid one of the request.
 fn add(
     items: &[Named<CustomFieldInput>],
     fresh: &Fresh,
 ) -> Result<Change<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
-    fresh.check_open()?;
+    check_edit(items, fresh)?;
     let mut rows = fresh.custom_fields.clone();
     let mut highest = rows.iter().map(|row| row.field_id).max().unwrap_or(0);
     for item in items {
@@ -516,7 +532,7 @@ fn update(
     items: &[Named<CustomFieldInput>],
     fresh: &Fresh,
 ) -> Result<Change<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
-    fresh.check_open()?;
+    check_edit(items, fresh)?;
     let mut rows = fresh.custom_fields.clone();
     let mut change = fresh.unchanged();
     let mut all = Vec::with_capacity(items.len());

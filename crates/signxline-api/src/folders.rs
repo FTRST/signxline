@@ -41,7 +41,7 @@ use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{Query, RawPathParams, Request, State};
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
-use signxline_core::envelope::{Action, Folder};
+use signxline_core::envelope::{Action, EnvelopeStatus, Folder};
 use signxline_store::{EnvelopeFilter, EnvelopePrepRow, EnvelopeRow};
 use time::OffsetDateTime;
 
@@ -355,6 +355,15 @@ async fn check_moves(
     }
     let now = now_millis(&*state.oauth.clock);
     for row in found {
+        if row.status == EnvelopeStatus::Created
+            && tx
+                .bulk_frozen(caller.account.id, row.id)
+                .await
+                .map_err(store_error)?
+        {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+
         // The core decides a move on the envelope's status and folder, and an
         // open one goes to the bin only while someone can still act.
         let recipients = if to == Folder::RecycleBin && row.status.is_open() {

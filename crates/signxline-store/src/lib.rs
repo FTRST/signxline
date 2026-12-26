@@ -20,7 +20,7 @@ pub mod storetest;
 mod tabs;
 mod time_text;
 mod workflow;
-pub use bulk::{BulkList, BulkListSummary, BulkTx, Owner};
+pub use bulk::{BulkBatch, BulkCopy, BulkList, BulkListSummary, BulkTx, Owner};
 pub use workflow::{DueKey, DueRow, NoticeCursor, StepRow, WorkflowRow, WorkflowTx};
 
 use std::collections::{BTreeSet, HashSet};

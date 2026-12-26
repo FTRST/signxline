@@ -342,6 +342,12 @@ fn check_definition(
     let documents = intake::check_documents(d.documents.unwrap_or_default(), converter)?;
     let recipients = crate::recipients::check_new(d.recipients, slot)?;
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
+    if send {
+        require_ordinary_send(
+            custom_fields.iter().map(|f| f.name.as_str()),
+            recipients.iter().map(|r| (&r.role_name, &r.name, &r.email)),
+        )?;
+    }
     let transform_pdf_fields = documents.iter().any(|doc| doc.transform_pdf_fields);
     Ok(CheckedDefinition {
         send,
@@ -454,7 +460,7 @@ fn definition_tabs(
 const MAX_BLURB: usize = 10_000;
 
 /// A longer blurb is `INVALID_REQUEST_PARAMETER`.
-fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
+pub(crate) fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
     if blurb.is_some_and(|b| b.chars().nth(MAX_BLURB).is_some()) {
         return Err(ApiError::InvalidRequestParameter);
     }
@@ -1026,6 +1032,7 @@ impl Rows {
                 access_code_hash,
                 note: r.note.clone(),
                 email_subject: r.email_subject.clone(),
+                role_name: r.role_name.clone(),
                 email_body: r.email_body.clone(),
                 status: routed.status,
                 sent_at: routed.status_times.sent,
@@ -1711,6 +1718,7 @@ impl Update {
 /// Task 10) read the same, so that what counts as prepared is decided in
 /// one place ([`Gathered::documents`]).
 pub(crate) struct Gathered {
+    pub(crate) frozen: bool,
     pub(crate) fresh: Fresh,
     /// The blob meta of each document of `fresh`, in its order.
     metas: Vec<Option<BlobMeta>>,
@@ -1718,7 +1726,7 @@ pub(crate) struct Gathered {
     pub(crate) sources: Vec<AnchorSourceRow>,
     pub(crate) preps: Vec<DocumentPrepRow>,
     /// Each document's stored pages (empty when it has none).
-    pages: BTreeMap<u32, Vec<PageRow>>,
+    pub(crate) pages: BTreeMap<u32, Vec<PageRow>>,
     /// The meta of each working copy, by document (`None`: no `blob` row).
     working: BTreeMap<u32, Option<BlobMeta>>,
 }
@@ -1767,11 +1775,20 @@ impl Gathered {
     }
 
     async fn read_once(target: &Target<'_>) -> Result<Option<Self>, ApiError> {
+        let mut tx = target.state.store.begin().await.map_err(store_error)?;
+        let rows = Self::read_in(&mut *tx, target).await?;
+        tx.rollback().await.map_err(store_error)?;
+        Ok(rows)
+    }
+    pub(crate) async fn read_in(
+        tx: &mut dyn Tx,
+        target: &Target<'_>,
+    ) -> Result<Option<Self>, ApiError> {
         let account = target.account().id;
         let viewer = target.viewer();
         let envelope_id = target.envelope_id;
-        let mut tx = target.state.store.begin().await.map_err(store_error)?;
-        let fresh = Fresh::read(&mut *tx, target).await?;
+
+        let fresh = Fresh::read(tx, target).await?;
         let mut metas = Vec::with_capacity(fresh.documents.len());
         for doc in &fresh.documents {
             metas.push(
@@ -1815,13 +1832,19 @@ impl Gathered {
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
-        tx.rollback().await.map_err(store_error)?;
+
         if row.version != fresh.envelope.version
             || generation != fresh.workflow.as_ref().map_or(0, |w| w.generation)
         {
             return Ok(None);
         }
+        let frozen = fresh.envelope.status == EnvelopeStatus::Created
+            && tx
+                .bulk_frozen(account, envelope_id)
+                .await
+                .map_err(store_error)?;
         Ok(Some(Gathered {
+            frozen,
             fresh,
             metas,
             tabs,
@@ -1904,6 +1927,19 @@ impl Gathered {
             })
             .collect()
     }
+}
+
+pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> {
+    let update = check_update(
+        &UpdateQuery::default(),
+        EnvelopeUpdate {
+            status: Some("sent".into()),
+            ..Default::default()
+        },
+        target.state.config.default_expiry_days,
+        target.now,
+    )?;
+    send_draft(target, &update).await.map(|_| ())
 }
 
 /// Sends a draft: at most [`SEND_ATTEMPTS`] runs of [`send_once`], each on
@@ -1994,6 +2030,23 @@ pub(crate) async fn preview(
 /// cannot be sent before anything is prepared, prepares the documents with no
 /// transaction open, then writes if the envelope has not changed since. The
 /// write has the time after the preparation.
+fn require_ordinary_send<'a>(
+    mut fields: impl Iterator<Item = &'a str>,
+    mut people: impl Iterator<Item = (&'a Option<String>, &'a String, &'a String)>,
+) -> Result<(), ApiError> {
+    if fields.any(|n| n.eq_ignore_ascii_case("mailingListId")) {
+        return Err(ApiError::NotImplementedInThisRelease {
+            field: "mailingListId",
+        });
+    }
+    if people
+        .any(|(role, name, email)| role.is_some() && (name.trim().is_empty() || email.is_empty()))
+    {
+        return Err(ApiError::EnvelopeIsIncomplete);
+    }
+    Ok(())
+}
+
 async fn send_once(
     target: &Target<'_>,
     update: &Update,
@@ -2003,8 +2056,18 @@ async fn send_once(
     let account = target.account();
     let envelope_id = target.envelope_id;
     let gathered = Gathered::read(target).await?;
+    if gathered.frozen {
+        return Err(ApiError::EnvelopeInvalidStatus.into());
+    }
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
+    require_ordinary_send(
+        fresh.custom_fields.iter().map(|f| f.name.as_str()),
+        fresh
+            .recipients
+            .iter()
+            .map(|r| (&r.role_name, &r.name, &r.email)),
+    )?;
     update.change(fresh, target.now)?;
 
     let (work, prepared, pdfs, deadline) = prepare_send(target, &gathered, start).await?;

@@ -77,8 +77,29 @@ fn routes_match_contract() {
 async fn every_route_is_served() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
+    // Both report routes deliberately return 404 for a missing batch.
+    let batch = signxline_store::BulkBatch {
+        id: uuid::Uuid::new_v4(),
+        owner: signxline_store::Owner {
+            account: e.a.id,
+            user: e.sender_a.id,
+        },
+        list: uuid::Uuid::new_v4(),
+        source: signxline_core::EnvelopeId::new(),
+        name: "Test".into(),
+        submitted_at: 0,
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_batch(&batch).await.unwrap();
+    tx.insert_copy(&batch, 1, signxline_core::EnvelopeId::new(), "{}")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     for (method, path, op) in ROUTES {
-        let uri = account_path(e.a.id, &fill(path));
+        let uri = account_path(
+            e.a.id,
+            &fill(&path.replace("{bulkSendBatchId}", &batch.id.to_string())),
+        );
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e
             .call(
@@ -371,6 +392,7 @@ fn listed(e: &ApiError) {
         | ApiError::BulkSendRecipientIdsMustBeUnique
         | ApiError::BulkSendMaxCopiesExceeded
         | ApiError::WorkflowUpdateNotAllowed
+        | ApiError::UnsupportedOption(_)
         | ApiError::NotImplementedInThisRelease { .. }
         | ApiError::AnchorTagProcessingFailure { .. }
         | ApiError::PageImageNotFound
@@ -593,6 +615,11 @@ async fn error_codes_listed() {
         (
             ApiError::WorkflowUpdateNotAllowed,
             "WORKFLOW_UPDATE_NOT_ALLOWED",
+            bad,
+        ),
+        (
+            ApiError::UnsupportedOption("order_by".into()),
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
             bad,
         ),
         (

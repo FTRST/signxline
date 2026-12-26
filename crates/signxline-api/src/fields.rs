@@ -264,7 +264,6 @@ pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiE
             item.excluded_documents = false;
         }
     }
-    check_mailing(probe.custom_fields.as_ref())?;
     let refused = probe
         .refused()
         .or_else(|| later_on_documents(probe.documents.as_deref()));
@@ -681,8 +680,6 @@ struct DefinitionProbe {
     recipients: Option<RecipientsProbe>,
     #[serde(default, deserialize_with = "present")]
     brand_id: bool,
-    #[serde(default)]
-    custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
     email_settings: bool,
 }
@@ -1294,14 +1291,22 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
             check_recipient_delete(&Body::new(body, RecipientsProbe::CONTRACT).ok()?).err()
         }
         RecipientsPostRecipients | RecipientsPutRecipients => check_recipients_fields(body).err(),
-        CustomFieldsPostCustomFields
-        | CustomFieldsPutCustomFields
-        | CustomFieldsDeleteCustomFields => {
+        CustomFieldsDeleteCustomFields => {
             check_mailing(Some(&crate::json::parse_json(body).ok()?)).err()
         }
         _ => {
             return match operation.operation_id() {
-                id if id.starts_with("BulkSendV2CRUD") => None,
+                id if id.starts_with("BulkSendV2CRUD")
+                    || matches!(
+                        operation,
+                        BulkSendV2TestPostBulkSendTestRequest
+                            | BulkSendV2SendPostBulkSendRequest
+                            | BulkSendV2BatchGetBulkSendBatchStatus
+                            | BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
+                    ) =>
+                {
+                    None
+                }
                 id if id.starts_with("BulkSendV2") => Some(Feature::Bulk),
                 id if id.starts_with("NotificationDefaults") => Some(Feature::Notice),
                 id if id.starts_with("EnvelopeWorkflow") => Some(Feature::Workflow),

@@ -53,6 +53,7 @@
 //! lines carry IDs, codes and the blob store's error text at most, never
 //! document bytes or a tab's value.
 
+pub use crate::bulk::{KIND as BULK_KIND, bulk_job};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -258,7 +259,8 @@ pub async fn prepare_job_within(
     let envelope = &fresh.envelope;
     // READING: a draft without documents has nothing to prepare; its send
     // refuses it.
-    if fresh.failed()
+    if gathered.frozen
+        || fresh.failed()
         || envelope.status != EnvelopeStatus::Created
         || envelope.folder == Folder::RecycleBin
         || envelope.version != version
