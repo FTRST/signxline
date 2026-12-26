@@ -17,6 +17,7 @@
 
 pub mod account;
 pub mod audit;
+mod bulk;
 pub mod complete;
 pub mod config;
 pub mod connect;

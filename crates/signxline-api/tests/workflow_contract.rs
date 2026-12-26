@@ -148,31 +148,6 @@ async fn refuses_every_entry() {
             "/bulk_send_batch/{bulkSendBatchId}/envelopes",
         ),
         (
-            "BulkSendV2CRUD_GetBulkSendLists",
-            Method::GET,
-            "/bulk_send_lists",
-        ),
-        (
-            "BulkSendV2CRUD_PostBulkSendList",
-            Method::POST,
-            "/bulk_send_lists",
-        ),
-        (
-            "BulkSendV2CRUD_GetBulkSendList",
-            Method::GET,
-            "/bulk_send_lists/{bulkSendListId}",
-        ),
-        (
-            "BulkSendV2CRUD_PutBulkSendList",
-            Method::PUT,
-            "/bulk_send_lists/{bulkSendListId}",
-        ),
-        (
-            "BulkSendV2CRUD_DeleteBulkSendList",
-            Method::DELETE,
-            "/bulk_send_lists/{bulkSendListId}",
-        ),
-        (
             "BulkSendV2Send_PostBulkSendRequest",
             Method::POST,
             "/bulk_send_lists/{bulkSendListId}/send",
@@ -294,6 +269,11 @@ fn active_operations() {
         RecipientsGetRecipientDocumentVisibility,
         RecipientsPutRecipientDocumentVisibility,
         RecipientsPutRecipientsDocumentVisibility,
+        BulkSendV2CRUDGetBulkSendLists,
+        BulkSendV2CRUDPostBulkSendList,
+        BulkSendV2CRUDGetBulkSendList,
+        BulkSendV2CRUDPutBulkSendList,
+        BulkSendV2CRUDDeleteBulkSendList,
     ] {
         assert_eq!(refused_feature(b"{}", op), None);
     }

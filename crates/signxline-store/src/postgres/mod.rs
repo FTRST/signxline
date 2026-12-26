@@ -1,5 +1,6 @@
 //! The PostgreSQL driver.
 
+mod bulk;
 mod completion;
 mod connect;
 mod seal;
@@ -137,6 +138,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 17,
         name: "hosted",
         sql: include_str!("../../migrations/postgres/0017_hosted.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "bulk",
+        sql: include_str!("../../migrations/postgres/0018_bulk.sql"),
     },
 ];
 
@@ -1424,6 +1430,18 @@ impl Tx for PgTx {
         .iter()
         .map(membership_row)
         .collect()
+    }
+
+    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError> {
+        let held = sqlx::query(
+            "SELECT 1 FROM app_user u JOIN membership m ON m.user_id = u.id
+             WHERE u.id = $1 AND m.account_id = $2 AND u.status = 'active' FOR SHARE OF u, m",
+        )
+        .bind(user.to_string())
+        .bind(account.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(held.is_some())
     }
 
     async fn insert_blob_meta(&mut self, b: &BlobMeta) -> Result<(), StoreError> {

@@ -89,11 +89,6 @@ impl RequestBody for BulkSendBatchActionRequest {
     const CONTRACT: ContractType = ContractType::BulkSendBatchActionRequest;
 }
 #[derive(serde::Deserialize)]
-pub(crate) struct BulkSendingList {}
-impl RequestBody for BulkSendingList {
-    const CONTRACT: ContractType = ContractType::BulkSendingList;
-}
-#[derive(serde::Deserialize)]
 pub(crate) struct BulkSendRequest {}
 impl RequestBody for BulkSendRequest {
     const CONTRACT: ContractType = ContractType::BulkSendRequest;
@@ -751,8 +746,8 @@ mod tests {
                 "BulkSendV2Batch_PutBulkSendBatchAction",
                 &mut unknown,
             ),
-            of::<super::BulkSendingList>("BulkSendV2CRUD_PostBulkSendList", &mut unknown),
-            of::<super::BulkSendingList>("BulkSendV2CRUD_PutBulkSendList", &mut unknown),
+            of::<crate::bulk::ListInput>("BulkSendV2CRUD_PostBulkSendList", &mut unknown),
+            of::<crate::bulk::ListInput>("BulkSendV2CRUD_PutBulkSendList", &mut unknown),
             of::<super::BulkSendRequest>("BulkSendV2Send_PostBulkSendRequest", &mut unknown),
             of::<super::BulkSendRequest>("BulkSendV2Test_PostBulkSendTestRequest", &mut unknown),
             of::<super::EnvelopeNotificationRequest>(

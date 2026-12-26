@@ -1534,6 +1534,14 @@ macro_rules! forward_tx {
     };
 }
 
+forward_tx! { BulkTx,
+bulk_lists(owner: signxline_store::Owner) -> Result<Vec<signxline_store::BulkListSummary>, StoreError>;
+bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<Option<signxline_store::BulkList>, StoreError>;
+insert_bulk_list(owner: signxline_store::Owner, list: &signxline_store::BulkList) -> Result<(), StoreError>;
+replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &str) -> Result<bool, StoreError>;
+delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
+audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
+}
 forward_tx! { WorkflowTx,
 notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;
 save_notice(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid,cursor:Option<&signxline_store::NoticeCursor>)->Result<(),StoreError>;
@@ -1606,6 +1614,7 @@ fault_tx! {
     find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
+    hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
     get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;

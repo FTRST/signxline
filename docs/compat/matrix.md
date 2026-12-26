@@ -141,7 +141,8 @@ one rule on a step, or by its own operations, opens a routing order after a time
 `include=workflow` embeds the workflow. The field stays out of lists
 and Connect messages.
 
-Scheduled bulk lists and bulk send options return
+Bulk send lists belong to the user who made them (D-0258). Scheduled lists,
+their template options and webhooks, and sending a list return
 `NOT_IMPLEMENTED_IN_THIS_RELEASE`, including the reserved custom field name `mailingListId`. The same applies to their dedicated operations,
 notification defaults, batch listing, rename and actions. Reads refuse
 `documents_by_userid=true`, `folder_ids=expiring_soon`

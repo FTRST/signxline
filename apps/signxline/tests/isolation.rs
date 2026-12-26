@@ -64,8 +64,8 @@ use signxline_oauth::{
     random, token,
 };
 use signxline_store::{
-    Account, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Role, RsaPublicKey,
-    TabFilter, TabKind, TabRow, User, UserStatus, Viewer,
+    Account, BulkList, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Owner, Role,
+    RsaPublicKey, TabFilter, TabKind, TabRow, User, UserStatus, Viewer,
 };
 use time::OffsetDateTime;
 use tower::ServiceExt;
@@ -1369,6 +1369,8 @@ enum Kind {
     /// A list that answers `200` and leaves out an envelope the caller may
     /// not see, named in its query, its body or its folder.
     Filtered,
+    /// A list for bulk sends: only its owner has it, not even an admin.
+    Private,
     /// The move, which names its envelopes in its body: one the caller may
     /// not see does not exist, and nothing moves.
     Move,
@@ -1531,26 +1533,26 @@ fn case(op: Operation) -> Case {
             Kind::Refused,
         ),
         Operation::BulkSendV2CRUDGetBulkSendLists => {
-            Case::new(Method::GET, "/bulk_send_lists", Kind::Refused)
+            Case::new(Method::GET, "/bulk_send_lists", Filtered)
         }
         Operation::BulkSendV2CRUDPostBulkSendList => {
-            Case::new(Method::POST, "/bulk_send_lists", Kind::Refused).body(|_| json!({}))
+            Case::new(Method::POST, "/bulk_send_lists", Create).body(|_| json!({}))
         }
         Operation::BulkSendV2CRUDGetBulkSendList => Case::new(
             Method::GET,
             "/bulk_send_lists/{bulkSendListId}",
-            Kind::Refused,
+            Kind::Private,
         ),
         Operation::BulkSendV2CRUDPutBulkSendList => Case::new(
             Method::PUT,
             "/bulk_send_lists/{bulkSendListId}",
-            Kind::Refused,
+            Kind::Private,
         )
         .body(|_| json!({})),
         Operation::BulkSendV2CRUDDeleteBulkSendList => Case::new(
             Method::DELETE,
             "/bulk_send_lists/{bulkSendListId}",
-            Kind::Refused,
+            Kind::Private,
         ),
         Operation::BulkSendV2SendPostBulkSendRequest => Case::new(
             Method::POST,
@@ -1937,7 +1939,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{pageNumber}", "1")
         .replace("{connectId}", "1")
         .replace("{bulkSendBatchId}", "1")
-        .replace("{bulkSendListId}", "1")
+        .replace("{bulkSendListId}", envelope)
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
         .replace("{folderId}", c.folder);
@@ -2080,9 +2082,33 @@ async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static s
             "B's disclosure",
             read_ok(e, e.b, "/consumer_disclosure/en", &t.b1).await,
         ),
+        (
+            "A's lists",
+            read_ok(e, e.a, "/bulk_send_lists", &t.a1).await,
+        ),
+        (
+            "B's lists",
+            read_ok(e, e.b, "/bulk_send_lists", &t.b1).await,
+        ),
         ("A's Connect state", connect_a),
         ("B's Connect state", connect_b),
     ]
+}
+
+/// A list for bulk sends of `user`, with the ID of the envelope `id`.
+async fn seed_list(e: &Env, account: AccountId, id: &str, user: UserId) {
+    let mut tx = e._app.store.begin().await.unwrap();
+    let list = BulkList {
+        id: id.parse().unwrap(),
+        revision: 1,
+        name: "Seeded".to_owned(),
+        copies: "[]".to_owned(),
+        created_at: 0,
+    };
+    tx.insert_bulk_list(Owner { account, user }, &list)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }
 
 /// The account's Connect configurations and keys.
@@ -2154,6 +2180,9 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     let definition = (c.definition)();
     let ea = create(e, e.a, &t.a1, &definition).await;
     let eb = create(e, e.b, &t.b1, &definition).await;
+    for (account, id, user) in [(e.a, &ea, e.a1.id), (e.b, &eb, e.b1.id)] {
+        seed_list(e, account, id, user).await;
+    }
     let before = snapshot(e, t, &ea, &eb).await;
 
     // Refusals. Another account's path, with that account's envelope.
@@ -2197,6 +2226,19 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 }
             }
         }
+        Kind::Private => {
+            for (token, list, who) in hidden
+                .into_iter()
+                .chain([(&t.admin_a, &ea, "admin_a on ea")])
+            {
+                let res = call(e, c, e.a, list, token).await;
+                assert_api_error(
+                    &res,
+                    &ApiError::BulkSendListNotFound,
+                    &format!("{name}: {who}"),
+                );
+            }
+        }
         Kind::Filtered => {
             for (token, envelope, who) in hidden {
                 let res = call(e, c, e.a, envelope, token).await;
@@ -2232,7 +2274,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
 
     // The same calls with the right tokens.
     match c.kind {
-        Kind::Envelope | Kind::Filtered | Kind::Move => {
+        Kind::Envelope | Kind::Private | Kind::Filtered | Kind::Move => {
             for (account, envelope, token, who) in
                 [(e.a, &ea, &t.a1, "a1 on ea"), (e.b, &eb, &t.b1, "b1 on eb")]
             {
@@ -2244,7 +2286,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                         .unwrap_or_else(|_| panic!("{what}: not JSON"));
                     assert!(!has_error_details(&answer), "{what}: an item failed");
                 }
-                if c.kind != Kind::Envelope {
+                if !matches!(c.kind, Kind::Envelope | Kind::Private) {
                     assert!(
                         res.body.contains(envelope.as_str()),
                         "{what}: the envelope is not in the answer"

@@ -2,6 +2,7 @@
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
 mod blobs;
+mod bulk;
 mod completion;
 mod connect;
 mod envelopes;
@@ -19,6 +20,7 @@ pub mod storetest;
 mod tabs;
 mod time_text;
 mod workflow;
+pub use bulk::{BulkList, BulkListSummary, BulkTx, Owner};
 pub use workflow::{DueKey, DueRow, NoticeCursor, StepRow, WorkflowRow, WorkflowTx};
 
 use std::collections::{BTreeSet, HashSet};
@@ -176,7 +178,7 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx {
+pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -190,6 +192,9 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx {
     async fn upsert_membership(&mut self, membership: &Membership) -> Result<(), StoreError>;
     /// The default first, then by account name.
     async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError>;
+    /// Whether `user` is active and a member of `account`. If so, neither can
+    /// end before this transaction does.
+    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
 
     async fn insert_blob_meta(&mut self, meta: &BlobMeta) -> Result<(), StoreError>;
     async fn get_blob_meta(

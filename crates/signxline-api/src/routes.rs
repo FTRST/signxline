@@ -718,13 +718,12 @@ fn handler_for(
 ) -> MethodRouter<Arc<ApiState>> {
     let small = DefaultBodyLimit::max(SMALL_BODY_LIMIT.min(body_limit));
     let tab_rows = DefaultBodyLimit::max(TABS_BODY_LIMIT.min(body_limit));
+    let list = DefaultBodyLimit::max(crate::bulk::LIST_LIMIT.min(body_limit));
     let one_document = DefaultBodyLimit::max(document_limit.min(body_limit));
     match op {
         Operation::BulkSendV2BatchGetBulkSendBatches
         | Operation::BulkSendV2BatchGetBulkSendBatchStatus
         | Operation::BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
-        | Operation::BulkSendV2CRUDGetBulkSendLists
-        | Operation::BulkSendV2CRUDGetBulkSendList
         | Operation::NotificationDefaultsGetNotificationDefaults => {
             get(unsupported).layer(axum::Extension(op))
         }
@@ -738,19 +737,11 @@ fn handler_for(
                 .route_layer(small)
                 .layer(axum::Extension(op))
         }
-        Operation::BulkSendV2CRUDPostBulkSendList => {
-            post(unsupported_body::<crate::names::BulkSendingList>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
-        }
-        Operation::BulkSendV2CRUDPutBulkSendList => {
-            put(unsupported_body::<crate::names::BulkSendingList>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
-        }
-        Operation::BulkSendV2CRUDDeleteBulkSendList => {
-            delete(unsupported).layer(axum::Extension(op))
-        }
+        Operation::BulkSendV2CRUDGetBulkSendLists => get(crate::bulk::get_lists),
+        Operation::BulkSendV2CRUDGetBulkSendList => get(crate::bulk::get_list),
+        Operation::BulkSendV2CRUDPostBulkSendList => post(crate::bulk::post_list).layer(list),
+        Operation::BulkSendV2CRUDPutBulkSendList => put(crate::bulk::put_list).layer(list),
+        Operation::BulkSendV2CRUDDeleteBulkSendList => delete(crate::bulk::delete_list),
         Operation::BulkSendV2SendPostBulkSendRequest
         | Operation::BulkSendV2TestPostBulkSendTestRequest => {
             post(unsupported_body::<crate::names::BulkSendRequest>)

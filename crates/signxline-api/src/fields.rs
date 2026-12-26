@@ -558,7 +558,9 @@ impl<'de> Deserialize<'de> for LaterWorkflow {
 }
 
 /// As [`asks`], for `deliveryMethod`: `email` asks for nothing.
-fn asks_unless_email<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+pub(crate) fn asks_unless_email<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
     deserializer.deserialize_any(Asks {
         neutral: Some("email"),
     })
@@ -1299,6 +1301,7 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
         }
         _ => {
             return match operation.operation_id() {
+                id if id.starts_with("BulkSendV2CRUD") => None,
                 id if id.starts_with("BulkSendV2") => Some(Feature::Bulk),
                 id if id.starts_with("NotificationDefaults") => Some(Feature::Notice),
                 id if id.starts_with("EnvelopeWorkflow") => Some(Feature::Workflow),
