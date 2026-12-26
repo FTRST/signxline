@@ -316,6 +316,18 @@ async fn voided() {
     e.clock.advance(HOUR);
     run(&e, &row).await;
     assert_eq!(state(&e, id).await, ("voided".into(), 0));
+    // Nothing is said to wait any more.
+    let t = e.token_a(&e.sender_a).await;
+    let op = "EnvelopeWorkflowDefinitionV2_GetEnvelopeWorkflowDefinition";
+    let got = e
+        .on_envelope((op, Method::GET), id, "/workflow", &t, None)
+        .await
+        .1;
+    let step = &got["workflowSteps"][0];
+    assert_eq!(step["status"], "completed", "{got}");
+    assert_eq!(step["delayedRouting"]["status"], "completed");
+    assert!(step["delayedRouting"]["resumeDate"].is_null());
+    assert!(got["currentWorkflowStepId"].is_null());
 }
 
 async fn set_sender(e: &Env, status: UserStatus) {

@@ -8,7 +8,7 @@ use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
 use signxline_store::{DueRow, UserStatus, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {date_variants, dispatch, two_constraints, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
+on_both_databases! {date_variants, dispatch, two_constraints, texts_are_settled, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -215,6 +215,14 @@ async fn dispatch() {
 }
 
 /// A pause and a date: both must clear, in any order.
+/// The texts of a planned send are settled, and the workflow says so.
+async fn texts_are_settled() {
+    let e = env().await;
+    let id = armed(&e, hour()).await;
+    let got = put(&e, id, &json!({"emailSubject":"Other"})).await;
+    assert_eq!(got.1["errorCode"], FROZEN, "{got:?}");
+}
+
 async fn two_constraints() {
     for pause_first in [false, true] {
         apart(async {

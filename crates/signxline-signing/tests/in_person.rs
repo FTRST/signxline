@@ -259,8 +259,11 @@ async fn visits_are_apart() {
         tx.adopted_signatures(&at).await.unwrap().len()
     };
     assert_eq!(entered().await, 1);
-    hand_over(&s, &s.enter("link", &link).await).await;
+    let next = hand_over(&s, &s.enter("link", &link).await).await;
     assert_eq!(entered().await, 0);
+    let a = call(&s, &next, "/confirm", Some(json!({}))).await;
+    assert_eq!(a.body["step"], "overview");
+    assert_eq!(sign(&s, &next).await.body["step"], "done");
 }
 
 async fn mails_go_to_the_host() {
@@ -352,8 +355,13 @@ fn token_of(made: &Value) -> String {
 
 async fn view() {
     let s = signing().await;
-    host(&s).await;
+    let hedda = host(&s).await;
     let id = sent(&s, vec![guest(1, json!({}))]).await;
+    let only_id = json!({"userName": "", "email": "", "userId": hedda.id.to_string()});
+    assert_eq!(
+        ask_view(&s, id, only_id).await.1["errorCode"],
+        "UNKNOWN_ENVELOPE_RECIPIENT"
+    );
     // The guest themselves has no view.
     let gus = json!({"userName": "Gus Guest", "email": "gus@example.test"});
     assert_eq!(

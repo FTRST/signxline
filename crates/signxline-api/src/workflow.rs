@@ -479,6 +479,25 @@ fn definition(steps: &[StepRow], status: &str) -> Result<Value, ApiError> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"workflowStatus":status,"workflowSteps":values}))
 }
+
+/// `step` as it is shown. Nothing waits in an envelope that was voided or
+/// declined.
+fn settled_step(step: &StepRow, over: bool) -> StepRow {
+    let mut step = step.clone();
+    if over && matches!(step.status, GateState::Pending | GateState::Waiting) {
+        step.status = GateState::Skipped;
+        step.resume_at = None;
+    }
+    step
+}
+fn is_over(policy: Option<&WorkflowRow>) -> bool {
+    policy.is_some_and(|p| matches!(p.phase.as_str(), "voided" | "declined"))
+}
+fn shown(f: &Fresh, id: &str) -> Result<StepRow, ApiError> {
+    let step = f.steps.iter().find(|s| s.step_id == id).ok_or(Missing)?;
+    Ok(settled_step(step, is_over(f.workflow.as_ref())))
+}
+
 pub fn read_definition(f: &Fresh) -> Result<Value, ApiError> {
     read(&f.steps, f.workflow.as_ref())?.ok_or(Missing)
 }
@@ -500,11 +519,13 @@ pub(crate) fn read(
         "completed" | "voided" | "declined" => "completed",
         _ => "in_progress",
     };
-    let mut v = definition(steps, status)?;
+    let over = is_over(policy);
+    let steps: Vec<_> = steps.iter().map(|s| settled_step(s, over)).collect();
+    let mut v = definition(&steps, status)?;
     if let Some(rule) = schedule(p) {
         v["scheduledSending"] = schedule_value(p, rule)?;
     }
-    if let Some(id) = &p.current_step_id {
+    if let Some(id) = p.current_step_id.as_ref().filter(|_| !over) {
         v["currentWorkflowStepId"] = json!(id)
     }
     Ok(Some(v))
@@ -529,7 +550,7 @@ fn instant(ms: i64) -> Result<String, ApiError> {
 }
 
 pub fn get_step(f: &Fresh, id: &str) -> Result<Value, ApiError> {
-    step_value(f.steps.iter().find(|s| s.step_id == id).ok_or(Missing)?)
+    step_value(&shown(f, id)?)
 }
 
 #[derive(Clone, Debug)]
@@ -770,7 +791,7 @@ fn with_step<T>(
 }
 
 pub fn get_delay(f: &Fresh, id: &str) -> Result<Value, ApiError> {
-    delay_value(f.steps.iter().find(|s| s.step_id == id).ok_or(Missing)?)
+    delay_value(&shown(f, id)?)
 }
 
 /// Sets the delay of a step that is still to come, or starts a running one
@@ -870,7 +891,7 @@ pub(crate) fn structure_frozen(f: &Fresh) -> bool {
 }
 
 /// Sent, but not dispatched yet. A draft with a schedule isn't.
-fn armed(f: &Fresh) -> bool {
+pub(crate) fn armed(f: &Fresh) -> bool {
     f.workflow.as_ref().is_some_and(|p| p.phase == "armed")
 }
 
@@ -917,8 +938,11 @@ pub(crate) fn check_edit<T>(f: &Fresh, c: &Change<T>) -> Result<(), ApiError> {
         let open = conditional(&f.steps)?
             .filter(|(s, _)| s.status != GateState::Released || s.skipped_recipient().is_some());
         if let Some((s, routing)) = open {
-            let deleted = &c.tab_edits.deleted;
-            let decides = |f: &BoundFilter| deleted.iter().any(|t| t.0 == f.placed_id);
+            let edits = &c.tab_edits;
+            let decides = |f: &BoundFilter| {
+                edits.deleted.iter().any(|t| t.0 == f.placed_id)
+                    || edits.updated.iter().any(|(t, _)| t.tab_id.0 == f.placed_id)
+            };
             let slot = |r: &RecipientRow| r.recipient_id == routing.slot;
             if c.recipients_changed.iter().any(slot)
                 || (s.status == GateState::Pending && routing.placed().any(decides))

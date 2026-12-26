@@ -1692,24 +1692,13 @@ where
     }
 }
 
-/// Whether `user` may still act for the account.
+/// Whether `user` may still act for the account, until `tx` ends.
 async fn still_member(
     tx: &mut dyn Tx,
     account: signxline_core::AccountId,
     user: signxline_core::UserId,
 ) -> Result<bool, ApiError> {
-    let active = tx
-        .get_user(user)
-        .await
-        .map_err(store_error)?
-        .is_some_and(|u| u.status == signxline_store::UserStatus::Active);
-    Ok(active
-        && tx
-            .memberships_for_user(user)
-            .await
-            .map_err(store_error)?
-            .iter()
-            .any(|m| m.account_id == account))
+    tx.hold_member(account, user).await.map_err(store_error)
 }
 
 /// What the answers made of the conditional signer.

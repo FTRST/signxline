@@ -615,7 +615,8 @@ impl SigningTx for SqliteTx {
         };
         let place = sqlx::query(
             "UPDATE recipient SET auth_version = auth_version + 1, handed_at = ?2,
-                guest_confirmed_at = NULL, disclosure = NULL
+                guest_confirmed_at = NULL, disclosure = NULL,
+                status = 'sent', delivered_at = NULL
              WHERE recipient_id_guid = ?1 AND status IN ('sent', 'delivered')
                AND EXISTS (SELECT 1 FROM envelope e WHERE e.id = envelope_id
                              AND e.status IN ('sent', 'delivered'))

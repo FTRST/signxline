@@ -8,7 +8,7 @@ use signxline_core::EnvelopeId;
 use signxline_store::UserStatus;
 
 on_both_databases! {
-    unchecked, checked, parallel_answer, miss, miss_with_peer, chosen_then_delayed,
+    unchecked, checked, parallel_answer, answers_at_once, field_is_settled, miss, miss_with_peer, chosen_then_delayed,
     sender_gone, every_outcome_is_tried, refused, fixed_once_sent, webhooks,
 }
 
@@ -219,6 +219,44 @@ async fn parallel_answer() {
     assert_eq!(s.count(id, "workflow_decision").await, 0);
     sign(&s, &both[1].1, false).await;
     assert_eq!(links(&s).await[0].0, "choice2@example.test");
+}
+
+/// Of two who finish together one is the last, and one signer is chosen.
+async fn answers_at_once() {
+    let s = signing().await;
+    let id = send(
+        &s,
+        &[1, 1, 2],
+        json!({"recipientRouting":routing(3, &BOTH)}),
+    )
+    .await;
+    let mut both = links(&s).await;
+    both.sort();
+    tokio::join!(sign(&s, &both[0].1, true), sign(&s, &both[1].1, false));
+    assert_eq!(s.count(id, "workflow_decision").await, 1);
+    let next = links(&s).await;
+    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next[0].0, "choice2@example.test");
+}
+
+/// The field that decides stays as it was sent, also before its signer's turn.
+async fn field_is_settled() {
+    let s = signing().await;
+    let id = send(
+        &s,
+        &[2, 1, 3],
+        json!({"recipientRouting":routing(3, &BOTH)}),
+    )
+    .await;
+    let path = format!("/envelopes/{id}/recipients/1/tabs");
+    let tabs = attempt(&s, Method::GET, &path, &Value::Null).await.1;
+    let tab = &tabs["checkboxTabs"][0]["tabId"];
+    let edit = json!({"checkboxTabs":[{"tabId":tab,"selected":"true","locked":"true"}]});
+    let (_, answer) = attempt(&s, Method::PUT, &path, &edit).await;
+    assert!(
+        answer.to_string().contains("WORKFLOW_UPDATE_NOT_ALLOWED"),
+        "{answer}"
+    );
 }
 
 /// Nobody matches and nobody else is left: the envelope is completed without

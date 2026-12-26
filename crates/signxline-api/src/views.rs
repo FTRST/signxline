@@ -306,13 +306,14 @@ impl Person {
         }
     }
 
-    /// Whether all that is given is the host's of the recipient.
+    /// Whether all that is given is the host's of the recipient, their name
+    /// and address among it.
     fn hosts(&self, r: &RecipientRow) -> bool {
         let Some(host) = &r.host else { return false };
         let user = |given: &String| Uuid::parse_str(given).is_ok_and(|id| id == host.user.0);
         self.guid.as_ref().is_none_or(user)
-            && self.name.as_ref().is_none_or(|name| *name == host.name)
-            && self.email.as_ref().is_none_or(|email| *email == host.email)
+            && self.name.as_ref() == Some(&host.name)
+            && self.email.as_ref() == Some(&host.email)
             && self.recipient_id.is_none_or(|id| id == r.recipient_id)
     }
 

@@ -836,6 +836,11 @@ pub(super) async fn a_host_hands_over_once(store: Arc<dyn Store>) {
     let confirm = async || tx!(s, tx => tx.confirm_guest(&guest, IDLE, at(1)));
     assert_eq!(confirm().await, Checked::Done);
     assert_eq!(confirm().await, Checked::Refused);
+    // They haven't opened the documents, whoever did before them.
+    assert_eq!(s.read(1).await.status, RecipientStatus::Sent);
+    let refused = s.save(&guest, field, 1, Some(given.clone())).await;
+    assert_eq!(refused, Save::Refused);
+    s.change(1, |r| r.status = RecipientStatus::Delivered).await;
     let saved = s.save(&guest, field, 1, Some(given)).await;
     assert_eq!(saved, Save::Saved);
     let host = s.read(1).await.host.unwrap();

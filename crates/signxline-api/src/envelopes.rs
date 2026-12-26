@@ -1655,6 +1655,9 @@ impl Update {
         if self.expects_draft && !draft {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
+        if !fields.is_empty() && crate::workflow::armed(fresh) {
+            return Err(ApiError::WorkflowUpdateNotAllowed);
+        }
         if !fields.is_empty() && (!draft || row.folder == Folder::RecycleBin) {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
