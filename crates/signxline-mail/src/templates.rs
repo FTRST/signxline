@@ -27,6 +27,8 @@ pub struct Vars<'a> {
     /// Why someone declined; only `Declined` shows it. **For the sender's mail
     /// only:** pass `None` for everyone else.
     pub reason: Option<&'a str>,
+    /// In a mail to the host of a guest who signs in person: the guest.
+    pub guest: Option<&'a str>,
 }
 
 /// The mail of this kind to `to`, an address and a name.
@@ -45,7 +47,9 @@ pub fn render_with_expiry(
     let (to, to_name) = (one_line(to.0), one_line(to.1));
     let [account, sender, recipient, subject] =
         [vars.account, vars.sender, vars.recipient, vars.subject].map(one_line);
+    let guest = vars.guest.map(one_line);
     let vars = Vars {
+        guest: guest.as_deref(),
         account: &account,
         sender: &sender,
         recipient: &recipient,
@@ -154,13 +158,20 @@ fn blocks<'a>(
         }
         MailKind::Reminder | MailKind::Warning => {
             out.push(greeting(to_name));
-            out.push(Paragraph(format!("{sender} ({account}) sent you {what}.")));
+            out.push(Paragraph(match vars.guest {
+                Some(guest) => format!(
+                    "{sender} ({account}) has asked you to be there when {guest} signs {what}."
+                ),
+                None => format!("{sender} ({account}) sent you {what}."),
+            }));
             if kind == MailKind::Warning
                 && let Some(date) = expires
             {
                 out.push(Paragraph(format!(
                     "Please finish before the envelope expires on {date} UTC."
                 )));
+            } else if let Some(guest) = vars.guest {
+                out.push(Paragraph(format!("{guest} hasn’t signed yet.")));
             } else {
                 out.push(Paragraph("You still have a step to complete.".into()));
             }
@@ -168,6 +179,31 @@ fn blocks<'a>(
                 out.push(Link("Open the documents", link));
                 out.push(Paragraph(
                     "This link is for you alone. Please don’t share it.".into(),
+                ));
+            }
+        }
+        MailKind::Invitation if let Some(guest) = vars.guest => {
+            out.push(greeting(to_name));
+            out.push(Paragraph(format!(
+                "{sender} ({account}) has asked you to be there when {guest} signs {what} on \
+                 your device."
+            )));
+            if let Some(date) = expires {
+                out.push(Paragraph(format!(
+                    "Please finish before the envelope expires on {date} UTC."
+                )));
+            }
+            out.extend(quote(format!("Message from {sender}:"), Some(vars.body)));
+            if let Some(link) = vars.link {
+                out.push(Paragraph(format!(
+                    "Follow this link when {guest} is with you. It tells you when to hand over \
+                     the device:"
+                )));
+                out.push(Link("Start the signing", link));
+                out.push(Paragraph(
+                    "The link is meant for you alone. Please don't pass this mail on, not to \
+                     your guest either."
+                        .to_owned(),
                 ));
             }
         }
@@ -212,7 +248,7 @@ fn blocks<'a>(
             )));
         }
         MailKind::Voided => {
-            out.push(greeting(recipient));
+            out.push(greeting(vars.guest.map_or(recipient, |_| to_name)));
             out.push(Paragraph(format!(
                 "{sender} ({account}) has cancelled {what}."
             )));

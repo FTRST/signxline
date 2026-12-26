@@ -2,12 +2,12 @@
 
 import { computed, ref } from "vue";
 
-import { ApiError, answered, fetchImage, forgetSecret, getState, later, open, resume, type Problem, type State, type Step, type Value } from "./api.ts";
+import { ApiError, answered, fetchImage, forgetSecret, getState, handOver, later, open, resume, type Problem, type State, type Step, type Value } from "./api.ts";
 
 const state = ref<State>({ step: "opening" });
 const busy = ref(false);
 /** The steps that show something of the envelope, or let one enter something. */
-const LIVE: Step[] = ["access_code", "disclosure", "overview", "fields", "read_only"];
+const LIVE: Step[] = ["host_presence", "guest_identity", "access_code", "disclosure", "overview", "fields", "read_only"];
 const live = computed(() => LIVE.includes(state.value.step));
 
 /** The kind of address this page was opened at, if it had a token. */
@@ -38,7 +38,7 @@ function closeLost() {
 
 /** One session per page, so everyone gets the same. */
 export function useSession() {
-  return { state, busy, live, run, background, start, leave, expire, draft, lost, closeLost, savedDraft };
+  return { state, busy, live, run, background, start, handDevice, leave, expire, draft, lost, closeLost, savedDraft };
 }
 
 function show(next: State) {
@@ -244,11 +244,27 @@ async function enter(call: () => Promise<State>): Promise<void> {
   }
 }
 
+/** The guest gets a session of their own, and nothing that the page kept for the host. */
+function handDevice(): Promise<void> {
+  return run(async () => {
+    const { id, state } = await handOver();
+    window.history.replaceState(null, "", `/signing/s/${encodeURIComponent(id)}`);
+    link = undefined;
+    draft.clear();
+    return state;
+  });
+}
+
 /** "Finish later". */
 function leave(): Promise<void> {
   return run(async () => {
     const next = await later();
-    return next.redirect ? next : { step: state.value.step === "read_only" ? "done" : "later" };
+    if (next.redirect || next.step === "returned") {
+      return next;
+    }
+    // Only at the host's own step it says who was to come.
+    const { step, inPerson } = state.value;
+    return { step: step === "read_only" ? "done" : "later", inPerson };
   });
 }
 

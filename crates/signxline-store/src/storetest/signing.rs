@@ -756,6 +756,132 @@ pub(super) async fn a_void_and_a_link_overlap(store: Arc<dyn Store>) {
     assert_eq!(opened, LinkUse::Ended);
 }
 
+impl Signing {
+    /// The first recipient becomes a guest of the account's `other` member.
+    async fn hosted(&self) -> crate::Host {
+        let member = crate::Membership {
+            user_id: self.team.other.id,
+            account_id: self.account(),
+            is_default: true,
+            role: crate::Role::Sender,
+        };
+        tx!(self, tx => tx.upsert_membership(&member));
+        let host = crate::Host {
+            user: self.team.other.id,
+            name: self.team.other.name.clone(),
+            email: self.team.other.email.clone(),
+            handed_at: None,
+            confirmed_at: None,
+        };
+        let row = host.clone();
+        self.change(1, |r| {
+            r.email = String::new();
+            r.host = Some(row);
+        })
+        .await;
+        assert!(self.read(1).await.host == Some(host.clone()));
+        host
+    }
+
+    async fn hand_over(&self, grant: &SessionGrant) -> Option<SessionGrant> {
+        let (id, secret) = (Uuid::new_v4(), hash());
+        let given = tx!(self, tx => tx.hand_over(grant, id, secret, IDLE, at(1)));
+        given.map(|(session, at)| {
+            assert!(!session.host && session.id == id);
+            SessionGrant {
+                session: id,
+                secret_hash: secret,
+                at,
+            }
+        })
+    }
+
+    async fn acts(&self, grant: &SessionGrant) -> bool {
+        tx!(self, tx => tx.granted_session(grant, IDLE, at(1))).is_some()
+    }
+}
+
+pub(super) async fn a_host_hands_over_once(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.hosted().await;
+    let own = s.text_tab(1);
+    s.insert_tab(&own).await;
+    let field = own.tab_id.0;
+    let (one, two) = (s.session(1, None).await, s.view(1).await);
+    let two = s.session(1, Some(&two)).await;
+    let unused = s.view(1).await;
+    assert!(one.host && two.host);
+    let (first, second) = (s.grant(1, &one).await, s.grant(1, &two).await);
+    // The host acts for nobody.
+    assert!(!s.acts(&first).await);
+    assert!(tx!(s, tx => tx.host_session(&first, IDLE, at(1))).is_some());
+    let given = json!("x");
+    let refused = s.save(&first, field, 1, Some(given.clone())).await;
+    assert_eq!(refused, Save::Refused);
+
+    let guest = s.hand_over(&first).await.unwrap();
+    for host in [&first, &second] {
+        assert!(s.hand_over(host).await.is_none());
+        assert!(tx!(s, tx => tx.host_session(host, IDLE, at(1))).is_none());
+    }
+    assert!(!matches!(
+        s.open_view(unused.token_hash, at(1)).await,
+        ViewUse::Opened(..)
+    ));
+    assert!(s.acts(&guest).await && s.hand_over(&guest).await.is_none());
+
+    // Nothing is filled in before the guest has said who they are.
+    let refused = s.save(&guest, field, 1, Some(given.clone())).await;
+    assert_eq!(refused, Save::Refused);
+    let confirm = async || tx!(s, tx => tx.confirm_guest(&guest, IDLE, at(1)));
+    assert_eq!(confirm().await, Checked::Done);
+    assert_eq!(confirm().await, Checked::Refused);
+    let saved = s.save(&guest, field, 1, Some(given)).await;
+    assert_eq!(saved, Save::Saved);
+    let host = s.read(1).await.host.unwrap();
+    assert_eq!(
+        (host.handed_at, host.confirmed_at),
+        (Some(at(1)), Some(at(1)))
+    );
+
+    // An ordinary change leaves the visit alone, a new code ends it.
+    s.change(1, |r| r.note = Some("n".to_owned())).await;
+    assert!(s.acts(&guest).await);
+    s.change(1, |r| r.access_code_hash = Some(code_hash("1")))
+        .await;
+    assert!(!s.acts(&guest).await);
+    let host = s.read(1).await.host.unwrap();
+    assert_eq!((host.handed_at, host.confirmed_at), (None, None));
+
+    // The link still leads the host in. The next guest gives the code first.
+    let again = s.grant(1, &s.session(1, None).await).await;
+    let guest = s.hand_over(&again).await.unwrap();
+    let confirmed = tx!(s, tx => tx.confirm_guest(&guest, IDLE, at(1)));
+    assert_eq!(confirmed, Checked::Refused);
+}
+
+pub(super) async fn a_host_who_leaves_ends_the_visit(store: Arc<dyn Store>) {
+    let s = signing(store).await;
+    s.hosted().await;
+    let host = s.grant(1, &s.session(1, None).await).await;
+    let guest = s.hand_over(&host).await.unwrap();
+    let other = &s.team.other;
+    for change in [
+        |u: &mut User| u.status = UserStatus::Disabled,
+        |u: &mut User| u.name = "Married".to_owned(),
+        |u: &mut User| u.email = "moved@example.test".to_owned(),
+    ] {
+        let mut user = other.clone();
+        change(&mut user);
+        put_user(&s.store, &user).await;
+        assert!(!s.acts(&guest).await);
+        put_user(&s.store, other).await;
+        assert!(s.acts(&guest).await);
+    }
+    tx!(s, tx => tx.delete_membership(other.id, s.account()));
+    assert!(!s.acts(&guest).await);
+}
+
 pub(super) async fn changes_end_sessions_and_views(store: Arc<dyn Store>) {
     let s = signing(store).await;
     type Change = fn(&mut RecipientRow);

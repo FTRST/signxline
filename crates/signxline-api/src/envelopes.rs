@@ -173,7 +173,8 @@ pub async fn create_envelope(
         Some(input) => Some(input.edit(now_millis(&*state.oauth.clock))?),
         None => None,
     };
-    let checked = check_definition(definition, slot, &*state.converter)?;
+    let mut checked = check_definition(definition, slot, &*state.converter)?;
+    crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
     let envelope_id = EnvelopeId::new();
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
@@ -1039,6 +1040,7 @@ impl Rows {
                 disclosure: None,
                 decline_reason: None,
                 signed_hash: None,
+                host: r.host()?,
             });
         }
         let custom_fields = new

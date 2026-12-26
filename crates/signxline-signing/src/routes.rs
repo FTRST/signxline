@@ -74,6 +74,14 @@ pub fn router(state: Arc<SigningState>) -> Router {
             "/signing/api/sessions/{id}/documents/{doc}/pages/{page}/image",
             get(crate::content::image),
         )
+        .route(
+            "/signing/api/sessions/{id}/handoff",
+            post(crate::hosted::handoff),
+        )
+        .route(
+            "/signing/api/sessions/{id}/confirm",
+            post(crate::hosted::confirm),
+        )
         .route("/signing/api/sessions/{id}", get(look))
         .route("/signing/api/sessions/{id}/access-code", post(access_code))
         .route_layer(middleware::from_fn_with_state(state.clone(), with_way_back));

@@ -14,7 +14,7 @@ async fn refuses_every_entry() {
     let path = account_path(e.a.id, "/envelopes");
     for body in [
         json!({"workflow":{"scheduledSending":{"bulkListId":"x"}}}),
-        json!({"recipients":{"inPersonSigners":null}}),
+        json!({"recipients":{"notaries":null}}),
         json!({"recipients":{"carbonCopies":[{"BULKSENDV2RECIPIENT":true}]}}),
         json!({"customFields":{"textCustomFields":[{"name":"MailingListId","value":"1"}]}}),
     ] {

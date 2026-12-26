@@ -30,7 +30,10 @@ use crate::envelopes::{now_millis, store_error};
 use crate::error::{ApiError, unfinished};
 use crate::state::ApiState;
 use crate::views::return_to;
-use crate::write::{Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_session};
+use crate::write::{
+    Barred, Fresh, Target, WriteError, Writer, append_audit, audit_effect, check_host,
+    check_session,
+};
 
 /// What a token is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +119,7 @@ pub async fn open(
         secret_hash: hash,
         at,
     };
-    let writer = signer(&mut *tx, grant).await?;
+    let writer = signer(&mut *tx, grant, session.host).await?;
     let target = Target {
         state,
         writer: &writer,
@@ -150,7 +153,7 @@ pub async fn resume(
     tx = crate::timers::enter(tx, state, &place).await?;
     let now = now_millis(&*state.oauth.clock);
     let held = tx.signing_session(id, secret_hash, state.session_idle, now);
-    let (_, at) = held
+    let (session, at) = held
         .await
         .map_err(store_error)?
         .ok_or(WriteError::SessionOver)?;
@@ -159,7 +162,7 @@ pub async fn resume(
         secret_hash,
         at,
     };
-    let writer = signer(&mut *tx, grant).await?;
+    let writer = signer(&mut *tx, grant, session.host).await?;
     commit(tx).await?;
     Ok(writer)
 }
@@ -440,12 +443,77 @@ async fn announce_lock(
     connect::enqueue(tx, target, fresh.envelope.sender_user_id, &events).await
 }
 
-/// Ends the session of the target's signer, who leaves.
+/// The host of `writer`'s session hands the device over: their session becomes
+/// the guest's, with a secret of its own, and every other session and view of
+/// the recipient ends (D-0256).
+pub async fn hand_over(
+    state: &ApiState,
+    writer: &Writer,
+    client_ip: Option<String>,
+) -> Result<Opened, WriteError> {
+    let grant = grant(writer)?;
+    let mut target = Target::new(state, writer, grant.at.envelope, client_ip);
+    let (id, secret) = (Uuid::new_v4(), random::token());
+    let hash = random::hash(secret.expose());
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    tx = crate::timers::require_live(tx, state, &grant.at).await?;
+    target.stamp();
+    if !check_host(&mut *tx, &target, &grant).await? {
+        return Err(WriteError::SessionOver);
+    }
+    let given = tx.hand_over(&grant, id, hash, state.session_idle, target.now);
+    let Some((session, at)) = given.await.map_err(store_error)? else {
+        // It isn't the guest's turn any more.
+        return Err(WriteError::Barred(Barred::Waiting));
+    };
+    record(&mut *tx, &target, &at, "guest_handed_over", []).await?;
+    let view = match session.view {
+        Some(hash) => tx.recipient_view(hash).await.map_err(store_error)?,
+        None => None,
+    };
+    let grant = SessionGrant {
+        session: id,
+        secret_hash: hash,
+        at,
+    };
+    let writer = signer(&mut *tx, grant, false).await?;
+    commit(tx).await?;
+    Ok(Opened {
+        session,
+        secret,
+        writer,
+        view,
+    })
+}
+
+/// The guest of `writer`'s session says that they are the one named.
+pub async fn confirm_guest(
+    state: &ApiState,
+    writer: &Writer,
+    client_ip: Option<String>,
+) -> Result<(), WriteError> {
+    let grant = grant(writer)?;
+    let mut target = Target::new(state, writer, grant.at.envelope, client_ip);
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    tx = crate::timers::require_live(tx, state, &grant.at).await?;
+    target.stamp();
+    check_session(&mut *tx, &target, &grant).await?;
+    let done = tx.confirm_guest(&grant, state.session_idle, target.now);
+    if done.await.map_err(store_error)? == Checked::Refused {
+        return Err(WriteError::Barred(Barred::Guest));
+    }
+    record(&mut *tx, &target, &grant.at, "guest_confirmed", []).await?;
+    commit(tx).await
+}
+
+/// Ends the session of the target's signer or host, who leaves.
 pub async fn leave(target: &Target<'_>) -> Result<(), WriteError> {
     let grant = grant(target.writer)?;
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
     tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
-    check_session(&mut *tx, target, &grant).await?;
+    if !check_host(&mut *tx, target, &grant).await? {
+        check_session(&mut *tx, target, &grant).await?;
+    }
     let ended = tx.end_signing_session(
         &grant,
         target.state.session_idle,
@@ -483,22 +551,35 @@ async fn recipient(tx: &mut (dyn Tx + '_), at: &RecipientAt) -> Result<Recipient
         .ok_or_else(gone)
 }
 
-/// The writer that the signer of `grant` is.
-async fn signer(tx: &mut (dyn Tx + '_), grant: SessionGrant) -> Result<Writer, ApiError> {
+/// The writer that the signer of `grant` is. What a host does is recorded as
+/// theirs, not the guest's.
+async fn signer(
+    tx: &mut (dyn Tx + '_),
+    grant: SessionGrant,
+    host: bool,
+) -> Result<Writer, ApiError> {
     let at = grant.at;
     let anyone = anyone();
     let account = tx.get_account(at.account).await.map_err(store_error)?;
     let envelope = tx.get_envelope(at.account, at.envelope, &anyone).await;
-    let name = recipient(&mut *tx, &at).await?.name;
-    Ok(Writer::recipient(
+    let row = recipient(&mut *tx, &at).await?;
+    let writer = Writer::recipient(
         account.ok_or_else(gone)?,
         envelope
             .map_err(store_error)?
             .ok_or_else(gone)?
             .sender_user_id,
         grant,
-        &name,
-    ))
+        &row.name,
+    );
+    Ok(match row.host {
+        Some(h) if host => writer.for_audit(Actor::User {
+            id: h.user,
+            name: h.name,
+        }),
+        _ if host => return Err(ApiError::internal("entry", &"a host without a guest")),
+        _ => writer,
+    })
 }
 
 /// Adds `action` about the recipient `at` to the envelope's trail in `tx`,

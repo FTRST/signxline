@@ -58,6 +58,21 @@ const texts = {
     "Some pages are only pictures, so a screen reader can’t read them to you. If you need their text, ask the sender: Help shows how. You can also decline.",
   "overview.next": "Next you can read the documents. The sender will see that you’ve opened them.",
 
+  "host.title": "Is {guest} with you?",
+  "host.text": "{sender} would like {guest} to sign documents on this device. You are the host, {host}.",
+  "host.next":
+    "Hand over the device once {guest} is there. From then on it’s theirs until they have finished: please don’t read or sign anything for them.",
+  "host.done": "{guest} is here",
+  "host.not_now": "Not now",
+  "guest.title": "Are you {guest}?",
+  "guest.text": "{host} has given you this device, so that you can read and sign documents from {sender}.",
+  "guest.not": "If you’re someone else, choose No and give the device back.",
+  "guest.yes": "Yes, I’m {guest}",
+  "guest.no": "No",
+  "returned.title": "Please give the device back",
+  "returned.text": "Nothing of the documents is shown here any more.",
+  "returned.to": "Please give the device back to {host}.",
+
   "waiting.title": "It isn’t your turn yet",
   "waiting.text": "Someone else has to deal with these documents before you. Please come back later.",
   "waiting.again": "Check again",
@@ -72,6 +87,7 @@ const texts = {
   "over.text": "This page wasn’t used for a while, you chose to finish later, or the sender has changed something.",
   "later.title": "You can finish later",
   "later.text": "You haven’t finished signing yet.",
+  "later.host": "Nobody has signed yet. You can come back when your guest is with you.",
 
   "problem.link.title": "This link doesn’t work",
   "problem.link.text":

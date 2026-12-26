@@ -209,8 +209,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused at the top level** of a create: `templateId`,
     `templateRoles`, `compositeTemplates`, `documentBase64`.
     `PUT …/documents` refuses these and `recipients`.
-  - **Refused recipient types:** `inPersonSigners`, `editors`, `agents`,
-    `intermediaries`, `witnesses`, `notaries`, `seals`,
+  - **Refused recipient types:** `editors`, `agents`, `intermediaries`,
+    `witnesses`, `notaries`, `seals`,
     `authorizedSignatories`, `participants`, `notaryWitnesses`.
   - **Refused on a recipient:** `signingGroupId`, `identityVerification`,
     `phoneAuthentication`, `smsAuthentication`,
@@ -2888,6 +2888,41 @@ placeholder, the rules and the fields they use can't be changed.
 
 If the sender's user is disabled or has left the account when the choice is
 made, the invitation waits for them as at the end of a delay (D-0254).
+
+## D-0256 In-person signing
+
+`inPersonSigners` holds guests who sign on the device of a host.
+`how-to/send-envelope-to-in-person-signer` gives `hostName`, `hostEmail` and
+`signerName`. We require these three. `signerEmail` is optional. Names and
+addresses have at most 100 characters. `inPersonSigningType` is `inPersonSigner`
+or absent: `notary` isn't built. A guest has no `clientUserId`, and no condition
+can choose one.
+
+The host has to be an active member of the account with exactly this name and
+address. Anything else gets the same `INVALID_REQUEST_PARAMETER`, so a caller
+can't find out who the members are. If the host leaves, or their name or address
+changes, nobody gets in any more until the sender names a host who fits. A `GET`
+lists the guest under `inPersonSigners` only, without `name` and `email`.
+
+Only the guest signs. The host gets a session that shows who is expected and
+nothing of the envelope. When they hand over the device, it becomes the guest's
+session with a new secret, and all other sessions and views of this recipient
+end. The guest gives the access code, if there is one, and says that they are the
+one named. Everything else is as for any signer. No copy stays on the device. A
+visit that was broken off starts again from the host's link, which works until
+the guest has signed. From the handover on, name, address and host are settled.
+A new access code ends the visit, and then they can be changed again.
+
+The invitation, reminders, warnings and the notice of a void or a decline go to
+the host. The completed documents go to the guest, if they gave an address. The
+invitation waits for one minute. A recipient view made in that minute takes its
+place. The view is asked for with the host's `userName` and `email`, without
+`clientUserId`. If the same host has two guests at once, it needs `recipientId`,
+or the call is `INVALID_REQUEST_PARAMETER`.
+
+The audit trail names the host for the handover and the guest for what follows.
+The certificate shows the host, both times and that the host pointed the guest
+out. Nobody else has checked who the guest is, and it doesn't claim so.
 
 ## D-0257 Document visibility
 

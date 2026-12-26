@@ -438,13 +438,20 @@ async fn send(
         body: &body,
         link: link.as_deref(),
         // For the sender only.
+        guest: to
+            .filter(|r| r.host.is_some() && held.mail.kind != MailKind::Completed)
+            .map(|r| &*r.name),
         reason: match to {
             None => decliner.and_then(|r| r.decline_reason.as_deref()),
             Some(_) => None,
         },
     };
     let address = to.map_or((&*sender.email, &*sender.name), |to| {
-        (&*to.email, &*to.name)
+        match &to.host {
+            // The guest gets the completed documents, the host all the rest.
+            Some(host) if held.mail.kind != MailKind::Completed => (&*host.email, &*host.name),
+            _ => (&*to.email, &*to.name),
+        }
     });
     let mail = render_with_expiry(
         held.mail.kind,

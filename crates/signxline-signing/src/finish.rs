@@ -248,6 +248,8 @@ async fn decide(
             apply(&f.state(), &action, target.now).map_err(|_| ApiError::EnvelopeInvalidStatus)?;
         let own = values.is_some()
             && s.session.view.is_none()
+            // The device is the host's.
+            && recipient.host.is_none()
             && signxline_api::download::file_rights(
                 f,
                 &signxline_store::DownloadTarget::Recipient {
@@ -299,8 +301,13 @@ pub(crate) async fn later(
     let redirect = visit.redirect(&state, "cancel").await?;
     let target = Target::new(&state.api, &visit.writer, grant.at.envelope, None);
     signxline_api::entry::leave(&target).await?;
+    let step = if visit.is_guest() {
+        Step::Returned
+    } else {
+        Step::Later
+    };
     Ok(Json(State {
         redirect,
-        ..State::only(Step::Later, state.api.session_idle)
+        ..State::only(step, state.api.session_idle)
     }))
 }

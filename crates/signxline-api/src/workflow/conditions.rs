@@ -432,6 +432,7 @@ impl Routing {
         if !self.fits(order, &states)
             || slot.client_user_id.is_some()
             || slot.access_code_hash.is_some()
+            || slot.host.is_some()
         {
             return Err(Invalid);
         }

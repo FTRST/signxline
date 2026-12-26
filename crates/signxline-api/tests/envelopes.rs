@@ -770,7 +770,7 @@ async fn refused_fields_name_the_field() {
     for (i, field) in REFUSED_FIELDS.into_iter().enumerate() {
         for value in [json!([]), Value::Null] {
             // On a recipient, `null` asks for nothing (tests/names.rs).
-            if i > 13 && value.is_null() {
+            if i > 12 && value.is_null() {
                 continue;
             }
             let mut body = json!({
@@ -779,7 +779,7 @@ async fn refused_fields_name_the_field() {
             });
             match i {
                 0..=3 => body[field] = value,
-                4..=13 => body["recipients"][field] = value,
+                4..=12 => body["recipients"][field] = value,
                 _ => body["recipients"]["signers"][0][field] = value,
             }
             let got = create(&e, &token, &body).await;

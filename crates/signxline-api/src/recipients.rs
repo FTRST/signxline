@@ -66,8 +66,8 @@ use signxline_core::envelope::{
     Action, EnvelopeState, EnvelopeStatus, RecipientKind, RecipientState, RecipientStatus,
     Transition, TransitionError, apply, caller_id,
 };
-use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
-use signxline_store::RecipientRow;
+use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
+use signxline_store::{Host, RecipientRow, Tx};
 use time::OffsetDateTime;
 
 use crate::envelopes::{
@@ -77,6 +77,7 @@ use crate::envelopes::{
 use crate::error::{ApiError, ErrorDetails};
 use crate::fields::check_recipients_fields_of;
 use crate::guard::Caller;
+use crate::hosted::{MAX_TEXT, match_host};
 use crate::json::Body;
 use crate::model::{
     Item, MAX_ITEMS, check_count, failed_id, opt_date_time, opt_str_or_bool, opt_str_or_num,
@@ -112,6 +113,8 @@ pub struct RecipientsInput<R = RecipientInput> {
     #[serde(default)]
     pub signers: Option<Vec<R>>,
     #[serde(default)]
+    pub in_person_signers: Option<Vec<R>>,
+    #[serde(default)]
     pub carbon_copies: Option<Vec<R>>,
     #[serde(default)]
     pub certified_deliveries: Option<Vec<R>>,
@@ -121,17 +124,69 @@ impl<R: DeserializeOwned + Default> RequestBody for RecipientsInput<R> {
     const CONTRACT: ContractType = ContractType::EnvelopeRecipients;
 }
 
-impl<R> RecipientsInput<R> {
-    /// Every recipient with the type of the list it came in: signers, then
+/// The lists of the contract that are built. A guest who signs in person has a
+/// list of their own, but signs like any signer (D-0256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum List {
+    Signers,
+    InPerson,
+    CarbonCopies,
+    CertifiedDeliveries,
+}
+
+impl List {
+    fn kind(self) -> RecipientKind {
+        match self {
+            List::Signers | List::InPerson => RecipientKind::Signer,
+            List::CarbonCopies => RecipientKind::CarbonCopy,
+            List::CertifiedDeliveries => RecipientKind::CertifiedDelivery,
+        }
+    }
+
+    fn of(row: &RecipientRow) -> List {
+        match row.kind {
+            RecipientKind::Signer if row.host.is_some() => List::InPerson,
+            RecipientKind::Signer => List::Signers,
+            RecipientKind::CarbonCopy => List::CarbonCopies,
+            RecipientKind::CertifiedDelivery => List::CertifiedDeliveries,
+        }
+    }
+}
+
+/// What is read of a recipient, told that it came in `inPersonSigners`.
+pub trait Listed {
+    fn in_person(self) -> Self;
+}
+
+impl Listed for RecipientRef {
+    fn in_person(self) -> Self {
+        self
+    }
+}
+
+impl Listed for RecipientInput {
+    /// The guest is who signs: `name` and `email` say nothing here.
+    fn in_person(mut self) -> Self {
+        self.hosted = true;
+        self.name = self.signer_name.take();
+        self.email = self.signer_email.take();
+        self
+    }
+}
+
+impl<R: Listed> RecipientsInput<R> {
+    /// Every recipient with the list it came in: signers, in-person signers,
     /// carbon copies, then certified deliveries, each in the order sent.
-    fn by_kind(self) -> Vec<(RecipientKind, R)> {
-        let mut all = Vec::new();
-        for (kind, list) in [
-            (RecipientKind::Signer, self.signers),
-            (RecipientKind::CarbonCopy, self.carbon_copies),
-            (RecipientKind::CertifiedDelivery, self.certified_deliveries),
+    fn by_kind(self) -> Vec<(List, R)> {
+        let signers = self.signers.into_iter().flatten();
+        let guests = self.in_person_signers.into_iter().flatten();
+        let mut all: Vec<_> = signers.map(|r| (List::Signers, r)).collect();
+        all.extend(guests.map(|r| (List::InPerson, r.in_person())));
+        for (list, given) in [
+            (List::CarbonCopies, self.carbon_copies),
+            (List::CertifiedDeliveries, self.certified_deliveries),
         ] {
-            all.extend(list.into_iter().flatten().map(|r| (kind, r)));
+            all.extend(given.into_iter().flatten().map(|r| (list, r)));
         }
         all
     }
@@ -175,6 +230,54 @@ pub struct RecipientInput {
     /// [`crate::tabs`] (Plan 1.4b spec §5). `null` reads as absent.
     #[serde(default)]
     pub tabs: Option<Value>,
+    /// These are read of an in-person signer only.
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub host_email: Option<String>,
+    #[serde(default)]
+    pub signer_name: Option<String>,
+    #[serde(default)]
+    pub signer_email: Option<String>,
+    #[serde(default)]
+    pub in_person_signing_type: Option<String>,
+    /// It came in `inPersonSigners`.
+    #[serde(skip)]
+    hosted: bool,
+}
+
+impl RecipientInput {
+    /// What only a guest who signs in person has, checked.
+    fn check_hosted(&self) -> Result<(), ApiError> {
+        if !self.hosted {
+            return Ok(());
+        }
+        match self.in_person_signing_type.as_deref() {
+            None | Some("") => {}
+            Some(way) if way.eq_ignore_ascii_case("inPersonSigner") => {}
+            Some(way) if way.eq_ignore_ascii_case("notary") => {
+                return Err(ApiError::NotImplementedInThisRelease {
+                    field: "inPersonSigningType",
+                });
+            }
+            Some(_) => return Err(ApiError::InvalidRequestParameter),
+        }
+        let long = |text: &Option<String>| {
+            text.as_ref()
+                .is_some_and(|text| text.chars().count() > MAX_TEXT)
+        };
+        // An application that signs its own people in needs no host.
+        if self
+            .client_user_id
+            .as_ref()
+            .is_some_and(|id| !id.is_empty())
+            || long(&self.name)
+            || long(&self.email)
+        {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for RecipientInput {
@@ -191,6 +294,7 @@ impl fmt::Debug for RecipientInput {
             .field("require_id_lookup", &self.require_id_lookup)
             // The tabs hold values of the document: only whether any came.
             .field("tabs", &self.tabs.as_ref().map(|_| "(sent)"))
+            .field("hosted", &self.hosted)
             .finish()
     }
 }
@@ -221,9 +325,70 @@ pub struct NewRecipient {
     pub note: Option<String>,
     pub email_subject: Option<String>,
     pub email_body: Option<String>,
+    pub(crate) host: HostOf,
 }
 
-/// The recipients of a definition, checked, signers first, then carbon
+/// The host of a new recipient.
+pub(crate) enum HostOf {
+    None,
+    /// As the request names them, still to be found ([`find_hosts`]).
+    Asked {
+        name: String,
+        email: String,
+    },
+    Member(Host),
+}
+
+impl fmt::Debug for HostOf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HostOf::None => "None",
+            HostOf::Asked { .. } => "Asked",
+            HostOf::Member(_) => "Member",
+        })
+    }
+}
+
+impl NewRecipient {
+    /// The host for the row. One that nobody looked up is a fault, or the
+    /// guest would become an ordinary signer.
+    pub(crate) fn host(&self) -> Result<Option<Host>, ApiError> {
+        match &self.host {
+            HostOf::None => Ok(None),
+            HostOf::Asked { .. } => Err(ApiError::internal("recipients", &"a host not looked up")),
+            HostOf::Member(host) => Ok(Some(host.clone())),
+        }
+    }
+
+    async fn find_host(&mut self, tx: &mut dyn Tx, account: AccountId) -> Result<(), ApiError> {
+        if let HostOf::Asked { name, email } = &self.host {
+            self.host = HostOf::Member(match_host(tx, account, name, email).await?);
+        }
+        Ok(())
+    }
+}
+
+/// Finds the hosts of a definition's recipients.
+pub(crate) async fn find_hosts(
+    state: &ApiState,
+    account: AccountId,
+    recipients: &mut [NewRecipient],
+) -> Result<(), ApiError> {
+    if !recipients
+        .iter()
+        .any(|r| matches!(r.host, HostOf::Asked { .. }))
+    {
+        return Ok(());
+    }
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    for r in recipients {
+        r.find_host(&mut *tx, account).await?;
+    }
+    tx.rollback().await.map_err(store_error)
+}
+
+/// The recipients of a definition, checked, signers first, then in-person
+/// signers, carbon
 /// copies, then certified deliveries, each in the order sent. A
 /// `recipientId` used twice, also across types, is
 /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`; more than [`MAX_ITEMS`] recipients
@@ -240,8 +405,8 @@ pub fn check_new(
     check_count(&all)?;
     let mut seen = HashSet::new();
     let mut checked = Vec::with_capacity(all.len());
-    for (kind, recipient) in all {
-        let recipient = check_any(kind, recipient, slot)?;
+    for (list, recipient) in all {
+        let recipient = check_any(list.kind(), recipient, slot)?;
         if !seen.insert(recipient.recipient_id) {
             return Err(ApiError::EnvelopeHasDuplicateRecipients);
         }
@@ -277,6 +442,11 @@ fn check_any(
     slot: Option<u32>,
 ) -> Result<NewRecipient, ApiError> {
     let recipient_id = checked_id(input.recipient_id.as_deref().unwrap_or_default())?;
+    input.check_hosted()?;
+    // A guest is somebody the host will meet, so no answer can choose them.
+    if input.hosted && slot == Some(recipient_id) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
     if input.require_id_lookup == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
@@ -285,7 +455,7 @@ fn check_any(
         return Err(ApiError::InvalidRequestParameter);
     }
     let email = input.email.unwrap_or_default();
-    let unknown = slot == Some(recipient_id) && email.is_empty();
+    let unknown = (input.hosted || slot == Some(recipient_id)) && email.is_empty();
     if !unknown && !email_is_valid(&email) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
@@ -302,7 +472,16 @@ fn check_any(
         Some(n) => (n.email_subject, n.email_body),
         None => (None, None),
     };
+    let host = if input.hosted {
+        HostOf::Asked {
+            name: input.host_name.unwrap_or_default(),
+            email: input.host_email.unwrap_or_default(),
+        }
+    } else {
+        HostOf::None
+    };
     Ok(NewRecipient {
+        host,
         recipient_id,
         kind,
         routing_order,
@@ -327,6 +506,7 @@ fn check_any(
 #[serde(rename_all = "camelCase")]
 pub struct RecipientsResponse<R = RecipientResponse> {
     pub signers: Vec<R>,
+    pub in_person_signers: Vec<R>,
     pub carbon_copies: Vec<R>,
     pub certified_deliveries: Vec<R>,
     pub recipient_count: String,
@@ -344,8 +524,21 @@ pub struct RecipientResponse {
     pub recipient_id: String,
     pub recipient_id_guid: String,
     pub recipient_type: String,
-    pub name: String,
-    pub email: String,
+    /// Absent of an in-person signer, who has the five fields after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_person_signing_type: Option<&'static str>,
     pub routing_order: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +572,10 @@ impl fmt::Debug for RecipientResponse {
             .field("recipient_type", &self.recipient_type)
             .field("name", &self.name)
             .field("email", &self.email)
+            .field("host_name", &self.host_name)
+            .field("host_email", &self.host_email)
+            .field("signer_name", &self.signer_name)
+            .field("signer_email", &self.signer_email)
             .field("routing_order", &self.routing_order)
             .field("status", &self.status)
             .field("client_user_id", &self.client_user_id)
@@ -454,7 +651,7 @@ pub fn response(
 ) -> Result<RecipientsResponse, ApiError> {
     let mut all = Vec::with_capacity(rows.len());
     for row in rows {
-        all.push((row.kind, recipient_response(row)?));
+        all.push((List::of(row), recipient_response(row)?));
     }
     Ok(listed(all, rows.len(), current_routing_order))
 }
@@ -462,22 +659,24 @@ pub fn response(
 /// `all` in the list of each one's type, in order; `count` and
 /// `current_routing_order` are the envelope's.
 fn listed<R>(
-    all: Vec<(RecipientKind, R)>,
+    all: Vec<(List, R)>,
     count: usize,
     current_routing_order: Option<u32>,
 ) -> RecipientsResponse<R> {
     let mut out = RecipientsResponse {
         signers: Vec::new(),
+        in_person_signers: Vec::new(),
         carbon_copies: Vec::new(),
         certified_deliveries: Vec::new(),
         recipient_count: count.to_string(),
         current_routing_order: current_routing_order.map(|o| o.to_string()),
     };
-    for (kind, recipient) in all {
-        match kind {
-            RecipientKind::Signer => out.signers.push(recipient),
-            RecipientKind::CarbonCopy => out.carbon_copies.push(recipient),
-            RecipientKind::CertifiedDelivery => out.certified_deliveries.push(recipient),
+    for (list, recipient) in all {
+        match list {
+            List::Signers => out.signers.push(recipient),
+            List::InPerson => out.in_person_signers.push(recipient),
+            List::CarbonCopies => out.carbon_copies.push(recipient),
+            List::CertifiedDeliveries => out.certified_deliveries.push(recipient),
         }
     }
     out
@@ -491,12 +690,26 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
             email_body: row.email_body.clone(),
         }
     });
+    let (name, email) = (Some(row.name.clone()), Some(row.email.clone()));
+    let host = row.host.as_ref();
+    let (own, guest) = match host {
+        None => ((name, email), (None, None)),
+        Some(_) => ((None, None), (name, email)),
+    };
     Ok(RecipientResponse {
         recipient_id: row.recipient_id.to_string(),
         recipient_id_guid: row.recipient_id_guid.to_string(),
-        recipient_type: recipient_type(row.kind).to_owned(),
-        name: row.name.clone(),
-        email: row.email.clone(),
+        recipient_type: match host {
+            None => recipient_type(row.kind).to_owned(),
+            Some(_) => "inpersonsigner".to_owned(),
+        },
+        name: own.0,
+        email: own.1,
+        host_name: host.map(|h| h.name.clone()),
+        host_email: host.map(|h| h.email.clone()),
+        signer_name: guest.0,
+        signer_email: guest.1.filter(|email| !email.is_empty()),
+        in_person_signing_type: host.map(|_| "inPersonSigner"),
         routing_order: row.routing_order.to_string(),
         status: row.status.as_str().to_owned(),
         client_user_id: row.client_user_id.clone(),
@@ -568,9 +781,10 @@ pub async fn add_recipients(
     let input: RecipientsInput = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
-    for (kind, mut recipient) in input.by_kind() {
+    for (list, mut recipient) in input.by_kind() {
+        let kind = list.kind();
         let tabs = recipient_tabs(kind, recipient.tabs.take().as_ref())?;
-        let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
+        let named = Named::new(list, recipient.recipient_id.as_deref(), &mut seen);
         let new = named.id().and_then(|_| check_one(kind, recipient));
         checked.push((named, new, tabs));
     }
@@ -582,12 +796,22 @@ pub async fn add_recipients(
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
+    let account = writer.account.id;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    for (_, new, _) in &mut checked {
+        if let Ok(found) = new
+            && let Err(e) = found.find_host(&mut *tx, account).await
+        {
+            *new = Err(own_error(e)?);
+        }
+    }
+    tx.rollback().await.map_err(store_error)?;
     let mut items = Vec::with_capacity(checked.len());
     for (named, new, tabs) in checked {
         let row = match new {
             Ok(mut new) => {
                 let hash = hash_given(new.access_code.take()).await?;
-                Ok(new_row(envelope_id, new, hash))
+                Ok(new_row(envelope_id, new, hash)?)
             }
             Err(e) => Err(e),
         };
@@ -1025,9 +1249,10 @@ pub async fn update_recipients(
     let input: RecipientsInput = read_recipients(req).await?;
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
-    for (kind, mut recipient) in input.by_kind() {
+    for (list, mut recipient) in input.by_kind() {
+        let kind = list.kind();
         let tabs = recipient_tabs(kind, recipient.tabs.take().as_ref())?;
-        let named = Named::new(kind, recipient.recipient_id.as_deref(), &mut seen);
+        let named = Named::new(list, recipient.recipient_id.as_deref(), &mut seen);
         let own = named
             .id()
             .and_then(|id| check_change(id, recipient.clone()));
@@ -1042,6 +1267,23 @@ pub async fn update_recipients(
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
+    let account = writer.account.id;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    for (named, own, new, _) in &mut checked {
+        let stored = named.id().ok().and_then(|id| known(&first, id).ok());
+        if stored.is_some() {
+            if let Ok((change, _)) = own
+                && let Err(e) = change.find_host(&mut *tx, account, stored).await
+            {
+                *own = Err(own_error(e)?);
+            }
+        } else if let Ok(found) = new
+            && let Err(e) = found.find_host(&mut *tx, account).await
+        {
+            *new = Err(own_error(e)?);
+        }
+    }
+    tx.rollback().await.map_err(store_error)?;
     let mut items = Vec::with_capacity(checked.len());
     for (named, own, mut new, item_tabs) in checked {
         let (mut own, code) = match own {
@@ -1054,7 +1296,14 @@ pub async fn update_recipients(
         if let (Ok(own), Some(hash)) = (&mut own, &hash) {
             own.access_code = CodeChange::Set(hash.clone());
         }
-        let new = new.map(|new| new_row(envelope_id, new, hash));
+        let new = match new {
+            // The envelope has the recipient, so the row is never added.
+            Ok(new) if matches!(new.host, HostOf::Asked { .. }) => {
+                Err(ApiError::InvalidRequestParameter)
+            }
+            Ok(new) => Ok(new_row(envelope_id, new, hash)?),
+            Err(e) => Err(e),
+        };
         items.push(UpdateItem {
             named,
             own,
@@ -1114,7 +1363,7 @@ pub async fn remove_recipients(
     let items: Vec<Named> = input
         .by_kind()
         .into_iter()
-        .map(|(kind, r)| Named::new(kind, r.recipient_id.as_deref(), &mut seen))
+        .map(|(list, r)| Named::new(list, r.recipient_id.as_deref(), &mut seen))
         .collect();
     check_count(&items)?;
 
@@ -1157,9 +1406,17 @@ async fn read_recipients<T: RequestBody>(req: Request) -> Result<T, ApiError> {
     body.parse()
 }
 
-/// A recipient of a request: the type of the list it came in, and its ID.
+/// An error of one item, or a fault, which is the whole call's.
+fn own_error(e: ApiError) -> Result<ApiError, ApiError> {
+    match e {
+        ApiError::Internal => Err(e),
+        e => Ok(e),
+    }
+}
+
+/// A recipient of a request: the list it came in, and its ID.
 struct Named {
-    kind: RecipientKind,
+    list: List,
     /// The ID as the answer shows it on a failed item.
     shown: Option<String>,
     id: Result<u32, ApiError>,
@@ -1169,11 +1426,11 @@ struct Named {
 
 impl Named {
     /// `seen` holds the valid IDs of the recipients before it.
-    fn new(kind: RecipientKind, raw: Option<&str>, seen: &mut HashSet<u32>) -> Named {
+    fn new(list: List, raw: Option<&str>, seen: &mut HashSet<u32>) -> Named {
         let id = checked_id(raw.unwrap_or_default());
         let repeated = matches!(&id, Ok(id) if !seen.insert(*id));
         Named {
-            kind,
+            list,
             shown: failed_id(raw),
             id,
             repeated,
@@ -1211,8 +1468,9 @@ fn new_row(
     envelope_id: EnvelopeId,
     new: NewRecipient,
     access_code_hash: Option<Secret>,
-) -> RecipientRow {
-    RecipientRow {
+) -> Result<RecipientRow, ApiError> {
+    let host = new.host()?;
+    Ok(RecipientRow {
         envelope_id,
         recipient_id: new.recipient_id,
         recipient_id_guid: RecipientIdGuid::new(),
@@ -1238,7 +1496,8 @@ fn new_row(
         disclosure: None,
         decline_reason: None,
         signed_hash: None,
-    }
+        host,
+    })
 }
 
 /// What an update does to a recipient's access code.
@@ -1260,6 +1519,10 @@ struct RecipientChange {
     note: Option<String>,
     email_subject: Option<String>,
     email_body: Option<String>,
+    host_name: Option<String>,
+    host_email: Option<String>,
+    /// The new host, once [`RecipientChange::find_host`] has found them.
+    host: Option<Host>,
 }
 
 /// The given fields of recipient `recipient_id`, checked as [`check_one`]
@@ -1270,13 +1533,17 @@ fn check_change(
     recipient_id: u32,
     input: RecipientInput,
 ) -> Result<(RecipientChange, Option<Secret>), ApiError> {
+    input.check_hosted()?;
+    let hosted = input.hosted;
     if input.require_id_lookup == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
     if input.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    if input.email.as_ref().is_some_and(|e| !email_is_valid(e)) {
+    // A guest needs no address, so an empty one takes it away.
+    let usable = |e: &String| hosted && e.is_empty() || email_is_valid(e);
+    if input.email.as_ref().is_some_and(|e| !usable(e)) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
         });
@@ -1305,11 +1572,40 @@ fn check_change(
         note: input.note,
         email_subject,
         email_body,
+        host_name: input.host_name.filter(|_| hosted),
+        host_email: input.host_email.filter(|_| hosted),
+        host: None,
     };
     Ok((change, new_code))
 }
 
 impl RecipientChange {
+    /// Finds the host that the change names, if it is another than the one of
+    /// `row`: a client sends back what a `GET` gave it, also when that member
+    /// has left. Half a host is completed from the row.
+    async fn find_host(
+        &mut self,
+        tx: &mut dyn Tx,
+        account: AccountId,
+        row: Option<&RecipientRow>,
+    ) -> Result<(), ApiError> {
+        let Some(old) = row.and_then(|row| row.host.as_ref()) else {
+            return Ok(());
+        };
+        let name = self.host_name.as_ref().unwrap_or(&old.name);
+        let email = self.host_email.as_ref().unwrap_or(&old.email);
+        if (name, email) != (&old.name, &old.email) {
+            self.host = Some(match_host(tx, account, name, email).await?);
+        }
+        Ok(())
+    }
+
+    /// Whether it changes who the guest or the host of `row` is.
+    fn changes_the_visit(&self, row: &RecipientRow) -> bool {
+        let next = self.applied_to(row);
+        next.name != row.name || next.email != row.email || next.host != row.host
+    }
+
     /// `row` with the given fields. Its routing order is the state's, so it
     /// is not set here.
     fn applied_to(&self, row: &RecipientRow) -> RecipientRow {
@@ -1336,6 +1632,9 @@ impl RecipientChange {
         }
         if self.email_body.is_some() {
             next.email_body = self.email_body.clone();
+        }
+        if self.host.is_some() {
+            next.host = self.host.clone();
         }
         next
     }
@@ -1473,14 +1772,14 @@ fn add(
             }
             Err(e) => named.failed(&e)?,
         };
-        all.push((named.kind, item));
+        all.push((named.list, item));
     }
     let answer = listed_after(all, &change.state);
     Ok(change.with(answer))
 }
 
 /// [`listed`], with the count and the order the envelope has in `state`.
-fn listed_after<R>(all: Vec<(RecipientKind, R)>, state: &EnvelopeState) -> RecipientsResponse<R> {
+fn listed_after<R>(all: Vec<(List, R)>, state: &EnvelopeState) -> RecipientsResponse<R> {
     listed(all, state.recipients.len(), state.current_routing_order)
 }
 
@@ -1621,10 +1920,13 @@ fn decide<'a>(item: &'a UpdateItem, fresh: &'a Fresh) -> Result<Decided<'a>, Api
         }
         Err(unknown) => return Err(unknown),
     };
-    if row.kind != item.named.kind {
+    if List::of(row) != item.named.list {
         return Err(ApiError::InvalidRequestParameter);
     }
+    let handed = row.host.as_ref().is_some_and(|h| h.handed_at.is_some());
     match &item.own {
+        // The guest has the device: who they are is settled.
+        Ok(own) if handed && own.changes_the_visit(row) => Err(ApiError::RecipientUpdateFailed),
         Ok(own) => Ok(Decided::Change(row, own)),
         Err(e) => Err(e.clone()),
     }
@@ -1658,7 +1960,7 @@ fn remove(
             }
             Err(e) => named.failed(&e)?,
         };
-        all.push((named.kind, item));
+        all.push((named.list, item));
     }
     let answer = listed_after(all, &change.state);
     Ok(change.with(answer))
@@ -1686,7 +1988,10 @@ fn remove_one(
     let next = step(&change.state, &action, now)??;
     change.take(next);
     change.recipients_removed.push(recipient_id);
-    let answer = listed_after(vec![(row.kind, recipient_response(row)?)], &change.state);
+    let answer = listed_after(
+        vec![(List::of(row), recipient_response(row)?)],
+        &change.state,
+    );
     Ok(change.with(answer))
 }
 
@@ -1710,8 +2015,13 @@ mod tests {
             recipient_id: "1".to_owned(),
             recipient_id_guid: String::new(),
             recipient_type: "signer".to_owned(),
-            name: "A".to_owned(),
-            email: "a@example.test".to_owned(),
+            name: Some("A".to_owned()),
+            email: Some("a@example.test".to_owned()),
+            host_name: None,
+            host_email: None,
+            signer_name: None,
+            signer_email: None,
+            in_person_signing_type: None,
             routing_order: "1".to_owned(),
             status: "created".to_owned(),
             client_user_id: None,
@@ -1756,8 +2066,8 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (RecipientKind::Signer, None),
-                (RecipientKind::CarbonCopy, Some("2".to_owned())),
+                (List::Signers, None),
+                (List::CarbonCopies, Some("2".to_owned())),
             ]
         );
     }

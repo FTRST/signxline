@@ -37,10 +37,22 @@ pub struct Recipient {
     pub disclosure: Disclosure,
     pub times: Vec<String>,
     pub signature: Option<Signature>,
+    /// Who handed a guest the device. The guest alone signed.
+    pub host: Option<Host>,
+}
+#[derive(Clone)]
+pub struct Host {
+    pub name: String,
+    pub email: String,
+    pub handed_over: Option<String>,
+    /// When the guest said that they are the one named.
+    pub confirmed: Option<String>,
 }
 #[derive(Clone)]
 pub enum Identification {
     EmailLink,
+    /// The host pointed them out. Nobody else checked who they are.
+    InPerson,
     AccessCode,
     Application(String),
 }

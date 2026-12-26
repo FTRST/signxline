@@ -134,6 +134,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "notice",
         sql: include_str!("../../migrations/sqlite/0016_notice.sql"),
     },
+    Migration {
+        version: 17,
+        name: "hosted",
+        sql: include_str!("../../migrations/sqlite/0017_hosted.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -794,17 +799,23 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
-     r.disclosure, r.decline_reason, r.signed_hash";
+     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email,
+     r.handed_at, r.guest_confirmed_at";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "recipient.email = new.email AND recipient.client_user_id IS new.client_user_id";
+    "COALESCE(recipient.host_email, recipient.email) = COALESCE(new.host_email, new.email)
+     AND recipient.client_user_id IS new.client_user_id
+     AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
+     AND recipient.host_email IS new.host_email";
 
 /// There too: a session or a view stays good.
 const SAME_AUTH: &str = "recipient.name = new.name AND recipient.email = new.email
      AND recipient.client_user_id IS new.client_user_id
-     AND recipient.access_code_hash IS new.access_code_hash";
+     AND recipient.access_code_hash IS new.access_code_hash
+     AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
+     AND recipient.host_email IS new.host_email";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
@@ -921,6 +932,18 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
         signed_hash: r
             .try_get::<Option<Vec<u8>>, _>("signed_hash")?
             .map(hash32)
+            .transpose()?,
+        host: r
+            .try_get::<Option<String>, _>("host_user_id")?
+            .map(|user| {
+                Ok::<_, StoreError>(crate::Host {
+                    user: id(&user)?,
+                    name: r.try_get("host_name")?,
+                    email: r.try_get("host_email")?,
+                    handed_at: opt_time(r, "handed_at")?,
+                    confirmed_at: opt_time(r, "guest_confirmed_at")?,
+                })
+            })
             .transpose()?,
     })
 }
@@ -2272,8 +2295,9 @@ impl Tx for SqliteTx {
                                     access_code_hash, note, email_subject, email_body, status,
                                     sent_at, delivered_at, completed_at, declined_at,
                                     delivery_ip, signing_ip, user_agent, decline_reason,
-                                    signed_hash, disclosure)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    signed_hash, disclosure, host_user_id, host_name,
+                                    host_email)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -2297,7 +2321,10 @@ impl Tx for SqliteTx {
         .bind(&r.user_agent)
         .bind(&r.decline_reason)
         .bind(r.signed_hash.map(|h| h.to_vec()))
-        .bind(r.disclosure.as_ref().map(to_json));
+        .bind(r.disclosure.as_ref().map(to_json))
+        .bind(r.host.as_ref().map(|h| h.user.to_string()))
+        .bind(r.host.as_ref().map(|h| &h.name))
+        .bind(r.host.as_ref().map(|h| &h.email));
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
@@ -2325,9 +2352,14 @@ impl Tx for SqliteTx {
                 auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                 link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                 code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
-                locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
+                locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
+                host_user_id = new.host_user_id, host_name = new.host_name,
+                host_email = new.host_email,
+                handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
+                guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
-                          ? AS disclosure) new
+                          ? AS disclosure, ? AS host_user_id, ? AS host_name,
+                          ? AS host_email) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -2352,6 +2384,9 @@ impl Tx for SqliteTx {
         .bind(&r.client_user_id)
         .bind(r.access_code_hash.as_ref().map(Secret::expose))
         .bind(r.disclosure.as_ref().map(to_json))
+        .bind(r.host.as_ref().map(|h| h.user.to_string()))
+        .bind(r.host.as_ref().map(|h| &h.name))
+        .bind(r.host.as_ref().map(|h| &h.email))
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer)

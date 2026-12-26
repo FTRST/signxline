@@ -184,6 +184,8 @@ pub enum Barred {
     Waiting,
     /// There is an access code, and the session has not given it.
     AccessCode,
+    /// A guest has not said yet that they are the one named.
+    Guest,
 }
 
 impl From<ApiError> for WriteError {
@@ -394,8 +396,41 @@ pub enum SignerView {
         /// Set while no code can be tried.
         locked_until: Option<OffsetDateTime>,
     },
-    /// Past the code. The further steps follow from it.
+    /// The session is the host's of a guest (D-0256). They see nothing of the
+    /// envelope either.
+    Host(InPerson, HostStep),
+    /// The guest has the device, and has not said who they are.
+    Guest(InPerson),
+    /// Past all that. The further steps follow from it.
     Envelope(Box<Fresh>),
+}
+
+/// Who meets at the device.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InPerson {
+    pub host: String,
+    pub guest: String,
+    pub guest_email: Option<String>,
+}
+
+impl InPerson {
+    pub fn of(row: &RecipientRow) -> Option<InPerson> {
+        Some(InPerson {
+            host: row.host.as_ref()?.name.clone(),
+            guest: row.name.clone(),
+            guest_email: Some(row.email.clone()).filter(|email| !email.is_empty()),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostStep {
+    /// It isn't the guest's turn.
+    Waiting,
+    /// They can hand the device over.
+    Present,
+    /// Nothing is left to sign for the guest, who got as far as this.
+    Over(RecipientStatus),
 }
 
 fn validate_steps(
@@ -516,6 +551,22 @@ impl Fresh {
         };
         let tx = target.state.store.begin().await.map_err(store_error)?;
         let mut tx = crate::timers::enter(tx, target.state, &grant.at).await?;
+        if check_host(&mut *tx, target, grant).await? {
+            let fresh = Fresh::read_held(&mut *tx, target).await?;
+            let row = signer_row(&fresh, grant)?;
+            let open = matches!(
+                fresh.envelope.status,
+                EnvelopeStatus::Sent | EnvelopeStatus::Delivered
+            );
+            let step = match row.status {
+                RecipientStatus::Created if open => HostStep::Waiting,
+                RecipientStatus::Sent | RecipientStatus::Delivered if open => HostStep::Present,
+                status => HostStep::Over(status),
+            };
+            let people = in_person(row)?;
+            tx.commit().await.map_err(store_error)?;
+            return Ok(SignerView::Host(people, step));
+        }
         let view = match Fresh::read_for_signer(&mut *tx, target, grant).await {
             Ok(fresh) => SignerView::Envelope(Box::new(fresh)),
             Err(WriteError::Barred(Barred::Waiting)) => SignerView::Waiting,
@@ -525,6 +576,10 @@ impl Fresh {
                     .await
                     .map_err(store_error)?,
             },
+            Err(WriteError::Barred(Barred::Guest)) => {
+                let fresh = Fresh::read_held(&mut *tx, target).await?;
+                SignerView::Guest(in_person(signer_row(&fresh, grant)?)?)
+            }
             Err(e) => return Err(e),
         };
         tx.commit().await.map_err(store_error)?;
@@ -542,16 +597,19 @@ impl Fresh {
     ) -> Result<Fresh, WriteError> {
         let session = check_session(&mut *tx, target, grant).await?;
         let mut fresh = Fresh::read_held(tx, target).await?;
-        let signer = fresh
-            .recipients
-            .iter()
-            .find(|r| r.recipient_id_guid == grant.at.guid)
-            .ok_or_else(|| ApiError::internal("read", &"a session without its recipient"))?;
+        let signer = signer_row(&fresh, grant)?;
         if signer.status == RecipientStatus::Created {
             return Err(WriteError::Barred(Barred::Waiting));
         }
         if signer.access_code_hash.is_some() && !session.access_ok {
             return Err(WriteError::Barred(Barred::AccessCode));
+        }
+        if signer
+            .host
+            .as_ref()
+            .is_some_and(|h| h.confirmed_at.is_none())
+        {
+            return Err(WriteError::Barred(Barred::Guest));
         }
         fresh.session = Some(session);
         Ok(fresh)
@@ -2589,6 +2647,31 @@ pub(crate) async fn commit_route(
 /// The session of `grant`, if it still holds and is one of this envelope. The
 /// rows of the envelope, the recipient and the session stay locked, in this
 /// order, until the transaction ends.
+/// Whether the session of `grant` holds and is a host's.
+pub(crate) async fn check_host(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    grant: &SessionGrant,
+) -> Result<bool, WriteError> {
+    let account = target.writer.account.id;
+    if grant.at.account != account || grant.at.envelope != target.envelope_id {
+        return Err(WriteError::SessionOver);
+    }
+    let now = now_millis(&*target.state.oauth.clock);
+    let held = tx.host_session(grant, target.state.session_idle, now).await;
+    Ok(held.map_err(store_error)?.is_some())
+}
+
+fn signer_row<'a>(fresh: &'a Fresh, grant: &SessionGrant) -> Result<&'a RecipientRow, ApiError> {
+    let mut rows = fresh.recipients.iter();
+    rows.find(|r| r.recipient_id_guid == grant.at.guid)
+        .ok_or_else(|| ApiError::internal("read", &"a session without its recipient"))
+}
+
+fn in_person(row: &RecipientRow) -> Result<InPerson, ApiError> {
+    InPerson::of(row).ok_or_else(|| ApiError::internal("read", &"a host without a guest"))
+}
+
 pub(crate) async fn check_session(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
@@ -2740,7 +2823,8 @@ pub(crate) async fn queue_mails(
     let recipient = |row: &RecipientRow, invited_before| MailRecipient {
         recipient_id: row.recipient_id,
         guid: row.recipient_id_guid,
-        email: row.email.clone(),
+        // About a guest, the host is told.
+        email: row.host.as_ref().map_or(&row.email, |h| &h.email).clone(),
         embedded: row.client_user_id.is_some(),
         invited_before,
     };
@@ -2796,7 +2880,14 @@ pub(crate) async fn queue_mails(
             kind: mail.kind,
             status: MailStatus::Queued,
         };
-        enqueue_mail(tx, &row).await?;
+        // The sender's app may be about to open the host's session itself.
+        let hosted = matches!(to, MailTarget::Recipient(guid)
+            if rows.iter().any(|r| r.recipient_id_guid == guid && r.host.is_some()));
+        if hosted && mail.kind == mail::MailKind::Invitation {
+            enqueue_mail_at(tx, &row, Some(at + HOST_GRACE)).await?;
+        } else {
+            enqueue_mail(tx, &row).await?;
+        }
     }
     if let Some(policy) = policy {
         crate::notices::sync(
@@ -2813,11 +2904,24 @@ pub(crate) async fn queue_mails(
     Ok(())
 }
 pub(crate) async fn enqueue_mail(tx: &mut dyn Tx, row: &MailRow) -> Result<(), ApiError> {
+    enqueue_mail_at(tx, row, None).await
+}
+
+/// How long a host's invitation waits. A recipient view made meanwhile takes its
+/// place (D-0256).
+const HOST_GRACE: time::Duration = time::Duration::minutes(1);
+
+async fn enqueue_mail_at(
+    tx: &mut dyn Tx,
+    row: &MailRow,
+    run_at: Option<OffsetDateTime>,
+) -> Result<(), ApiError> {
     tx.insert_mail(row).await.map_err(store_error)?;
     tx.enqueue_job(NewJob {
         kind: DELIVER_MAIL_KIND.to_owned(),
         payload: json!({ "mail": row.id }),
         max_attempts: DELIVER_MAIL_MAX_ATTEMPTS,
+        run_at,
         ..NewJob::default()
     })
     .await
@@ -3617,6 +3721,7 @@ mod tests {
             disclosure: None,
             decline_reason: None,
             signed_hash: None,
+            host: None,
         }
     }
 

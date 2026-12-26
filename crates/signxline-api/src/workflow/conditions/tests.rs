@@ -34,6 +34,7 @@ fn person(id: u32, order: u32) -> RecipientRow {
         disclosure: None,
         decline_reason: None,
         signed_hash: None,
+        host: None,
     }
 }
 fn tab(recipient_id: u32, kind: TabType, label: &str) -> TabRow {

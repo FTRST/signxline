@@ -244,10 +244,15 @@ fn number(raw: &str) -> Result<u32, ApiError> {
 pub(crate) fn definition(d: &EnvelopeDefinition) -> Result<Option<Vec<(u32, u32)>>, ApiError> {
     let mut excluded = vec![];
     if let Some(r) = &d.recipients {
-        for person in [&r.signers, &r.carbon_copies, &r.certified_deliveries]
-            .into_iter()
-            .flatten()
-            .flatten()
+        for person in [
+            &r.signers,
+            &r.in_person_signers,
+            &r.carbon_copies,
+            &r.certified_deliveries,
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
         {
             for doc in person.excluded_documents.iter().flatten() {
                 excluded.push((

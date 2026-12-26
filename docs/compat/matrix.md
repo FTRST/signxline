@@ -68,7 +68,7 @@ table above. For fields checked by value, null, false, blank text, the text
 | REST JSON (D-0180) | Contract names match in any case. Caller keys keep their spelling. In contract objects even unknown names collide across case. Repeats must agree in type and value, including in ignored fields, or give `INVALID_REQUEST_BODY`. The scan stops above 1000 levels or 2 million names and values, counting containers twice. |
 | Envelopes (D-0181, D-0182) | Request `status` matches in any case and answers are lowercase. An unclosed multipart filename quote still permits a final `;documentid=` followed only by digits. |
 | Create and replace documents | Both refuse top-level `templateId`, `templateRoles`, `compositeTemplates` and `documentBase64`. Replacing documents also refuses `recipients`. Document fields checked by value include `docGenFormFields`, `isDocGenDocument` and `remoteUrl`. Updates ignore body `envelopeId` and envelope PUT ignores `customFields`. |
-| Refused recipient lists | `inPersonSigners`, `editors`, `agents`, `intermediaries`, `witnesses`, `notaries`, `seals`, `authorizedSignatories`, `participants`, `notaryWitnesses`. Even null counts here and for fields refused by presence at the top level. |
+| Refused recipient lists | `editors`, `agents`, `intermediaries`, `witnesses`, `notaries`, `seals`, `authorizedSignatories`, `participants`, `notaryWitnesses`. Even null counts here and for fields refused by presence at the top level. |
 | Refused recipient options | Any non-null `signingGroupId`, `identityVerification`, `phoneAuthentication`, `smsAuthentication`, `idCheckConfigurationName`, `idCheckInformationInput`. Signers alone also refuse non-null `recipientSignatureProviders` and `requireSignerCertificate`. Checked by value are `signingGroupName`, `signingGroupUsers`, `socialAuthentications` and, on signers alone, `isBulkRecipient`, `notaryId`, `requireSignOnPaper`, `requireUploadSignature` and `signInEachLocation`. Other types ignore signer-only options. |
 | Ignored envelope and document options | `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`, `useDisclosure`, `display`, `htmlDefinition`, `includeInDownload`, `expireAfter`, `expireEnabled`, `documentTemplateId`, `isSignatureProviderEnvelope`. |
 | Ignored recipient options | `signatureInfo`, `embeddedRecipientStartURL`, `additionalNotifications`, `phoneNumber`, `suppressEmails`, `signerMustAcknowledgeUseAccountDefault`, `password`, `recipientAttachments`, `bulkRecipientsUri`, `delegatedBy`, `delegatedTo`. Neither `firstName`, `lastName` nor `fullName` replaces `name`. |
@@ -137,10 +137,11 @@ the dispatch (`workflowStatus` `paused`) or before a routing order (one
 operations, sends the envelope at a later time (D-0253). `delayedRouting` with
 one rule on a step, or by its own operations, opens a routing order after a time
 (D-0254). `recipientRouting` on a step chooses one signer by earlier answers
-(D-0255). `include=workflow` embeds the workflow. The field stays out of lists
+(D-0255). `inPersonSigners` sign on the device of a host (D-0256).
+`include=workflow` embeds the workflow. The field stays out of lists
 and Connect messages.
 
-Scheduled bulk lists, hosted signing and bulk send options return
+Scheduled bulk lists and bulk send options return
 `NOT_IMPLEMENTED_IN_THIS_RELEASE`, including the reserved custom field name `mailingListId`. The same applies to their dedicated operations,
 notification defaults, batch listing, rename and actions. Reads refuse
 `documents_by_userid=true`, `folder_ids=expiring_soon`

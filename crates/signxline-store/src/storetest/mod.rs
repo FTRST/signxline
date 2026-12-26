@@ -206,6 +206,8 @@ const CASES: &[(&str, Case)] = cases![
     a_lookup_and_a_save_overlap,
     a_void_and_a_link_overlap,
     changes_end_sessions_and_views,
+    a_host_hands_over_once,
+    a_host_who_leaves_ends_the_visit,
     parallel_codes_all_count,
     codes_count_from_the_right_one,
     right_codes_at_once_leave_the_wrong_ones,
@@ -2735,6 +2737,7 @@ fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> Rec
         disclosure: None,
         decline_reason: None,
         signed_hash: None,
+        host: None,
     }
 }
 

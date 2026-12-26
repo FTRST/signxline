@@ -9,16 +9,18 @@ import { problemText, t, type Key } from "../strings.ts";
 const { state, busy, run, lost, closeLost } = useSession();
 const error = ref("");
 
+const step = computed(() => state.value.step);
 const words: Partial<Record<string, [Key, Key]>> = {
   waiting: ["waiting.title", "waiting.text"],
   done: ["done.title", "done.text"],
   declined: ["declined.title", "declined.text"],
   voided: ["voided.title", "voided.text"],
   later: ["later.title", "later.text"],
+  returned: ["returned.title", "returned.text"],
   leaving: ["leaving.title", "leaving.text"],
 };
-const shown = computed(() => words[state.value.step] ?? (["over.title", "over.text"] as const));
-const step = computed(() => state.value.step);
+const host = computed(() => state.value.inPerson?.hostName);
+const shown = computed(() => (step.value === "later" && host.value ? (["later.title", "later.host"] as const) : words[state.value.step]) ?? (["over.title", "over.text"] as const));
 
 async function look() {
   if (busy.value) {
@@ -39,6 +41,7 @@ async function look() {
 <template>
   <h1 tabindex="-1">{{ t(shown[0]) }}</h1>
   <p>{{ t(shown[1]) }}</p>
+  <p v-if="host && (step === 'done' || step === 'declined' || step === 'voided')">{{ t("returned.to", { host }) }}</p>
   <a v-if="step === 'done' && 'ownCopy' in state && state.ownCopy" href="/signing/api/download/files/own-copy" download>{{ t("download.own") }}</a>
   <template v-if="lost.length">
     <p role="alert">{{ t("pages.lost") }}</p>

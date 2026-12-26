@@ -162,8 +162,8 @@ email:
     }
     await call("PUT", "/consumer_disclosure/en", { esignAgreement: "I agree to sign these documents electronically." });
 
-    /** @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string}} [options] */
-    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined } = {}) {
+    /** @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean}} [options] */
+    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
@@ -178,8 +178,12 @@ email:
           },
         };
       });
+      const host = { hostName: "Example Admin", hostEmail: "admin@example.test" };
+      const recipients = hosted
+        ? { inPersonSigners: signers.map(({ name, email, clientUserId, ...rest }) => ({ ...rest, ...host, signerName: name, signerEmail: email })) }
+        : { signers };
       const made = await call("POST", "/envelopes", {
-        status: "sent", emailSubject: "Test agreement", recipients: { signers },
+        status: "sent", emailSubject: "Test agreement", recipients,
         documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) => ({
           documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document(),
         })),
@@ -215,7 +219,9 @@ email:
         /** @param {boolean} framed */
         async view(framed) {
           return (await call("POST", path + "/views/recipient", {
-            authenticationMethod: "none", clientUserId: "42", userName: signers[0].name, email: signers[0].email,
+            authenticationMethod: "none",
+            ...(hosted ? { userName: host.hostName, email: host.hostEmail }
+              : { clientUserId: "42", userName: signers[0].name, email: signers[0].email }),
             returnUrl: parent + "done?state=keep&event=old", frameAncestors: framed ? [new URL(parent).origin] : undefined,
           })).url;
         },

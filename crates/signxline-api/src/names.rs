@@ -825,12 +825,26 @@ mod tests {
             .collect();
         assert_eq!(ours, theirs);
         // One type reads both kinds of custom field, and only a list has items.
-        // One reads all recipients too, and the tabs of a certified delivery
-        // are ignored.
-        assert_eq!(
-            Vec::from_iter(unknown),
-            ["CertifiedDelivery.tabs", "TextCustomField.listItems"]
-        );
+        // One reads all recipients too, where only an in-person signer has a host,
+        // and the tabs of a certified delivery are ignored.
+        let mut expected = vec![
+            "CertifiedDelivery.tabs".to_owned(),
+            "TextCustomField.listItems".to_owned(),
+        ];
+        for other in ["CarbonCopy", "CertifiedDelivery", "Signer"] {
+            expected.extend(
+                [
+                    "hostEmail",
+                    "hostName",
+                    "inPersonSigningType",
+                    "signerEmail",
+                    "signerName",
+                ]
+                .map(|field| format!("{other}.{field}")),
+            );
+        }
+        expected.sort();
+        assert_eq!(Vec::from_iter(unknown), expected);
     }
 
     #[test]

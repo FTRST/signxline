@@ -140,6 +140,11 @@ pub(crate) async fn create_recipient_view(
         used_at: None,
     };
     tx.insert_recipient_view(&view).await.map_err(store_error)?;
+    if recipient.host.is_some() {
+        tx.drop_invitations(recipient.recipient_id_guid)
+            .await
+            .map_err(store_error)?;
+    }
     let mut details = BTreeMap::from([(
         "recipient_id".to_owned(),
         recipient.recipient_id.to_string(),
@@ -257,6 +262,9 @@ impl Person {
         if status == EnvelopeStatus::Created {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
+        if let Some(guest) = self.hosted(fresh)? {
+            return Ok(guest);
+        }
         let named: Vec<_> = fresh.recipients.iter().filter(|r| self.names(r)).collect();
         if named.is_empty() {
             return Err(ApiError::NoSuchPerson);
@@ -277,11 +285,43 @@ impl Person {
         Ok(recipient)
     }
 
+    /// The guest whom the person hosts, if they do: their view opens the host's
+    /// session (D-0256). Two guests at once need a `recipientId`.
+    fn hosted<'a>(&self, fresh: &'a Fresh) -> Result<Option<&'a RecipientRow>, ApiError> {
+        if self.client_user_id.is_some() {
+            return Ok(None);
+        }
+        let mut guests: Vec<_> = fresh
+            .recipients
+            .iter()
+            .filter(|r| self.hosts(r))
+            .map(|r| (Use::now(fresh.envelope.status, r), r))
+            .collect();
+        guests.sort_by_key(|(use_now, _)| *use_now);
+        match guests[..] {
+            [] => Ok(None),
+            [(Use::None, _), ..] => Err(ApiError::RecipientNotInSequence),
+            [(Use::Act, _), (Use::Act, _), ..] => Err(ApiError::InvalidRequestParameter),
+            [(_, guest), ..] => Ok(Some(guest)),
+        }
+    }
+
+    /// Whether all that is given is the host's of the recipient.
+    fn hosts(&self, r: &RecipientRow) -> bool {
+        let Some(host) = &r.host else { return false };
+        let user = |given: &String| Uuid::parse_str(given).is_ok_and(|id| id == host.user.0);
+        self.guid.as_ref().is_none_or(user)
+            && self.name.as_ref().is_none_or(|name| *name == host.name)
+            && self.email.as_ref().is_none_or(|email| *email == host.email)
+            && self.recipient_id.is_none_or(|id| id == r.recipient_id)
+    }
+
     /// Whether all that is given but the `clientUserId` is the recipient's.
     fn names(&self, r: &RecipientRow) -> bool {
         let guid =
             |given: &String| Uuid::parse_str(given).is_ok_and(|id| id == r.recipient_id_guid.0);
-        self.guid.as_ref().is_none_or(guid)
+        r.host.is_none()
+            && self.guid.as_ref().is_none_or(guid)
             && self.name.as_ref().is_none_or(|name| *name == r.name)
             && self.email.as_ref().is_none_or(|email| *email == r.email)
             && self.recipient_id.is_none_or(|id| id == r.recipient_id)

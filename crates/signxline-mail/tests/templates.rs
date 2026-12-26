@@ -27,6 +27,7 @@ fn vars() -> Vars<'static> {
         body: "Please sign by Friday.",
         link: Some(LINK),
         reason: Some("The rent is wrong."),
+        guest: None,
     }
 }
 
@@ -82,6 +83,7 @@ fn html_is_escaped() {
         body: &body,
         link: Some(&link),
         reason: Some(&reason),
+        guest: None,
     };
     let common = ["account", "sender", "recipient", "subject"];
     for (kind, own) in [
@@ -178,6 +180,7 @@ fn reason_only_for_the_sender() {
         MailKind::Declined,
         &Vars {
             reason: None,
+            guest: None,
             ..vars()
         },
     );
@@ -475,5 +478,29 @@ async fn every_valid_address_can_be_mailed() {
         let m = render(MailKind::Voided, (address, ""), &vars(), "1@x".to_owned());
         assert_eq!(mailer.send(&m).await.is_ok(), mailed, "{address}: mailer");
         assert!(mailed || !valid, "{address}");
+    }
+}
+
+/// The host is greeted, and the guest is only spoken of.
+#[test]
+fn mails_to_the_host_of_a_guest() {
+    let v = Vars {
+        guest: Some("Gus Guest"),
+        recipient: "Gus Guest",
+        ..vars()
+    };
+    for kind in [
+        MailKind::Invitation,
+        MailKind::Reminder,
+        MailKind::Warning,
+        MailKind::Voided,
+    ] {
+        let m = render(kind, ("hedda@example.test", "Hedda Host"), &v, "1@x".into());
+        assert!(m.text.starts_with("Hello Hedda Host,"), "{}", m.text);
+        assert!(!m.text.contains("sent you"), "{}", m.text);
+        if kind != MailKind::Voided {
+            assert!(m.text.contains("Gus Guest signs"), "{}", m.text);
+            assert!(m.text.contains(LINK));
+        }
     }
 }

@@ -465,7 +465,8 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
         .fresh
         .recipients
         .iter()
-        .filter(|r| r.client_user_id.is_none())
+        // A guest who signed in person may have given no address.
+        .filter(|r| r.client_user_id.is_none() && !r.email.is_empty())
         .map(|r| {
             (
                 MailTarget::Recipient(r.recipient_id_guid),
@@ -566,7 +567,9 @@ async fn prepare(
     let tabs = std::sync::Arc::new(f.tabs.clone());
     let laid = std::sync::Arc::new(input.laid.clone());
     for r in recipients(f, projected)? {
-        let mut identification = vec![if r.client_user_id.is_some() {
+        let mut identification = vec![if r.host.is_some() {
+            cert::Identification::InPerson
+        } else if r.client_user_id.is_some() {
             cert::Identification::Application(
                 input
                     .views
@@ -614,7 +617,14 @@ async fn prepare(
                 rgba,
             });
         }
+        let host = r.host.map(|h| cert::Host {
+            name: h.name,
+            email: h.email,
+            handed_over: h.handed_at.map(cert::timestamp),
+            confirmed: h.confirmed_at.map(cert::timestamp),
+        });
         facts.recipients.push(cert::Recipient {
+            host,
             name: r.name,
             email: r.email,
             role: r.kind.as_str().into(),
@@ -1688,10 +1698,18 @@ async fn run_trial(
         }
     }
     for r in &mut f.recipients {
-        if !printable(&r.name) || !printable(&r.email) {
+        let host = r.host.as_ref();
+        if !printable(&r.name)
+            || !printable(&r.email)
+            || host.is_some_and(|h| !printable(&h.name) || !printable(&h.email))
+        {
             return Err(invalid(first));
         }
         if r.completed_at.is_none() {
+            if let Some(h) = &mut r.host {
+                h.handed_at.get_or_insert(t.now);
+                h.confirmed_at.get_or_insert(t.now);
+            }
             r.user_agent = Some("W".repeat(256));
             r.delivery_ip = Some("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".into());
             r.signing_ip.clone_from(&r.delivery_ip);

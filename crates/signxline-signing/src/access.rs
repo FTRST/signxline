@@ -33,6 +33,9 @@ pub(crate) async fn access_code(
     let Ok(Json(body)) = body else {
         return Err(SigningError::InvalidValue);
     };
+    if visit.is_host() {
+        return Err(SigningError::WrongStep);
+    }
     let writer = visit.writer;
     let entry = check(&state, peer, writer.clone(), body).await?;
     let now = Visit::of(&state, writer, &headers)

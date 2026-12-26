@@ -97,8 +97,7 @@ pub const REFUSED_TOP: [&str; 4] = [
 
 /// The refused recipient types in `recipients`: those of spec §8.8, then
 /// the contract's other types that sub-project 1 does not build.
-pub const REFUSED_RECIPIENT_TYPES: [&str; 10] = [
-    "inPersonSigners",
+pub const REFUSED_RECIPIENT_TYPES: [&str; 9] = [
     "editors",
     "agents",
     "intermediaries",
@@ -182,7 +181,7 @@ pub const ASKED_SIGNER_ONLY: usize = 5;
 
 /// Every field refused whatever its value, in the order they are looked for.
 /// `null` in a field of [`REFUSED_ON_RECIPIENT`] counts as not sent.
-pub const REFUSED_FIELDS: [&str; 22] = [
+pub const REFUSED_FIELDS: [&str; 21] = [
     REFUSED_TOP[0],
     REFUSED_TOP[1],
     REFUSED_TOP[2],
@@ -196,7 +195,6 @@ pub const REFUSED_FIELDS: [&str; 22] = [
     REFUSED_RECIPIENT_TYPES[6],
     REFUSED_RECIPIENT_TYPES[7],
     REFUSED_RECIPIENT_TYPES[8],
-    REFUSED_RECIPIENT_TYPES[9],
     REFUSED_ON_RECIPIENT[0],
     REFUSED_ON_RECIPIENT[1],
     REFUSED_ON_RECIPIENT[2],
@@ -255,6 +253,7 @@ pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiE
     if let Some(r) = &mut probe.recipients {
         for item in [
             &mut r.signers,
+            &mut r.in_person_signers,
             &mut r.carbon_copies,
             &mut r.certified_deliveries,
         ]
@@ -694,8 +693,6 @@ impl RequestBody for DefinitionProbe {
 #[serde(rename_all = "camelCase")]
 struct RecipientsProbe {
     #[serde(default, deserialize_with = "present")]
-    in_person_signers: bool,
-    #[serde(default, deserialize_with = "present")]
     editors: bool,
     #[serde(default, deserialize_with = "present")]
     agents: bool,
@@ -715,6 +712,8 @@ struct RecipientsProbe {
     notary_witnesses: bool,
     #[serde(default)]
     signers: Option<Vec<RecipientProbe>>,
+    #[serde(default)]
+    in_person_signers: Option<Vec<RecipientProbe>>,
     #[serde(default)]
     carbon_copies: Option<Vec<RecipientProbe>>,
     #[serde(default)]
@@ -910,26 +909,22 @@ impl DefinitionProbe {
 
 pub(crate) fn check_recipient_delete(body: &Body<'_>) -> Result<(), ApiError> {
     let probe: RecipientsProbe = body.parse()?;
-    let field = if probe.in_person_signers {
-        Some("inPersonSigners")
-    } else {
-        first(
-            probe.on_any(|r, _| {
-                [
-                    r.document_visibility,
-                    r.excluded_documents,
-                    r.bulk_send_v2_recipient,
-                    r.is_bulk_recipient,
-                ]
-            }),
+    let field = first(
+        probe.on_any(|r, _| {
             [
-                "documentVisibility",
-                "excludedDocuments",
-                "bulkSendV2Recipient",
-                "isBulkRecipient",
-            ],
-        )
-    };
+                r.document_visibility,
+                r.excluded_documents,
+                r.bulk_send_v2_recipient,
+                r.is_bulk_recipient,
+            ]
+        }),
+        [
+            "documentVisibility",
+            "excludedDocuments",
+            "bulkSendV2Recipient",
+            "isBulkRecipient",
+        ],
+    );
     match field {
         Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
         None => Ok(()),
@@ -941,7 +936,6 @@ impl RecipientsProbe {
     /// recipient, in the order of [`REFUSED_FIELDS`].
     fn refused(&self) -> Option<&'static str> {
         let types = [
-            self.in_person_signers,
             self.editors,
             self.agents,
             self.intermediaries,
@@ -968,6 +962,7 @@ impl RecipientsProbe {
         let mut on_any = [false; N];
         for (list, signer) in [
             (&self.signers, true),
+            (&self.in_person_signers, true),
             (&self.carbon_copies, false),
             (&self.certified_deliveries, false),
         ] {
@@ -1246,7 +1241,6 @@ pub(crate) fn check_mailing(fields: Option<&MailingFields>) -> Result<(), ApiErr
 pub enum Feature {
     Notice,
     Workflow,
-    Host,
     Visibility,
     Bulk,
 }
@@ -1318,7 +1312,6 @@ pub fn refused_feature(body: &[u8], operation: crate::routes::Operation) -> Opti
     match field {
         "notification" => Some(Feature::Notice),
         "workflow" => Some(Feature::Workflow),
-        "inPersonSigners" => Some(Feature::Host),
         "enforceSignerVisibility" | "excludedDocuments" | "documentVisibility" => {
             Some(Feature::Visibility)
         }
@@ -1393,11 +1386,11 @@ mod tests {
                 json!(false),
                 Value::Null,
             ] {
-                let passes = i >= 14 && value.is_null();
+                let passes = i >= 13 && value.is_null();
                 let body = match i {
                     0..=3 => json!({ field: value }),
-                    4..=13 => json!({"recipients": { field: value }}),
-                    14..=19 => {
+                    4..=12 => json!({"recipients": { field: value }}),
+                    13..=18 => {
                         json!({"recipients": {"certifiedDeliveries": [{}, { field: value }]}})
                     }
                     _ => json!({"recipients": {"signers": [{}, { field: value }]}}),
@@ -1463,12 +1456,10 @@ mod tests {
             "certifiedDeliveries": [{"requireSignerCertificate": "x"}],
         }});
         assert_eq!(check(body).unwrap(), Vec::<&str>::new());
-        let body = json!({"recipients": {"notaries": [], "inPersonSigners": []}});
+        let body = json!({"recipients": {"seals": [], "notaries": []}});
         assert_eq!(
             check(body).unwrap_err(),
-            ApiError::NotImplementedInThisRelease {
-                field: "inPersonSigners"
-            }
+            ApiError::NotImplementedInThisRelease { field: "notaries" }
         );
     }
 
@@ -1554,12 +1545,12 @@ mod tests {
             |value: Value| check_recipients_fields(&serde_json::to_vec(&value).unwrap()).err();
         for (i, field) in REFUSED_FIELDS.into_iter().enumerate().skip(4) {
             let body = match i {
-                4..=13 => json!({ field: null }),
+                4..=12 => json!({ field: null }),
                 _ => json!({"signers": [{}, { field: {} }]}),
             };
             let refused = ApiError::NotImplementedInThisRelease { field };
             assert_eq!(check(body), Some(refused));
-            if i > 13 {
+            if i > 12 {
                 assert_eq!(check(json!({"signers": [{}, { field: null }]})), None);
             }
         }
@@ -1902,7 +1893,7 @@ mod tests {
             walk::unknown::<P>()
         }
         // The fields documented on a signer only don't count on the others.
-        let mut signer_only = Vec::new();
+        let mut signer_only = vec!["InPersonSigner.isBulkRecipient".to_owned()];
         for other in ["CarbonCopy", "CertifiedDelivery"] {
             let refused = REFUSED_ON_RECIPIENT[REFUSED_ON_RECIPIENT.len() - SIGNER_ONLY..].iter();
             let asked = &ASKED_ON_RECIPIENT[ASKED_ON_RECIPIENT.len() - ASKED_SIGNER_ONLY..];

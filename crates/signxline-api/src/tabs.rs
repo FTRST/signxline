@@ -533,7 +533,8 @@ pub fn take_definition_tabs(
     };
     let mut signers = Vec::new();
     let mut items = 0;
-    for signer in recipients.signers.iter_mut().flatten() {
+    let guests = recipients.in_person_signers.iter_mut().flatten();
+    for signer in recipients.signers.iter_mut().flatten().chain(guests) {
         let parsed = parse_tabs(signer.tabs.take().as_ref())?;
         items += parsed.items.len();
         signers.push(parsed);
@@ -2082,7 +2083,8 @@ pub(crate) fn embed(
     sources: &[AnchorSourceRow],
 ) -> Result<(), ApiError> {
     let guids = guids_of(rows);
-    for signer in &mut response.signers {
+    let guests = response.in_person_signers.iter_mut();
+    for signer in response.signers.iter_mut().chain(guests) {
         let id = signer
             .recipient_id
             .parse::<u32>()
@@ -2390,6 +2392,7 @@ pub async fn get_form_data(
     let in_order = listed
         .signers
         .iter()
+        .chain(&listed.in_person_signers)
         .chain(&listed.carbon_copies)
         .chain(&listed.certified_deliveries);
     for r in in_order {
@@ -2409,8 +2412,10 @@ pub async fn get_form_data(
             .collect();
         let mut m = Map::new();
         set(&mut m, "recipientId", r.recipient_id.as_str());
-        set(&mut m, "name", r.name.as_str());
-        set(&mut m, "email", r.email.as_str());
+        let name = r.name.as_ref().or(r.signer_name.as_ref());
+        let email = r.email.as_ref().or(r.signer_email.as_ref());
+        set(&mut m, "name", name.cloned().unwrap_or_default());
+        set(&mut m, "email", email.cloned().unwrap_or_default());
         // The times of the recipient row (`sent_at`, `delivered_at`,
         // `completed_at`, `declined_at`), as `GET …/recipients` answers
         // them; each left out when the recipient has none.
