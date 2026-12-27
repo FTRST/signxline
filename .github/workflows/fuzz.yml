@@ -13,6 +13,12 @@ on:
       - "crates/signxline-pdf/**"
       - "crates/signxline-templates/**"
       - ".github/workflows/fuzz.yml"
+  push:
+    # Keeps what the pull requests take from the cache.
+    branches: [main]
+    paths:
+      - "crates/signxline-api/fuzz/Cargo.lock"
+      - ".github/workflows/fuzz.yml"
   schedule:
     # Once a week, Monday 03:17 UTC.
     - cron: "17 3 * * 1"
@@ -71,11 +77,28 @@ jobs:
           else
             echo "seconds=60" >> "$GITHUB_OUTPUT"
           fi
+      # Four fifths of this build, which is the longest, are other people's libraries.
+      - name: Compiled dependencies
+        id: compiled
+        if: matrix.target == 'json'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: crates/signxline-api/fuzz/target
+          key: fuzz-json-${{ env.NIGHTLY }}-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('crates/signxline-api/fuzz/Cargo.lock') }}
+          restore-keys: fuzz-json-${{ env.NIGHTLY }}-${{ env.CARGO_FUZZ_VERSION }}-
       - name: Build
         working-directory: crates/${{ matrix.crate }}
         env:
           TARGET: ${{ matrix.target }}
         run: cargo "+$NIGHTLY" fuzz build "$TARGET"
+      # Only from main, which all other branches can read. Before the search, so that
+      # nothing it finds is kept.
+      - name: Keep the compiled dependencies
+        if: github.ref == 'refs/heads/main' && matrix.target == 'json' && steps.compiled.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: crates/signxline-api/fuzz/target
+          key: ${{ steps.compiled.outputs.cache-primary-key }}
       - name: Fuzz
         # Anyone can read this log. An input that breaks the parser may be a
         # security problem of a library that others use, too. So of what the
