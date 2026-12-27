@@ -96,11 +96,11 @@ send whose budget ends while it waits answers `503` with `Retry-After: 5`
 and no body; once A's first slot is free, A's second send goes on. With
 `send_workers = 1`, one account can still send. A trial with more documents than the share
 runs at most the share's number of children at once. A send slot asked
-for with no account is a `500` on each path that can take one: the
-preparation, its `flatten` in a process with no job slots, and the
-trial; these run against a real `RenderPool` in `apps/signxline/tests/`
-(an API-role pool with no job slots for `flatten`, completion on for the
-trial). Each bound is
+for with no account is a `500` on the preparation path and its
+`flatten` in a process with no job slots, tested against a real `RenderPool` in `apps/signxline/tests/`
+(an API-role pool with no job slots for `flatten`); the trial always
+sets the account, so its mapping is checked by a unit test of
+`file_error`. Each bound is
 checked by what holds and what waits, not by time (`CONTRIBUTING.md`,
 "Tests that depend on speed"): the stand-in blocks on a gate the test
 opens.
@@ -111,9 +111,12 @@ opens.
 (`place_after_send`) with `tokio::time::timeout_at`; running out of the
 call's budget gives `UNABLE_TO_LOAD_DOCUMENT` on the first document, also
 when the work was only waiting for a slot. That error is the item's: in a
-`POST` only `ApiError::Internal` ends the call and every other error
-becomes that item's result in the summary (`post_tabs`), and the `PUT`
-probe keeps it per document the same way. A send in the same state
+`POST …/tabs` only `ApiError::Internal` ends the call and every other
+error becomes that item's result in the summary (`place_posted`); the
+`PUT …/tabs` probe (`open_for_put`) keeps it per document the same way,
+and so does a recipient added after the send with tabs through `POST` or
+`PUT …/recipients` (`recipients.rs`, which also calls
+`place_after_send`). A send in the same state
 answers `503` (`envelopes.rs`, `prepare`, through `render::run_until`).
 
 **The rule.** Tabs after the send answer as a send does:
@@ -123,7 +126,8 @@ answers `503` (`envelopes.rs`, `prepare`, through `render::run_until`).
   of time while a worker was at work stays `UNABLE_TO_LOAD_DOCUMENT` on
   the first document (D-0006), as an item's error, as now.
 - `Busy` is the server's state, not the item's, so like `Internal` it ends
-  the whole call at both callers (`POST`'s items and the `PUT` probe):
+  the whole call at all three callers (`POST …/tabs`, the `PUT …/tabs`
+  probe, and `…/recipients`):
   `503`, `Retry-After: 5`, no body, a `warn` log without any value.
   Nothing of the call is stored: `place_after_send` runs with no
   transaction open and keeps what it opens in memory, so items placed
@@ -141,7 +145,8 @@ with `UNABLE_TO_LOAD_DOCUMENT`." That sentence is corrected to this rule
 text that repeats it.
 
 **Tests.** A stand-in that holds every send slot: a `POST …/tabs` and a
-`PUT …/tabs` for a recipient added after the send each answer `503` with
+`PUT …/tabs` for a recipient added after the send, and a `POST
+…/recipients` that adds a recipient with tabs after the send, each answer `503` with
 `Retry-After: 5` and an empty body, and nothing of the call is stored. A
 `POST` with two items, whose first is placed and whose second meets
 `Busy`: `503`, and the first item's tabs and pages are not stored either.
