@@ -70,11 +70,13 @@ pub(super) async fn confirm(
         return Err(ApiError::ReviewChanged);
     };
     let headers = ctx.headers.clone();
+    let expires = ctx.grant.expires_at;
     let guard = |seal| Confirm {
         seal,
         token: given.token,
         acknowledged: given.acknowledged,
         headers,
+        expires,
         key,
         digest,
     };
@@ -88,6 +90,7 @@ struct Confirm {
     token: String,
     acknowledged: Vec<String>,
     headers: HeaderMap,
+    expires: OffsetDateTime,
     key: ReceiptKey,
     digest: Vec<u8>,
 }
@@ -136,6 +139,18 @@ impl Guard for Confirm {
         target: &Target<'_>,
         before: Before<'_>,
     ) -> Result<(), WriteError> {
+        // The envelope's lock may have taken its time.
+        let now = target.state.oauth.clock.now();
+        if now >= self.expires {
+            return Err(ApiError::UserAuthenticationFailed.into());
+        }
+        let plan = before.fresh.workflow.as_ref();
+        let plan = plan.and_then(crate::workflow::schedule);
+        if self.seal.action == Action::Send
+            && plan.is_some_and(|rule| crate::workflow::deadline(rule, now).is_err())
+        {
+            return Err(ApiError::ReviewChanged.into());
+        }
         let owner = before.fresh.envelope.sender_user_id;
         let version = before.fresh.envelope.version + 1;
         let review = review::effects(tx, target, before, &self.seal).await?;
@@ -157,7 +172,6 @@ impl Guard for Confirm {
             )
             .await
             .map_err(store_error)?;
-        let now = target.state.oauth.clock.now();
         let row = ConsoleReceipt {
             digest: self.digest.clone(),
             kind: "envelope".into(),

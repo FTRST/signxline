@@ -397,12 +397,20 @@ async fn check_moves(
             signing_values: Vec::new(),
             adopted: Vec::new(),
         };
-        fresh
-            .sender_action(&Action::Move(to), now)
-            .map_err(transition_error)?;
+        move_transition(&fresh, to, now)?;
     }
     tx.rollback().await.map_err(store_error)?;
     Ok(())
+}
+
+pub(crate) fn move_transition(
+    fresh: &Fresh,
+    to: Folder,
+    now: OffsetDateTime,
+) -> Result<signxline_core::envelope::Transition, ApiError> {
+    fresh
+        .sender_action(&Action::Move(to), now)
+        .map_err(transition_error)
 }
 
 /// The change of a move to `to` at `now`, with the moved envelope's
@@ -413,9 +421,7 @@ fn move_change(
     to: Folder,
     now: OffsetDateTime,
 ) -> Result<Change<EnvelopeSummary>, ApiError> {
-    let transition = fresh
-        .sender_action(&Action::Move(to), now)
-        .map_err(transition_error)?;
+    let transition = move_transition(fresh, to, now)?;
     let row = &fresh.envelope;
     let status = transition.state.status;
     // As the written row will have it: the time moves only with the status.

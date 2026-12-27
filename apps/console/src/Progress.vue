@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { LostSession, Refused, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
-import { dates, zone, label } from "./display";
+import { dates, zone, label, localInstant } from "./display";
+import { canRestore } from "./actions";
+import Move from "./Move.vue";
 import Correct from "./Correct.vue";
 import Draft from "./Draft.vue";
 import Pages from "./Pages.vue";
@@ -68,13 +70,15 @@ function failed(error: unknown, again: () => Promise<void>) {
 
 const tracked = computed(() => work(props.id));
 const draft = computed(() => tracked.value?.staging ? undefined : tracked.value);
-const mode = ref<"correct" | "void" | "resend">();
+const mode = ref<"move" | "restore" | "correct" | "void" | "resend">();
 function start(action: NonNullable<typeof mode.value>) {
+  if (draft.value && changed(draft.value)) return;
   stageAction(detail.value!);
   mode.value = action;
 }
 async function cancel() {
   abandon(props.id);
+  if (detail.value) track(detail.value);
   mode.value = undefined;
   await nextTick();
   heading.value?.focus();
@@ -92,7 +96,11 @@ function store() {
 }
 
 async function sent(now: Snapshot) {
-  if (mode.value) await cancel();
+  loads++;
+  if (mode.value) {
+    abandon(props.id);
+    mode.value = undefined;
+  }
   track(now);
   detail.value = now;
   stale = true;
@@ -127,8 +135,10 @@ async function refresh() {
   else if (await settled()) await load();
 }
 
+let loads = 0;
 async function load(keep = false) {
   if (unavailable.value) return;
+  const mine = ++loads;
   retry.value = undefined;
   if (!keep) detail.value = undefined;
   try {
@@ -138,11 +148,12 @@ async function load(keep = false) {
         if (active && error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") clearEnvelope();
         throw error;
       };
-      const before = draft.value;
+      const before = tracked.value;
       const revision = before?.revision;
       const [data, events] = await Promise.all([snapshot(props).catch(guard), history(props).catch(guard)]);
-      if (!active || unavailable.value) return;
-      if (before !== draft.value || revision !== draft.value?.revision || data.version !== events.version) continue;
+      // An action or a later load has something newer.
+      if (!active || unavailable.value || mine !== loads) return;
+      if (before !== tracked.value || revision !== tracked.value?.revision || data.version !== events.version) continue;
       log.value = events;
       detail.value = data;
       track(data);
@@ -151,7 +162,7 @@ async function load(keep = false) {
     }
     retry.value = () => load(keep);
   } catch (error) {
-    failed(error, () => load(keep));
+    if (mine === loads || error instanceof LostSession) failed(error, () => load(keep));
   }
 }
 
@@ -200,16 +211,29 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
-  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="heading?.focus()" @sent="sent" />
+  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="heading?.focus()" @sent="sent">
+    <button v-if="detail?.rights.includes('move')" :disabled="changed(draft)" @click="start('move')">{{ en.move }}</button>
+  </Draft>
   <template v-if="detail">
-    <Correct v-if="mode && tracked" :mode="mode" :work="tracked" @cancel="cancel" @sent="sent" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
+    <template v-if="mode && tracked">
+      <Move v-if="mode === 'move' || mode === 'restore'" :mode="mode" :work="tracked"
+        @cancel="cancel" @sent="sent" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
+      <Correct v-else :mode="mode" :work="tracked"
+        @cancel="cancel" @sent="sent" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
+    </template>
     <div v-else-if="!draft" class="actions">
       <button v-if="detail.rights.includes('correct')" @click="start('correct')">{{ words.correct }}</button>
       <button v-if="detail.rights.includes('resend')" @click="start('resend')">{{ words.resend }}</button>
+      <button v-if="detail.rights.includes('move')" @click="start('move')">{{ en.move }}</button>
+      <button v-if="canRestore(detail)" @click="start('restore')">{{ en.restore }}</button>
       <button v-if="detail.rights.includes('void')" @click="start('void')">{{ words.void }}</button>
     </div>
     <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
     <dl>
+      <template v-if="detail.folder"><dt>{{ en.folder }}</dt><dd>{{ label(en.folders, detail.folder) }}</dd></template>
+      <template v-if="detail.purgeAt">
+        <dt>{{ en.purge }}</dt><dd><time :datetime="detail.purgeAt">{{ localInstant(detail.purgeAt, zone) }}</time></dd>
+      </template>
       <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>
       <dt>{{ en.status }}</dt><dd>{{ label(en.statuses, detail.status) }}</dd>
       <template v-if="!draft"><dt>{{ words.message }}</dt><dd><bdi>{{ visible(detail.message) }}</bdi></dd></template>
@@ -242,5 +266,5 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
 </template>
 
 <style scoped>
-.actions button { min-height: 2.75rem; }
+button { min-height: 2.75rem; }
 </style>

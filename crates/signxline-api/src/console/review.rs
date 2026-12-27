@@ -22,6 +22,8 @@ pub(super) enum Action {
     Correct,
     Resend,
     Void,
+    Move,
+    Restore,
 }
 
 impl Action {
@@ -31,6 +33,8 @@ impl Action {
             Self::Correct => "correct",
             Self::Resend => "resend",
             Self::Void => "void",
+            Self::Move => "move",
+            Self::Restore => "restore",
         }
     }
 }
@@ -57,6 +61,12 @@ pub(super) struct Proposal {
         skip_serializing_if = "Option::is_none"
     )]
     reason: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    folder: Option<String>,
 }
 
 fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -75,6 +85,18 @@ struct Correction {
 }
 
 impl Proposal {
+    fn destination(&self) -> Result<Option<Folder>, ApiError> {
+        match (self.action, self.folder.as_deref()) {
+            (Action::Move, Some("recyclebin")) => Ok(Some(Folder::RecycleBin)),
+            (Action::Restore, Some("inbox")) => Ok(Some(Folder::Inbox)),
+            (Action::Restore, Some("sentitems")) => Ok(Some(Folder::SentItems)),
+            (Action::Move | Action::Restore, _) | (_, Some(_)) => {
+                Err(ApiError::InvalidRequestParameter)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn change(
         &self,
         fresh: &crate::write::Fresh,
@@ -86,9 +108,15 @@ impl Proposal {
             recipients::{self, PersonEdit, RecipientInput},
         };
         use signxline_core::envelope::{Action as Core, apply};
+        if let Some(to) = self.destination()? {
+            return Ok(crate::write::Change::new(
+                crate::folders::move_transition(fresh, to, now)?,
+                (),
+            ));
+        }
         let mut change = fresh.unchanged();
         if self.action == Action::Correct {
-            if people::ruled(fresh) || fresh.recipients.iter().any(|r| r.host.is_some()) {
+            if people::fixed(fresh) {
                 return Err(ApiError::EnvelopeInvalidStatus);
             }
             let mut seen = std::collections::HashSet::new();
@@ -112,7 +140,8 @@ impl Proposal {
                     let _ = person.set(c.id.clone());
                 })?;
             }
-            if change.recipients_changed.is_empty() {
+            // The turns are part of the state, not of the rows.
+            if change.recipients_changed.is_empty() && change.state == fresh.state() {
                 return Err(ApiError::InvalidRequestParameter);
             }
             if self.resend == Some(true) {
@@ -237,7 +266,14 @@ pub(super) async fn begin(
     {
         return Err(ApiError::InvalidRequestParameter);
     }
-    if proposal.action == Action::Send {
+    let in_bin = gathered.fresh.envelope.folder == Folder::RecycleBin;
+    if proposal.destination()?.is_some() {
+        if in_bin != (proposal.action == Action::Restore) {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+    } else if in_bin {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    } else if proposal.action == Action::Send {
         if gathered.fresh.envelope.status != EnvelopeStatus::Created {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
@@ -583,11 +619,21 @@ pub(super) async fn effects(
             .map(|id| format!("overlap:{id}"))
             .collect(),
         errors: Vec::new(),
-        deadlines: workflow::due(tx, fresh, target.now).await?,
+        deadlines: match seal.action {
+            Action::Move | Action::Restore => Vec::new(),
+            _ => workflow::due(tx, fresh, target.now).await?,
+        },
     };
     if seal.action != Action::Send {
         review.warnings.clear();
         review.delivery.clear();
+    }
+    if let Some(at) = read::purge_at(target.state, &fresh.envelope)? {
+        review.deadlines.push(workflow::Due {
+            kind: "purge",
+            person: None,
+            at,
+        });
     }
     review.token = Some(seal.token(&review, &rows, target.state)?);
     Ok(review)

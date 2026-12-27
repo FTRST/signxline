@@ -116,6 +116,16 @@ pub fn draft_retention(config: &ApiConfig) -> Duration {
     Duration::from_secs(u64::from(config.draft_retention_days) * SECONDS_PER_DAY)
 }
 
+pub(crate) fn purge_at(
+    deleted_at: OffsetDateTime,
+    retention: Duration,
+) -> Result<OffsetDateTime, StoreError> {
+    time::Duration::try_from(retention)
+        .ok()
+        .and_then(|r| deleted_at.checked_add(r))
+        .ok_or_else(|| StoreError::Db("the purge time is out of range".into()))
+}
+
 /// Enqueues in `tx` the purge of the draft `envelope` of `account`, moved to
 /// the recycle bin at `deleted_at`: at `deleted_at` plus `retention`, with no
 /// dedupe key (spec §8.5) and [`PURGE_MAX_ATTEMPTS`] attempts. The caller
@@ -128,10 +138,7 @@ pub(crate) async fn schedule_purge(
     deleted_at: OffsetDateTime,
     retention: Duration,
 ) -> Result<(), StoreError> {
-    let run_at = time::Duration::try_from(retention)
-        .ok()
-        .and_then(|r| deleted_at.checked_add(r))
-        .ok_or_else(|| StoreError::Db("the purge time is out of range".into()))?;
+    let run_at = purge_at(deleted_at, retention)?;
     let deleted = deleted_at
         .format(&Rfc3339)
         .map_err(|_| StoreError::Db("the deletion time cannot be written".into()))?;

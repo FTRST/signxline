@@ -15,6 +15,7 @@ export interface Session {
 }
 
 export interface Summary {
+  purgeAt?: string;
   id: string;
   subject: string;
   owner: string;
@@ -147,6 +148,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
+  folder?: string; purgeAt?: string;
   documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[]; missing: Missing[];
   fields: FieldInfo[]; fieldTypes: FieldType[];
   notice: Notice; defaults: Notice; workflow: WorkflowInfo;
@@ -340,7 +342,8 @@ export function prepare(input: Id): Promise<Snapshot> {
 }
 
 export type Correction = Pick<Person, "id" | "name" | "email" | "order">;
-export type Proposal = { action: "send" | "resend" } | { action: "correct"; changes: Correction[]; resend: boolean } | { action: "void"; reason: string };
+export type Proposal = { action: "move"; folder: "recyclebin" } | { action: "restore"; folder: "inbox" | "sentitems" }
+  | { action: "send" | "resend" } | { action: "correct"; changes: Correction[]; resend: boolean } | { action: "void"; reason: string };
 export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
 export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
 /** Sent `now`, `later` with their turn, or at the `end`. */

@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    lost_save,
+    bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
@@ -2995,6 +2995,7 @@ async fn bulk_lock() {
         assert_eq!(snap["workflow"]["bulk"], origin);
         assert_eq!(snap["locks"][0]["reason"], "bulk");
         assert!(!snap["rights"].as_array().unwrap().contains(&json!("save")));
+        assert!(!snap["rights"].as_array().unwrap().contains(&json!("move")));
         let revision = snap["revision"].as_str();
         let path = format!("envelopes/{id}");
         let answer = write(&app, &c, &s, "PATCH", &path, revision, &edits).await;
@@ -4477,7 +4478,7 @@ async fn correct_mail() {
             common::link(&e, rows.iter().find(|r| r.recipient_id == n).unwrap()).await
         };
         let (a, b) = (link(1).await, link(2).await);
-        // The fifth person signs between review and confirmation.
+        // The fifth person signs while the confirmation is between its first check and its write.
         let initial = console_snapshot(&app, &c, &s, id).await;
         let early = json!({"action":"correct","changes":[{"id":"5","name":"Other","email":"other@example.test","order":1}]});
         let ask = async |path: &str, data: &Value| {
@@ -4496,34 +4497,37 @@ async fn correct_mail() {
             serde_json::from_str(&body(ask("review", &early).await).await).unwrap();
         assert!(preview["token"].is_string());
         let writer = common::signer_writer(&e, id, 5).await;
-        let target = Target::new(&e.api, &writer, id, None);
-        for action in [
-            Action::Delivered { recipient_id: 5 },
-            Action::Completed { recipient_id: 5 },
-        ] {
-            write_envelope(&target, Retry::Fresh, |fresh| {
-                let mut change =
-                    Change::new(apply(&fresh.state(), &action, target.now).unwrap(), ());
-                if matches!(action, Action::Completed { .. }) {
-                    change.signing = Some(SigningChange {
-                        recipient: fresh
-                            .recipients
-                            .iter()
-                            .find(|r| r.recipient_id == 5)
-                            .unwrap()
-                            .clone(),
-                        values: Some(std::collections::BTreeMap::from([(
-                            fresh.tabs[0].tab_id.0,
-                            fields::Value::Text("Mine".into()),
-                        )])),
-                        session: SessionChange::End,
-                    });
-                }
-                Ok(change)
-            })
-            .await
-            .unwrap();
-        }
+        let api = e.api.clone();
+        e.faults.set_after_rollback(0, async move {
+            let target = Target::new(&api, &writer, id, None);
+            for action in [
+                Action::Delivered { recipient_id: 5 },
+                Action::Completed { recipient_id: 5 },
+            ] {
+                write_envelope(&target, Retry::Fresh, |fresh| {
+                    let mut change =
+                        Change::new(apply(&fresh.state(), &action, target.now).unwrap(), ());
+                    if matches!(action, Action::Completed { .. }) {
+                        change.signing = Some(SigningChange {
+                            recipient: fresh
+                                .recipients
+                                .iter()
+                                .find(|r| r.recipient_id == 5)
+                                .unwrap()
+                                .clone(),
+                            values: Some(std::collections::BTreeMap::from([(
+                                fresh.tabs[0].tab_id.0,
+                                fields::Value::Text("Mine".into()),
+                            )])),
+                            session: SessionChange::End,
+                        });
+                    }
+                    Ok(change)
+                })
+                .await
+                .unwrap();
+            }
+        });
         assert_eq!(
             ask(
                 "actions/correct",
@@ -4532,6 +4536,12 @@ async fn correct_mail() {
             .await
             .status(),
             412
+        );
+        let signed = e.read_recipients(id).await;
+        let fifth = signed.iter().find(|r| r.recipient_id == 5).unwrap();
+        assert_eq!(
+            (fifth.status.as_str(), fifth.email.as_str()),
+            ("completed", "person5@example.test")
         );
         let count = async || {
             query_counts(
@@ -4575,6 +4585,20 @@ async fn correct_mail() {
             expected.insert(1, "person2@example.test");
         }
         assert_eq!(emails, expected);
+        // Another turn alone is a correction too.
+        let turn = json!({"action":"correct","changes":[proposal["changes"][1]]});
+        let review_turn = read(post("review", &turn).await).await;
+        let now: Vec<_> = review_turn["mail"].as_array().unwrap().iter().collect();
+        let now: Vec<_> = now.iter().filter(|m| m["when"] == "now").collect();
+        assert_eq!(now.len(), 1, "{review_turn}");
+        assert_eq!(now[0]["email"], "person3@example.test");
+        let same = json!({"action":"correct","changes":[{"id":"3","name":"Person 3","email":"person3@example.test","order":2}]});
+        assert!(
+            read(post("review", &same).await)
+                .await
+                .get("token")
+                .is_none()
+        );
         for invalid in [
             json!({"action":"resend","resend":false}),
             json!({"action":"void","changes":[]}),
@@ -4592,6 +4616,7 @@ async fn correct_mail() {
         let refusal = read(blank).await;
         assert!(refusal["token"].is_null());
         assert!(!refusal["errors"].as_array().unwrap().is_empty());
+        let queued = e.faults.mails().len();
         let given =
             json!({"proposal":proposal,"token":review["token"],"acknowledged":review["warnings"]});
         let refused = read(post("review", &early).await).await;
@@ -4602,6 +4627,18 @@ async fn correct_mail() {
             assert_eq!(saved["snapshot"]["revision"], "4");
             assert_eq!(count().await - before, expected.len() as i64);
         }
+        let mut told: Vec<u32> = e.faults.mails()[queued..]
+            .iter()
+            .map(|m| {
+                let mut rows = rows.iter();
+                let to = |r: &&signxline_store::RecipientRow| {
+                    m.to == signxline_store::MailTarget::Recipient(r.recipient_id_guid)
+                };
+                rows.find(to).unwrap().recipient_id
+            })
+            .collect();
+        told.sort_unstable();
+        assert_eq!(told, if resend { vec![1, 2, 3] } else { vec![1, 3] });
         let mut tx = e.store.begin().await.unwrap();
         let viewer = signxline_store::Viewer {
             user: e.sender_a.id,
@@ -4679,4 +4716,239 @@ async fn correct_mail() {
             }
         }
     }
+}
+
+async fn bin_race() {
+    use signxline_core::envelope::{DELETED_BY_SENDER, EnvelopeStatus as E, RecipientStatus as R};
+    use signxline_store::Purge;
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let read = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
+    let has =
+        |snap: &Value, right: &str| snap["rights"].as_array().unwrap().contains(&json!(right));
+    let mails = async || {
+        query_counts(
+            &e,
+            "SELECT count(*), count(*), count(*) FROM email_outbox WHERE kind='voided'",
+        )
+        .await
+        .0
+    };
+    for (status, person, purge_first) in [
+        (E::Created, R::Created, false),
+        (E::Created, R::Created, true),
+        (E::Sent, R::Sent, false),
+        (E::Delivered, R::Delivered, false),
+        (E::Completed, R::Completed, false),
+        (E::Declined, R::Declined, false),
+        (E::Voided, R::Sent, false),
+        (E::Delivered, R::Completed, false),
+    ] {
+        let draft = status == E::Created;
+        let mut signers = vec![common::person(1, 1)];
+        if status == E::Sent {
+            signers.push(common::person(2, 1));
+        }
+        let id = e
+            .create_envelope(
+                &token,
+                &json!({
+                    "status":if draft {"created"} else {"sent"},"emailSubject":"Lease",
+                    "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+                    "recipients":{"signers":signers}
+                }),
+            )
+            .await;
+        let mut row = e.read_envelope(id).await;
+        if row.status != status {
+            row.status = status;
+            let mut recipient = e.read_recipients(id).await.remove(0);
+            recipient.status = person;
+            let mut tx = e.store.begin().await.unwrap();
+            assert!(
+                tx.update_envelope_if_version(e.a.id, &e.admin_viewer(), &row, row.version)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                tx.update_recipient(e.a.id, &e.admin_viewer(), id, &recipient)
+                    .await
+                    .unwrap()
+            );
+            tx.commit().await.unwrap();
+        }
+        let path = format!("envelopes/{id}");
+        let post = async |snap: &Value, what: &str, data: &Value| {
+            write(
+                &app,
+                &c,
+                &s,
+                "POST",
+                &format!("{path}/{what}"),
+                snap["revision"].as_str(),
+                data,
+            )
+            .await
+        };
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let pending = status.is_open() && person == R::Completed;
+        assert_eq!(has(&snap, "move"), !pending, "{snap}");
+        assert!(!has(&snap, "restore") && snap.get("purgeAt").is_none());
+        for bad in [
+            json!({"action":"move"}),
+            json!({"action":"move","folder":"inbox"}),
+            json!({"action":"restore","folder":"draft"}),
+            json!({"action":"restore","folder":"recyclebin"}),
+            json!({"action":"send","folder":"inbox"}),
+        ] {
+            let refused = post(&snap, "review", &bad).await;
+            assert_eq!(refused.status(), 400);
+            let bytes = to_bytes(refused.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["errorCode"],
+                "INVALID_REQUEST_PARAMETER"
+            );
+        }
+        let proposal = json!({"action":"move","folder":"recyclebin"});
+        let before = mails().await;
+        let review = read(post(&snap, "review", &proposal).await).await;
+        if pending {
+            assert_eq!(snap["completion"], "pending");
+            assert!(review.get("token").is_none() && review["errors"][0].is_object());
+            assert_eq!(e.read_envelope(id).await.deleted_at, None);
+            continue;
+        }
+        let open = status.is_open();
+        let expected = if open { signers.len() } else { 0 };
+        let mail = review["mail"].as_array().unwrap();
+        assert_eq!(mail.len(), expected, "{review}");
+        for n in 1..=expected {
+            assert!(
+                mail.iter()
+                    .any(|m| m["kind"] == "voided"
+                        && m["email"] == format!("person{n}@example.test"))
+            );
+        }
+        assert_eq!(mails().await, before);
+        e.clock.advance(Duration::seconds(1));
+        let given = json!({"proposal":proposal,"token":review["token"],"acknowledged":[]});
+        let (first, twin) = tokio::join!(
+            post(&snap, "actions/move", &given),
+            post(&snap, "actions/move", &given)
+        );
+        let saved = read(first).await;
+        let replay = read(twin).await;
+        assert_eq!(saved["ref"], replay["ref"]);
+        let bin = &saved["snapshot"];
+        assert_eq!(replay["snapshot"], *bin);
+        assert_eq!(mails().await, before + expected as i64);
+        assert!(has(bin, "restore") && !has(bin, "move") && !has(bin, "save"));
+        assert_eq!(bin["folder"], "recyclebin");
+        assert_eq!(bin["status"], if open { "voided" } else { status.as_str() });
+        let row = e.read_envelope(id).await;
+        if open {
+            assert_eq!(row.voided_reason.as_deref(), Some(DELETED_BY_SENDER));
+        }
+        let deleted = row.deleted_at.unwrap();
+        let retention = signxline_api::jobs::draft_retention(&e.api.config);
+        let due = deleted + retention;
+        let purge = async || {
+            let mut tx = e.store.begin().await.unwrap();
+            let result = tx
+                .purge_draft(e.a.id, id, deleted, retention, due)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            result
+        };
+        if draft {
+            let format = &time::format_description::well_known::Rfc3339;
+            assert_eq!(
+                review["deadlines"],
+                json!([{"kind":"purge","at":(due-Duration::seconds(1)).format(format).unwrap()}])
+            );
+            assert_eq!(bin["purgeAt"], due.format(format).unwrap());
+            let listing = read(
+                send(
+                    &app,
+                    "/console/api/envelopes?folder=recyclebin&offset=0",
+                    &c,
+                    None,
+                    Some(&s),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(listing["rows"][0]["purgeAt"], bin["purgeAt"]);
+            let rev = bin["revision"].as_str();
+            assert_eq!(
+                write(
+                    &app,
+                    &c,
+                    &s,
+                    "PATCH",
+                    &path,
+                    rev,
+                    &json!({"edits":[{"op":"setSubject","value":"After"}]})
+                )
+                .await
+                .status(),
+                400
+            );
+            assert_eq!(
+                write(
+                    &app,
+                    &c,
+                    &s,
+                    "POST",
+                    "uploads",
+                    rev,
+                    &json!({"envelope":id,"file":"%PDF-1.7"})
+                )
+                .await
+                .status(),
+                400
+            );
+            assert_eq!(post(bin, "preparation", &json!({})).await.status(), 400);
+            assert_eq!(
+                post(bin, "review", &json!({"action":"send"}))
+                    .await
+                    .status(),
+                400
+            );
+        } else {
+            assert!(bin.get("purgeAt").is_none());
+        }
+        let folder = if draft || open { "inbox" } else { "sentitems" };
+        let proposal = json!({"action":"restore","folder":folder});
+        let review = read(post(bin, "review", &proposal).await).await;
+        assert_eq!(review["mail"], json!([]));
+        let given = json!({"proposal":proposal,"token":review["token"],"acknowledged":[]});
+        if purge_first {
+            assert!(matches!(purge().await, Purge::Purged(_)));
+            let answer = post(bin, "actions/restore", &given).await;
+            let bytes = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["errorCode"],
+                "ENVELOPE_DOES_NOT_EXIST"
+            );
+            continue;
+        }
+        let saved = read(post(bin, "actions/restore", &given).await).await;
+        let restored = &saved["snapshot"];
+        assert_eq!(restored["folder"], if draft { "draft" } else { folder });
+        assert_eq!(restored["status"], bin["status"]);
+        assert_eq!(has(restored, "save"), draft);
+        assert!(restored.get("purgeAt").is_none());
+        if draft {
+            assert!(matches!(purge().await, Purge::Gone));
+        }
+        assert_eq!(mails().await, before + expected as i64);
+    }
+    let access = "SELECT count(*) FILTER (WHERE kind='move'),
+        count(*) FILTER (WHERE kind='restore'), count(DISTINCT request_id)
+        FROM console_access WHERE kind IN ('move','restore') AND outcome='success'";
+    assert_eq!(query_counts(&e, access).await, (7, 6, 13));
 }

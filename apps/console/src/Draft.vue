@@ -84,6 +84,7 @@ function store() {
     <button v-if="work.state === 'failed'" type="button" @click="drop">{{ words.discard }}</button>
   </form>
   <button v-if="work.base" ref="opener" type="button" @click="reviewing = true">{{ words.review }}</button>
+  <slot />
   </div>
   </template>
 </template>

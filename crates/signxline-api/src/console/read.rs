@@ -31,6 +31,9 @@ pub(super) struct Snapshot {
     id: EnvelopeId,
     owner: UserId,
     status: &'static str,
+    folder: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purge_at: Option<String>,
     subject: String,
     message: String,
     pub(super) rights: Vec<&'static str>,
@@ -97,6 +100,21 @@ pub(super) async fn open(
     Ok(Writer::user(account, auth.viewer, user.name))
 }
 
+pub(super) fn purge_at(
+    state: &ApiState,
+    row: &signxline_store::EnvelopeRow,
+) -> Result<Option<String>, ApiError> {
+    use crate::jobs;
+    if row.status != signxline_core::envelope::EnvelopeStatus::Created
+        || row.folder != Folder::RecycleBin
+    {
+        return Ok(None);
+    }
+    let deleted = row.deleted_at.ok_or(ApiError::Internal)?;
+    let due = jobs::purge_at(deleted, jobs::draft_retention(&state.config)).map_err(store_error)?;
+    date_time(due).map(Some)
+}
+
 pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapshot, ApiError> {
     let id = input.id;
     let writer = open(ctx, Operation::Snapshot(input), id).await?;
@@ -108,6 +126,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let documents = preparation::preparation(ctx.state, &gathered, job.as_deref());
     let dependencies = dependencies::dependencies(&gathered, &documents)?;
     let people = people::people(&gathered.fresh);
+    let fixed = people::fixed(&gathered.fresh);
     let held = people::held(&gathered);
     let fields = fields::fields(&gathered);
     let missing = pages::missing(&gathered);
@@ -165,6 +184,31 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     };
     let editable = fresh.check_documents_open().is_ok() && !crate::workflow::armed(&fresh);
     let unknown = crate::workflow::unknown(&fresh);
+    let revision = revision::current(ctx, &writer, id).await?;
+    let mut locks = Vec::new();
+    if unknown {
+        locks.push(revision::Lock {
+            kind: "envelope",
+            id,
+            reason: "unknown",
+        });
+    }
+    if ctx
+        .tx
+        .bulk_frozen(writer.account.id, id)
+        .await
+        .map_err(store_error)?
+    {
+        locks.push(revision::Lock {
+            kind: "envelope",
+            id,
+            reason: "bulk",
+        });
+    } else if fresh.envelope.folder == Folder::RecycleBin {
+        rights.push("restore");
+    } else if crate::folders::move_transition(&fresh, Folder::RecycleBin, ctx.now).is_ok() {
+        rights.push("move");
+    }
     let state = fresh.state();
     let next = next_order(&state);
     let mut turns: Vec<_> = fresh
@@ -192,31 +236,10 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         .collect();
     turns.sort_by_key(|t| t.order);
     let row = fresh.envelope;
-    let revision = revision::current(ctx, &writer, id).await?;
-    let mut locks = Vec::new();
-    if unknown {
-        locks.push(revision::Lock {
-            kind: "envelope",
-            id,
-            reason: "unknown",
-        });
-    }
-    if ctx
-        .tx
-        .bulk_frozen(writer.account.id, id)
-        .await
-        .map_err(store_error)?
-    {
-        locks.push(revision::Lock {
-            kind: "envelope",
-            id,
-            reason: "bulk",
-        });
-    }
     if editable && locks.is_empty() {
         rights.push("save");
     } else if row.status.is_open() && locks.is_empty() {
-        if people.iter().any(|p| !p.locked) {
+        if !fixed && people.iter().any(|p| !p.locked) {
             rights.push("correct");
         }
         rights.extend(["resend", "void"]);
@@ -228,6 +251,8 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         id,
         owner: row.sender_user_id,
         status: row.status.as_str(),
+        folder: row.folder.as_str(),
+        purge_at: purge_at(ctx.state, &row)?,
         subject: row.email_subject,
         message: row.email_blurb,
         rights,

@@ -87,12 +87,19 @@ it("correction keeps what somebody else changed meanwhile", async () => {
     first.value = "Joe";
     first.dispatchEvent(new Event("input"));
     await nextTick();
-    work.base = { ...work.base!, people: [row("1", "Joan"), row("2", "Pete"), { ...row("3", "Kim"), locked: true }] };
+    work.base = { ...work.base!, people: [{ ...row("1", "Jo"), email: "new@example.test" }, row("2", "Pete"), { ...row("3", "Kim"), locked: true }] };
     await nextTick();
     await nextTick();
     expect(names()).toEqual(["Joe", "Pete"]);
+    expect(root.querySelector<HTMLInputElement>("input[type=email]")!.value).toBe("new@example.test");
     const said = root.textContent!.replace(/\s+/g, " ");
-    expect(said).toMatch(/Before Joan .* After Joe/);
+    expect(said).toMatch(/Before Jo · new@example.test .* After Joe · new@example.test/);
     expect(said).not.toContain("Before Pat");
+    expect(said).toContain("Somebody else has corrected");
+    expect(said).not.toContain("was dropped");
+    work.base = { ...work.base!, people: [{ ...row("1", "Jo"), locked: true }, row("2", "Pete")] };
+    await nextTick();
+    await nextTick();
+    expect(root.textContent).toMatch(/was dropped: Jo/);
   } finally { app.unmount(); }
 });

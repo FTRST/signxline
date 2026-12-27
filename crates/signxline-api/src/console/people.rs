@@ -67,6 +67,11 @@ pub(super) fn ruled(fresh: &Fresh) -> bool {
             .is_some_and(|w| w.visibility_enabled)
 }
 
+/// Whether nobody of a sent envelope can be corrected here.
+pub(super) fn fixed(fresh: &Fresh) -> bool {
+    ruled(fresh) || fresh.recipients.iter().any(|r| r.host.is_some())
+}
+
 pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
     let all = ruled(fresh);
     let person = |row: &signxline_store::RecipientRow| Person {

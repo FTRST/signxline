@@ -38,6 +38,8 @@ export function effect(of: Notice, installed: Notice) {
 }
 
 export const en = {
+  move: "Move to the recycle bin", restore: "Restore", purge: "Eligible for permanent deletion from",
+  stop: "Signing stops for everybody and can't be started again.",
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",
   empty: "No envelopes on this page.", noAccount: "No account selected.",
   signedOut: "Signed out.", failed: "Unable to load your envelopes.", login: "Sign in",

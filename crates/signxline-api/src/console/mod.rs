@@ -581,6 +581,8 @@ struct Summary {
     status: &'static str,
     next_people: Vec<String>,
     changed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    purge_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -637,6 +639,7 @@ async fn browse(ctx: &mut Context<'_>, input: ListQuery) -> Result<Listing, ApiE
         .map(|r| {
             Ok(Summary {
                 id: r.id,
+                purge_at: read::purge_at(ctx.state, &r)?,
                 subject: r.email_subject,
                 owner: r.sender_user_id,
                 status: r.status.as_str(),

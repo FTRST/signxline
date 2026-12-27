@@ -75,7 +75,7 @@ pub(super) struct Due {
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
-    at: String,
+    pub at: String,
 }
 
 pub(super) async fn due(

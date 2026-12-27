@@ -4,13 +4,14 @@ import { act } from "./actions";
 import { LostSession, Refused, review, type Proposal, type Delivery, type MailInfo, type Problem, type Review, type Snapshot } from "./api";
 import { label, localInstant, zone } from "./display";
 import { changed, flush, work as current, type Work } from "./queue";
-import { effect, kinds, labels, place } from "./strings";
+import { en, effect, kinds, labels, place } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work; proposal?: Proposal }>();
 const proposed = computed<Proposal>(() => props.proposal ?? { action: "send" });
 const button = computed(() => {
   const p = proposed.value;
+  if (p.action === "move" || p.action === "restore") return en[p.action];
   if (p.action === "correct") return p.resend ? words.bothActions : words.apply;
   return p.action === "void" ? words.void : words.resend;
 });
@@ -69,7 +70,7 @@ const words = {
   mails: "Emails", when: { soon: "Within a few minutes, unless the application opens the page itself", maybe: "Only if the rule selects this person", now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
   nobody: "None.", someone: "Not known yet",
   mail: { voided: "Notice that it is void", invitation: "Invitation", completed: "Completed files" },
-  deadlines: "Deadlines", due: { reminder: "Reminder", warning: "Expiry warning", send: "Will be sent", resume: "Pause ends", expire: "Expires" },
+  deadlines: "Deadlines", due: { purge: en.purge, reminder: "Reminder", warning: "Expiry warning", send: "Will be sent", resume: "Pause ends", expire: "Expires" },
   counted: "The time until it expires is counted from now here, but starts when the envelope is sent.",
 };
 type Phase = keyof typeof words.phases;
@@ -197,7 +198,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
   <section>
     <h3 ref="heading" tabindex="-1">{{ proposal ? button : words.title }}</h3>
     <p v-if="!proposal">{{ words.nothing }}</p>
-    <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ proposal?.action === "resend" ? words.cancel : words.back }}</button>
+    <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ proposal && proposal.action !== "correct" && proposal.action !== "void" ? words.cancel : words.back }}</button>
     <p v-if="differs && phase === 'done'" role="alert">{{ proposal ? words.revised : words.differs }}</p>
     <p :role="alarming ? 'alert' : 'status'">
       {{ phases[phase] }}
@@ -264,9 +265,11 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
             </li>
           </ul>
         </template>
-        <template v-if="!proposal">
+        <template v-if="!proposal || proposal.action === 'move' && made.deadlines.length">
         <h4>{{ words.deadlines }}</h4>
         <p v-for="(due, i) in made.deadlines" :key="i">{{ label(words.due, due.kind) }}<template v-if="due.person"> · <bdi>{{ visible(due.person) }}</bdi></template>: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
+        </template>
+        <template v-if="!proposal">
         <p v-if="made.deadlines.some(d => d.kind === 'expire')">{{ words.counted }}</p>
         <p>{{ labels.notices }}: {{ effect(base.notice, base.defaults).join(" ") }}</p>
         <p v-if="plan">{{ words.planned(localInstant(plan.at, zone)) }} <template v-if="pause">{{ words.both }}</template></p>

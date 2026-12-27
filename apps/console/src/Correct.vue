@@ -5,13 +5,15 @@ import { differences } from "./actions";
 import type { Work } from "./queue";
 import Review from "./Review.vue";
 import { visible } from "./switch";
+import { en } from "./strings";
 
 const props = defineProps<{ mode: "correct" | "resend" | "void"; work: Work }>();
 const emit = defineEmits<{ cancel: []; sent: [snapshot: Snapshot]; lost: []; unavailable: []; stale: [] }>();
 const words = {
   correct: "Correct recipients", void: "Void envelope", reason: "Reason",
   automatic: "Newly active recipients and active recipients with changed addresses get invitations automatically. You can't turn these off. People signing in an application get no invitation.",
-  stop: "Signing stops for everybody and can't be started again.",
+  changed: "Somebody else has corrected recipients meanwhile. Check the values below.",
+  lost: "Has already opened or finished it. Your correction was dropped:",
   name: "Name", address: "Address", turn: "Turn", fixed: "Fixed",
   before: "Before", after: "After", cancel: "Cancel", review: "Review", resend: "Review and resend",
 };
@@ -23,10 +25,21 @@ const changes = computed(() => differences(before.value, rows.value));
 const reason = ref("");
 const proposal = ref<Proposal | undefined>(props.mode === "resend" ? { action: "resend" } : undefined);
 const original = (id: string) => before.value.find(p => p.id === id)!;
+const changed = ref(false);
+const lost = ref<string[]>([]);
 // What somebody else changed is kept, unless it was changed here too. Who has acted meanwhile is fixed.
 watch(before, (now, old) => {
-  const mine = new Map(differences(old, rows.value).map(r => [r.id, r]));
-  rows.value = now.filter(p => !p.locked).map(p => mine.get(p.id) ?? row(p));
+  const mine = differences(old, rows.value);
+  const was = (id: string) => old.find(p => p.id === id)!;
+  const open = now.filter(p => !p.locked);
+  lost.value = mine.filter(r => !open.some(p => p.id === r.id)).map(r => was(r.id).name);
+  changed.value = differences(old, now.map(row)).length > 0;
+  rows.value = open.map(p => {
+    const typed = mine.find(r => r.id === p.id);
+    if (!typed) return row(p);
+    const own = (["name", "email", "order"] as const).filter(k => typed[k] !== was(p.id)[k]);
+    return { ...row(p), ...Object.fromEntries(own.map(k => [k, typed[k]])) };
+  });
   if (proposal.value?.action !== "correct" || props.work.action) return;
   if (changes.value.length) proposal.value = { ...proposal.value, changes: changes.value };
   else void back();
@@ -53,12 +66,14 @@ onMounted(() => { if (!proposal.value) heading.value?.focus(); });
     <h3 v-if="!proposal" ref="heading" tabindex="-1">{{ mode === "correct" ? words.correct : words.void }}</h3>
     <template v-if="mode === 'correct'">
       <p>{{ words.automatic }}</p>
+      <p v-if="changed" role="alert">{{ words.changed }}</p>
+      <p v-for="name in lost" :key="name" role="alert">{{ words.lost }} <bdi>{{ visible(name) }}</bdi></p>
       <p v-for="row in changes" :key="row.id">
         {{ words.before }} <bdi>{{ visible(original(row.id).name) }} · {{ visible(original(row.id).email) }} · {{ words.turn }} {{ original(row.id).order }}</bdi>
         → {{ words.after }} <bdi>{{ visible(row.name) }} · {{ visible(row.email) }} · {{ words.turn }} {{ row.order }}</bdi>
       </p>
     </template>
-    <p v-if="mode === 'void'">{{ words.stop }} <bdi v-if="proposal">{{ visible(reason) }}</bdi></p>
+    <p v-if="mode === 'void'">{{ en.stop }} <bdi v-if="proposal">{{ visible(reason) }}</bdi></p>
     <Review v-if="proposal" :work="work" :proposal="proposal" @close="back" @show="show"
       @sent="emit('sent', $event)" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
     <form v-else @submit.prevent="review(($event as SubmitEvent).submitter?.getAttribute('value') === 'resend')">

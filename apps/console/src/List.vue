@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { dates, zone, label } from "./display";
+import { dates, zone, label, localInstant } from "./display";
 import Progress from "./Progress.vue";
 import New from "./New.vue";
 import { nextTick, onMounted, ref } from "vue";
@@ -117,6 +117,9 @@ onMounted(() => load(0));
             <div v-for="(person, index) in row.nextPeople" :key="index"><bdi>{{ visible(person) }}</bdi></div>
             <span v-if="!row.nextPeople.length">{{ en.none }}</span>
           </dd>
+          <template v-if="row.purgeAt">
+            <dt>{{ en.purge }}</dt><dd><time :datetime="row.purgeAt">{{ localInstant(row.purgeAt, zone) }}</time></dd>
+          </template>
           <dt>{{ en.changed }}</dt>
           <dd>
             <time :datetime="row.changedAt">{{ dates.format(new Date(row.changedAt)) }} ({{ zone }})</time>
