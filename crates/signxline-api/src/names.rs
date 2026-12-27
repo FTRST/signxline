@@ -815,6 +815,10 @@ mod tests {
             of::<TabsBody>("Recipients_PostRecipientTabs", &mut unknown),
             of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
             of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
+            of::<crate::views::ConsoleView>("Views_PostAccountConsoleView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeSenderView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
         ];
         ours.sort();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/esignature.yaml");

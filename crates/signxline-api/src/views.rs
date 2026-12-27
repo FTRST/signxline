@@ -1,7 +1,9 @@
 //! Recipient views (Plan 1.5 spec §5.2; D-0151): the operation that makes one,
-//! `POST …/views/recipient`, and where the browser goes at the end.
+//! `POST …/views/recipient`, and where the browser goes at the end. Also the
+//! views of the sending console (Plan 2.3 spec §5; D-0236), whose tickets and
+//! visits are in [`crate::console`].
 //!
-//! The answer's URL opens an envelope for whoever has it, once and for five
+//! A recipient view's URL opens an envelope for whoever has it, once and for five
 //! minutes. Only the hash of its token is stored, and nothing here logs a value
 //! of the request.
 
@@ -13,7 +15,7 @@ use axum::extract::rejection::RawPathParamsRejection;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::{HeaderName, StatusCode, header};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_oauth::random;
 use signxline_store::{RecipientRow, RecipientViewRow};
@@ -21,6 +23,7 @@ use time::Duration;
 use url::{Host, Url, form_urlencoded};
 use uuid::Uuid;
 
+use crate::console::{TicketInput, VisitKind, issue_visit};
 use crate::envelopes::{client_ip, optional_json_body, path_envelope_id, store_error};
 use crate::error::ApiError;
 use crate::fields::check_view_fields;
@@ -159,6 +162,122 @@ pub(crate) async fn create_recipient_view(
 
     let origin = signing_url.origin().ascii_serialization();
     let url = format!("{origin}/signing/view/{}", token.expose());
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    Ok((StatusCode::CREATED, no_store, Json(EnvelopeViews { url })))
+}
+
+/// The contract's `envelopeViewRequest`. No `Debug`: the URL is the caller's.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EnvelopeView {
+    return_url: Option<String>,
+    view_access: Option<String>,
+    settings: Option<Value>,
+}
+
+impl RequestBody for EnvelopeView {
+    const CONTRACT: ContractType = ContractType::EnvelopeViewRequest;
+}
+
+/// The contract's `consoleViewRequest`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConsoleView {
+    envelope_id: Option<String>,
+    return_url: Option<String>,
+}
+
+impl RequestBody for ConsoleView {
+    const CONTRACT: ContractType = ContractType::ConsoleViewRequest;
+}
+
+/// `POST …/envelopes/{envelopeId}/views/sender`.
+pub(crate) async fn create_sender_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Created, ApiError> {
+    envelope_view(&state, &caller, &params, req, VisitKind::Sender).await
+}
+
+/// `POST …/envelopes/{envelopeId}/views/edit`: the same under its old name.
+pub(crate) async fn create_edit_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Created, ApiError> {
+    envelope_view(&state, &caller, &params, req, VisitKind::Edit).await
+}
+
+/// `POST …/envelopes/{envelopeId}/views/correct`.
+pub(crate) async fn create_correct_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Created, ApiError> {
+    envelope_view(&state, &caller, &params, req, VisitKind::Correct).await
+}
+
+async fn envelope_view(
+    state: &ApiState,
+    caller: &Caller,
+    params: &Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+    kind: VisitKind,
+) -> Result<Created, ApiError> {
+    let target = path_envelope_id(params)?;
+    let raw = optional_json_body(req).await?;
+    let given: EnvelopeView = Body::new(&raw, EnvelopeView::CONTRACT)?.parse()?;
+    // The older request has no `viewAccess`. DocuSign replaced it for being
+    // unsafe, so there is no reason to begin with it.
+    if given.view_access.as_deref() != Some("envelope") {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    let settings = given.settings.unwrap_or_else(|| json!({}));
+    let asked = TicketInput {
+        client: caller.guard.principal.client_id,
+        account: caller.account.id,
+        kind,
+        target: Some(target),
+        settings: &settings,
+        return_url: given.return_url.as_deref(),
+    };
+    issued(state, caller, asked).await
+}
+
+/// `POST …/views/console`: all that the caller may do in the account.
+pub(crate) async fn create_console_view(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    req: Request,
+) -> Result<Created, ApiError> {
+    let raw = optional_json_body(req).await?;
+    let given: ConsoleView = Body::new(&raw, ConsoleView::CONTRACT)?.parse()?;
+    let given_text = |text: Option<String>| text.filter(|text| !text.is_empty());
+    let target = given_text(given.envelope_id)
+        .map(|id| id.parse().map_err(|_| ApiError::EnvelopeDoesNotExist))
+        .transpose()?;
+    let return_url = given_text(given.return_url);
+    let asked = TicketInput {
+        client: caller.guard.principal.client_id,
+        account: caller.account.id,
+        kind: VisitKind::Console,
+        target,
+        settings: &json!({}),
+        return_url: return_url.as_deref(),
+    };
+    issued(&state, &caller, asked).await
+}
+
+async fn issued(
+    state: &ApiState,
+    caller: &Caller,
+    asked: TicketInput<'_>,
+) -> Result<Created, ApiError> {
+    let url = issue_visit(state, caller.viewer.user, asked).await?;
     let no_store = [(header::CACHE_CONTROL, "no-store")];
     Ok((StatusCode::CREATED, no_store, Json(EnvelopeViews { url })))
 }

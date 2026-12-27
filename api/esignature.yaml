@@ -5973,6 +5973,13 @@ definitions:
       signerConsentStatus:
         type: string
     type: object
+  consoleViewRequest:
+    properties:
+      envelopeId:
+        type: string
+      returnUrl:
+        type: string
+    type: object
   consumerDisclosure:
     properties:
       accountEsignId:
@@ -8626,6 +8633,87 @@ definitions:
         items:
           $ref: '#/definitions/textCustomField'
         type: array
+    type: object
+  envelopeViewDocumentSettings:
+    properties:
+      showEditDocumentVisibility:
+        type: string
+      showEditDocuments:
+        type: string
+      showEditPages:
+        type: string
+      showSaveAsDocumentCustomField:
+        type: string
+    type: object
+  envelopeViewEnvelopeCustomFieldSettings:
+    properties:
+      showEnvelopeCustomFields:
+        type: string
+    type: object
+  envelopeViewRecipientSettings:
+    properties:
+      showBulkSend:
+        type: string
+      showContactsList:
+        type: string
+      showEditMessage:
+        type: string
+      showEditRecipients:
+        type: string
+    type: object
+  envelopeViewRequest:
+    properties:
+      returnUrl:
+        type: string
+      settings:
+        $ref: '#/definitions/envelopeViewSettings'
+      viewAccess:
+        type: string
+    type: object
+  envelopeViewSettings:
+    properties:
+      backButtonAction:
+        type: string
+      documentSettings:
+        $ref: '#/definitions/envelopeViewDocumentSettings'
+      envelopeCustomFieldSettings:
+        $ref: '#/definitions/envelopeViewEnvelopeCustomFieldSettings'
+      lockToken:
+        type: string
+      recipientSettings:
+        $ref: '#/definitions/envelopeViewRecipientSettings'
+      sendButtonAction:
+        type: string
+      showAdvancedOptions:
+        type: string
+      showBackButton:
+        type: string
+      showDiscardAction:
+        type: string
+      showHeaderActions:
+        type: string
+      showSignNow:
+        type: string
+      startingScreen:
+        type: string
+      taggerSettings:
+        $ref: '#/definitions/envelopeViewTaggerSettings'
+      templateSettings:
+        $ref: '#/definitions/envelopeViewTemplateSettings'
+    type: object
+  envelopeViewTaggerSettings:
+    properties:
+      paletteDefault:
+        type: string
+      paletteSections:
+        type: string
+      paletteSettings:
+        $ref: '#/definitions/paletteSettings'
+    type: object
+  envelopeViewTemplateSettings:
+    properties:
+      showMatchingTemplatesPrompt:
+        type: string
     type: object
   envelopesInformation:
     properties:
@@ -12623,6 +12711,28 @@ definitions:
         type: string
       totalSetSize:
         type: string
+    type: object
+  paletteItemSettings:
+    properties:
+      show:
+        type: string
+    type: object
+  paletteSettings:
+    properties:
+      annotations:
+        $ref: '#/definitions/paletteItemSettings'
+      custom:
+        $ref: '#/definitions/paletteItemSettings'
+      merge:
+        $ref: '#/definitions/paletteItemSettings'
+      notary:
+        $ref: '#/definitions/paletteItemSettings'
+      seals:
+        $ref: '#/definitions/paletteItemSettings'
+      smartContracts:
+        $ref: '#/definitions/paletteItemSettings'
+      smartSections:
+        $ref: '#/definitions/paletteItemSettings'
     type: object
   participant:
     properties:
@@ -19433,6 +19543,66 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/correct:
+    post:
+      operationId: Views_PostEnvelopeCorrectView
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: envelopeViewRequest
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeViewRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeViews'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createcorrect/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/edit:
+    post:
+      operationId: Views_PostEnvelopeEditView
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: envelopeViewRequest
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeViewRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeViews'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createedit/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/recipient:
     post:
       operationId: Views_PostEnvelopeRecipientView
@@ -19459,6 +19629,36 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createrecipient/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/sender:
+    post:
+      operationId: Views_PostEnvelopeSenderView
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: envelopeViewRequest
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeViewRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeViews'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createsender/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
@@ -19998,6 +20198,32 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountsettings/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/views/console:
+    post:
+      operationId: Views_PostAccountConsoleView
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: consoleViewRequest
+        required: false
+        schema:
+          $ref: '#/definitions/consoleViewRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/EnvelopeViews'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createconsole/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

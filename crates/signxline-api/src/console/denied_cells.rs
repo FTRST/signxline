@@ -63,6 +63,9 @@ fn denied_cells() {
 
 #[test]
 fn denied_cells_settings() {
+    let silent = json!({"startingScreen":null,"recipientSettings":null,"taggerSettings":{"paletteSections":null}});
+    let plain = parse_settings(&json!({}), VisitKind::Sender).unwrap();
+    assert!(parse_settings(&silent, VisitKind::Sender).unwrap() == plain);
     for value in [
         json!({"showEditMessage":"true"}),
         json!({"lockToken":"a"}),

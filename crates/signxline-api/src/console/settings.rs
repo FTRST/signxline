@@ -57,7 +57,9 @@ pub(super) fn parse_settings(input: &Value, kind: VisitKind) -> Result<Settings,
     let mut fields = Vec::new();
     for (key, value) in input.as_object().ok_or_else(|| object("settings".into()))? {
         match key.as_str() {
-            "recipientSettings" | "documentSettings" | "taggerSettings" | "templateSettings" => {
+            "recipientSettings" | "documentSettings" | "taggerSettings" | "templateSettings"
+                if !value.is_null() =>
+            {
                 for (sub, v) in value
                     .as_object()
                     .ok_or_else(|| object(format!("settings.{key}")))?
@@ -68,7 +70,8 @@ pub(super) fn parse_settings(input: &Value, kind: VisitKind) -> Result<Settings,
             _ => fields.push(("", key.as_str(), value)),
         }
     }
-    for (group, key, v) in fields {
+    // Null says nothing, as in every request.
+    for (group, key, v) in fields.into_iter().filter(|(_, _, v)| !v.is_null()) {
         let path = if group.is_empty() {
             format!("settings.{key}")
         } else {

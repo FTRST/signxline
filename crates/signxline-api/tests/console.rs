@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    denied_cells, one_open, visit_ends, first_exit, moving_limit,
+    denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
@@ -4966,7 +4966,7 @@ async fn denied_cells() {
     let app = routes(&e);
     let (c, s) = signed_in(&e, &app).await;
     let login = (c.clone(), s.clone());
-    let client = visit_client(&e).await;
+    let client = e.integration_key().await;
     let come =
         async |kind, id, settings: &Value| visit(&e, &app, client, kind, Some(id), settings).await;
     let tagger = |settings: &Value| {
@@ -5163,24 +5163,6 @@ async fn denied_cells() {
 }
 
 /// An application that opens the console.
-async fn visit_client(e: &common::Env) -> signxline_core::IntegrationKeyId {
-    let id = signxline_core::IntegrationKeyId::new();
-    let mut tx = e.store.begin().await.unwrap();
-    tx.insert_integration_key(&signxline_store::IntegrationKey {
-        id,
-        account_id: e.a.id,
-        name: "App".into(),
-        redirect_uris: vec![],
-        allowed_scopes: vec!["signature".into()],
-        created_at: e.clock.now(),
-        disabled: false,
-    })
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    id
-}
-
 async fn ticket(
     e: &common::Env,
     client: signxline_core::IntegrationKeyId,
@@ -5252,7 +5234,7 @@ async fn first_exit() {
     let e = common::env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let app = routes(&e);
-    let client = visit_client(&e).await;
+    let client = e.integration_key().await;
     let definition = json!({"status":"created","emailSubject":"Lease",
         "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
         "recipients":{"signers":[common::person(1,1)]}});
@@ -5447,6 +5429,263 @@ async fn first_exit() {
     assert_eq!(back(&c, &s).await, to("cancel"));
 }
 
+/// The four operations that open the console for an application.
+async fn view_contract() {
+    use axum::http::Method;
+    use common::{REST_HOST, account_path};
+    let e = common::env_pdf().await;
+    let app = routes(&e);
+    let client = e.integration_key().await;
+    let token = e
+        .token_for(&e.sender_a, e.a.id, &["signature"], client)
+        .await;
+    let definition = json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let draft = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let mut sent = definition.clone();
+    sent["status"] = json!("sent");
+    let sent = e.create_envelope(&token, &sent).await;
+    let of = |id: signxline_core::EnvelopeId, kind: &str| format!("/envelopes/{id}/views/{kind}");
+    let good = json!({"returnUrl":"https://app.example/finish","viewAccess":"envelope",
+        "settings":{"startingScreen":"Tagger"}});
+    // As text, for names that JSON objects here can't have twice.
+    let post = async |token: &str, op: &str, path: &str, text: Option<&str>| {
+        let body = text.map(|t| ("application/json".to_owned(), t.as_bytes().to_vec()));
+        let path = account_path(e.a.id, path);
+        let answer = e
+            .call_bytes(op, Method::POST, &path, Some(token), body)
+            .await;
+        (answer.0.as_u16(), answer.1, answer.2)
+    };
+    const SENDER: &str = "Views_PostEnvelopeSenderView";
+    const EDIT: &str = "Views_PostEnvelopeEditView";
+    const CORRECT: &str = "Views_PostEnvelopeCorrectView";
+    const CONSOLE: &str = "Views_PostAccountConsoleView";
+    let good_text = good.to_string();
+    let to_draft = json!({"envelopeId":draft,"returnUrl":"https://app.example/finish"}).to_string();
+    let mixed = r#"{"RETURNURL":"https://app.example/finish","ViewAccess":"envelope","madeUp":1,
+        "Settings":{"STARTINGscreen":"Tagger","recipientsettings":{"ShowEditRecipients":"false"}}}"#;
+    // Where it opens and what for: the kind of visit, and whether it lists.
+    for (op, path, text, step, lists) in [
+        (
+            SENDER,
+            of(draft, "sender"),
+            Some(good_text.as_str()),
+            "Tagger",
+            false,
+        ),
+        (SENDER, of(draft, "sender"), Some(mixed), "Tagger", false),
+        (
+            EDIT,
+            of(draft, "edit"),
+            Some(good_text.as_str()),
+            "Tagger",
+            false,
+        ),
+        (
+            CORRECT,
+            of(sent, "correct"),
+            Some(good_text.as_str()),
+            "Tagger",
+            false,
+        ),
+        (CONSOLE, "/views/console".into(), None, "Prepare", true),
+        (
+            CONSOLE,
+            "/views/console".into(),
+            Some("{}"),
+            "Prepare",
+            true,
+        ),
+        (
+            CONSOLE,
+            "/views/console".into(),
+            Some(to_draft.as_str()),
+            "Prepare",
+            true,
+        ),
+    ] {
+        let (status, headers, answer) = post(&token, op, &path, text).await;
+        assert_eq!(status, 201, "{op}: {answer}");
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(answer.as_object().unwrap().len(), 1);
+        let url = answer["url"].as_str().unwrap();
+        let path = url.strip_prefix("https://auth.example").unwrap();
+        assert!(path.starts_with("/console/open/"));
+        let r = send(&app, path, "", None, None).await;
+        assert_eq!(r.status(), 303);
+        let to = r.headers()["location"].to_str().unwrap().to_owned();
+        let set = r.headers()["set-cookie"].to_str().unwrap();
+        let c = set.split(';').next().unwrap().to_owned();
+        let r = send(&app, &format!("{to}api/session"), &c, None, None).await;
+        let s: Value = serde_json::from_str(&body(r).await).unwrap();
+        assert_eq!(s["step"], step, "{op}");
+        let rights = s["rights"].as_array().unwrap();
+        assert_eq!(rights.contains(&json!("list")), lists, "{op}");
+    }
+
+    let with = |change: Value| {
+        let mut one = good.clone();
+        for (key, value) in change.as_object().unwrap() {
+            one[key] = value.clone();
+        }
+        one.to_string()
+    };
+    let wrapped = json!({"envelopeViewRequest":good}).to_string();
+    let unknown = signxline_core::EnvelopeId::new();
+    let (parameter, malformed) = ("INVALID_REQUEST_PARAMETER", "INVALID_REQUEST_BODY");
+    for (op, path, text, status, code) in [
+        (
+            SENDER,
+            of(sent, "sender"),
+            good_text.clone(),
+            400,
+            "ENVELOPE_INVALID_STATUS",
+        ),
+        (
+            EDIT,
+            of(sent, "edit"),
+            good_text.clone(),
+            400,
+            "ENVELOPE_INVALID_STATUS",
+        ),
+        (
+            CORRECT,
+            of(draft, "correct"),
+            good_text.clone(),
+            400,
+            "ENVELOPE_INVALID_STATUS",
+        ),
+        (
+            SENDER,
+            of(unknown, "sender"),
+            good_text.clone(),
+            400,
+            "ENVELOPE_DOES_NOT_EXIST",
+        ),
+        // The old request, and one wrapped as an SDK holds it.
+        (
+            CORRECT,
+            of(sent, "correct"),
+            r#"{"returnUrl":"https://app.example/","suppressNavigation":"true"}"#.into(),
+            400,
+            parameter,
+        ),
+        (SENDER, of(draft, "sender"), wrapped, 400, parameter),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"viewAccess":"account"})),
+            400,
+            parameter,
+        ),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"returnUrl":null})),
+            400,
+            parameter,
+        ),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"returnUrl":"http://app.example/"})),
+            400,
+            parameter,
+        ),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"settings":{"startingScreen":"x"}})),
+            400,
+            parameter,
+        ),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"returnUrl":7})),
+            400,
+            malformed,
+        ),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"settings":[]})),
+            400,
+            malformed,
+        ),
+        (SENDER, of(draft, "sender"), "{".into(), 400, malformed),
+        (
+            SENDER,
+            of(draft, "sender"),
+            r#"{"viewAccess":"envelope","VIEWACCESS":"account"}"#.into(),
+            400,
+            malformed,
+        ),
+        (
+            SENDER,
+            of(draft, "sender"),
+            with(json!({"settings":{"lockToken":"a"}})),
+            400,
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+        ),
+        (
+            CONSOLE,
+            "/views/console".into(),
+            json!({"envelopeId":unknown}).to_string(),
+            400,
+            "ENVELOPE_DOES_NOT_EXIST",
+        ),
+        (
+            CONSOLE,
+            "/views/console".into(),
+            r#"{"envelopeId":"x"}"#.into(),
+            400,
+            "ENVELOPE_DOES_NOT_EXIST",
+        ),
+        (
+            CONSOLE,
+            "/views/console".into(),
+            r#"{"returnUrl":"ftp://a.example/"}"#.into(),
+            400,
+            parameter,
+        ),
+    ] {
+        let (got, _, answer) = post(&token, op, &path, Some(&text)).await;
+        assert_eq!(
+            (got, answer["errorCode"].as_str()),
+            (status, Some(code)),
+            "{op} {text}"
+        );
+    }
+    // Another host has no such operation, and nobody is let in without a token.
+    let path = account_path(e.a.id, "/views/console");
+    let (status, _, _) = e
+        .send(
+            OAUTH_HOST,
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&json!({})),
+        )
+        .await;
+    assert_eq!(status, 404);
+    let (status, _, _) = e.send(REST_HOST, Method::POST, &path, None, None).await;
+    assert_eq!(status, 401);
+    // A key that is disabled issues nothing, though its token still reads.
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.set_integration_key_disabled(client, true).await.unwrap());
+    tx.commit().await.unwrap();
+    let (status, _, answer) = post(&token, CONSOLE, "/views/console", Some("{}")).await;
+    assert_eq!(
+        (status, answer["errorCode"].as_str()),
+        (401, Some("USER_AUTHENTICATION_FAILED"))
+    );
+}
+
 /// Another tab extends the visit while a confirmed send is on its way: before
 /// each of its transactions in turn.
 async fn moving_limit() {
@@ -5454,7 +5693,7 @@ async fn moving_limit() {
     let e = common::env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let app = routes(&e);
-    let client = visit_client(&e).await;
+    let client = e.integration_key().await;
     let definition = json!({"status":"created","emailSubject":"Lease",
         "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
         "recipients":{"signers":[common::person(1,1)]}});
@@ -5516,7 +5755,7 @@ async fn one_open() {
     let e = common::env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let app = routes(&e);
-    let client = visit_client(&e).await;
+    let client = e.integration_key().await;
     let definition = json!({"status":"created","emailSubject":"Lease",
         "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
         "recipients":{"signers":[common::person(1,1)]}});
@@ -5616,7 +5855,7 @@ async fn visit_ends() {
     let e = common::env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let app = routes(&e);
-    let client = visit_client(&e).await;
+    let client = e.integration_key().await;
     let definition = json!({"status":"created","emailSubject":"Lease",
         "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
         "recipients":{"signers":[common::person(1,1)]}});

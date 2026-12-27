@@ -67,16 +67,19 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 78);
+    assert_eq!(ROUTES.len(), 82);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 78);
+    assert_eq!(ops.len(), 82);
 }
 
 #[tokio::test]
 async fn every_route_is_served() {
     let e = env().await;
-    let token = e.token_a(&e.sender_a).await;
+    // Only a registered key can open the console.
+    let client = e.integration_key().await;
+    let scopes = ["signature"];
+    let token = e.token_for(&e.sender_a, e.a.id, &scopes, client).await;
     // Both report routes deliberately return 404 for a missing batch.
     let batch = signxline_store::BulkBatch {
         id: uuid::Uuid::new_v4(),

@@ -418,13 +418,44 @@ impl Env {
     /// A token for `user` with `scopes`, naming `account`, issued now and
     /// valid for an hour, signed by the live key as the server signs one.
     pub async fn token(&self, user: &User, account: AccountId, scopes: &[&str]) -> String {
+        self.token_for(user, account, scopes, IntegrationKeyId::new())
+            .await
+    }
+
+    /// A new integration key of account A.
+    pub async fn integration_key(&self) -> IntegrationKeyId {
+        let id = IntegrationKeyId::new();
+        let mut tx = self.store.begin().await.unwrap();
+        tx.insert_integration_key(&signxline_store::IntegrationKey {
+            id,
+            account_id: self.a.id,
+            name: "App".into(),
+            redirect_uris: vec![],
+            allowed_scopes: vec!["signature".into()],
+            created_at: self.clock.now(),
+            disabled: false,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// The same, issued to this integration key.
+    pub async fn token_for(
+        &self,
+        user: &User,
+        account: AccountId,
+        scopes: &[&str],
+        client_id: IntegrationKeyId,
+    ) -> String {
         let claims = AccessClaims {
             iss: ISS.to_owned(),
             sub: user.id,
             scope: scopes.join(" "),
             iat: self.clock.now(),
             exp: self.clock.now() + Duration::hours(1),
-            client_id: IntegrationKeyId::new(),
+            client_id,
             jti: signxline_oauth::random::token().expose().to_owned(),
             accounts: vec![account],
         };

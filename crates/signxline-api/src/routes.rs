@@ -116,6 +116,10 @@ pub enum Operation {
     ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId,
     ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode,
     ViewsPostEnvelopeRecipientView,
+    ViewsPostEnvelopeSenderView,
+    ViewsPostEnvelopeEditView,
+    ViewsPostEnvelopeCorrectView,
+    ViewsPostAccountConsoleView,
     FoldersGetFolders,
     FoldersGetFolderItems,
     FoldersPutFolderById,
@@ -261,6 +265,10 @@ impl Operation {
                 "ConsumerDisclosure_GetConsumerDisclosureEnvelopeIdRecipientIdLangCode"
             }
             Operation::ViewsPostEnvelopeRecipientView => "Views_PostEnvelopeRecipientView",
+            Operation::ViewsPostEnvelopeSenderView => "Views_PostEnvelopeSenderView",
+            Operation::ViewsPostEnvelopeEditView => "Views_PostEnvelopeEditView",
+            Operation::ViewsPostEnvelopeCorrectView => "Views_PostEnvelopeCorrectView",
+            Operation::ViewsPostAccountConsoleView => "Views_PostAccountConsoleView",
             Operation::FoldersGetFolders => "Folders_GetFolders",
             Operation::FoldersGetFolderItems => "Folders_GetFolderItems",
             Operation::FoldersPutFolderById => "Folders_PutFolderById",
@@ -575,6 +583,26 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/envelopes/{envelopeId}/views/recipient",
         Operation::ViewsPostEnvelopeRecipientView,
     ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/views/sender",
+        Operation::ViewsPostEnvelopeSenderView,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/views/edit",
+        Operation::ViewsPostEnvelopeEditView,
+    ),
+    (
+        Method::POST,
+        "/envelopes/{envelopeId}/views/correct",
+        Operation::ViewsPostEnvelopeCorrectView,
+    ),
+    (
+        Method::POST,
+        "/views/console",
+        Operation::ViewsPostAccountConsoleView,
+    ),
     (Method::GET, "/folders", Operation::FoldersGetFolders),
     (
         Method::GET,
@@ -850,6 +878,10 @@ fn handler_for(
         Operation::ViewsPostEnvelopeRecipientView => {
             post(views::create_recipient_view).layer(small)
         }
+        Operation::ViewsPostEnvelopeSenderView => post(views::create_sender_view).layer(small),
+        Operation::ViewsPostEnvelopeEditView => post(views::create_edit_view).layer(small),
+        Operation::ViewsPostEnvelopeCorrectView => post(views::create_correct_view).layer(small),
+        Operation::ViewsPostAccountConsoleView => post(views::create_console_view).layer(small),
         Operation::FoldersGetFolders => get(folders::get_folders),
         Operation::FoldersGetFolderItems => get(folders::get_folder_items),
         Operation::FoldersPutFolderById => put(folders::move_envelopes).layer(small),
