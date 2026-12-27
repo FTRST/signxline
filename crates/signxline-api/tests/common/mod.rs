@@ -1652,6 +1652,14 @@ fault_tx! {
     signing_keys(purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError>;
     insert_first_signing_key(key: &SigningKey) -> Result<bool, StoreError>;
     rotate_signing_key(key: &SigningKey, now: OffsetDateTime) -> Result<(), StoreError>;
+    insert_console_pending(request:[u8;32], binding:[u8;32], expiry:OffsetDateTime)->Result<(),StoreError>;
+    console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
+    rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32])->Result<bool,StoreError>;
+    take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
+    hold_console_login(binding:[u8;32], now:OffsetDateTime)->Result<Option<LoginSession>,StoreError>;
+    insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
+    console_grant(secret:[u8;32], now:OffsetDateTime)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
+
     insert_auth_request(request: &AuthRequest) -> Result<(), StoreError>;
     get_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<AuthRequest>, StoreError>;

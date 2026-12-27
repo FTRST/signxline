@@ -43,12 +43,12 @@ use crate::tabs::{
 use crate::time_text::{id, json, to_json};
 use crate::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
-    CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
-    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo, IntegrationKey, Job,
-    JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow, PageRow,
-    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
-    SigningKey, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow,
-    Tx, User, UserStatus, Viewer,
+    ConsoleGrant, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow,
+    Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
+    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
+    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
+    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
+    TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -143,6 +143,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "bulk",
         sql: include_str!("../../migrations/postgres/0018_bulk.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "console_login",
+        sql: include_str!("../../migrations/postgres/0019_console_login.sql"),
     },
 ];
 
@@ -1795,6 +1800,141 @@ impl Tx for PgTx {
         )
         .await?;
         Ok(())
+    }
+
+    async fn insert_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        expiry: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_pending (id_hash, session_hash, expires_at, destination)
+             VALUES ($1, $2, $3, 'console')",
+        )
+        .bind(request.to_vec())
+        .bind(binding.to_vec())
+        .bind(expiry);
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(
+            "SELECT 1 FROM console_pending
+             WHERE id_hash = $1 AND session_hash = $2
+             AND expires_at > $3 AND destination = 'console'",
+        )
+        .bind(request.to_vec())
+        .bind(binding.to_vec())
+        .bind(now);
+        Ok(q.fetch_optional(&mut *self.tx).await?.is_some())
+    }
+
+    async fn rebind_console_pending(
+        &mut self,
+        request: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(
+            "UPDATE console_pending SET session_hash = $1
+             WHERE id_hash = $2 AND session_hash = $3 AND destination = 'console'",
+        )
+        .bind(new.to_vec())
+        .bind(request.to_vec())
+        .bind(old.to_vec());
+        Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
+    }
+
+    async fn take_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(
+            "DELETE FROM console_pending
+             WHERE id_hash = $1 AND session_hash = $2
+             AND expires_at > $3 AND destination = 'console'",
+        )
+        .bind(request.to_vec())
+        .bind(binding.to_vec())
+        .bind(now);
+        Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
+    }
+
+    async fn hold_console_login(
+        &mut self,
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError> {
+        let q = sqlx::query(
+            "SELECT l.* FROM login_session l JOIN app_user u ON u.id = l.user_id
+             WHERE l.session_hash = $1 AND l.expires_at > $2 FOR SHARE OF l, u",
+        )
+        .bind(binding.to_vec())
+        .bind(now);
+        q.fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(login_session_row)
+            .transpose()
+    }
+
+    async fn insert_console_grant(
+        &mut self,
+        secret: [u8; 32],
+        grant: &ConsoleGrant,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_grant (secret_hash, scope, session_hash, user_id, account_id, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(secret.to_vec())
+        .bind(&grant.scope)
+        .bind(grant.session_hash.to_vec())
+        .bind(grant.user_id.to_string())
+        .bind(grant.account_id.map(|id|id.to_string()))
+        .bind(grant.expires_at);
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_grant(
+        &mut self,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<ConsoleGrant>, StoreError> {
+        let q = sqlx::query(
+            "SELECT scope, session_hash, user_id, account_id, expires_at
+             FROM console_grant
+             WHERE secret_hash = $1
+             AND expires_at > $2 FOR SHARE",
+        )
+        .bind(secret.to_vec())
+        .bind(now);
+        q.fetch_optional(&mut *self.tx)
+            .await?
+            .map(|r| {
+                Ok(ConsoleGrant {
+                    scope: r.try_get("scope")?,
+                    session_hash: hash32(r.try_get("session_hash")?)?,
+                    user_id: id(&r.try_get::<String, _>("user_id")?)?,
+                    account_id: r
+                        .try_get::<Option<String>, _>("account_id")?
+                        .as_deref()
+                        .map(id)
+                        .transpose()?,
+                    expires_at: r.try_get("expires_at")?,
+                })
+            })
+            .transpose()
     }
 
     async fn insert_auth_request(&mut self, a: &AuthRequest) -> Result<(), StoreError> {

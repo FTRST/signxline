@@ -327,6 +327,47 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     // Every expiry check in this section reads "valid while `expires_at >
     // now`": at `expires_at` itself a row has expired.
 
+    async fn insert_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        expiry: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    async fn rebind_console_pending(
+        &mut self,
+        request: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+    ) -> Result<bool, StoreError>;
+    async fn take_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    /// Hold the login and its user's status and factor settings until commit.
+    async fn hold_console_login(
+        &mut self,
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError>;
+    async fn insert_console_grant(
+        &mut self,
+        secret: [u8; 32],
+        grant: &ConsoleGrant,
+    ) -> Result<(), StoreError>;
+    async fn console_grant(
+        &mut self,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<ConsoleGrant>, StoreError>;
+
     /// Stores a validated authorization request, bound to the session whose
     /// ID hashes to `request.session_hash`. Fails with `Conflict` if its
     /// `id_hash` is taken.
@@ -1010,4 +1051,12 @@ pub async fn store_from_url(url: &str) -> Result<Arc<dyn Store>, StoreError> {
         Some("postgres" | "postgresql") => Ok(Arc::new(postgres::PgStore::open(url).await?)),
         _ => Err(StoreError::Db("unsupported store url scheme".into())),
     }
+}
+
+pub struct ConsoleGrant {
+    pub scope: String,
+    pub session_hash: [u8; 32],
+    pub user_id: UserId,
+    pub account_id: Option<AccountId>,
+    pub expires_at: OffsetDateTime,
 }

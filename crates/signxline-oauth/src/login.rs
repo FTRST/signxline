@@ -32,9 +32,7 @@ use std::sync::Arc;
 use axum::extract::{ConnectInfo, Form, FromRequest, Request, State};
 use axum::response::Response;
 use signxline_core::Secret;
-use signxline_store::{
-    AuthRequest, IntegrationKey, LoginSession, Store, StoreError, User, UserStatus,
-};
+use signxline_store::{LoginSession, Store, StoreError, User, UserStatus};
 use time::OffsetDateTime;
 
 use crate::authorize::{Param, continue_request, param};
@@ -95,7 +93,7 @@ pub(crate) async fn login(
     };
     let id_hash = random::hash(request_id);
     let pre_hash = random::hash(pre.expose());
-    let (request, key) = read_request(&*state.store, id_hash, pre_hash, now)
+    let (key_name, redirect_uri) = read_request(&*state.store, id_hash, pre_hash, now)
         .await
         .map_err(|e| server_error("store", &e))?
         .ok_or_else(|| refused(PageError::Expired, "no pending request"))?;
@@ -140,12 +138,12 @@ pub(crate) async fn login(
         // The email may be shown again, escaped; the password never.
         let shown = email.filter(|e| e.len() <= MAX_EMAIL_LEN).unwrap_or("");
         return Ok(LoginPage {
-            key_name: &key.name,
+            key_name: &key_name,
             request_id,
             csrf: csrf.expose(),
             email: shown,
             failed: true,
-            redirect_uri: &request.redirect_uri,
+            redirect_uri: &redirect_uri,
         }
         .render());
     };
@@ -264,13 +262,17 @@ async fn read_request(
     id_hash: [u8; 32],
     session: [u8; 32],
     now: OffsetDateTime,
-) -> Result<Option<(AuthRequest, IntegrationKey)>, StoreError> {
+) -> Result<Option<(String, String)>, StoreError> {
     let mut tx = store.begin().await?;
+    if tx.console_pending(id_hash, session, now).await? {
+        tx.rollback().await?;
+        return Ok(Some(("signxline".into(), crate::console::HOME.into())));
+    }
     let found = match tx.get_auth_request(id_hash, session, now).await? {
         Some(request) => tx
             .get_integration_key(request.integration_key_id)
             .await?
-            .map(|key| (request, key)),
+            .map(|key| (key.name, request.redirect_uri)),
         None => None,
     };
     tx.rollback().await?;
@@ -291,9 +293,14 @@ async fn start_session(
 ) -> Result<Option<bool>, StoreError> {
     let mut tx = store.begin().await?;
     tx.insert_login_session(session).await?;
-    if !tx
-        .rebind_auth_request(id_hash, pre, session.session_hash)
-        .await?
+    if !rebind(
+        &mut *tx,
+        id_hash,
+        pre,
+        session.session_hash,
+        session.created_at,
+    )
+    .await?
     {
         tx.rollback().await?;
         return Ok(None);
@@ -304,4 +311,18 @@ async fn start_session(
     let has_totp = tx.get_totp(session.user_id).await?.is_some();
     tx.commit().await?;
     Ok(Some(has_totp))
+}
+
+pub(crate) async fn rebind(
+    tx: &mut dyn signxline_store::Tx,
+    id: [u8; 32],
+    old: [u8; 32],
+    new: [u8; 32],
+    now: OffsetDateTime,
+) -> Result<bool, StoreError> {
+    if tx.console_pending(id, old, now).await? {
+        tx.rebind_console_pending(id, old, new).await
+    } else {
+        tx.rebind_auth_request(id, old, new).await
+    }
 }

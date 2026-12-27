@@ -21,6 +21,8 @@ mod bulk;
 pub mod complete;
 pub mod config;
 pub mod connect;
+mod console;
+pub use console::console_router;
 #[rustfmt::skip] // generated
 pub mod contract_names;
 pub mod custom_fields;
