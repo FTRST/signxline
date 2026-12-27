@@ -42,10 +42,10 @@ pub async fn get_account(
     caller: Caller,
     query: Result<Query<AccountQuery>, QueryRejection>,
 ) -> Result<Json<AccountInformation>, ApiError> {
-    let with_settings = query.ok().is_some_and(|Query(q)| {
-        q.include_account_settings
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-    });
+    let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
+    let with_settings = query
+        .include_account_settings
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
     let account_settings = if with_settings {
         Some(crate::account_settings::read(&state, &caller).await?)
     } else {

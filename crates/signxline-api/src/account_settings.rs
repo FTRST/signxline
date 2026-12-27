@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Request, State};
 use serde_json::{Map, Value, json};
 use signxline_core::access_code::CodeFormat;
@@ -325,7 +326,6 @@ const ROWS: &[Property] = &[
     ),
     on("tabAccountSettings.tabDataLabelEnabled"),
     on("tabAccountSettings.tabLockingEnabled"),
-    on("tabAccountSettings.tabTextFormattingEnabled"),
     on("tabAccountSettings.dataFieldSizeEnabled"),
     off("tabAccountSettings.allowTabOrder"),
     off("tabAccountSettings.approveDeclineTabsEnabled"),
@@ -749,7 +749,7 @@ pub async fn put_settings(
 ) -> Result<(), ApiError> {
     admin_only(&caller)?;
     let ip = client_ip(&req);
-    let AccountSettings(body) = parse_json(&optional_json_body(req).await?)?;
+    let AccountSettings(body) = parse_json(&body_of(req).await?)?;
     write(&state, &caller, ip, &body).await?;
     Ok(())
 }
@@ -763,10 +763,21 @@ pub async fn put_tab_settings(
 ) -> Result<Json<Value>, ApiError> {
     admin_only(&caller)?;
     let ip = client_ip(&req);
-    let TabSettings(tabs) = parse_json(&optional_json_body(req).await?)?;
+    let TabSettings(tabs) = parse_json(&body_of(req).await?)?;
     let body = Map::from_iter([(TABS.to_owned(), Value::Object(tabs))]);
     let mut settings = write(&state, &caller, ip, &body).await?;
     Ok(Json(settings.remove(TABS).unwrap_or_default()))
+}
+
+/// A body that is empty changes nothing, with or without a `Content-Type`
+/// (spec §8).
+async fn body_of(req: Request) -> Result<Bytes, ApiError> {
+    let body = optional_json_body(req).await?;
+    Ok(if body.is_empty() {
+        Bytes::from_static(b"{}")
+    } else {
+        body
+    })
 }
 
 fn admin_only(caller: &Caller) -> Result<(), ApiError> {

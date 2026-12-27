@@ -2,6 +2,10 @@
 -- What an admin sets for an account (Plan 3.5 spec §9). `account.settings`, there
 -- since 0001, holds the settings.
 
+-- Counts up only, so that no ID is used again. It starts above the numbers that
+-- clients choose on an envelope.
+ALTER TABLE account ADD COLUMN next_custom_field_id INTEGER NOT NULL DEFAULT 1000000000;
+
 -- The fields that each new envelope of the account gets, with the columns of
 -- `custom_field`.
 CREATE TABLE account_custom_field (
@@ -16,9 +20,6 @@ CREATE TABLE account_custom_field (
     PRIMARY KEY (account_id, field_id),
     UNIQUE (account_id, name)
 );
--- Counts up only, so that no ID is used again. It starts above the numbers that
--- clients choose on an envelope.
-ALTER TABLE account ADD COLUMN next_custom_field_id INTEGER NOT NULL DEFAULT 1000000000;
 
 -- Who changed what. Without a user it was the operator.
 CREATE TABLE account_change (

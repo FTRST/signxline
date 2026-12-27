@@ -363,9 +363,9 @@ data and the same code. The classes of §3.1 count here too.
 | Class | Properties |
 |---|---|
 | Enforced, default `true` | `textTabsEnabled` (`textTabs`), `checkboxTabsEnabled` (`checkboxTabs`), `radioTabsEnabled` (`radioGroupTabs`), `listTabsEnabled` (`listTabs`), `noteTabsEnabled` (`noteTabs`), `numericalTabsEnabled` (`numericalTabs`) |
-| Fixed `true` | `tabDataLabelEnabled`, `tabLockingEnabled`, `tabTextFormattingEnabled`, `dataFieldSizeEnabled` |
+| Fixed `true` | `tabDataLabelEnabled`, `tabLockingEnabled`, `dataFieldSizeEnabled` |
 | Fixed `false`: we refuse these fields (`tabs/mod.rs` in `signxline-core`, D-0145), or don't have the feature. `tabOrder` is stored, but the signing page doesn't follow it. | `allowTabOrder`, `approveDeclineTabsEnabled`, `calculatedFieldsEnabled`, `dataFieldRegexEnabled`, `drawTabsEnabled`, `prefillTabsEnabled`, `savingCustomTabsEnabled`, `sharedCustomTabsEnabled` |
-| Not offered: reserved or without a description | `firstLastEmailTabsEnabled`, `senderToChangeTabAssignmentsEnabled`, `tabLocationEnabled`, `tabScaleEnabled`, `uriTabsEnabled`, `enableTabAgreementDetails` |
+| Not offered: reserved, without a description, or see below | `tabTextFormattingEnabled`, `firstLastEmailTabsEnabled`, `senderToChangeTabAssignmentsEnabled`, `tabLocationEnabled`, `tabScaleEnabled`, `uriTabsEnabled`, `enableTabAgreementDetails` |
 
 A switch covers exactly the list in brackets. Number, email and date fields have types
 of their own and no switch. Signatures, initials, names and the signing date can't be
@@ -381,8 +381,7 @@ turned off.
   out would change what the signer is asked.
 - **Existing fields** can be changed, moved, deleted, sent and filled. The switch is
   about adding.
-- `tabTextFormattingEnabled` is `true` for font, size and bold. Colour, italic and
-  underline are ignored, as the matrix says already.
+- `tabTextFormattingEnabled` isn't offered: colour, italic and underline are ignored.
 - The metadata names are the spec file's own: `checkBoxTabsMetadata`,
   `calculatedFieldsMetadata`, `textTabsMetadata` and so on, without `Enabled`.
 
@@ -451,6 +450,8 @@ code reads it. We use it:
 
 It holds only what an admin has set. What is missing has its default, so `{}` is
 today's behaviour and no account needs a change. `date_format` stays in its own column.
+A seed file with a `date_format` puts the operator's value back over an admin's on each
+run; this is intended, and the changelog says it.
 
 `Tx::upsert_account` writes the whole column on a conflict, and a seed that renames an
 account uses it. Take `settings` out of that update and add `Tx::lock_account_settings`

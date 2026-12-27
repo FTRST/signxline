@@ -3,6 +3,7 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    locked_fields_keep_their_value,
     date_format_changes_page_and_pdf,
     adoption_order,
     expired_image,
@@ -1439,4 +1440,22 @@ async fn date_format_changes_page_and_pdf() {
     let mut tx = s.env.store.begin().await.unwrap();
     let rows = tx.laid_values(id).await.unwrap();
     assert_eq!(rows[0].laid.lines[0].text(), expected);
+}
+
+/// `tabLockingEnabled` says that the signer can't change a locked field.
+async fn locked_fields_keep_their_value() {
+    let mut tabs = text();
+    tabs["textTabs"][0]["locked"] = json!("true");
+    let (s, id, b, c) = setup(tabs).await;
+    let field = c["fields"][0]["id"].as_str().unwrap();
+    assert_eq!(c["fields"][0]["locked"], true);
+    let r = save(&s, &b, field, 1, "new").await;
+    assert_eq!(r.status, 422);
+    assert_eq!(r.body, json!({"error":"invalid_value","fields":[field]}));
+    let body = json!({"revision": c["revision"], "values": {(field): "new"}});
+    let done = call(&s, &b, "/finish", Some(body)).await;
+    assert_eq!(done.body["step"], "done");
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), "old");
 }

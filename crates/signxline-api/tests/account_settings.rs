@@ -122,7 +122,6 @@ fn defaults() -> Value {
             "numericalTabsEnabled": "true",
             "tabDataLabelEnabled": "true",
             "tabLockingEnabled": "true",
-            "tabTextFormattingEnabled": "true",
             "dataFieldSizeEnabled": "true",
             "allowTabOrder": "false",
             "approveDeclineTabsEnabled": "false",
@@ -503,6 +502,21 @@ async fn an_echo_changes_nothing() {
     let path = account_path(e.a.id, "/settings");
     let (status, _, body) = e.call(PUT, Method::PUT, &path, Some(&token), None).await;
     assert_eq!((status, body), (StatusCode::OK, Value::Null), "no body");
+    // Nor with a Content-Type, as some clients send it.
+    let empty = async |op, path: &str| {
+        let path = account_path(e.a.id, path);
+        let body = Some(("application/json".to_owned(), Vec::new()));
+        let (status, _, body) = e
+            .call_bytes(op, Method::PUT, &path, Some(&token), body)
+            .await;
+        (status, body)
+    };
+    assert_eq!(empty(PUT, "/settings").await, (StatusCode::OK, Value::Null));
+    let tabs = settings["tabAccountSettings"].clone();
+    assert_eq!(
+        empty(PUT_TABS, "/settings/tabs").await,
+        (StatusCode::OK, tabs)
+    );
 
     let path = account_path(e.a.id, "/settings/tabs");
     let tabs = &settings["tabAccountSettings"];
@@ -715,6 +729,12 @@ async fn account_with_settings() {
             let shown = account.get("accountSettings");
             assert_eq!(shown, with.then_some(&settings), "{query}");
         }
+        // Which of the two counts?
+        let twice = "?include_account_settings=true&include_account_settings=false";
+        let path = account_path(e.a.id, twice);
+        let op = "Accounts_GetAccount";
+        let (status, _, body) = e.call(op, Method::GET, &path, Some(&token), None).await;
+        assert_code(&(status, body), "INVALID_REQUEST_PARAMETER");
     }
 }
 
