@@ -3755,6 +3755,53 @@ pub(crate) fn audit_rows(
     Ok(rows)
 }
 
+pub(crate) async fn save_text(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    fresh: &Fresh,
+    change: Change<()>,
+) -> Result<(), ApiError> {
+    let account = target.account().id;
+    let viewer = target.viewer();
+    if tx
+        .bulk_frozen(account, target.envelope_id)
+        .await
+        .map_err(store_error)?
+    {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    }
+    if change.events.is_empty() {
+        return Ok(());
+    }
+    let row = change.envelope(&fresh.envelope, target.now);
+    if !tx
+        .update_versioned(
+            account,
+            &viewer,
+            &row,
+            fresh.envelope.version,
+            None,
+            Some(target.now),
+        )
+        .await
+        .map_err(store_error)?
+    {
+        return Err(ApiError::Busy);
+    }
+    append_audit(tx, target, change.events).await?;
+    enqueue_if_unprepared(tx, target.state, viewer, &row, &fresh.prep, true).await?;
+    commit_route(
+        tx,
+        target,
+        Some(fresh),
+        &row,
+        &change.state,
+        false,
+        &net_events(&fresh.state(), &change.state),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use signxline_core::RecipientIdGuid;

@@ -1,5 +1,6 @@
 import { createApp, nextTick } from "vue";
 import { afterEach, expect, it, vi } from "vitest";
+import { receipt, save } from "./api";
 import App from "./App.vue";
 
 const root = document.createElement("div");
@@ -38,7 +39,7 @@ it("session without memberships offers only logout", async () => {
   await vi.advanceTimersByTimeAsync(0);
   expect(fetch.mock.calls[1]).toEqual(["/console/api/logout", expect.objectContaining({
     referrerPolicy: "same-origin", method: "POST", body: "{}", headers: {
-      "Content-Type": "application/json", "X-Console-Scope": "tab", "X-Console-CSRF": "secret",
+      "X-Request-ID": expect.any(String), "Content-Type": "application/json", "X-Console-Scope": "tab", "X-Console-CSRF": "secret",
     },
   })]);
   expect(root.querySelector("button")).toBeNull();
@@ -111,4 +112,20 @@ it("session hides visible rows while logout is pending and only retries on reque
   await vi.advanceTimersByTimeAsync(0);
   expect(fetch.mock.calls[3]).toEqual(fetch.mock.calls[2]);
   expect(root.textContent).toContain("Signed out.");
+});
+
+it("binds a save and receipt lookup to the current account and request", async () => {
+  const fetch = await mount("42");
+  const ref = { kind: "envelope", id: "1", revision: "2" };
+  fetch.mockResolvedValueOnce(reply({ ref })).mockResolvedValueOnce(reply(ref));
+  const input = { id: "1", requestId: "key", revision: "1",
+    batch: { edits: [{ op: "setSubject" as const, value: "Lease" }] } };
+  expect((await save(input)).ref).toEqual(ref);
+  expect(fetch.mock.calls[2]).toEqual(["/console/api/envelopes/1", expect.objectContaining({
+    method: "PATCH", referrerPolicy: "same-origin", body: JSON.stringify(input.batch),
+    headers: { "X-Console-Account": "42", "X-Console-Scope": "tab", "X-Console-CSRF": "secret",
+      "If-Match": '"1"', "X-Request-ID": "key", "Content-Type": "application/json" },
+  })]);
+  expect(await receipt(input)).toEqual(ref);
+  expect(fetch.mock.calls[3][0]).toBe("/console/api/receipts/key");
 });

@@ -22,7 +22,9 @@ pub(super) struct FileKey {
 
 #[derive(Serialize)]
 pub(super) struct Snapshot {
-    revision: String,
+    #[serde(serialize_with = "serialize_version")]
+    pub(super) version: u64,
+    pub(super) revision: String,
     locks: Vec<revision::Lock>,
     id: EnvelopeId,
     owner: UserId,
@@ -49,6 +51,7 @@ struct FileInfo {
 }
 #[derive(Serialize)]
 pub(super) struct History {
+    version: String,
     events: Vec<EventInfo>,
 }
 #[derive(Serialize)]
@@ -86,11 +89,17 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let id = input.id;
     let writer = open(ctx, Operation::Snapshot(input), id).await?;
     let target = Target::new(ctx.state, &writer, id, None);
-    let fresh = Fresh::read(ctx.tx, &target).await?;
+    let mut fresh = Fresh::read(ctx.tx, &target).await?;
     let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
     let completion = crate::complete::progress(ctx.tx, &fresh).await?;
+    if !signed {
+        files::console_copies(ctx.tx, &target, &mut fresh).await?;
+    }
     let mut files = Vec::new();
     for d in &fresh.documents {
+        if !signed && files::html(d) {
+            continue;
+        }
         files.push(FileInfo {
             id: d.document_id.to_string(),
             name: files::safe(
@@ -128,13 +137,34 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     if !files.is_empty() {
         rights.push("download");
     }
+    use signxline_core::{
+        envelope::{EnvelopeStatus, RecipientStatus as R},
+        workflow::{RoutePhase, next_order},
+    };
+    let editable = fresh.check_documents_open().is_ok() && !crate::workflow::armed(&fresh);
+    let state = fresh.state();
+    let next = next_order(&state);
     let mut turns: Vec<_> = fresh
         .recipients
         .into_iter()
         .map(|r| Turn {
             order: r.routing_order,
             name: r.name,
-            state: r.status.as_str(),
+            state: match r.status {
+                _ if state.route_plan.skipped.contains(&r.recipient_id) => "skipped",
+                R::Completed => "done",
+                R::Declined => "declined",
+                _ if !r.kind.can_act() && r.status != R::Created => "done",
+                _ if state.route_plan.phase != RoutePhase::Routing
+                    && (state.status.is_open() || state.status == EnvelopeStatus::Created) =>
+                {
+                    "held"
+                }
+                _ if state.status == EnvelopeStatus::Created => "pending",
+                _ if !state.status.is_open() => "stopped",
+                _ if r.kind.can_act() && next == Some(r.routing_order) => "active",
+                _ => "waiting",
+            },
         })
         .collect();
     turns.sort_by_key(|t| t.order);
@@ -153,7 +183,11 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
             reason: "bulk",
         });
     }
+    if editable && locks.is_empty() {
+        rights.push("save");
+    }
     Ok(Snapshot {
+        version: row.version,
         revision,
         locks,
         id,
@@ -188,7 +222,15 @@ pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History,
             },
         });
     }
-    Ok(History { events })
+    let version = ctx
+        .tx
+        .get_envelope(writer.account.id, input.id, &writer.viewer)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?
+        .version
+        .to_string();
+    Ok(History { version, events })
 }
 
 pub(super) async fn download(
@@ -207,4 +249,7 @@ pub(super) async fn download(
     ctx.access.version = Some(fresh.envelope.version);
     ctx.access.affected_ids.push(file);
     Ok((writer, fresh))
+}
+fn serialize_version<S: serde::Serializer>(version: &u64, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(version)
 }

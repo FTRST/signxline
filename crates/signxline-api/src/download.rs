@@ -511,10 +511,39 @@ impl TryFrom<String> for ConsoleFile {
     }
 }
 
-pub(crate) async fn slot(account: AccountId) -> Result<Permit<'static>, ApiError> {
+#[doc(hidden)]
+pub async fn slot(account: AccountId) -> Result<Permit<'static>, ApiError> {
     DOWNLOADS.acquire(account).await
 }
 
+pub(crate) fn html(d: &signxline_store::DocumentRow) -> bool {
+    matches!(d.file_extension.as_str(), "htm" | "html" | "xhtml")
+}
+pub(crate) async fn console_copies(
+    tx: &mut dyn Tx,
+    t: &Target<'_>,
+    fresh: &mut Fresh,
+) -> Result<(), ApiError> {
+    if !fresh.documents.iter().any(html) {
+        return Ok(());
+    }
+    let preps = tx
+        .document_preps(t.account().id, &t.viewer(), t.envelope_id)
+        .await
+        .map_err(store_error)?;
+    for d in &mut fresh.documents {
+        if html(d)
+            && let Some(blob) = preps
+                .iter()
+                .find(|p| p.document_id == d.document_id)
+                .and_then(|p| p.working_blob_id)
+        {
+            d.blob_id = blob;
+            d.file_extension = "pdf".into();
+        }
+    }
+    Ok(())
+}
 pub(crate) async fn console_file(
     mut tx: Box<dyn Tx + '_>,
     previous: &mut Option<signxline_core::BlobId>,
@@ -522,7 +551,20 @@ pub(crate) async fn console_file(
     fresh: Fresh,
     file: ConsoleFile,
 ) -> Result<Option<Response>, ApiError> {
+    let mut fresh = fresh;
     let files = evidence(&mut *tx, &fresh).await?;
+    if files.is_empty() {
+        console_copies(&mut *tx, t, &mut fresh).await?;
+        if fresh.documents.iter().any(|d| {
+            html(d)
+                && match file {
+                    ConsoleFile::Document(n) => n == d.document_id,
+                    _ => true,
+                }
+        }) {
+            return Err(ApiError::ResourceNotFound);
+        }
+    }
     let asked = match file {
         ConsoleFile::Combined => Asked::Combined(false),
         ConsoleFile::Certificate if !files.is_empty() => Asked::Certificate,

@@ -375,6 +375,17 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         secret: [u8; 32],
         grant: &ConsoleGrant,
     ) -> Result<(), StoreError>;
+    async fn console_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<Option<crate::ConsoleReceipt>, StoreError>;
+    async fn save_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        row: &crate::ConsoleReceipt,
+        expires: OffsetDateTime,
+    ) -> Result<(), StoreError>;
     async fn append_console_access(&mut self, event: &ConsoleAccess) -> Result<(), StoreError>;
     /// Read without locking the child so logout can cascade from the login.
     async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError>;
@@ -1114,6 +1125,18 @@ pub struct ConsoleGrant {
     pub expires_at: OffsetDateTime,
 }
 
+pub struct ReceiptKey {
+    pub actor: UserId,
+    pub account: AccountId,
+    pub scope: String,
+    pub request: String,
+}
+pub struct ConsoleReceipt {
+    pub digest: Vec<u8>,
+    pub kind: String,
+    pub id: String,
+    pub revision: Option<String>,
+}
 pub struct ConsoleAccess {
     pub owner: Option<UserId>,
     pub client: Option<IntegrationKeyId>,

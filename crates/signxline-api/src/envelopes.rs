@@ -2169,6 +2169,26 @@ async fn unreadable(
     }
 }
 
+pub(crate) fn draft_text(
+    fresh: &Fresh,
+    email_subject: Option<String>,
+    email_blurb: Option<String>,
+    now: OffsetDateTime,
+) -> Result<Change<()>, ApiError> {
+    fresh.check_open()?;
+    Update {
+        workflow: None,
+        notice: None,
+        action: None,
+        expects_draft: true,
+        email_subject,
+        email_blurb,
+        envelope_id_stamping: None,
+    }
+    .change(fresh, now)
+    .map(|c| c.with(()))
+}
+
 #[cfg(test)]
 mod tests {
     use signxline_core::envelope::TransitionError;

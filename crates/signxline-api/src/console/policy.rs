@@ -5,6 +5,8 @@ use time::OffsetDateTime;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Save(super::read::Id),
+    Receipt,
     Snapshot(super::read::Id),
     History(super::read::Id),
     Download(super::read::FileKey),
@@ -18,8 +20,9 @@ pub(super) enum Operation {
 impl Operation {
     pub fn writes(self) -> bool {
         match self {
-            Self::Logout | Self::Switch(_) => true,
-            Self::Snapshot(_)
+            Self::Save(_) | Self::Logout | Self::Switch(_) => true,
+            Self::Receipt
+            | Self::Snapshot(_)
             | Self::History(_)
             | Self::Download(_)
             | Self::Session
@@ -34,6 +37,8 @@ impl Operation {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Save(_) => "save",
+            Self::Receipt => "receipt",
             Self::Snapshot(_) => "snapshot",
             Self::History(_) => "history",
             Self::Download(_) => "download",
@@ -71,7 +76,7 @@ pub(super) async fn authenticate(
     Ok((secret, grant))
 }
 
-fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+pub(super) fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
     let mut values = headers.get_all(key).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
@@ -118,7 +123,10 @@ pub(super) async fn authorize_console(
     if input.envelope_id.is_some()
         != matches!(
             input.operation,
-            Operation::Snapshot(_) | Operation::History(_) | Operation::Download(_)
+            Operation::Save(_)
+                | Operation::Snapshot(_)
+                | Operation::History(_)
+                | Operation::Download(_)
         )
     {
         return Err(ApiError::UserLacksPermissions);

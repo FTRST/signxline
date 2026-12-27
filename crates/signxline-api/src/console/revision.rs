@@ -37,7 +37,7 @@ pub(super) async fn check_revision(
     compare(input.revision.as_deref(), &current(ctx, &writer, id).await?)
 }
 
-fn compare(expected: Option<&str>, revision: &str) -> Result<(), ApiError> {
+pub(super) fn compare(expected: Option<&str>, revision: &str) -> Result<(), ApiError> {
     if expected.ok_or(ApiError::RevisionRequired)? != format!("\"{revision}\"") {
         return Err(ApiError::RevisionChanged);
     }

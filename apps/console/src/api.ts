@@ -37,11 +37,13 @@ export interface Listing {
 }
 
 let current: Session | undefined;
+let logoutId: string | undefined;
 let requests = new AbortController();
 const options = { cache: "no-store", mode: "same-origin", redirect: "error" } as const;
 
 export function clearSession() {
   current = undefined;
+  logoutId = undefined;
   cancelReads();
 }
 
@@ -56,13 +58,17 @@ async function read<T>(name: "session" | "folders" | "envelopes", headers?: Head
   const response = await fetch(`/console/api/${name}${query}`, {
     ...options, headers, signal: requests.signal,
   });
+  await check(response);
+  return response.json();
+}
+
+async function check(response: Response) {
   if (!response.ok && response.status === 401) throw new LostSession("401");
   if (!response.ok && response.status === 403) {
     const details = await response.json();
     if (details.errorCode === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
   }
   if (!response.ok) throw new Error(String(response.status));
-  return response.json();
 }
 
 export function accept(identity: Session) { current = identity; }
@@ -102,7 +108,7 @@ async function post(name: "logout" | "account", body: object) {
   if (!current) throw new Error("Missing session");
   const response = await fetch(`/console/api/${name}`, {
     ...options, referrerPolicy: "same-origin", method: "POST", body: JSON.stringify(body),
-    headers: { ...binding(current), "Content-Type": "application/json", "X-Console-CSRF": current.csrf },
+    headers: { ...binding(current), "X-Request-ID": name === "logout" ? logoutId ??= crypto.randomUUID() : crypto.randomUUID(), "Content-Type": "application/json", "X-Console-CSRF": current.csrf },
   });
   if (!response.ok) throw new Error(String(response.status));
   return response;
@@ -130,12 +136,12 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
-  revision: string; locks: Lock[];
+  version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
 }
 export interface EventInfo { at: string; kind: string; actor: string }
-export interface History { events: EventInfo[] }
+export interface History { version: string; events: EventInfo[] }
 
 function envelope({ id }: Id) {
   return "/" + encodeURIComponent(id);
@@ -154,8 +160,35 @@ export async function download(input: FileKey): Promise<Blob> {
   const response = await fetch("/console/api/envelopes" + envelope(input) + "/files/" + encodeURIComponent(input.file), {
     ...options, headers: listHeaders(), signal,
   });
-  if (!response.ok) throw new Error(String(response.status));
+  await check(response);
   const bytes = await response.blob();
   signal.throwIfAborted();
   return bytes;
+}
+
+export interface Edit { op: "setSubject" | "setMessage"; value: string }
+export interface Batch { edits: Edit[] }
+export interface RequestKey { requestId: string }
+export interface Receipt extends Id { kind: string; revision?: string }
+export interface Saved { ref: Receipt; snapshot: Snapshot }
+export interface SaveRequest extends Id, RequestKey { revision: string; batch: Batch }
+
+export async function save(input: SaveRequest): Promise<Saved> {
+  if (!current?.account) throw new Error("Missing account");
+  const response = await fetch("/console/api/envelopes" + envelope(input), {
+    ...options, referrerPolicy: "same-origin", method: "PATCH", body: JSON.stringify(input.batch),
+    headers: { ...binding(current), "Content-Type": "application/json",
+      "X-Console-CSRF": current.csrf, "X-Request-ID": input.requestId,
+      "If-Match": '"' + input.revision + '"' },
+  });
+  await check(response);
+  return response.json();
+}
+
+export async function receipt(input: RequestKey): Promise<Receipt> {
+  const response = await fetch("/console/api/receipts/" + encodeURIComponent(input.requestId), {
+    ...options, headers: listHeaders(), signal: requests.signal,
+  });
+  await check(response);
+  return response.json();
 }

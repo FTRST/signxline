@@ -400,6 +400,7 @@ fn listed(e: &ApiError) {
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
         | ApiError::RevisionRequired
+        | ApiError::ReceiptConflict
         | ApiError::RevisionChanged
         | ApiError::Busy
         | ApiError::Unprintable(_)
@@ -684,6 +685,7 @@ async fn error_codes_listed() {
     // Console preconditions are private to the browser API.
     for (error, status) in [
         (ApiError::RevisionRequired, 428),
+        (ApiError::ReceiptConflict, 409),
         (ApiError::RevisionChanged, 412),
     ] {
         listed(&error);

@@ -1,7 +1,9 @@
 //! Same-origin operations with browser credentials.
 mod assets;
+mod edit;
 mod policy;
 mod read;
+mod receipt;
 mod revision;
 mod session;
 use policy::{Operation, Resource};
@@ -44,7 +46,15 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         )
         .route(
             "/console/api/envelopes/{id}",
-            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))),
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))).patch(
+                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Save(key), bytes)
+                },
+            ),
+        )
+        .route(
+            "/console/api/receipts/{requestId}",
+            get(|s, h, u| run(s, h, u, Operation::Receipt)),
         )
         .route(
             "/console/api/envelopes/{id}/history",
@@ -104,30 +114,32 @@ struct Context<'a> {
 struct Empty {}
 
 async fn run(
-    State(state): State<Arc<ApiState>>,
+    state: State<Arc<ApiState>>,
     headers: HeaderMap,
     uri: Uri,
     op: Operation,
 ) -> Result<Response, ApiError> {
+    dispatch(state, headers, uri, op, Default::default()).await
+}
+async fn dispatch(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    op: Operation,
+    bytes: axum::body::Bytes,
+) -> Result<Response, ApiError> {
     if op != Operation::List && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
     }
-    let _slot = if matches!(op, Operation::Download(_)) {
-        let account = headers
-            .get("x-console-account")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.parse().ok())
-            .ok_or(ApiError::UserLacksPermissions)?;
-        Some(crate::download::slot(account).await?)
-    } else {
-        None
-    };
+    let mut slot = None;
     let mut prepared = None;
     let mut previous = None;
     let mut refreshed = false;
     let mut retry_list = op == Operation::List;
     loop {
+        let mut record = op.records_success();
         let mut pending = None;
+        let mut reserve = None;
         let mut tx = state.store.begin().await.map_err(store_error)?;
         if op == Operation::List {
             tx.consistent_list().await.map_err(store_error)?;
@@ -165,6 +177,12 @@ async fn run(
                 access: &mut event,
             };
             let response = match op {
+                Operation::Save(key) => {
+                    let saved = edit::apply_batch(&mut ctx, key, &bytes).await?;
+                    record = !saved.replayed;
+                    Json(saved).into_response()
+                }
+                Operation::Receipt => Json(receipt::receipt(&mut ctx).await?).into_response(),
                 Operation::Snapshot(key) => {
                     Json(read::snapshot(&mut ctx, key).await?).into_response()
                 }
@@ -172,6 +190,11 @@ async fn run(
                     Json(read::history(&mut ctx, key).await?).into_response()
                 }
                 Operation::Download(key) => {
+                    if slot.is_none() {
+                        let writer = read::open(&mut ctx, op, key.id).await?;
+                        reserve = Some(writer.account.id);
+                        return Ok(None);
+                    }
                     let (writer, fresh) = read::download(&mut ctx, key).await?;
                     let response = match prepared.take() {
                         Some((version, response)) if fresh.envelope.version == version => response,
@@ -212,7 +235,7 @@ async fn run(
                     response
                 }
             };
-            if op.records_success() {
+            if record {
                 ctx.access.at = state.oauth.clock.now();
                 ctx.access.outcome = "success";
                 ctx.tx
@@ -228,6 +251,11 @@ async fn run(
         .await;
         let result = match result {
             Ok(None) => {
+                if let Some(account) = reserve {
+                    tx.rollback().await.map_err(store_error)?;
+                    slot = Some(crate::download::slot(account).await?);
+                    continue;
+                }
                 let (writer, fresh, key) = pending.ok_or(ApiError::Internal)?;
                 let version = fresh.envelope.version;
                 let target = crate::write::Target::new(&state, &writer, key.id, None);
@@ -247,12 +275,14 @@ async fn run(
             Err(error) => Err(error),
         };
         match result {
-            Ok(_) if op.records_success() => {
+            Ok(_) if record => {
                 tx.commit().await.map_err(store_error)?;
             }
-            Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions)
-                if event.actor.is_some() =>
-            {
+            Err(
+                ApiError::EnvelopeDoesNotExist
+                | ApiError::UserAuthenticationFailed
+                | ApiError::UserLacksPermissions,
+            ) if event.actor.is_some() => {
                 tx.rollback().await.map_err(store_error)?;
                 event.at = state.oauth.clock.now();
                 event.outcome = "denied";

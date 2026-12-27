@@ -160,6 +160,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_revision",
         sql: include_str!("../../migrations/sqlite/0021_console_revision.sql"),
     },
+    Migration {
+        version: 22,
+        name: "console_receipt",
+        sql: include_str!("../../migrations/sqlite/0022_console_receipt.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -1997,6 +2002,47 @@ impl Tx for SqliteTx {
             .transpose()
     }
 
+    async fn console_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<Option<crate::ConsoleReceipt>, StoreError> {
+        let row = sqlx::query(
+            "SELECT digest,result_kind,result_id,revision FROM console_receipt
+             WHERE actor_id=? AND account_id=? AND scope=? AND request_id=? AND expires_at>?",
+        )
+        .bind(key.actor.to_string())
+        .bind(key.account.to_string())
+        .bind(&key.scope)
+        .bind(&key.request)
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|r| {
+            Ok(crate::ConsoleReceipt {
+                digest: r.try_get(0)?,
+                kind: r.try_get(1)?,
+                id: r.try_get(2)?,
+                revision: r.try_get(3)?,
+            })
+        })
+        .transpose()
+    }
+    async fn save_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        row: &crate::ConsoleReceipt,
+        expires: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO console_receipt(actor_id,account_id,scope,request_id,digest,result_kind,result_id,revision,expires_at)
+             VALUES (?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(actor_id,account_id,scope,request_id) DO UPDATE SET
+                digest=excluded.digest, result_kind=excluded.result_kind,
+                result_id=excluded.result_id, revision=excluded.revision,
+                expires_at=excluded.expires_at")
+        .bind(key.actor.to_string()).bind(key.account.to_string()).bind(&key.scope).bind(&key.request).bind(&row.digest).bind(&row.kind).bind(&row.id).bind(&row.revision).bind(millis(expires)).execute(&mut *self.tx).await?;
+        Ok(())
+    }
     async fn append_console_access(
         &mut self,
         event: &crate::ConsoleAccess,
@@ -2374,6 +2420,11 @@ impl Tx for SqliteTx {
             .await?
             .rows_affected();
         deleted += sqlx::query("DELETE FROM console_pending WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_receipt WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *self.tx)
             .await?

@@ -17,6 +17,9 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
+    lost_save,
+    full_slots,
+    missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
     list_page,
     access_fields,
@@ -1168,7 +1171,7 @@ async fn evidence() {
     use signxline_store::{SealedFile, SealedKind};
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
-    let id=e.create_envelope(&token,&json!({"emailSubject":"Evidence","status":"sent","documents":[inline_doc(1,&pdf(100)),inline_doc(2,&pdf(200))],"recipients":{"signers":[person(1,1)]}})).await;
+    let id=e.create_envelope(&token,&json!({"emailSubject":"Evidence","status":"sent","documents":[inline_doc(1,&pdf(100)),inline_doc(2,&pdf(200))],"recipients":{"signers":[person(1,1),person(2,2)],"carbonCopies":[person(3,3)]}})).await;
     let app = routes(&e);
     let (c, s) = signed_in(&e, &app).await;
     let get = async |suffix: &str| {
@@ -1187,7 +1190,17 @@ async fn evidence() {
     assert!(!get("/files/archive").await.status().is_success());
     assert!(!get("?extra=1").await.status().is_success());
     assert_eq!(snapshot().await["files"][0]["signed"], false);
-    assert_eq!(get("/files/1").await.status(), 200);
+    assert_eq!(
+        to_bytes(get("/files/1").await.into_body(), 1024)
+            .await
+            .unwrap(),
+        pdf(100)
+    );
+    assert_eq!(snapshot().await["turns"][0]["state"], "active");
+    assert_eq!(snapshot().await["turns"][1]["state"], "waiting");
+    let h: Value = serde_json::from_str(&body(get("/history").await).await).unwrap();
+    assert_eq!(h["version"], e.read_envelope(id).await.version.to_string());
+    assert_eq!(snapshot().await["version"], h["version"]);
     assert!(body(get("/history").await).await.contains("create"));
     let update = async |sql: &'static str| {
         if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
@@ -1205,6 +1218,18 @@ async fn evidence() {
             pool.close().await;
         }
     };
+    update("UPDATE document SET file_extension='html' WHERE document_id=1").await;
+    assert_eq!(snapshot().await["files"].as_array().unwrap().len(), 1);
+    assert!(!get("/files/1").await.status().is_success());
+    update("UPDATE document SET working_blob_id=(SELECT blob_id FROM document WHERE document_id=2) WHERE document_id=1").await;
+    assert_eq!(snapshot().await["files"][0]["id"], "1");
+    assert_eq!(
+        to_bytes(get("/files/1").await.into_body(), 1024)
+            .await
+            .unwrap(),
+        pdf(200)
+    );
+    update("UPDATE document SET file_extension='pdf',working_blob_id=NULL").await;
     update("UPDATE recipient SET status='completed'").await;
     update("UPDATE envelope SET completion_budget=1234").await;
     let version = e.read_envelope(id).await.version;
@@ -1235,13 +1260,14 @@ async fn evidence() {
     );
     update("UPDATE job SET status='failed' WHERE dedupe_key LIKE 'complete:%'").await;
     assert_eq!(snapshot().await["completion"], "operator");
-    let docs = e.read_documents(id).await;
+    let source=e.create_envelope(&token,&json!({"status":"created","documents":(1..=4).map(|n|inline_doc(n,&pdf(300+n as usize))).collect::<Vec<_>>()})).await;
+    let docs = e.read_documents(source).await;
     let mut files = vec![];
     for (kind, document, index) in [
         (SealedKind::Document, 1, 0),
         (SealedKind::Document, 2, 1),
-        (SealedKind::Combined, 0, 1),
-        (SealedKind::Certificate, 0, 0),
+        (SealedKind::Combined, 0, 2),
+        (SealedKind::Certificate, 0, 3),
     ] {
         let m = e.read_blob_meta(docs[index].blob_id).await.unwrap();
         files.push(SealedFile {
@@ -1260,11 +1286,16 @@ async fn evidence() {
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_sealed_files(&files).await.unwrap();
     tx.commit().await.unwrap();
+    update("UPDATE recipient SET status='sent' WHERE recipient_id=3").await;
     let completed = snapshot().await;
+    assert_eq!(completed["turns"][2]["state"], "done");
     assert_eq!(completed["completion"], "completed");
     assert_eq!(completed["files"][3]["kind"], "certificate");
     assert_eq!(completed["files"][3]["signed"], true);
-    for file in ["1", "combined", "certificate"] {
+    for (index, file) in ["1", "2", "combined", "certificate"]
+        .into_iter()
+        .enumerate()
+    {
         let path = common::account_path(e.a.id, &format!("/envelopes/{id}/documents/{file}"));
         let (code, _, bytes) = e
             .send(
@@ -1276,9 +1307,13 @@ async fn evidence() {
             )
             .await;
         assert_eq!(code, 200);
+        assert_eq!(bytes, pdf(301 + index));
         let r = get(&format!("/files/{file}")).await;
         assert_eq!(r.status(), 200);
-        assert_eq!(to_bytes(r.into_body(), 1 << 20).await.unwrap(), bytes);
+        assert_eq!(
+            to_bytes(r.into_body(), 1 << 20).await.unwrap(),
+            pdf(301 + index)
+        );
     }
     let downloads = query_counts(
         &e,
@@ -1286,7 +1321,7 @@ async fn evidence() {
          WHERE kind='download' AND outcome='success'",
     )
     .await;
-    assert_eq!(downloads, (4, 4, 4));
+    assert_eq!(downloads, (6, 6, 6));
     let mut tx = e.store.begin().await.unwrap();
     tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
     tx.commit().await.unwrap();
@@ -1387,6 +1422,12 @@ async fn edit_counter() {
     };
     assert_eq!(snapshot().await["revision"], "1");
     assert_eq!(snapshot().await["locks"], json!([]));
+    assert!(
+        snapshot().await["rights"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("save"))
+    );
     let put = async |op: &'static str, path: String, data: Value| {
         let (status, _, result) = e
             .call(
@@ -1456,6 +1497,12 @@ async fn edit_counter() {
     )
     .await;
     assert_eq!(snapshot().await["revision"], "3");
+    assert!(
+        !snapshot().await["rights"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("save"))
+    );
     e.set_row(id, |r| r.current_routing_order = Some(2)).await;
     assert_eq!(snapshot().await["revision"], "4");
     let mut signer = person(1, 1);
@@ -1492,4 +1539,206 @@ async fn edit_counter() {
         Some(1)
     );
     tx.rollback().await.unwrap();
+}
+
+async fn full_slots() {
+    let e = env().await;
+    let mut held = vec![];
+    for _ in 0..3 {
+        held.push(signxline_api::download::slot(e.a.id).await.unwrap());
+    }
+    let r = send(
+        &routes(&e),
+        &format!(
+            "/console/api/envelopes/{}/files/1",
+            signxline_core::EnvelopeId::new()
+        ),
+        "",
+        None,
+        Some(&json!({"account":e.a.id,"scope":"bad"})),
+    )
+    .await;
+    assert_eq!(r.status(), 401);
+}
+
+async fn missing() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let r = send(
+        &app,
+        &format!(
+            "/console/api/envelopes/{}",
+            signxline_core::EnvelopeId::new()
+        ),
+        &c,
+        None,
+        Some(&s),
+    )
+    .await;
+    assert!(!r.status().is_success());
+    let token = e.token_a(&e.admin_a).await;
+    let hidden = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","documents":[common::inline_doc(1,&common::pdf(100))]}),
+        )
+        .await;
+    let denied = send(
+        &app,
+        &format!("/console/api/envelopes/{hidden}"),
+        &c,
+        None,
+        Some(&s),
+    )
+    .await;
+    assert_eq!(denied.status(), r.status());
+    assert_eq!(
+        to_bytes(denied.into_body(), 4096).await.unwrap(),
+        to_bytes(r.into_body(), 4096).await.unwrap()
+    );
+    let download = send(
+        &app,
+        &format!("/console/api/envelopes/{hidden}/files/1"),
+        &c,
+        None,
+        Some(&s),
+    )
+    .await;
+    assert!(!download.status().is_success());
+    assert_eq!(query_counts(&e,"SELECT count(*),count(actor_id),count(envelope_id) FROM console_access WHERE outcome='denied' AND kind='download'").await,(1,1,1));
+    assert_eq!(query_counts(&e,"SELECT count(*),count(actor_id),count(envelope_id) FROM console_access WHERE outcome='denied' AND kind='snapshot'").await,(2,2,2));
+}
+
+async fn lost_save() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id=e.create_envelope(&token,&json!({"status":"created","emailSubject":"Before","documents":[common::inline_doc(1,&common::pdf::letter_hello())]})).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let send_batch = async |key: &str, revision: Option<&str>, edits: Value| {
+        let mut request = Request::patch(format!("/console/api/envelopes/{id}"))
+            .header("host", OAUTH_HOST)
+            .header("origin", "http://auth.example")
+            .header("cookie", &c)
+            .header("x-console-scope", s["scope"].as_str().unwrap())
+            .header("x-console-account", s["account"].as_str().unwrap())
+            .header("x-console-csrf", s["csrf"].as_str().unwrap())
+            .header("content-type", "application/json")
+            .header("x-request-id", key);
+        if let Some(revision) = revision {
+            request = request.header("if-match", format!("\"{revision}\""));
+        }
+        let req = request
+            .body(Body::from(json!({"edits":edits}).to_string()))
+            .unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    };
+    let patch = async |key: &str, revision: &str, value: &str| {
+        send_batch(
+            key,
+            Some(revision),
+            json!([
+                {"op":"setSubject","value":value},
+                {"op":"setMessage","value":"Hello"}
+            ]),
+        )
+        .await
+    };
+    let first = json!({"op":"setSubject","value":"Partial"});
+    assert_eq!(
+        send_batch("absent", None, json!([first])).await.status(),
+        428
+    );
+    let invalid = json!([first,{"op":"setMessage","value":"bad","unknown":true}]);
+    assert_eq!(
+        send_batch("invalid", Some("1"), invalid).await.status(),
+        400
+    );
+    assert_eq!(e.read_envelope(id).await.email_subject, "Before");
+    let receipt = async |key: &str| {
+        send(
+            &app,
+            &format!("/console/api/receipts/{key}"),
+            &c,
+            None,
+            Some(&s),
+        )
+        .await
+    };
+    e.faults.set_commit(common::CommitMode::Fail);
+    assert_eq!(patch("failed", "1", "After").await.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    assert_eq!(receipt("failed").await.status(), 404);
+    assert_eq!(e.read_envelope(id).await.email_subject, "Before");
+    e.faults.set_commit(common::CommitMode::Unclear);
+    assert_eq!(patch("saved", "1", "After").await.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    let version = e.read_envelope(id).await.version;
+    signxline_api::jobs::prepare_job(
+        &e.api,
+        &json!({"accountId":e.a.id,"senderUserId":e.sender_a.id,"envelopeId":id,"version":version}),
+    )
+    .await
+    .unwrap();
+    assert!(e.read_envelope(id).await.version > version);
+    let (a, b) = tokio::join!(patch("saved", "1", "After"), patch("saved", "1", "After"));
+    assert_eq!(a.status(), 200);
+    assert_eq!(b.status(), 200);
+    let saved: Value =
+        serde_json::from_str(&body(patch("saved", "1", "After").await).await).unwrap();
+    assert_eq!(saved["snapshot"]["revision"], "2");
+    assert_eq!(saved["snapshot"]["message"], "Hello");
+    assert_eq!(saved["ref"]["revision"], "2");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(receipt("saved").await).await).unwrap(),
+        saved["ref"]
+    );
+    assert_eq!(patch("saved", "1", "Different").await.status(), 409);
+    assert_eq!(patch("saved", "2", "After").await.status(), 409);
+    assert_eq!(
+        e.audit_records(id)
+            .await
+            .iter()
+            .filter(|r| r.action == "update")
+            .count(),
+        1
+    );
+    assert_eq!(query_counts(&e,"SELECT (SELECT count(*) FROM console_access WHERE kind='save' AND outcome='success'),(SELECT count(*) FROM console_receipt),(SELECT count(*) FROM connect_delivery)").await,(1,1,0));
+    let (other, scope) = signed_in(&e, &app).await;
+    assert_eq!(
+        send(
+            &app,
+            "/console/api/receipts/saved",
+            &other,
+            None,
+            Some(&scope)
+        )
+        .await
+        .status(),
+        404
+    );
+    let (a, b) = tokio::join!(patch("race", "2", "Race"), patch("race", "2", "Race"));
+    assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
+    let (a, b) = tokio::join!(patch("one", "3", "One"), patch("two", "3", "Two"));
+    let mut codes = [a.status().as_u16(), b.status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 412]);
+    let replay: Value =
+        serde_json::from_str(&body(patch("saved", "1", "After").await).await).unwrap();
+    assert_eq!(replay["ref"], saved["ref"]);
+    assert_eq!(replay["snapshot"]["revision"], "4");
+    let mut tx = e.store.begin().await.unwrap();
+    tx.delete_expired_oauth(e.clock.now() + Duration::hours(24))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        query_counts(
+            &e,
+            "SELECT count(*),count(actor_id),count(account_id) FROM console_receipt"
+        )
+        .await,
+        (0, 0, 0)
+    );
 }
