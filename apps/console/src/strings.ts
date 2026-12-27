@@ -10,6 +10,7 @@ export const en = {
   filters: "Filters", folder: "Folder", all: "All", apply: "Apply", clear: "Clear filters",
   from: "From (UTC, inclusive)", to: "Before (UTC, exclusive)",
   previous: "Previous", next: "Next", refresh: "Refresh",
+  folderError: "Could not load folders.", listError: "Could not load envelopes.", retryLoad: "Retry",
   folders: { draft: "Drafts", inbox: "Inbox", sentitems: "Sent items", recyclebin: "Recycle bin" },
   statuses: { created: "Draft", sent: "Sent", delivered: "Delivered", completed: "Completed",
     declined: "Declined", voided: "Voided" },

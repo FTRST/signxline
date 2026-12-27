@@ -50,10 +50,17 @@ function cancelReads() {
   requests = new AbortController();
 }
 
+export class LostSession extends Error {}
+
 async function read<T>(name: "session" | "folders" | "envelopes", headers?: HeadersInit, query = ""): Promise<T> {
   const response = await fetch(`/console/api/${name}${query}`, {
     ...options, headers, signal: requests.signal,
   });
+  if (!response.ok && response.status === 401) throw new LostSession("401");
+  if (!response.ok && response.status === 403) {
+    const details = await response.json();
+    if (details.errorCode === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
+  }
   if (!response.ok) throw new Error(String(response.status));
   return response.json();
 }
@@ -121,7 +128,9 @@ export interface Id { id: string }
 export interface FileKey extends Id { file: string }
 export interface FileInfo extends Id { name: string; kind: string; signed: boolean }
 export interface Turn { order: number; name: string; state: string }
+export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
+  revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
 }

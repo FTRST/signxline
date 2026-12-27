@@ -399,6 +399,8 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::RevisionRequired
+        | ApiError::RevisionChanged
         | ApiError::Busy
         | ApiError::Unprintable(_)
         | ApiError::Internal => {}
@@ -678,6 +680,16 @@ async fn error_codes_listed() {
         assert_eq!(body, json!({"errorCode": code, "message": message}));
     }
     assert_eq!(seen, distinct, "a code of ALL_CODES has no variant listed");
+
+    // Console preconditions are private to the browser API.
+    for (error, status) in [
+        (ApiError::RevisionRequired, 428),
+        (ApiError::RevisionChanged, 412),
+    ] {
+        listed(&error);
+        assert!(!distinct.contains(error.code()));
+        assert_eq!(error.into_response().status(), status);
+    }
 
     // A server fault: 500 with an empty body, and a code that is never sent.
     listed(&ApiError::Internal);

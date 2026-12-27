@@ -296,16 +296,7 @@ async fn serve(
         {
             return Err(ApiError::EnvelopeDoesNotExist);
         }
-        let Some(part) = prepare(
-            Snapshot::Owned(tx),
-            &t,
-            fresh,
-            asked,
-            &sealed_files,
-            own,
-            &mut previous,
-        )
-        .await?
+        let Some(part) = prepare(tx, &t, fresh, asked, &sealed_files, own, &mut previous).await?
         else {
             continue;
         };
@@ -366,20 +357,6 @@ fn attachment(name: String, mime: &str, bytes: Bytes) -> Response {
     (headers, bytes).into_response()
 }
 
-// REST releases its read transaction before fetching blobs. Console holds
-// the grant and envelope through the access record in the same transaction.
-enum Snapshot<'a, 'b> {
-    Owned(Box<dyn Tx + 'a>),
-    Held(&'b mut dyn Tx),
-}
-impl Snapshot<'_, '_> {
-    async fn release(self) -> Result<(), ApiError> {
-        if let Self::Owned(tx) = self {
-            tx.rollback().await.map_err(store_error)?;
-        }
-        Ok(())
-    }
-}
 struct Part {
     files: Vec<Vec<u8>>,
     archive: Option<Vec<String>>,
@@ -388,7 +365,7 @@ struct Part {
 }
 
 async fn prepare(
-    mut snapshot: Snapshot<'_, '_>,
+    mut snapshot: Box<dyn Tx + '_>,
     t: &Target<'_>,
     fresh: Fresh,
     asked: Asked,
@@ -398,10 +375,7 @@ async fn prepare(
 ) -> Result<Option<Part>, ApiError> {
     let state = t.state;
     let a = t.account().id;
-    let tx: &mut dyn Tx = match &mut snapshot {
-        Snapshot::Owned(tx) => &mut **tx,
-        Snapshot::Held(tx) => *tx,
-    };
+    let tx = &mut *snapshot;
     let sealed = !sealed_files.is_empty();
     let docs = &fresh.documents;
     let single = if let Asked::Single(document_id) = asked {
@@ -460,7 +434,7 @@ async fn prepare(
                     .ok_or(ApiError::Internal)?,
             );
         }
-        snapshot.release().await?;
+        snapshot.rollback().await.map_err(store_error)?;
         let mut out = vec![];
         for m in metas {
             out.push(
@@ -478,7 +452,7 @@ async fn prepare(
             .await
             .map_err(store_error)?
             .ok_or(ApiError::Internal)?;
-        snapshot.release().await?;
+        snapshot.rollback().await.map_err(store_error)?;
         if *previous == Some(meta.id) {
             return Err(ApiError::Internal);
         }
@@ -501,7 +475,7 @@ async fn prepare(
         let input = complete::inputs(tx, t, fresh, false)
             .await
             .map_err(|e| ApiError::internal("download snapshot", &e))?;
-        snapshot.release().await?;
+        snapshot.rollback().await.map_err(store_error)?;
         crate::render::DOWNLOADING
             .scope((), complete::unsealed(t, input, asked.kind(), own))
             .await
@@ -537,33 +511,37 @@ impl TryFrom<String> for ConsoleFile {
     }
 }
 
+pub(crate) async fn slot(account: AccountId) -> Result<Permit<'static>, ApiError> {
+    DOWNLOADS.acquire(account).await
+}
+
 pub(crate) async fn console_file(
-    tx: &mut dyn Tx,
+    mut tx: Box<dyn Tx + '_>,
+    previous: &mut Option<signxline_core::BlobId>,
     t: &Target<'_>,
     fresh: Fresh,
     file: ConsoleFile,
-) -> Result<Response, ApiError> {
-    let permit = DOWNLOADS.acquire(t.account().id).await?;
-    let files = evidence(tx, &fresh).await?;
+) -> Result<Option<Response>, ApiError> {
+    let files = evidence(&mut *tx, &fresh).await?;
     let asked = match file {
         ConsoleFile::Combined => Asked::Combined(false),
         ConsoleFile::Certificate if !files.is_empty() => Asked::Certificate,
         ConsoleFile::Certificate => return Err(ApiError::ResourceNotFound),
         ConsoleFile::Document(n) => Asked::Single(n),
     };
-    let part = prepare(
-        Snapshot::Held(tx),
-        t,
-        fresh,
-        asked,
-        &files,
-        false,
-        &mut None,
-    )
-    .await?
-    .ok_or(ApiError::Internal)?;
+    let Some(part) = prepare(tx, t, fresh, asked, &files, false, previous).await? else {
+        return Ok(None);
+    };
     let bytes = part.files.into_iter().next().ok_or(ApiError::Internal)?;
-    if !files.is_empty() {
+    Ok(Some(attachment(part.name, part.mime, bytes.into())))
+}
+
+pub(crate) async fn record_download(
+    tx: &mut dyn Tx,
+    t: &Target<'_>,
+    fresh: &Fresh,
+) -> Result<(), ApiError> {
+    if !evidence(tx, fresh).await?.is_empty() {
         append_audit(
             tx,
             t,
@@ -574,11 +552,7 @@ pub(crate) async fn console_file(
         )
         .await?;
     }
-    Ok(attachment(
-        part.name,
-        part.mime,
-        response_bytes(bytes, permit),
-    ))
+    Ok(())
 }
 
 pub(crate) async fn evidence(

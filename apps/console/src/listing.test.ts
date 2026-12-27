@@ -31,6 +31,11 @@ it("listing loads folders on demand, pages, filters and clears without stale row
     expect(last().get("offset")).toBe("50");
     expect(root.textContent).not.toContain("Lease");
     expect(root.textContent).toContain("No envelopes");
+    fetch.mockResolvedValueOnce({ ok: false, status: 403, json: () => ({ errorCode: "OTHER" }) });
+    await click("Refresh");
+    expect(root.querySelector("[role=alert]")).toBeTruthy();
+    reply({ total: 50, rows: [] });
+    await click("Retry");
     reply(page);
     await click("Previous");
     expect(last().get("offset")).toBe("0");
@@ -46,6 +51,13 @@ it("listing loads folders on demand, pages, filters and clears without stale row
     }
     reply(page);
     await click("Apply");
+    expect(Object.fromEntries(last())).toEqual({ ...values, offset: "0" });
+    fetch.mockResolvedValueOnce({ ok: false, status: 500 });
+    await click("Refresh");
+    expect(root.querySelector("[role=alert]")).toBeTruthy();
+    expect(root.textContent).not.toContain("Lease");
+    reply(page);
+    await click("Retry");
     expect(Object.fromEntries(last())).toEqual({ ...values, offset: "0" });
     reply(page);
     await click("Next");

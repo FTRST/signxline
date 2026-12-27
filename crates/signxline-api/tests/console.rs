@@ -17,7 +17,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    evidence, first_list,
+    edit_counter, revoked_download, remaining_account, evidence, first_list,
     list_page,
     access_fields,
     mixed_logout,
@@ -1083,6 +1083,28 @@ async fn list_page() {
         waiting["rows"][0]["nextPeople"],
         json!(["Person 1", "Person 2"])
     );
+    assert_eq!(
+        get(&format!("{range}&status=sent&folder=draft")).await,
+        json!({"rows":[],"total":0})
+    );
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        e.faults.pause_at.lock().unwrap().push("next_people");
+        let complete = async {
+            e.faults.reached.notified().await;
+            sqlx::query("UPDATE recipient SET status='completed'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            e.faults.release.notify_one();
+        };
+        let (page, ()) = tokio::join!(get("/console/api/envelopes?status=sent"), complete);
+        assert_eq!(
+            page["rows"][0]["nextPeople"],
+            waiting["rows"][0]["nextPeople"]
+        );
+        pool.close().await;
+    }
     for bad in [
         "offset=-1",
         "unknown=a",
@@ -1091,17 +1113,20 @@ async fn list_page() {
         "from=no",
         "offset=1&offset=2",
     ] {
-        assert!(
-            send(
-                &app,
-                &format!("/console/api/envelopes?{bad}"),
-                &c,
-                None,
-                Some(&s)
-            )
-            .await
-            .status()
-            .is_client_error()
+        let response = send(
+            &app,
+            &format!("/console/api/envelopes?{bad}"),
+            &c,
+            None,
+            Some(&s),
+        )
+        .await;
+        assert_eq!(response.status(), 400, "{bad}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap())
+                .unwrap()["errorCode"],
+            "INVALID_REQUEST_PARAMETER",
+            "{bad}"
         );
     }
 }
@@ -1266,4 +1291,205 @@ async fn evidence() {
     tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(get("/files/1").await.status(), 401);
+}
+
+async fn remaining_account() {
+    let e = env().await;
+    let app = routes(&e);
+    let (old, initial) = signed_in(&e, &app).await;
+    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
+    tx.commit().await.unwrap();
+    let s: Value = serde_json::from_str(
+        &body(send(&app, "/console/api/session", &old, None, None).await).await,
+    )
+    .unwrap();
+    assert!(s["rights"].as_array().unwrap().contains(&json!("switch")));
+    let switch = || {
+        app.clone().oneshot(
+            Request::post("/console/api/account")
+                .header("host", OAUTH_HOST)
+                .header("origin", "http://auth.example")
+                .header("cookie", &old)
+                .header("content-type", "application/json")
+                .header("x-console-scope", s["scope"].as_str().unwrap())
+                .header("x-console-csrf", s["csrf"].as_str().unwrap())
+                .body(Body::from(json!({"accountId":e.b.id}).to_string()))
+                .unwrap(),
+        )
+    };
+
+    let r = switch().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let next: Value = serde_json::from_str(&body(r).await).unwrap();
+    assert_eq!(next["account"], json!(e.b.id));
+    assert_ne!(next["scope"], initial["scope"]);
+    assert_ne!(next["csrf"], initial["csrf"]);
+    assert_eq!(
+        send(&app, "/console/api/session", &old, None, None)
+            .await
+            .status(),
+        401
+    );
+}
+async fn revoked_download() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","documents":[common::inline_doc(1,&common::pdf(100))]}),
+        )
+        .await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let store = e.store.clone();
+    let hash = random::hash(c.rsplit_once('=').unwrap().1);
+    e.faults.set_after_rollback(0, async move {
+        let mut tx = store.begin().await.unwrap();
+        assert!(tx.delete_console_grant(hash).await.unwrap());
+        tx.commit().await.unwrap();
+    });
+    let r = send(
+        &app,
+        &format!("/console/api/envelopes/{id}/files/1"),
+        &c,
+        None,
+        Some(&s),
+    )
+    .await;
+    assert_eq!(r.status(), 401);
+    assert!(serde_json::from_slice::<Value>(&to_bytes(r.into_body(), 4096).await.unwrap()).is_ok());
+}
+async fn edit_counter() {
+    use common::{account_path, inline_doc, person};
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id=e.create_envelope(&token,&json!({"status":"created","documents":[inline_doc(1,&common::pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}})).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let snapshot = async || {
+        serde_json::from_str::<Value>(
+            &body(
+                send(
+                    &app,
+                    &format!("/console/api/envelopes/{id}"),
+                    &c,
+                    None,
+                    Some(&s),
+                )
+                .await,
+            )
+            .await,
+        )
+        .unwrap()
+    };
+    assert_eq!(snapshot().await["revision"], "1");
+    assert_eq!(snapshot().await["locks"], json!([]));
+    let put = async |op: &'static str, path: String, data: Value| {
+        let (status, _, result) = e
+            .call(
+                op,
+                axum::http::Method::PUT,
+                &account_path(e.a.id, &path),
+                Some(&token),
+                Some(&data),
+            )
+            .await;
+        assert_eq!(status, 200, "{result}");
+    };
+    e.clock.advance(Duration::seconds(1));
+    put(
+        "Envelopes_PutEnvelope",
+        format!("/envelopes/{id}"),
+        json!({"emailSubject":"Revised"}),
+    )
+    .await;
+    assert_eq!(snapshot().await["revision"], "2");
+    let edited = send(
+        &app,
+        "/console/api/envelopes?from=2027-01-15T08:00:01Z",
+        &c,
+        None,
+        Some(&s),
+    )
+    .await;
+    let page: Value = serde_json::from_str(&body(edited).await).unwrap();
+    assert_eq!(page["rows"][0]["changedAt"], "2027-01-15T08:00:01Z");
+    let before = e.read_envelope(id).await;
+    let version = before.version;
+    signxline_api::jobs::prepare_job(
+        &e.api,
+        &json!({"accountId":e.a.id,"senderUserId":e.sender_a.id,"envelopeId":id,"version":version}),
+    )
+    .await
+    .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    let viewer = e.admin_viewer();
+    assert!(
+        !tx.update_envelope_if_version(e.a.id, &viewer, &before, version)
+            .await
+            .unwrap()
+    );
+    let fresh = tx.get_envelope(e.a.id, id, &viewer).await.unwrap().unwrap();
+    assert!(fresh.version > version);
+    assert_eq!(
+        tx.edit_revision(e.a.id, id, &viewer).await.unwrap(),
+        Some(2)
+    );
+    assert!(
+        tx.update_envelope_if_version(e.a.id, &viewer, &fresh, fresh.version)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.edit_revision(e.a.id, id, &viewer).await.unwrap(),
+        Some(3)
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(snapshot().await["revision"], "2");
+    put(
+        "Folders_PutFolderById",
+        "/folders/recyclebin".into(),
+        json!({"envelopeIds":[id]}),
+    )
+    .await;
+    assert_eq!(snapshot().await["revision"], "3");
+    e.set_row(id, |r| r.current_routing_order = Some(2)).await;
+    assert_eq!(snapshot().await["revision"], "4");
+    let mut signer = person(1, 1);
+    signer["tabs"] = json!({"signHereTabs":[{"anchorString":"/absent/"}]});
+    let failed = e
+        .create_envelope(
+            &token,
+            &json!({
+                "status":"created","documents":[inline_doc(1,&common::pdf::letter_hello())],
+                "recipients":{"signers":[signer]}
+            }),
+        )
+        .await;
+    let job = e
+        .faults
+        .enqueued(signxline_api::jobs::PREPARE_KIND)
+        .pop()
+        .unwrap()
+        .1;
+    signxline_api::jobs::prepare_job(&e.api, &job.payload)
+        .await
+        .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.envelope_prep(e.a.id, &viewer, failed)
+            .await
+            .unwrap()
+            .unwrap()
+            .preparation_error
+            .is_some()
+    );
+    assert_eq!(
+        tx.edit_revision(e.a.id, failed, &viewer).await.unwrap(),
+        Some(1)
+    );
+    tx.rollback().await.unwrap();
 }

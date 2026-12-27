@@ -154,6 +154,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_access",
         sql: include_str!("../../migrations/postgres/0020_console_access.sql"),
     },
+    Migration {
+        version: 21,
+        name: "console_revision",
+        sql: include_str!("../../migrations/postgres/0021_console_revision.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -1026,10 +1031,16 @@ fn push_list_where(
         .push_bind(viewer.user.to_string())
         .push(")");
     if let Some(from) = f.from {
-        q.push(" AND last_status_at >= ").push_bind(from);
+        q.push(" AND ")
+            .push(f.list_time())
+            .push(" >= ")
+            .push_bind(from);
     }
     if let Some(to) = f.to {
-        q.push(" AND last_status_at < ").push_bind(to);
+        q.push(" AND ")
+            .push(f.list_time())
+            .push(" < ")
+            .push_bind(to);
     }
     if let Some(statuses) = &f.statuses {
         push_in(q, "status", statuses.iter().map(|s| s.as_str().to_owned()));
@@ -2364,6 +2375,12 @@ impl Tx for PgTx {
         Ok(())
     }
 
+    async fn consistent_list(&mut self) -> Result<(), StoreError> {
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
     async fn versioned_envelope(
         &mut self,
         account: AccountId,
@@ -2386,13 +2403,32 @@ impl Tx for PgTx {
         .transpose()
     }
 
-    async fn update_with_policy(
+    async fn edit_revision(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<u64>, StoreError> {
+        visible_query(
+            format!("SELECT edit_revision FROM envelope e WHERE {VISIBLE}"),
+            account,
+            id,
+            viewer,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|row| u64_from_db(row.try_get("edit_revision")?))
+        .transpose()
+    }
+
+    async fn update_versioned(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         row: &EnvelopeRow,
         expected: u64,
         policy: Option<&crate::WorkflowRow>,
+        edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError> {
         check_account(row.account_id, account)?;
         let done = visible_query(
@@ -2403,6 +2439,8 @@ impl Tx for PgTx {
                     voided_at = $12, last_status_at = $13, email_subject = $14,
                     email_blurb = $15, current_routing_order = $16, voided_reason = $17,
                     purge_state = $18, transform_pdf_fields = $19,
+                    edit_revision = edit_revision + CASE WHEN $21::timestamptz IS NULL THEN 0 ELSE 1 END,
+                    edit_changed_at = COALESCE($21, edit_changed_at),
                     version = e.version + 1
                  WHERE {VISIBLE} AND e.version = $20"
             ),
@@ -2426,6 +2464,7 @@ impl Tx for PgTx {
         .bind(&row.purge_state)
         .bind(row.transform_pdf_fields)
         .bind(u64_to_db(expected)?)
+        .bind(edited)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {
@@ -3023,13 +3062,16 @@ impl Tx for PgTx {
         viewer: &Viewer,
         filter: &EnvelopeFilter,
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError> {
-        let mut q =
-            QueryBuilder::<Postgres>::new(format!("SELECT {ENVELOPE_COLUMNS} FROM envelope"));
+        let mut q = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {ENVELOPE_COLUMNS}, {} AS changed_at FROM envelope",
+            filter.list_time()
+        ));
         push_list_where(&mut q, account, viewer, filter);
         // IDs compare byte by byte, as on SQLite, whatever the collation.
-        q.push(" ORDER BY last_status_at");
         if filter.newest_first {
-            q.push(" DESC");
+            q.push(" ORDER BY changed_at DESC");
+        } else {
+            q.push(" ORDER BY last_status_at");
         }
         q.push(r#", id COLLATE "C" LIMIT "#)
             .push_bind(i64::from(filter.count))
@@ -3040,7 +3082,13 @@ impl Tx for PgTx {
             .fetch_all(&mut *self.tx)
             .await?
             .iter()
-            .map(envelope_row)
+            .map(|r| {
+                let mut row = envelope_row(r)?;
+                if filter.newest_first {
+                    row.last_status_at = r.try_get("changed_at")?;
+                }
+                Ok::<_, StoreError>(row)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         // A statement of its own: under READ COMMITTED it can count a change
         // committed between the two statements.

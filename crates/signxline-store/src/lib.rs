@@ -539,6 +539,9 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
             .await?
             .map(|(row, _)| row))
     }
+    async fn consistent_list(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
     async fn versioned_envelope(
         &mut self,
         account: AccountId,
@@ -566,7 +569,33 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: &EnvelopeRow,
         expected: u64,
         policy: Option<&WorkflowRow>,
+    ) -> Result<bool, StoreError> {
+        self.update_versioned(
+            account,
+            viewer,
+            envelope,
+            expected,
+            policy,
+            Some(envelope.last_status_at),
+        )
+        .await
+    }
+    /// Only preparation passes None. It still advances the storage version.
+    async fn update_versioned(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+        policy: Option<&WorkflowRow>,
+        edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError>;
+    async fn edit_revision(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<u64>, StoreError>;
 
     /// The envelope's recipients by routing order, then recipient ID.
     async fn recipients(

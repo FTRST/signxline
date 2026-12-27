@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::task::JoinError;
 
-/// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
+/// Every public REST code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
 /// §11.2): the codes the public pages list, the one a public DocuSign
 /// repository shows, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
@@ -222,6 +222,8 @@ pub enum ApiError {
     /// No render worker slot was free in time: `503` with `Retry-After` and
     /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
     Busy,
+    RevisionRequired,
+    RevisionChanged,
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -308,6 +310,8 @@ impl ApiError {
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
             ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
+            ApiError::RevisionRequired => "REVISION_REQUIRED",
+            ApiError::RevisionChanged => "REVISION_CHANGED",
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
     }
@@ -322,6 +326,8 @@ impl ApiError {
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::RevisionRequired => StatusCode::PRECONDITION_REQUIRED,
+            ApiError::RevisionChanged => StatusCode::PRECONDITION_FAILED,
             ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
@@ -515,6 +521,8 @@ impl ApiError {
             ApiError::InvalidParameterAt { path } => {
                 format!("A request parameter is missing or not valid: {path}")
             }
+            ApiError::RevisionRequired => "Supply the edit revision.".into(),
+            ApiError::RevisionChanged => "The envelope has changed.".into(),
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => {
                 "The server could not complete the request.".to_owned()
             }

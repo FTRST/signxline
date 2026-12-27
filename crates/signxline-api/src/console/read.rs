@@ -10,18 +10,20 @@ use signxline_core::audit::Actor;
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Id {
-    id: EnvelopeId,
+    pub(super) id: EnvelopeId,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FileKey {
-    id: EnvelopeId,
-    file: files::ConsoleFile,
+    pub(super) id: EnvelopeId,
+    pub(super) file: files::ConsoleFile,
 }
 
 #[derive(Serialize)]
 pub(super) struct Snapshot {
+    revision: String,
+    locks: Vec<revision::Lock>,
     id: EnvelopeId,
     owner: UserId,
     status: &'static str,
@@ -56,7 +58,7 @@ struct EventInfo {
     actor: String,
 }
 
-async fn open(
+pub(super) async fn open(
     ctx: &mut Context<'_>,
     operation: Operation,
     id: EnvelopeId,
@@ -137,7 +139,23 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         .collect();
     turns.sort_by_key(|t| t.order);
     let row = fresh.envelope;
+    let revision = revision::current(ctx, &writer, id).await?;
+    let mut locks = Vec::new();
+    if ctx
+        .tx
+        .bulk_frozen(writer.account.id, id)
+        .await
+        .map_err(store_error)?
+    {
+        locks.push(revision::Lock {
+            kind: "envelope",
+            id,
+            reason: "bulk",
+        });
+    }
     Ok(Snapshot {
+        revision,
+        locks,
         id,
         owner: row.sender_user_id,
         status: row.status.as_str(),
@@ -173,7 +191,10 @@ pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History,
     Ok(History { events })
 }
 
-pub(super) async fn download(ctx: &mut Context<'_>, input: FileKey) -> Result<Response, ApiError> {
+pub(super) async fn download(
+    ctx: &mut Context<'_>,
+    input: FileKey,
+) -> Result<(Writer, Fresh), ApiError> {
     let writer = open(ctx, Operation::Download(input), input.id).await?;
     let target = Target::new(ctx.state, &writer, input.id, None);
     let fresh = Fresh::read(ctx.tx, &target).await?;
@@ -185,5 +206,5 @@ pub(super) async fn download(ctx: &mut Context<'_>, input: FileKey) -> Result<Re
     ctx.access.owner = Some(fresh.envelope.sender_user_id);
     ctx.access.version = Some(fresh.envelope.version);
     ctx.access.affected_ids.push(file);
-    files::console_file(ctx.tx, &target, fresh, input.file).await
+    Ok((writer, fresh))
 }

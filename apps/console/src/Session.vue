@@ -20,7 +20,8 @@ function choose(event: Event) {
     <slot v-if="identity.account" />
     <label v-if="identity.rights.includes('switch')">
       {{ en.account }}
-      <select :value="identity.account" @change="choose">
+      <select :value="identity.account ?? ''" @change="choose">
+        <option v-if="!identity.account" disabled value="">{{ en.account }}</option>
         <option v-for="a in identity.accounts" :key="a.id" :value="a.id" dir="auto">
           {{ visible(a.name) }} ({{ a.id }})
         </option>

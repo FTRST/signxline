@@ -2,6 +2,7 @@
 mod assets;
 mod policy;
 mod read;
+mod revision;
 mod session;
 use policy::{Operation, Resource};
 
@@ -111,102 +112,160 @@ async fn run(
     if op != Operation::List && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
     }
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    let now = state.oauth.clock.now();
-    let mut event = signxline_store::ConsoleAccess {
-        at: now,
-        kind: op.name(),
-        request_id: headers
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned),
-        outcome: "denied",
-        actor: None,
-        owner: None,
-        client: None,
-        visit_kind: Some("normal"),
-        envelope: None,
-        affected_ids: Vec::new(),
-        version: None,
-        account: None,
+    let _slot = if matches!(op, Operation::Download(_)) {
+        let account = headers
+            .get("x-console-account")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse().ok())
+            .ok_or(ApiError::UserLacksPermissions)?;
+        Some(crate::download::slot(account).await?)
+    } else {
+        None
     };
-    let result = async {
-        let (secret, grant) = policy::authenticate(&mut *tx, &headers, now).await?;
-        event.actor = Some(grant.user_id);
-        event.account = grant.account_id;
-        let mut ctx = Context {
-            state: &state,
-            tx: &mut *tx,
-            now,
-            grant,
-            headers: &headers,
-            uri: &uri,
-            secret,
-            access: &mut event,
+    let mut prepared = None;
+    let mut previous = None;
+    let mut refreshed = false;
+    let mut retry_list = op == Operation::List;
+    loop {
+        let mut pending = None;
+        let mut tx = state.store.begin().await.map_err(store_error)?;
+        if op == Operation::List {
+            tx.consistent_list().await.map_err(store_error)?;
+        }
+        let now = state.oauth.clock.now();
+        let mut event = signxline_store::ConsoleAccess {
+            at: now,
+            kind: op.name(),
+            request_id: headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            outcome: "denied",
+            actor: None,
+            owner: None,
+            client: None,
+            visit_kind: Some("normal"),
+            envelope: None,
+            affected_ids: Vec::new(),
+            version: None,
+            account: None,
         };
-        let response = match op {
-            Operation::Snapshot(key) => Json(read::snapshot(&mut ctx, key).await?).into_response(),
-            Operation::History(key) => Json(read::history(&mut ctx, key).await?).into_response(),
-            Operation::Download(key) => read::download(&mut ctx, key).await?,
-            Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
-            Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
-            Operation::List => {
-                let axum::extract::Query(query) = axum::extract::Query::try_from_uri(&uri)
-                    .map_err(|_| ApiError::InvalidRequestParameter)?;
-                Json(browse(&mut ctx, query).await?).into_response()
-            }
-            Operation::Switch(choice) => {
-                let mut response =
-                    Json(session::switch_account(&mut ctx, choice).await?).into_response();
-                ctx.access.account = ctx.grant.account_id;
-                response.headers_mut().insert(
-                    "set-cookie",
-                    console::grant_cookie(&ctx.secret).ok_or(ApiError::Internal)?,
-                );
-                response
-            }
-            Operation::Logout => {
-                session::logout(&mut ctx, ()).await?;
-                let mut response = StatusCode::NO_CONTENT.into_response();
-                for value in console::deleted_cookies(state.oauth.dev_http) {
-                    response.headers_mut().append("set-cookie", value);
+        let result = async {
+            let (secret, grant) = policy::authenticate(&mut *tx, &headers, now).await?;
+            event.actor = Some(grant.user_id);
+            event.account = grant.account_id;
+            let mut ctx = Context {
+                state: &state,
+                tx: &mut *tx,
+                now,
+                grant,
+                headers: &headers,
+                uri: &uri,
+                secret,
+                access: &mut event,
+            };
+            let response = match op {
+                Operation::Snapshot(key) => {
+                    Json(read::snapshot(&mut ctx, key).await?).into_response()
                 }
-                response
+                Operation::History(key) => {
+                    Json(read::history(&mut ctx, key).await?).into_response()
+                }
+                Operation::Download(key) => {
+                    let (writer, fresh) = read::download(&mut ctx, key).await?;
+                    let response = match prepared.take() {
+                        Some((version, response)) if fresh.envelope.version == version => response,
+                        Some(_) if refreshed || previous.is_some() => return Err(ApiError::Busy),
+                        stale => {
+                            refreshed = stale.is_some();
+                            pending = Some((writer, fresh, key));
+                            return Ok(None);
+                        }
+                    };
+                    let target = crate::write::Target::new(&state, &writer, key.id, None);
+                    crate::download::record_download(ctx.tx, &target, &fresh).await?;
+                    response
+                }
+                Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
+                Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
+                Operation::List => {
+                    let axum::extract::Query(query) = axum::extract::Query::try_from_uri(&uri)
+                        .map_err(|_| ApiError::InvalidRequestParameter)?;
+                    Json(browse(&mut ctx, query).await?).into_response()
+                }
+                Operation::Switch(choice) => {
+                    let mut response =
+                        Json(session::switch_account(&mut ctx, choice).await?).into_response();
+                    ctx.access.account = ctx.grant.account_id;
+                    response.headers_mut().insert(
+                        "set-cookie",
+                        console::grant_cookie(&ctx.secret).ok_or(ApiError::Internal)?,
+                    );
+                    response
+                }
+                Operation::Logout => {
+                    session::logout(&mut ctx, ()).await?;
+                    let mut response = StatusCode::NO_CONTENT.into_response();
+                    for value in console::deleted_cookies(state.oauth.dev_http) {
+                        response.headers_mut().append("set-cookie", value);
+                    }
+                    response
+                }
+            };
+            if op.records_success() {
+                ctx.access.at = state.oauth.clock.now();
+                ctx.access.outcome = "success";
+                ctx.tx
+                    .append_console_access(ctx.access)
+                    .await
+                    .map_err(store_error)?;
             }
+            if ctx.grant.expires_at <= state.oauth.clock.now() {
+                return Err(ApiError::UserAuthenticationFailed);
+            }
+            Ok(Some(response))
+        }
+        .await;
+        let result = match result {
+            Ok(None) => {
+                let (writer, fresh, key) = pending.ok_or(ApiError::Internal)?;
+                let version = fresh.envelope.version;
+                let target = crate::write::Target::new(&state, &writer, key.id, None);
+                prepared =
+                    crate::download::console_file(tx, &mut previous, &target, fresh, key.file)
+                        .await?
+                        .map(|r| (version, r));
+                continue;
+            }
+            // PostgreSQL can abort a repeatable read when a locked login changes.
+            Err(ApiError::Internal) if retry_list => {
+                retry_list = false;
+                tx.rollback().await.map_err(store_error)?;
+                continue;
+            }
+            Ok(Some(response)) => Ok(response),
+            Err(error) => Err(error),
         };
-        if op.records_success() {
-            ctx.access.at = state.oauth.clock.now();
-            ctx.access.outcome = "success";
-            ctx.tx
-                .append_console_access(ctx.access)
-                .await
-                .map_err(store_error)?;
+        match result {
+            Ok(_) if op.records_success() => {
+                tx.commit().await.map_err(store_error)?;
+            }
+            Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions)
+                if event.actor.is_some() =>
+            {
+                tx.rollback().await.map_err(store_error)?;
+                event.at = state.oauth.clock.now();
+                event.outcome = "denied";
+                let mut log = state.store.begin().await.map_err(store_error)?;
+                log.append_console_access(&event)
+                    .await
+                    .map_err(store_error)?;
+                log.commit().await.map_err(store_error)?;
+            }
+            _ => tx.rollback().await.map_err(store_error)?,
         }
-        if ctx.grant.expires_at <= state.oauth.clock.now() {
-            return Err(ApiError::UserAuthenticationFailed);
-        }
-        Ok(response)
+        return result;
     }
-    .await;
-    match result {
-        Ok(_) if op.records_success() => {
-            tx.commit().await.map_err(store_error)?;
-        }
-        Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions)
-            if event.actor.is_some() =>
-        {
-            tx.rollback().await.map_err(store_error)?;
-            event.at = state.oauth.clock.now();
-            event.outcome = "denied";
-            let mut log = state.store.begin().await.map_err(store_error)?;
-            log.append_console_access(&event)
-                .await
-                .map_err(store_error)?;
-            log.commit().await.map_err(store_error)?;
-        }
-        _ => tx.rollback().await.map_err(store_error)?,
-    }
-    result
 }
 
 #[derive(Serialize)]

@@ -278,7 +278,12 @@ impl Writer {
     }
 
     /// A job only sees what the sender sees.
-    pub(crate) fn job(account: Account, sender: UserId, id: EnvelopeId, version: u64) -> Writer {
+    pub(crate) fn preparation_job(
+        account: Account,
+        sender: UserId,
+        id: EnvelopeId,
+        version: u64,
+    ) -> Writer {
         Writer {
             account,
             viewer: Viewer {
@@ -2105,12 +2110,13 @@ where
         return Err(ApiError::EnvelopeInvalidStatus.into());
     }
     let won = tx
-        .update_with_policy(
+        .update_versioned(
             account,
             &viewer,
             &envelope,
             fresh.envelope.version,
             policy.as_ref(),
+            target.writer.job.is_none().then_some(target.now),
         )
         .await
         .map_err(|err| match err {
@@ -2536,12 +2542,13 @@ async fn apply_locked(
     policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
     set_phase(&mut policy, &steps, &change.state)?;
     if !tx
-        .update_with_policy(
+        .update_versioned(
             account,
             &target.viewer(),
             &envelope,
             fresh.envelope.version,
             Some(&policy),
+            Some(target.now),
         )
         .await
         .map_err(store_error)?

@@ -88,3 +88,32 @@ it.each(["dirty", "late", "hidden", "mismatch", "remote", "remote logout", "logo
     vi.useRealTimers();
   }
 });
+
+it("offers an explicit switch when only one other account remains", async () => {
+  vi.useFakeTimers();
+  const root = document.createElement("div");
+  const app = createApp(App);
+  const identity = { scope: "old", csrf: "token", rights: ["switch", "logout"],
+    accounts: [{id: "43", name: "Other"}], expiresAt: new Date(Date.now()+60000).toISOString() };
+  const fetch = vi.fn()
+    .mockResolvedValueOnce({ ok: true, json: () => identity })
+    .mockResolvedValueOnce({ ok: true, json: () => ({ ...identity, scope: "new", account: "43", rights: ["list"] }) })
+    .mockResolvedValueOnce({ ok: true, json: () => ({ rows: [], total: 0 }) });
+  vi.stubGlobal("fetch", fetch);
+  try {
+    app.mount(root);
+    await vi.advanceTimersByTimeAsync(0);
+    const select = root.querySelector("select")!;
+    expect(select.value).toBe("");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    select.value = "43";
+    select.dispatchEvent(new Event("change"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch.mock.calls[1][1].headers).not.toHaveProperty("X-Console-Account");
+    expect(fetch.mock.calls[2][1].headers["X-Console-Scope"]).toBe("new");
+  } finally {
+    app.unmount();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});

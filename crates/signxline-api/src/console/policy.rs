@@ -85,7 +85,8 @@ fn check_binding(ctx: &Context<'_>, op: Operation) -> Result<(), ApiError> {
     }
     match ctx.grant.account_id {
         Some(a) if single(h, "x-console-account") == Some(&a.to_string()) => {}
-        _ if op == Operation::Logout && !h.contains_key("x-console-account") => {}
+        _ if matches!(op, Operation::Logout | Operation::Switch(_))
+            && !h.contains_key("x-console-account") => {}
         _ => return Err(denied),
     }
     if op.writes() {
@@ -124,7 +125,7 @@ pub(super) async fn authorize_console(
     }
     let user = ctx.grant.user_id;
     // Discovery omits the account header's value after membership removal.
-    if input.operation == Operation::Logout
+    if matches!(input.operation, Operation::Logout | Operation::Switch(_))
         && !ctx.headers.contains_key("x-console-account")
         && let Some(id) = ctx.grant.account_id
         && ctx.tx.hold_member(id, user).await.map_err(store_error)?
@@ -133,8 +134,10 @@ pub(super) async fn authorize_console(
     }
     let mut viewer = Viewer { user, admin: false };
     let mut account = None;
-    if !matches!(input.operation, Operation::Session | Operation::Logout)
-        && let Some(id) = ctx.grant.account_id
+    if !matches!(
+        input.operation,
+        Operation::Session | Operation::Logout | Operation::Switch(_)
+    ) && let Some(id) = ctx.grant.account_id
     {
         if !ctx.tx.hold_member(id, user).await.map_err(store_error)? {
             return Err(ApiError::UserAuthenticationFailed);

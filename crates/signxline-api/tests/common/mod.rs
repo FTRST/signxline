@@ -1266,6 +1266,7 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
                     if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
                     if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
@@ -1331,12 +1332,12 @@ macro_rules! fault_tx {
                 self.inner.insert_envelope(account, envelope).await
             }
 
-            async fn update_with_policy(
+            async fn update_versioned(
                 &mut self,
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: &EnvelopeRow,
-expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, StoreError> {
+expected:u64,policy:Option<&signxline_store::WorkflowRow>,edited:Option<OffsetDateTime>,) -> Result<bool, StoreError> {
                 self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
@@ -1347,7 +1348,7 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
                     return Ok(false);
                 }
                 self.inner
-                    .update_with_policy(account,viewer,envelope,expected,policy)
+                    .update_versioned(account,viewer,envelope,expected,policy,edited)
                     .await
             }
 
@@ -1762,6 +1763,8 @@ fault_tx! {
     last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Option<AuditEventRow>, StoreError>;
 
+    edit_revision(account:AccountId,id:EnvelopeId,viewer:&Viewer)->Result<Option<u64>,StoreError>;
+    consistent_list()->Result<(),StoreError>;
     next_people(account:AccountId,viewer:&Viewer,ids:&[EnvelopeId])->Result<Vec<(EnvelopeId,String)>,StoreError>;
     list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;

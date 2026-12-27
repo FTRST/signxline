@@ -155,6 +155,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_access",
         sql: include_str!("../../migrations/sqlite/0020_console_access.sql"),
     },
+    Migration {
+        version: 21,
+        name: "console_revision",
+        sql: include_str!("../../migrations/sqlite/0021_console_revision.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -1089,10 +1094,16 @@ fn push_list_where(
         .push_bind(viewer.user.to_string())
         .push(")");
     if let Some(from) = f.from {
-        q.push(" AND last_status_at >= ").push_bind(millis(from));
+        q.push(" AND ")
+            .push(f.list_time())
+            .push(" >= ")
+            .push_bind(millis(from));
     }
     if let Some(to) = f.to {
-        q.push(" AND last_status_at < ").push_bind(millis(to));
+        q.push(" AND ")
+            .push(f.list_time())
+            .push(" < ")
+            .push_bind(millis(to));
     }
     if let Some(statuses) = &f.statuses {
         push_in(q, "status", statuses.iter().map(|s| s.as_str().to_owned()));
@@ -2432,13 +2443,23 @@ impl Tx for SqliteTx {
         .transpose()
     }
 
-    async fn update_with_policy(
+    async fn edit_revision(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<u64>, StoreError> {
+        sqlx::query("SELECT edit_revision FROM envelope WHERE account_id=? AND id=? AND (? OR sender_user_id=?)").bind(account.to_string()).bind(id.to_string()).bind(viewer.admin).bind(viewer.user.to_string()).fetch_optional(&mut *self.tx).await?.map(|row|u64_from_db(row.try_get("edit_revision")?)).transpose()
+    }
+
+    async fn update_versioned(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         e: &EnvelopeRow,
         expected: u64,
         policy: Option<&crate::WorkflowRow>,
+        edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError> {
         check_account(e.account_id, account)?;
         let done = sqlx::query(
@@ -2447,6 +2468,8 @@ impl Tx for SqliteTx {
                 completed_at = ?, declined_at = ?, voided_at = ?, last_status_at = ?,
                 email_subject = ?, email_blurb = ?, current_routing_order = ?,
                 voided_reason = ?, purge_state = ?, transform_pdf_fields = ?,
+                edit_revision = edit_revision + ?,
+                edit_changed_at = COALESCE(?, edit_changed_at),
                 version = version + 1
              WHERE account_id = ? AND id = ? AND version = ?
                AND (? OR sender_user_id = ?)",
@@ -2466,6 +2489,8 @@ impl Tx for SqliteTx {
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
+        .bind(i64::from(edited.is_some()))
+        .bind(opt_millis(edited))
         .bind(account.to_string())
         .bind(e.id.to_string())
         .bind(u64_to_db(expected)?)
@@ -3041,11 +3066,15 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         filter: &EnvelopeFilter,
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError> {
-        let mut q = QueryBuilder::<Sqlite>::new(format!("SELECT {ENVELOPE_COLUMNS} FROM envelope"));
+        let mut q = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT {ENVELOPE_COLUMNS}, {} AS changed_at FROM envelope",
+            filter.list_time()
+        ));
         push_list_where(&mut q, account, viewer, filter);
-        q.push(" ORDER BY last_status_at");
         if filter.newest_first {
-            q.push(" DESC");
+            q.push(" ORDER BY changed_at DESC");
+        } else {
+            q.push(" ORDER BY last_status_at");
         }
         q.push(", id LIMIT ")
             .push_bind(i64::from(filter.count))
@@ -3056,7 +3085,13 @@ impl Tx for SqliteTx {
             .fetch_all(&mut *self.tx)
             .await?
             .iter()
-            .map(envelope_row)
+            .map(|r| {
+                let mut row = envelope_row(r)?;
+                if filter.newest_first {
+                    row.last_status_at = from_millis(r.try_get("changed_at")?)?;
+                }
+                Ok::<_, StoreError>(row)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         // `BEGIN IMMEDIATE` holds the write lock, so the count sees the same
         // rows as the list.
