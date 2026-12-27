@@ -43,7 +43,7 @@ function apply() {
       <li v-for="(field, i) in fields" :key="field.id || i">
         <button type="button" :disabled="!field.id" :aria-pressed="!!field.id && field.id === selected" @click="emit('select', field.id)">
           {{ label(kinds, field.type) }} · <bdi>{{ person(field.ownerId) }}</bdi>
-          <template v-if="field.label"> · <bdi>{{ visible(field.label) }}</bdi></template>
+          <template v-if="field.label && field.label !== field.type"> · <bdi>{{ visible(field.label) }}</bdi></template>
           · {{ place.page(field.page) }} · {{ place.at(field.box.x, field.box.y) }}
         </button>
         <span v-if="!field.id"> {{ words.unnamed }}</span>

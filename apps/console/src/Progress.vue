@@ -114,7 +114,20 @@ async function load(keep = false) {
   }
 }
 
+// A file that is being prepared shows up by itself, but never over unsaved changes.
+const preparing = computed(() => !!detail.value?.documents.some(d => d.state === "waiting" && !d.remedy));
+let timer: ReturnType<typeof setTimeout> | undefined;
+function look() {
+  clearTimeout(timer);
+  if (!active || !preparing.value || retry.value) return;
+  timer = setTimeout(async () => {
+    if (!document.hidden && !(draft.value && (changed(draft.value) || draft.value.state !== "saved"))) await load(true);
+    look();
+  }, 2000);
+}
+
 let active = true;
+watch([preparing, retry], look);
 async function save(file: FileInfo) {
   retry.value = undefined;
   busy.value = true;
@@ -136,7 +149,7 @@ onMounted(() => {
   heading.value?.focus();
   void load();
 });
-onUnmounted(() => { active = false; });
+onUnmounted(() => { active = false; clearTimeout(timer); });
 </script>
 
 <template>

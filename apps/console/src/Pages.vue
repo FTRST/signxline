@@ -342,7 +342,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .tools { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; }
 .frame { overflow: auto; max-height: 85vh; }
-.sheet { position: relative; outline: 1px solid; background: #fff; }
+.sheet { position: relative; outline: 1px solid; outline-offset: -1px; background: #fff; }
 .sheet img { display: block; width: 100%; height: 100%; }
 /* The page is white in either colour scheme. */
 .field { position: absolute; box-sizing: border-box; margin: 0; padding: 0; min-width: 0; min-height: 0; text-align: start; border-radius: 0; overflow: hidden; border: 2px solid #1a4fa3; color: #1a4fa3;

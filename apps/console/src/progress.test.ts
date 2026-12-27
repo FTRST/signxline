@@ -1,6 +1,9 @@
 import { createApp } from "vue";
 import { expect, it, vi } from "vitest";
+import { accept, clearSession, type Session } from "./api";
 import App from "./App.vue";
+import Progress from "./Progress.vue";
+import { enqueue, keep, work } from "./queue";
 
 it.each(["session", "download", "snapshot", "history"])("progress clears revoked access on %s", async via => {
   const status = via === "session" ? 403 : 400;
@@ -70,6 +73,47 @@ it.each(["session", "download", "snapshot", "history"])("progress clears revoked
     }
   } finally {
     app.unmount(); vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it("progress shows a prepared file by itself, never over unsaved changes", async () => {
+  vi.useFakeTimers();
+  const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
+  let state = "waiting";
+  const fetch = vi.fn(async (url: string) => ({ ok: true, status: 200, json: async () => url.endsWith("/history")
+    ? { version: "1", events: [] } : url.includes("/pages") ? { pages: [] }
+    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "created", rights: ["save"], turns: [],
+      locks: [], people: [], dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], completion: "none", notice: none, defaults: none,
+      workflow: { phase: "draft", visits: [], pauses: [], branches: [], due: [] },
+      documents: [{ id: "1", name: "Lease.pdf", revision: state, state, pages: state === "ready" ? 1 : 0 }] } }));
+  vi.stubGlobal("fetch", fetch);
+  accept({ account: "42", scope: "one", csrf: "t", rights: ["list"] } as unknown as Session);
+  keep("one", 600000);
+  const reads = () => fetch.mock.calls.filter(([url]) => url.endsWith("/envelopes/a")).length;
+  const app = createApp(Progress, { id: "a" });
+  const root = document.createElement("div");
+  try {
+    app.mount(root);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("Lease.pdf · Waiting");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reads()).toBe(2);
+    enqueue("a", [{ op: "setSubject", value: "Typed" }]);
+    state = "ready";
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(reads()).toBe(2);
+    expect(work("a")!.pending).toHaveLength(1);
+    enqueue("a", [{ op: "setSubject", value: "Lease" }]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(root.textContent).toContain("Lease.pdf · Ready");
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(reads()).toBe(3);
+  } finally {
+    app.unmount();
+    keep();
+    clearSession();
     vi.unstubAllGlobals();
     vi.useRealTimers();
   }
