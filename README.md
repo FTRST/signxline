@@ -74,6 +74,9 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   validators check the sealed files. The results are in
   [the matrix](docs/compat/matrix.md). A release needs the same run on its own
   image. `make conformance-prepare` and `make conformance` run it locally.
+- Plan 2.5 (workflows) is built, for the API: pauses, planned and delayed sends,
+  reminders and deadlines, conditional signers, signing in person, documents that
+  only some recipients see, and bulk sending. The pages for it are other plans.
 - Plan 2.2 (the template format) is built. Contracts with blanks, tables and places
   to sign are files that people can read and write; a library turns them into
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
@@ -255,6 +258,11 @@ it.
   `api.default_expiry_days` to 1–3650 days or 0 to disable the default.
   Senders can override it with `notification.expirations`. Changes to the
   installation setting leave sent envelopes alone.
+- **Planned sends, delays, reminders and deadlines** need a process of role `worker`
+  or `all`. While none runs, they wait and are made up for later; a link stops at
+  the deadline all the same. Keep the clocks of all hosts in step. If a mail
+  server breaks off just after it took a message, the message goes out again:
+  an invitation can come twice, but the envelope is never sent twice.
 - **REST API limits.** The `api` section sets the largest document
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
