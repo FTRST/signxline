@@ -133,13 +133,14 @@ impl RequestBody for NotificationDefaults {
     const CONTRACT: ContractType = ContractType::NotificationDefaults;
 }
 
+/// Read by the table of [`crate::account_settings`].
 #[derive(serde::Deserialize)]
-pub(crate) struct AccountSettings {}
+pub(crate) struct AccountSettings(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for AccountSettings {
     const CONTRACT: ContractType = ContractType::AccountSettingsInformation;
 }
 #[derive(serde::Deserialize)]
-pub(crate) struct TabSettings {}
+pub(crate) struct TabSettings(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for TabSettings {
     const CONTRACT: ContractType = ContractType::TabAccountSettings;
 }

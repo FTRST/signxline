@@ -486,16 +486,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     },
             } => {
                 let mut tx = app.store.begin().await.map_err(Failure::other)?;
-                let mut dates = tx.account_dates(account).await.map_err(Failure::other)?;
-                if let Some(value) = date_format {
-                    dates.date_format = value;
-                }
-                if let Some(value) = time_zone {
-                    dates.time_zone = value;
-                }
-                signxline_api::complete::date(&dates, time::OffsetDateTime::now_utc())
-                    .map_err(Failure::other)?;
-                tx.set_account_dates(account, &dates)
+                let change = |dates: &mut signxline_store::DateSettings| {
+                    if let Some(value) = date_format {
+                        dates.date_format = value;
+                    }
+                    if let Some(value) = time_zone {
+                        dates.time_zone = value;
+                    }
+                };
+                let now = time::OffsetDateTime::now_utc();
+                signxline_api::account_settings::set_dates(&mut *tx, account, change, now)
                     .await
                     .map_err(Failure::other)?;
                 tx.commit().await.map_err(Failure::other)?;

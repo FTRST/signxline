@@ -1,9 +1,14 @@
-//! The account's settings (Plan 3.5 spec §3, §6): `GET /settings` and
-//! `GET /settings/tabs`.
+//! The account's settings (Plan 3.5 spec §3, §6, §8): `/settings` and
+//! `/settings/tabs`.
 //!
 //! [`ROWS`] has every property that is shown. A property of the contract
-//! without a row is not offered: it is left out of the answer. So the API never
-//! says that something is on when it does nothing.
+//! without a row is not offered: it is left out of the answer and refused in a
+//! request. So the API never says that something is on when it does nothing.
+//!
+//! `account.settings` holds only what an admin has set, by section:
+//! `{"version": 1, "settings": {}, "notification": {}, "accessCode": {},
+//! "tabs": {}, "password": {}}`. What is missing has its default. The date format
+//! has a column of its own, `account.date_format`.
 //!
 //! Every value is a string, as the contract types it. An object that goes with
 //! a property and is called `…Metadata` in the contract says whether the caller
@@ -12,16 +17,21 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use serde_json::{Map, Value, json};
 use signxline_core::AccountId;
-use signxline_store::{DateSettings, Tx};
+use signxline_store::{AccountChange, DateSettings, Tx};
+use time::OffsetDateTime;
 
-use crate::envelopes::store_error;
+use crate::envelopes::{client_ip, now_millis, optional_json_body, store_error};
 use crate::error::ApiError;
+use crate::fields::asks;
 use crate::guard::Caller;
-use crate::names::{ContractType, Shape};
+use crate::json::{de_str_or_bool, de_str_or_num, parse_json};
+use crate::names::{AccountSettings, ContractType, Shape, TabSettings};
 use crate::state::ApiState;
+
+const SIGN_DATE_FORMAT: &str = "signDateFormat";
 
 /// The object of `/settings` that `/settings/tabs` is about.
 const TABS: &str = "tabAccountSettings";
@@ -37,6 +47,37 @@ const DATE_FORMATS: &[&str] = &[
     "yyyy/MM/dd",
 ];
 
+/// The contract's other date formats. We can't print them yet.
+const LATER_DATE_FORMATS: &[&str] = &[
+    "d/M/yyyy",
+    "dd-MM-yy",
+    "dd-MMM-yy",
+    "dd-MMM-yyyy",
+    "dd MMMM yyyy",
+    "M/d/yyyy",
+    "MM/dd/yy",
+    "MMM-dd-yyyy",
+    "MMM d, yyyy",
+    "MMMM d, yyyy",
+    "yyyy-MMM-dd",
+    "yyyy MMMM d",
+];
+
+/// Not shown, but no error while they ask for nothing, as on an envelope.
+const SILENT: &[&str] = &[
+    "accountNotification.reminders.maximumReminderCount",
+    "accountNotification.reminders.smartReminderEnabled",
+];
+
+/// The action of a change of settings in `account_change`.
+const SETTINGS_ACTION: &str = "settings";
+
+/// The version of what `account.settings` holds.
+const VERSION: u32 = 1;
+
+/// The longest expiry, warning and reminder time, in days (D-0252).
+const MAX_DAYS: u32 = 3650;
+
 /// One property that is shown.
 #[derive(Clone, Copy)]
 struct Property {
@@ -50,7 +91,6 @@ struct Property {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
     /// An admin can change it, and the change works at once.
-    #[allow(dead_code, reason = "none can be changed before there is a PUT")]
     Enforced,
     /// A fact about this server or this account.
     Fixed,
@@ -60,10 +100,76 @@ enum Class {
 enum Kind {
     /// `true` or `false`.
     Flag,
-    Number,
-    /// One of these words.
-    Word(&'static [&'static str]),
+    /// An integer from 0 to this.
+    Number(u32),
+    /// One of `words`. Those in `later` are in the contract but not built.
+    Word {
+        words: &'static [&'static str],
+        later: &'static [&'static str],
+    },
     Text,
+}
+
+impl Kind {
+    /// The value sent at `path`, as an answer shows it.
+    fn read(self, path: &str, value: &Value) -> Result<String, ApiError> {
+        let wrong_type = || ApiError::InvalidRequestBody {
+            path: Some(path.to_owned()),
+        };
+        match self {
+            Kind::Flag => match de_str_or_bool(value) {
+                Ok(flag) => Ok(flag.to_string()),
+                Err(_) => Err(wrong_type()),
+            },
+            Kind::Number(_) => {
+                let text = de_str_or_num(value).map_err(|_| wrong_type())?;
+                let digits = text.bytes().all(|b| b.is_ascii_digit());
+                match text.parse::<u32>() {
+                    Ok(number) if digits => Ok(number.to_string()),
+                    _ => Err(invalid(path)),
+                }
+            }
+            Kind::Word { .. } | Kind::Text => {
+                value.as_str().map(str::to_owned).ok_or_else(wrong_type)
+            }
+        }
+    }
+
+    /// Whether an admin may set `value` at `path`.
+    fn check(self, path: &str, value: &str) -> Result<(), ApiError> {
+        match self {
+            Kind::Number(max) if value.parse().is_ok_and(|n: u32| n > max) => Err(invalid(path)),
+            Kind::Word { later, .. } if later.contains(&value) => {
+                Err(ApiError::UnsupportedOption(path.to_owned()))
+            }
+            Kind::Word { words, .. } if !words.contains(&value) => Err(invalid(path)),
+            _ => Ok(()),
+        }
+    }
+
+    /// `value` as it is stored.
+    fn store(self, value: &str) -> Value {
+        match self {
+            Kind::Flag => json!(value == "true"),
+            Kind::Number(_) => value.parse::<u32>().map_or(Value::Null, |n| json!(n)),
+            Kind::Word { .. } | Kind::Text => json!(value),
+        }
+    }
+
+    /// The inverse of [`Kind::store`]. None if it can't have made `stored`.
+    fn load(self, stored: &Value) -> Option<String> {
+        let value = match stored {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        (self.store(&value) == *stored && self.check("", &value).is_ok()).then_some(value)
+    }
+}
+
+fn invalid(path: &str) -> ApiError {
+    ApiError::InvalidParameterAt {
+        path: path.to_owned(),
+    }
 }
 
 /// Where the value comes from while no admin has set one.
@@ -100,19 +206,28 @@ const fn off(path: &'static str) -> Property {
     fixed(path, Kind::Flag, Origin::Is("false"))
 }
 
-const fn zero(path: &'static str) -> Property {
-    fixed(path, Kind::Number, Origin::Is("0"))
+const fn only(words: &'static [&'static str]) -> Kind {
+    Kind::Word { words, later: &[] }
 }
 
-/// Every property that is shown. What an admin will be able to change stays
-/// fixed until the server acts on it.
+/// A number of days.
+const fn zero(path: &'static str) -> Property {
+    fixed(path, Kind::Number(MAX_DAYS), Origin::Is("0"))
+}
+
+/// Every property that is shown. Those of spec §3.2 stay fixed until the server
+/// acts on them.
 const ROWS: &[Property] = &[
-    // To be enforced (spec §3.2).
-    fixed(
-        "signDateFormat",
-        Kind::Word(DATE_FORMATS),
-        Origin::Of(|f| f.dates.date_format.clone()),
-    ),
+    // Spec §3.2. The signing page and the PDF read this one from its column.
+    Property {
+        path: SIGN_DATE_FORMAT,
+        kind: Kind::Word {
+            words: DATE_FORMATS,
+            later: LATER_DATE_FORMATS,
+        },
+        class: Class::Enforced,
+        value: Origin::Of(|f| f.dates.date_format.clone()),
+    },
     fixed(
         "accountNotification.expirations.expireEnabled",
         Kind::Flag,
@@ -120,7 +235,7 @@ const ROWS: &[Property] = &[
     ),
     fixed(
         "accountNotification.expirations.expireAfter",
-        Kind::Number,
+        Kind::Number(MAX_DAYS),
         Origin::Of(|f| f.expiry_days.to_string()),
     ),
     zero("accountNotification.expirations.expireWarn"),
@@ -129,7 +244,12 @@ const ROWS: &[Property] = &[
     zero("accountNotification.reminders.reminderFrequency"),
     off("envelopeStampingDefaultValue"),
     off("accessCodeFormat.formatRequired"),
-    zero("accessCodeFormat.minimumLength"),
+    fixed(
+        "accessCodeFormat.minimumLength",
+        // An access code has at most 50 characters.
+        Kind::Number(50),
+        Origin::Is("0"),
+    ),
     off("accessCodeFormat.letterRequired"),
     off("accessCodeFormat.numberRequired"),
     off("accessCodeFormat.specialCharacterRequired"),
@@ -161,10 +281,10 @@ const ROWS: &[Property] = &[
     off("require21CFRpt11Compliance"),
     off("singleSignOnEnabled"),
     off("signTimeShowAmPm"),
-    fixed("signTimeFormat", Kind::Word(&["none"]), Origin::Is("none")),
+    fixed("signTimeFormat", only(&["none"]), Origin::Is("none")),
     fixed(
         "documentConversionRestrictions",
-        Kind::Word(&["no_restrictions"]),
+        only(&["no_restrictions"]),
         Origin::Is("no_restrictions"),
     ),
     fixed(
@@ -174,17 +294,17 @@ const ROWS: &[Property] = &[
     ),
     fixed(
         "signingSessionTimeout",
-        Kind::Number,
+        Kind::Number(u32::MAX),
         Origin::Of(|f| f.idle_minutes.to_string()),
     ),
     fixed(
         "bulkSendMaxCopiesInBatch",
-        Kind::Number,
+        Kind::Number(u32::MAX),
         Origin::Of(|_| crate::bulk::MAX_COPIES.to_string()),
     ),
     fixed(
         "bulkSendMaxUnprocessedEnvelopesCount",
-        Kind::Number,
+        Kind::Number(u32::MAX),
         Origin::Of(|_| crate::bulk::LIMIT.to_string()),
     ),
     on("tabAccountSettings.tabDataLabelEnabled"),
@@ -201,18 +321,26 @@ const ROWS: &[Property] = &[
     off("tabAccountSettings.sharedCustomTabsEnabled"),
 ];
 
-/// The settings of an account, as one transaction sees them.
-struct Current {
-    /// The value of each of [`ROWS`], in their order.
-    values: Vec<String>,
+/// A value that a request changes.
+struct Change {
+    /// Its place in the rows.
+    row: usize,
+    new: String,
 }
 
-impl Current {
-    async fn read(
-        tx: &mut dyn Tx,
-        state: &ApiState,
-        account: AccountId,
-    ) -> Result<Current, ApiError> {
+/// The settings of an account, as one transaction sees them.
+struct Current<'r> {
+    /// [`ROWS`], except in tests.
+    rows: &'r [Property],
+    /// The value of each row, in their order.
+    values: Vec<String>,
+    dates: DateSettings,
+    /// `account.settings`, with what this version doesn't know.
+    stored: Map<String, Value>,
+}
+
+impl Current<'static> {
+    async fn read(tx: &mut dyn Tx, state: &ApiState, account: AccountId) -> Result<Self, ApiError> {
         let dates = tx.account_dates(account).await.map_err(store_error)?;
         let row = tx.get_account(account).await.map_err(store_error)?;
         let row = row.ok_or_else(|| ApiError::internal("account settings", &"no such account"))?;
@@ -222,19 +350,141 @@ impl Current {
             expiry_days: state.config.default_expiry_days,
             idle_minutes: state.session_idle.as_secs() / 60,
         };
-        let values = ROWS.iter().map(|row| match row.value {
-            Origin::Is(value) => value.to_owned(),
-            Origin::Of(value) => value(&facts),
-        });
-        Ok(Current {
-            values: values.collect(),
+        Current::new(ROWS, facts, row.settings).map_err(|place| {
+            // Never the defaults: that could turn a rule off.
+            let error = format!("account {account}: {place} is damaged");
+            ApiError::internal("account settings", &error)
         })
+    }
+}
+
+impl<'r> Current<'r> {
+    /// The error is the place in `stored` that no version so far has written.
+    fn new(rows: &'r [Property], facts: Facts, stored: Value) -> Result<Self, String> {
+        let Value::Object(stored) = stored else {
+            return Err("the whole".to_owned());
+        };
+        if !stored.is_empty() && stored.get("version") != Some(&json!(VERSION)) {
+            return Err("version".to_owned());
+        }
+        for section in ["settings", "notification", "accessCode", "tabs", "password"] {
+            if stored.get(section).is_some_and(|value| !value.is_object()) {
+                return Err(section.to_owned());
+            }
+        }
+        let mut values = Vec::with_capacity(rows.len());
+        for row in rows {
+            let set = place(row).and_then(|(section, name)| stored.get(section)?.get(name));
+            values.push(match (set, row.value) {
+                (Some(set), _) => row.kind.load(set).ok_or_else(|| row.path.to_owned())?,
+                (None, Origin::Is(value)) => value.to_owned(),
+                (None, Origin::Of(value)) => value(&facts),
+            });
+        }
+        Ok(Current {
+            rows,
+            values,
+            dates: facts.dates,
+            stored,
+        })
+    }
+
+    /// What `body`, an `accountSettingsInformation`, changes. The error is about
+    /// the first property that can't be taken, in the order of the contract.
+    fn changes(&self, body: &Map<String, Value>) -> Result<Vec<Change>, ApiError> {
+        let mut found = Vec::new();
+        self.collect(
+            ContractType::AccountSettingsInformation,
+            "",
+            body,
+            &mut found,
+        )?;
+        Ok(found)
+    }
+
+    /// [`Current::changes`] for the `object` whose path is `at`.
+    fn collect(
+        &self,
+        object: ContractType,
+        at: &str,
+        body: &Map<String, Value>,
+        found: &mut Vec<Change>,
+    ) -> Result<(), ApiError> {
+        for (name, shape) in object.fields() {
+            let Some(value) = body.get(*name).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            // It is only ever an answer.
+            if name.ends_with("Metadata") {
+                continue;
+            }
+            let path = format!("{at}{name}");
+            if let Some(row) = self.rows.iter().position(|row| row.path == path) {
+                found.extend(self.change(row, value)?);
+                continue;
+            }
+            let inside = format!("{path}.");
+            match shape {
+                Shape::Object(inner)
+                    if self.rows.iter().any(|row| row.path.starts_with(&inside)) =>
+                {
+                    let body = value
+                        .as_object()
+                        .ok_or(ApiError::InvalidRequestBody { path: Some(path) })?;
+                    self.collect(*inner, &inside, body, found)?;
+                }
+                _ if SILENT.contains(&path.as_str()) && !asks(value).unwrap_or(true) => {}
+                _ => return Err(ApiError::UnsupportedOption(path)),
+            }
+        }
+        Ok(())
+    }
+
+    /// The change to `value`, or none if it is the value already. So a client may
+    /// send back what it got, also a value that only the operator can set.
+    fn change(&self, at: usize, value: &Value) -> Result<Option<Change>, ApiError> {
+        let row = &self.rows[at];
+        let new = row.kind.read(row.path, value)?;
+        if new == self.values[at] {
+            return Ok(None);
+        }
+        // A number out of range is one also where no number can be set.
+        if row.class == Class::Enforced || matches!(row.kind, Kind::Number(_)) {
+            row.kind.check(row.path, &new)?;
+        }
+        if row.class == Class::Fixed {
+            return Err(ApiError::UnsupportedOption(row.path.to_owned()));
+        }
+        Ok(Some(Change { row: at, new }))
+    }
+
+    /// Makes the changes, and returns the old and the new values for the record.
+    fn apply(&mut self, changes: Vec<Change>) -> Map<String, Value> {
+        let mut record = Map::new();
+        for Change { row: at, new } in changes {
+            let row = &self.rows[at];
+            let new_value = row.kind.store(&new);
+            match place(row) {
+                Some((section, name)) => {
+                    self.stored.insert("version".to_owned(), json!(VERSION));
+                    let section = self.stored.entry(section).or_insert_with(|| json!({}));
+                    section[name] = new_value.clone();
+                }
+                None => self.dates.date_format.clone_from(&new),
+            }
+            let old = std::mem::replace(&mut self.values[at], new);
+            record.insert(
+                row.path.to_owned(),
+                json!({"old": row.kind.store(&old), "new": new_value}),
+            );
+        }
+        record
     }
 
     /// The contract's `accountSettingsInformation`.
     fn answer(&self, admin: bool) -> Map<String, Value> {
         let mut answer = Map::new();
-        for (row, value) in ROWS.iter().zip(&self.values) {
+        for (row, value) in self.rows.iter().zip(&self.values) {
             let mut object = &mut answer;
             let (parents, name) = split(row.path);
             for parent in parents {
@@ -247,7 +497,7 @@ impl Current {
                 let mut about = json!({
                     "rights": if editable { "editable" } else { "read_only" },
                 });
-                if let Kind::Word(words) = row.kind {
+                if let Kind::Word { words, .. } = row.kind {
                     about["options"] = json!(words);
                 }
                 object.insert(metadata.to_owned(), about);
@@ -255,6 +505,22 @@ impl Current {
         }
         answer
     }
+}
+
+/// The section of `account.settings` and the name there of a value that an admin
+/// can set. None for one that isn't stored there.
+fn place(row: &Property) -> Option<(&'static str, &'static str)> {
+    if row.class == Class::Fixed || row.path == SIGN_DATE_FORMAT {
+        return None;
+    }
+    let (_, name) = split(row.path);
+    let section = match row.path.split('.').next() {
+        Some("accountNotification") => "notification",
+        Some("accessCodeFormat") => "accessCode",
+        Some(TABS) => "tabs",
+        _ => "settings",
+    };
+    Some((section, name))
 }
 
 /// The names of the objects that `path` is in, and its own.
@@ -292,7 +558,10 @@ fn metadata(path: &'static str) -> Option<&'static str> {
 }
 
 /// The settings as the caller gets them, read in a transaction of their own.
-async fn read(state: &ApiState, caller: &Caller) -> Result<Map<String, Value>, ApiError> {
+pub(crate) async fn read(
+    state: &ApiState,
+    caller: &Caller,
+) -> Result<Map<String, Value>, ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let current = Current::read(&mut *tx, state, caller.account.id).await?;
     tx.rollback().await.map_err(store_error)?;
@@ -316,11 +585,243 @@ pub async fn get_tab_settings(
     Ok(Json(settings.remove(TABS).unwrap_or_default()))
 }
 
+/// `Settings_PutSettings`: only what is sent changes. The answer has no body.
+pub async fn put_settings(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    req: Request,
+) -> Result<(), ApiError> {
+    admin_only(&caller)?;
+    let ip = client_ip(&req);
+    let AccountSettings(body) = parse_json(&optional_json_body(req).await?)?;
+    write(&state, &caller, ip, &body).await?;
+    Ok(())
+}
+
+/// `TabSettings_PutSettings`: as [`put_settings`] with only these settings, and
+/// an error names their place there.
+pub async fn put_tab_settings(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    admin_only(&caller)?;
+    let ip = client_ip(&req);
+    let TabSettings(tabs) = parse_json(&optional_json_body(req).await?)?;
+    let body = Map::from_iter([(TABS.to_owned(), Value::Object(tabs))]);
+    let mut settings = write(&state, &caller, ip, &body).await?;
+    Ok(Json(settings.remove(TABS).unwrap_or_default()))
+}
+
+fn admin_only(caller: &Caller) -> Result<(), ApiError> {
+    if caller.viewer.admin {
+        Ok(())
+    } else {
+        Err(ApiError::UserLacksPermissions)
+    }
+}
+
+/// Changes what `body` asks for, all of it or nothing, with its record, and
+/// returns the settings after it.
+async fn write(
+    state: &ApiState,
+    caller: &Caller,
+    client_ip: Option<String>,
+    body: &Map<String, Value>,
+) -> Result<Map<String, Value>, ApiError> {
+    let account = caller.account.id;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    // Before anything is read, so that no other admin's change is lost.
+    let locked = tx.lock_account_settings(account).await;
+    locked.map_err(store_error)?;
+    let mut current = Current::read(&mut *tx, state, account).await?;
+    let changes = current.changes(body)?;
+    if changes.is_empty() {
+        tx.rollback().await.map_err(store_error)?;
+        return Ok(current.answer(true));
+    }
+    let record = current.apply(changes);
+    let names = record.keys().cloned().collect::<Vec<_>>().join(", ");
+    let stored = Value::Object(current.stored.clone());
+    let written = tx.set_account_settings(account, &stored).await;
+    written.map_err(store_error)?;
+    let written = tx.set_account_dates(account, &current.dates).await;
+    written.map_err(store_error)?;
+    let user = &caller.guard.principal.user;
+    let change = AccountChange {
+        account_id: account,
+        at: now_millis(&*state.oauth.clock),
+        actor: Some((user.id, user.name.clone())),
+        client_ip,
+        action: SETTINGS_ACTION.to_owned(),
+        details: Value::Object(record),
+    };
+    let recorded = tx.append_account_change(&change).await;
+    recorded.map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
+    tracing::info!(%account, user = %user.id, properties = %names, "account settings changed");
+    Ok(current.answer(true))
+}
+
+/// The operator's change of how the account writes dates. A new format is
+/// recorded without a user. False if nothing changes.
+pub async fn set_dates(
+    tx: &mut dyn Tx,
+    account: AccountId,
+    change: impl FnOnce(&mut DateSettings) + Send,
+    at: OffsetDateTime,
+) -> anyhow::Result<bool> {
+    tx.lock_account_settings(account).await?;
+    let before = tx.account_dates(account).await?;
+    let mut dates = before.clone();
+    change(&mut dates);
+    crate::complete::date(&dates, at)?;
+    if dates == before {
+        return Ok(false);
+    }
+    tx.set_account_dates(account, &dates).await?;
+    if dates.date_format != before.date_format {
+        let details = json!({
+            SIGN_DATE_FORMAT: {"old": before.date_format, "new": dates.date_format},
+        });
+        tx.append_account_change(&AccountChange {
+            account_id: account,
+            at,
+            actor: None,
+            client_ip: None,
+            action: SETTINGS_ACTION.to_owned(),
+            details,
+        })
+        .await?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{ROWS, metadata, parent, split};
+    use serde_json::{Map, Value, json};
+    use signxline_store::DateSettings;
+
+    use super::{Class, Current, Facts, Property, ROWS, metadata, parent, split};
+
+    fn facts() -> Facts {
+        Facts {
+            account_name: "Account".to_owned(),
+            dates: DateSettings {
+                date_format: "MM/dd/yyyy".to_owned(),
+                time_zone: "UTC".to_owned(),
+            },
+            expiry_days: 120,
+            idle_minutes: 20,
+        }
+    }
+
+    /// The rows as if an admin could change all of them.
+    fn enforced() -> Vec<Property> {
+        let enforce = |row: &Property| Property {
+            class: Class::Enforced,
+            ..*row
+        };
+        ROWS.iter().map(enforce).collect()
+    }
+
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn partial_updates_merge() {
+        let rows = enforced();
+        let mut stored = json!({});
+        for (body, record, after) in [
+            (
+                json!({"accessCodeFormat": {"minimumLength": "6"}}),
+                json!({"accessCodeFormat.minimumLength": {"old": 0, "new": 6}}),
+                json!({"version": 1, "accessCode": {"minimumLength": 6}}),
+            ),
+            (
+                json!({
+                    "allowBulkSend": "false",
+                    "accessCodeFormat": {"formatRequired": true, "minimumLength": 6},
+                }),
+                json!({
+                    "allowBulkSend": {"old": true, "new": false},
+                    "accessCodeFormat.formatRequired": {"old": false, "new": true},
+                }),
+                json!({
+                    "version": 1,
+                    "settings": {"allowBulkSend": false},
+                    "accessCode": {"minimumLength": 6, "formatRequired": true},
+                }),
+            ),
+            (
+                json!({
+                    "accountNotification": {"reminders": {"reminderDelay": 3}},
+                    "tabAccountSettings": {"noteTabsEnabled": false},
+                }),
+                json!({
+                    "accountNotification.reminders.reminderDelay": {"old": 0, "new": 3},
+                    "tabAccountSettings.noteTabsEnabled": {"old": true, "new": false},
+                }),
+                json!({
+                    "version": 1,
+                    "settings": {"allowBulkSend": false},
+                    "accessCode": {"minimumLength": 6, "formatRequired": true},
+                    "notification": {"reminderDelay": 3},
+                    "tabs": {"noteTabsEnabled": false},
+                }),
+            ),
+        ] {
+            let mut current = Current::new(&rows, facts(), stored).unwrap();
+            let changes = current.changes(&object(body)).unwrap();
+            assert_eq!(Value::Object(current.apply(changes)), record);
+            stored = Value::Object(current.stored.clone());
+            assert_eq!(stored, after);
+            // What is read back is what was shown.
+            let again = Current::new(&rows, facts(), stored.clone()).unwrap();
+            assert_eq!(again.answer(true), current.answer(true));
+        }
+    }
+
+    /// Written by a later version of the same shape.
+    #[test]
+    fn unknown_settings_are_kept() {
+        let rows = enforced();
+        let stored = json!({"version": 1, "later": [1], "tabs": {"later": "x"}});
+        let mut current = Current::new(&rows, facts(), stored).unwrap();
+        let body = object(json!({"tabAccountSettings": {"textTabsEnabled": false}}));
+        let changes = current.changes(&body).unwrap();
+        current.apply(changes);
+        assert_eq!(
+            Value::Object(current.stored),
+            json!({
+                "version": 1,
+                "later": [1],
+                "tabs": {"later": "x", "textTabsEnabled": false},
+            })
+        );
+    }
+
+    #[test]
+    fn damaged_values_are_refused() {
+        let rows = enforced();
+        for (section, name, value) in [
+            ("settings", "allowBulkSend", json!("true")),
+            ("settings", "allowBulkSend", json!(null)),
+            ("accessCode", "minimumLength", json!("6")),
+            ("accessCode", "minimumLength", json!(51)),
+            ("accessCode", "minimumLength", json!(-1)),
+            ("accessCode", "minimumLength", json!(1.0)),
+            ("tabs", "textTabsEnabled", json!(1)),
+        ] {
+            let stored = json!({"version": 1, section: {name: value}});
+            let error = Current::new(&rows, facts(), stored.clone()).err();
+            let error = error.unwrap_or_else(|| panic!("{stored}"));
+            assert!(error.ends_with(name), "{stored}: {error}");
+        }
+    }
 
     #[test]
     fn every_row_is_in_the_contract() {

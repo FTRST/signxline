@@ -736,4 +736,39 @@ async fn account_dates() {
     let after = tx.account_dates(account).await.unwrap();
     assert_eq!(after.time_zone, "UTC");
     assert_eq!(after.date_format, "yyyy-MM-dd");
+    tx.rollback().await.unwrap();
+
+    // The formats of the seed and of the command are recorded without a user. The
+    // time zone isn't, nor is what changes nothing.
+    apply_seed(&app, &seed).await.unwrap();
+    for format in ["dd.MM.yyyy", "dd.MM.yyyy", "dd-MM"] {
+        let set = Command::cargo_bin("signxline")
+            .unwrap()
+            .arg("--config")
+            .arg(&yaml)
+            .args(["account", "set", "--account", A1, "--date-format", format])
+            .output()
+            .unwrap();
+        assert_eq!(set.status.success(), format == "dd.MM.yyyy");
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let changes = tx.account_changes(account).await.unwrap();
+    let formats = changes.iter().map(|(seq, change)| {
+        assert_eq!((&change.actor, &change.client_ip), (&None, &None));
+        assert_eq!(change.action, "settings");
+        let format = &change.details["signDateFormat"];
+        (
+            *seq,
+            format["old"].as_str().unwrap(),
+            format["new"].as_str().unwrap(),
+        )
+    });
+    assert_eq!(
+        formats.collect::<Vec<_>>(),
+        [
+            (1, "MM/dd/yyyy", "yyyy-MM-dd"),
+            (2, "yyyy-MM-dd", "dd.MM.yyyy")
+        ]
+    );
+    assert_eq!(tx.account_changes(A2.parse().unwrap()).await.unwrap(), []);
 }

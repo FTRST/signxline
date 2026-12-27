@@ -113,7 +113,7 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 **Tests** (`storetest/account_settings.rs`, on both drivers):
 
 - [ ] `account_rename_keeps_settings`: an upsert from an old copy changes only the name.
-- [ ] `account_settings_wait_for_the_lock`: two transactions that each add a key under the
+- [ ] `account_settings_are_locked`: two transactions that each add a key under the
   lock leave both keys.
 - [ ] `account_changes_in_order`: `seq` per account, with and without a user, all columns.
 - [ ] `account_field_ids_not_reused`: IDs start at 1,000,000,000, count per account, and a
@@ -127,16 +127,16 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 
 **Files:** modify `crates/signxline-api/src/{account_settings,account,routes}.rs`,
 `crates/signxline-api/tests/account_settings.rs`, `apps/signxline/src/{cli,seed}.rs`,
-`apps/signxline/tests/{cli,seed}.rs`.
+`apps/signxline/tests/{isolation,seed}.rs`.
 
 **Interfaces:**
 
 - `put_settings` (200, empty body), `put_tab_settings` (200, `tabAccountSettings`).
-- `changes(rows: &[Property], root: ContractType, body: &Map<String, Value>, current: &Current) -> Result<Vec<Change>, ApiError>`:
+- `Current::changes(&self, body: &Map<String, Value>) -> Result<Vec<Change>, ApiError>`:
   walks the body in the contract's order; the first property that can't be taken is the error.
-- `Current::apply(&mut self, &[Change])`, then `check(&Current) -> Result<(), ApiError>` for rules
-  between properties (tasks 4 and 8 fill it).
-- `pub async fn set_dates(tx: &mut dyn Tx, account: AccountId, change: impl FnOnce(&mut DateSettings), at: OffsetDateTime) -> anyhow::Result<bool>`:
+- `Current::apply(&mut self, Vec<Change>) -> Map<String, Value>` returns the old and new values
+  for the record. Task 4 adds the check of rules between properties after it.
+- `pub async fn set_dates(tx: &mut dyn Tx, account: AccountId, change: impl FnOnce(&mut DateSettings) + Send, at: OffsetDateTime) -> anyhow::Result<bool>`:
   the operator's change of the dates, locked and recorded without a user. Used by
   `signxline account set` and the seed.
 - `signDateFormat` becomes `Enforced` here: its column is read by the page and the PDF
@@ -160,7 +160,8 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 - [ ] `account_with_settings`: `include_account_settings` in any form.
 - [ ] Unit test `partial_updates_merge`: with all rows enforced, two changes of different
   properties both stay, and a key this version doesn't know is kept.
-- [ ] `cli.rs`, `seed.rs`: the operator's date format is recorded without a user, a repeat isn't.
+- [ ] `seed.rs::account_dates`: the date format of the command and of the seed is recorded
+  without a user, a repeat isn't.
 
 ### Task 4: Notification defaults
 

@@ -3,15 +3,19 @@
 
 mod common;
 
+use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Method, StatusCode};
 use common::{
-    Env, account_path, assert_code, env, env_built, error_code, on_both_databases, on_postgres,
+    CommitMode, Env, account_path, assert_code, env, env_built, error_code, on_both_databases,
+    on_postgres, t0,
 };
 use serde_json::{Map, Value, json};
-use signxline_api::{ApiConfig, ContractType};
-use signxline_store::Role;
+use signxline_api::{ApiConfig, ContractType, Shape};
+use signxline_store::{AccountChange, Role};
 
 const GET: &str = "Settings_GetSettings";
+const PUT: &str = "Settings_PutSettings";
+const PUT_TABS: &str = "TabSettings_PutSettings";
 const GET_TABS: &str = "TabSettings_GetTabSettings";
 const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED_IN_THIS_RELEASE";
 
@@ -19,6 +23,14 @@ on_both_databases! {
     defaults_are_todays,
     facts_of_the_server_show,
     members_read,
+    every_property_has_a_class,
+    an_echo_changes_nothing,
+    fixed_settings_refuse_another_value,
+    wrong_types_and_ranges,
+    only_admins_write,
+    changes_are_recorded,
+    damaged_settings_are_an_error,
+    account_with_settings,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -269,4 +281,357 @@ async fn later_operations_are_refused() {
         let (status, _, answer) = e.call(operation, method, &path, Some(&token), body).await;
         assert_code(&(status, answer), NOT_IMPLEMENTED);
     }
+}
+
+// ------------------------------------------------------------------ writes
+
+/// `PUT /settings` with `body`: the status and the answer.
+async fn put(e: &Env, token: &str, body: &Value) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, "/settings");
+    let (status, _, answer) = e
+        .call(PUT, Method::PUT, &path, Some(token), Some(body))
+        .await;
+    (status, answer)
+}
+
+/// As [`put`], which must be accepted without an answer.
+async fn put_ok(e: &Env, token: &str, body: &Value) {
+    let got = put(e, token, body).await;
+    assert_eq!(got, (StatusCode::OK, Value::Null), "{body}");
+}
+
+/// The recorded changes of account A.
+async fn changes(e: &Env) -> Vec<AccountChange> {
+    let mut tx = e.store.begin().await.unwrap();
+    let changes = tx.account_changes(e.a.id).await.unwrap();
+    changes.into_iter().map(|(_, change)| change).collect()
+}
+
+/// `{"a": {"b": value}}` for the path `a.b`.
+fn nested(path: &str, value: Value) -> Value {
+    path.rsplit('.')
+        .fold(value, |value, name| json!({name: value}))
+}
+
+/// `value` at `path` in `settings`.
+fn at<'a>(settings: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(settings, |v, name| v.get(name))
+}
+
+/// Every property of `object`, with its path. An object that GET shows is
+/// followed; any other is one property.
+fn properties(object: ContractType, prefix: &str, shown: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, shape) in object.fields() {
+        let path = format!("{prefix}{name}");
+        match shape {
+            Shape::Object(inner) if !name.ends_with("Metadata") && at(shown, &path).is_some() => {
+                found.extend(properties(*inner, &format!("{path}."), shown));
+            }
+            _ => found.push(path),
+        }
+    }
+    found
+}
+
+async fn every_property_has_a_class() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let shown = read(&e, &token).await;
+    let all = properties(ContractType::AccountSettingsInformation, "", &shown);
+    assert!(all.len() > 400, "{}", all.len());
+    let (mut fixed, mut refused) = (0, 0);
+    for path in &all {
+        if path.ends_with("Metadata") {
+            put_ok(&e, &token, &nested(path, json!({"rights": "editable"}))).await;
+            continue;
+        }
+        let other = match at(&shown, path).map(|v| v.as_str().unwrap()) {
+            Some("true") => json!("false"),
+            // `false` also when it isn't offered, except for these two, which
+            // an envelope takes as well when they ask for nothing.
+            None if !SILENT.contains(&path.as_str()) => json!("false"),
+            None | Some("false") => json!("true"),
+            Some(number) if number.parse::<u32>().is_ok() => json!("7"),
+            Some(_) => json!("other"),
+        };
+        if path == "signDateFormat" {
+            continue;
+        }
+        let got = put(&e, &token, &nested(path, other)).await;
+        assert_code(&got, NOT_IMPLEMENTED);
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.ends_with(&format!(": {path}")), "{path}: {message}");
+        if at(&shown, path).is_some() {
+            fixed += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    assert!(
+        fixed > 50 && refused > 200,
+        "{fixed} fixed, {refused} refused"
+    );
+    for path in SILENT {
+        put_ok(&e, &token, &nested(path, json!("false"))).await;
+    }
+    assert_eq!(read(&e, &token).await, shown);
+    assert_eq!(changes(&e).await, []);
+}
+
+/// Not shown, but no error while they ask for nothing.
+const SILENT: [&str; 2] = [
+    "accountNotification.reminders.maximumReminderCount",
+    "accountNotification.reminders.smartReminderEnabled",
+];
+
+async fn an_echo_changes_nothing() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let mut dates = tx.account_dates(e.a.id).await.unwrap();
+    // A format that no admin can set.
+    dates.date_format = "dd/MM/yyyy".to_owned();
+    tx.set_account_dates(e.a.id, &dates).await.unwrap();
+    tx.commit().await.unwrap();
+    let settings = read(&e, &token).await;
+    for body in [
+        settings.clone(),
+        json!({}),
+        json!({"signDateFormat": null, "accessCodeFormat": null, "idCheckRequired": null}),
+        json!({"accessCodeFormat": {}}),
+        // Not in the contract.
+        json!({"unheardOf": "true", "tabAccountSettings": {"unheardOf": 1}}),
+    ] {
+        put_ok(&e, &token, &body).await;
+    }
+    let path = account_path(e.a.id, "/settings");
+    let (status, _, body) = e.call(PUT, Method::PUT, &path, Some(&token), None).await;
+    assert_eq!((status, body), (StatusCode::OK, Value::Null), "no body");
+
+    let path = account_path(e.a.id, "/settings/tabs");
+    let tabs = &settings["tabAccountSettings"];
+    for body in [tabs, &json!({}), &json!({"TEXTTABSENABLED": true})] {
+        let (status, _, answer) = e
+            .call(PUT_TABS, Method::PUT, &path, Some(&token), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer, *tabs);
+    }
+    assert_eq!(read(&e, &token).await, settings);
+    assert_eq!(changes(&e).await, []);
+}
+
+async fn fixed_settings_refuse_another_value() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    // The first one in the contract's order is named, not in the body's.
+    let body = json!({
+        "usesAPI": "false",
+        "signDateFormat": "yyyy-MM-dd",
+        "accountName": "Mine",
+    });
+    let got = put(&e, &token, &body).await;
+    assert_code(&got, NOT_IMPLEMENTED);
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.ends_with(": accountName"), "{message}");
+    assert!(!message.contains("Mine"));
+
+    let path = account_path(e.a.id, "/settings/tabs");
+    let body = json!({"drawTabsEnabled": true});
+    let (status, _, answer) = e
+        .call(PUT_TABS, Method::PUT, &path, Some(&token), Some(&body))
+        .await;
+    assert_code(&(status, answer.clone()), NOT_IMPLEMENTED);
+    let message = answer["message"].as_str().unwrap();
+    assert!(message.ends_with(": tabAccountSettings.drawTabsEnabled"));
+    assert_eq!(values(&read(&e, &token).await), defaults());
+    assert_eq!(changes(&e).await, []);
+}
+
+async fn wrong_types_and_ranges() {
+    const BODY: &str = "INVALID_REQUEST_BODY";
+    const PARAMETER: &str = "INVALID_REQUEST_PARAMETER";
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    // Every form of the value that holds now.
+    for (path, value) in [
+        ("usesAPI", json!(true)),
+        ("usesAPI", json!("TRUE")),
+        ("accountNotification.expirations.expireAfter", json!(120)),
+        ("accountNotification.expirations.expireAfter", json!("120")),
+    ] {
+        put_ok(&e, &token, &nested(path, value)).await;
+    }
+    for (path, value, code) in [
+        ("usesAPI", json!("yes"), BODY),
+        ("usesAPI", json!(1), BODY),
+        ("signDateFormat", json!(1), BODY),
+        ("accountName", json!({}), BODY),
+        ("accessCodeFormat", json!("true"), BODY),
+        ("accessCodeFormat.minimumLength", json!(1.5), BODY),
+        ("accessCodeFormat.minimumLength", json!(true), BODY),
+        ("accessCodeFormat.minimumLength", json!(-1), PARAMETER),
+        ("accessCodeFormat.minimumLength", json!("+1"), PARAMETER),
+        ("accessCodeFormat.minimumLength", json!("six"), PARAMETER),
+        ("accessCodeFormat.minimumLength", json!(51), PARAMETER),
+        (
+            "accountNotification.reminders.reminderDelay",
+            json!("3651"),
+            PARAMETER,
+        ),
+        ("signDateFormat", json!("yyyy-mm-dd"), PARAMETER),
+        ("signDateFormat", json!("dd/MM/yyyy"), PARAMETER),
+        ("signDateFormat", json!(""), PARAMETER),
+        // The contract's other formats.
+        ("signDateFormat", json!("d/M/yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("dd-MM-yy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("dd-MMM-yy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("dd-MMM-yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("dd MMMM yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("M/d/yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("MM/dd/yy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("MMM-dd-yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("MMM d, yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("MMMM d, yyyy"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("yyyy-MMM-dd"), NOT_IMPLEMENTED),
+        ("signDateFormat", json!("yyyy MMMM d"), NOT_IMPLEMENTED),
+    ] {
+        let body = nested(path, value);
+        let got = put(&e, &token, &body).await;
+        assert_code(&got, code);
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.ends_with(&format!(": {path}")), "{body}: {message}");
+    }
+    // A name twice, in another case.
+    let twice = br#"{"signDateFormat": "yyyy-MM-dd", "SignDateFormat": "yyyy/MM/dd"}"#;
+    let body = Some(("application/json".to_owned(), twice.to_vec()));
+    let path = account_path(e.a.id, "/settings");
+    let (status, _, answer) = e
+        .call_bytes(PUT, Method::PUT, &path, Some(&token), body)
+        .await;
+    assert_code(&(status, answer), BODY);
+    assert_eq!(values(&read(&e, &token).await), defaults());
+    assert_eq!(changes(&e).await, []);
+}
+
+async fn only_admins_write() {
+    let e = env().await;
+    let sender = e.token_a(&e.sender_a).await;
+    for (operation, path) in [(PUT, "/settings"), (PUT_TABS, "/settings/tabs")] {
+        let path = account_path(e.a.id, path);
+        // Not even read.
+        let broken = Some(("text/plain".to_owned(), b"{".to_vec()));
+        let (status, _, answer) = e
+            .call_bytes(operation, Method::PUT, &path, Some(&sender), broken)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(error_code(&answer), "USER_LACKS_PERMISSIONS");
+    }
+    assert_eq!(changes(&e).await, []);
+    let admin = read(&e, &e.token_a(&e.admin_a).await).await;
+    assert_eq!(admin["signDateFormatMetadata"]["rights"], "editable");
+    let member = read(&e, &sender).await;
+    assert_eq!(member["signDateFormatMetadata"]["rights"], "read_only");
+}
+
+async fn changes_are_recorded() {
+    let mut e = env().await;
+    let peer: std::net::SocketAddr = "192.0.2.7:4711".parse().unwrap();
+    e.app = e.app.clone().layer(MockConnectInfo(peer));
+    let token = e.token_a(&e.admin_a).await;
+    let body = json!({"SIGNDATEFORMAT": "yyyy-MM-dd", "usesAPI": "true"});
+    // Neither is stored without the other.
+    e.faults.set_commit(CommitMode::Fail);
+    let got = put(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR);
+    e.faults.set_commit(CommitMode::Pass);
+    assert_eq!(read(&e, &token).await["signDateFormat"], "MM/dd/yyyy");
+    assert_eq!(changes(&e).await, []);
+
+    // The second time it is no change.
+    for _ in 0..2 {
+        put_ok(&e, &token, &body).await;
+        assert_eq!(read(&e, &token).await["signDateFormat"], "yyyy-MM-dd");
+        assert_eq!(
+            changes(&e).await,
+            [AccountChange {
+                account_id: e.a.id,
+                at: t0(),
+                actor: Some((e.admin_a.id, e.admin_a.name.clone())),
+                client_ip: Some("192.0.2.7".to_owned()),
+                action: "settings".to_owned(),
+                details: json!({"signDateFormat": {"old": "MM/dd/yyyy", "new": "yyyy-MM-dd"}}),
+            }]
+        );
+    }
+    // The time zone is the operator's.
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(tx.account_dates(e.a.id).await.unwrap().time_zone, "UTC");
+}
+
+async fn damaged_settings_are_an_error() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let path = account_path(e.a.id, "/settings");
+    for damaged in [
+        json!([]),
+        json!({"settings": {}}),
+        json!({"version": 2, "settings": {}}),
+        json!({"version": 1, "tabs": "all"}),
+    ] {
+        let mut tx = e.store.begin().await.unwrap();
+        tx.set_account_settings(e.a.id, &damaged).await.unwrap();
+        tx.commit().await.unwrap();
+        let (status, _, body) = e.call(GET, Method::GET, &path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let got = put(&e, &token, &json!({"signDateFormat": "yyyy-MM-dd"})).await;
+        assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{damaged}");
+        let mut tx = e.store.begin().await.unwrap();
+        assert_eq!(tx.lock_account_settings(e.a.id).await.unwrap(), damaged);
+    }
+    assert_eq!(changes(&e).await, []);
+}
+
+async fn account_with_settings() {
+    let e = env().await;
+    for user in [&e.admin_a, &e.sender_a] {
+        let token = e.token_a(user).await;
+        let settings = read(&e, &token).await;
+        for (query, with) in [
+            ("", false),
+            ("?include_account_settings=false", false),
+            ("?include_trial_eligibility=true", false),
+            ("?include_account_settings=true", true),
+            ("?include_account_settings=True", true),
+        ] {
+            let path = account_path(e.a.id, query);
+            let (status, _, account) = e
+                .call(
+                    "Accounts_GetAccount",
+                    Method::GET,
+                    &path,
+                    Some(&token),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{account}");
+            assert_eq!(account["accountName"], "Account A");
+            let shown = account.get("accountSettings");
+            assert_eq!(shown, with.then_some(&settings), "{query}");
+        }
+    }
+}
+
+/// The log says who changed which properties, not their values.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_change_is_logged_without_values() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    put_ok(&e, &token, &json!({"signDateFormat": "yyyy-MM-dd"})).await;
+    assert!(logs_contain("account settings changed"));
+    assert!(logs_contain("properties=signDateFormat"));
+    assert!(logs_contain(&format!("user={}", e.admin_a.id)));
+    assert!(!logs_contain("yyyy-MM-dd"));
 }

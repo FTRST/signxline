@@ -948,12 +948,8 @@ fn handler_for(
         Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
         Operation::SettingsGetSettings => get(account_settings::get_settings),
         Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
-        Operation::SettingsPutSettings => put(unsupported_body::<crate::names::AccountSettings>)
-            .route_layer(small)
-            .layer(axum::Extension(op)),
-        Operation::TabSettingsPutSettings => put(unsupported_body::<crate::names::TabSettings>)
-            .route_layer(small)
-            .layer(axum::Extension(op)),
+        Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),
+        Operation::TabSettingsPutSettings => put(account_settings::put_tab_settings).layer(small),
         // Refused until passwords are checked: an answer would name rules that
         // nothing enforces.
         Operation::AccountPasswordRulesGetAccountPasswordRules

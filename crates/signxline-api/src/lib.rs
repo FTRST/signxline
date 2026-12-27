@@ -62,7 +62,7 @@ pub use error::{ALL_CODES, ApiError};
 pub use fields::IgnoredFieldLog;
 pub use guard::{Caller, CallerRejection};
 pub use json::{ApiJson, de_str_or_bool, de_str_or_num};
-pub use names::{ContractType, RequestBody};
+pub use names::{ContractType, RequestBody, Shape};
 pub use prepare::{HeaderCheck, PageSize, Prepared, PreparedInput, Preparer};
 pub use routes::{Operation, ROUTES, router};
 pub use state::{ApiState, BuildId};

@@ -11,8 +11,8 @@ use serde::Deserialize;
 use signxline_api::connect::{MAX_CONFIGS, new_config};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_store::{
-    Account, ConnectConfigRow, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx,
-    User, UserStatus,
+    Account, ConnectConfigRow, DateSettings, IntegrationKey, Membership, Role, RsaPublicKey,
+    StoreError, Tx, User, UserStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -404,25 +404,28 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                 Outcome::Updated
             }
         };
-        let before = tx.account_dates(a.id).await?;
-        let mut dates = before.clone();
-        if let Some(value) = &a.date_format {
-            dates.date_format.clone_from(value);
-        }
-        if let Some(value) = &a.time_zone {
-            dates.time_zone.clone_from(value);
-        }
-        signxline_api::complete::date(&dates, now).map_err(|e| SeedError::Parse(e.to_string()))?;
-        if dates != before {
-            tx.set_account_dates(a.id, &dates).await?;
-            report.add(if matches!(outcome, Outcome::Created) {
-                Outcome::Created
-            } else {
-                Outcome::Updated
-            });
-        } else {
-            report.add(outcome);
-        }
+        let change = |dates: &mut DateSettings| {
+            if let Some(value) = &a.date_format {
+                dates.date_format.clone_from(value);
+            }
+            if let Some(value) = &a.time_zone {
+                dates.time_zone.clone_from(value);
+            }
+        };
+        let given = a.date_format.is_some() || a.time_zone.is_some();
+        let set = signxline_api::account_settings::set_dates;
+        // Without either there is no reason to lock the account.
+        let changed = given
+            && set(&mut *tx, a.id, change, now).await.map_err(|e| {
+                match e.downcast::<StoreError>() {
+                    Ok(e) => SeedError::Store(e),
+                    Err(e) => SeedError::Parse(e.to_string()),
+                }
+            })?;
+        report.add(match outcome {
+            Outcome::Unchanged if changed => Outcome::Updated,
+            outcome => outcome,
+        });
     }
 
     for u in &seed.users {

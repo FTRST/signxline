@@ -1358,8 +1358,8 @@ enum Kind {
     Refused,
     /// An account-level read: every member of the account succeeds.
     AccountRead,
-    /// The disclosure write and everything of Connect: an admin only, others
-    /// get `USER_LACKS_PERMISSIONS`.
+    /// The disclosure and settings writes and everything of Connect: an admin
+    /// only, others get `USER_LACKS_PERMISSIONS`.
     AdminOnly,
     /// The create: no envelope in the path or the body.
     Create,
@@ -1925,14 +1925,13 @@ fn case(op: Operation) -> Case {
             Case::new(Method::DELETE, "/connect/secret/{keyId}", AdminOnly)
         }
         Operation::SettingsGetSettings => Case::new(Method::GET, "/settings", AccountRead),
-        Operation::SettingsPutSettings => {
-            Case::new(Method::PUT, "/settings", Kind::Refused).body(|_| json!({}))
-        }
+        Operation::SettingsPutSettings => Case::new(Method::PUT, "/settings", AdminOnly)
+            .body(|_| json!({"signDateFormat": "yyyy-MM-dd"})),
         Operation::TabSettingsGetTabSettings => {
             Case::new(Method::GET, "/settings/tabs", AccountRead)
         }
         Operation::TabSettingsPutSettings => {
-            Case::new(Method::PUT, "/settings/tabs", Kind::Refused).body(|_| json!({}))
+            Case::new(Method::PUT, "/settings/tabs", AdminOnly).body(|_| json!({}))
         }
         Operation::AccountPasswordRulesGetAccountPasswordRules => {
             Case::new(Method::GET, "/settings/password_rules", Kind::Refused)

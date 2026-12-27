@@ -1,13 +1,19 @@
 //! `GET /restapi/v2.1/accounts/{accountId}` (`Accounts_GetAccount`, spec
-//! §6): the account's minimal fields only.
+//! §6): the account's minimal fields, and its settings on request.
+
+use std::sync::Arc;
 
 use axum::Json;
-use serde::Serialize;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use time::UtcOffset;
 use time::format_description::well_known::Rfc3339;
 
 use crate::error::ApiError;
 use crate::guard::Caller;
+use crate::state::ApiState;
 
 /// The fields of the contract's `accountInformation` that signxline fills
 /// (spec §6).
@@ -18,12 +24,33 @@ pub struct AccountInformation {
     pub account_name: String,
     /// RFC 3339 in UTC, as `2023-11-14T22:13:20Z`.
     pub created_date: String,
+    /// As `GET /settings` answers them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_settings: Option<Map<String, Value>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccountQuery {
+    include_account_settings: Option<String>,
 }
 
 /// `Accounts_GetAccount`: `accountIdGuid`, `accountName` and `createdDate`
-/// of the account the path names. Its query parameters
-/// (`include_account_settings`, `include_trial_eligibility`) are ignored.
-pub async fn get_account(caller: Caller) -> Result<Json<AccountInformation>, ApiError> {
+/// of the account the path names, and with `include_account_settings` its
+/// settings (Plan 3.5 spec §2.1). `include_trial_eligibility` is ignored.
+pub async fn get_account(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    query: Result<Query<AccountQuery>, QueryRejection>,
+) -> Result<Json<AccountInformation>, ApiError> {
+    let with_settings = query.ok().is_some_and(|Query(q)| {
+        q.include_account_settings
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    });
+    let account_settings = if with_settings {
+        Some(crate::account_settings::read(&state, &caller).await?)
+    } else {
+        None
+    };
     let account = caller.account;
     let created_date = account
         .created_at
@@ -34,5 +61,6 @@ pub async fn get_account(caller: Caller) -> Result<Json<AccountInformation>, Api
         account_id_guid: account.id.to_string(),
         account_name: account.name,
         created_date,
+        account_settings,
     }))
 }
