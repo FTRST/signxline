@@ -877,6 +877,7 @@ impl Fresh {
     pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
+            kind: row.kind,
             route_plan: route_plan(self.workflow.as_ref(), &self.steps, &self.recipients),
             status: row.status,
             folder: row.folder,
@@ -897,6 +898,8 @@ impl Fresh {
                         completed: r.completed_at,
                         declined: r.declined_at,
                     },
+                    role_name: r.role_name.clone(),
+                    template_required: r.template_required,
                 })
                 .collect(),
             status_times: StatusTimes {

@@ -49,7 +49,7 @@ use crate::{
     IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
     PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
     RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
-    TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
+    TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -975,6 +975,17 @@ fn custom_field_row(r: &SqliteRow) -> Result<CustomFieldRow, StoreError> {
         show: r.try_get("show")?,
         required: r.try_get("required")?,
         list_items: json(&r.try_get::<String, _>("list_items")?)?,
+    })
+}
+
+fn template_row(r: &SqliteRow) -> Result<TemplateRow, StoreError> {
+    Ok(TemplateRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        name: r.try_get("name")?,
+        description: r.try_get("description")?,
+        changed_by: id(&r.try_get::<String, _>("changed_by")?)?,
+        changed_at: from_millis(r.try_get("changed_at")?)?,
+        last_used_at: opt_time(r, "last_used_at")?,
     })
 }
 
@@ -2848,6 +2859,120 @@ impl Tx for SqliteTx {
         .iter()
         .map(audit_row)
         .collect()
+    }
+
+    async fn template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+    ) -> Result<Option<TemplateRow>, StoreError> {
+        bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT t.envelope_id, t.name, t.description, t.changed_by, t.changed_at,
+                        t.last_used_at
+                 FROM template t JOIN envelope e ON e.id = t.envelope_id
+                 WHERE {VISIBLE}"
+            ))),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(template_row)
+        .transpose()
+    }
+
+    async fn insert_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(row.envelope_id, envelope)?;
+        let done = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO template (envelope_id, name, description, changed_by, changed_at,
+                                       last_used_at)
+                 SELECT e.id, ?, ?, ?, ?, ? FROM envelope e WHERE {VISIBLE}"
+            )))
+            .bind(&row.name)
+            .bind(&row.description)
+            .bind(row.changed_by.to_string())
+            .bind(millis(row.changed_at))
+            .bind(opt_millis(row.last_used_at)),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(row.envelope_id, envelope)?;
+        let done = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE template SET name = ?, description = ?, changed_by = ?, changed_at = ?
+                 WHERE envelope_id = ?
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = template.envelope_id AND {VISIBLE})"
+            )))
+            .bind(&row.name)
+            .bind(&row.description)
+            .bind(row.changed_by.to_string())
+            .bind(millis(row.changed_at))
+            .bind(envelope.to_string()),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn use_template(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let done = bind_visible(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE template SET last_used_at = ?
+                 WHERE envelope_id = ?
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = template.envelope_id AND {VISIBLE})"
+            )))
+            .bind(millis(at))
+            .bind(envelope.to_string()),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn list_envelopes(

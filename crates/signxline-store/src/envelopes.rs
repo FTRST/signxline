@@ -241,6 +241,18 @@ pub enum Purge {
     Gone,
 }
 
+/// The `template` row of a template: what a list shows, who changed it last
+/// and when, and when it was last used (spec §4, §7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateRow {
+    pub envelope_id: EnvelopeId,
+    pub name: String,
+    pub description: String,
+    pub changed_by: UserId,
+    pub changed_at: OffsetDateTime,
+    pub last_used_at: Option<OffsetDateTime>,
+}
+
 // ------------------------------------------------------- column conversions
 
 /// How many `(account, blob)` pairs one `blob_ids_present` statement checks:

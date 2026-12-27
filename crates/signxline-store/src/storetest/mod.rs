@@ -35,7 +35,7 @@ use crate::{
     KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob, PageImageRow, PageRow,
     Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
     SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin,
-    TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
+    TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer, migration_checksum,
 };
 
 use completion::*;
@@ -53,6 +53,7 @@ macro_rules! cases {
 
 const CASES: &[(&str, Case)] = cases![
     a_template_is_not_an_envelope,
+    template_rows_are_kept,
     account_roundtrip,
     user_email_lookup_case_insensitive,
     duplicate_email_conflicts,
@@ -8433,4 +8434,142 @@ async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
         .is_none()
     );
     tx.rollback().await.unwrap();
+}
+
+/// Plan 2.1 §4, §7: the `template` row is written on create, read back, its
+/// fields updated without `last_used_at`, and only `last_used_at` on use.
+async fn template_rows_are_kept(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let o = team(&store, "B").await;
+    let at = now();
+    let mut tpl = envelope(&t, at);
+    tpl.kind = crate::EnvelopeKind::Template;
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &tpl).await.unwrap();
+    let row = TemplateRow {
+        envelope_id: tpl.id,
+        name: "Contract".to_owned(),
+        description: String::new(),
+        changed_by: t.sender.id,
+        changed_at: at,
+        last_used_at: None,
+    };
+    // The wrong kind finds nothing and writes nothing.
+    assert!(
+        !tx.insert_template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope,
+            &row
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        tx.insert_template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+            &row
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        tx.template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap(),
+        Some(row.clone())
+    );
+    // An update writes name, description, who changed it and when, never
+    // last_used_at.
+    let mut edited = row.clone();
+    edited.name = "Contract 2".to_owned();
+    edited.description = "A description".to_owned();
+    edited.changed_by = t.admin.id;
+    edited.changed_at = at + ms(1);
+    edited.last_used_at = Some(at + ms(99));
+    assert!(
+        tx.update_template_row(
+            t.account.id,
+            &t.admin(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+            &edited
+        )
+        .await
+        .unwrap()
+    );
+    let read = tx
+        .template_row(
+            t.account.id,
+            &t.admin(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.name, "Contract 2");
+    assert_eq!(read.description, "A description");
+    assert_eq!(read.changed_by, t.admin.id);
+    assert_eq!(read.changed_at, at + ms(1));
+    assert_eq!(read.last_used_at, None);
+    // Use writes only last_used_at.
+    assert!(
+        tx.use_template(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+            at + ms(2)
+        )
+        .await
+        .unwrap()
+    );
+    let read = tx
+        .template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.last_used_at, Some(at + ms(2)));
+    assert_eq!(read.name, "Contract 2");
+    assert_eq!(read.changed_at, at + ms(1));
+    // Another account sees nothing.
+    assert!(
+        tx.template_row(
+            o.account.id,
+            &o.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tx.commit().await.unwrap();
 }

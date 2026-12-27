@@ -48,7 +48,7 @@ use crate::{
     IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
     PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
     RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
-    TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
+    TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -922,6 +922,17 @@ fn custom_field_row(r: &PgRow) -> Result<CustomFieldRow, StoreError> {
         show: r.try_get("show")?,
         required: r.try_get("required")?,
         list_items: r.try_get::<Json<Vec<String>>, _>("list_items")?.0,
+    })
+}
+
+fn template_row(r: &PgRow) -> Result<TemplateRow, StoreError> {
+    Ok(TemplateRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        name: r.try_get("name")?,
+        description: r.try_get("description")?,
+        changed_by: id(&r.try_get::<String, _>("changed_by")?)?,
+        changed_at: r.try_get("changed_at")?,
+        last_used_at: r.try_get("last_used_at")?,
     })
 }
 
@@ -2845,6 +2856,120 @@ impl Tx for PgTx {
         .iter()
         .map(audit_row)
         .collect()
+    }
+
+    async fn template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+    ) -> Result<Option<TemplateRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT t.envelope_id, t.name, t.description, t.changed_by, t.changed_at,
+                    t.last_used_at
+             FROM template t JOIN envelope e ON e.id = t.envelope_id
+             WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(template_row)
+        .transpose()
+    }
+
+    async fn insert_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(row.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "INSERT INTO template (envelope_id, name, description, changed_by, changed_at,
+                                   last_used_at)
+             SELECT e.id, $6, $7, $8, $9, $10 FROM envelope e WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(&row.name)
+        .bind(&row.description)
+        .bind(row.changed_by.to_string())
+        .bind(row.changed_at)
+        .bind(row.last_used_at)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(row.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "UPDATE template SET name = $6, description = $7, changed_by = $8, changed_at = $9
+             WHERE envelope_id = $10
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = template.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(&row.name)
+        .bind(&row.description)
+        .bind(row.changed_by.to_string())
+        .bind(row.changed_at)
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn use_template(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let done = visible_query(
+            format!(
+                "UPDATE template SET last_used_at = $6
+             WHERE envelope_id = $7
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = template.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(at)
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn list_envelopes(

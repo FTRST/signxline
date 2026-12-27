@@ -43,7 +43,7 @@ pub use connect::{
 };
 pub use envelopes::{
     AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeKind,
-    EnvelopeRow, Host, Purge, RecipientRow, SourceDocument, Viewer,
+    EnvelopeRow, Host, Purge, RecipientRow, SourceDocument, TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -681,6 +681,44 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError>;
+
+    /// The template's row, if the template is visible to `viewer`.
+    async fn template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+    ) -> Result<Option<TemplateRow>, StoreError>;
+    /// Writes the template's row on create: `name`, `description`, who changed
+    /// it and when. False if the template is not visible.
+    async fn insert_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes the row's `name`, `description`, who changed it and when; never
+    /// `last_used_at`. False if the template is not visible.
+    async fn update_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes only `last_used_at` on use. False if the template is not visible.
+    async fn use_template(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
 
     /// The account's envelopes visible to `viewer` that match `filter`
     /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from

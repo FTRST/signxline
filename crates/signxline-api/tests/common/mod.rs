@@ -72,7 +72,7 @@ use signxline_store::{
     NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow,
     RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled,
     SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, SourceState, Store, StoreError,
-    TabFilter, TabRow, Tx, User, UserStatus, ViewUse, Viewer,
+    TabFilter, TabRow, TemplateRow, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -1806,6 +1806,24 @@ fault_tx! {
         field: &CustomFieldRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     delete_custom_field(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, field_id: u32, kind: EnvelopeKind)
+        -> Result<bool, StoreError>;
+    template_row(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
+        -> Result<Option<TemplateRow>, StoreError>;
+    insert_template_row(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    update_template_row(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    use_template(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, at: OffsetDateTime)
         -> Result<bool, StoreError>;
     append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow, kind: EnvelopeKind)
         -> Result<bool, StoreError>;

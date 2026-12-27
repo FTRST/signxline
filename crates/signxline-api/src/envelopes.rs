@@ -493,9 +493,10 @@ pub(crate) fn transition_error(e: TransitionError) -> ApiError {
         TransitionError::DuplicateRecipientId => ApiError::EnvelopeHasDuplicateRecipients,
         TransitionError::DraftOnly => ApiError::DocumentUploadNotAllowed,
         TransitionError::Purged => ApiError::EnvelopeDoesNotExist,
-        TransitionError::RecipientNotFound | TransitionError::BadMove => {
-            ApiError::InvalidRequestParameter
-        }
+        TransitionError::RecipientNotFound
+        | TransitionError::BadMove
+        | TransitionError::RoleNameRequired
+        | TransitionError::DuplicateRoleName => ApiError::InvalidRequestParameter,
     }
 }
 
