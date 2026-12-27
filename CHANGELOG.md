@@ -18,6 +18,13 @@ The desktop app has versions and releases of its own.
   The new schema rejects older binaries at startup. To roll back before
   reopening traffic, restore the backup. Once writes resume, fix forward.
   Existing envelopes keep their previous behaviour.
+- **Templates are rows of `envelope` with a kind.** Stop and drain **all HTTP
+  servers, schedulers and workers** before the templates migration. An older
+  server reads no kind: it would take a template for a draft and could send it.
+  The new schema rejects older binaries at startup. Take a backup before
+  migrating. To roll back before reopening traffic, restore the backup. Once
+  writes resume, fix forward. Existing envelopes are of kind `envelope` and
+  keep their previous behaviour.
 
 ### Added
 
