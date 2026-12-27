@@ -58,12 +58,13 @@ async function read<T>(name: "session" | "folders" | "envelopes", headers?: Head
   return response.json();
 }
 
+export function accept(identity: Session) { current = identity; }
+
 export async function session(): Promise<Session> {
   clearSession();
   const { signal } = requests;
   const identity = await read<Session>("session");
   signal.throwIfAborted();
-  current = identity;
   return identity;
 }
 
@@ -108,12 +109,44 @@ export async function logout(): Promise<void> {
 export interface AccountChoice { accountId: string }
 
 export async function switchAccount(input: AccountChoice): Promise<Session> {
+  const previous = current?.scope;
   const pending = post("account", input);
   clearSession();
-  const { signal } = requests;
   const identity: Session = await (await pending).json();
-  signal.throwIfAborted();
-  if (identity.account !== input.accountId) throw new Error("Unexpected account");
-  current = identity;
+  if (!identity.scope || identity.scope === previous || identity.account !== input.accountId) throw new Error("Unexpected account");
   return identity;
+}
+
+export interface Id { id: string }
+export interface FileKey extends Id { file: string }
+export interface FileInfo extends Id { name: string; kind: string; signed: boolean }
+export interface Turn { order: number; name: string; state: string }
+export interface Snapshot extends Id {
+  owner: string; status: string; subject: string; message: string;
+  rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
+}
+export interface EventInfo { at: string; kind: string; actor: string }
+export interface History { events: EventInfo[] }
+
+function envelope({ id }: Id) {
+  return "/" + encodeURIComponent(id);
+}
+
+export function snapshot(input: Id): Promise<Snapshot> {
+  return read("envelopes", listHeaders(), envelope(input));
+}
+
+export function history(input: Id): Promise<History> {
+  return read("envelopes", listHeaders(), envelope(input) + "/history");
+}
+
+export async function download(input: FileKey): Promise<Blob> {
+  const { signal } = requests;
+  const response = await fetch("/console/api/envelopes" + envelope(input) + "/files/" + encodeURIComponent(input.file), {
+    ...options, headers: listHeaders(), signal,
+  });
+  if (!response.ok) throw new Error(String(response.status));
+  const bytes = await response.blob();
+  signal.throwIfAborted();
+  return bytes;
 }

@@ -103,6 +103,11 @@ pub trait CompletionTx: Send {
         &mut self,
         envelope: EnvelopeId,
     ) -> Result<Option<AccountId>, StoreError>;
+    async fn completion_job(
+        &mut self,
+        envelope: EnvelopeId,
+        version: u64,
+    ) -> Result<Option<(String, i64)>, StoreError>;
     async fn completion_candidates(
         &mut self,
         limit: u32,

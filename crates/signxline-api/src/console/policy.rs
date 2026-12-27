@@ -5,6 +5,9 @@ use time::OffsetDateTime;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Snapshot(super::read::Id),
+    History(super::read::Id),
+    Download(super::read::FileKey),
     Session,
     List,
     Folders,
@@ -16,19 +19,24 @@ impl Operation {
     pub fn writes(self) -> bool {
         match self {
             Self::Logout | Self::Switch(_) => true,
-            Self::Session | Self::List | Self::Folders => false,
+            Self::Snapshot(_)
+            | Self::History(_)
+            | Self::Download(_)
+            | Self::Session
+            | Self::List
+            | Self::Folders => false,
         }
     }
 
     pub fn records_success(self) -> bool {
-        match self {
-            Self::Logout | Self::Switch(_) => true,
-            Self::Session | Self::List | Self::Folders => false,
-        }
+        self.writes() || matches!(self, Self::Download(_))
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Snapshot(_) => "snapshot",
+            Self::History(_) => "history",
+            Self::Download(_) => "download",
             Self::Session => "session",
             Self::List => "list",
             Self::Folders => "folders",
@@ -106,8 +114,12 @@ pub(super) async fn authorize_console(
     if input.operation != Operation::Session {
         check_binding(ctx, input.operation)?;
     }
-    // None of these operations accepts an individual envelope.
-    if input.envelope_id.is_some() {
+    if input.envelope_id.is_some()
+        != matches!(
+            input.operation,
+            Operation::Snapshot(_) | Operation::History(_) | Operation::Download(_)
+        )
+    {
         return Err(ApiError::UserLacksPermissions);
     }
     let user = ctx.grant.user_id;
@@ -140,6 +152,17 @@ pub(super) async fn authorize_console(
                 .map_err(store_error)?
                 .ok_or(ApiError::UserAuthenticationFailed)?,
         );
+    }
+    if let Some(envelope) = input.envelope_id {
+        let id = account.as_ref().ok_or(ApiError::UserLacksPermissions)?.id;
+        if !ctx
+            .tx
+            .lock_envelope(id, &viewer, envelope)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(ApiError::EnvelopeDoesNotExist);
+        }
     }
     ctx.now = ctx.state.oauth.clock.now();
     if ctx.now >= ctx.grant.expires_at {

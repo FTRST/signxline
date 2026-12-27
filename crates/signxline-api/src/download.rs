@@ -24,7 +24,7 @@ use signxline_core::{
     envelope::{EnvelopeStatus, caller_id},
 };
 use signxline_store::{
-    DocumentRow, DownloadKind, DownloadSession, DownloadTarget, SealedKind as Kind,
+    DocumentRow, DownloadKind, DownloadSession, DownloadTarget, SealedKind as Kind, Tx,
 };
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -283,11 +283,7 @@ async fn serve(
             Fresh::read(&mut *tx, &t).await?
         };
         let asked = ask()?;
-        let sealed_files = if fresh.envelope.status == EnvelopeStatus::Completed {
-            tx.sealed_files(id).await.map_err(store_error)?
-        } else {
-            Vec::new()
-        };
+        let sealed_files = evidence(&mut *tx, &fresh).await?;
         let sealed = !sealed_files.is_empty();
         let own = download.is_some_and(|(s, _)| s.kind == DownloadKind::OwnCopy);
         if download.is_some()
@@ -300,110 +296,25 @@ async fn serve(
         {
             return Err(ApiError::EnvelopeDoesNotExist);
         }
-        let docs = &fresh.documents;
-        let single = if let Asked::Single(document_id) = asked {
-            Some(
-                docs.iter()
-                    .find(|d| d.document_id == document_id)
-                    .ok_or(ApiError::DocumentDoesNotExist { document_id })?,
-            )
-        } else {
-            None
+        let Some(part) = prepare(
+            Snapshot::Owned(tx),
+            &t,
+            fresh,
+            asked,
+            &sealed_files,
+            own,
+            &mut previous,
+        )
+        .await?
+        else {
+            continue;
         };
-        let mut mime = "application/pdf";
-        let name = match asked {
-            Asked::Single(n) => {
-                let d = single.ok_or(ApiError::Internal)?;
-                if !sealed {
-                    mime = intake::content_type(&d.file_extension);
-                }
-                format!(
-                    "filename=\"{}\"; documentid={n}",
-                    safe(&d.name, n, mime == "application/pdf")
-                )
-            }
-            Asked::Archive => {
-                mime = "application/zip";
-                "filename=\"archive.zip\"".into()
-            }
-            Asked::Certificate => "filename=\"certificate.pdf\"".into(),
-            Asked::Combined(_) => "filename=\"combined.pdf\"".into(),
-        };
-        let archive = matches!(asked, Asked::Archive).then(|| names(docs));
-        let files = if sealed {
-            let wanted = match asked {
-                Asked::Archive => docs
-                    .iter()
-                    .map(|d| (Kind::Document, d.document_id))
-                    .chain([(Kind::Certificate, 0)])
-                    .collect(),
-                Asked::Single(n) => vec![(Kind::Document, n)],
-                Asked::Combined(false) if docs.len() == 1 => {
-                    vec![(Kind::Document, docs[0].document_id)]
-                }
-                _ => vec![(asked.kind().ok_or(ApiError::Internal)?, 0)],
-            };
-            let mut metas = vec![];
-            for (kind, n) in wanted {
-                let file = sealed_files
-                    .iter()
-                    .find(|f| f.kind == kind && f.document == n)
-                    .ok_or(ApiError::Internal)?;
-                metas.push(
-                    tx.get_blob_meta(a, file.blob)
-                        .await
-                        .map_err(store_error)?
-                        .filter(|m| m.sha256 == file.sha256 && m.size == file.size)
-                        .ok_or(ApiError::Internal)?,
-                );
-            }
-            tx.rollback().await.map_err(store_error)?;
-            let mut out = vec![];
-            for m in metas {
-                out.push(
-                    state
-                        .blobs
-                        .get(t.account(), &m)
-                        .await
-                        .map_err(|e| ApiError::internal("sealed file", &e))?,
-                );
-            }
-            out
-        } else if let Some(d) = single {
-            let meta = tx
-                .get_blob_meta(a, d.blob_id)
-                .await
-                .map_err(store_error)?
-                .ok_or(ApiError::Internal)?;
-            tx.rollback().await.map_err(store_error)?;
-            if previous == Some(meta.id) {
-                return Err(ApiError::Internal);
-            }
-            match state.blobs.get(t.account(), &meta).await {
-                Ok(bytes) => vec![bytes],
-                Err(_) if previous.is_none() => {
-                    previous = Some(meta.id);
-                    continue;
-                }
-                Err(e) => return Err(ApiError::internal("blob get", &e)),
-            }
-        } else {
-            if docs.is_empty()
-                || docs
-                    .iter()
-                    .any(|d| !d.file_extension.eq_ignore_ascii_case("pdf"))
-            {
-                return Err(ApiError::EnvelopeIsIncomplete);
-            }
-            let input = complete::inputs(&mut *tx, &t, fresh, false)
-                .await
-                .map_err(|e| ApiError::internal("download snapshot", &e))?;
-            tx.rollback().await.map_err(store_error)?;
-            crate::render::DOWNLOADING
-                .scope((), complete::unsealed(&t, input, asked.kind(), own))
-                .await
-                .map_err(|e| ApiError::internal("unsealed download", &e))?
-        };
+        let Part {
+            files,
+            archive,
+            name,
+            mime,
+        } = part;
         let bytes = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let mut bytes = if let Some(names) = archive {
                 zip(names, files)?
@@ -437,21 +348,253 @@ async fn serve(
             .await?;
             tx.commit().await.map_err(store_error)?;
         }
-        let disposition = format!("attachment; {name}");
-        let headers = [
-            (header::CONTENT_TYPE, mime),
-            (header::CONTENT_DISPOSITION, &disposition),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "sandbox; default-src 'none'",
-            ),
-        ];
-        return Ok((headers, bytes).into_response());
+        return Ok(attachment(name, mime, bytes));
     }
 }
 
-fn safe(name: &str, n: u32, pdf: bool) -> String {
+fn attachment(name: String, mime: &str, bytes: Bytes) -> Response {
+    let disposition = format!("attachment; {name}");
+    let headers = [
+        (header::CONTENT_TYPE, mime),
+        (header::CONTENT_DISPOSITION, &disposition),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "sandbox; default-src 'none'",
+        ),
+    ];
+    (headers, bytes).into_response()
+}
+
+// REST releases its read transaction before fetching blobs. Console holds
+// the grant and envelope through the access record in the same transaction.
+enum Snapshot<'a, 'b> {
+    Owned(Box<dyn Tx + 'a>),
+    Held(&'b mut dyn Tx),
+}
+impl Snapshot<'_, '_> {
+    async fn release(self) -> Result<(), ApiError> {
+        if let Self::Owned(tx) = self {
+            tx.rollback().await.map_err(store_error)?;
+        }
+        Ok(())
+    }
+}
+struct Part {
+    files: Vec<Vec<u8>>,
+    archive: Option<Vec<String>>,
+    name: String,
+    mime: &'static str,
+}
+
+async fn prepare(
+    mut snapshot: Snapshot<'_, '_>,
+    t: &Target<'_>,
+    fresh: Fresh,
+    asked: Asked,
+    sealed_files: &[signxline_store::SealedFile],
+    own: bool,
+    previous: &mut Option<signxline_core::BlobId>,
+) -> Result<Option<Part>, ApiError> {
+    let state = t.state;
+    let a = t.account().id;
+    let tx: &mut dyn Tx = match &mut snapshot {
+        Snapshot::Owned(tx) => &mut **tx,
+        Snapshot::Held(tx) => *tx,
+    };
+    let sealed = !sealed_files.is_empty();
+    let docs = &fresh.documents;
+    let single = if let Asked::Single(document_id) = asked {
+        Some(
+            docs.iter()
+                .find(|d| d.document_id == document_id)
+                .ok_or(ApiError::DocumentDoesNotExist { document_id })?,
+        )
+    } else {
+        None
+    };
+    let mut mime = "application/pdf";
+    let name = match asked {
+        Asked::Single(n) => {
+            let d = single.ok_or(ApiError::Internal)?;
+            if !sealed {
+                mime = intake::content_type(&d.file_extension);
+            }
+            format!(
+                "filename=\"{}\"; documentid={n}",
+                safe(&d.name, n, mime == "application/pdf")
+            )
+        }
+        Asked::Archive => {
+            mime = "application/zip";
+            "filename=\"archive.zip\"".into()
+        }
+        Asked::Certificate => "filename=\"certificate.pdf\"".into(),
+        Asked::Combined(_) => "filename=\"combined.pdf\"".into(),
+    };
+    let archive = matches!(asked, Asked::Archive).then(|| names(docs));
+    let files = if sealed {
+        let wanted = match asked {
+            Asked::Archive => docs
+                .iter()
+                .map(|d| (Kind::Document, d.document_id))
+                .chain([(Kind::Certificate, 0)])
+                .collect(),
+            Asked::Single(n) => vec![(Kind::Document, n)],
+            Asked::Combined(false) if docs.len() == 1 => {
+                vec![(Kind::Document, docs[0].document_id)]
+            }
+            _ => vec![(asked.kind().ok_or(ApiError::Internal)?, 0)],
+        };
+        let mut metas = vec![];
+        for (kind, n) in wanted {
+            let file = sealed_files
+                .iter()
+                .find(|f| f.kind == kind && f.document == n)
+                .ok_or(ApiError::Internal)?;
+            metas.push(
+                tx.get_blob_meta(a, file.blob)
+                    .await
+                    .map_err(store_error)?
+                    .filter(|m| m.sha256 == file.sha256 && m.size == file.size)
+                    .ok_or(ApiError::Internal)?,
+            );
+        }
+        snapshot.release().await?;
+        let mut out = vec![];
+        for m in metas {
+            out.push(
+                state
+                    .blobs
+                    .get(t.account(), &m)
+                    .await
+                    .map_err(|e| ApiError::internal("sealed file", &e))?,
+            );
+        }
+        out
+    } else if let Some(d) = single {
+        let meta = tx
+            .get_blob_meta(a, d.blob_id)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::Internal)?;
+        snapshot.release().await?;
+        if *previous == Some(meta.id) {
+            return Err(ApiError::Internal);
+        }
+        match state.blobs.get(t.account(), &meta).await {
+            Ok(bytes) => vec![bytes],
+            Err(_) if previous.is_none() => {
+                *previous = Some(meta.id);
+                return Ok(None);
+            }
+            Err(e) => return Err(ApiError::internal("blob get", &e)),
+        }
+    } else {
+        if docs.is_empty()
+            || docs
+                .iter()
+                .any(|d| !d.file_extension.eq_ignore_ascii_case("pdf"))
+        {
+            return Err(ApiError::EnvelopeIsIncomplete);
+        }
+        let input = complete::inputs(tx, t, fresh, false)
+            .await
+            .map_err(|e| ApiError::internal("download snapshot", &e))?;
+        snapshot.release().await?;
+        crate::render::DOWNLOADING
+            .scope((), complete::unsealed(t, input, asked.kind(), own))
+            .await
+            .map_err(|e| ApiError::internal("unsealed download", &e))?
+    };
+
+    Ok(Some(Part {
+        files,
+        archive,
+        name,
+        mime,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) enum ConsoleFile {
+    Document(u32),
+    Combined,
+    Certificate,
+}
+
+impl TryFrom<String> for ConsoleFile {
+    type Error = &'static str;
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        match raw.as_str() {
+            "certificate" => Ok(Self::Certificate),
+            "combined" => Ok(Self::Combined),
+            _ => signxline_core::envelope::caller_id(&raw)
+                .map(Self::Document)
+                .map_err(|_| "Invalid document ID"),
+        }
+    }
+}
+
+pub(crate) async fn console_file(
+    tx: &mut dyn Tx,
+    t: &Target<'_>,
+    fresh: Fresh,
+    file: ConsoleFile,
+) -> Result<Response, ApiError> {
+    let permit = DOWNLOADS.acquire(t.account().id).await?;
+    let files = evidence(tx, &fresh).await?;
+    let asked = match file {
+        ConsoleFile::Combined => Asked::Combined(false),
+        ConsoleFile::Certificate if !files.is_empty() => Asked::Certificate,
+        ConsoleFile::Certificate => return Err(ApiError::ResourceNotFound),
+        ConsoleFile::Document(n) => Asked::Single(n),
+    };
+    let part = prepare(
+        Snapshot::Held(tx),
+        t,
+        fresh,
+        asked,
+        &files,
+        false,
+        &mut None,
+    )
+    .await?
+    .ok_or(ApiError::Internal)?;
+    let bytes = part.files.into_iter().next().ok_or(ApiError::Internal)?;
+    if !files.is_empty() {
+        append_audit(
+            tx,
+            t,
+            vec![(
+                audit_effect("downloaded", Default::default()),
+                EnvelopeStatus::Completed,
+            )],
+        )
+        .await?;
+    }
+    Ok(attachment(
+        part.name,
+        part.mime,
+        response_bytes(bytes, permit),
+    ))
+}
+
+pub(crate) async fn evidence(
+    tx: &mut dyn Tx,
+    fresh: &Fresh,
+) -> Result<Vec<signxline_store::SealedFile>, ApiError> {
+    if fresh.envelope.status == EnvelopeStatus::Completed {
+        tx.sealed_files(fresh.envelope.id)
+            .await
+            .map_err(store_error)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+pub(crate) fn safe(name: &str, n: u32, pdf: bool) -> String {
     let mut s: String = name
         .chars()
         .take(180)

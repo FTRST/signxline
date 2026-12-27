@@ -1,6 +1,7 @@
 //! Same-origin operations with browser credentials.
 mod assets;
 mod policy;
+mod read;
 mod session;
 use policy::{Operation, Resource};
 
@@ -39,6 +40,18 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .route(
             "/console/api/envelopes",
             get(|s, h, u| run(s, h, u, Operation::List)),
+        )
+        .route(
+            "/console/api/envelopes/{id}",
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))),
+        )
+        .route(
+            "/console/api/envelopes/{id}/history",
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::History(key))),
+        )
+        .route(
+            "/console/api/envelopes/{id}/files/{file}",
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Download(key))),
         )
         .route(
             "/console/api/account",
@@ -82,6 +95,7 @@ struct Context<'a> {
     headers: &'a HeaderMap,
     uri: &'a Uri,
     secret: signxline_core::Secret,
+    access: &'a mut signxline_store::ConsoleAccess,
 }
 
 #[derive(serde::Deserialize)]
@@ -128,8 +142,12 @@ async fn run(
             headers: &headers,
             uri: &uri,
             secret,
+            access: &mut event,
         };
         let response = match op {
+            Operation::Snapshot(key) => Json(read::snapshot(&mut ctx, key).await?).into_response(),
+            Operation::History(key) => Json(read::history(&mut ctx, key).await?).into_response(),
+            Operation::Download(key) => read::download(&mut ctx, key).await?,
             Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
             Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
             Operation::List => {
@@ -140,7 +158,7 @@ async fn run(
             Operation::Switch(choice) => {
                 let mut response =
                     Json(session::switch_account(&mut ctx, choice).await?).into_response();
-                event.account = ctx.grant.account_id;
+                ctx.access.account = ctx.grant.account_id;
                 response.headers_mut().insert(
                     "set-cookie",
                     console::grant_cookie(&ctx.secret).ok_or(ApiError::Internal)?,
@@ -157,10 +175,10 @@ async fn run(
             }
         };
         if op.records_success() {
-            event.at = state.oauth.clock.now();
-            event.outcome = "success";
+            ctx.access.at = state.oauth.clock.now();
+            ctx.access.outcome = "success";
             ctx.tx
-                .append_console_access(&event)
+                .append_console_access(ctx.access)
                 .await
                 .map_err(store_error)?;
         }
@@ -171,7 +189,7 @@ async fn run(
     }
     .await;
     match result {
-        Ok(_) if op.writes() => {
+        Ok(_) if op.records_success() => {
             tx.commit().await.map_err(store_error)?;
         }
         Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions)

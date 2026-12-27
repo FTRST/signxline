@@ -1,0 +1,189 @@
+use super::*;
+use crate::{
+    download as files,
+    model::date_time,
+    write::{Fresh, Target, Writer},
+};
+use serde::Deserialize;
+use signxline_core::audit::Actor;
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Id {
+    id: EnvelopeId,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileKey {
+    id: EnvelopeId,
+    file: files::ConsoleFile,
+}
+
+#[derive(Serialize)]
+pub(super) struct Snapshot {
+    id: EnvelopeId,
+    owner: UserId,
+    status: &'static str,
+    subject: String,
+    message: String,
+    rights: Vec<&'static str>,
+    turns: Vec<Turn>,
+    completion: &'static str,
+    files: Vec<FileInfo>,
+}
+#[derive(Serialize)]
+struct Turn {
+    order: u32,
+    name: String,
+    state: &'static str,
+}
+#[derive(Serialize)]
+struct FileInfo {
+    id: String,
+    name: String,
+    kind: &'static str,
+    signed: bool,
+}
+#[derive(Serialize)]
+pub(super) struct History {
+    events: Vec<EventInfo>,
+}
+#[derive(Serialize)]
+struct EventInfo {
+    at: String,
+    kind: String,
+    actor: String,
+}
+
+async fn open(
+    ctx: &mut Context<'_>,
+    operation: Operation,
+    id: EnvelopeId,
+) -> Result<Writer, ApiError> {
+    ctx.access.envelope = Some(id);
+    let auth = policy::authorize_console(
+        ctx,
+        Resource {
+            operation,
+            envelope_id: Some(id),
+        },
+    )
+    .await?;
+    let account = auth.account.ok_or(ApiError::UserLacksPermissions)?;
+    let user = ctx
+        .tx
+        .get_user(auth.viewer.user)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::UserAuthenticationFailed)?;
+    Ok(Writer::user(account, auth.viewer, user.name))
+}
+
+pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapshot, ApiError> {
+    let id = input.id;
+    let writer = open(ctx, Operation::Snapshot(input), id).await?;
+    let target = Target::new(ctx.state, &writer, id, None);
+    let fresh = Fresh::read(ctx.tx, &target).await?;
+    let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
+    let completion = crate::complete::progress(ctx.tx, &fresh).await?;
+    let mut files = Vec::new();
+    for d in &fresh.documents {
+        files.push(FileInfo {
+            id: d.document_id.to_string(),
+            name: files::safe(
+                &d.name,
+                d.document_id,
+                signed || d.file_extension.eq_ignore_ascii_case("pdf"),
+            ),
+            kind: "document",
+            signed,
+        });
+    }
+    if signed
+        || (!files.is_empty()
+            && fresh
+                .documents
+                .iter()
+                .all(|d| d.file_extension.eq_ignore_ascii_case("pdf")))
+    {
+        files.push(FileInfo {
+            id: "combined".into(),
+            name: "combined.pdf".into(),
+            kind: "combined",
+            signed,
+        });
+    }
+    if signed {
+        files.push(FileInfo {
+            id: "certificate".into(),
+            name: "certificate.pdf".into(),
+            kind: "certificate",
+            signed,
+        });
+    }
+    let mut rights = vec!["history"];
+    if !files.is_empty() {
+        rights.push("download");
+    }
+    let mut turns: Vec<_> = fresh
+        .recipients
+        .into_iter()
+        .map(|r| Turn {
+            order: r.routing_order,
+            name: r.name,
+            state: r.status.as_str(),
+        })
+        .collect();
+    turns.sort_by_key(|t| t.order);
+    let row = fresh.envelope;
+    Ok(Snapshot {
+        id,
+        owner: row.sender_user_id,
+        status: row.status.as_str(),
+        subject: row.email_subject,
+        message: row.email_blurb,
+        rights,
+        turns,
+        completion,
+        files,
+    })
+}
+
+pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History, ApiError> {
+    let writer = open(ctx, Operation::History(input), input.id).await?;
+    let rows = ctx
+        .tx
+        .audit_events(writer.account.id, &writer.viewer, input.id)
+        .await
+        .map_err(store_error)?;
+    crate::audit::check_chain(input.id, &rows)?;
+    let mut events = Vec::new();
+    for row in rows {
+        let r = row.record;
+        events.push(EventInfo {
+            at: date_time(r.at)?,
+            kind: r.action,
+            actor: match r.actor {
+                Actor::User { name, .. } | Actor::Recipient { name, .. } => name,
+                Actor::System => "System".into(),
+            },
+        });
+    }
+    Ok(History { events })
+}
+
+pub(super) async fn download(ctx: &mut Context<'_>, input: FileKey) -> Result<Response, ApiError> {
+    let writer = open(ctx, Operation::Download(input), input.id).await?;
+    let target = Target::new(ctx.state, &writer, input.id, None);
+    let fresh = Fresh::read(ctx.tx, &target).await?;
+    let file = match input.file {
+        files::ConsoleFile::Document(n) => n.to_string(),
+        files::ConsoleFile::Certificate => "certificate".into(),
+        files::ConsoleFile::Combined => "combined".into(),
+    };
+    ctx.access.owner = Some(fresh.envelope.sender_user_id);
+    ctx.access.version = Some(fresh.envelope.version);
+    ctx.access.affected_ids.push(file);
+    files::console_file(ctx.tx, &target, fresh, input.file).await
+}

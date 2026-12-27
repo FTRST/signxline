@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { clearSession, logout, session, switchAccount, type Session } from "./api";
+import { accept, clearSession, logout, session, switchAccount, type Session } from "./api";
 import { visible } from "./switch";
 import SessionBar from "./Session.vue";
 
@@ -11,6 +11,8 @@ defineProps<{ dirty?: boolean }>();
 const identity = ref<Session>();
 const failed = ref(false);
 
+const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("console") : undefined;
+let switching: Promise<Session> | undefined;
 let generation = 0;
 let expiry: number | undefined;
 let scope: string | undefined;
@@ -45,15 +47,29 @@ async function load(accountId?: string) {
   failed.value = false;
   const request = generation;
   try {
-    const user = accountId ? await switchAccount({ accountId }) : await session();
+    if (accountId) {
+      switching = switchAccount({ accountId }).then(user => {
+        channel?.postMessage(null);
+        return user;
+      });
+    }
+    const expected = switching && await switching;
     if (request !== generation) return;
+    const user = accountId && expected ? expected : await session();
+    if (request !== generation) return;
+    if (expected && (user.account !== expected.account || user.scope !== expected.scope)) {
+      switching = undefined;
+      return lost();
+    }
     const remaining = Date.parse(user.expiresAt) - Date.now();
-    if (!(remaining > 0) || (!accountId && scope && user.scope !== scope)) return lost();
+    if (!(remaining > 0) || (!expected && scope && user.scope !== scope)) return lost();
+    switching = undefined;
+    accept(user);
     scope = user.scope;
     expiry = window.setTimeout(lost, remaining);
     identity.value = user;
   } catch {
-    if (request === generation) lost();
+    if (request === generation) { switching = undefined; lost(); }
   }
 }
 
@@ -63,6 +79,7 @@ async function signOut() {
   clearView();
   try {
     await logout();
+    channel?.postMessage(null);
     clearSession();
     signedOut.value = true;
   } catch {
@@ -77,12 +94,17 @@ function restore(event: PageTransitionEvent) {
 }
 
 onMounted(() => {
+  if (channel) channel.onmessage = () => {
+    scope = undefined;
+    void check();
+  };
   document.addEventListener("visibilitychange", check);
   window.addEventListener("pagehide", clear);
   window.addEventListener("pageshow", restore);
   void check();
 });
 onUnmounted(() => {
+  channel?.close();
   document.removeEventListener("visibilitychange", check);
   window.removeEventListener("pagehide", clear);
   window.removeEventListener("pageshow", restore);

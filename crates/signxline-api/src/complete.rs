@@ -77,6 +77,35 @@ async fn owner(tx: &mut dyn Tx, id: EnvelopeId) -> Result<Account> {
     tx.get_account(account).await?.context("unknown account")
 }
 
+pub(crate) async fn progress(
+    tx: &mut dyn Tx,
+    fresh: &Fresh,
+) -> Result<&'static str, crate::ApiError> {
+    let row = &fresh.envelope;
+    if row.status == EnvelopeStatus::Completed {
+        return Ok("completed");
+    }
+    if fresh.failed() {
+        return Ok("operator");
+    }
+    if !fresh.state().all_acted() {
+        return Ok("none");
+    }
+    Ok(
+        match tx
+            .completion_job(row.id, row.version)
+            .await
+            .map_err(crate::envelopes::store_error)?
+        {
+            Some((status, _)) if status == "failed" => "operator",
+            Some((status, attempts)) if attempts > 1 || (status == "queued" && attempts > 0) => {
+                "retrying"
+            }
+            _ => "pending",
+        },
+    )
+}
+
 async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>, trial: bool) -> Result<Option<Input>> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");

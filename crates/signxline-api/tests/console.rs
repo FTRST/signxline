@@ -17,7 +17,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    first_list,
+    evidence, first_list,
     list_page,
     access_fields,
     mixed_logout,
@@ -665,15 +665,14 @@ async fn postgres_logout_during_read() {
             .await
             .unwrap();
         let read = send(&app, "/console/api/session", &c, None, None);
-        let delete = async {
-            wait_for_blocked_request(&pool, pid).await;
-            sqlx::query("DELETE FROM login_session")
-                .execute(&mut *logout)
-                .await
-                .unwrap();
-            logout.commit().await.unwrap();
-        };
-        let (r, ()) = tokio::join!(read, delete);
+        let mut read = std::pin::pin!(read);
+        blocked(&pool, pid, read.as_mut()).await;
+        sqlx::query("DELETE FROM login_session")
+            .execute(&mut *logout)
+            .await
+            .unwrap();
+        logout.commit().await.unwrap();
+        let r = read.await;
         assert_eq!(r.status(), 401);
         pool.close().await;
     })
@@ -705,6 +704,42 @@ async fn old_tab() {
     let e = env().await;
     let app = routes(&e);
     let (old, s) = signed_in(&e, &app).await;
+    e.add_member(e.admin_a.id, e.b.id, Role::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Role::Admin).await;
+    let mut own = Vec::new();
+    for account in [e.a.id, e.b.id] {
+        for user in [&e.sender_a, &e.admin_a] {
+            let token = e.token(user, account, &["signature"]).await;
+            let (status, _, row) = e
+                .call(
+                    "Envelopes_PostEnvelopes",
+                    axum::http::Method::POST,
+                    &common::account_path(account, "/envelopes"),
+                    Some(&token),
+                    Some(
+                        &json!({"emailSubject":format!("{account} {}",user.id),"status":"created"}),
+                    ),
+                )
+                .await;
+            assert_eq!(status, 201, "{row}");
+            if user.id == e.sender_a.id {
+                own.push(row["envelopeId"].clone());
+            }
+        }
+    }
+    let rows = async |cookie: &str, session: &Value| {
+        let data: Value = serde_json::from_str(
+            &body(send(&app, "/console/api/envelopes", cookie, None, Some(session)).await).await,
+        )
+        .unwrap();
+        data["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&old, &s).await, own[..1]);
     e.clock.advance(Duration::hours(7));
     let switch = || {
         app.clone().oneshot(
@@ -732,11 +767,10 @@ async fn old_tab() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-        let remove = async {
-            wait_for_blocked_request(&pool, pid).await;
-            tx.commit().await.unwrap();
-        };
-        let (r, ()) = tokio::join!(switch(), remove);
+        let mut request = std::pin::pin!(switch());
+        blocked(&pool, pid, request.as_mut()).await;
+        tx.commit().await.unwrap();
+        let r = request.await;
         assert_eq!(r.unwrap().status(), 403);
         pool.close().await;
     } else {
@@ -749,11 +783,58 @@ async fn old_tab() {
     e.faults.set_commit(common::CommitMode::Fail);
     assert!(switch().await.unwrap().status().is_server_error());
     e.faults.set_commit(common::CommitMode::Pass);
-    let r = switch().await.unwrap();
+    let r = if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        let mut third = e.b.clone();
+        third.id = signxline_core::AccountId::new();
+        third.name = "Removed".into();
+        let mut setup = e.store.begin().await.unwrap();
+        setup.upsert_account(&third).await.unwrap();
+        setup.commit().await.unwrap();
+        e.add_member(e.sender_a.id, third.id, Role::Sender).await;
+        e.add_member(e.sender_a.id, e.b.id, Role::Admin).await;
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "UPDATE membership SET role='sender' WHERE user_id=$1 AND account_id=$2
+             RETURNING pg_backend_pid()",
+        )
+        .bind(e.sender_a.id.to_string())
+        .bind(e.b.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let mut request = std::pin::pin!(switch());
+        blocked(&pool, pid, request.as_mut()).await;
+        sqlx::query("DELETE FROM membership WHERE account_id=$1")
+            .bind(third.id.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let response = request.await.unwrap();
+        pool.close().await;
+        response
+    } else {
+        switch().await.unwrap()
+    };
+
     assert_eq!(r.status(), 200);
     let new = cookie(&r, "__Host-signxline_console=");
     let new = new.split(';').next().unwrap();
     let next: Value = serde_json::from_str(&body(r).await).unwrap();
+    assert_eq!(next["accounts"].as_array().unwrap().len(), 2);
+    for account in [&e.a, &e.b] {
+        assert!(
+            next["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == json!(account.id)
+                    && a["name"] == account.name
+                    && a["role"] == "sender")
+        );
+    }
+    assert_eq!(rows(new, &next).await, own[1..]);
     assert_eq!(next["account"], json!(e.b.id));
     assert_eq!(next["expiresAt"], s["expiresAt"]);
     for key in ["scope", "csrf"] {
@@ -776,6 +857,13 @@ async fn old_tab() {
     assert_eq!(query_counts(&e,"SELECT count(*),count(actor_id),count(account_id) FROM console_access WHERE kind='switch' AND outcome='success'").await,(1,1,1));
     e.clock.advance(Duration::hours(1));
     assert_eq!(send(&app, path, new, None, Some(&next)).await.status(), 401);
+}
+
+async fn blocked(pool: &sqlx::PgPool, pid: i32, request: impl Future) {
+    tokio::select! {
+        _ = request => panic!("request finished before waiting for the PostgreSQL lock"),
+        () = wait_for_blocked_request(pool,pid) => {}
+    }
 }
 
 async fn wait_for_blocked_request(pool: &sqlx::PgPool, pid: i32) {
@@ -1048,4 +1136,134 @@ async fn logout_binding() {
             .status(),
         204
     );
+}
+
+async fn evidence() {
+    use common::{inline_doc, pdf, person};
+    use signxline_store::{SealedFile, SealedKind};
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id=e.create_envelope(&token,&json!({"emailSubject":"Evidence","status":"sent","documents":[inline_doc(1,&pdf(100)),inline_doc(2,&pdf(200))],"recipients":{"signers":[person(1,1)]}})).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let get = async |suffix: &str| {
+        send(
+            &app,
+            &format!("/console/api/envelopes/{id}{suffix}"),
+            &c,
+            None,
+            Some(&s),
+        )
+        .await
+    };
+    let snapshot = async || serde_json::from_str::<Value>(&body(get("").await).await).unwrap();
+    assert_eq!(snapshot().await["turns"][0]["name"], "Person 1");
+    assert!(!get("/files/certificate").await.status().is_success());
+    assert!(!get("/files/archive").await.status().is_success());
+    assert!(!get("?extra=1").await.status().is_success());
+    assert_eq!(snapshot().await["files"][0]["signed"], false);
+    assert_eq!(get("/files/1").await.status(), 200);
+    assert!(body(get("/history").await).await.contains("create"));
+    let update = async |sql: &'static str| {
+        if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            sqlx::query(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        } else {
+            let pool = sqlx::SqlitePool::connect(&format!(
+                "sqlite://{}",
+                e.blob_dir.parent().unwrap().join("db.sqlite").display()
+            ))
+            .await
+            .unwrap();
+            sqlx::query(sql).execute(&pool).await.unwrap();
+            pool.close().await;
+        }
+    };
+    update("UPDATE recipient SET status='completed'").await;
+    update("UPDATE envelope SET completion_budget=1234").await;
+    let version = e.read_envelope(id).await.version;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.enqueue_job(signxline_store::NewJob {
+        kind: signxline_api::jobs::COMPLETE_KIND.into(),
+        payload: json!({"envelopeId":id}),
+        dedupe_key: Some(format!("complete:{id}:{version}")),
+        max_attempts: 10,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(snapshot().await["completion"], "pending");
+    update("UPDATE job SET attempts=1 WHERE dedupe_key LIKE 'complete:%'").await;
+    for _ in 0..2 {
+        assert_eq!(snapshot().await["completion"], "retrying");
+    }
+    assert_eq!(
+        query_counts(
+            &e,
+            "SELECT completion_budget,completion_budget,completion_budget FROM envelope"
+        )
+        .await
+        .0,
+        1234
+    );
+    update("UPDATE job SET status='failed' WHERE dedupe_key LIKE 'complete:%'").await;
+    assert_eq!(snapshot().await["completion"], "operator");
+    let docs = e.read_documents(id).await;
+    let mut files = vec![];
+    for (kind, document, index) in [
+        (SealedKind::Document, 1, 0),
+        (SealedKind::Document, 2, 1),
+        (SealedKind::Combined, 0, 1),
+        (SealedKind::Certificate, 0, 0),
+    ] {
+        let m = e.read_blob_meta(docs[index].blob_id).await.unwrap();
+        files.push(SealedFile {
+            envelope: id,
+            kind,
+            document,
+            blob: m.id,
+            size: m.size,
+            sha256: m.sha256,
+        });
+    }
+    e.set_row(id, |r| {
+        r.status = signxline_core::envelope::EnvelopeStatus::Completed
+    })
+    .await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_sealed_files(&files).await.unwrap();
+    tx.commit().await.unwrap();
+    let completed = snapshot().await;
+    assert_eq!(completed["completion"], "completed");
+    assert_eq!(completed["files"][3]["kind"], "certificate");
+    assert_eq!(completed["files"][3]["signed"], true);
+    for file in ["1", "combined", "certificate"] {
+        let path = common::account_path(e.a.id, &format!("/envelopes/{id}/documents/{file}"));
+        let (code, _, bytes) = e
+            .send(
+                common::REST_HOST,
+                axum::http::Method::GET,
+                &path,
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(code, 200);
+        let r = get(&format!("/files/{file}")).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(to_bytes(r.into_body(), 1 << 20).await.unwrap(), bytes);
+    }
+    let downloads = query_counts(
+        &e,
+        "SELECT count(*),count(owner_id),count(envelope_id) FROM console_access
+         WHERE kind='download' AND outcome='success'",
+    )
+    .await;
+    assert_eq!(downloads, (4, 4, 4));
+    let mut tx = e.store.begin().await.unwrap();
+    tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(get("/files/1").await.status(), 401);
 }
