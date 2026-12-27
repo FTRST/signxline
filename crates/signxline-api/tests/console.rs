@@ -1210,7 +1210,10 @@ async fn evidence() {
         .await;
     assert_eq!(snapshot().await["files"].as_array().unwrap().len(), 1);
     assert!(!get("/files/1").await.status().is_success());
-    update("UPDATE document SET working_blob_id=(SELECT blob_id FROM document WHERE document_id=2) WHERE document_id=1").await;
+    update("UPDATE document SET page_count=1,working_blob_id=(SELECT blob_id FROM document WHERE document_id=2) WHERE document_id=1").await;
+    // Without its pages the copy can't be used.
+    assert!(!get("/files/1").await.status().is_success());
+    update("INSERT INTO document_page (envelope_id,document_id,page,page_id,width,height,rotation) SELECT envelope_id,1,1,'b7c1f0c2-6a53-4c3e-9d0e-4a1d5b8f2e11',612,792,0 FROM document WHERE document_id=1").await;
     assert_eq!(snapshot().await["files"][0]["name"], "invoice.html.pdf");
     assert_eq!(
         to_bytes(get("/files/1").await.into_body(), 1024)
@@ -1938,6 +1941,19 @@ async fn staging(revoke: bool) {
         });
         assert_eq!(stage("cancel", "%PDF-1.4", None, None).await.status(), 401);
         assert_eq!(e.blob_count(), 0);
+        // The job that names the object is there before the object is, so it
+        // also finds one that a stopped server left without rows.
+        let jobs = e.faults.enqueued(signxline_api::jobs::UPLOAD_EXPIRY);
+        assert_eq!(jobs.len(), 1);
+        let payload = &jobs[0].1.payload;
+        let blob = payload["blobId"].as_str().unwrap();
+        let path = e.blob_dir.join(e.a.id.to_string()).join(blob);
+        std::fs::write(&path, b"orphan").unwrap();
+        let now = e.clock.now() + Duration::hours(2);
+        signxline_api::jobs::expire_upload(&*e.store, &e.api.blobs, payload, now)
+            .await
+            .unwrap();
+        assert!(!path.exists());
         assert_eq!(query_counts(&e,"SELECT count(*),(SELECT count(*) FROM console_receipt),(SELECT count(*) FROM blob) FROM console_upload").await,(0,0,0));
         return;
     }
@@ -1960,11 +1976,17 @@ async fn staging(revoke: bool) {
         serde_json::from_str::<Value>(&body(response).await).unwrap()
     };
     assert_eq!(e.blob_count(), 0);
-    e.faults.set_commit(common::CommitMode::Fail);
+    let faults = e.faults.clone();
+    e.api
+        .blobs
+        .before_next_put(async move { faults.set_commit(common::CommitMode::Fail) });
     assert_eq!(stage("rollback", pdf, None, None).await.status(), 500);
     e.faults.set_commit(common::CommitMode::Pass);
     assert_eq!(e.blob_count(), 0);
-    e.faults.set_commit(common::CommitMode::Unclear);
+    let faults = e.faults.clone();
+    e.api
+        .blobs
+        .before_next_put(async move { faults.set_commit(common::CommitMode::Unclear) });
     assert_eq!(stage("first", pdf, None, None).await.status(), 500);
     e.faults.set_commit(common::CommitMode::Pass);
     let first = upload("first").await;
@@ -2001,7 +2023,29 @@ async fn staging(revoke: bool) {
             .unwrap();
         }
     };
+    // An object that can't be deleted keeps its rows, and the job fails.
+    let folder = e.blob_dir.join(e.a.id.to_string());
+    let path = std::fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let blob = path.file_name().unwrap().to_str().unwrap();
+    let payload = json!({"accountId":e.a.id,"blobId":blob});
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let now = e.clock.now();
+    assert!(
+        signxline_api::jobs::expire_upload(&*e.store, &e.api.blobs, &payload, now)
+            .await
+            .is_err()
+    );
+    let rows = "SELECT count(*),count(blob_id),count(account_id) FROM console_upload";
+    assert_eq!(query_counts(&e, rows).await, (1, 1, 1));
+    std::fs::remove_dir(path).unwrap();
     expire().await;
+    assert_eq!(query_counts(&e, rows).await, (0, 0, 0));
     assert_eq!(e.blob_count(), 0);
     let doc = upload("new").await;
     let hash = random::hash(doc["handle"].as_str().unwrap());
@@ -2197,7 +2241,7 @@ async fn mixed(race: bool, broken: bool) {
         let file = &snap["documents"][1];
         assert_eq!(file["name"], "lease.html");
         assert_eq!(file["state"], "failed", "{snap}");
-        assert!(file["remedy"].is_string());
+        assert_eq!(file["remedy"], "replace");
         assert_eq!(e.blob_count(), 2);
         return;
     }
@@ -2206,45 +2250,128 @@ async fn mixed(race: bool, broken: bool) {
     }
     assert_eq!(e.blob_count(), 4);
     let revision = snap["documents"][1]["revision"].clone();
-    execute(
-        &e,
-        "UPDATE document_page SET width=width+1 WHERE document_id=2 AND page=2",
-    )
-    .await;
+    let change = async |sql: &'static str| execute(&e, sql).await;
+    change("UPDATE document_page SET width=width+1 WHERE document_id=2 AND page=2").await;
     assert_ne!(snapshot().await["documents"][1]["revision"], revision);
-    converter.version.store(1, Ordering::SeqCst);
-    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
-    converter.version.store(0, Ordering::SeqCst);
-    execute(
-        &e,
-        "UPDATE document SET transform_pdf_fields=TRUE WHERE document_id=2",
-    )
-    .await;
-    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
-    execute(
-        &e,
-        "UPDATE document SET transform_pdf_fields=FALSE WHERE document_id=2",
-    )
-    .await;
-    execute(&e,"UPDATE document SET sha256=(SELECT sha256 FROM document WHERE document_id=1) WHERE document_id=2").await;
-    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
-    execute(&e,"UPDATE document SET sha256=(SELECT sha256 FROM blob WHERE blob.id=document.blob_id) WHERE document_id=2").await;
-    assert_eq!(snapshot().await["documents"][1]["state"], "ready");
-    execute(
-        &e,
-        "DELETE FROM document_page WHERE document_id=2 AND page=2",
-    )
-    .await;
-    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
-    let mut again = job.clone();
-    again["version"] = json!(e.read_envelope(id).await.version);
-    signxline_api::jobs::prepare_job(&e.api, &again)
+    let post = async |method: &str, path: &str, revision: Option<&str>, body: Value| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("/console/api/envelopes/{id}{path}"))
+            .header("host", OAUTH_HOST)
+            .header("origin", "http://auth.example")
+            .header("cookie", &c)
+            .header("x-console-scope", s["scope"].as_str().unwrap())
+            .header("x-console-account", s["account"].as_str().unwrap())
+            .header("x-console-csrf", s["csrf"].as_str().unwrap())
+            .header("content-type", "application/json")
+            .header(
+                "x-request-id",
+                random::hash(&body.to_string())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            );
+        if let Some(r) = revision {
+            request = request.header("if-match", format!("\"{r}\""));
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    let unusual = "UPDATE document SET sha256=(SELECT sha256 FROM document WHERE document_id=1) WHERE document_id=2";
+    for (n, step) in ["converter", "option", "source", "page"]
+        .into_iter()
+        .enumerate()
+    {
+        match step {
+            "converter" => converter.version.store(1, Ordering::SeqCst),
+            "option" => {
+                change("UPDATE document SET transform_pdf_fields=TRUE WHERE document_id=2").await
+            }
+            "source" => change(unusual).await,
+            _ => change("DELETE FROM document_page WHERE document_id=2 AND page=2").await,
+        }
+        let stale = snapshot().await;
+        let file = &stale["documents"][1];
+        assert_eq!(
+            (&file["state"], &file["remedy"]),
+            (&json!("waiting"), &json!("retry")),
+            "{step}"
+        );
+        // The old copy is neither offered nor served.
+        assert!(!stale["files"].to_string().contains("lease"), "{stale}");
+        let path = format!("/console/api/envelopes/{id}/files/2");
+        assert_ne!(
+            send(&app, &path, &c, None, Some(&s)).await.status(),
+            200,
+            "{step}"
+        );
+        let count = e.faults.enqueued(signxline_api::jobs::PREPARE_KIND).len();
+        let edit = json!({"edits":[{"op":"setSubject","value":step}]});
+        let saved = post("PATCH", "", stale["revision"].as_str(), edit).await;
+        assert_eq!(saved.status(), 200, "{step}");
+        let jobs = e.faults.enqueued(signxline_api::jobs::PREPARE_KIND);
+        assert_eq!(jobs.len(), count + 1, "{step}");
+        signxline_api::jobs::prepare_job(&e.api, &jobs[count].1.payload)
+            .await
+            .unwrap();
+        let fresh = snapshot().await;
+        let file = &fresh["documents"][1];
+        assert_eq!(
+            (&file["state"], &file["pages"]),
+            (&json!("ready"), &json!(2)),
+            "{step}"
+        );
+        assert_eq!(
+            converter.conversions.load(Ordering::SeqCst),
+            n + 2,
+            "{step}"
+        );
+    }
+    // A job that failed for good shows, and can be started again.
+    change("DELETE FROM document_page WHERE document_id=2 AND page=2").await;
+    let edit = json!({"edits":[{"op":"setSubject","value":"again"}]});
+    let revision = snapshot().await["revision"].clone();
+    assert_eq!(
+        post("PATCH", "", revision.as_str(), edit).await.status(),
+        200
+    );
+    assert_eq!(snapshot().await["documents"][1]["remedy"], Value::Null);
+    change("UPDATE job SET status='failed' WHERE kind='prepare_envelope'").await;
+    let failed = snapshot().await;
+    let file = &failed["documents"][1];
+    assert_eq!(
+        (&file["state"], &file["remedy"]),
+        (&json!("failed"), &json!("retry"))
+    );
+    let denied = Request::post(format!("/console/api/envelopes/{id}/preparation"))
+        .header("host", OAUTH_HOST)
+        .header("cookie", &c)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.clone().oneshot(denied).await.unwrap().status(), 403);
+    let count = e.faults.enqueued(signxline_api::jobs::PREPARE_KIND).len();
+    for _ in 0..2 {
+        let answer = post("POST", "/preparation", None, json!({})).await;
+        assert_eq!(answer.status(), 200);
+        let snap: Value = serde_json::from_str(&body(answer).await).unwrap();
+        assert_eq!(snap["documents"][1]["state"], "waiting", "{snap}");
+    }
+    let open = "SELECT count(*),count(kind),count(status) FROM job WHERE kind='prepare_envelope' AND status='queued'";
+    assert_eq!(query_counts(&e, open).await, (1, 1, 1));
+    let jobs = e.faults.enqueued(signxline_api::jobs::PREPARE_KIND);
+    signxline_api::jobs::prepare_job(&e.api, &jobs[count].1.payload)
         .await
         .unwrap();
-    let fresh = snapshot().await;
-    assert_ne!(fresh["documents"][1]["revision"], revision);
-    assert_eq!(fresh["documents"][1]["pages"], 2);
-    assert_eq!(converter.conversions.load(Ordering::SeqCst), 2);
+    assert_eq!(snapshot().await["documents"][1]["state"], "ready");
+    // A block refuses the send, whatever the documents say.
+    change("UPDATE envelope SET preparation_blocked=TRUE").await;
+    let file = &snapshot().await["documents"][1];
+    assert_eq!(
+        (&file["state"], &file["remedy"]),
+        (&json!("failed"), &json!("replace"))
+    );
+    change("UPDATE envelope SET preparation_blocked=FALSE").await;
+    let conversions = converter.conversions.load(Ordering::SeqCst);
     send_now().await;
-    assert_eq!(converter.conversions.load(Ordering::SeqCst), 2);
+    assert_eq!(converter.conversions.load(Ordering::SeqCst), conversions);
 }

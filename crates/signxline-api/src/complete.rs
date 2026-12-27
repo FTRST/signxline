@@ -93,7 +93,7 @@ pub(crate) async fn progress(
     }
     Ok(
         match tx
-            .completion_job(row.id, row.version)
+            .keyed_job(&format!("complete:{}:{}", row.id, row.version))
             .await
             .map_err(crate::envelopes::store_error)?
         {

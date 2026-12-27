@@ -1601,7 +1601,7 @@ forward_tx! { CompletionTx,
         }
     }
     envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
-    completion_job(envelope:EnvelopeId, version:u64)->Result<Option<(String,i64)>,StoreError>;
+    keyed_job(key:&str)->Result<Option<(String,i64)>,StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
     insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
     sealed_files(envelope: EnvelopeId) -> Result<Vec<SealedFile>, StoreError>;

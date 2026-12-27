@@ -67,6 +67,10 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             ),
         )
         .route(
+            "/console/api/envelopes/{id}/preparation",
+            post(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Prepare(key))),
+        )
+        .route(
             "/console/api/receipts/{requestId}",
             get(|s, h, u| run(s, h, u, Operation::Receipt)),
         )
@@ -160,7 +164,7 @@ async fn dispatch(
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
             Err(error) => {
-                if let Some(meta) = staged {
+                if let Some((_, meta)) = staged {
                     crate::intake::discard(&state.blobs, &[meta]).await;
                 }
                 return Err(store_error(error));
@@ -223,8 +227,8 @@ async fn dispatch(
                     )
                     .await?
                     {
-                        upload::Upload::Store(account) => {
-                            store_file = Some(account);
+                        upload::Upload::Store(place) => {
+                            store_file = Some(place);
                             return Ok(None);
                         }
                         upload::Upload::Answer(answer, replayed) => {
@@ -242,6 +246,9 @@ async fn dispatch(
                     let saved = edit::apply_batch(&mut ctx, key, &bytes).await?;
                     record = !saved.replayed;
                     Json(saved).into_response()
+                }
+                Operation::Prepare(key) => {
+                    Json(preparation::again(&mut ctx, key).await?).into_response()
                 }
                 Operation::Receipt => Json(receipt::receipt(&mut ctx).await?).into_response(),
                 Operation::Snapshot(key) => {
@@ -312,15 +319,16 @@ async fn dispatch(
         .await;
         let result = match result {
             Ok(None) => {
-                if let Some(account) = store_file {
-                    tx.rollback().await.map_err(store_error)?;
+                if let Some(place) = store_file {
+                    tx.commit().await.map_err(store_error)?;
                     let doc = file.as_ref().ok_or(ApiError::Internal)?;
-                    staged = Some(
-                        crate::intake::put_all(&state.blobs, &account, std::slice::from_ref(doc))
-                            .await?
-                            .pop()
-                            .ok_or(ApiError::Internal)?,
-                    );
+                    let kind = crate::intake::content_type(&doc.file_extension);
+                    let stored = state
+                        .blobs
+                        .put_as(&place.account, place.blob, kind, &doc.bytes)
+                        .await;
+                    let meta = stored.map_err(|e| ApiError::internal("blob put", &e))?;
+                    staged = Some((place, meta));
                     continue;
                 }
                 if let Some(account) = reserve {
@@ -351,7 +359,7 @@ async fn dispatch(
                 if let Err(error) = tx.commit().await {
                     // A lost commit reply can also mean success. Wait for the
                     // login lock and check the blob before removing the object.
-                    if let Some(meta) = staged
+                    if let Some((_, meta)) = staged
                         && let Ok(mut check) = state.store.begin().await
                         && policy::authenticate(&mut *check, &headers, state.oauth.clock.now())
                             .await
@@ -368,7 +376,7 @@ async fn dispatch(
             }
             _ => {
                 let rollback = tx.rollback().await;
-                if let Some(meta) = staged {
+                if let Some((_, meta)) = staged {
                     crate::intake::discard(&state.blobs, &[meta]).await;
                 }
                 rollback.map_err(store_error)?;

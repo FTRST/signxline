@@ -186,12 +186,16 @@ pub(crate) async fn schedule_prepare(
             "senderUserId": sender.to_string(),
             "version": version,
         }),
-        dedupe_key: dedupe.then(|| format!("prepare:{envelope}:{version}")),
+        dedupe_key: dedupe.then(|| prepare_key(envelope, version)),
         lane: Some(format!("prepare:{account}")),
         ..NewJob::default()
     })
     .await?;
     Ok(())
+}
+
+pub(crate) fn prepare_key(envelope: EnvelopeId, version: u64) -> String {
+    format!("prepare:{envelope}:{version}")
 }
 
 /// The payload of a prepare job, as [`schedule_prepare`] writes it.
@@ -649,14 +653,36 @@ pub async fn expire_upload(
     }
     let expiry: Expiry = serde_json::from_value(payload.clone())
         .map_err(|_| JobFailure::Permanent("Invalid upload expiry".into()))?;
+    let (account, blob) = (expiry.account_id, expiry.blob_id);
     let mut tx = store.begin().await.map_err(store_failure)?;
-    let meta = tx
-        .expire_upload(expiry.account_id, expiry.blob_id, now)
+    let expired = tx
+        .expire_upload(account, blob, now)
         .await
         .map_err(store_failure)?;
-    tx.commit().await.map_err(store_failure)?;
-    if let Some(meta) = meta {
-        crate::intake::discard(blobs, &[meta]).await;
+    let kept = tx
+        .get_blob_meta(account, blob)
+        .await
+        .map_err(store_failure)?;
+    tx.rollback().await.map_err(store_failure)?;
+    // The rows go last: a deletion that fails is tried again. Nothing uses an
+    // expired upload in between. Without rows the server stopped while it
+    // stored the object. Rows that stay belong to an envelope.
+    let deleted = match (&expired, kept) {
+        (Some(meta), _) => blobs.delete(meta).await,
+        (None, None) => blobs.delete_unrecorded(account, blob).await,
+        (None, Some(_)) => return Ok(()),
+    };
+    if deleted.is_err() {
+        return Err(JobFailure::Retry(format!(
+            "could not delete the expired upload {blob}"
+        )));
+    }
+    if expired.is_some() {
+        let mut tx = store.begin().await.map_err(store_failure)?;
+        tx.expire_upload(account, blob, now)
+            .await
+            .map_err(store_failure)?;
+        tx.commit().await.map_err(store_failure)?;
     }
     Ok(())
 }

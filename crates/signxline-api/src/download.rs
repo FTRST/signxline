@@ -532,15 +532,15 @@ pub(crate) async fn console_copies(
         .document_preps(t.account().id, &t.viewer(), t.envelope_id)
         .await
         .map_err(store_error)?;
+    let envelope = &fresh.envelope;
     for d in &mut fresh.documents {
         if needs_pdf(d)
-            && let Some(blob) = preps
-                .iter()
-                .find(|p| p.document_id == d.document_id)
-                .and_then(|p| p.working_blob_id)
+            && let Some(prep) = preps.iter().find(|p| p.document_id == d.document_id)
+            && let Some(blob) = prep.working_blob_id
+            && crate::envelopes::read_prepared(tx, t.state, &t.viewer(), envelope, d, prep).await?
         {
             d.blob_id = blob;
-            d.file_extension = "pdf".into();
+            d.file_extension = intake::PDF.into();
         }
     }
     Ok(())

@@ -118,8 +118,16 @@ pub(super) async fn recover(
     ))
 }
 
+/// Where an upload is stored, and until when it can be used.
+#[derive(Clone)]
+pub(super) struct Place {
+    pub account: signxline_store::Account,
+    pub blob: signxline_core::BlobId,
+    expires: OffsetDateTime,
+}
+
 pub(super) enum Upload {
-    Store(signxline_store::Account),
+    Store(Place),
     Answer(Stage, bool),
 }
 
@@ -127,7 +135,7 @@ pub(super) async fn stage(
     ctx: &mut Context<'_>,
     id: Option<EnvelopeId>,
     doc: &Received,
-    staged: Option<&signxline_store::BlobMeta>,
+    staged: Option<&(Place, signxline_store::BlobMeta)>,
 ) -> Result<Upload, ApiError> {
     let auth = policy::authorize_console(
         ctx,
@@ -165,10 +173,27 @@ pub(super) async fn stage(
     let handle = console::upload_handle(&ctx.state.oauth, &key.scope, &key.request)
         .expose()
         .to_owned();
-    let expires = ctx.now + Duration::hours(1);
-    let Some(meta) = staged.cloned() else {
-        return Ok(Upload::Store(account));
+    let Some((place, meta)) = staged.cloned() else {
+        let place = Place {
+            blob: signxline_core::BlobId::new(),
+            expires: ctx.now + Duration::hours(1),
+            account,
+        };
+        // It is recorded before the object is stored, and runs when no
+        // request can still be storing it.
+        ctx.tx
+            .enqueue_job(NewJob {
+                kind: crate::jobs::UPLOAD_EXPIRY.into(),
+                payload: serde_json::json!({"accountId":place.account.id,"blobId":place.blob}),
+                run_at: Some(place.expires + Duration::hours(1)),
+                max_attempts: 168,
+                ..Default::default()
+            })
+            .await
+            .map_err(store_error)?;
+        return Ok(Upload::Store(place));
     };
+    let expires = place.expires;
     if meta.account_id != account.id {
         return Err(ApiError::UserLacksPermissions);
     }
@@ -182,16 +207,6 @@ pub(super) async fn stage(
     };
     ctx.tx
         .insert_upload(&key, hash(&handle), &file)
-        .await
-        .map_err(store_error)?;
-    ctx.tx
-        .enqueue_job(NewJob {
-            kind: crate::jobs::UPLOAD_EXPIRY.into(),
-            payload: serde_json::json!({"accountId":account.id,"blobId":blob}),
-            run_at: Some(expires),
-            max_attempts: 168,
-            ..Default::default()
-        })
         .await
         .map_err(store_error)?;
     let row = ConsoleReceipt {

@@ -189,8 +189,20 @@ impl Blobs {
         content_type: &str,
         bytes: &[u8],
     ) -> Result<BlobMeta, BlobError> {
+        self.put_as(account, BlobId::new(), content_type, bytes)
+            .await
+    }
+
+    /// [`Self::put`] under an ID that was recorded before, so that the object
+    /// can be found if its caller stops.
+    pub async fn put_as(
+        &self,
+        account: &Account,
+        id: BlobId,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<BlobMeta, BlobError> {
         let account_key = self.keys.account_key(&account.wrapped_key)?;
-        let id = BlobId::new();
         let data_key = crypto::new_data_key();
         let sealed = crypto::seal(&data_key, aad(account.id, id).as_bytes(), bytes);
         let wrapped_dek = crypto::wrap_key(&account_key, &kek_id(account.id), &data_key);
@@ -280,6 +292,15 @@ impl Blobs {
     /// that is already gone succeeds.
     pub async fn delete_stale(&self, object: &StaleObject) -> Result<(), BlobError> {
         self.delete_key(&object.key()).await
+    }
+
+    /// Deletes the object of a blob that has no rows.
+    pub async fn delete_unrecorded(
+        &self,
+        account: AccountId,
+        blob: BlobId,
+    ) -> Result<(), BlobError> {
+        self.delete_key(&format!("{account}/{blob}")).await
     }
 
     async fn delete_key(&self, key: &str) -> Result<(), BlobError> {

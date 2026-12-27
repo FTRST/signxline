@@ -8,6 +8,7 @@ pub(super) enum Operation {
     Upload(Option<EnvelopeId>),
     Create,
     Save(super::read::Id),
+    Prepare(super::read::Id),
     Receipt,
     Snapshot(super::read::Id),
     History(super::read::Id),
@@ -22,7 +23,12 @@ pub(super) enum Operation {
 impl Operation {
     pub fn writes(self) -> bool {
         match self {
-            Self::Upload(_) | Self::Create | Self::Save(_) | Self::Logout | Self::Switch(_) => true,
+            Self::Upload(_)
+            | Self::Create
+            | Self::Save(_)
+            | Self::Prepare(_)
+            | Self::Logout
+            | Self::Switch(_) => true,
             Self::Receipt
             | Self::Snapshot(_)
             | Self::History(_)
@@ -42,6 +48,7 @@ impl Operation {
             Self::Upload(_) => "upload",
             Self::Create => "create",
             Self::Save(_) => "save",
+            Self::Prepare(_) => "prepare",
             Self::Receipt => "receipt",
             Self::Snapshot(_) => "snapshot",
             Self::History(_) => "history",
@@ -129,6 +136,7 @@ pub(super) async fn authorize_console(
             input.operation,
             Operation::Upload(Some(_))
                 | Operation::Save(_)
+                | Operation::Prepare(_)
                 | Operation::Snapshot(_)
                 | Operation::History(_)
                 | Operation::Download(_)

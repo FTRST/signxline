@@ -3129,7 +3129,7 @@ async fn take_back_field_values(
 /// Reading 3: enqueues in `tx` the prepare job at the envelope's new version
 /// when the draft `envelope`, as written, is not in the recycle bin, its
 /// preparation state `prep` holds no error and no block, and work is left
-/// unprepared: a document not marked by this build, or a `pending` source.
+/// unprepared: a document whose working copy can't be used, or a `pending` source.
 /// Read after every other write of the change.
 pub(crate) async fn enqueue_if_unprepared(
     tx: &mut (dyn Tx + '_),
@@ -3160,15 +3160,18 @@ pub(crate) async fn enqueue_if_unprepared(
         .anchor_sources(account, &viewer, envelope_id)
         .await
         .map_err(store_error)?;
-    let unprepared = preps.iter().any(|p| {
-        documents
-            .iter()
-            .find(|d| d.document_id == p.document_id)
-            .is_none_or(|d| {
-                p.prepared_build.as_deref()
-                    != Some(crate::envelopes::preparation_build(state, d, p).as_str())
-            })
-    }) || sources.iter().any(|s| s.state == SourceState::Pending);
+    let mut unprepared = sources.iter().any(|s| s.state == SourceState::Pending);
+    for doc in &documents {
+        if unprepared {
+            break;
+        }
+        unprepared = match preps.iter().find(|p| p.document_id == doc.document_id) {
+            Some(prep) => {
+                !crate::envelopes::read_prepared(tx, state, &viewer, envelope, doc, prep).await?
+            }
+            None => true,
+        };
+    }
     if !unprepared {
         return Ok(());
     }

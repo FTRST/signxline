@@ -93,7 +93,8 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let gathered = crate::envelopes::Gathered::read_in(ctx.tx, &target)
         .await?
         .ok_or(ApiError::Busy)?;
-    let documents = preparation::preparation(ctx.state, &gathered);
+    let job = preparation::job(ctx.tx, &gathered.fresh.envelope).await?;
+    let documents = preparation::preparation(ctx.state, &gathered, job.as_deref());
     let mut fresh = gathered.fresh;
     let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
     let completion = crate::complete::progress(ctx.tx, &fresh).await?;

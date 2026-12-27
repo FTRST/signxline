@@ -5,11 +5,11 @@ import New from "./New.vue";
 import { nextTick, onMounted, ref } from "vue";
 import { browse, folders, LostSession, type Listing, type ListQuery } from "./api";
 import { en } from "./strings";
-import { opened } from "./queue";
+import { creation, opened } from "./queue";
 import { visible } from "./switch";
 
 defineProps<{ canCreate?: boolean }>();
-const creating = ref(false);
+const creating = ref(!!creation.value);
 const words = { create: "New" };
 const emit = defineEmits<{ lost: [] }>();
 // A draft that was open when the tab was hidden opens again.

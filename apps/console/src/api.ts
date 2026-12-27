@@ -206,7 +206,7 @@ export interface Stage { handle: string; name: string; expiresAt: string }
 export interface UploadRequest extends RequestKey { file: File; envelopeId?: string; revision?: string }
 export interface CreateRequest extends RequestKey { handle: string }
 
-async function postDraft<T>(path: "uploads" | "envelopes", requestId: string, body: FormData | string, revision?: string): Promise<T> {
+async function postDraft<T>(path: string, requestId: string, body: FormData | string, revision?: string): Promise<T> {
   if (!current?.account) throw new Error("Missing account");
   const { signal } = requests;
   const headers = new Headers(binding(current));
@@ -234,6 +234,11 @@ export function createDraft({ handle, requestId }: CreateRequest): Promise<Saved
   return postDraft("envelopes", requestId, JSON.stringify({ handle }));
 }
 
+/** Starts a preparation again that failed for good. Repeating it changes nothing. */
+export function prepare(input: Id): Promise<Snapshot> {
+  return postDraft("envelopes" + envelope(input) + "/preparation", crypto.randomUUID(), "{}");
+}
+
 export interface DocumentInfo {
   id: string;
   name: string;
@@ -241,7 +246,7 @@ export interface DocumentInfo {
   state: "waiting" | "ready" | "failed";
   pages: number;
   error?: string;
-  remedy?: string;
+  remedy?: "retry" | "replace";
 }
 
 export function canReview(documents: DocumentInfo[]): boolean {

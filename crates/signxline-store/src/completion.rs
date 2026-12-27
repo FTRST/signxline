@@ -103,11 +103,9 @@ pub trait CompletionTx: Send {
         &mut self,
         envelope: EnvelopeId,
     ) -> Result<Option<AccountId>, StoreError>;
-    async fn completion_job(
-        &mut self,
-        envelope: EnvelopeId,
-        version: u64,
-    ) -> Result<Option<(String, i64)>, StoreError>;
+    /// The status and attempts of the job with this dedupe key. One that can
+    /// still run goes before one that failed for good.
+    async fn keyed_job(&mut self, key: &str) -> Result<Option<(String, i64)>, StoreError>;
     async fn completion_candidates(
         &mut self,
         limit: u32,

@@ -1838,6 +1838,53 @@ pub(crate) fn preparation_build(
     )
 }
 
+/// Whether a document's working copy can be shown, downloaded and sent as it
+/// is: the copy and its whole page list are stored, and on a draft this
+/// build made them from this source with these options.
+pub(crate) fn is_prepared(
+    state: &ApiState,
+    draft: bool,
+    doc: &DocumentRow,
+    prep: &DocumentPrepRow,
+    pages: &[PageRow],
+    copy: bool,
+) -> bool {
+    copy && prep.working_blob_id.is_some()
+        && !pages.is_empty()
+        && prep.page_count == u32::try_from(pages.len()).ok()
+        && pages.iter().zip(1..).all(|(row, n)| row.page == n)
+        && (!draft
+            || prep.omitted_files.is_some()
+                && prep.prepared_build.as_deref()
+                    == Some(preparation_build(state, doc, prep).as_str()))
+}
+
+/// [`is_prepared`], with the pages and the copy read in `tx`.
+pub(crate) async fn read_prepared(
+    tx: &mut (dyn Tx + '_),
+    state: &ApiState,
+    viewer: &signxline_store::Viewer,
+    envelope: &EnvelopeRow,
+    doc: &DocumentRow,
+    prep: &DocumentPrepRow,
+) -> Result<bool, ApiError> {
+    let Some(blob) = prep.working_blob_id else {
+        return Ok(false);
+    };
+    let account = envelope.account_id;
+    let pages = tx
+        .pages(account, viewer, envelope.id, doc.document_id)
+        .await
+        .map_err(store_error)?;
+    let copy = tx
+        .get_blob_meta(account, blob)
+        .await
+        .map_err(store_error)?
+        .is_some();
+    let draft = envelope.status == EnvelopeStatus::Created;
+    Ok(is_prepared(state, draft, doc, prep, &pages, copy))
+}
+
 impl Gathered {
     /// Reads the target in a transaction of its own. One its writer may not
     /// see is `ENVELOPE_DOES_NOT_EXIST` ([`Fresh::read`]).
@@ -1948,20 +1995,12 @@ impl Gathered {
                 .pages
                 .get(&doc.document_id)
                 .map_or(&[][..], Vec::as_slice);
-            // A document counts as prepared on a draft only by this build,
-            // and only with its whole page list stored (fail closed).
-            let prepared = prep.is_some_and(|p| {
-                p.prepared_build.as_deref() == Some(preparation_build(state, doc, p).as_str())
-                    && self
-                        .working
-                        .get(&doc.document_id)
-                        .is_some_and(Option::is_some)
-                    && stored.iter().zip(1..).all(|(row, n)| row.page == n)
-                    && p.omitted_files.is_some()
-                    && p.working_blob_id.is_some()
-                    && !stored.is_empty()
-                    && p.page_count == u32::try_from(stored.len()).ok()
-            });
+            let copy = self
+                .working
+                .get(&doc.document_id)
+                .is_some_and(Option::is_some);
+            let draft = fresh.envelope.status == EnvelopeStatus::Created;
+            let prepared = prep.is_some_and(|p| is_prepared(state, draft, doc, p, stored, copy));
             let source = match self.working.get(&doc.document_id) {
                 None => meta.clone(),
                 Some(_) if !prepared => meta.clone(),

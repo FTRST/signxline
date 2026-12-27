@@ -337,7 +337,9 @@ it.
   needs Docker 28 or later, documents can still reach what the Docker host
   itself serves. `make test-convert` shows such a set-up. HTML that links to a
   picture or style sheet elsewhere can then not be converted; it must hold them
-  as `data:` URIs. `convert` also sets the time per document (`timeout_secs`,
+  as `data:` URIs. Set `convert.gotenberg_version` to its version, in any
+  form, and change it when you upgrade Gotenberg: drafts are then converted
+  again, not sent with pages the old version made. `convert` also sets the time per document (`timeout_secs`,
   30) and the largest PDF taken (`max_output_bytes`, 50 MiB). For more time per
   document raise Gotenberg's own `--api-timeout` (30 s) and
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document

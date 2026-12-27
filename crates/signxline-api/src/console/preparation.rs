@@ -11,12 +11,18 @@ pub(super) struct DocumentInfo {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// What helps, as a key for the page's own words.
     #[serde(skip_serializing_if = "Option::is_none")]
     remedy: Option<&'static str>,
     pages: usize,
 }
 
-pub(super) fn preparation(state: &ApiState, gathered: &Gathered) -> Vec<DocumentInfo> {
+/// `job` is the status of the envelope's preparation job at its version.
+pub(super) fn preparation(
+    state: &ApiState,
+    gathered: &Gathered,
+    job: Option<&str>,
+) -> Vec<DocumentInfo> {
     let fresh = &gathered.fresh;
     fresh
         .documents
@@ -31,7 +37,15 @@ pub(super) fn preparation(state: &ApiState, gathered: &Gathered) -> Vec<Document
                 .filter(|(_, n)| *n == id || *n == 0)
                 .map(|(code, _)| code.clone());
             let pages = gathered.pages.get(&id);
-            let ready = plan.prepared && error.is_none();
+            let refused = error.is_some() || fresh.prep.preparation_blocked;
+            let ready = plan.prepared && !refused;
+            let (status, remedy) = match job {
+                _ if refused => ("failed", Some("replace")),
+                _ if ready => ("ready", None),
+                Some("failed") => ("failed", Some("retry")),
+                Some(_) => ("waiting", None),
+                None => ("waiting", Some("retry")),
+            };
             // Review depends on the working bytes and every displayed page.
             let mut revision = Sha256::new();
             revision.update(doc.sha256);
@@ -51,19 +65,57 @@ pub(super) fn preparation(state: &ApiState, gathered: &Gathered) -> Vec<Document
                 name: doc.name.clone(),
                 revision: base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .encode(revision.finalize()),
-                state: if error.is_some() {
-                    "failed"
-                } else if ready {
-                    "ready"
-                } else {
-                    "waiting"
-                },
-                remedy: error
-                    .as_ref()
-                    .map(|_| "Check the file and replace it with a valid PDF."),
+                state: status,
+                remedy,
                 error,
                 pages: if ready { pages.map_or(0, Vec::len) } else { 0 },
             }
         })
         .collect()
+}
+
+pub(super) async fn job(
+    tx: &mut dyn signxline_store::Tx,
+    envelope: &signxline_store::EnvelopeRow,
+) -> Result<Option<String>, ApiError> {
+    let key = crate::jobs::prepare_key(envelope.id, envelope.version);
+    let found = tx.keyed_job(&key).await.map_err(store_error)?;
+    Ok(found.map(|(status, _)| status))
+}
+
+/// Prepares a draft again whose job failed for good or never ran.
+pub(super) async fn again(
+    ctx: &mut Context<'_>,
+    input: read::Id,
+) -> Result<read::Snapshot, ApiError> {
+    let writer = read::open(ctx, Operation::Prepare(input), input.id).await?;
+    let target = crate::write::Target::new(ctx.state, &writer, input.id, None);
+    let gathered = Gathered::read_in(ctx.tx, &target)
+        .await?
+        .ok_or(ApiError::Busy)?;
+    let fresh = &gathered.fresh;
+    fresh.check_open()?;
+    if gathered.frozen || fresh.envelope.status != signxline_core::envelope::EnvelopeStatus::Created
+    {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    }
+    let refused = fresh.prep.preparation_error.is_some() || fresh.prep.preparation_blocked;
+    let ready = gathered.documents(ctx.state).iter().all(|d| d.prepared);
+    if !refused && !ready {
+        let row = &fresh.envelope;
+        crate::jobs::schedule_prepare(
+            ctx.tx,
+            row.account_id,
+            row.id,
+            row.sender_user_id,
+            row.version,
+            true,
+        )
+        .await
+        .map_err(store_error)?;
+    }
+    ctx.access.owner = Some(fresh.envelope.sender_user_id);
+    ctx.access.version = Some(fresh.envelope.version);
+    ctx.access.affected_ids.push(input.id.to_string());
+    read::snapshot(ctx, input).await
 }
