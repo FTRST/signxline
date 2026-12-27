@@ -38,6 +38,11 @@ enum Edit {
     },
     Person(people::PersonInput),
     Place(fields::PlaceInput),
+    Properties(fields::PropertiesInput),
+    Duplicate(fields::CopyInput),
+    Delete {
+        id: String,
+    },
     #[serde(rename_all = "camelCase")]
     RemovePerson {
         id: String,
@@ -140,7 +145,10 @@ pub(super) async fn apply_batch(
                 message = Some(value)
             }
             Edit::Notices { value } => notice = Some(value),
-            Edit::Place(field) => placed.push(field),
+            Edit::Place(field) => placed.push(fields::FieldEdit::Place(field)),
+            Edit::Properties(field) => placed.push(fields::FieldEdit::Properties(field)),
+            Edit::Duplicate(field) => placed.push(fields::FieldEdit::Copy(field)),
+            Edit::Delete { id } => placed.push(fields::FieldEdit::Delete(id)),
             Edit::Person(person) => {
                 let hash = match person.new_code() {
                     Some(_) => Some(hashes.next().ok_or(ApiError::Internal)?),
@@ -222,7 +230,7 @@ pub(super) async fn apply_batch(
     people::check_unlocked(fresh, &persons)?;
     crate::recipients::edit_people(fresh, persons, &mut change, target.now)?;
     people::reassign(&gathered, &leaving, &mut change)?;
-    fields::place(&gathered, placed, &mut change)?;
+    fields::edit(&gathered, placed, &mut change)?;
     crate::workflow::check_edit(fresh, &change)?;
     let removed = crate::write::save_draft(ctx.tx, &target, fresh, change).await?;
     let snapshot = read::snapshot(ctx, input).await?;

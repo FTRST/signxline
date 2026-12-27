@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { imageWidth, scale, type Box } from "../../page-layout/index.ts";
-import { LostSession, Refused, pages as load, type FieldInfo, type ImageQuery, type PageInfo, type PlaceEdit, type Snapshot, type Spot } from "./api";
+import { LostSession, Refused, pages as load, type FieldInfo, type ImageQuery, type Edit, type PageInfo, type PropertiesEdit, type Snapshot, type Spot } from "./api";
 import { label } from "./display";
 import FieldList from "./FieldList.vue";
 import { centred, commitBox, dragged, pointOn, stepped, type Point } from "./gesture";
 import { Pictures, plan, windowOf } from "./pages";
-import { enqueue, fields as edited, flush, placeable, type Work } from "./queue";
+import Properties from "./Properties.vue";
+import { beside, groupOf, overlaps } from "./properties";
+import { enqueue, fields as edited, flush, placeable, type as keep, type Work } from "./queue";
 import { kinds, place as where } from "./strings";
 import { visible } from "./switch";
 
@@ -23,6 +25,8 @@ const words = {
   centre: "Add in the middle of the page", armed: "Now choose a place on the page. Escape cancels.",
   nobody: "Add somebody who signs, then you can place fields.",
   outside: "The field doesn't fit on the page there. Nothing was changed.",
+  refused: "The server didn't accept that. Nothing was changed.", full: "There is no room for a copy on this page.",
+  copied: "Copied.", deleted: "Deleted.", applied: "Settings applied.",
   placed: (kind: string, at: string) => `${kind}: ${at}`, cancelled: "Cancelled. Nothing was changed.",
   move: "Move this field", resize: "Change the size of this field",
   missing: "Fields without a place",
@@ -41,6 +45,7 @@ const failed = ref(false);
 const frame = ref<HTMLElement>();
 const marked = ref<string>();
 const sheet = ref<HTMLElement>();
+const heading = ref<HTMLElement>();
 const pictures = new Pictures(refused);
 
 const file = computed(() => props.snapshot.documents.find(d => d.id === chosen.value) ?? props.snapshot.documents[0]);
@@ -57,6 +62,7 @@ const wanted = computed<ImageQuery[]>(() => {
 });
 const picture = computed(() => wanted.value.length ? pictures.of(wanted.value[0]) : undefined);
 const fields = computed(() => (props.work ? edited(props.work) : props.snapshot.fields).filter(f => f.documentId === file.value?.id));
+const covered = computed(() => overlaps(fields.value));
 const here = computed(() => fields.value.filter(f => f.page === number.value));
 
 function refused(error: unknown) {
@@ -145,14 +151,46 @@ function commit(box: Box, spot: Omit<Spot, "box">, id?: string) {
     return;
   }
   const { type: t, ownerId, documentId, page: on } = spot;
-  const edit: PlaceEdit = { op: "place", ...id && { id }, type: t, ownerId, documentId, page: on, box: whole };
-  const known = new Set(props.snapshot.fields.map(f => f.id));
-  enqueue(props.work.id, [edit]);
+  const edit: Edit = { op: "place", ...id && { id }, type: t, ownerId, documentId, page: on, box: whole };
+  save(edit, !id);
   said.value = words.placed(kind(t), [where.page(on), where.at(whole.x, whole.y), where.size(whole.width, whole.height)].join(", "));
-  flush(props.work.id).then(saved => {
-    if (id) return;
-    marked.value = saved?.snapshot.fields.find(f => !known.has(f.id) && f.type === t)?.id ?? marked.value;
+}
+/** Saves an edit at once and marks the field that it makes. */
+function save(edit: Edit, made = false) {
+  const { work } = props;
+  if (!work) return;
+  const known = new Set(props.snapshot.fields.map(f => f.id));
+  enqueue(work.id, [edit]);
+  flush(work.id).then(saved => {
+    if (work.refused) said.value = words.refused;
+    if (made) marked.value = saved?.snapshot.fields.find(f => !known.has(f.id))?.id ?? marked.value;
   }, refused);
+}
+const current = computed(() => fields.value.find(f => f.id && f.id === marked.value && f.source === "ordinary"));
+const locked = computed(() => props.snapshot.dependencies.some(d => d.protected && d.id === current.value?.id));
+const typed = computed(() => Object.keys(props.work?.settings ?? {}));
+function apply(edit: PropertiesEdit) {
+  keep(props.work!, edit.id);
+  save(edit);
+  said.value = words.applied;
+}
+function duplicate() {
+  const field = current.value!;
+  const all = groupOf(field, fields.value).filter(f => f.page === field.page).map(f => f.box);
+  const [x, y] = [Math.min(...all.map(b => b.x)), Math.min(...all.map(b => b.y))];
+  const whole = { x, y, width: Math.max(...all.map(b => b.x + b.width)) - x, height: Math.max(...all.map(b => b.y + b.height)) - y };
+  const to = page.value && beside(whole, page.value);
+  if (!to) return void (said.value = words.full);
+  save({ op: "duplicate", id: field.id, box: { ...field.box, x: field.box.x + to.x - x, y: field.box.y + to.y - y } }, true);
+  said.value = words.copied;
+}
+function remove() {
+  const { id } = current.value!;
+  keep(props.work!, id);
+  save({ op: "delete", id });
+  marked.value = undefined;
+  said.value = words.deleted;
+  heading.value?.focus();
 }
 function add(at: Point) {
   const size = shape(type.value);
@@ -259,7 +297,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section @keydown.esc="cancel">
-    <h3>{{ words.title }}</h3>
+    <h3 ref="heading" tabindex="-1">{{ words.title }}</h3>
     <div class="tools">
       <label>{{ words.file }}
         <select name="file" :value="file?.id" @change="open(($event.target as HTMLSelectElement).value)">
@@ -312,7 +350,7 @@ onBeforeUnmount(() => {
         <img v-if="picture?.url" :src="picture.url" :alt="words.shown(number, file.pages, visible(file.name))" />
         <template v-for="(field, i) in here" :key="field.id || i">
           <button type="button" class="field" :disabled="!field.id" :aria-label="described(field)" :aria-pressed="!!field.id && field.id === marked"
-            :class="{ marked: !!field.id && field.id === marked, derived: field.source !== 'ordinary' }" :style="place(boxOf(field))"
+            :class="{ marked: !!field.id && field.id === marked, derived: field.source !== 'ordinary', covered: covered.has(field) }" :style="place(boxOf(field))"
             @click="pick(field)" @keydown="key($event, field)" @pointerdown="press($event, field)"
             @pointermove="pull" @pointerup="drop" @pointercancel="cancel">{{ kind(field.type) }}</button>
           <span v-if="editable && field.id && field.id === marked && field.source === 'ordinary'" class="handles"
@@ -326,7 +364,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <FieldList v-if="ready && file" :fields="fields" :people="snapshot.people" :types="snapshot.fieldTypes" :selected="marked"
-      :editable="editable" :pages="file.pages" @select="select" @place="change" />
+      :editable="editable" :pages="file.pages" :typed="typed" @select="select" @place="change" />
+    <Properties v-if="ready && work && editable && current" :key="current.id" :field="current" :fields="fields" :people="signers" :locked="locked"
+      :page="page && current.page === page.number ? page : undefined" :work="work" @apply="apply" @duplicate="duplicate" @remove="remove" />
     <template v-if="snapshot.missing.length">
       <h4>{{ words.missing }}</h4>
       <ul>
@@ -348,6 +388,7 @@ onBeforeUnmount(() => {
 .field { position: absolute; box-sizing: border-box; margin: 0; padding: 0; min-width: 0; min-height: 0; text-align: start; border-radius: 0; overflow: hidden; border: 2px solid #1a4fa3; color: #1a4fa3;
   background: #1a4fa31a; font-size: 0.75rem; line-height: 1; }
 .derived { border-style: dashed; }
+.covered { border-color: #a3321a; color: #a3321a; background: #a3321a1a; }
 button.field { cursor: move; }
 button.derived { cursor: default; }
 .marked { border-width: 4px; z-index: 1; }

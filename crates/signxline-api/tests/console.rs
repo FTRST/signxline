@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -3388,7 +3388,7 @@ async fn field_box() {
     // not one unit further.
     let snap = console_snapshot(&app, &c, &s, id).await;
     let types = snap["fieldTypes"].as_array().unwrap();
-    assert_eq!(types.len(), 16);
+    assert_eq!(types.len(), 18);
     let revision = snap["documents"][0]["revision"].clone();
     let mut last = snap.clone();
     for one in types {
@@ -3401,6 +3401,15 @@ async fn field_box() {
         }
         let (status, after) = place(new(t, "2", 2, corner)).await;
         assert_eq!(status, 200, "{t}");
+        if t == "radioGroup" {
+            // Two options, at the top and at the bottom of the box.
+            let all = after["fields"].as_array().unwrap().iter();
+            let mine = all.filter(|f| f["type"] == "radio" && f["ownerId"] == "2");
+            let at: Vec<_> = mine.map(|f| f["box"]["y"].as_i64().unwrap()).collect();
+            assert_eq!(at, [576, 600]);
+            last = after;
+            continue;
+        }
         let made = find(&after, &|f| f["type"] == t && f["ownerId"] == "2");
         assert_eq!(
             made["box"],
@@ -3587,5 +3596,298 @@ async fn field_box() {
         )
         .await;
         assert_eq!(answer.status(), status, "{owner}");
+    }
+}
+
+async fn field_types() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let mut signer = common::person(1, 1);
+    signer["tabs"] = json!({"signHereTabs":[{"anchorString":"Hello"}]});
+    let definition = json!({"status":"created","emailSubject":"Fields",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[signer, common::person(2, 2)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let path = format!("envelopes/{id}");
+    let save = async |edits: Value| {
+        let now = console_snapshot(&app, &c, &s, id).await;
+        let edits = json!({"edits":edits});
+        let revision = now["revision"].as_str();
+        let answer = write(&app, &c, &s, "PATCH", &path, revision, &edits).await;
+        let status = answer.status().as_u16();
+        let after = console_snapshot(&app, &c, &s, id).await;
+        if status != 200 {
+            assert_eq!(after["fields"], now["fields"]);
+        }
+        (status, after["fields"].as_array().unwrap().clone())
+    };
+    let anchored = save(json!([])).await.1[0].clone();
+    assert_eq!(anchored["source"], "anchor");
+    let of = |all: &[Value], t: &str| -> Vec<Value> {
+        let mine = all
+            .iter()
+            .filter(|f| f["type"] == t && f["source"] != "anchor");
+        mine.cloned().collect()
+    };
+    let field = |id: &Value, label: &str, props: Value| json!([{"op":"properties","id":id,"ownerId":"2","label":label,"props":props}]);
+    let snap = console_snapshot(&app, &c, &s, id).await;
+
+    // What a new field has, what it takes, what it refuses.
+    let font = json!({"font":"CourierNew","size":14});
+    let with = |more: Value| {
+        let mut all = font.clone();
+        all.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        all
+    };
+    let list = |a: &str, b: &str, both: bool| json!([{"name":"One","value":a,"selected":both},{"name":"Two","value":b,"selected":true}]);
+    let plain = json!({"required":false});
+    let texts = |good: &str, bad: Value| {
+        let good = with(json!({"required":true,"text":good}));
+        (json!({"required":false,"text":""}), good, bad)
+    };
+    let cases: Vec<(&str, Value, Value, Value)> = [
+        ("signHere", (json!({"required":true,"scale":1.0}), json!({"required":false,"scale":1.5}),
+            json!([{"scale":0.49},{"scale":2.01},{"text":"x"},{"font":"Arial"}]))),
+        ("initialHere", (json!({"required":true,"scale":1.0}), json!({"required":false,"scale":0.5}),
+            json!([{"scale":0.49},{"scale":2.01},{"checked":true}]))),
+        ("dateSigned", (json!({}), font.clone(), json!([{"required":true},{"text":"x"}]))),
+        ("fullName", (json!({}), font.clone(), json!([{"required":true},{"text":"x"}]))),
+        ("firstName", (json!({}), font.clone(), json!([{"text":"x"}]))),
+        ("lastName", (json!({}), font.clone(), json!([{"text":"x"}]))),
+        ("emailAddress", (json!({}), font.clone(), json!([{"text":"x"}]))),
+        ("company", (plain.clone(), with(json!({"required":true})), json!([{"text":"x"}]))),
+        ("title", (plain.clone(), with(json!({"required":true})), json!([{"text":"x"}]))),
+        ("text", texts("Some words", json!([{"size":13},{"font":"Papyrus"},{"decimal":"1"},{"options":[]},{"other":1}]))),
+        ("email", texts("a@example.com", json!([{"text":"nobody"}]))),
+        ("number", texts("-12.5", json!([{"text":"twelve"}]))),
+        ("date", texts("02/29/2028", json!([{"text":"02/29/2027"},{"text":"2028-02-29"}]))),
+        ("note", (json!({"text":""}), with(json!({"text":"Read this"})), json!([{"required":true}]))),
+        ("numerical", (plain.clone(),
+            with(json!({"required":true,"decimal":"1234.50","lower":"-1.00","upper":"2000.00"})),
+            json!([{"decimal":"5","upper":"4"},{"decimal":"1.234"},{"lower":"3","upper":"2"},{"decimal":"1000000000"},{"text":"1"}]))),
+        ("checkbox", (json!({"required":false,"checked":false}), json!({"required":true,"checked":true}),
+            json!([{"size":9},{"text":"x"}]))),
+        ("list", (json!({"required":false,"options":[{"name":"1","value":"1","selected":false},{"name":"2","value":"2","selected":false}]}),
+            with(json!({"required":true,"options":list("a","b",false)})),
+            json!([{}, {"options":[]}, {"options":list("a","b",true)}, {"options":[{"name":" ","value":"a","selected":false}]},
+                {"options":[{"value":"a","selected":false}]}]))),
+    ]
+    .map(|(t, (first, good, bad))| (t, first, good, bad))
+    .into();
+    assert_eq!(
+        cases.len() + 1,
+        snap["fieldTypes"].as_array().unwrap().len()
+    );
+    for (t, first, good, bad) in cases {
+        let types = snap["fieldTypes"].as_array().unwrap();
+        let size = types.iter().find(|x| x["type"] == t).unwrap();
+        let at = json!({"x":300,"y":300,"width":size["width"],"height":size["height"]});
+        let add = json!([{"op":"place","type":t,"ownerId":"1","documentId":"1","page":1,"box":at}]);
+        let (status, all) = save(add).await;
+        assert_eq!(status, 200, "{t}");
+        let made = of(&all, t)[0].clone();
+        assert_eq!((&made["props"], &made["label"]), (&first, &json!(t)), "{t}");
+        for bad in bad.as_array().unwrap() {
+            let edit = field(&made["id"], "x", bad.clone());
+            assert_eq!(save(edit).await.0, 400, "{t} {bad}");
+        }
+        let (status, all) = save(field(&made["id"], "Mine", good.clone())).await;
+        assert_eq!(status, 200, "{t}");
+        let set = of(&all, t)[0].clone();
+        assert_eq!(set["props"], good, "{t}");
+        assert_eq!(
+            (&set["id"], &set["label"], &set["ownerId"]),
+            (&made["id"], &json!("Mine"), &json!("2"))
+        );
+        // A line is as high as its font needs, a box keeps its size.
+        let want = match t {
+            "signHere" => (210, 60),
+            "initialHere" => (28, 20),
+            "checkbox" => (12, 12),
+            "note" => (200, 51),
+            _ => (120, 21),
+        };
+        assert_eq!(
+            (&set["box"]["width"], &set["box"]["height"]),
+            (&json!(want.0), &json!(want.1)),
+            "{t}"
+        );
+
+        let mut at = set["box"].clone();
+        at["x"] = json!(20);
+        let mut wide = at.clone();
+        wide["width"] = json!(want.0 + 1);
+        for (at, status) in [
+            (wide, 400),
+            (json!({"x":611,"y":1,"width":want.0,"height":want.1}), 400),
+            (at.clone(), 200),
+        ] {
+            let edit = json!([{"op":"duplicate","id":set["id"],"box":at}]);
+            assert_eq!(save(edit).await.0, status, "{t}");
+        }
+        let both = of(&save(json!([])).await.1, t);
+        assert_eq!(both.len(), 2, "{t}");
+        let copy = both.iter().find(|f| f["id"] != set["id"]).unwrap();
+        assert_eq!(copy["box"], at, "{t}");
+        for key in ["props", "label", "ownerId", "source"] {
+            assert_eq!(copy[key], set[key], "{t}");
+        }
+        // Everything goes back to the default that isn't given.
+        let options = if t == "list" {
+            json!({"options":first["options"]})
+        } else {
+            json!({})
+        };
+        let (status, all) = save(field(&set["id"], "", options)).await;
+        assert_eq!(status, 200, "{t}");
+        let back = of(&all, t)
+            .into_iter()
+            .find(|f| f["id"] == set["id"])
+            .unwrap();
+        assert_eq!((&back["props"], &back["label"]), (&first, &json!(t)), "{t}");
+        let gone = json!([{"op":"delete","id":set["id"]},{"op":"delete","id":copy["id"]}]);
+        let (status, all) = save(gone).await;
+        assert_eq!((status, of(&all, t).len()), (200, 0), "{t}");
+    }
+
+    // The options of a group.
+    let add = |owner: &str, y: i64| {
+        json!({"op":"place","type":"radioGroup","ownerId":owner,"documentId":"1","page":1,
+        "box":{"x":300,"y":y,"width":12,"height":36}})
+    };
+    let (status, all) = save(json!([add("1", 300)])).await;
+    assert_eq!(status, 200);
+    let made = of(&all, "radio");
+    let [a, b] = made.as_slice() else {
+        panic!("{made:?}")
+    };
+    assert_eq!(
+        (&a["label"], &a["groupId"]),
+        (&json!("Options"), &b["groupId"])
+    );
+    assert_eq!(
+        a["props"],
+        json!({"required":false,"options":[{"value":"1","selected":false}]})
+    );
+    let stay = |f: &Value, value: &str, selected: bool| json!({"id":f["id"],"value":value,"selected":selected});
+    let new = |value: &str, side: i64, x: i64| json!({"value":value,"selected":false,"box":{"x":x,"y":400,"width":side,"height":side}});
+    for (why, options) in [
+        (
+            "two defaults",
+            json!([stay(a, "1", true), stay(b, "2", true)]),
+        ),
+        (
+            "the same value",
+            json!([stay(a, "1", true), stay(b, "1", false)]),
+        ),
+        ("no value", json!([stay(a, " ", true), stay(b, "1", false)])),
+        ("nothing to choose", json!([])),
+        (
+            "twice the same",
+            json!([stay(a, "1", true), stay(a, "2", false)]),
+        ),
+        (
+            "another size",
+            json!([stay(a, "1", true), new("3", 13, 300)]),
+        ),
+        (
+            "over the edge",
+            json!([stay(a, "1", true), new("3", 12, 601)]),
+        ),
+        ("somebody else's", json!([stay(&anchored, "1", true)])),
+        ("without a place", json!([{"value":"1","selected":false}])),
+    ] {
+        assert_eq!(
+            save(field(&a["id"], "Colour", json!({"options":options})))
+                .await
+                .0,
+            400,
+            "{why}"
+        );
+    }
+    let options = json!([stay(b, "blue", true), new("red", 12, 330)]);
+    let (status, all) = save(field(
+        &b["id"],
+        "Colour",
+        json!({"required":true,"options":options}),
+    ))
+    .await;
+    assert_eq!(status, 200);
+    let now = of(&all, "radio");
+    assert_eq!(now.len(), 2);
+    assert!(now.iter().all(|f| f["ownerId"] == "2"
+        && f["label"] == "Colour"
+        && f["groupId"] == a["groupId"]
+        && f["props"]["required"] == true));
+    let blue = now.iter().find(|f| f["id"] == b["id"]).unwrap();
+    assert_eq!(
+        (&blue["props"]["options"], &blue["box"]),
+        (&json!([{"value":"blue","selected":true}]), &b["box"])
+    );
+    let red = now.iter().find(|f| f["id"] != b["id"]).unwrap();
+    assert_eq!(
+        (&red["box"]["x"], &red["props"]["options"][0]["value"]),
+        (&json!(330), &json!("red"))
+    );
+    // The copy has all options and a name of its own.
+    let (status, all) = save(
+        json!([{"op":"duplicate","id":blue["id"],"box":{"x":310,"y":100,"width":12,"height":12}}]),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let copies: Vec<_> = of(&all, "radio")
+        .into_iter()
+        .filter(|f| f["groupId"] != a["groupId"])
+        .collect();
+    assert_eq!(
+        copies.iter().map(|f| f["box"].clone()).collect::<Vec<_>>(),
+        [
+            json!({"x":310,"y":100,"width":12,"height":12}),
+            json!({"x":340,"y":176,"width":12,"height":12})
+        ]
+    );
+    assert!(copies.iter().all(|f| f["label"] == "Colour 2"));
+    let same = json!({"options":[stay(&copies[0], "blue", true)]});
+    assert_eq!(save(field(&copies[0]["id"], "Colour", same)).await.0, 400);
+    let (status, all) = save(json!([{"op":"delete","id":red["id"]}])).await;
+    assert_eq!((status, of(&all, "radio").len()), (200, 2));
+
+    // Groups go to another person, unless that one has the name already.
+    let (status, all) = save(json!([add("1", 500)])).await;
+    assert_eq!(status, 200);
+    let mine: Vec<_> = of(&all, "radio")
+        .into_iter()
+        .filter(|f| f["ownerId"] == "2")
+        .collect();
+    let ids = [&mine[0]["groupId"], &mine[0]["id"], &mine[1]["id"]];
+    let assign: Vec<_> = ids
+        .iter()
+        .map(|id| json!({"fieldId":id,"ownerId":"1"}))
+        .collect();
+    let (status, all) =
+        save(json!([{"op":"removePerson","id":"2","deleteIds":[],"assign":assign}])).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        of(&all, "radio")
+            .iter()
+            .filter(|f| f["ownerId"] == "1")
+            .count(),
+        4
+    );
+
+    // What was made from a text can't change.
+    let at = &anchored["box"];
+    for edit in [
+        json!({"op":"properties","id":anchored["id"],"ownerId":"1","label":"x","props":{}}),
+        json!({"op":"duplicate","id":anchored["id"],"box":at}),
+        json!({"op":"delete","id":anchored["id"]}),
+        json!({"op":"delete","id":"nothing"}),
+    ] {
+        assert_eq!(save(json!([edit])).await.0, 400);
     }
 }

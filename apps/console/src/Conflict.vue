@@ -16,6 +16,7 @@ const words = {
   gone: "This envelope is no longer available. Copy what you still need.",
   locked: "It can no longer be edited, so your changes can't be applied. Copy what you still need.",
   unloaded: "The current version could not be loaded.", retry: "Try again",
+  absent: "This field is no longer there.",
   current: "Current version", yours: "Your version", empty: "Empty",
   use: (name: string) => `Use my version of: ${name}`,
   apply: "Apply the selected changes", discard: "Discard my changes",
@@ -29,6 +30,11 @@ function describe(edit: Edit) {
   if (edit.op === "notices") return props.work.fresh ? effect(edit.value, props.work.fresh.defaults).join(" ") : "";
   if (edit.op === "person") return visible(`${edit.name} · ${edit.email} · ${edit.order}`);
   if (edit.op === "place") return [label(kinds, edit.type), place.page(edit.page), place.at(edit.box.x, edit.box.y)].join(" · ");
+  if (edit.op === "properties" || edit.op === "duplicate" || edit.op === "delete") {
+    const field = props.work.fresh?.fields.find(f => f.id === edit.id);
+    if (!field) return words.absent;
+    return visible([label(kinds, field.type), edit.op === "properties" ? edit.label : field.label, place.page(field.page)].join(" · "));
+  }
   if (!("id" in edit)) return "";
   const all = edit.op === "removePerson" ? props.work.fresh?.people : props.work.fresh?.documents;
   return visible(all?.find(one => one.id === edit.id)?.name ?? edit.id);

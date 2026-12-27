@@ -4007,6 +4007,23 @@ fn put_change(
     Ok(change)
 }
 
+/// A stored tab as a request would give it, to make another one like it. A
+/// size that nobody gave stays one that nobody gave.
+pub(crate) fn copied(row: &TabRow) -> TabInput {
+    let mut input = stored_input(&Shown::row(row, &[]));
+    if let Some((width, height)) = row.props.unscaled {
+        input.width = Some(width.to_string());
+        input.height = Some(height.to_string());
+    }
+    if row.props.auto_width {
+        input.width = None;
+    }
+    if row.props.one_line {
+        input.height = None;
+    }
+    input
+}
+
 /// One change of a draft's field as `PUT …/tabs` makes it, but refused as a
 /// whole: the rows it leaves, and whether it clears the marks of forms. A
 /// radio is named in an item of its group.

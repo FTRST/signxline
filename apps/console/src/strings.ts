@@ -4,7 +4,8 @@ const numbers = new Intl.NumberFormat();
 
 export const labels = { setSubject: "Subject", setMessage: "Message", addFile: "Added file",
   orderFiles: "Order of the files", replaceFile: "Replaced file", removeFile: "Removed file",
-  person: "Person", removePerson: "Removed person", notices: "Reminders and deadline", place: "Field" };
+  person: "Person", removePerson: "Removed person", notices: "Reminders and deadline", place: "Field",
+  properties: "Settings of a field", duplicate: "Copied field", delete: "Deleted field" };
 
 export const kinds = { signHere: "Signature", initialHere: "Initials", dateSigned: "Date signed", fullName: "Full name",
   firstName: "First name", lastName: "Last name", emailAddress: "Email address", company: "Company", title: "Title",

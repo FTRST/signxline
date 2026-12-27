@@ -1,7 +1,8 @@
 import { markRaw, reactive, ref } from "vue";
 import { LostSession, Refused, connected, createDraft, receipt, save, snapshot, upload,
-  type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
+  type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PropertiesEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
+import { changed as withProperties, current, same as sameProperties } from "./properties";
 
 // Edits live only in this page's memory, never in storage. They survive a
 // hidden tab, and are dropped with the session that made them.
@@ -20,6 +21,10 @@ export interface Work {
   upload?: Staging;
   // A person being typed, not applied yet.
   form?: PersonForm;
+  // Settings of fields being typed, by the field's ID, not applied yet.
+  settings?: Record<string, PropertiesEdit>;
+  // The server refused the last edits of fields for good. They are dropped.
+  refused?: boolean;
   state: "saved" | "unsaved" | "saving" | "failed" | "conflict";
   // Set when the person has to decide. Nothing is written until then.
   halted?: "changed" | "expired" | "gone";
@@ -63,14 +68,14 @@ export function track(fresh: Snapshot) {
 }
 
 function start(fresh: Snapshot, old?: Work): Work {
-  return { upload: old?.upload, form: old?.form, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
+  return { upload: old?.upload, form: old?.form, settings: old?.settings, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
 }
 
 export function work(id: string) { return works.get(id); }
 export function abandon(id: string) { works.delete(id); }
 export function opened(): string | undefined { return works.keys().next().value; }
 export function changed(work: Work) {
-  return !!work.upload || !!work.form || edited(work);
+  return !!work.upload || !!work.form || Object.keys(work.settings ?? {}).length > 0 || edited(work);
 }
 /** Whether files and people can change. One such change at a time, made on what is shown. */
 export function ready(work: Work) {
@@ -79,8 +84,10 @@ export function ready(work: Work) {
 /** Whether fields can be placed. That doesn't wait for the save of others. */
 export function placeable(work: Work) {
   const all = [...work.attempt?.request.batch.edits ?? [], ...work.pending];
-  return !work.upload && !work.halted && work.state !== "failed" && all.every(e => "value" in e || e.op === "place");
+  return !work.upload && !work.halted && work.state !== "failed" && all.every(e => "value" in e || ofField(e));
 }
+type FieldEdit = PlaceEdit | PropertiesEdit | Edit & { op: "duplicate" | "delete" };
+const ofField = (e: Edit): e is FieldEdit => ["place", "properties", "duplicate", "delete"].includes(e.op);
 function edited(work: Work) {
   return !!work.attempt || !!work.halted || work.pending.length > 0;
 }
@@ -126,6 +133,11 @@ const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
       && p.name === e.name && p.email === e.email && p.order === e.order) },
   place: { target: e => e.id ?? JSON.stringify(e), valid: () => true, replaces: true,
     matches: (s, e) => s.fields.some(f => f.id === e.id && same(f, e)) },
+  properties: { target: e => e.id, valid: () => true, replaces: true,
+    matches: (s, e) => s.fields.some(f => f.id === e.id && sameProperties(current(f, s.fields), e)) },
+  // Two copies at one place are two fields.
+  duplicate: { target: e => JSON.stringify([e.id, e.box]), valid: () => true, replaces: false, matches: () => false },
+  delete: { target: e => e.id, valid: () => true, replaces: true, matches: (s, e) => !s.fields.some(f => f.id === e.id) },
   removePerson: { target: e => e.id, valid: () => true, replaces: true,
     matches: (s, e) => !s.people.some(p => p.id === e.id) },
 };
@@ -145,11 +157,22 @@ export function local(work: Work, op: TextOp) {
 
 /** The fields as they will be when all is saved. A new one has no ID yet. */
 export function fields(work: Work): FieldInfo[] {
-  const edits = merge(work.attempt?.request.batch.edits ?? [], work.pending).filter((e): e is PlaceEdit => e.op === "place");
-  const spot = ({ op: _, id: __, ...at }: PlaceEdit) => at;
-  const moved = new Map(edits.map(e => [e.id, spot(e)]));
-  return [...(work.base?.fields ?? []).map(f => ({ ...f, ...moved.get(f.id) })),
-    ...edits.filter(e => !e.id).map(e => ({ id: "", label: "", source: "ordinary" as const, ...spot(e) }))];
+  const edits = merge(work.attempt?.request.batch.edits ?? [], work.pending).filter(ofField);
+  return edits.reduce(apply, work.base?.fields ?? []);
+}
+function apply(all: FieldInfo[], edit: FieldEdit): FieldInfo[] {
+  if (edit.op === "properties") return withProperties(all, edit);
+  if (edit.op === "place") {
+    const { op: _, id, ...spot } = edit;
+    if (!id) return [...all, { id: "", label: "", source: "ordinary", props: {}, ...spot }];
+    return all.map(f => f.id === id ? { ...f, ...spot } : f);
+  }
+  const field = all.find(f => f.id === edit.id);
+  if (!field) return all;
+  const mine = (f: FieldInfo) => f === field || (!!field.groupId && f.groupId === field.groupId);
+  if (edit.op === "delete") return all.filter(f => !mine(f));
+  const [dx, dy] = [edit.box.x - field.box.x, edit.box.y - field.box.y];
+  return [...all, ...all.filter(mine).map(f => ({ ...f, id: "", groupId: undefined, box: { ...f.box, x: f.box.x + dx, y: f.box.y + dy } }))];
 }
 
 export function notice(work: Work) {
@@ -173,6 +196,7 @@ function merge(older: Edit[], newer: Edit[]) {
 export function enqueue(id: string, edits: Edit[]): void {
   const work = works.get(id);
   if (!work) return;
+  work.refused = false;
   work.pending = merge(work.pending, edits)
     .filter(e => work.attempt || !work.base || !rule(e).matches(work.base, e));
   if (work.state === "saving" || work.halted) return;
@@ -361,7 +385,26 @@ async function refused(work: Work, error: unknown) {
   if (error.code === "ENVELOPE_DOES_NOT_EXIST") await halt(work, "gone");
   else if (work.attempt?.confirmed) return;
   else if (error.status === 412 || error.code === "ENVELOPE_INVALID_STATUS") await halt(work, "changed");
-  else release(work);
+  else {
+    release(work);
+    refuse(work);
+  }
+}
+
+/** One refused edit of a field doesn't stop the others. Typed settings stay to be corrected. */
+function refuse(work: Work) {
+  const mine = work.pending.filter(ofField);
+  if (!mine.length) return;
+  for (const edit of mine) if (edit.op === "properties") type(work, edit);
+  work.pending = work.pending.filter(e => !ofField(e));
+  work.refused = true;
+  work.state = work.pending.length ? "failed" : "saved";
+}
+
+/** Keeps the settings of a field that aren't applied, or forgets them. */
+export function type(work: Work, edit: PropertiesEdit | string) {
+  const { [typeof edit === "string" ? edit : edit.id]: _, ...others } = work.settings ?? {};
+  work.settings = typeof edit === "string" ? others : { ...others, [edit.id]: edit };
 }
 
 function release(work: Work) {
@@ -405,7 +448,7 @@ export function gone(id: string) {
   const item = work(id);
   if (!item) return;
   release(item);
-  item.base = item.fresh = item.upload = item.form = undefined;
+  item.base = item.fresh = item.upload = item.form = item.settings = undefined;
   item.revision = "";
   if (!item.pending.length) return abandon(id);
   item.state = "conflict";

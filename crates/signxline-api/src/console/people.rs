@@ -233,7 +233,7 @@ pub(super) fn reassign(
                         t.recipient_id == owner
                             && t.tab_type == tab.tab_type
                             && t.document_id == tab.document_id
-                            && t.label == tab.label
+                            && t.props.group_name == tab.props.group_name
                     };
                     let group = TabKind::Tab(signxline_core::tabs::TabType::RadioGroup);
                     if tab.tab_type == group && gathered.tabs.iter().any(|t| same(&t)) {

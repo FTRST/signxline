@@ -184,7 +184,18 @@ export async function download(input: FileKey): Promise<Blob> {
 export interface PageInfo { number: number; width: number; height: number; widths: number[] }
 export interface FieldInfo extends Id, Spot {
   label: string; source: "ordinary" | "anchor" | "imported"; query?: string;
+  /** The options with the same one belong together. Their label is the name of their group. */
+  groupId?: string;
+  props: Properties;
 }
+/** What a field has beside its place. An edit gives all of it: what is left out goes back to the default. */
+export interface Properties {
+  required?: boolean; font?: string; size?: number; scale?: number; text?: string;
+  decimal?: string; lower?: string; upper?: string; checked?: boolean; options?: Choice[];
+}
+/** A list's options have names. In a group those that stay have an ID and new ones a box. */
+export interface Choice { id?: string; name?: string; value: string; selected: boolean; box?: Box }
+export interface PropertiesEdit { op: "properties"; id: string; ownerId: string; label: string; props: Properties }
 /** Where a field is and whose it is. */
 export interface Spot { type: string; ownerId: string; documentId: string; page: number; box: Box }
 /** The size a new field of a type gets. A scaled one keeps its shape. */
@@ -226,6 +237,9 @@ export type Edit = { op: TextOp; value: string }
   | { op: "removeFile"; id: string; deleteIds: string[] }
   | PersonEdit
   | PlaceEdit
+  | PropertiesEdit
+  | { op: "duplicate"; id: string; box: Box }
+  | { op: "delete"; id: string }
   | { op: "removePerson"; id: string; deleteIds: string[]; assign: Assignment[] };
 export type Kind = "signer" | "carbonCopy" | "certifiedDelivery";
 /** Without an accessCode the stored one stays, an empty one removes it. */

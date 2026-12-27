@@ -31,7 +31,7 @@ it("gesture finds the same place at every zoom and scroll", () => {
   expect(stepped(box, "a", false)).toBeUndefined();
 });
 
-const field = { id: "f", type: "signHere", ownerId: "1", documentId: "1", page: 1, label: "Here", source: "ordinary", box };
+const field = { id: "f", type: "signHere", ownerId: "1", documentId: "1", page: 1, label: "Here", source: "ordinary", props: { required: true, scale: 1 }, box };
 const anchor = { ...field, id: "g", source: "anchor", query: "Sign", box: { ...box, y: 400 } };
 const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
 const people = [["1", "Mina", true], ["2", "Jo", true], ["3", "Copy", false]].map(([id, name, eligible]) => ({ id, name, eligible }));
@@ -80,7 +80,7 @@ beforeEach(async () => {
     batches.push(edits);
     for (const { op: _, ...edit } of edits) {
       const id = edit.id ?? "n" + batches.length;
-      const old = now.find(f => (f as typeof field).id === id) ?? { label: "", source: "ordinary" };
+      const old = now.find(f => (f as typeof field).id === id) ?? { label: "", source: "ordinary", props: {} };
       const made = { ...old, ...edit, id };
       now = now.includes(old) && !reorder ? now.map(f => f === old ? made : f) : [...now.filter(f => f !== old), made];
     }
@@ -221,14 +221,14 @@ it("gesture takes exact numbers and leaves placed texts alone", async () => {
   first.click();
   await settle();
   expect(find<HTMLInputElement>("[name=height]").disabled).toBe(true);
-  for (const [name, value] of [["owner", "2"], ["on", "2"], ["x", "7"], ["width", "70"]]) {
+  for (const [name, value] of [["on", "2"], ["x", "7"], ["width", "70"]]) {
     const input = find<HTMLInputElement>(`[name=${name}]`);
     input.value = value;
     input.dispatchEvent(new Event(input.tagName === "SELECT" ? "change" : "input"));
   }
   button("Apply").click();
   await settle();
-  expect(batches[0][0]).toMatchObject({ id: "f", ownerId: "2", page: 2, box: { x: 7, y: 200, width: 70 } });
+  expect(batches[0][0]).toMatchObject({ id: "f", ownerId: "1", page: 2, box: { x: 7, y: 200, width: 70 } });
   expect(find<HTMLInputElement>("[name=page]").value).toBe("2");
 });
 
