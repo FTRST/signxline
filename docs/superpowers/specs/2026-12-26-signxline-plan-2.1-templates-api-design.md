@@ -433,6 +433,43 @@ migration number at merge time.
   | Bulk send | `bulk.rs` | writes envelopes through the envelope methods above; its calls pass the kind |
 - Each operation: fields read, refused and ignored, compared with the
   definitions of `api/esignature.yaml`; its errors.
+
+  The contract names each operation, its query parameters and its body
+  definition as follows (pinned `esignature.rest.swagger-v2.1.json`):
+
+  | Operation | Method and path | Query parameters | Body definition |
+  |---|---|---|---|
+  | `Templates_PostTemplates` | POST `/v2.1/accounts/{accountId}/templates` | — | `envelopeTemplate` |
+  | `Templates_GetTemplates` | GET `/v2.1/accounts/{accountId}/templates` | `count`, `created_from_date`, `created_to_date`, `folder_ids`, `folder_types`, `from_date`, `include`, `is_deleted_template_only`, `is_download`, `link_configuration_id`, `modified_from_date`, `modified_to_date`, `order`, `order_by`, `search_fields`, `search_text`, `shared_by_me`, `start_position`, `template_ids`, `to_date`, `used_from_date`, `used_to_date`, `user_filter`, `user_id` | — |
+  | `Templates_GetTemplate` | GET `/v2.1/accounts/{accountId}/templates/{templateId}` | `include` | — |
+  | `Templates_PutTemplate` | PUT `/v2.1/accounts/{accountId}/templates/{templateId}` | — | `envelopeTemplate` |
+  | `Documents_GetTemplateDocuments` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/documents` | `include_agreement_type`, `include_is_edited`, `include_tabs` | — |
+  | `Documents_PutTemplateDocuments` | PUT `/v2.1/accounts/{accountId}/templates/{templateId}/documents` | — | `envelopeDefinition` |
+  | `Documents_DeleteTemplateDocuments` | DELETE `/v2.1/accounts/{accountId}/templates/{templateId}/documents` | — | `envelopeDefinition` |
+  | `Documents_GetTemplateDocument` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}` | `encrypt`, `file_type`, `show_changes` | — |
+  | `Documents_PutTemplateDocument` | PUT `/v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}` | `is_envelope_definition` | `envelopeDefinition` |
+  | `Recipients_GetTemplateRecipients` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/recipients` | `include_anchor_tab_locations`, `include_extended`, `include_tabs` | — |
+  | `Recipients_PostTemplateRecipients` | POST `/v2.1/accounts/{accountId}/templates/{templateId}/recipients` | `resend_envelope` | `templateRecipients` |
+  | `Recipients_PutTemplateRecipients` | PUT `/v2.1/accounts/{accountId}/templates/{templateId}/recipients` | `resend_envelope` | `templateRecipients` |
+  | `Recipients_DeleteTemplateRecipients` | DELETE `/v2.1/accounts/{accountId}/templates/{templateId}/recipients` | — | `templateRecipients` |
+  | `Recipients_DeleteTemplateRecipient` | DELETE `/v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}` | — | `templateRecipients` |
+  | `Recipients_GetTemplateRecipientTabs` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}/tabs` | `include_anchor_tab_locations`, `include_metadata` | — |
+  | `Recipients_PostTemplateRecipientTabs` | POST `/v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}/tabs` | — | `templateTabs` |
+  | `Recipients_PutTemplateRecipientTabs` | PUT `/v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}/tabs` | — | `templateTabs` |
+  | `Recipients_DeleteTemplateRecipientTabs` | DELETE `/v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}/tabs` | — | `templateTabs` |
+  | `Tabs_GetTemplateDocumentTabs` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}/tabs` | `page_numbers` | — |
+  | `CustomFields_GetTemplateCustomFields` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/custom_fields` | — | — |
+  | `CustomFields_PostTemplateCustomFields` | POST `/v2.1/accounts/{accountId}/templates/{templateId}/custom_fields` | — | `templateCustomFields` |
+  | `CustomFields_PutTemplateCustomFields` | PUT `/v2.1/accounts/{accountId}/templates/{templateId}/custom_fields` | — | `templateCustomFields` |
+  | `CustomFields_DeleteTemplateCustomFields` | DELETE `/v2.1/accounts/{accountId}/templates/{templateId}/custom_fields` | — | `templateCustomFields` |
+  | `Pages_GetTemplatePageImages` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}/pages` | `count`, `dpi`, `max_height`, `max_width`, `nocache`, `show_changes`, `start_position` | — |
+  | `Pages_GetTemplatePageImage` | GET `/v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image` | `dpi`, `max_height`, `max_width`, `show_changes` | — |
+  | `Folders_PutFolderById` | PUT `/v2.1/accounts/{accountId}/folders/{folderId}` | — | `foldersRequest` |
+
+  For each operation the full spec lists, field by field, what is read, what
+  is refused by name and what is ignored and logged: the rules of §4 to §6 and
+  D-0216, compared with these definitions and with the operations' envelope
+  twins.
 - The order of work, and the tests: every store method with the wrong kind, the
   four examples' requests, each row of §5.1 and each rule of §5.2 and §6.
 - `docs/compat/decisions.md` entries with their sources, and the matrix.
