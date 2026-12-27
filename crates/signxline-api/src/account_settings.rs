@@ -19,7 +19,8 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Request, State};
 use serde_json::{Map, Value, json};
-use signxline_core::AccountId;
+use signxline_core::access_code::CodeFormat;
+use signxline_core::{AccountId, Secret};
 use signxline_store::{AccountChange, DateSettings, Tx};
 use time::OffsetDateTime;
 
@@ -210,6 +211,10 @@ const fn enforced(path: &'static str, kind: Kind, value: Origin) -> Property {
     }
 }
 
+const fn switch(path: &'static str, value: &'static str) -> Property {
+    enforced(path, Kind::Flag, Origin::Is(value))
+}
+
 const fn on(path: &'static str) -> Property {
     fixed(path, Kind::Flag, Origin::Is("true"))
 }
@@ -250,24 +255,20 @@ const ROWS: &[Property] = &[
         Origin::Of(|f| f.expiry_days.to_string()),
     ),
     days("accountNotification.expirations.expireWarn"),
-    enforced(
-        "accountNotification.reminders.reminderEnabled",
-        Kind::Flag,
-        Origin::Is("false"),
-    ),
+    switch("accountNotification.reminders.reminderEnabled", "false"),
     days("accountNotification.reminders.reminderDelay"),
     days("accountNotification.reminders.reminderFrequency"),
-    off("envelopeStampingDefaultValue"),
-    off("accessCodeFormat.formatRequired"),
-    fixed(
+    switch("envelopeStampingDefaultValue", "false"),
+    switch("accessCodeFormat.formatRequired", "false"),
+    enforced(
         "accessCodeFormat.minimumLength",
         // An access code has at most 50 characters.
         Kind::Number(50),
         Origin::Is("0"),
     ),
-    off("accessCodeFormat.letterRequired"),
-    off("accessCodeFormat.numberRequired"),
-    off("accessCodeFormat.specialCharacterRequired"),
+    switch("accessCodeFormat.letterRequired", "false"),
+    switch("accessCodeFormat.numberRequired", "false"),
+    switch("accessCodeFormat.specialCharacterRequired", "false"),
     on("allowBulkSend"),
     on("inSessionEnabled"),
     on("tabAccountSettings.textTabsEnabled"),
@@ -341,6 +342,21 @@ const ROWS: &[Property] = &[
 #[derive(Clone, Debug)]
 pub(crate) struct Rules {
     pub(crate) notification: NotificationDefaults,
+    /// `envelopeIdStamping` of an envelope that doesn't say.
+    pub(crate) stamping: bool,
+    /// None: any code is good.
+    code_format: Option<CodeFormat>,
+}
+
+impl Rules {
+    /// Whether a sender may give a recipient this code. The error names the
+    /// field, never the code nor what it lacks.
+    pub(crate) fn check_access_code(&self, code: &Secret) -> Result<(), ApiError> {
+        match &self.code_format {
+            Some(format) if !format.accepts(code) => Err(invalid("accessCode")),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The account's default expiry and reminders.
@@ -561,26 +577,38 @@ impl<'r> Current<'r> {
         self.value(path) == "true"
     }
 
-    /// A number of days. None is above [`MAX_DAYS`].
-    fn days(&self, path: &str) -> u16 {
-        self.value(path).parse().expect("a number of days")
+    /// Of a row that an admin can change. None allows more than [`MAX_DAYS`].
+    fn number(&self, path: &str) -> u16 {
+        self.value(path).parse().expect("a small number")
     }
 
     fn rules(&self) -> Rules {
         Rules {
             notification: self.notification(),
+            stamping: self.flag("envelopeStampingDefaultValue"),
+            code_format: self.code_format(),
         }
+    }
+
+    fn code_format(&self) -> Option<CodeFormat> {
+        self.flag("accessCodeFormat.formatRequired")
+            .then(|| CodeFormat {
+                min: self.number("accessCodeFormat.minimumLength").into(),
+                letter: self.flag("accessCodeFormat.letterRequired"),
+                digit: self.flag("accessCodeFormat.numberRequired"),
+                special: self.flag("accessCodeFormat.specialCharacterRequired"),
+            })
     }
 
     fn notification(&self) -> NotificationDefaults {
         let expires = self.flag("accountNotification.expirations.expireEnabled");
         let reminds = self.flag("accountNotification.reminders.reminderEnabled");
-        let when = |on: bool, path| if on { self.days(path) } else { 0 };
+        let when = |on: bool, path| if on { self.number(path) } else { 0 };
         NotificationDefaults {
             reminder: reminds.then(|| {
                 (
-                    self.days("accountNotification.reminders.reminderDelay"),
-                    self.days("accountNotification.reminders.reminderFrequency"),
+                    self.number("accountNotification.reminders.reminderDelay"),
+                    self.number("accountNotification.reminders.reminderFrequency"),
                 )
             }),
             lifetime: when(expires, "accountNotification.expirations.expireAfter"),

@@ -188,15 +188,15 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 In `account_settings.rs`: `enforced_settings_change`, `merged_defaults_are_checked`,
 `two_admins_at_once`.
 
-### Task 5: Date format, stamping default, access code format
+### Task 5: Date format, stamping default, access code format (done)
 
-**Files:** modify `crates/signxline-api/src/{account_settings,envelopes,recipients,write}.rs`,
-`crates/signxline-core/src/access_code.rs`, `tests/{drafts,envelopes,recipients}.rs`,
+**Files:** modify `crates/signxline-api/src/{account_settings,envelopes,recipients}.rs`,
+`crates/signxline-core/src/access_code.rs`, `tests/{envelopes,recipients}.rs`,
 `crates/signxline-signing/tests/finish.rs`.
 
 **Interfaces:** `CodeFormat { min: u32, letter: bool, digit: bool, special: bool }` with
-`accepts(&self, code: &Secret) -> bool` in the core; `Current::code_format(&self) -> Option<CodeFormat>`;
-`check_access_code(format: Option<&CodeFormat>, code: &Secret, path: &str) -> Result<(), ApiError>`,
+`accepts(&self, code: &Secret) -> bool` in the core; `Rules::stamping`;
+`Rules::check_access_code(&self, code: &Secret) -> Result<(), ApiError>`,
 called before each `hash_access_code`. `check_definition` keeps "not sent" for
 `envelopeIdStamping`; the create fills it in its transaction.
 

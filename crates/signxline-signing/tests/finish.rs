@@ -3,6 +3,7 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    date_format_changes_page_and_pdf,
     adoption_order,
     expired_image,
     lost_save,
@@ -1414,4 +1415,28 @@ async fn expired_image() {
         })
         .await;
     assert!(!r.status.is_success(), "{r:?}");
+}
+
+/// A change of the format by an admin holds for an envelope that was out.
+async fn date_format_changes_page_and_pdf() {
+    let tabs = json!({"dateSignedTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    let (s, id, b, before) = setup(tabs).await;
+    let field = before["fields"][0]["id"].as_str().unwrap();
+    let shown = before["values"][field]["value"].as_str().unwrap();
+    let [month, day, year] = shown.split('/').collect::<Vec<_>>()[..] else {
+        panic!("{shown}");
+    };
+    s.env
+        .set_settings(&json!({"signDateFormat": "dd.MM.yyyy"}))
+        .await;
+    let expected = format!("{day}.{month}.{year}");
+    let c = call(&s, &b, "/content", None).await.body;
+    assert_eq!(c["values"][field]["value"], expected);
+    let body = json!({"revision": c["revision"], "values": {}});
+    let done = call(&s, &b, "/finish", Some(body)).await;
+    assert_eq!(done.body["step"], "done");
+    // What the PDF gets drawn.
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), expected);
 }

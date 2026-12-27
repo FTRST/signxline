@@ -87,7 +87,7 @@ use signxline_core::envelope::{
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::tabs::transform::RecipientRef;
-use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
+use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
@@ -175,6 +175,7 @@ pub async fn create_envelope(
     };
     let mut checked = check_definition(definition, slot, &*state.converter)?;
     crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
+    check_access_codes(&state, caller.account.id, &checked.recipients).await?;
     let envelope_id = EnvelopeId::new();
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
@@ -317,13 +318,13 @@ struct CheckedDefinition {
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
     transform_pdf_fields: bool,
-    envelope_id_stamping: bool,
+    /// None: as the account says.
+    envelope_id_stamping: Option<bool>,
 }
 
 /// `status` (`created` when absent, or `sent`, in any case, D-0181; anything
 /// else is `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
-/// documents, recipients and custom fields. An absent `envelopeIdStamping`
-/// is `false`.
+/// documents, recipients and custom fields.
 fn check_definition(
     d: EnvelopeDefinition,
     slot: Option<u32>,
@@ -365,7 +366,7 @@ fn check_definition(
         recipients,
         custom_fields,
         transform_pdf_fields,
-        envelope_id_stamping: d.envelope_id_stamping.unwrap_or(false),
+        envelope_id_stamping: d.envelope_id_stamping,
     })
 }
 
@@ -534,7 +535,8 @@ struct NewEnvelope {
     email_subject: String,
     email_blurb: String,
     transform_pdf_fields: bool,
-    envelope_id_stamping: bool,
+    /// None: as the account says.
+    envelope_id_stamping: Option<bool>,
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
     /// The preparation state of each document.
@@ -767,6 +769,23 @@ async fn commit_new(
     Ok(summary)
 }
 
+/// Checks the codes of new recipients in a transaction of its own, which ends
+/// before they are hashed.
+async fn check_access_codes(
+    state: &ApiState,
+    account: AccountId,
+    recipients: &[NewRecipient],
+) -> Result<(), ApiError> {
+    if recipients.iter().all(|r| r.access_code.is_none()) {
+        return Ok(());
+    }
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let rules = crate::account_settings::rules(&mut *tx, state, account).await?;
+    tx.rollback().await.map_err(store_error)?;
+    let mut codes = recipients.iter().filter_map(|r| r.access_code.as_ref());
+    codes.try_for_each(|code| rules.check_access_code(code))
+}
+
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
 pub(crate) async fn hash_access_code(code: Secret) -> Result<Secret, ApiError> {
     // Codes are not case-sensitive (D-0152).
@@ -944,8 +963,6 @@ fn converted_row(row: DocumentRow, pdf: &BlobMeta) -> DocumentRow {
 /// The rows of a new envelope.
 struct Rows {
     envelope: EnvelopeRow,
-    /// Its preparation state: `envelopeIdStamping`, nothing else yet.
-    prep: EnvelopePrepRow,
     documents: Vec<DocumentRow>,
     /// The preparation state of each document, written after the documents.
     document_preps: Vec<DocumentPrepRow>,
@@ -1072,10 +1089,6 @@ impl Rows {
                 list_items: f.list_items.clone(),
             })
             .collect();
-        let prep = EnvelopePrepRow {
-            envelope_id_stamping: new.envelope_id_stamping,
-            ..EnvelopePrepRow::default()
-        };
         // Every tab row names this envelope and one of its signers (point 6
         // of the Task 9b review: what the store does not check).
         let signer = |id: u32| {
@@ -1101,7 +1114,6 @@ impl Rows {
         }
         Ok(Rows {
             envelope,
-            prep,
             documents,
             document_preps: new.document_preps.clone(),
             recipients,
@@ -1184,8 +1196,12 @@ async fn write_rows(
     tx.insert_envelope(account, &rows.envelope)
         .await
         .map_err(store_error)?;
+    let prep = EnvelopePrepRow {
+        envelope_id_stamping: new.envelope_id_stamping.unwrap_or(rules.stamping),
+        ..EnvelopePrepRow::default()
+    };
     written(
-        tx.set_envelope_prep(account, &viewer, envelope_id, &rows.prep)
+        tx.set_envelope_prep(account, &viewer, envelope_id, &prep)
             .await
             .map_err(store_error)?,
     )?;

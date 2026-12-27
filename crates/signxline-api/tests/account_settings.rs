@@ -372,7 +372,7 @@ async fn every_property_has_a_class() {
         }
     }
     assert!(
-        fixed > 40 && refused > 200,
+        fixed > 35 && refused > 200,
         "{fixed} fixed, {refused} refused"
     );
     for path in SILENT {
@@ -393,6 +393,14 @@ fn enforced() -> Value {
                 "reminderDelay": "2",
                 "reminderFrequency": "3",
             },
+        },
+        "envelopeStampingDefaultValue": "true",
+        "accessCodeFormat": {
+            "formatRequired": "true",
+            "minimumLength": "6",
+            "letterRequired": "true",
+            "numberRequired": "true",
+            "specialCharacterRequired": "true",
         },
     })
 }

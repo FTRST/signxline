@@ -70,6 +70,7 @@ use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_store::{Host, RecipientRow, Tx};
 use time::OffsetDateTime;
 
+use crate::account_settings::{Rules, rules};
 use crate::envelopes::{
     client_ip, hash_access_code, optional_json_body, path_envelope_id, path_param, store_error,
     transition_error,
@@ -806,12 +807,14 @@ pub async fn add_recipients(
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
     let account = writer.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let rules = rules(&mut *tx, &state, account).await?;
     for (_, new, _) in &mut checked {
         if let Ok(found) = new
             && let Err(e) = found.find_host(&mut *tx, account).await
         {
             *new = Err(own_error(e)?);
         }
+        check_code_of(new, |new| new.access_code.as_ref(), &rules);
     }
     tx.rollback().await.map_err(store_error)?;
     let mut items = Vec::with_capacity(checked.len());
@@ -1277,7 +1280,10 @@ pub async fn update_recipients(
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
     let account = writer.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let rules = rules(&mut *tx, &state, account).await?;
     for (named, own, new, _) in &mut checked {
+        check_code_of(own, |(_, code)| code.as_ref(), &rules);
+        check_code_of(new, |new| new.access_code.as_ref(), &rules);
         let stored = named.id().ok().and_then(|id| known(&first, id).ok());
         if stored.is_some() {
             if let Ok((change, _)) = own
@@ -1459,6 +1465,20 @@ impl Named {
             recipient_id: self.shown.clone(),
             error_details: ErrorDetails::of_item(error)?,
         }))
+    }
+}
+
+/// Fails an item whose access code the account's format refuses.
+fn check_code_of<T>(
+    item: &mut Result<T, ApiError>,
+    code: impl Fn(&T) -> Option<&Secret>,
+    rules: &Rules,
+) {
+    if let Ok(given) = item
+        && let Some(code) = code(given)
+        && let Err(e) = rules.check_access_code(code)
+    {
+        *item = Err(e);
     }
 }
 
