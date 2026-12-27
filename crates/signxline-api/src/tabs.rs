@@ -1442,7 +1442,9 @@ pub(crate) async fn place_after_send(
         if tokio::time::Instant::now() >= deadline {
             return Err(ApiError::UnableToLoadDocument { document_id: first });
         }
-        let run = state.preparer.prepare(&work);
+        // The work counts against the account's share of the send slots
+        // (#73, §1); a wait for that share is a wait for a slot.
+        let run = crate::render::for_account(account.id, state.preparer.prepare(&work));
         let prepared = match crate::render::run_until(deadline, run).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err((err, _document_id))) => return Err(err),

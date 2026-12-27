@@ -233,6 +233,9 @@ async fn documents_together() {
         .collect();
     let definition = |status| json!({"status":status,"documents":documents,"recipients":{"signers":[person(1,1)]}});
     let draft = e.create_envelope(&token, &definition("created")).await;
+    // One account's trial takes at most its share of the send slots, half
+    // of them (#73): four slots let two of its files run together.
+    *e.renderer.send_slots.lock().unwrap() = Some(4);
     *e.renderer.together.lock().unwrap() = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
     e.create_envelope(&token, &definition("sent")).await;
     let send = json!({"status":"sent"});

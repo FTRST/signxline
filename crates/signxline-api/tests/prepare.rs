@@ -8,8 +8,9 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,17 +19,17 @@ use common::pdf::{
     Doc, Page, choice_field, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group,
     signed_form, text_field, two_pages,
 };
-use common::renderer::{ScriptedRenderer, empty_output};
+use common::renderer::{LocalRenderer, ScriptedRenderer, empty_output, run_local};
 use common::{
-    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_full, env_pdf, env_pdf_with,
-    error_code, inline_doc, item_code, person,
+    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_built, env_full, env_pdf,
+    env_pdf_with, error_code, inline_doc, item_code, person,
 };
 use serde_json::{Value, json};
 use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
 use signxline_api::prepare::{DocumentWork, PrepareMode, PrepareWork, WorkerPreparer};
 use signxline_api::render::{
-    Call, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer, Reply,
-    Slot, waiting_for_slot,
+    Call, FileJob, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer,
+    Reply, Slot, Space, send_account, waiting_for_slot,
 };
 use signxline_api::{ApiConfig, BuildId, PreparedInput, Preparer};
 use signxline_convert::{ConvertError, ConvertInput, Converter};
@@ -36,12 +37,13 @@ use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_core::geometry::{PageBox, round_px};
 use signxline_core::tabs::TabType;
 use signxline_core::tabs::transform::RecipientRef;
-use signxline_core::{BlobId, EnvelopeId, PageId};
+use signxline_core::{AccountId, BlobId, EnvelopeId, PageId};
 use signxline_pdf::{AnchorMatch, AnchorQuery};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, DocumentPrepRow, InsertPages, PageImageRow, PageRow, SourceState,
-    TabFilter, TabKind, TabOrigin, TabRow,
+    AnchorSourceRow, BlobMeta, DocumentPrepRow, InsertPages, PageImageRow, PageRow, Role,
+    SourceState, TabFilter, TabKind, TabOrigin, TabRow,
 };
+use tokio::sync::Semaphore;
 
 const BAD: &str = "INVALID_REQUEST_PARAMETER";
 /// A value only the test sends, so that finding it means it leaked.
@@ -2600,4 +2602,292 @@ async fn after_send_budget_fails_items() {
     assert!(pages_of(&e, id, 1).await.is_empty());
     assert!(tabs_of(&e, id).await.is_empty());
     assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
+}
+
+// ------------------------------------------- one account's share (#73, §1)
+
+/// Keeps one account's share of the send slots as the pool does (#73, §1):
+/// one slot per account, awaited inside `waiting_for_slot`; a request with
+/// no account in scope is refused. Answers as `run_local`, and records the
+/// account each request ran for.
+#[derive(Default)]
+struct ShareRenderer {
+    shares: Mutex<BTreeMap<AccountId, Arc<Semaphore>>>,
+    seen: Mutex<Vec<AccountId>>,
+}
+
+impl ShareRenderer {
+    fn share(&self, account: AccountId) -> Arc<Semaphore> {
+        let mut shares = self.shares.lock().unwrap();
+        shares
+            .entry(account)
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone()
+    }
+
+    fn seen(&self) -> Vec<AccountId> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Renderer for ShareRenderer {
+    fn send_workers(&self) -> usize {
+        2
+    }
+
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        let Some(account) = send_account() else {
+            return Err(RenderError {
+                at: 0,
+                failure: RenderFailure::NoAccount,
+            });
+        };
+        self.seen.lock().unwrap().push(account);
+        let share = self.share(account);
+        let _permit = waiting_for_slot(share.acquire_owned()).await.unwrap();
+        Ok(run_local(&request))
+    }
+}
+
+/// `POST /envelopes` of `account` with `definition`, with the answer's
+/// headers.
+async fn post_envelope(
+    e: &Env,
+    account: AccountId,
+    token: &str,
+    definition: &Value,
+) -> (StatusCode, HeaderMap, Value) {
+    let path = account_path(account, "/envelopes");
+    e.call(
+        "Envelopes_PostEnvelopes",
+        Method::POST,
+        &path,
+        Some(token),
+        Some(definition),
+    )
+    .await
+}
+
+/// #73 (spec §1): a send of account A while A holds its share of the send
+/// slots waits for that share, so when the budget ends it answers `503` with
+/// `Retry-After: 5` and no body; a send of account B in the same state goes
+/// through. Each request runs for the account of its call.
+#[tokio::test]
+async fn send_waits_for_its_accounts_share() {
+    let renderer = Arc::new(ShareRenderer::default());
+    let worker: Arc<dyn Renderer> = renderer.clone();
+    let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
+    let config = ApiConfig {
+        send_budget_secs: 1,
+        ..ApiConfig::default()
+    };
+    let e = env_full(config, Some(Arc::new(preparer))).await;
+    let token_a = e.token_a(&e.sender_a).await;
+    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    let token_b = e.token(&e.sender_a, e.b.id, &["signature"]).await;
+    let doc = inline_doc(1, &common::pdf::letter());
+    let sent = definition("sent", vec![doc], json!({}));
+
+    // A holds its share, as while a send of its own is at work.
+    let held = renderer
+        .share(e.a.id)
+        .try_acquire_owned()
+        .expect("A's share is free");
+    let got = post_envelope(&e, e.a.id, &token_a, &sent).await;
+    assert_busy(&got);
+    assert_eq!(renderer.seen(), vec![e.a.id]);
+
+    // B's send goes through, A's share still held.
+    let got = post_envelope(&e, e.b.id, &token_b, &sent).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.2);
+    assert_eq!(got.2["status"], "sent");
+    let seen = renderer.seen();
+    assert!(seen.len() > 1, "{seen:?}");
+    assert!(
+        seen[1..].iter().all(|account| *account == e.b.id),
+        "{seen:?}"
+    );
+    drop(held);
+}
+
+/// Each file of the completion trial counts while it is in flight and waits
+/// on `gate`, which stays closed until a second file is in flight at the
+/// same time, and then opens for good; everything else is a
+/// [`LocalRenderer`]'s. Two send slots, so one account's share is one
+/// (#73, §1).
+struct GatedFiles {
+    local: Arc<LocalRenderer>,
+    gate: Semaphore,
+    in_flight: AtomicUsize,
+    most: AtomicUsize,
+    opened: AtomicBool,
+}
+
+impl GatedFiles {
+    async fn file<T>(&self, work: impl Future<Output = T>) -> T {
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        if now >= 2 && !self.opened.swap(true, Ordering::SeqCst) {
+            // A trial wider than the share: let every file through, once.
+            self.gate.add_permits(Semaphore::MAX_PERMITS / 2);
+        }
+        self.gate.acquire().await.unwrap().forget();
+        let done = work.await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        done
+    }
+}
+
+#[async_trait]
+impl Renderer for GatedFiles {
+    fn send_workers(&self) -> usize {
+        2
+    }
+
+    fn completion_enabled(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.local.run(request).await
+    }
+
+    async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        self.local.flatten(source).await
+    }
+
+    async fn make_file(&self, job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
+        self.file(self.local.make_file(job)).await
+    }
+
+    async fn verify_file(&self, job: &FileJob, bytes: &[u8]) -> Result<Space, RenderError> {
+        self.file(self.local.verify_file(job, bytes)).await
+    }
+}
+
+/// #73 (spec §1): the completion trial of a send runs no more documents at
+/// once than the account's share of the send slots, here one of two.
+///
+/// Each document's file first lays out its fonts on a blocking thread, so
+/// the files of a trial do not reach the renderer within one poll. The gate
+/// therefore stays closed until a second file is in flight: with the trial
+/// at its share that never happens, the first file waits until the send's
+/// budget ends, and the send answers `503` with nothing stored. A trial of
+/// two at once would bring the second file to the gate while the first
+/// waits there, however long its fonts take within the budget, open it,
+/// and answer `201`. The budget only ends the wait. On a machine so slow
+/// that it ends before the first file reaches the gate, no file is in
+/// flight at all, so the test asks for at most one, never exactly one: it
+/// cannot fail because something was slow, and a second file in flight
+/// always fails it.
+#[tokio::test]
+async fn trial_width_is_the_share() {
+    let gated = Arc::new(GatedFiles {
+        local: LocalRenderer::new(),
+        gate: Semaphore::new(0),
+        in_flight: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        opened: AtomicBool::new(false),
+    });
+    let renderer: Arc<dyn Renderer> = gated.clone();
+    let config = ApiConfig {
+        send_budget_secs: 5,
+        ..ApiConfig::default()
+    };
+    let e = env_built(config, move |state| {
+        state.preparer = Arc::new(WorkerPreparer::new(
+            renderer.clone(),
+            BuildId::new(TEST_BUILD),
+        ));
+        state.renderer = renderer;
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = (1..=3).map(|n| inline_doc(n, &letter_hello())).collect();
+    let body = definition("sent", documents, json!({}));
+    let got = create(&e, &token, &body).await;
+    // No second file joined one at the gate: at most one in flight.
+    let most = gated.most.load(Ordering::SeqCst);
+    assert!(most <= 1, "{most} files of one account's trial at once");
+    assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, Value::Null));
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
+}
+
+/// Refuses a send slot as the pool does when no account is in scope
+/// (`RenderFailure::NoAccount`): in `run` if `in_run`, else in `flatten`;
+/// everything else is a [`LocalRenderer`]'s. With completion on, so that a
+/// send's preparation flattens each new document after its first request.
+struct NoAccountRenderer {
+    local: Arc<LocalRenderer>,
+    in_run: bool,
+    flattens: AtomicUsize,
+}
+
+fn no_account() -> RenderError {
+    RenderError {
+        at: 0,
+        failure: RenderFailure::NoAccount,
+    }
+}
+
+#[async_trait]
+impl Renderer for NoAccountRenderer {
+    fn completion_enabled(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        if self.in_run {
+            return Err(no_account());
+        }
+        self.local.run(request).await
+    }
+
+    async fn flatten(&self, _source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        self.flattens.fetch_add(1, Ordering::SeqCst);
+        Err(no_account())
+    }
+}
+
+/// #73 (spec §1): a send slot asked for with no account is a fault of the
+/// server, never a busy one: a send whose preparation meets
+/// `RenderFailure::NoAccount`, in a worker request or in the flatten of a
+/// new document, answers `500`, not `503`, and nothing is stored.
+#[tokio::test]
+async fn send_slot_without_account_is_500() {
+    for in_run in [true, false] {
+        let renderer = Arc::new(NoAccountRenderer {
+            local: LocalRenderer::new(),
+            in_run,
+            flattens: AtomicUsize::new(0),
+        });
+        let worker: Arc<dyn Renderer> = renderer.clone();
+        let e = env_built(ApiConfig::default(), move |state| {
+            state.preparer = Arc::new(WorkerPreparer::new(
+                worker.clone(),
+                BuildId::new(TEST_BUILD),
+            ));
+            state.renderer = worker;
+        })
+        .await;
+        let token = e.token_a(&e.sender_a).await;
+        let body = definition("sent", vec![inline_doc(1, &letter_hello())], json!({}));
+        let got = post_envelope(&e, e.a.id, &token, &body).await;
+        assert_eq!(
+            got.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{in_run}: {}",
+            got.2
+        );
+        assert!(got.1.get(header::RETRY_AFTER).is_none(), "{in_run}");
+        assert_eq!(got.2, Value::Null, "{in_run}: a body");
+        // Refused where it was asked for: in the request, or in the
+        // flatten after the request was answered.
+        let flattens = if in_run { 0 } else { 1 };
+        assert_eq!(renderer.flattens.load(Ordering::SeqCst), flattens);
+        assert_eq!(e.envelope_count().await, 0, "{in_run}");
+        assert_eq!(e.blob_count(), 0, "{in_run}");
+    }
 }

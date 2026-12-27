@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use axum::body::Bytes;
+use signxline_core::AccountId;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::ImageRule;
 use signxline_core::tabs::anchor::{AnchorQueryKey, MatchBoxes};
@@ -34,6 +35,24 @@ pub fn trying_completion() -> bool {
 
 pub fn downloading() -> bool {
     DOWNLOADING.try_with(|_| ()).is_ok()
+}
+
+tokio::task_local! {
+    /// The account whose work takes a send slot (spec of #73, §1): one
+    /// account holds at most `send_workers.div_ceil(2)` of them. Work
+    /// spawned on another task does not see it.
+    static SEND_ACCOUNT: AccountId;
+}
+
+/// Runs `work` for `account`, so that the send slots it asks for count
+/// against that account's share.
+pub async fn for_account<F: Future>(account: AccountId, work: F) -> F::Output {
+    SEND_ACCOUNT.scope(account, work).await
+}
+
+/// The account of the work in hand, where [`for_account`] named one.
+pub fn send_account() -> Option<AccountId> {
+    SEND_ACCOUNT.try_with(|account| *account).ok()
 }
 
 /// All inputs for one file, including a trial at send time.
@@ -437,6 +456,11 @@ pub enum RenderFailure {
     Unavailable,
     /// No free slot in time.
     Busy,
+    /// A send slot was asked for with no account in scope
+    /// ([`for_account`]), so its share could not be counted. A fault of the
+    /// server, never of the document: refused, never served without the
+    /// limit.
+    NoAccount,
 }
 
 /// For a state whose work opens no document: every request fails.

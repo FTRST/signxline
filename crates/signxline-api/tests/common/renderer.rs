@@ -165,6 +165,8 @@ pub struct LocalRenderer {
     pub failure: Mutex<Option<RenderFailure>>,
     /// Each file of one document waits here, if there is one.
     pub together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// The send slots it reports, if not 2.
+    pub send_slots: Mutex<Option<usize>>,
     log: Log,
 }
 
@@ -254,7 +256,7 @@ impl Renderer for LocalRenderer {
     }
 
     fn send_workers(&self) -> usize {
-        2
+        self.send_slots.lock().unwrap().unwrap_or(2)
     }
 
     fn completion_enabled(&self) -> bool {

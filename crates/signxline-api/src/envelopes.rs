@@ -87,7 +87,7 @@ use signxline_core::envelope::{
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::tabs::transform::RecipientRef;
-use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
+use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
@@ -116,7 +116,7 @@ use crate::prepare::{
     build_work, check_complete, invalid_on, plan_write,
 };
 use crate::recipients::NewRecipient;
-use crate::render::{OutOfTime, run_until};
+use crate::render::{OutOfTime, for_account, run_until};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
@@ -226,7 +226,7 @@ pub async fn create_envelope(
         let (pdfs, deadline) = convert(&state, inputs.iter_mut().collect(), Instant::now()).await?;
         new.deadline = Some(deadline);
         let mut work = create_work(&new, inputs);
-        let preparation = prepare(&state, &work, deadline).await?;
+        let preparation = prepare(&state, caller.account.id, &work, deadline).await?;
         // plan_write only needs the document metadata.
         for doc in &mut work.documents {
             doc.input.bytes = Bytes::new();
@@ -823,15 +823,19 @@ async fn convert(
 /// then, which is [`ApiError::Busy`]; a refusal is the preparer's error.
 /// A block (spec §9.2) fails at once, before the preparer runs. What it
 /// gives must answer the whole work ([`check_complete`]), else `500`.
+/// The work runs for `account`, whose share of the send slots it takes
+/// (spec of #73, §1).
 async fn prepare(
     state: &ApiState,
+    account: AccountId,
     work: &PrepareWork,
     deadline: Instant,
 ) -> Result<Preparation, ApiError> {
     if let Some((err, _document_id)) = &work.blocked {
         return Err(err.clone());
     }
-    let prepared = match run_until(deadline, state.preparer.prepare(work)).await {
+    let run = for_account(account, state.preparer.prepare(work));
+    let prepared = match run_until(deadline, run).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, _document_id))) => return Err(err),
         Err(OutOfTime::NoSlot) => {
@@ -1788,7 +1792,7 @@ async fn send_once(
         recipients,
         blocked,
     );
-    let prepared = prepare(state, &work, deadline).await?;
+    let prepared = prepare(state, account.id, &work, deadline).await?;
     let pdfs = put_pdfs(state, account, pdfs).await?;
     let copies = match crate::prepare::put_working_copies(state, account, &prepared).await {
         Ok(copies) => copies,
