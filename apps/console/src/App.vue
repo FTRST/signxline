@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { onMounted, onUnmounted, ref } from "vue";
 import { accept, clearSession, logout, LostSession, session, switchAccount, type Session } from "./api";
 import { dirty, flushAll, keep } from "./queue";
@@ -146,7 +147,7 @@ onUnmounted(() => {
       <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
       <p v-else-if="!identity">{{ signingOut ? en.signingOut : en.loading }}</p>
     </div>
-    <List v-if="identity?.account" :can-create="identity.rights.includes('create')" :key="identity.scope" @lost="lost" />
+    <List v-if="identity?.account && allowed(identity.rights, 'list')" :can-create="allowed(identity.rights, 'create')" :key="identity.scope" @lost="lost" />
   </main>
 </template>
 

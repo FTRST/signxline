@@ -78,7 +78,7 @@ let now: FieldInfo[];
 let locked: object[];
 let status: number;
 let batches: Edit[][];
-const snap = (revision: string) => ({ id: "a", revision, version: revision, rights: ["save"], subject: "", message: "",
+const snap = (revision: string) => ({ id: "a", revision, version: revision, rights: ["save", "place", "properties", "owner", "duplicate", "delete"], subject: "", message: "",
   notice: none, defaults: none, missing: [], dependencies: locked, held: [], locks: [], fields: now,
   people: [["1", "Mina"], ["2", "Jo"]].map(([id, name]) => ({ id, name, eligible: true })),
   documents: [{ id: "1", name: "Terms", revision: "d1", state: "ready", pages: 1 }],
@@ -247,4 +247,18 @@ it("uses the shown position until a move", async () => {
   expect(boxes[0].style.cssText).toBe(boxes[1].style.cssText);
   enqueue("a", [{ op: "place", ...at, id: "t", type: "text", box: { ...box, x: 5 } }]);
   expect(overlaps(fields(work("a")!)).size).toBe(0);
+});
+
+it.each(["place", "properties", "duplicate", "delete", "owner"])("rights hide field control %s", async missing => {
+  await mount();
+  await choose(0);
+  const control = () => ({
+    place: find("[name=for]"), properties: button("Apply the settings"),
+    duplicate: button("Duplicate"), delete: button("Delete"), owner: find("[name=owner]"),
+  })[missing];
+  expect(control()).toBeTruthy();
+  const base = work("a")!.base!;
+  base.rights = base.rights.filter(r => r !== missing);
+  await nextTick();
+  expect(control()).toBeFalsy();
 });

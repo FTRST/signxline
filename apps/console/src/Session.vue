@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import type { Session } from "./api";
 
 import { mayLeave, visible } from "./switch";
@@ -23,7 +24,7 @@ function leave() {
 <template>
   <header>
     <slot v-if="identity.account" />
-    <label v-if="identity.rights.includes('switch')">
+    <label v-if="allowed(identity.rights, 'switch')">
       {{ en.account }}
       <select :value="identity.account ?? ''" @change="choose">
         <option v-if="!identity.account" disabled value="">{{ en.account }}</option>
@@ -32,7 +33,7 @@ function leave() {
         </option>
       </select>
     </label>
-    <button type="button" @click="leave">{{ en.logout }}</button>
+    <button v-if="allowed(identity.rights, 'logout')" type="button" @click="leave">{{ en.logout }}</button>
   </header>
 </template>
 

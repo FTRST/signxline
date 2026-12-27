@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, nextTick, ref, watch } from "vue";
 import { LostSession, type Problem, type Snapshot, type TextOp } from "./api";
 import Conflict from "./Conflict.vue";
@@ -56,15 +57,16 @@ function store() {
   <template v-else>
   <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" @sent="emit('sent', $event)" />
   <div v-show="!reviewing">
-  <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
-  <People v-if="work.base" :work="work" @lost="emit('lost')" />
+  <Documents v-if="work.base && allowed(work.base.rights, 'files')" :work="work" @lost="emit('lost')" />
+  <People v-if="work.base && allowed(work.base.rights, 'people')" :work="work" @lost="emit('lost')" />
   <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
   <p v-for="edit in removed" :key="edit.id" role="alert">
     The field “<bdi>{{ edit.label }}</bdi>” is gone. Its settings can't be applied.
     <button type="button" @click="forget(work, edit.id)">Discard these settings</button>
   </p>
-  <Notices v-if="work.base" :work="work" @store="store" />
+  <Notices v-if="work.base && allowed(work.base.rights, 'notices')" :work="work" @store="store" />
   <form @submit.prevent="store">
+    <template v-if="work.base && allowed(work.base.rights, 'messages')">
     <h3>{{ words.title }}</h3>
     <label>{{ labels.setSubject }}
       <input name="subject" autocomplete="off" :value="local(work, 'setSubject')"
@@ -76,6 +78,7 @@ function store() {
         @input="edit('setMessage', $event)" @blur="store" />
     </label>
     <p v-if="tooLong" id="message-error" role="alert">{{ words.long }}</p>
+    </template>
     <p role="status">{{ words.states[work.refused && work.state === "saved" ? "failed" : work.state] }}</p>
     <p v-if="work.state === 'failed'" role="alert">{{ words.failure }}</p>
     <button :disabled="work.state === 'saving' || work.state === 'saved'">
@@ -83,7 +86,7 @@ function store() {
     </button>
     <button v-if="work.state === 'failed'" type="button" @click="drop">{{ words.discard }}</button>
   </form>
-  <button v-if="work.base" ref="opener" type="button" @click="reviewing = true">{{ words.review }}</button>
+  <button v-if="work.base && allowed(work.base.rights, 'send')" ref="opener" type="button" @click="reviewing = true">{{ words.review }}</button>
   <slot />
   </div>
   </template>

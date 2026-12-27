@@ -1,16 +1,21 @@
 //! Same-origin operations with browser credentials.
 mod actions;
 mod assets;
+#[cfg(test)]
+mod denied_cells;
 mod dependencies;
 mod edit;
 mod fields;
 mod pages;
 mod people;
+mod permissions;
 mod policy;
 mod preparation;
 mod read;
 mod receipt;
 mod review;
+mod settings;
+pub(crate) use review::Seal;
 mod revision;
 mod session;
 mod upload;
@@ -152,6 +157,7 @@ struct Context<'a> {
     tx: &'a mut dyn Tx,
     now: OffsetDateTime,
     grant: ConsoleGrant,
+    entry: policy::Entry,
     headers: &'a HeaderMap,
     uri: &'a Uri,
     secret: signxline_core::Secret,
@@ -237,7 +243,7 @@ async fn dispatch(
             account: None,
         };
         let result = async {
-            let (secret, grant) = policy::authenticate(&mut *tx, &headers, now).await?;
+            let (secret, grant, entry) = policy::authenticate(&mut *tx, &headers, now).await?;
             event.actor = Some(grant.user_id);
             event.account = grant.account_id;
             let mut ctx = Context {
@@ -245,6 +251,7 @@ async fn dispatch(
                 tx: &mut *tx,
                 now,
                 grant,
+                entry,
                 headers: &headers,
                 uri: &uri,
                 secret,
@@ -649,4 +656,31 @@ async fn browse(ctx: &mut Context<'_>, input: ListQuery) -> Result<Listing, ApiE
         })
         .collect::<Result<_, ApiError>>()?;
     Ok(Listing { rows, total })
+}
+
+#[cfg(debug_assertions)]
+tokio::task_local! { static TEST_ENTRY:policy::Entry; }
+
+#[cfg(debug_assertions)]
+pub async fn test_visit<F: Future>(
+    kind: &str,
+    step: &str,
+    target: EnvelopeId,
+    input: serde_json::Value,
+    request: F,
+) -> F::Output {
+    let kind = serde_json::from_value(kind.into()).unwrap();
+    let step = serde_json::from_value(step.into()).unwrap();
+    let settings = settings::parse_settings(&input, kind).unwrap();
+    TEST_ENTRY
+        .scope(
+            policy::Entry::Visit {
+                kind,
+                settings,
+                step,
+                target: Some(target),
+            },
+            request,
+        )
+        .await
 }

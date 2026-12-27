@@ -18,6 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
+    #[cfg(debug_assertions)] denied_cells,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
@@ -4951,4 +4952,215 @@ async fn bin_race() {
         count(*) FILTER (WHERE kind='restore'), count(DISTINCT request_id)
         FROM console_access WHERE kind IN ('move','restore') AND outcome='success'";
     assert_eq!(query_counts(&e, access).await, (7, 6, 13));
+}
+
+#[cfg(debug_assertions)]
+async fn denied_cells() {
+    use signxline_api::test_visit;
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let pdf = common::pdf::letter_hello();
+    let definition = json!({"status":"created","emailSubject":"Original",
+ "documents":[common::inline_doc(1,&pdf),common::inline_doc(2,&pdf)],
+ "recipients":{"signers":[common::person(1,1),common::person(2,2)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let path = format!("envelopes/{id}");
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let snapshot = async || console_snapshot(&app, &c, &s, id).await;
+    let start = snapshot().await;
+    let patch = async |snap: &Value, edits: Value| {
+        write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &path,
+            snap["revision"].as_str(),
+            &json!({"edits":edits}),
+        )
+        .await
+    };
+    let restricted = json!({"recipientSettings":{"showEditRecipients":"false"}});
+    let mut place = json!({"op":"place","type":"text","documentId":"1","ownerId":"1","page":1,"box":{"x":10,"y":10,"width":120,"height":17}});
+    let result = test_visit(
+        "Sender",
+        "Tagger",
+        id,
+        restricted.clone(),
+        patch(&start, json!([place])),
+    )
+    .await;
+    assert_eq!(result.status(), 200, "{}", body(result).await);
+    let now = snapshot().await;
+    let field = &now["fields"][0]["id"];
+    place["id"] = field.clone();
+    place["box"]["x"] = json!(20);
+    let file: String = pdf.iter().copied().map(char::from).collect();
+    let upload = json!({"file":file,"envelope":id});
+    let stage = test_visit(
+        "Edit",
+        "Prepare",
+        id,
+        json!({}),
+        write(
+            &app,
+            &c,
+            &s,
+            "POST",
+            "uploads",
+            now["revision"].as_str(),
+            &upload,
+        ),
+    )
+    .await;
+    assert_eq!(stage.status(), 200);
+    let handle = serde_json::from_str::<Value>(&body(stage).await).unwrap()["handle"].clone();
+    let counts = async || {
+        query_counts(&e,"SELECT count(*),(SELECT count(*) FROM console_receipt),(SELECT count(*) FROM blob) FROM console_upload").await
+    };
+    let before = counts().await;
+    let mut owner = place.clone();
+    owner["ownerId"] = json!("2");
+    let mut doc = place.clone();
+    doc["documentId"] = json!("2");
+    for (step, settings, edits) in [
+        ("Prepare", json!({}), json!([place])),
+        (
+            "Prepare",
+            json!({}),
+            json!([{"op":"removeFile","id":"1","deleteIds":[field]}]),
+        ),
+        (
+            "Prepare",
+            json!({}),
+            json!([{"op":"removePerson","id":"1","deleteIds":[field],"assign":[]},{"op":"person","kind":"signer","order":1,"name":"New","email":"new@example.org"}]),
+        ),
+        ("Tagger", restricted.clone(), json!([owner])),
+        ("Tagger", restricted.clone(), json!([doc])),
+        (
+            "Tagger",
+            json!({"documentSettings":{"showEditDocuments":"false"}}),
+            json!([doc]),
+        ),
+        (
+            "Tagger",
+            restricted.clone(),
+            json!([{"op":"replaceFile","id":"1","handle":handle,"deleteIds":[field]}]),
+        ),
+        (
+            "Tagger",
+            restricted.clone(),
+            json!([{"op":"setSubject","value":"Changed"},{"op":"delete","id":field}]),
+        ),
+    ] {
+        let result = test_visit("Sender", step, id, settings, patch(&now, edits.clone())).await;
+        assert_eq!(result.status(), 403, "{edits} {}", body(result).await);
+        assert_eq!(snapshot().await["revision"], now["revision"]);
+        assert_eq!(counts().await, before);
+    }
+    let result = test_visit(
+        "Edit",
+        "Tagger",
+        id,
+        restricted,
+        patch(&now, json!([place])),
+    )
+    .await;
+    assert_eq!(result.status(), 200, "{}", body(result).await);
+
+    // Actions: refused at the review and at the confirmation alike.
+    let read = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
+    let at = async |id, what: &str, data: &Value| {
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let path = format!("envelopes/{id}/{what}");
+        write(&app, &c, &s, "POST", &path, snap["revision"].as_str(), data).await
+    };
+    let get = async |path: String| send(&app, &path, &c, None, Some(&s)).await.status();
+    let other = e.create_envelope(&token, &definition).await;
+    for path in [
+        "/console/api/envelopes".to_owned(),
+        "/console/api/folders".to_owned(),
+        format!("/console/api/envelopes/{other}"),
+        format!("/console/api/envelopes/{id}/history"),
+        format!("/console/api/envelopes/{id}/files/combined"),
+    ] {
+        let status = test_visit("Sender", "Prepare", id, json!({}), get(path.clone())).await;
+        assert_eq!(status, 403, "{path}");
+    }
+    let shown = format!("/console/api/envelopes/{id}");
+    let status = test_visit("Sender", "Prepare", id, json!({}), get(shown)).await;
+    assert_eq!(status, 200);
+    let continues =
+        json!({"startingScreen":"Tagger","showBackButton":"false","sendButtonAction":"redirect"});
+    let kept = json!({"showDiscardAction":"false"});
+    let bin = json!({"action":"move","folder":"recyclebin"});
+    let sends = json!({"action":"send"});
+    // The token of the login's own review doesn't help a visit.
+    let made = read(at(id, "review", &sends).await).await;
+    let confirmed = |made: &Value, proposal: &Value| json!({"proposal":proposal,"token":made["token"],"acknowledged":made["warnings"]});
+    let before = snapshot().await["revision"].clone();
+    for (kind, settings, proposal) in [
+        ("Sender", &continues, &sends),
+        ("Edit", &kept, &bin),
+        ("Correct", &json!({}), &bin),
+        ("Correct", &json!({}), &sends),
+    ] {
+        for (what, data) in [
+            ("review".to_owned(), proposal.clone()),
+            (
+                format!("actions/{}", proposal["action"].as_str().unwrap()),
+                confirmed(&made, proposal),
+            ),
+        ] {
+            let r = test_visit(kind, "Tagger", id, settings.clone(), at(id, &what, &data)).await;
+            assert_eq!(r.status(), 403, "{kind} {what} {proposal}");
+        }
+    }
+    assert_eq!(snapshot().await["revision"], before);
+    let act = async |kind: &str, id, proposal: &Value| {
+        let run = async {
+            let made = read(at(id, "review", proposal).await).await;
+            assert!(made["token"].is_string(), "{made}");
+            let what = format!("actions/{}", proposal["action"].as_str().unwrap());
+            at(id, &what, &confirmed(&made, proposal)).await
+        };
+        let r = test_visit(kind, "Prepare", id, json!({}), run).await;
+        assert_eq!(r.status(), 200, "{kind} {proposal} {}", body(r).await);
+    };
+    act("Sender", other, &bin).await;
+    assert_eq!(
+        e.read_envelope(other).await.folder,
+        signxline_core::envelope::Folder::RecycleBin
+    );
+    let third = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&pdf)],"recipients":{"signers":[common::person(1,1)]}}),
+        )
+        .await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    act("Edit", third, &sends).await;
+    assert_eq!(e.read_envelope(third).await.status.as_str(), "sent");
+    for (kind, proposal) in [
+        ("Correct", json!({"action":"void","reason":"No"})),
+        ("Correct", json!({"action":"resend"})),
+        ("Correct", bin.clone()),
+        ("Sender", bin.clone()),
+    ] {
+        let r = test_visit(
+            kind,
+            "Prepare",
+            third,
+            json!({}),
+            at(third, "review", &proposal),
+        )
+        .await;
+        assert_eq!(r.status(), 403, "{kind} {proposal}");
+    }
+    let fix = json!({"action":"correct","resend":true,"changes":[{"id":"1","name":"New","email":"new@example.test","order":1}]});
+    act("Correct", third, &fix).await;
+    assert_eq!(e.read_recipients(third).await[0].email, "new@example.test");
 }

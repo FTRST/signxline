@@ -1,7 +1,7 @@
 import { createApp } from "vue";
 import { expect, it, vi } from "vitest";
 import * as api from "./api";
-import { canRestore } from "./actions";
+import { allowed } from "./rights";
 import List from "./List.vue";
 import { abandon } from "./queue";
 
@@ -52,7 +52,7 @@ it.each(["sent", "created", "purged"])("moves %s through review and restore", as
     if (!draft) expect(root.textContent).toContain("jo@example.test");
     expect(confirm).not.toHaveBeenCalled();
     await click(move);
-    expect(canRestore(current)).toBe(true);
+    expect(allowed(current.rights, "restore")).toBe(true);
     expect(root.textContent).toContain("Recycle bin");
     if (draft) expect(root.textContent).toContain("2027-01-27 13:00 UTC");
     await click("Back to envelopes");
@@ -73,7 +73,7 @@ it.each(["sent", "created", "purged"])("moves %s through review and restore", as
       expect(root.textContent).not.toContain("Lease");
       expect(root.textContent).toContain("no longer available");
     } else {
-      expect(canRestore(current)).toBe(false);
+      expect(allowed(current.rights, "restore")).toBe(false);
       if (!draft) expect(root.textContent).toContain("Inbox");
       expect(root.textContent).toContain(draft ? "Drafts" : "Voided");
     }

@@ -23,6 +23,8 @@ pub(super) struct Session {
     csrf: String,
     expires_at: String,
     accounts: Vec<MembershipInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<super::settings::Step>,
     rights: Vec<&'static str>,
     max_bytes: u64,
     max_files: usize,
@@ -62,7 +64,20 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     if accounts.len() > usize::from(selected.is_some()) {
         rights.push("switch");
     }
+    let step = match ctx.entry {
+        super::policy::Entry::Normal => None,
+        super::policy::Entry::Visit { step, .. } => {
+            if selected.is_none() {
+                return Err(ApiError::UserAuthenticationFailed);
+            }
+            rights.extend_from_slice(super::permissions::OTHER);
+            rights.extend_from_slice(super::permissions::EDIT);
+            rights.retain(|r| ctx.entry.allows(r));
+            Some(step)
+        }
+    };
     Ok(Session {
+        step,
         scope: auth.scope,
         account: selected.map(|a| a.id),
         name: selected.map(|a| a.name.clone()),

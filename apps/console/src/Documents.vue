@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, prepare, type DocumentInfo, type Edit } from "./api";
 import { attach, detach, enqueue, flush, ready, send, track, type Work } from "./queue";
@@ -100,8 +101,8 @@ async function again() {
         </p>
         <button type="button" :disabled="locked || !index" @click="move(index, -1)">{{ words.up(visible(file.name)) }}</button>
         <button type="button" :disabled="locked || index === documents.length - 1" @click="move(index, 1)">{{ words.down(visible(file.name)) }}</button>
-        <button type="button" :disabled="locked" @click="ask(file, 'replace')">{{ words.replace(visible(file.name)) }}</button>
-        <button type="button" :disabled="locked" @click="ask(file, 'remove')">{{ words.remove(visible(file.name)) }}</button>
+        <button v-if="allowed(work.base?.rights ?? [], 'delete') || !work.base?.dependencies.some(row => row.parent === file.id)" type="button" :disabled="locked" @click="ask(file, 'replace')">{{ words.replace(visible(file.name)) }}</button>
+        <button v-if="allowed(work.base?.rights ?? [], 'delete') || !work.base?.dependencies.some(row => row.parent === file.id)" type="button" :disabled="locked" @click="ask(file, 'remove')">{{ words.remove(visible(file.name)) }}</button>
       </li>
     </ol>
     <div v-if="review" ref="panel" role="group" tabindex="-1" aria-labelledby="review">

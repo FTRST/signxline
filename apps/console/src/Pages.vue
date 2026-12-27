@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { imageWidth, scale, type Box } from "../../page-layout/index.ts";
 import { LostSession, Refused, pages as load, type FieldInfo, type ImageQuery, type Edit, type PageInfo, type PropertiesEdit, type Snapshot, type Spot } from "./api";
@@ -141,7 +142,7 @@ function place(box: Box) {
 }
 
 // Editing. Each finished gesture is one edit and is saved at once.
-const editable = computed(() => !!props.work && ready.value && placeable(props.work));
+const editable = computed(() => !!props.work && allowed(props.snapshot.rights, "place") && ready.value && placeable(props.work));
 const signers = computed(() => props.snapshot.people.filter(p => p.eligible));
 const chosenOwner = ref<string>();
 const owner = computed(() => (signers.value.find(p => p.id === chosenOwner.value) ?? signers.value[0])?.id);
@@ -375,7 +376,7 @@ onBeforeUnmount(() => {
     </div>
     <FieldList v-if="ready && file" :fields="fields" :people="snapshot.people" :types="snapshot.fieldTypes" :selected="marked"
       :editable="editable" :pages="file.pages" :typed="typed" @select="select" @place="change" />
-    <Properties v-if="ready && work && editable && current" :key="current.id" :field="current" :fields="fields" :people="signers" :locked="locked"
+    <Properties v-if="ready && work && editable && current && allowed(snapshot.rights, 'properties')" :key="current.id" :field="current" :fields="fields" :people="signers" :locked="locked"
       :page="page && current.page === page.number ? page : undefined" :work="work" @apply="apply" @duplicate="duplicate" @remove="remove" />
     <template v-if="snapshot.missing.length">
       <h4>{{ words.missing }}</h4>

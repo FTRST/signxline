@@ -11,7 +11,7 @@ it("preparation shows failures and requires every file ready", () => {
     pages:0, error:"Conversion failed", remedy:"replace" as const}];
   const root = document.createElement("div");
   const app = createApp(Draft, {work:{id:"a",revision:"1",pending:[],state:"saved",
-    base:{documents,missing:[], fields:[], fieldTypes:[],message:"",subject:"",notice:none,defaults:none} as unknown as api.Snapshot}});
+    base:{rights:["files","delete"],documents,missing:[], fields:[], fieldTypes:[],message:"",subject:"",notice:none,defaults:none} as unknown as api.Snapshot}});
   app.mount(root);
   try {
     expect(root.textContent).toContain("lease.html");
@@ -24,7 +24,7 @@ it("preparation shows failures and requires every file ready", () => {
 
 it("starts a preparation again that failed for good", async () => {
   const documents = [{id:"1", name:"lease.html", revision:"1", state:"failed" as const, pages:0, remedy:"retry" as const}];
-  const base = {id:"a", revision:"1", rights:["save"], documents, missing:[], fields:[], fieldTypes:[], message:"", subject:"", notice:none, defaults:none} as unknown as api.Snapshot;
+  const base = {id:"a", revision:"1", rights:["save","files","delete"], documents, missing:[], fields:[], fieldTypes:[], message:"", subject:"", notice:none, defaults:none} as unknown as api.Snapshot;
   const fetch = vi.fn().mockResolvedValue({ok:true, json:async () => ({...base, documents:[{...documents[0], state:"waiting", remedy:undefined}]})});
   vi.stubGlobal("fetch", fetch);
   api.accept({account:"42", scope:"one", csrf:"token", rights:["list"]} as api.Session);

@@ -6,7 +6,7 @@ import { changed, discard, enqueue, fields, flush, keep, local, reapply, track, 
 
 const snap = (revision: string, subject = "", more: object = {}) => ({
   id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
-  rights: ["save"], locks: [], turns: [], documents: [], dependencies: [], missing: [], fields: [], fieldTypes: [], people: [], held: [], files: [], completion: "none", notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
+  rights: ["save", "history", "files", "people", "messages", "notices", "send"], locks: [], turns: [], documents: [], dependencies: [], missing: [], fields: [], fieldTypes: [], people: [], held: [], files: [], completion: "none", notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
   defaults: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 }, workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] }, ...more,
 }) as Snapshot;
 const saved = (revision: string, subject: string, message = "") => ({
@@ -318,7 +318,7 @@ it.each(["locked","gone","leave"])("rechecks a reopened draft before showing or 
     expect(root.querySelector("textarea")).toBeNull();
     expect(writes()).toHaveLength(0);
     let reply!: (v:unknown)=>void;
-    fetch.mockResolvedValueOnce(ok(snap("1","New",{version:"2",rights:mode==="locked"?[]:["save"]})))
+    fetch.mockResolvedValueOnce(ok(snap("1","New",{version:"2",rights:mode==="locked"?[]:["save","messages"]})))
       .mockResolvedValueOnce(ok({version:"2",events:[]}))
       .mockReturnValueOnce(new Promise(resolve=>{reply=resolve;}));
     root.querySelector<HTMLButtonElement>("[role=alert] button")!.click();

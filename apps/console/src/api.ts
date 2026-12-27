@@ -3,6 +3,7 @@ import type { Box } from "../../page-layout/index.ts";
 export interface MembershipInfo { id: string; name: string; role: string }
 
 export interface Session {
+  step?: "Prepare" | "Tagger";
   scope: string;
   account?: string;
   name?: string;
@@ -99,6 +100,15 @@ function binding(identity: Session) {
   return headers;
 }
 
+export function sessionAllows(operation: string) {
+  return !current?.step || current.rights.includes(operation);
+}
+
+function envelopeHeaders() {
+  if (!current?.account) throw new Error("Missing account");
+  return binding(current);
+}
+
 function listHeaders() {
   if (!current?.account || !current.rights.includes("list")) throw new Error("Missing account");
   return binding(current);
@@ -164,17 +174,17 @@ function envelope({ id }: Id) {
 }
 
 export function snapshot(input: Id): Promise<Snapshot> {
-  return read("envelopes", listHeaders(), envelope(input));
+  return read("envelopes", envelopeHeaders(), envelope(input));
 }
 
 export function history(input: Id): Promise<History> {
-  return read("envelopes", listHeaders(), envelope(input) + "/history");
+  return read("envelopes", envelopeHeaders(), envelope(input) + "/history");
 }
 
 export async function download(input: FileKey): Promise<Blob> {
   const { signal } = requests;
   const response = await fetch("/console/api/envelopes" + envelope(input) + "/files/" + encodeURIComponent(input.file), {
-    ...options, headers: listHeaders(), signal,
+    ...options, headers: envelopeHeaders(), signal,
   });
   await check(response);
   const bytes = await response.blob();
@@ -215,7 +225,7 @@ async function part(id: Id, name: "pages" | "image", query: object, signal: Abor
   const text = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]));
   const both = AbortSignal.any([signal, requests.signal]);
   const response = await fetch("/console/api/envelopes" + envelope(id) + "/" + name + "?" + text, {
-    ...options, headers: listHeaders(), signal: both,
+    ...options, headers: envelopeHeaders(), signal: both,
   });
   await check(response);
   return response;
@@ -298,7 +308,7 @@ export async function save(input: SaveRequest): Promise<Saved> {
 
 export async function receipt(input: RequestKey): Promise<Receipt> {
   const response = await fetch("/console/api/receipts/" + encodeURIComponent(input.requestId), {
-    ...options, headers: listHeaders(), signal: requests.signal,
+    ...options, headers: envelopeHeaders(), signal: requests.signal,
   });
   await check(response);
   return response.json();

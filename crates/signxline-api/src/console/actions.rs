@@ -104,7 +104,11 @@ impl Confirm {
         writer: &Writer,
     ) -> Result<(), ApiError> {
         let now = state.oauth.clock.now();
-        let (_, grant) = policy::authenticate(tx, &self.headers, now).await?;
+        let (_, grant, entry) = policy::authenticate(tx, &self.headers, now).await?;
+        if entry != self.seal.entry {
+            return Err(ApiError::UserLacksPermissions);
+        }
+        entry.action(self.seal.action, None)?;
         let (user, account) = (self.key.actor, self.key.account);
         if (grant.user_id, grant.account_id, &grant.scope) != (user, Some(account), &self.key.scope)
             || !tx.hold_member(account, user).await.map_err(store_error)?
@@ -121,6 +125,9 @@ impl Confirm {
 
 #[async_trait::async_trait]
 impl Guard for Confirm {
+    fn seal(&self) -> &Seal {
+        &self.seal
+    }
     /// The login before the envelope, as every request of the console.
     async fn first(&self, tx: &mut dyn Tx, target: &Target<'_>) -> Result<(), WriteError> {
         self.allowed(tx, target.state, target.writer).await?;

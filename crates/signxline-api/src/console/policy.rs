@@ -1,7 +1,21 @@
+use super::settings::{Settings, Step, VisitKind};
 use super::{ApiError, Context, EnvelopeId, HeaderMap, Viewer, console, store_error};
 use signxline_core::Secret;
 use signxline_store::{Account, ConsoleGrant, Tx};
 use time::OffsetDateTime;
+
+/// What a request came in by. It limits the rights of the person.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub(super) enum Entry {
+    Normal,
+    Visit {
+        kind: VisitKind,
+        settings: Settings,
+        step: Step,
+        target: Option<EnvelopeId>,
+    },
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
@@ -90,14 +104,17 @@ pub(super) async fn authenticate(
     tx: &mut dyn Tx,
     headers: &HeaderMap,
     now: OffsetDateTime,
-) -> Result<(Secret, ConsoleGrant), ApiError> {
+) -> Result<(Secret, ConsoleGrant, Entry), ApiError> {
     use ApiError::UserAuthenticationFailed as Denied;
     let secret = console::credential(headers).ok_or(Denied)?;
     let grant = console::checked_grant(tx, &secret, now)
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;
-    Ok((secret, grant))
+    let entry = Entry::Normal;
+    #[cfg(debug_assertions)]
+    let entry = super::TEST_ENTRY.try_with(|e| *e).unwrap_or(entry);
+    Ok((secret, grant, entry))
 }
 
 pub(super) fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
@@ -161,6 +178,7 @@ pub(super) async fn authorize_console(
     {
         return Err(ApiError::UserLacksPermissions);
     }
+    ctx.entry.request(input.operation, input.envelope_id)?;
     let user = ctx.grant.user_id;
     // Discovery omits the account header's value after membership removal.
     if matches!(input.operation, Operation::Logout | Operation::Switch(_))

@@ -105,6 +105,7 @@ pub(super) async fn receipt(ctx: &mut Context<'_>) -> Result<Receipt, ApiError> 
         }
         _ => return Err(ApiError::ResourceNotFound),
     };
+    ctx.entry.target(envelope)?;
     let Some(id) = envelope else {
         return Ok(result);
     };

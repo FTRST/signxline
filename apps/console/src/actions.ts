@@ -60,7 +60,3 @@ export function differences(before: Person[], after: Correction[]): Correction[]
     return old && (row.name !== old.name || row.email !== old.email || row.order !== old.order);
   });
 }
-
-export function canRestore(snapshot: Snapshot): boolean {
-  return snapshot.rights.includes("restore");
-}

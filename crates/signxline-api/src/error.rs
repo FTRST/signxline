@@ -99,6 +99,7 @@ pub enum ApiError {
     EnvelopeCannotVoidInvalidState,
     /// `INVALID_REQUEST_PARAMETER`.
     InvalidRequestParameter,
+    InvalidSetting(String),
     /// `INVALID_RECIPIENT_ID`, with the ID the caller sent.
     InvalidRecipientId {
         recipient_id: String,
@@ -250,9 +251,9 @@ impl ApiError {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
-            ApiError::InvalidRequestParameter | ApiError::ValueOfOtherViewers { .. } => {
-                "INVALID_REQUEST_PARAMETER"
-            }
+            ApiError::InvalidSetting(_)
+            | ApiError::InvalidRequestParameter
+            | ApiError::ValueOfOtherViewers { .. } => "INVALID_REQUEST_PARAMETER",
             ApiError::InvalidRecipientId { .. } => "INVALID_RECIPIENT_ID",
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
@@ -340,6 +341,7 @@ impl ApiError {
             | ApiError::EnvelopeInvalidStatus
             | ApiError::EnvelopeCannotVoidInvalidState
             | ApiError::InvalidRequestParameter
+            | ApiError::InvalidSetting(_)
             | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
@@ -423,6 +425,7 @@ impl ApiError {
                 "A form field of document {document_id} fills a tab in a document with other \
                  viewers."
             ),
+            ApiError::InvalidSetting(path) => format!("Invalid setting: {path}"),
             ApiError::InvalidRequestParameter => {
                 "A request parameter is missing or not valid.".to_owned()
             }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, turns, type Edit, type Person, type PersonEdit } from "./api";
 import { enqueue, flush, ready, type Work } from "./queue";
@@ -125,7 +126,7 @@ async function remove() {
           <p v-if="person.locked">{{ words.locked }}</p>
           <template v-else>
             <button type="button" :disabled="locked || !!form" @click="open(person)">{{ words.edit(called(person)) }}</button>
-            <button type="button" :disabled="locked || !!form" @click="ask(person)">{{ words.remove(called(person)) }}</button>
+            <button v-if="allowed(work.base?.rights ?? [], 'delete') || !work.base?.held.some(row => row.parent === person.id)" type="button" :disabled="locked || !!form" @click="ask(person)">{{ words.remove(called(person)) }}</button>
           </template>
         </li>
       </ul>

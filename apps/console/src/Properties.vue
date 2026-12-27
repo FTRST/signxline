@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, ref, watch } from "vue";
 import type { FieldInfo, PageInfo, Person, PropertiesEdit } from "./api";
 import { label } from "./display";
@@ -91,7 +92,7 @@ function apply() {
       <legend>{{ words.title }}: {{ label(kinds, field.type) }}</legend>
       <p v-if="locked">{{ words.locked }}</p>
       <p v-if="Object.hasOwn(words.filled, field.type)">{{ words.filled[field.type] }}</p>
-      <label>{{ words.owner }}
+      <label v-if="allowed(work.base?.rights ?? [], 'owner')">{{ words.owner }}
         <select v-model="form.ownerId" name="owner" :disabled="locked">
           <option v-for="p in people" :key="p.id" :value="p.id">{{ visible(p.name) }}</option>
         </select>
@@ -145,8 +146,8 @@ function apply() {
         <p v-if="warning" role="alert">The settings for “{{ stored.label }}” changed. Apply again to replace them.</p>
         <button :disabled="!touched || !!wrong">{{ words.apply }}</button>
         <button type="button" :disabled="!touched" @click="form = copy(stored)">{{ words.reset }}</button>
-        <button type="button" :disabled="locked || !page" @click="emit('duplicate')">{{ words.duplicate }}</button>
-        <button type="button" :disabled="locked" @click="emit('remove')">{{ words.remove }}</button>
+        <button v-if="allowed(work.base?.rights ?? [], 'duplicate')" type="button" :disabled="locked || !page" @click="emit('duplicate')">{{ words.duplicate }}</button>
+        <button v-if="allowed(work.base?.rights ?? [], 'delete')" type="button" :disabled="locked" @click="emit('remove')">{{ words.remove }}</button>
         <p v-if="field.groupId">{{ words.whole }}</p>
       </div>
     </fieldset>

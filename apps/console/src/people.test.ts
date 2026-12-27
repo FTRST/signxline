@@ -11,7 +11,7 @@ const everybody = [person("3", "Sam", 2, { kind: "certifiedDelivery", eligible: 
   person("2", "Jo", 1, copy), person("4", "Ann", 3)];
 const field = (id: string, parent: string, source = "ordinary") => ({ id, parent, source, protected: source !== "ordinary" });
 const snap = (revision: string, more: object = {}) => ({ id: "a", version: revision, revision, subject: "", message: "", owner: "Pat",
-  status: "created", rights: ["save"], locks: [], turns: [], files: [], completion: "none", notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
+  status: "created", rights: ["save", "people", "delete", "owner"], locks: [], turns: [], files: [], completion: "none", notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
   defaults: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 }, workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] }, documents: [], dependencies: [], missing: [], fields: [], fieldTypes: [],
   people: everybody, held: [field("x", "1"), field("y", "1"), field("z", "4", "anchor")], ...more }) as unknown as Snapshot;
 

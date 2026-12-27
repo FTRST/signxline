@@ -8,7 +8,7 @@ const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false
 const person = (id: string, name: string, more = {}) => ({ id, kind: "signer", name, email: `${name}@example.test`, order: 1,
   embedded: false, eligible: true, incomplete: false, hasCode: false, locked: false, ...more });
 const base = {
-  id: "a", version: "1", revision: "1", rights: ["save"], subject: "Lease", message: "", status: "created",
+  id: "a", version: "1", revision: "1", rights: ["save", "send", "people", "messages", "files", "delete"], subject: "Lease", message: "", status: "created",
   locks: [], dependencies: [], held: [], missing: [{ id: "t", personId: "2", query: "Sign", kind: "signHere", required: true }],
   fieldTypes: [], notice: none, defaults: none,
   people: [person("1", "Mina", { embedded: true, hasCode: true }), person("2", "Jo")],

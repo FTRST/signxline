@@ -13,7 +13,7 @@ it.each(["dirty", "late", "hidden", "mismatch", "remote", "remote logout", "logo
   const wait = new Promise<void>(resolve => { release = resolve; });
   vi.useFakeTimers();
   const identity = (account: string) => ({
-    account, scope: "scope"+account, csrf: "csrf"+account, rights: ["list","switch"],
+    account, scope: "scope"+account, csrf: "csrf"+account, rights: ["list","switch","logout"],
     accounts: ["42","43"].map(id => ({ id, name: id })),
     expiresAt: new Date(Date.now()+60000).toISOString(),
   });

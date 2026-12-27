@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { act } from "./actions";
 import { LostSession, Refused, review, type Proposal, type Delivery, type MailInfo, type Problem, type Review, type Snapshot } from "./api";
@@ -82,6 +83,11 @@ const seen = ref<string[]>([]);
 const alarming = computed(() => ["failed", "busy", "unsaved", "changed", "unknown", "expired"].includes(phase.value));
 const heading = ref<HTMLElement>();
 const base = computed(() => props.work.base);
+const permitted = computed(() => {
+  const rights = base.value?.rights ?? [];
+  const action = props.proposal?.action ?? "send";
+  return allowed(rights, action) || (action === "move" && allowed(rights, "discard"));
+});
 const preparing = computed(() => !!base.value?.documents.some(d => d.state === "waiting" && !d.remedy));
 
 let active = true;
@@ -275,7 +281,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
         <p v-if="plan">{{ words.planned(localInstant(plan.at, zone)) }} <template v-if="pause">{{ words.both }}</template></p>
         <p v-else-if="pause">{{ words.paused }}</p>
         </template>
-        <button type="button" :disabled="!made.token || (proposal?.action === 'resend' && !made.mail.length) || phase !== 'done' || seen.length < warnings.length"
+        <button v-if="permitted" type="button" :disabled="!made.token || (proposal?.action === 'resend' && !made.mail.length) || phase !== 'done' || seen.length < warnings.length"
           :aria-describedby="seen.length < warnings.length ? 'unseen' : undefined" @click="confirm()">{{ proposal ? button : plan ? words.plan : words.confirm }}</button>
         <span v-if="seen.length < warnings.length" id="unseen"> {{ words.unseen }}</span>
       </template>

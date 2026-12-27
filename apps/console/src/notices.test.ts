@@ -9,7 +9,7 @@ import Workflow from "./Workflow.vue";
 const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 120, warn: 0 };
 const rules = { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] };
 const snap = (revision: string, more: object = {}) => ({ id: "a", version: revision, revision, subject: "", message: "", owner: "Pat",
-  status: "created", rights: ["save"], locks: [], turns: [], files: [], completion: "none", documents: [], dependencies: [], missing: [], fields: [], fieldTypes: [],
+  status: "created", rights: ["save", "notices"], locks: [], turns: [], files: [], completion: "none", documents: [], dependencies: [], missing: [], fields: [], fieldTypes: [],
   people: [], held: [], notice: none, defaults: none, workflow: rules, ...more }) as unknown as Snapshot;
 
 let fetch: ReturnType<typeof vi.fn>;

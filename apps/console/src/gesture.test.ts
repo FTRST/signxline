@@ -35,7 +35,7 @@ const field = { id: "f", type: "signHere", ownerId: "1", documentId: "1", page: 
 const anchor = { ...field, id: "g", source: "anchor", query: "Sign", box: { ...box, y: 400 } };
 const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
 const people = [["1", "Mina", true], ["2", "Jo", true], ["3", "Copy", false]].map(([id, name, eligible]) => ({ id, name, eligible }));
-const snap = (revision: string, all: object[]) => ({ id: "a", revision, version: revision, rights: ["save"], subject: "", message: "",
+const snap = (revision: string, all: object[]) => ({ id: "a", revision, version: revision, rights: ["save", "place"], subject: "", message: "",
   notice: none, defaults: none, people, missing: [], dependencies: [], held: [], locks: [], fields: all,
   documents: [{ id: "1", name: "Terms", revision: "d1", state: "ready", pages: 2 }],
   fieldTypes: [{ type: "signHere", width: 140, height: 40, scaled: true }, { type: "text", width: 120, height: 17, scaled: false }],

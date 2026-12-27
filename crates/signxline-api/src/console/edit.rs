@@ -14,7 +14,7 @@ struct Batch {
 }
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
-enum Edit {
+pub(super) enum Edit {
     SetSubject {
         value: String,
     },
@@ -114,6 +114,9 @@ pub(super) async fn apply_batch(
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if batch.edits.is_empty() {
         return Err(invalid());
+    }
+    for edit in &batch.edits {
+        ctx.entry.require(edit.right())?
     }
     let codes: Vec<Secret> = batch
         .edits
@@ -235,7 +238,14 @@ pub(super) async fn apply_batch(
     people::check_unlocked(fresh, &persons)?;
     crate::recipients::edit_people(fresh, persons, &mut change, target.now)?;
     people::reassign(&gathered, &leaving, &mut change)?;
-    fields::edit(&gathered, placed, &mut change)?;
+    let defaults = fields::edit(
+        &gathered,
+        placed,
+        &mut change,
+        !ctx.entry.allows("properties"),
+    )?;
+    ctx.entry
+        .check_changes(fresh, &gathered.tabs, &defaults, &change, None)?;
     crate::workflow::check_edit(fresh, &change)?;
     let removed = crate::write::save_draft(ctx.tx, &target, fresh, change).await?;
     let snapshot = read::snapshot(ctx, input).await?;
@@ -258,4 +268,21 @@ pub(super) async fn apply_batch(
         r#ref: row.into(),
         snapshot,
     })))
+}
+impl Edit {
+    pub(super) fn right(&self) -> &'static str {
+        match self {
+            Self::SetSubject { .. } | Self::SetMessage { .. } => "messages",
+            Self::Notices { .. } => "notices",
+            Self::AddFile { .. }
+            | Self::ReplaceFile { .. }
+            | Self::RemoveFile { .. }
+            | Self::OrderFiles { .. } => "files",
+            Self::Person(_) | Self::RemovePerson { .. } => "people",
+            Self::Place(_) => "place",
+            Self::Duplicate(_) => "duplicate",
+            Self::Delete { .. } => "delete",
+            Self::Properties(_) => "properties",
+        }
+    }
 }

@@ -266,6 +266,8 @@ pub(super) async fn begin(
     {
         return Err(ApiError::InvalidRequestParameter);
     }
+    ctx.entry
+        .action(proposal.action, Some(gathered.fresh.envelope.status))?;
     let in_bin = gathered.fresh.envelope.folder == Folder::RecycleBin;
     if proposal.destination()?.is_some() {
         if in_bin != (proposal.action == Action::Restore) {
@@ -290,6 +292,7 @@ pub(super) async fn begin(
         return Err(ApiError::EnvelopeInvalidStatus);
     }
     let seal = Seal {
+        entry: ctx.entry,
         key: hmac::Key::new(hmac::HMAC_SHA256, ctx.secret.expose().as_bytes()),
         action: proposal.action,
         about: serde_json::to_string(&(&ctx.grant.scope, id, revision, proposal))
@@ -458,14 +461,23 @@ impl Trial {
 }
 
 /// Makes the token. Only the caller's own session gives the key.
-pub(super) struct Seal {
-    pub action: Action,
+pub(crate) struct Seal {
+    pub(super) entry: policy::Entry,
+    pub(super) action: Action,
     key: hmac::Key,
     /// The scope, envelope, revision and proposal.
     about: String,
 }
 
 impl Seal {
+    pub(crate) fn check<T>(
+        &self,
+        fresh: &crate::write::Fresh,
+        change: &crate::write::Change<T>,
+    ) -> Result<(), ApiError> {
+        self.entry
+            .check_changes(fresh, &[], &[], change, Some(self.action))
+    }
     /// Instants stay out: most count from the moment of the action.
     fn token(
         &self,
@@ -503,6 +515,9 @@ struct Rehearsal {
 
 #[async_trait::async_trait]
 impl Guard for Rehearsal {
+    fn seal(&self) -> &Seal {
+        &self.seal
+    }
     async fn last(
         &self,
         tx: &mut dyn Tx,

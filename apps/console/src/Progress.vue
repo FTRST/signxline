@@ -1,8 +1,8 @@
 <script setup lang="ts">
+import { allowed } from "./rights";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
-import { LostSession, Refused, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
+import { LostSession, Refused, download, history, sessionAllows, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
 import { dates, zone, label, localInstant } from "./display";
-import { canRestore } from "./actions";
 import Move from "./Move.vue";
 import Correct from "./Correct.vue";
 import Draft from "./Draft.vue";
@@ -150,10 +150,10 @@ async function load(keep = false) {
       };
       const before = tracked.value;
       const revision = before?.revision;
-      const [data, events] = await Promise.all([snapshot(props).catch(guard), history(props).catch(guard)]);
+      const [data, events] = await Promise.all([snapshot(props).catch(guard), sessionAllows("history") ? history(props).catch(guard) : undefined]);
       // An action or a later load has something newer.
       if (!active || unavailable.value || mine !== loads) return;
-      if (before !== tracked.value || revision !== tracked.value?.revision || data.version !== events.version) continue;
+      if (before !== tracked.value || revision !== tracked.value?.revision || (events && data.version !== events.version)) continue;
       log.value = events;
       detail.value = data;
       track(data);
@@ -205,14 +205,14 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
 </script>
 
 <template>
-  <button @click="leave">{{ words.back }}</button>
+  <button v-if="sessionAllows('list')" @click="leave">{{ words.back }}</button>
   <button :disabled="!detail || busy" @click="refresh">{{ en.refresh }}</button>
   <p v-if="unavailable" role="alert">{{ words.gone }}</p>
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
   <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="heading?.focus()" @sent="sent">
-    <button v-if="detail?.rights.includes('move')" :disabled="changed(draft)" @click="start('move')">{{ en.move }}</button>
+    <button v-if="detail && (allowed(detail.rights, 'move') || allowed(detail.rights, 'discard'))" :disabled="changed(draft)" @click="start('move')">{{ en.move }}</button>
   </Draft>
   <template v-if="detail">
     <template v-if="mode && tracked">
@@ -222,11 +222,11 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
         @cancel="cancel" @sent="sent" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
     </template>
     <div v-else-if="!draft" class="actions">
-      <button v-if="detail.rights.includes('correct')" @click="start('correct')">{{ words.correct }}</button>
-      <button v-if="detail.rights.includes('resend')" @click="start('resend')">{{ words.resend }}</button>
-      <button v-if="detail.rights.includes('move')" @click="start('move')">{{ en.move }}</button>
-      <button v-if="canRestore(detail)" @click="start('restore')">{{ en.restore }}</button>
-      <button v-if="detail.rights.includes('void')" @click="start('void')">{{ words.void }}</button>
+      <button v-if="allowed(detail.rights, 'correct')" @click="start('correct')">{{ words.correct }}</button>
+      <button v-if="allowed(detail.rights, 'resend')" @click="start('resend')">{{ words.resend }}</button>
+      <button v-if="allowed(detail.rights, 'move')" @click="start('move')">{{ en.move }}</button>
+      <button v-if="allowed(detail.rights, 'restore')" @click="start('restore')">{{ en.restore }}</button>
+      <button v-if="allowed(detail.rights, 'void')" @click="start('void')">{{ words.void }}</button>
     </div>
     <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
     <dl>
@@ -245,6 +245,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
       <p v-for="(person,i) in people" :key="i"><bdi>{{ visible(person.name) }}</bdi> · {{ label(words.states, person.state) }}</p>
     </section>
     <Workflow :snapshot="detail" :editing="!!draft" />
+    <template v-if="allowed(detail.rights, 'download')">
     <h3>{{ words.files }}</h3>
     <ul>
       <li v-for="file in detail.files" :key="file.id">
@@ -253,6 +254,8 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
         </button>
       </li>
     </ul>
+    </template>
+    <template v-if="allowed(detail.rights, 'history')">
     <h3>{{ words.history }}</h3>
     <button v-if="log?.version !== detail.version" @click="load(true)">{{ words.renew }}</button>
     <ul v-else>
@@ -262,6 +265,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
         <bdi>{{ visible(event.actor) }}</bdi> · <bdi>{{ visible(event.kind) }}</bdi>
       </li>
     </ul>
+    </template>
   </template>
 </template>
 

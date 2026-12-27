@@ -354,6 +354,7 @@ fn listed(e: &ApiError) {
         | ApiError::EnvelopeInvalidStatus
         | ApiError::EnvelopeCannotVoidInvalidState
         | ApiError::InvalidRequestParameter
+        | ApiError::InvalidSetting(_)
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
@@ -426,6 +427,11 @@ async fn error_codes_listed() {
         (
             ApiError::EnvelopeCannotVoidInvalidState,
             "ENVELOPE_CANNOT_VOID_INVALID_STATE",
+            bad,
+        ),
+        (
+            ApiError::InvalidSetting("settings.startingScreen".into()),
+            "INVALID_REQUEST_PARAMETER",
             bad,
         ),
         (

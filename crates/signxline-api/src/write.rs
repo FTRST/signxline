@@ -183,6 +183,7 @@ pub enum WriteError {
 /// write back.
 #[async_trait::async_trait]
 pub(crate) trait Guard: Send + Sync {
+    fn seal(&self) -> &crate::console::Seal;
     /// Before anything is read or locked.
     async fn first(&self, _: &mut dyn Tx, _: &Target<'_>) -> Result<(), WriteError> {
         Ok(())
@@ -1993,6 +1994,9 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    if let Some(guard) = &target.writer.guard {
+        guard.seal().check(&fresh, &change)?;
+    }
     if fresh.failed() {
         use signxline_core::envelope::Action;
         let action = if fresh.envelope.folder != change.state.folder {

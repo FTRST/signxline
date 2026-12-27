@@ -512,9 +512,10 @@ pub(super) fn edit(
     gathered: &Gathered,
     edits: Vec<FieldEdit>,
     change: &mut Change<()>,
-) -> Result<(), ApiError> {
+    restricted: bool,
+) -> Result<Vec<TabRow>, ApiError> {
     if edits.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
     let fresh = &gathered.fresh;
     let pages = gathered.pages.iter();
@@ -534,16 +535,24 @@ pub(super) fn edit(
         deleted: BTreeMap::new(),
         clears: false,
     };
+    let mut defaults = Vec::new();
     for edit in edits {
         match edit {
-            FieldEdit::Place(edit) => all.place(edit)?,
+            FieldEdit::Place(edit) => {
+                let start = all.held.tabs.len();
+                all.place(edit)?;
+                // Only place_new builds fields from server defaults.
+                if restricted {
+                    defaults.extend_from_slice(&all.held.tabs[start..]);
+                }
+            }
             FieldEdit::Properties(edit) => all.properties(edit)?,
             FieldEdit::Copy(edit) => all.copy(edit)?,
             FieldEdit::Delete(id) => all.delete(&id)?,
         }
     }
     all.write(change);
-    Ok(())
+    Ok(defaults)
 }
 
 impl Fields<'_> {

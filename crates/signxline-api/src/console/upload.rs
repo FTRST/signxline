@@ -145,6 +145,7 @@ pub(super) async fn stage(
         },
     )
     .await?;
+    ctx.entry.target(id)?;
     let account = auth.account.ok_or(ApiError::UserLacksPermissions)?;
     let key = request(ctx)?;
     let expected = policy::single(ctx.headers, "if-match");

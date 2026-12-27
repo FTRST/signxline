@@ -237,13 +237,20 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     turns.sort_by_key(|t| t.order);
     let row = fresh.envelope;
     if editable && locks.is_empty() {
-        rights.push("save");
+        rights.extend_from_slice(permissions::EDIT);
     } else if row.status.is_open() && locks.is_empty() {
         if !fixed && people.iter().any(|p| !p.locked) {
             rights.push("correct");
         }
         rights.extend(["resend", "void"]);
     }
+    if row.status == EnvelopeStatus::Created
+        && rights.contains(&"move")
+        && !ctx.entry.allows("move")
+    {
+        rights.push("discard")
+    }
+    rights.retain(|r| ctx.entry.allows(r));
     Ok(Snapshot {
         version: row.version,
         revision,

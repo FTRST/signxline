@@ -8,7 +8,7 @@ import { enqueue, flush, keep, work } from "./queue";
 it.each(["session", "download", "snapshot", "history"])("progress clears revoked access on %s", async via => {
   const status = via === "session" ? 403 : 400;
   vi.useFakeTimers();
-  const snap = { version:"1",id:"a", subject:"Lease", owner:"Pat", status:"sent", message:"Hello", rights:[],
+  const snap = { version:"1",id:"a", subject:"Lease", owner:"Pat", status:"sent", message:"Hello", rights:["history","download"],
     turns:[1,1,2].map((order,i)=>({ order, name:"Person "+i, state:i===2?"waiting":"active" })),
     locks:[], people:[], documents:[], notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
   defaults: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 }, workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] },
@@ -84,7 +84,7 @@ it("progress shows a prepared file by itself, never over unsaved changes", async
   let state = "waiting";
   const fetch = vi.fn(async (url: string) => ({ ok: true, status: 200, json: async () => url.endsWith("/history")
     ? { version: "1", events: [] } : url.includes("/pages") ? { pages: [] }
-    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "created", rights: ["save"], turns: [],
+    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "created", rights: ["save", "files", "people", "messages", "notices", "place", "send", "history"], turns: [],
       locks: [], people: [], dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], completion: "none", notice: none, defaults: none,
       workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] },
       documents: [{ id: "1", name: "Lease.pdf", revision: state, state, pages: state === "ready" ? 1 : 0 }] } }));
@@ -144,7 +144,7 @@ it.each(["save", "review", "pages"])("handles a response during preparation from
   vi.useFakeTimers();
   const notice = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
   const initial = { completion: "none", id: "a", subject: "Lease", owner: "Pat", message: "", version: "1", revision: "1", status: "created",
-    rights: ["save"], turns: [], files: [], people: [], fields: [], missing: [], locks: [], held: [], dependencies: [], fieldTypes: [],
+    rights: ["save", "files", "people", "messages", "notices", "place", "send", "history"], turns: [], files: [], people: [], fields: [], missing: [], locks: [], held: [], dependencies: [], fieldTypes: [],
     workflow: { phase: "draft", pauses: [], visits: [], branches: [], waits: [], due: [] }, notice, defaults: notice,
     documents: [{ id: "1", name: "Lease.pdf", state: via === "save" ? "waiting" : "ready", revision: "1", pages: 1 }] };
   let current = initial;
