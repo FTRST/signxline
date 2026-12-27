@@ -5,13 +5,18 @@ import { mayLeave, visible } from "./switch";
 
 const props = defineProps<{ identity: Session; dirty?: boolean }>();
 const emit = defineEmits<{ logout: []; switch: [id: string] }>();
-const en = { logout: "Sign out", account: "Switch account", abandon: "Discard unsaved changes and switch accounts?" };
+const en = { logout: "Sign out", account: "Switch account", abandon: "Discard unsaved changes and switch accounts?", leave: "Discard unsaved changes and sign out?" };
 
 function choose(event: Event) {
   const select = event.target as HTMLSelectElement;
   const dirty = !!props.dirty;
   if (mayLeave(dirty, dirty && window.confirm(en.abandon))) emit("switch", select.value);
   else select.value = props.identity.account!;
+}
+
+function leave() {
+  const dirty = !!props.dirty;
+  if (mayLeave(dirty, dirty && window.confirm(en.leave))) emit("logout");
 }
 </script>
 
@@ -27,7 +32,7 @@ function choose(event: Event) {
         </option>
       </select>
     </label>
-    <button type="button" @click="$emit('logout')">{{ en.logout }}</button>
+    <button type="button" @click="leave">{{ en.logout }}</button>
   </header>
 </template>
 

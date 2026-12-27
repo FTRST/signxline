@@ -1,6 +1,8 @@
 import { createApp } from "vue";
 import { expect, it, vi } from "vitest";
 import App from "./App.vue";
+import type { Snapshot } from "./api";
+import { enqueue, track } from "./queue";
 
 it.each(["dirty", "late", "hidden", "mismatch", "remote", "remote logout", "logout"])("switching %s", async mode => {
   const hiding = mode === "hidden" || mode === "mismatch";
@@ -26,7 +28,7 @@ it.each(["dirty", "late", "hidden", "mismatch", "remote", "remote logout", "logo
   }}));
   vi.stubGlobal("fetch", fetch);
   const root = document.createElement("div");
-  const app = createApp(App, { dirty });
+  const app = createApp(App);
   vi.stubGlobal("confirm", vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true));
   try {
     app.mount(root);
@@ -37,6 +39,9 @@ it.each(["dirty", "late", "hidden", "mismatch", "remote", "remote logout", "logo
       select.dispatchEvent(new Event("change"));
     };
     if (dirty) {
+      track({ id: "9", subject: "", message: "", rights: ["save"] } as unknown as Snapshot);
+      enqueue("9", [{ op: "setSubject", value: "Typed" }]);
+      await vi.advanceTimersByTimeAsync(0);
       choose();
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(root.querySelector("select")!.value).toBe("42");

@@ -1,0 +1,255 @@
+import { createApp } from "vue";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import App from "./App.vue";
+import { accept, clearSession, type Session, type Snapshot } from "./api";
+import { changed, discard, enqueue, flush, keep, local, reapply, track, work } from "./queue";
+
+const snap = (revision: string, subject = "", more: object = {}) => ({
+  id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
+  rights: ["save"], locks: [], turns: [], files: [], completion: "none", ...more,
+}) as Snapshot;
+const saved = (revision: string, subject: string, message = "") => ({
+  ref: { kind: "envelope", id: "a", revision }, snapshot: snap(revision, subject, { message }),
+});
+const ok = (value: unknown) => ({ ok: true, status: 200, json: async () => value });
+const no = (status: number, errorCode?: string) => ({ ok: false, status, json: async () => ({ errorCode }) });
+const identity = () => ({ account: "42", name: "Pat", scope: "one", csrf: "secret", accounts: [],
+  rights: ["list", "logout"], expiresAt: new Date(Date.now() + 8 * 3600000).toISOString() }) as unknown as Session;
+const typed = (value: string) => enqueue("a", [{ op: "setSubject", value }]);
+
+let fetch: ReturnType<typeof vi.fn>;
+const writes = () => fetch.mock.calls.filter(([, o]) => o.method === "PATCH")
+  .map(([, o]) => ({ on: o.headers["If-Match"], key: o.headers["X-Request-ID"], body: o.body }));
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  fetch = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  accept(identity());
+  keep("one", 48 * 3600000);
+  track(snap("1"));
+});
+afterEach(() => {
+  keep();
+  clearSession();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it("coalesces typing and sends one save at a time", async () => {
+  let reply!: (value: unknown) => void;
+  fetch.mockReturnValueOnce(new Promise(resolve => { reply = resolve; }))
+    .mockResolvedValueOnce(ok(saved("3", "ABC")));
+  typed("A");
+  typed("AB");
+  expect(work("a")!.state).toBe("unsaved");
+  const first = flush("a");
+  typed("ABC");
+  const second = flush("a");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(writes()).toHaveLength(1);
+  expect(work("a")!.state).toBe("saving");
+  reply(ok(saved("2", "AB")));
+  await Promise.all([first, second]);
+  expect(writes().map(w => [w.on, JSON.parse(w.body).edits])).toEqual([
+    ['"1"', [{ op: "setSubject", value: "AB" }]],
+    ['"2"', [{ op: "setSubject", value: "ABC" }]],
+  ]);
+  expect(writes()[0].key).not.toBe(writes()[1].key);
+  expect(work("a")!.state).toBe("saved");
+  typed("D");
+  typed("ABC");
+  await flush("a");
+  expect(writes()).toHaveLength(2);
+});
+
+it("stops at a conflict until edits are chosen", async () => {
+  fetch.mockResolvedValueOnce(no(412, "REVISION_CHANGED")).mockResolvedValueOnce(ok(snap("5", "Theirs")));
+  typed("Mine");
+  enqueue("a", [{ op: "setMessage", value: "Hello" }]);
+  await flush("a");
+  expect(work("a")!.state).toBe("conflict");
+  typed("Mine again");
+  await flush("a");
+  const { fresh, pending } = work("a")!;
+  await reapply(fresh!, []);
+  await reapply(snap("4", "Old"), pending);
+  expect(writes()).toHaveLength(1);
+  fetch.mockResolvedValueOnce(ok(saved("6", "Theirs", "Hello")));
+  await reapply(fresh!, pending.filter(e => e.op === "setMessage"));
+  expect(writes()[1]).toMatchObject({ on: '"5"', body: '{"edits":[{"op":"setMessage","value":"Hello"}]}' });
+  expect(local(work("a")!, "setSubject")).toBe("Theirs");
+  expect(work("a")!.state).toBe("saved");
+});
+
+it.each(["deleted", "sent"])("never applies edits to a %s draft", async mode => {
+  const sent = snap("5", "", { status: "sent", rights: [] });
+  if (mode === "sent") fetch.mockResolvedValueOnce(no(400, "ENVELOPE_INVALID_STATUS")).mockResolvedValueOnce(ok(sent));
+  else fetch.mockResolvedValueOnce(no(400, "ENVELOPE_DOES_NOT_EXIST"));
+  typed("Mine");
+  await flush("a");
+  await reapply(mode === "sent" ? work("a")!.fresh! : snap("1"), work("a")!.pending);
+  await flush("a");
+  expect(writes()).toHaveLength(1);
+  expect(local(work("a")!, "setSubject")).toBe("Mine");
+  discard("a");
+  expect(work("a")).toBeUndefined();
+});
+
+it("finds a save whose answer was lost without sending it again", async () => {
+  fetch.mockRejectedValueOnce(new TypeError("offline"))
+    .mockResolvedValueOnce(ok(saved("2", "Mine").ref)).mockResolvedValueOnce(ok(snap("2", "Mine")));
+  typed("Mine");
+  await flush("a");
+  expect(writes()).toHaveLength(1);
+  expect(fetch.mock.calls[1][0]).toBe("/console/api/receipts/" + writes()[0].key);
+  expect(work("a")!.state).toBe("saved");
+});
+
+it("repeats only identical bytes, and only if the server has no receipt", async () => {
+  fetch.mockRejectedValue(new TypeError("offline"));
+  typed("Mine");
+  await flush("a");
+  expect(work("a")!.state).toBe("failed");
+  typed("Mine, longer");
+  await flush("a");
+  expect(writes()).toHaveLength(1);
+  fetch.mockResolvedValueOnce(no(404, "RESOURCE_NOT_FOUND")).mockResolvedValueOnce(ok(saved("2", "Mine")))
+    .mockResolvedValueOnce(ok(saved("3", "Mine, longer")));
+  await flush("a");
+  expect(writes()).toHaveLength(3);
+  expect(writes()[1]).toEqual(writes()[0]);
+  expect(writes()[2]).toMatchObject({ on: '"2"', body: '{"edits":[{"op":"setSubject","value":"Mine, longer"}]}' });
+});
+
+it("asks again once a lost save is older than its receipt", async () => {
+  fetch.mockRejectedValue(new TypeError("offline"));
+  typed("Mine");
+  await flush("a");
+  await vi.advanceTimersByTimeAsync(24 * 3600000);
+  fetch.mockResolvedValueOnce(ok(snap("2", "Theirs")));
+  await flush("a");
+  expect(writes()).toHaveLength(1);
+  expect(work("a")!.halted).toBe("expired");
+});
+
+it("keeps refused and invalid edits, and drops them with the session", async () => {
+  enqueue("a", [{ op: "setMessage", value: "x".repeat(10001) }]);
+  await flush("a");
+  expect(fetch).not.toHaveBeenCalled();
+  expect(work("a")!.state).toBe("unsaved");
+  enqueue("a", [{ op: "setMessage", value: "short" }]);
+  fetch.mockResolvedValueOnce(no(400, "INVALID_REQUEST_PARAMETER"));
+  await flush("a");
+  expect(work("a")!.state).toBe("failed");
+  expect(changed(work("a")!)).toBe(true);
+  fetch.mockResolvedValueOnce(no(401));
+  await expect(flush("a")).rejects.toThrow("401");
+  expect(work("a")).toBeUndefined();
+});
+
+it("edits in the page, survives a hidden tab and guards leaving", async () => {
+  keep();
+  let server = snap("1", "Lease");
+  let online = true;
+  fetch.mockImplementation(async (url: string, options: RequestInit) => {
+    if (options.method === "PATCH") {
+      if (!online) throw new TypeError("offline");
+      const { edits } = JSON.parse(options.body as string);
+      server = snap(String(+server.revision + 1), edits[0].value);
+      return ok({ ref: { kind: "envelope", id: "a", revision: server.revision }, snapshot: server });
+    }
+    if (url.endsWith("/session")) return ok(identity());
+    if (url.includes("/receipts/")) { if (online) return no(404); throw new TypeError("offline"); }
+    if (url.endsWith("/history")) return ok({ version: server.version, events: [] });
+    if (url.endsWith("/a")) return ok(server);
+    return ok({ total: 1, rows: [{ ...server, nextPeople: [], changedAt: "2027-01-15T08:00:00Z" }] });
+  });
+  const root = document.createElement("div");
+  const app = createApp(App);
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+  const click = async (text: string) => {
+    [...root.querySelectorAll("button")].find(b => b.textContent!.includes(text))!.click();
+    await settle();
+  };
+  const input = () => root.querySelector<HTMLInputElement>("[name=subject]")!;
+  const type = async (value: string) => {
+    input().value = value;
+    input().dispatchEvent(new Event("input"));
+    await settle();
+  };
+  const closing = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  try {
+    app.mount(root);
+    await settle();
+    await click("Lease");
+    expect(closing()).toBe(false);
+    await type("Rent");
+    expect(root.textContent).toContain("Unsaved changes");
+    expect(closing()).toBe(true);
+    input().dispatchEvent(new Event("blur"));
+    await settle();
+    expect(root.querySelector("h2")!.textContent).toBe("Rent");
+    expect(root.querySelector("form [role=status]")!.textContent).toBe("Saved");
+    expect(root.textContent).toContain("Show current history");
+    expect(closing()).toBe(false);
+
+    online = false;
+    await type("Offline");
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    expect(root.querySelector("[name=subject]")).toBeNull();
+    hidden.mockRestore();
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    expect(input().value).toBe("Offline");
+    expect(root.textContent).toContain("Not saved");
+    await click("Back");
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(input().value).toBe("Offline");
+    await click("Sign out");
+    expect(confirm).toHaveBeenCalledTimes(2);
+
+    online = true;
+    const before = writes().length;
+    await click("Back");
+    expect(writes()).toHaveLength(before + 1);
+    expect(server.subject).toBe("Offline");
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(root.querySelector("[name=subject]")).toBeNull();
+    expect(root.textContent).toContain("Offline");
+  } finally {
+    app.unmount();
+  }
+});
+
+it("shows both versions and applies only what is chosen", async () => {
+  fetch.mockResolvedValueOnce(no(412)).mockResolvedValueOnce(ok(snap("5", "Theirs")));
+  typed("Mine");
+  await flush("a");
+  const Draft = (await import("./Draft.vue")).default;
+  const root = document.createElement("div");
+  const app = createApp(Draft, { work: work("a")! });
+  document.body.append(root);
+  try {
+    app.mount(root);
+    expect(root.textContent).toContain("Theirs");
+    expect(root.textContent).toContain("Mine");
+    const apply = [...root.querySelectorAll("button")].find(b => b.textContent!.includes("Apply"))!;
+    expect(apply.disabled).toBe(true);
+    root.querySelector<HTMLInputElement>("[type=checkbox]")!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(apply.disabled).toBe(false);
+    fetch.mockResolvedValueOnce(ok(saved("6", "Mine")));
+    root.querySelector("form")!.dispatchEvent(new Event("submit", { cancelable: true }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes()[1]).toMatchObject({ on: '"5"' });
+  } finally {
+    app.unmount();
+    root.remove();
+  }
+});

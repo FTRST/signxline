@@ -53,6 +53,11 @@ function cancelReads() {
 }
 
 export class LostSession extends Error {}
+export class Refused extends Error {
+  constructor(readonly status: number, readonly code?: string) { super(String(status)); }
+  /** The server decided and changed nothing. After any other answer the outcome is unknown. */
+  get final() { return this.status >= 400 && this.status < 500 && ![408, 425, 429].includes(this.status); }
+}
 
 async function read<T>(name: "session" | "folders" | "envelopes", headers?: HeadersInit, query = ""): Promise<T> {
   const response = await fetch(`/console/api/${name}${query}`, {
@@ -63,15 +68,18 @@ async function read<T>(name: "session" | "folders" | "envelopes", headers?: Head
 }
 
 async function check(response: Response) {
-  if (!response.ok && response.status === 401) throw new LostSession("401");
-  if (!response.ok && response.status === 403) {
-    const details = await response.json();
-    if (details.errorCode === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
-  }
-  if (!response.ok) throw new Error(String(response.status));
+  if (response.ok) return;
+  if (response.status === 401) throw new LostSession("401");
+  let code: string | undefined;
+  try {
+    code = (await response.json()).errorCode;
+  } catch { /* An error without a body, such as a 500. */ }
+  if (response.status === 403 && code === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
+  throw new Refused(response.status, code);
 }
 
 export function accept(identity: Session) { current = identity; }
+export function connected() { return !!current?.account; }
 
 export async function session(): Promise<Session> {
   clearSession();

@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { accept, clearSession, logout, session, switchAccount, type Session } from "./api";
-import { visible } from "./switch";
+import { accept, clearSession, logout, LostSession, session, switchAccount, type Session } from "./api";
+import { dirty, flushAll, keep } from "./queue";
+import { leaveGuard, visible } from "./switch";
 import SessionBar from "./Session.vue";
 
 import List from "./List.vue";
 import { en } from "./strings";
 
-defineProps<{ dirty?: boolean }>();
 const identity = ref<Session>();
 const failed = ref(false);
+const unavailable = ref(false);
 
 const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("console") : undefined;
 let switching: Promise<Session> | undefined;
@@ -32,6 +33,7 @@ function clear() {
 }
 
 function lost() {
+  keep();
   clear();
   failed.value = true;
 }
@@ -42,9 +44,11 @@ function check() {
 
 async function load(accountId?: string) {
   clearView();
+  if (accountId) keep();
   if (signingOut.value || logoutFailed.value) return;
+  if (document.hidden) flushAll();
   if (document.hidden || signedOut.value) return clearSession();
-  failed.value = false;
+  failed.value = unavailable.value = false;
   const request = generation;
   try {
     if (accountId) {
@@ -65,11 +69,20 @@ async function load(accountId?: string) {
     if (!(remaining > 0) || (!expected && scope && user.scope !== scope)) return lost();
     switching = undefined;
     accept(user);
+    keep(user.scope, remaining);
     scope = user.scope;
     expiry = window.setTimeout(lost, remaining);
     identity.value = user;
-  } catch {
-    if (request === generation) { switching = undefined; lost(); }
+  } catch (error) {
+    if (request !== generation) return;
+    // Without an answer the session may still be good. Unsaved edits wait for the retry.
+    if (error instanceof LostSession || accountId || switching || !dirty()) {
+      switching = undefined;
+      lost();
+    } else {
+      clear();
+      unavailable.value = true;
+    }
   }
 }
 
@@ -79,6 +92,7 @@ async function signOut() {
   clearView();
   try {
     await logout();
+    keep();
     channel?.postMessage(null);
     clearSession();
     signedOut.value = true;
@@ -93,7 +107,9 @@ function restore(event: PageTransitionEvent) {
   if (event.persisted) void check();
 }
 
+const guard = leaveGuard(dirty);
 onMounted(() => {
+  window.addEventListener("beforeunload", guard);
   if (channel) channel.onmessage = () => {
     scope = undefined;
     void check();
@@ -104,6 +120,8 @@ onMounted(() => {
   void check();
 });
 onUnmounted(() => {
+  window.removeEventListener("beforeunload", guard);
+  keep();
   channel?.close();
   document.removeEventListener("visibilitychange", check);
   window.removeEventListener("pagehide", clear);
@@ -115,7 +133,7 @@ onUnmounted(() => {
 
 <template>
   <a href="#main">{{ en.skip }}</a>
-  <SessionBar v-if="identity" :identity="identity" :dirty="dirty" @switch="load" @logout="signOut">
+  <SessionBar v-if="identity" :identity="identity" :dirty="dirty()" @switch="load" @logout="signOut">
     <strong><bdi>{{ visible(identity.name ?? "") }}</bdi></strong>
     <bdi>{{ identity.account }}</bdi>
   </SessionBar>
@@ -123,6 +141,7 @@ onUnmounted(() => {
     <h1>{{ en.title }}</h1>
     <div role="status">
       <p v-if="logoutFailed">{{ en.logoutFailed }} <button @click="signOut">{{ en.retry }}</button></p>
+      <p v-else-if="unavailable">{{ en.unavailable }} <button @click="check">{{ en.retryLoad }}</button></p>
       <p v-else-if="failed || signedOut">{{ signedOut ? en.signedOut : en.failed }} <a href="/console/login">{{ en.login }}</a></p>
       <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
       <p v-else-if="!identity">{{ signingOut ? en.signingOut : en.loading }}</p>

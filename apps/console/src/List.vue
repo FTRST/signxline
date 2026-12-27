@@ -4,19 +4,20 @@ import Progress from "./Progress.vue";
 import { nextTick, onMounted, ref } from "vue";
 import { browse, folders, LostSession, type Listing, type ListQuery } from "./api";
 import { en } from "./strings";
+import { opened } from "./queue";
 import { visible } from "./switch";
 
 const emit = defineEmits<{ lost: [] }>();
-const selected = ref<string>();
-let opener: HTMLElement;
-function open(id: string, event: MouseEvent) {
-  opener = event.currentTarget as HTMLElement;
-  selected.value = id;
-}
-async function back() {
+// A draft that was open when the tab was hidden opens again.
+const selected = ref(opened());
+const rows = ref<HTMLElement>();
+async function back(saved: boolean) {
+  const id = selected.value;
   selected.value = undefined;
+  if (saved) await load(query.value.offset);
   await nextTick();
-  opener.focus();
+  const index = listing.value?.rows.findIndex(row => row.id === id) ?? -1;
+  (rows.value?.querySelectorAll<HTMLElement>("h2 button")[index] ?? document.getElementById("main"))?.focus();
 }
 const size = 50;
 const listing = ref<Listing>();
@@ -98,9 +99,9 @@ onMounted(() => load(0));
       <p v-else-if="!listing.rows.length">{{ en.empty }}</p>
       <p v-else>{{ en.count(query.offset / size + 1, listing.total) }}</p>
     </div>
-    <ul v-if="listing?.rows.length">
+    <ul v-if="listing?.rows.length" ref="rows">
       <li v-for="row in listing.rows" :key="row.id">
-        <h2><button @click="open(row.id, $event)"><bdi>{{ visible(row.subject) || en.untitled }}</bdi></button></h2>
+        <h2><button @click="selected = row.id"><bdi>{{ visible(row.subject) || en.untitled }}</bdi></button></h2>
         <dl>
           <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(row.owner) }}</bdi></dd>
           <dt>{{ en.status }}</dt><dd><bdi>{{ label(en.statuses, row.status) }}</bdi></dd>

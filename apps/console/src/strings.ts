@@ -1,10 +1,12 @@
 const numbers = new Intl.NumberFormat();
 
+export const labels = { setSubject: "Subject", setMessage: "Message" };
+
 export const en = {
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",
   empty: "No envelopes on this page.", noAccount: "No account selected.",
   signedOut: "Signed out.", failed: "Unable to load your envelopes.", login: "Sign in",
-  logoutFailed: "Sign-out failed.", retry: "Retry sign-out", signingOut: "Signing out…",
+  unavailable: "The server could not be reached.", logoutFailed: "Sign-out failed.", retry: "Retry sign-out", signingOut: "Signing out…",
   owner: "Owner", status: "Status", untitled: "Untitled envelope",
   nextPeople: "Waiting for", none: "Nobody", changed: "Last change",
   filters: "Filters", folder: "Folder", all: "All", apply: "Apply", clear: "Clear filters",

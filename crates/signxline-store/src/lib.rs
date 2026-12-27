@@ -573,6 +573,8 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         self.update_with_policy(account, viewer, envelope, expected, None)
             .await
     }
+    /// For a change whose time is `last_status_at`. Any other change names its
+    /// time through [`Tx::update_versioned`].
     async fn update_with_policy(
         &mut self,
         account: AccountId,
@@ -591,6 +593,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         )
         .await
     }
+    /// `edited` is the time of the change; the stored one never goes back.
     /// Only preparation passes None. It still advances the storage version.
     async fn update_versioned(
         &mut self,

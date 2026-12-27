@@ -2491,7 +2491,8 @@ impl Tx for PgTx {
                     email_blurb = $15, current_routing_order = $16, voided_reason = $17,
                     purge_state = $18, transform_pdf_fields = $19,
                     edit_revision = edit_revision + CASE WHEN $21::timestamptz IS NULL THEN 0 ELSE 1 END,
-                    edit_changed_at = COALESCE($21, edit_changed_at),
+                    edit_changed_at = CASE WHEN edit_changed_at > $21 THEN edit_changed_at
+                        ELSE COALESCE($21, edit_changed_at) END,
                     version = e.version + 1
                  WHERE {VISIBLE} AND e.version = $20"
             ),

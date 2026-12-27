@@ -334,7 +334,7 @@ pub async fn complete(
                 crate::write::set_phase(p, &input.fresh.steps, &change.state)?;
             }
             ensure!(
-                tx.update_with_policy(a, &v, &after, row.version, policy.as_ref())
+                tx.update_versioned(a, &v, &after, row.version, policy.as_ref(), Some(t.now))
                     .await?,
                 "lost envelope"
             );

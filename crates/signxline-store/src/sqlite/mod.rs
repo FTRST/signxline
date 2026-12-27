@@ -2520,7 +2520,8 @@ impl Tx for SqliteTx {
                 email_subject = ?, email_blurb = ?, current_routing_order = ?,
                 voided_reason = ?, purge_state = ?, transform_pdf_fields = ?,
                 edit_revision = edit_revision + ?,
-                edit_changed_at = COALESCE(?, edit_changed_at),
+                edit_changed_at = CASE WHEN edit_changed_at > ? THEN edit_changed_at
+                    ELSE COALESCE(?, edit_changed_at) END,
                 version = version + 1
              WHERE account_id = ? AND id = ? AND version = ?
                AND (? OR sender_user_id = ?)",
@@ -2541,6 +2542,7 @@ impl Tx for SqliteTx {
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
         .bind(i64::from(edited.is_some()))
+        .bind(opt_millis(edited))
         .bind(opt_millis(edited))
         .bind(account.to_string())
         .bind(e.id.to_string())

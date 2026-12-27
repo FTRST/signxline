@@ -1488,6 +1488,15 @@ async fn edit_counter() {
         tx.edit_revision(e.a.id, id, &viewer).await.unwrap(),
         Some(3)
     );
+    // That update names the older time of the status. The edit's time stays.
+    let newest = signxline_store::EnvelopeFilter {
+        newest_first: true,
+        count: 10,
+        ..Default::default()
+    };
+    let (rows, _) = tx.list_envelopes(e.a.id, &viewer, &newest).await.unwrap();
+    assert!(fresh.last_status_at < e.clock.now());
+    assert_eq!(rows[0].last_status_at, e.clock.now());
     tx.rollback().await.unwrap();
     assert_eq!(snapshot().await["revision"], "2");
     put(
@@ -1503,8 +1512,39 @@ async fn edit_counter() {
             .unwrap()
             .contains(&json!("save"))
     );
-    e.set_row(id, |r| r.current_routing_order = Some(2)).await;
-    assert_eq!(snapshot().await["revision"], "4");
+    // Taking out the only signer of the first turn moves a sent envelope on.
+    let routed = e
+        .create_envelope(
+            &token,
+            &json!({
+                "status":"sent","emailSubject":"Routed",
+                "documents":[inline_doc(1,&common::pdf::letter_hello())],
+                "recipients":{"signers":[person(1,1),person(2,2)]}
+            }),
+        )
+        .await;
+    let place = async || {
+        let mut tx = e.store.begin().await.unwrap();
+        let n = tx.edit_revision(e.a.id, routed, &viewer).await.unwrap();
+        tx.rollback().await.unwrap();
+        (
+            e.read_envelope(routed).await.current_routing_order,
+            n.unwrap(),
+        )
+    };
+    let (order, revision) = place().await;
+    assert_eq!(order, Some(1));
+    let (status, _, result) = e
+        .call(
+            "Recipients_DeleteRecipient",
+            axum::http::Method::DELETE,
+            &account_path(e.a.id, &format!("/envelopes/{routed}/recipients/1")),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(place().await, (Some(2), revision + 1));
     let mut signer = person(1, 1);
     signer["tabs"] = json!({"signHereTabs":[{"anchorString":"/absent/"}]});
     let failed = e
@@ -1650,6 +1690,34 @@ async fn lost_save() {
         send_batch("absent", None, json!([first])).await.status(),
         428
     );
+    for (name, forged) in [
+        ("origin", None),
+        ("origin", Some("http://other.example")),
+        ("x-console-csrf", None),
+        ("x-console-csrf", Some("stale")),
+    ] {
+        let mut request = Request::patch(format!("/console/api/envelopes/{id}"));
+        for (key, value) in [
+            ("host", OAUTH_HOST),
+            ("origin", "http://auth.example"),
+            ("cookie", &c),
+            ("x-console-scope", s["scope"].as_str().unwrap()),
+            ("x-console-account", s["account"].as_str().unwrap()),
+            ("x-console-csrf", s["csrf"].as_str().unwrap()),
+            ("content-type", "application/json"),
+            ("x-request-id", "forged"),
+            ("if-match", "\"1\""),
+        ] {
+            if let Some(value) = if key == name { forged } else { Some(value) } {
+                request = request.header(key, value);
+            }
+        }
+        let request = request
+            .body(Body::from(json!({"edits":[first]}).to_string()))
+            .unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), 403, "{name} {forged:?}");
+    }
     let invalid = json!([first,{"op":"setMessage","value":"bad","unknown":true}]);
     assert_eq!(
         send_batch("invalid", Some("1"), invalid).await.status(),
