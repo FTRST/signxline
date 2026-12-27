@@ -6,6 +6,7 @@ mod read;
 mod receipt;
 mod revision;
 mod session;
+mod upload;
 use policy::{Operation, Resource};
 
 use crate::{ApiError, ApiState, envelopes::store_error};
@@ -42,13 +43,25 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         )
         .route(
             "/console/api/envelopes",
-            get(|s, h, u| run(s, h, u, Operation::List)),
+            get(|s, h, u| run(s, h, u, Operation::List)).post(
+                |s, h, u, bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Create, bytes, None)
+                },
+            ),
+        )
+        .route(
+            "/console/api/uploads",
+            post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(
+                usize::try_from(state.config.document_max_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(16384),
+            )),
         )
         .route(
             "/console/api/envelopes/{id}",
             get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))).patch(
                 |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Save(key), bytes)
+                    dispatch(s, h, u, Operation::Save(key), bytes, None)
                 },
             ),
         )
@@ -119,7 +132,7 @@ async fn run(
     uri: Uri,
     op: Operation,
 ) -> Result<Response, ApiError> {
-    dispatch(state, headers, uri, op, Default::default()).await
+    dispatch(state, headers, uri, op, Default::default(), None).await
 }
 async fn dispatch(
     State(state): State<Arc<ApiState>>,
@@ -127,6 +140,7 @@ async fn dispatch(
     uri: Uri,
     op: Operation,
     bytes: axum::body::Bytes,
+    file: Option<crate::intake::Received>,
 ) -> Result<Response, ApiError> {
     if op != Operation::List && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
@@ -137,6 +151,7 @@ async fn dispatch(
     let mut refreshed = false;
     let mut retry_list = op == Operation::List;
     loop {
+        let mut staged = None;
         let mut record = op.records_success();
         let mut pending = None;
         let mut reserve = None;
@@ -177,6 +192,34 @@ async fn dispatch(
                 access: &mut event,
             };
             let response = match op {
+                Operation::Upload(None) if file.is_none() => {
+                    policy::authorize_console(
+                        &mut ctx,
+                        Resource {
+                            operation: op,
+                            envelope_id: None,
+                        },
+                    )
+                    .await?;
+                    record = false;
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                Operation::Upload(id) => {
+                    let (answer, replayed) = upload::stage(
+                        &mut ctx,
+                        id,
+                        file.as_ref().ok_or(ApiError::Internal)?,
+                        &mut staged,
+                    )
+                    .await?;
+                    record = !replayed;
+                    Json(answer).into_response()
+                }
+                Operation::Create => {
+                    let answer = upload::create_draft(&mut ctx, &bytes).await?;
+                    record = !answer.replayed;
+                    Json(answer).into_response()
+                }
                 Operation::Save(key) => {
                     let saved = edit::apply_batch(&mut ctx, key, &bytes).await?;
                     record = !saved.replayed;
@@ -249,6 +292,11 @@ async fn dispatch(
             Ok(Some(response))
         }
         .await;
+        if result.is_err()
+            && let Some(meta) = staged.take()
+        {
+            crate::intake::discard(&state.blobs, &[meta]).await;
+        }
         let result = match result {
             Ok(None) => {
                 if let Some(account) = reserve {
@@ -276,7 +324,23 @@ async fn dispatch(
         };
         match result {
             Ok(_) if record => {
-                tx.commit().await.map_err(store_error)?;
+                if let Err(error) = tx.commit().await {
+                    // A lost commit reply can also mean success. Wait for the
+                    // login lock and check the blob before removing the object.
+                    if let Some(meta) = staged
+                        && let Ok(mut check) = state.store.begin().await
+                        && policy::authenticate(&mut *check, &headers, state.oauth.clock.now())
+                            .await
+                            .is_ok()
+                        && matches!(
+                            check.get_blob_meta(meta.account_id, meta.id).await,
+                            Ok(None)
+                        )
+                    {
+                        crate::intake::discard(&state.blobs, &[meta]).await;
+                    }
+                    return Err(store_error(error));
+                }
             }
             Err(
                 ApiError::EnvelopeDoesNotExist

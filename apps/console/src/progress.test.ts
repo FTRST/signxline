@@ -2,7 +2,8 @@ import { createApp } from "vue";
 import { expect, it, vi } from "vitest";
 import App from "./App.vue";
 
-it("progress groups turns, refreshes evidence and clears revoked access", async () => {
+it.each(["session", "download", "snapshot", "history"])("progress clears revoked access on %s", async via => {
+  const status = via === "session" ? 403 : 400;
   vi.useFakeTimers();
   const snap = { version:"1",id:"a", subject:"Lease", owner:"Pat", status:"sent", message:"Hello", rights:[],
     turns:[1,1,2].map((order,i)=>({ order, name:"Person "+i, state:i===2?"waiting":"active" })),
@@ -22,7 +23,9 @@ it("progress groups turns, refreshes evidence and clears revoked access", async 
   fetch.mockResolvedValueOnce({ok:false,status:500}).mockResolvedValueOnce({ok:true,blob:()=>bytes});
   for (const value of [{...snap, completion:"completed", files:[{id:"certificate",name:"certificate.pdf",kind:"certificate",signed:true}]},history,
   ]) fetch.mockResolvedValueOnce({ok:true,json:()=>value});
-  fetch.mockResolvedValue({ok:false,status:403,json:()=>({errorCode:"USER_LACKS_PERMISSIONS"})});
+  const denial = {ok:false,status,json:()=>({errorCode:status===400?"ENVELOPE_DOES_NOT_EXIST":"USER_LACKS_PERMISSIONS"})};
+  if (via === "history") fetch.mockResolvedValueOnce({ok:false,status:500});
+  fetch.mockResolvedValue(denial);
   vi.stubGlobal("fetch",fetch);
   const root=document.createElement("div");
   const app=createApp(App);
@@ -50,9 +53,19 @@ it("progress groups turns, refreshes evidence and clears revoked access", async 
     expect(root.textContent?.match(/Order /g)).toHaveLength(2);
     await click("Refresh");
     expect(root.textContent).not.toContain("Working copy");
-    await click("certificate.pdf");
-    expect(fetch.mock.calls.at(-1)![0]).toBe("/console/api/envelopes/a/files/certificate");
+    if (via === "history" || via === "snapshot") await click("Refresh");
+    else {
+      await click("certificate.pdf");
+      expect(fetch.mock.calls.at(-1)![0]).toBe("/console/api/envelopes/a/files/certificate");
+    }
     expect(root.textContent).not.toContain("Lease");
+    if (status === 400) {
+      expect(root.textContent).toContain("no longer available");
+      expect(root.textContent).not.toMatch(/Hello|Person|Pat|create|Retry/);
+      fetch.mockResolvedValueOnce({ok:true,json:()=>({total:0,rows:[]})});
+      await click("Back to envelopes");
+      expect(root.textContent).not.toContain("no longer available");
+    }
   } finally {
     app.unmount(); vi.restoreAllMocks();
     vi.unstubAllGlobals();

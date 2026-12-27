@@ -57,6 +57,7 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     let selected = accounts.iter().find(|a| Some(a.id) == ctx.grant.account_id);
     if selected.is_some() {
         rights.push(Operation::List.name());
+        rights.push(Operation::Create.name());
     }
     if accounts.len() > usize::from(selected.is_some()) {
         rights.push("switch");

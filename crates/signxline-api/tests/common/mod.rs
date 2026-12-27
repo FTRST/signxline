@@ -1677,6 +1677,9 @@ fault_tx! {
     rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32])->Result<bool,StoreError>;
     take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<Option<OffsetDateTime>,StoreError>;
     console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
+    insert_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],file:&signxline_store::ConsoleUpload)->Result<(),StoreError>;
+    console_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],now:OffsetDateTime,consume:bool)->Result<Option<signxline_store::ConsoleUpload>,StoreError>;
+    expire_upload(account:AccountId,blob:BlobId,now:OffsetDateTime)->Result<Option<BlobMeta>,StoreError>;
     console_receipt(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<Option<signxline_store::ConsoleReceipt>,StoreError>;
     save_receipt(key:&signxline_store::ReceiptKey,row:&signxline_store::ConsoleReceipt,expires:OffsetDateTime)->Result<(),StoreError>;
     append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;

@@ -200,3 +200,35 @@ export async function receipt(input: RequestKey): Promise<Receipt> {
   await check(response);
   return response.json();
 }
+
+export interface Stage { handle: string; name: string; expiresAt: string }
+export interface UploadRequest extends RequestKey { file: File; envelopeId?: string; revision?: string }
+export interface CreateRequest extends RequestKey { handle: string }
+
+async function postDraft<T>(path: "uploads" | "envelopes", requestId: string, body: FormData | string, revision?: string): Promise<T> {
+  if (!current?.account) throw new Error("Missing account");
+  const { signal } = requests;
+  const headers = new Headers(binding(current));
+  headers.set("X-Console-CSRF", current.csrf);
+  headers.set("X-Request-ID", requestId);
+  if (typeof body === "string") headers.set("Content-Type", "application/json");
+  if (revision !== undefined) headers.set("If-Match", '"' + revision + '"');
+  const response = await fetch("/console/api/" + path, {
+    ...options, referrerPolicy: "same-origin", method: "POST", headers, body, signal,
+  });
+  await check(response);
+  const result = await response.json();
+  signal.throwIfAborted();
+  return result;
+}
+
+export function upload({ file, envelopeId, revision, requestId }: UploadRequest): Promise<Stage> {
+  const data = new FormData();
+  data.append("file", file);
+  if (envelopeId) data.append("envelopeId", envelopeId);
+  return postDraft("uploads", requestId, data, revision);
+}
+
+export function createDraft({ handle, requestId }: CreateRequest): Promise<Saved> {
+  return postDraft("envelopes", requestId, JSON.stringify({ handle }));
+}

@@ -146,7 +146,7 @@ onUnmounted(() => {
       <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
       <p v-else-if="!identity">{{ signingOut ? en.signingOut : en.loading }}</p>
     </div>
-    <List v-if="identity?.account" :key="identity.scope" @lost="lost" />
+    <List v-if="identity?.account" :can-create="identity.rights.includes('create')" :key="identity.scope" @lost="lost" />
   </main>
 </template>
 

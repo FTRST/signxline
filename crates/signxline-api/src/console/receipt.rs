@@ -88,7 +88,22 @@ pub(super) async fn receipt(ctx: &mut Context<'_>) -> Result<Receipt, ApiError> 
         .await
         .map_err(store_error)?
         .ok_or(ApiError::ResourceNotFound)?;
-    let id = row.id.parse().map_err(|_| ApiError::Internal)?;
+    let (result, envelope) = match row.kind.as_str() {
+        "upload" => {
+            let (stage, bound) = upload::recover(ctx, &key, &row).await?;
+            let mut result = Receipt::from(row);
+            result.id = stage.handle;
+            (result, bound)
+        }
+        "envelope" => {
+            let id = row.id.parse().map_err(|_| ApiError::Internal)?;
+            (row.into(), Some(id))
+        }
+        _ => return Err(ApiError::ResourceNotFound),
+    };
+    let Some(id) = envelope else {
+        return Ok(result);
+    };
     ctx.access.envelope = Some(id);
     if !ctx
         .tx
@@ -98,5 +113,5 @@ pub(super) async fn receipt(ctx: &mut Context<'_>) -> Result<Receipt, ApiError> 
     {
         return Err(ApiError::EnvelopeDoesNotExist);
     }
-    Ok(row.into())
+    Ok(result)
 }

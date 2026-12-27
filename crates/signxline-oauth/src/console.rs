@@ -220,3 +220,8 @@ async fn grant(
     tx.commit().await?;
     Ok(true)
 }
+
+/// Regenerate a staged file reference without storing a bearer handle.
+pub fn upload_handle(state: &OAuthState, scope: &str, request: &str) -> Secret {
+    csrf::token(&state.keyring, &format!("upload:{scope}:{request}"))
+}

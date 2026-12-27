@@ -603,6 +603,34 @@ pub(crate) async fn schedule_completion(
     Ok(())
 }
 
+pub const UPLOAD_EXPIRY: &str = "console.upload.expire";
+
+pub async fn expire_upload(
+    store: &dyn Store,
+    blobs: &Blobs,
+    payload: &Value,
+    now: OffsetDateTime,
+) -> Result<(), JobFailure> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Expiry {
+        account_id: AccountId,
+        blob_id: signxline_core::BlobId,
+    }
+    let expiry: Expiry = serde_json::from_value(payload.clone())
+        .map_err(|_| JobFailure::Permanent("Invalid upload expiry".into()))?;
+    let mut tx = store.begin().await.map_err(store_failure)?;
+    let meta = tx
+        .expire_upload(expiry.account_id, expiry.blob_id, now)
+        .await
+        .map_err(store_failure)?;
+    tx.commit().await.map_err(store_failure)?;
+    if let Some(meta) = meta {
+        crate::intake::discard(blobs, &[meta]).await;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

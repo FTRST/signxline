@@ -19,8 +19,8 @@ enum Edit {
 pub(super) struct Saved {
     #[serde(skip)]
     pub replayed: bool,
-    r#ref: receipt::Receipt,
-    snapshot: read::Snapshot,
+    pub(super) r#ref: receipt::Receipt,
+    pub(super) snapshot: read::Snapshot,
 }
 
 pub(super) async fn apply_batch(
@@ -61,7 +61,10 @@ pub(super) async fn apply_batch(
     let (mut subject, mut message) = (None, None);
     for edit in batch.edits {
         match edit {
-            Edit::SetSubject { value } => subject = Some(value),
+            Edit::SetSubject { value } => {
+                crate::envelopes::check_text(Some(&value), None)?;
+                subject = Some(value)
+            }
             Edit::SetMessage { value } => {
                 crate::envelopes::check_blurb(Some(&value))?;
                 message = Some(value)

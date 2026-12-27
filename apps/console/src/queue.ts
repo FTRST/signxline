@@ -6,7 +6,7 @@ import { LostSession, Refused, connected, receipt, save, snapshot,
 // hidden tab, and are dropped with the session that made them.
 export interface Work {
   id: string;
-  base: Snapshot;
+  base?: Snapshot;
   revision: string;
   pending: Edit[];
   // A save whose answer isn't known yet. Only these exact bytes are repeated.
@@ -50,7 +50,8 @@ export function changed(work: Work) {
 }
 export function dirty() { return [...works.values()].some(changed); }
 
-export function stored(from: Snapshot, op: Edit["op"]) {
+export function stored(from: Snapshot | undefined, op: Edit["op"]) {
+  if (!from) return "";
   return op === "setSubject" ? from.subject : from.message;
 }
 
@@ -91,7 +92,7 @@ export function flushAll() {
   for (const id of works.keys()) flush(id).catch(() => {});
 }
 
-function alive(work: Work) { return works.get(work.id) === work; }
+function alive(work: Work) { return works.get(work.id) === work && work.halted !== "gone"; }
 
 async function drain(work: Work): Promise<Saved | undefined> {
   let saved: Saved | undefined;
@@ -171,10 +172,10 @@ function release(work: Work) {
 }
 
 async function halt(work: Work, why: NonNullable<Work["halted"]>) {
+  if (why === "gone") return gone(work.id);
   release(work);
   work.halted = why;
   work.state = "conflict";
-  if (why === "gone") return;
   try {
     const fresh = await snapshot(work);
     if (!alive(work)) return;
@@ -182,7 +183,7 @@ async function halt(work: Work, why: NonNullable<Work["halted"]>) {
     if (work.pending.every(e => e.value === stored(fresh, e.op))) works.set(work.id, start(fresh));
   } catch (error) {
     if (error instanceof LostSession) throw error;
-    if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") work.halted = "gone";
+    if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") gone(work.id);
   }
 }
 
@@ -200,4 +201,15 @@ export function discard(id: string) {
   if (!work) return;
   works.delete(id);
   if (work.fresh) track(work.fresh);
+}
+
+export function gone(id: string) {
+  const item = work(id);
+  if (!item) return;
+  release(item);
+  item.base = item.fresh = undefined;
+  item.revision = "";
+  if (!item.pending.length) return abandon(id);
+  item.state = "conflict";
+  item.halted = "gone";
 }

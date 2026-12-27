@@ -18,6 +18,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
+    stage_once,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -1202,27 +1203,15 @@ async fn evidence() {
     assert_eq!(h["version"], e.read_envelope(id).await.version.to_string());
     assert_eq!(snapshot().await["version"], h["version"]);
     assert!(body(get("/history").await).await.contains("create"));
-    let update = async |sql: &'static str| {
-        if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
-            let pool = sqlx::PgPool::connect(&url).await.unwrap();
-            sqlx::query(sql).execute(&pool).await.unwrap();
-            pool.close().await;
-        } else {
-            let pool = sqlx::SqlitePool::connect(&format!(
-                "sqlite://{}",
-                e.blob_dir.parent().unwrap().join("db.sqlite").display()
-            ))
-            .await
-            .unwrap();
-            sqlx::query(sql).execute(&pool).await.unwrap();
-            pool.close().await;
-        }
-    };
-    update("UPDATE document SET file_extension='html' WHERE document_id=1").await;
+    let update = async |sql: &'static str| execute(&e, sql).await;
+    update("UPDATE document SET file_extension='xls' WHERE document_id=1").await;
+    assert!(!get("/files/1").await.status().is_success());
+    update("UPDATE document SET file_extension='doc', name='invoice.html' WHERE document_id=1")
+        .await;
     assert_eq!(snapshot().await["files"].as_array().unwrap().len(), 1);
     assert!(!get("/files/1").await.status().is_success());
     update("UPDATE document SET working_blob_id=(SELECT blob_id FROM document WHERE document_id=2) WHERE document_id=1").await;
-    assert_eq!(snapshot().await["files"][0]["id"], "1");
+    assert_eq!(snapshot().await["files"][0]["name"], "invoice.html.pdf");
     assert_eq!(
         to_bytes(get("/files/1").await.into_body(), 1024)
             .await
@@ -1685,6 +1674,64 @@ async fn lost_save() {
         )
         .await
     };
+    let admin = e.token_a(&e.admin_a).await;
+    use signxline_core::connect::ConnectEvent;
+    let config = json!({
+        "configurationType":"custom","name":"Orders","urlToPublishTo":"https://hooks.example.test/in",
+        "allUsers":"true","eventData":{"version":"restv2.1"},"allowEnvelopePublish":true,
+        "events":ConnectEvent::ALL.map(ConnectEvent::as_str)
+    });
+    let (status, _, response) = e
+        .call(
+            "Connect_PostConnectConfiguration",
+            axum::http::Method::POST,
+            &common::account_path(e.a.id, "/connect"),
+            Some(&admin),
+            Some(&config),
+        )
+        .await;
+    assert!(status.is_success(), "{response}");
+    assert_eq!(response["allowEnvelopePublish"], "true");
+    assert!(!response["events"].as_array().unwrap().is_empty());
+    let before = e.audit_records(id).await.len();
+    for op in ["setSubject", "setMessage"] {
+        assert_eq!(
+            send_batch(op, Some("1"), json!([{"op":op,"value":"bad\0"}]))
+                .await
+                .status(),
+            400
+        );
+    }
+    for field in ["emailSubject", "emailBlurb"] {
+        let (status, _) = e
+            .on_envelope(
+                ("Envelopes_PutEnvelope", axum::http::Method::PUT),
+                id,
+                "",
+                &token,
+                Some(&json!({(field):"bad\0"})),
+            )
+            .await;
+        assert_eq!(status, 400);
+    }
+    assert_eq!(
+        query_counts(
+            &e,
+            "SELECT count(*),min(edit_revision),max(edit_revision) FROM envelope"
+        )
+        .await,
+        (1, 1, 1)
+    );
+    assert_eq!(e.audit_records(id).await.len(), before);
+    assert_eq!(
+        query_counts(
+            &e,
+            "SELECT count(*),count(actor_id),count(account_id) FROM console_receipt"
+        )
+        .await,
+        (0, 0, 0)
+    );
+    execute(&e,"UPDATE envelope SET preparation_error_code='INVALID_REQUEST_PARAMETER', preparation_error_document_id=1").await;
     let first = json!({"op":"setSubject","value":"Partial"});
     assert_eq!(
         send_batch("absent", None, json!([first])).await.status(),
@@ -1742,6 +1789,7 @@ async fn lost_save() {
     e.faults.set_commit(common::CommitMode::Unclear);
     assert_eq!(patch("saved", "1", "After").await.status(), 500);
     e.faults.set_commit(common::CommitMode::Pass);
+    assert_eq!(query_counts(&e,"SELECT count(preparation_error_code),(SELECT count(*) FROM connect_delivery),(SELECT count(*) FROM connect_config) FROM envelope").await,(0,0,1));
     let version = e.read_envelope(id).await.version;
     signxline_api::jobs::prepare_job(
         &e.api,
@@ -1786,6 +1834,7 @@ async fn lost_save() {
         .status(),
         404
     );
+    execute(&e,"UPDATE envelope SET preparation_blocked=TRUE, preparation_error_code='INVALID_REQUEST_PARAMETER', preparation_error_document_id=1").await;
     let (a, b) = tokio::join!(patch("race", "2", "Race"), patch("race", "2", "Race"));
     assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
     let (a, b) = tokio::join!(patch("one", "3", "One"), patch("two", "3", "Two"));
@@ -1796,6 +1845,15 @@ async fn lost_save() {
         serde_json::from_str(&body(patch("saved", "1", "After").await).await).unwrap();
     assert_eq!(replay["ref"], saved["ref"]);
     assert_eq!(replay["snapshot"]["revision"], "4");
+    assert_eq!(query_counts(&e,"SELECT count(preparation_error_code),count(*),count(preparation_error_document_id) FROM envelope WHERE preparation_blocked").await,(1,1,1));
+    // Prove the subscription receives real transitions from this sender.
+    e.create_envelope(&token,&json!({
+      "emailSubject":"Send","status":"sent","documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+      "recipients":{"signers":[common::person(1,1)]}
+    })).await;
+    assert_eq!(query_counts(&e,"SELECT count(*),count(DISTINCT event),count(DISTINCT envelope_id) FROM connect_delivery").await,(2,2,1));
+    execute(&e, "UPDATE console_receipt SET result_kind='upload'").await;
+    assert_eq!(receipt("saved").await.status(), 404);
     let mut tx = e.store.begin().await.unwrap();
     tx.delete_expired_oauth(e.clock.now() + Duration::hours(24))
         .await
@@ -1808,5 +1866,189 @@ async fn lost_save() {
         )
         .await,
         (0, 0, 0)
+    );
+}
+
+async fn execute(e: &common::Env, sql: &'static str) {
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(sql).execute(&pool).await.unwrap();
+        pool.close().await;
+    } else {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            e.blob_dir.parent().unwrap().join("db.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query(sql).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+}
+
+async fn stage_once() {
+    let e = common::env_with(signxline_api::ApiConfig {
+        document_max_bytes: 32,
+        ..Default::default()
+    })
+    .await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let post = async |key: &str, path: &str, mime: &str, data: String, revision: Option<&str>| {
+        let mut req = Request::post(format!("/console/api/{path}"))
+            .header("host", OAUTH_HOST)
+            .header("origin", "http://auth.example")
+            .header("cookie", &c)
+            .header("x-console-scope", s["scope"].as_str().unwrap())
+            .header("x-console-account", s["account"].as_str().unwrap())
+            .header("x-console-csrf", s["csrf"].as_str().unwrap())
+            .header("content-type", mime)
+            .header("x-request-id", key);
+        if let Some(r) = revision {
+            req = req.header("if-match", format!("\"{r}\""));
+        }
+        app.clone()
+            .oneshot(req.body(Body::from(data)).unwrap())
+            .await
+            .unwrap()
+    };
+    let stage = async |key: &str, data: &str, id: Option<&str>, rev: Option<&str>| {
+        let extra = id
+            .map(|v| {
+                format!(
+                    "--part\r\nContent-Disposition: form-data; name=\"envelopeId\"\r\n\r\n{v}\r\n"
+                )
+            })
+            .unwrap_or_default();
+        post(key,"uploads","multipart/form-data; boundary=part",format!("{extra}--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"lease.pdf\"\r\n\r\n{data}\r\n--part--\r\n"),rev).await
+    };
+    let denied = Request::post("/console/api/uploads")
+        .header("host", OAUTH_HOST)
+        .header("cookie", &c)
+        .header("content-type", "multipart/form-data; boundary=part")
+        .body(Body::from("bad multipart"))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(denied).await.unwrap().status(), 403);
+    let pdf = "%PDF-1.4";
+    assert_eq!(stage("bad", "html", None, None).await.status(), 400);
+    assert_eq!(
+        stage("large", &"x".repeat(33), None, None).await.status(),
+        413
+    );
+    let upload = async |key: &str| {
+        let response = stage(key, pdf, None, None).await;
+        assert_eq!(response.status(), 200);
+        serde_json::from_str::<Value>(&body(response).await).unwrap()
+    };
+    assert_eq!(e.blob_count(), 0);
+    e.faults.set_commit(common::CommitMode::Fail);
+    assert_eq!(stage("rollback", pdf, None, None).await.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    assert_eq!(e.blob_count(), 0);
+    e.faults.set_commit(common::CommitMode::Unclear);
+    assert_eq!(stage("first", pdf, None, None).await.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    let first = upload("first").await;
+    assert_eq!(stage("first", "%PDF-other", None, None).await.status(), 409);
+    assert_eq!(e.blob_count(), 1);
+    assert_eq!(first, upload("first").await);
+    let receipt = async || send(&app, "/console/api/receipts/first", &c, None, Some(&s)).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body(receipt().await).await).unwrap()["id"],
+        first["handle"]
+    );
+    let create = async |key: &str, file: &Value| {
+        post(
+            key,
+            "envelopes",
+            "application/json",
+            json!({"handle":file["handle"]}).to_string(),
+            None,
+        )
+        .await
+    };
+    e.clock.advance(Duration::hours(1));
+    assert_eq!(receipt().await.status(), 404);
+    assert_eq!(create("late", &first).await.status(), 404);
+    let expire = async || {
+        for (_, job) in e.faults.enqueued(signxline_api::jobs::UPLOAD_EXPIRY) {
+            signxline_api::jobs::expire_upload(
+                &*e.store,
+                &e.api.blobs,
+                &job.payload,
+                e.clock.now(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    expire().await;
+    assert_eq!(e.blob_count(), 0);
+    let doc = upload("new").await;
+    let hash = random::hash(doc["handle"].as_str().unwrap());
+    for (actor, account, scope) in [
+        (e.admin_a.id, e.a.id, s["scope"].as_str().unwrap()),
+        (e.sender_a.id, e.b.id, s["scope"].as_str().unwrap()),
+        (e.sender_a.id, e.a.id, "different"),
+    ] {
+        let key = signxline_store::ReceiptKey {
+            actor,
+            account,
+            scope: scope.into(),
+            request: "foreign".into(),
+        };
+        let mut tx = e.store.begin().await.unwrap();
+        assert!(
+            tx.console_upload(&key, hash, e.clock.now(), true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tx.rollback().await.unwrap();
+    }
+    e.faults.set_commit(common::CommitMode::Fail);
+    assert_eq!(create("fail", &doc).await.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    let saved =
+        async || serde_json::from_str::<Value>(&body(create("create", &doc).await).await).unwrap();
+    let result = saved().await;
+    assert_eq!(result["snapshot"]["subject"], "lease.pdf", "{result}");
+    assert_eq!(result["snapshot"]["status"], "created");
+    assert_eq!(result, saved().await);
+    assert_eq!(create("reuse", &doc).await.status(), 404);
+    let id = result["ref"]["id"].as_str();
+    assert_eq!(stage("need", pdf, id, None).await.status(), 428);
+    assert_eq!(stage("old", pdf, id, Some("0")).await.status(), 412);
+    let later: Value =
+        serde_json::from_str(&body(stage("later", pdf, id, Some("1")).await).await).unwrap();
+    assert!(later["handle"].is_string(), "{later}");
+    assert_eq!(create("wrong", &later).await.status(), 404);
+    assert_eq!(query_counts(&e,"SELECT count(*),(SELECT count(*) FROM document),(SELECT count(*) FROM console_upload) FROM envelope").await,(1,1,1));
+    let token = e.token_a(&e.admin_a).await;
+    let hidden = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","documents":[common::inline_doc(1,&common::pdf(20))]}),
+        )
+        .await;
+    assert_eq!(
+        stage("foreign", pdf, Some(&hidden.to_string()), Some("1"))
+            .await
+            .status(),
+        400
+    );
+    execute(&e,"UPDATE console_upload SET envelope_id=(SELECT id FROM envelope WHERE email_subject <> 'lease.pdf')").await;
+    assert_eq!(
+        send(&app, "/console/api/receipts/later", &c, None, Some(&s))
+            .await
+            .status(),
+        400
+    );
+    e.clock.advance(Duration::hours(1));
+    expire().await;
+    assert_eq!(e.blob_count(), 2);
+    assert_eq!(
+        e.read_documents(id.unwrap().parse().unwrap()).await.len(),
+        1
     );
 }

@@ -375,6 +375,25 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         secret: [u8; 32],
         grant: &ConsoleGrant,
     ) -> Result<(), StoreError>;
+    async fn insert_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        file: &crate::ConsoleUpload,
+    ) -> Result<(), StoreError>;
+    async fn console_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+        consume: bool,
+    ) -> Result<Option<crate::ConsoleUpload>, StoreError>;
+    async fn expire_upload(
+        &mut self,
+        account: AccountId,
+        blob: BlobId,
+        now: OffsetDateTime,
+    ) -> Result<Option<BlobMeta>, StoreError>;
     async fn console_receipt(
         &mut self,
         key: &crate::ReceiptKey,
@@ -1133,6 +1152,13 @@ pub struct ReceiptKey {
     pub account: AccountId,
     pub scope: String,
     pub request: String,
+}
+pub struct ConsoleUpload {
+    pub envelope: Option<EnvelopeId>,
+    pub meta: BlobMeta,
+    pub name: String,
+    pub extension: String,
+    pub expires: OffsetDateTime,
 }
 pub struct ConsoleReceipt {
     pub digest: Vec<u8>,

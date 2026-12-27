@@ -516,15 +516,16 @@ pub async fn slot(account: AccountId) -> Result<Permit<'static>, ApiError> {
     DOWNLOADS.acquire(account).await
 }
 
-pub(crate) fn html(d: &signxline_store::DocumentRow) -> bool {
-    matches!(d.file_extension.as_str(), "htm" | "html" | "xhtml")
+// Intake validates the PDF header only for this extension. A doc or xls can contain HTML.
+pub(crate) fn needs_pdf(d: &signxline_store::DocumentRow) -> bool {
+    d.file_extension != intake::PDF
 }
 pub(crate) async fn console_copies(
     tx: &mut dyn Tx,
     t: &Target<'_>,
     fresh: &mut Fresh,
 ) -> Result<(), ApiError> {
-    if !fresh.documents.iter().any(html) {
+    if !fresh.documents.iter().any(needs_pdf) {
         return Ok(());
     }
     let preps = tx
@@ -532,7 +533,7 @@ pub(crate) async fn console_copies(
         .await
         .map_err(store_error)?;
     for d in &mut fresh.documents {
-        if html(d)
+        if needs_pdf(d)
             && let Some(blob) = preps
                 .iter()
                 .find(|p| p.document_id == d.document_id)
@@ -556,7 +557,7 @@ pub(crate) async fn console_file(
     if files.is_empty() {
         console_copies(&mut *tx, t, &mut fresh).await?;
         if fresh.documents.iter().any(|d| {
-            html(d)
+            needs_pdf(d)
                 && match file {
                     ConsoleFile::Document(n) => n == d.document_id,
                     _ => true,
@@ -575,7 +576,12 @@ pub(crate) async fn console_file(
         return Ok(None);
     };
     let bytes = part.files.into_iter().next().ok_or(ApiError::Internal)?;
-    Ok(Some(attachment(part.name, part.mime, bytes.into())))
+    intake::check_content(1, intake::PDF, &bytes).map_err(|_| ApiError::ResourceNotFound)?;
+    Ok(Some(attachment(
+        part.name,
+        intake::PDF_CONTENT_TYPE,
+        bytes.into(),
+    )))
 }
 
 pub(crate) async fn record_download(

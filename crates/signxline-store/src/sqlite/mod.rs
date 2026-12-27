@@ -165,6 +165,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_receipt",
         sql: include_str!("../../migrations/sqlite/0022_console_receipt.sql"),
     },
+    Migration {
+        version: 23,
+        name: "console_upload",
+        sql: include_str!("../../migrations/sqlite/0023_console_upload.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -2002,6 +2007,95 @@ impl Tx for SqliteTx {
             .transpose()
     }
 
+    async fn insert_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        file: &crate::ConsoleUpload,
+    ) -> Result<(), StoreError> {
+        self.insert_blob_meta(&file.meta).await?;
+        sqlx::query(
+            "INSERT INTO console_upload(handle_hash,actor_id,account_id,scope,envelope_id,
+             blob_id,name,file_extension,media_type,byte_count,expires_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(hash.to_vec())
+        .bind(key.actor.to_string())
+        .bind(key.account.to_string())
+        .bind(&key.scope)
+        .bind(file.envelope.map(|e| e.to_string()))
+        .bind(file.meta.id.to_string())
+        .bind(&file.name)
+        .bind(&file.extension)
+        .bind(&file.meta.content_type)
+        .bind(file.meta.size as i64)
+        .bind(millis(file.expires))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+    async fn console_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+        consume: bool,
+    ) -> Result<Option<crate::ConsoleUpload>, StoreError> {
+        let sql = if consume {
+            "DELETE FROM console_upload WHERE handle_hash=? AND actor_id=? AND account_id=? AND scope=? AND expires_at>? RETURNING envelope_id,blob_id,name,file_extension,expires_at"
+        } else {
+            "SELECT envelope_id,blob_id,name,file_extension,expires_at FROM console_upload WHERE handle_hash=? AND actor_id=? AND account_id=? AND scope=? AND expires_at>?"
+        };
+        let Some(r) = sqlx::query(sql)
+            .bind(hash.to_vec())
+            .bind(key.actor.to_string())
+            .bind(key.account.to_string())
+            .bind(&key.scope)
+            .bind(millis(now))
+            .fetch_optional(&mut *self.tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = self
+            .get_blob_meta(key.account, id(&r.try_get::<String, _>(1)?)?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::ConsoleUpload {
+            envelope: r
+                .try_get::<Option<String>, _>(0)?
+                .as_deref()
+                .map(id)
+                .transpose()?,
+            meta,
+            name: r.try_get(2)?,
+            extension: r.try_get(3)?,
+            expires: from_millis(r.try_get(4)?)?,
+        }))
+    }
+    async fn expire_upload(
+        &mut self,
+        account: AccountId,
+        blob: BlobId,
+        now: OffsetDateTime,
+    ) -> Result<Option<BlobMeta>, StoreError> {
+        let removed = sqlx::query(
+            "DELETE FROM console_upload WHERE account_id=? AND blob_id=? AND expires_at<=?",
+        )
+        .bind(account.to_string())
+        .bind(blob.to_string())
+        .bind(millis(now))
+        .execute(&mut *self.tx)
+        .await?;
+        if removed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let meta = self.get_blob_meta(account, blob).await?;
+        delete_blob_row(&mut self.tx, account, blob).await?;
+        Ok(meta)
+    }
     async fn console_receipt(
         &mut self,
         key: &crate::ReceiptKey,

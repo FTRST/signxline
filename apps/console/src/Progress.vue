@@ -1,19 +1,20 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { LostSession, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
+import { LostSession, Refused, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
 import { dates, zone, label } from "./display";
 import Draft from "./Draft.vue";
-import { abandon, changed, flush, track, work } from "./queue";
+import { abandon, gone, changed, flush, track, work } from "./queue";
 import { en } from "./strings";
 import { mayLeave, visible } from "./switch";
 
 const props = defineProps<{ id: string }>();
-const emit = defineEmits<{ back: [saved: boolean]; lost: [] }>();
+const emit = defineEmits<{ back: [saved: boolean]; lost: []; unavailable: [] }>();
 const words = {
   back: "Back to envelopes", turns: "Routing", history: "History", files: "Files",
   signed: "Signed", working: "Working copy", message: "Message",
   order: (n: number) => `Order ${new Intl.NumberFormat().format(n)}`,
   abandon: "Discard your unsaved changes?", renew: "Show current history",
+  gone: "This envelope is no longer available.",
   failure: "Could not load the requested data.", retry: "Retry",
   states: { active: "Acting now", waiting: "Waiting for an earlier turn", held: "On hold",
     skipped: "Skipped", done: "Done", declined: "Declined", stopped: "Stopped", pending: "Not sent" },
@@ -34,14 +35,25 @@ const groups = computed(() => {
 });
 
 const retry = ref<() => Promise<void>>();
+const unavailable = ref(false);
+let stale = false;
+function clearEnvelope() {
+  if (unavailable.value) return;
+  unavailable.value = true;
+  stale = true;
+  emit("unavailable");
+  detail.value = log.value = retry.value = undefined;
+  if (draft.value?.halted !== "gone") gone(props.id);
+}
 function failed(error: unknown, again: () => Promise<void>) {
   if (error instanceof LostSession) emit("lost");
-  else retry.value = again;
+  else if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") clearEnvelope();
+  else if (!unavailable.value) retry.value = again;
 }
 
 const draft = computed(() => work(props.id));
+watch(() => draft.value?.halted, reason => { if (reason === "gone") clearEnvelope(); }, { flush: "sync", immediate: true });
 // What a save or a conflict brought is newer than what was loaded.
-let stale = false;
 watch(() => draft.value?.fresh ?? draft.value?.base, shown => {
   if (!shown || !detail.value) return;
   if (shown.revision !== detail.value.revision) stale = true;
@@ -75,11 +87,18 @@ async function leave() { if (await settled()) emit("back", stale); }
 async function refresh() { if (await settled()) await load(); }
 
 async function load(keep = false) {
+  if (unavailable.value) return;
   retry.value = undefined;
   if (!keep) detail.value = undefined;
   try {
     for (let attempt = 0; active && attempt < 3; attempt++) {
-      const [data, events] = await Promise.all([snapshot(props), history(props)]);
+      // Either request can report revocation after the other has failed.
+      const guard = (error: unknown): never => {
+        if (active && error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") clearEnvelope();
+        throw error;
+      };
+      const [data, events] = await Promise.all([snapshot(props).catch(guard), history(props).catch(guard)]);
+      if (!active || unavailable.value) return;
       if (data.version !== events.version) continue;
       log.value = events;
       detail.value = data;
@@ -98,7 +117,7 @@ async function save(file: FileInfo) {
   busy.value = true;
   try {
     const blob = await download({ id: props.id, file: file.id });
-    if (!active) return;
+    if (!active || unavailable.value) return;
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
     link.download = file.name.replace(/[\/\\\r\n]/g, "_");
@@ -121,9 +140,10 @@ onUnmounted(() => { active = false; });
 <template>
   <button @click="leave">{{ words.back }}</button>
   <button :disabled="!detail || busy" @click="refresh">{{ en.refresh }}</button>
+  <p v-if="unavailable" role="alert">{{ words.gone }}</p>
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
-  <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry ? "" : en.loading }}</bdi></h2>
-  <p role="status">{{ detail ? label(words.completion, detail.completion) : retry ? "" : en.loading }}</p>
+  <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
+  <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
   <Draft v-if="draft" :work="draft" @lost="emit('lost')" @discarded="load()" @resolved="heading?.focus()" />
   <template v-if="detail">
     <dl>

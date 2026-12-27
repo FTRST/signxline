@@ -2151,13 +2151,7 @@ where
             .await
             .map_err(store_error)?;
     }
-    if let Some(prep) = &prep {
-        let written = tx
-            .set_envelope_prep(account, &viewer, envelope_id, prep)
-            .await
-            .map_err(store_error)?;
-        done(written, "the preparation state was not written")?;
-    }
+    save_prep(&mut *tx, target, prep.as_ref()).await?;
     // Keep the storage keys while the adoption rows still exist. After
     // the write, discard only objects whose metadata the store removed.
     let mut images = Vec::new();
@@ -3702,6 +3696,26 @@ pub(crate) fn audit_effect(action: &'static str, details: BTreeMap<String, Strin
     Effect::Audit { action, details }
 }
 
+async fn save_prep(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    prep: Option<&EnvelopePrepRow>,
+) -> Result<(), ApiError> {
+    if let Some(prep) = prep {
+        let written = tx
+            .set_envelope_prep(
+                target.account().id,
+                &target.viewer(),
+                target.envelope_id,
+                prep,
+            )
+            .await
+            .map_err(store_error)?;
+        done(written, "the preparation state was not written")?;
+    }
+    Ok(())
+}
+
 /// The audit rows of `events`, each with the envelope's status after it,
 /// chained after `last` (none for a new envelope). The actor is the writer's
 /// (D-0137).
@@ -3788,8 +3802,18 @@ pub(crate) async fn save_text(
     {
         return Err(ApiError::Busy);
     }
+    let prep = change.prep(&fresh.prep, true, false);
+    save_prep(tx, target, prep.as_ref()).await?;
     append_audit(tx, target, change.events).await?;
-    enqueue_if_unprepared(tx, target.state, viewer, &row, &fresh.prep, true).await?;
+    enqueue_if_unprepared(
+        tx,
+        target.state,
+        viewer,
+        &row,
+        prep.as_ref().unwrap_or(&fresh.prep),
+        true,
+    )
+    .await?;
     commit_route(
         tx,
         target,

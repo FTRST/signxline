@@ -5,6 +5,8 @@ use time::OffsetDateTime;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Upload(Option<EnvelopeId>),
+    Create,
     Save(super::read::Id),
     Receipt,
     Snapshot(super::read::Id),
@@ -20,7 +22,7 @@ pub(super) enum Operation {
 impl Operation {
     pub fn writes(self) -> bool {
         match self {
-            Self::Save(_) | Self::Logout | Self::Switch(_) => true,
+            Self::Upload(_) | Self::Create | Self::Save(_) | Self::Logout | Self::Switch(_) => true,
             Self::Receipt
             | Self::Snapshot(_)
             | Self::History(_)
@@ -37,6 +39,8 @@ impl Operation {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Upload(_) => "upload",
+            Self::Create => "create",
             Self::Save(_) => "save",
             Self::Receipt => "receipt",
             Self::Snapshot(_) => "snapshot",
@@ -123,7 +127,8 @@ pub(super) async fn authorize_console(
     if input.envelope_id.is_some()
         != matches!(
             input.operation,
-            Operation::Save(_)
+            Operation::Upload(Some(_))
+                | Operation::Save(_)
                 | Operation::Snapshot(_)
                 | Operation::History(_)
                 | Operation::Download(_)

@@ -31,7 +31,7 @@ pub(super) struct Snapshot {
     status: &'static str,
     subject: String,
     message: String,
-    rights: Vec<&'static str>,
+    pub(super) rights: Vec<&'static str>,
     turns: Vec<Turn>,
     completion: &'static str,
     files: Vec<FileInfo>,
@@ -97,16 +97,12 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     }
     let mut files = Vec::new();
     for d in &fresh.documents {
-        if !signed && files::html(d) {
+        if !signed && files::needs_pdf(d) {
             continue;
         }
         files.push(FileInfo {
             id: d.document_id.to_string(),
-            name: files::safe(
-                &d.name,
-                d.document_id,
-                signed || d.file_extension.eq_ignore_ascii_case("pdf"),
-            ),
+            name: files::safe(&d.name, d.document_id, true),
             kind: "document",
             signed,
         });

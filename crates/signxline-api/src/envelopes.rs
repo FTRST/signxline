@@ -338,7 +338,7 @@ fn check_definition(
     if d.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    check_blurb(d.email_blurb.as_deref())?;
+    check_text(d.email_subject.as_deref(), d.email_blurb.as_deref())?;
     let documents = intake::check_documents(d.documents.unwrap_or_default(), converter)?;
     let recipients = crate::recipients::check_new(d.recipients, slot)?;
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
@@ -411,16 +411,24 @@ fn document_preps(
     Ok(documents
         .iter()
         .zip(assigned)
-        .map(|(doc, assigned)| DocumentPrepRow {
-            document_id: doc.document_id,
-            transform_pdf_fields: doc.transform_pdf_fields,
-            assign_tabs_to_recipient_id: *assigned,
-            working_blob_id: None,
-            omitted_files: None,
-            prepared_build: None,
-            page_count: None,
-        })
+        .map(|(doc, assigned)| document_prep(doc.document_id, doc.transform_pdf_fields, *assigned))
         .collect())
+}
+
+fn document_prep(
+    document_id: u32,
+    transform_pdf_fields: bool,
+    assign_tabs_to_recipient_id: Option<u32>,
+) -> DocumentPrepRow {
+    DocumentPrepRow {
+        document_id,
+        transform_pdf_fields,
+        assign_tabs_to_recipient_id,
+        working_blob_id: None,
+        omitted_files: None,
+        prepared_build: None,
+        page_count: None,
+    }
 }
 
 /// The rows of the signers' tabs of a checked definition: the signers are
@@ -467,9 +475,16 @@ fn definition_tabs(
 /// The most characters of an `emailBlurb`, as the public reference has it.
 const MAX_BLURB: usize = 10_000;
 
+pub(crate) fn check_text(subject: Option<&str>, blurb: Option<&str>) -> Result<(), ApiError> {
+    if subject.is_some_and(|s| s.contains('\0')) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    check_blurb(blurb)
+}
+
 /// A longer blurb is `INVALID_REQUEST_PARAMETER`.
 pub(crate) fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
-    if blurb.is_some_and(|b| b.chars().nth(MAX_BLURB).is_some()) {
+    if blurb.is_some_and(|b| b.contains('\0') || b.chars().nth(MAX_BLURB).is_some()) {
         return Err(ApiError::InvalidRequestParameter);
     }
     Ok(())
@@ -689,7 +704,8 @@ async fn commit_new(
     hashes: Vec<Option<Secret>>,
 ) -> Result<EnvelopeSummary, Failure> {
     let envelope_id = new.envelope_id;
-    let mut rows = Rows::build(caller, envelope_id, &new, received, metas, pdfs, hashes)?;
+    let writer = caller.writer();
+    let mut rows = Rows::build(&writer, envelope_id, &new, received, metas, pdfs, hashes)?;
     rows.preparation = new.preparation.take().filter(|p| !p.is_empty());
     // A draft with work to prepare (spec §9.2, reading 3).
     rows.enqueue = new.sent.is_none()
@@ -705,7 +721,6 @@ async fn commit_new(
         status_date_time: date_time(rows.envelope.last_status_at)?,
         uri: envelope_uri(envelope_id),
     };
-    let writer = caller.writer();
     let target = Target {
         state,
         writer: &writer,
@@ -961,7 +976,7 @@ struct Rows {
 
 impl Rows {
     fn build(
-        caller: &Caller,
+        caller: &crate::write::Writer,
         envelope_id: EnvelopeId,
         new: &NewEnvelope,
         received: &[Received],
@@ -1594,7 +1609,7 @@ fn check_update(
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    check_blurb(body.email_blurb.as_deref())?;
+    check_text(body.email_subject.as_deref(), body.email_blurb.as_deref())?;
     let resend = match query.resend_envelope.as_deref() {
         None => false,
         Some(raw) if raw.eq_ignore_ascii_case("true") => true,
@@ -2167,6 +2182,57 @@ async fn unreadable(
         Ok(_) => ApiError::internal("blob get", &cause).into(),
         Err(e) => e.into(),
     }
+}
+
+pub(crate) async fn create_staged(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    file: signxline_store::ConsoleUpload,
+) -> Result<(), ApiError> {
+    let doc = Received {
+        document_id: 1,
+        name: file.name.clone(),
+        file_extension: file.extension,
+        order: 1,
+        transform_pdf_fields: false,
+        bytes: Bytes::new(),
+    };
+    let new = NewEnvelope {
+        workflow: None,
+        notice: None,
+        visibility: None,
+        deadline: None,
+        envelope_id: target.envelope_id,
+        now: target.now,
+        client_ip: None,
+        email_subject: file.name,
+        email_blurb: String::new(),
+        transform_pdf_fields: false,
+        envelope_id_stamping: false,
+        recipients: vec![],
+        custom_fields: vec![],
+        document_preps: vec![document_prep(1, false, None)],
+        tabs: TabWrites::default(),
+        notification: None,
+        preparation: None,
+        draft: EnvelopeState::draft(true, vec![]),
+        sent: None,
+    };
+    let received = [doc];
+    let mut rows = Rows::build(
+        target.writer,
+        target.envelope_id,
+        &new,
+        &received,
+        &[file.meta],
+        &[None],
+        vec![],
+    )?;
+    rows.enqueue = true;
+    let audit = audit_events(target, &new, &received, None, vec![])?;
+    // Staging already inserted the blob metadata.
+    write_rows(tx, target, &new, &rows, &[], &audit).await?;
+    commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[]).await
 }
 
 pub(crate) fn draft_text(

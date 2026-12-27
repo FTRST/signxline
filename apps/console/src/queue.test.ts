@@ -89,6 +89,7 @@ it.each(["deleted", "sent"])("never applies edits to a %s draft", async mode => 
   else fetch.mockResolvedValueOnce(no(400, "ENVELOPE_DOES_NOT_EXIST"));
   typed("Mine");
   await flush("a");
+  if (mode === "deleted") { expect(work("a")!.base).toBeUndefined(); expect(work("a")!.fresh).toBeUndefined(); }
   await reapply(mode === "sent" ? work("a")!.fresh! : snap("1"), work("a")!.pending);
   await flush("a");
   expect(writes()).toHaveLength(1);

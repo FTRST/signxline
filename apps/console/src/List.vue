@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { dates, zone, label } from "./display";
 import Progress from "./Progress.vue";
+import New from "./New.vue";
 import { nextTick, onMounted, ref } from "vue";
 import { browse, folders, LostSession, type Listing, type ListQuery } from "./api";
 import { en } from "./strings";
 import { opened } from "./queue";
 import { visible } from "./switch";
 
+defineProps<{ canCreate?: boolean }>();
+const creating = ref(false);
+const words = { create: "New" };
 const emit = defineEmits<{ lost: [] }>();
 // A draft that was open when the tab was hidden opens again.
 const selected = ref(opened());
@@ -14,7 +18,7 @@ const rows = ref<HTMLElement>();
 async function back(saved: boolean) {
   const id = selected.value;
   selected.value = undefined;
-  if (saved) await load(query.value.offset);
+  if (saved || !listing.value) await load(query.value.offset);
   await nextTick();
   const index = listing.value?.rows.findIndex(row => row.id === id) ?? -1;
   (rows.value?.querySelectorAll<HTMLElement>("h2 button")[index] ?? document.getElementById("main"))?.focus();
@@ -53,7 +57,8 @@ async function load(offset: number, selection = query.value) {
   listing.value = undefined;
   query.value = { ...selection, offset };
   try {
-    listing.value = await browse(query.value);
+    const result = await browse(query.value);
+    if (!selected.value) listing.value = result;
   } catch (error) {
     failure(error, false);
   }
@@ -68,8 +73,10 @@ onMounted(() => load(0));
 </script>
 
 <template>
-  <Progress v-if="selected" :id="selected" @back="back" @lost="emit('lost')" />
-  <div v-show="!selected">
+  <Progress v-if="selected" :id="selected" @unavailable="listing = undefined" @back="back" @lost="emit('lost')" />
+  <New v-if="creating" @lost="emit('lost')" @back="creating = false; back(true)" @open="id => { creating = false; listing = undefined; selected = id; }" />
+  <div v-show="!selected && !creating">
+    <button v-if="canCreate" @click="creating = true">{{ words.create }}</button>
     <div class="controls">
       <button :aria-expanded="expanded" :disabled="expanded && !names" @click="toggle">{{ en.filters }}</button>
       <button :disabled="!listing && !failed" @click="load(query.offset)">{{ en.refresh }}</button>

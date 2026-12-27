@@ -11,7 +11,7 @@ const words = {
   title: "Your changes are not saved",
   changed: "This envelope was changed elsewhere since you opened it.",
   expired: "It is no longer possible to tell whether your last save arrived.",
-  gone: "This envelope no longer exists. Copy what you still need.",
+  gone: "This envelope is no longer available. Copy what you still need.",
   locked: "It can no longer be edited, so your changes can't be applied. Copy what you still need.",
   unloaded: "The current version could not be loaded.", retry: "Try again",
   current: "Current version", yours: "Your version", empty: "Empty",
