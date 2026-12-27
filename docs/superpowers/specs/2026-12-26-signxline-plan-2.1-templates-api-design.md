@@ -347,6 +347,10 @@ One migration, both drivers:
 - a table `template` with one row per template: `name`, `description`, who
   changed it last and when, and when it was last used. Using a template
   writes only `last_used_at` there, so two creates at once don't collide.
+- the resolved document of an envelope made from a template (Plan 2.4 §7) is
+  kept in document columns that Plan 2.4's migration adds (D-0249); this
+  plan's migration adds none for it — the two specs agree that only one of the
+  two migrations adds it.
 
 Its first line is `-- oldest-server: this`, as agreed. Migrations 0011 to 0018
 on main already say `this` and came after v0.1.0-rc.2, so that upgrade stops all
