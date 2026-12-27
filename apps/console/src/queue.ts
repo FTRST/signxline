@@ -1,6 +1,6 @@
 import { markRaw, reactive, ref } from "vue";
 import { LostSession, Refused, connected, createDraft, receipt, save, snapshot, upload,
-  type CreateRequest, type Edit, type Notice, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
+  type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
 
 // Edits live only in this page's memory, never in storage. They survive a
@@ -76,6 +76,11 @@ export function changed(work: Work) {
 export function ready(work: Work) {
   return !work.upload && work.state !== "saving" && work.state !== "failed" && work.pending.every(e => "value" in e);
 }
+/** Whether fields can be placed. That doesn't wait for the save of others. */
+export function placeable(work: Work) {
+  const all = [...work.attempt?.request.batch.edits ?? [], ...work.pending];
+  return !work.upload && !work.halted && work.state !== "failed" && all.every(e => "value" in e || e.op === "place");
+}
 function edited(work: Work) {
   return !!work.attempt || !!work.halted || work.pending.length > 0;
 }
@@ -93,7 +98,7 @@ const text = (read: (s: Snapshot) => string, most = Infinity): Rule<Variant<Text
   target: () => "envelope", matches: (s, e) => read(s) === e.value,
   valid: e => [...e.value].length <= most, replaces: true,
 });
-const fields: Record<TextOp, (snapshot: Snapshot) => string> = { setSubject: s => s.subject, setMessage: s => s.message };
+const texts: Record<TextOp, (snapshot: Snapshot) => string> = { setSubject: s => s.subject, setMessage: s => s.message };
 // What is switched off has no numbers.
 function plain(of: Notice): Notice {
   const none = { remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
@@ -101,10 +106,12 @@ function plain(of: Notice): Notice {
   return { ...none, defaults: false, ...of.remind && { remind: true, delay: of.delay, repeat: of.repeat },
     ...of.expire && { expire: true, days: of.days, warn: of.warn } };
 }
+const same = (f: FieldInfo, e: PlaceEdit) => f.ownerId === e.ownerId && f.documentId === e.documentId && f.page === e.page
+  && (["x", "y", "width", "height"] as const).every(k => f.box[k] === e.box[k]);
 const whole = (n: number) => Number.isInteger(n) && n >= 0 && n <= 3650;
 const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
-  setSubject: text(fields.setSubject),
-  setMessage: text(fields.setMessage, longest),
+  setSubject: text(texts.setSubject),
+  setMessage: text(texts.setMessage, longest),
   notices: { target: () => "envelope", replaces: true,
     matches: (s, e) => JSON.stringify(plain(s.notice)) === JSON.stringify(plain(e.value)),
     valid: ({ value: v }) => [v.delay, v.repeat, v.days, v.warn].every(whole) && (!v.expire || v.warn < v.days) },
@@ -117,6 +124,8 @@ const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
   person: { target: e => e.id ?? JSON.stringify([e.kind, e.name, e.email, e.order]), valid: () => true, replaces: true,
     matches: (s, e) => e.accessCode === undefined && s.people.some(p => p.id === e.id && p.kind === e.kind
       && p.name === e.name && p.email === e.email && p.order === e.order) },
+  place: { target: e => e.id ?? JSON.stringify(e), valid: () => true, replaces: true,
+    matches: (s, e) => s.fields.some(f => f.id === e.id && same(f, e)) },
   removePerson: { target: e => e.id, valid: () => true, replaces: true,
     matches: (s, e) => !s.people.some(p => p.id === e.id) },
 };
@@ -125,13 +134,22 @@ const rule = (edit: Edit) => rules[edit.op] as Rule<Edit>;
 
 export function key(edit: Edit) { return edit.op + ":" + rule(edit).target(edit); }
 export function stored(from: Snapshot | undefined, op: TextOp) {
-  return from ? fields[op](from) : "";
+  return from ? texts[op](from) : "";
 }
 
 export function local(work: Work, op: TextOp) {
   const all = merge(work.attempt?.request.batch.edits ?? [], work.pending);
   const edit = all.find((e): e is Variant<TextOp> => e.op === op);
   return edit ? edit.value : stored(work.base, op);
+}
+
+/** The fields as they will be when all is saved. A new one has no ID yet. */
+export function fields(work: Work): FieldInfo[] {
+  const edits = merge(work.attempt?.request.batch.edits ?? [], work.pending).filter((e): e is PlaceEdit => e.op === "place");
+  const spot = ({ op: _, id: __, ...at }: PlaceEdit) => at;
+  const moved = new Map(edits.map(e => [e.id, spot(e)]));
+  return [...(work.base?.fields ?? []).map(f => ({ ...f, ...moved.get(f.id) })),
+    ...edits.filter(e => !e.id).map(e => ({ id: "", label: "", source: "ordinary" as const, ...spot(e) }))];
 }
 
 export function notice(work: Work) {
@@ -141,7 +159,7 @@ export function notice(work: Work) {
 export function setNotice(work: Work, value: Notice) {
   enqueue(work.id, [{ op: "notices", value: plain(value) }]);
 }
-export const isText = (edit: Edit): edit is Variant<TextOp> => edit.op in fields;
+export const isText = (edit: Edit): edit is Variant<TextOp> => edit.op in texts;
 
 export function valid(edit: Edit) {
   return rule(edit).valid(edit);

@@ -7,7 +7,7 @@ import { plan, windowOf } from "./pages";
 import Pages from "./Pages.vue";
 
 const page = (number: number, more: Partial<PageInfo> = {}): PageInfo =>
-  ({ number, width: 612, height: 792, widths: [480, 960, 1600], placements: [], ...more });
+  ({ number, width: 612, height: 792, widths: [480, 960, 1600], ...more });
 
 it("same_box keeps a field where it is through both ways", () => {
   expect(pagePoint(170, 20, 600, 300, 10)).toBe(290);
@@ -38,8 +38,8 @@ it("pages plans the shown page first and stays in the budget", () => {
   expect([1, 100, 101, 200, 201].map(windowOf)).toEqual([1, 1, 101, 101, 201]);
 });
 
-const field = { id: "f", source: "ordinary", personId: "1", kind: "signHere", label: "Here", box: { x: 72, y: 144, width: 60, height: 30 } };
-const snap = (revision: string, more: object = {}) => ({ id: "a", revision, people: [{ id: "1", name: "Mina" }], missing: [],
+const field = { id: "f", source: "ordinary", ownerId: "1", type: "signHere", documentId: "1", page: 7, label: "Here", box: { x: 72, y: 144, width: 60, height: 30 } };
+const snap = (revision: string, more: object = {}) => ({ id: "a", revision, people: [{ id: "1", name: "Mina" }], missing: [], fields: [field], fieldTypes: [],
   documents: [{ id: "1", name: "Terms", revision: "d1", state: "ready", pages: 130 }], ...more }) as unknown as Snapshot;
 
 let root: HTMLElement;
@@ -82,7 +82,7 @@ beforeEach(() => {
       if (refuseWindow) return Promise.resolve({ ok: false, status: refuseWindow, json: async () => ({}) });
       const start = Number(url.searchParams.get("start"));
       const pages = Array.from({ length: Math.min(100, 131 - start) }, (_, i) =>
-        page(start + i, start + i === 7 ? { placements: [field] } as object : start + i === 9 ? { widths: [] } : {}));
+        page(start + i, start + i === 9 ? { widths: [] } : {}));
       return Promise.resolve({ ok: true, status: 200, json: async () => ({ pages }) });
     }
     return new Promise((answer, reject) => {
@@ -146,11 +146,12 @@ it("pages waits as long as a busy server says, without neighbours", async () => 
 it("pages shows fields, refuses what can't be shown and follows changes", async () => {
   await open(snap("1", { missing: [{ id: "m", personId: "1", kind: "signHere", query: "Sign here", required: true }] }));
   expect(root.textContent).toContain("The text “Sign here” may be missing");
-  await select("field", "f");
+  root.querySelector<HTMLElement>("li button")!.click();
+  await settle();
   expect(root.querySelector<HTMLInputElement>("[name=page]")!.value).toBe("7");
   const box = root.querySelector<HTMLElement>(".marked")!;
   expect(parseFloat(box.style.left)).toBeCloseTo(72 * 600 / 612, 3);
-  expect(root.textContent).toContain("Signature · Mina · Here ·");
+  expect(root.textContent).toMatch(/Signature · Mina\s*· Here\s*· Page 7 · 1.00 in from the left/);
   await select("zoom", "100");
   expect(root.querySelector<HTMLElement>(".marked")!.style.left).toBe("96px");
   expect(root.textContent).toContain("8.50 × 11.00 in");

@@ -37,6 +37,7 @@ enum Edit {
         value: Notice,
     },
     Person(people::PersonInput),
+    Place(fields::PlaceInput),
     #[serde(rename_all = "camelCase")]
     RemovePerson {
         id: String,
@@ -126,6 +127,7 @@ pub(super) async fn apply_batch(
     let mut hashes = hashes.iter().cloned();
     let (mut persons, mut leaving) = (vec![], vec![]);
     let (mut subject, mut message, mut notice) = (None, None, None);
+    let mut placed = vec![];
     let (mut files, mut destroyed) = (vec![], vec![]);
     for edit in batch.edits {
         match edit {
@@ -138,6 +140,7 @@ pub(super) async fn apply_batch(
                 message = Some(value)
             }
             Edit::Notices { value } => notice = Some(value),
+            Edit::Place(field) => placed.push(field),
             Edit::Person(person) => {
                 let hash = match person.new_code() {
                     Some(_) => Some(hashes.next().ok_or(ApiError::Internal)?),
@@ -197,6 +200,10 @@ pub(super) async fn apply_batch(
             }
         }
     }
+    // Those delete or reassign fields, so they come one at a time.
+    if !placed.is_empty() && (!destroyed.is_empty() || !leaving.is_empty()) {
+        return Err(invalid());
+    }
     let target = Target::new(ctx.state, &writer, id, None);
     let gathered = Gathered::read_in(ctx.tx, &target)
         .await?
@@ -215,6 +222,7 @@ pub(super) async fn apply_batch(
     people::check_unlocked(fresh, &persons)?;
     crate::recipients::edit_people(fresh, persons, &mut change, target.now)?;
     people::reassign(&gathered, &leaving, &mut change)?;
+    fields::place(&gathered, placed, &mut change)?;
     crate::workflow::check_edit(fresh, &change)?;
     let removed = crate::write::save_draft(ctx.tx, &target, fresh, change).await?;
     let snapshot = read::snapshot(ctx, input).await?;

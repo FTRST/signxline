@@ -4,7 +4,18 @@ const numbers = new Intl.NumberFormat();
 
 export const labels = { setSubject: "Subject", setMessage: "Message", addFile: "Added file",
   orderFiles: "Order of the files", replaceFile: "Replaced file", removeFile: "Removed file",
-  person: "Person", removePerson: "Removed person", notices: "Reminders and deadline" };
+  person: "Person", removePerson: "Removed person", notices: "Reminders and deadline", place: "Field" };
+
+export const kinds = { signHere: "Signature", initialHere: "Initials", dateSigned: "Date signed", fullName: "Full name",
+  firstName: "First name", lastName: "Last name", emailAddress: "Email address", company: "Company", title: "Title",
+  text: "Text", email: "Email", number: "Whole or decimal number", numerical: "Amount", date: "Date", note: "Note", checkbox: "Checkbox",
+  radio: "Option", radioGroup: "Options", list: "List" };
+const inches = new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+export const place = {
+  size: (w: number, h: number) => `${inches.format(w / 72)} × ${inches.format(h / 72)} in`,
+  at: (x: number, y: number) => `${inches.format(x / 72)} in from the left, ${inches.format(y / 72)} in from the top`,
+  page: (n: number) => `Page ${numbers.format(n)}`,
+};
 
 const days = (n: number) => n === 1 ? "1 day" : `${numbers.format(n)} days`;
 export const notices = {

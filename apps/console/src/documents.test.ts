@@ -51,7 +51,7 @@ it("documents names the fields before a file is removed with them", async () => 
   expect(root.textContent).toContain("2 fields on it are deleted:");
   expect([...root.querySelectorAll("ul li")].map(l => l.textContent)).toEqual(["x", "y"]);
   expect(fetch).not.toHaveBeenCalled();
-  fetch.mockResolvedValueOnce(saved("2", { documents: documents.slice(1), dependencies: [], missing: [] }));
+  fetch.mockResolvedValueOnce(saved("2", { documents: documents.slice(1), dependencies: [], missing: [], fields: [], fieldTypes: [] }));
   await click("Remove the file");
   await vi.waitFor(() => expect(root.textContent).not.toContain("lease.pdf"));
   expect(edits()).toEqual([['"1"', [{ op: "removeFile", id: "1", deleteIds: ["x", "y"] }]]]);
@@ -87,7 +87,7 @@ it("documents repeats a lost upload and then replaces the file", async () => {
   track(snap("5"));
   await nextTick();
   expect(root.textContent).toContain("new.pdf");
-  fetch.mockResolvedValueOnce(ok({ handle: "opaque" })).mockResolvedValueOnce(saved("6", { dependencies: [], missing: [] }));
+  fetch.mockResolvedValueOnce(ok({ handle: "opaque" })).mockResolvedValueOnce(saved("6", { dependencies: [], missing: [], fields: [], fieldTypes: [] }));
   await click("Try again");
   await vi.waitFor(() => expect(dirty()).toBe(false));
   const [first, second] = fetch.mock.calls.map(([, o]) => o);

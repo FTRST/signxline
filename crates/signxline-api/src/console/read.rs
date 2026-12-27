@@ -22,6 +22,7 @@ pub(super) struct FileKey {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
     #[serde(serialize_with = "serialize_version")]
     pub(super) version: u64,
@@ -40,6 +41,8 @@ pub(super) struct Snapshot {
     dependencies: Vec<dependencies::Dependency>,
     people: Vec<people::Person>,
     held: Vec<dependencies::Dependency>,
+    fields: Vec<fields::FieldInfo>,
+    field_types: Vec<fields::FieldType>,
     missing: Vec<pages::Missing>,
     notice: Notice,
     defaults: Notice,
@@ -106,6 +109,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let dependencies = dependencies::dependencies(&gathered)?;
     let people = people::people(&gathered.fresh);
     let held = people::held(&gathered);
+    let fields = fields::fields(&gathered);
     let missing = pages::missing(&gathered);
     let mut fresh = gathered.fresh;
     let lifetime = ctx.state.config.default_expiry_days;
@@ -229,6 +233,8 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         dependencies,
         people,
         held,
+        fields,
+        field_types: fields::field_types(),
         missing,
         notice,
         defaults: Notice::installation(lifetime),

@@ -4,8 +4,7 @@ use crate::pages::{self as images, Failed, PageScope};
 use serde::Deserialize;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::{APP_WIDTHS, ImageRule, plan};
-use signxline_store::{Account, SourceState, TabKind, TabOrigin};
-use std::collections::BTreeMap;
+use signxline_store::{Account, SourceState};
 
 /// Pages that one window describes at most.
 const WINDOW: usize = 100;
@@ -30,30 +29,6 @@ struct PageInfo {
     height: f64,
     /// The image widths there are. None for a page too long for any.
     widths: Vec<u32>,
-    placements: Vec<PlacementInfo>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PlacementInfo {
-    id: String,
-    /// `ordinary`, `anchor` or `imported`.
-    source: &'static str,
-    /// The text that an `anchor` one was placed at.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    query: Option<String>,
-    person_id: String,
-    kind: &'static str,
-    label: String,
-    r#box: Place,
-}
-
-#[derive(Serialize)]
-struct Place {
-    x: i64,
-    y: i64,
-    width: u32,
-    height: u32,
 }
 
 /// A text that was looked for in the files and isn't there.
@@ -66,13 +41,6 @@ pub(super) struct Missing {
     kind: &'static str,
     /// The preparation failed for want of a text. This may be the one.
     required: bool,
-}
-
-fn kind(of: TabKind) -> &'static str {
-    match of {
-        TabKind::Tab(t) => t.type_name(),
-        TabKind::Radio => "radio",
-    }
 }
 
 pub(super) fn missing(gathered: &Gathered) -> Vec<Missing> {
@@ -89,7 +57,7 @@ pub(super) fn missing(gathered: &Gathered) -> Vec<Missing> {
             id: row.source_id.to_string(),
             person_id: row.recipient_id.to_string(),
             query: row.anchor.text.clone(),
-            kind: kind(row.tab_type),
+            kind: fields::kind(row.tab_type),
             required,
         });
     }
@@ -115,7 +83,7 @@ async fn prepared(
     operation: Operation,
     id: EnvelopeId,
     document: u32,
-) -> Result<(Gathered, Account, Vec<PageBox>, String), ApiError> {
+) -> Result<(Account, Vec<PageBox>, String), ApiError> {
     let writer = read::open(ctx, operation, id).await?;
     let target = crate::write::Target::new(ctx.state, &writer, id, None);
     let mut gathered = Gathered::read_in(ctx.tx, &target)
@@ -129,7 +97,7 @@ async fn prepared(
     }
     let pages = gathered.pages.remove(&document).unwrap_or_default();
     let boxes = crate::write::page_boxes(&pages);
-    Ok((gathered, writer.account.clone(), boxes, known.revision))
+    Ok((writer.account.clone(), boxes, known.revision))
 }
 
 fn query<T: serde::de::DeserializeOwned>(ctx: &Context<'_>) -> Result<T, ApiError> {
@@ -146,45 +114,14 @@ pub(super) async fn page_window(
     if asked.start == 0 {
         return Err(ApiError::InvalidRequestParameter);
     }
-    let document = asked.document_id;
-    let (gathered, _, boxes, _) =
-        prepared(ctx, Operation::Pages(input), input.id, document).await?;
-    let mut placed = BTreeMap::<u32, Vec<PlacementInfo>>::new();
-    for tab in gathered.tabs {
-        let (Some(at), true) = (tab.position, tab.document_id == Some(document)) else {
-            continue;
-        };
-        let (source, query) = match tab.origin {
-            TabOrigin::Fixed => ("ordinary", None),
-            TabOrigin::Anchor { source_id } => {
-                let mut sources = gathered.sources.iter();
-                let row = sources.find(|s| s.source_id == source_id);
-                ("anchor", row.map(|s| s.anchor.text.clone()))
-            }
-            TabOrigin::Transform { .. } => ("imported", None),
-        };
-        placed.entry(at.page).or_default().push(PlacementInfo {
-            id: tab.tab_id.to_string(),
-            source,
-            query,
-            person_id: tab.recipient_id.to_string(),
-            kind: kind(tab.tab_type),
-            label: tab.label,
-            r#box: Place {
-                x: at.x,
-                y: at.y,
-                width: at.width,
-                height: at.height,
-            },
-        });
-    }
+    let operation = Operation::Pages(input);
+    let (_, boxes, _) = prepared(ctx, operation, input.id, asked.document_id).await?;
     let shown = boxes.iter().skip(asked.start as usize - 1).take(WINDOW);
     let pages = shown.map(|page| PageInfo {
         number: page.number,
         width: page.width,
         height: page.height,
         widths: widths(page),
-        placements: placed.remove(&page.number).unwrap_or_default(),
     });
     Ok(WindowInfo {
         pages: pages.collect(),
@@ -215,7 +152,7 @@ pub(super) async fn image(
     input: read::Id,
 ) -> Result<ImageRequest, ApiError> {
     let asked: ImageQuery = query(ctx)?;
-    let (_, account, boxes, revision) =
+    let (account, boxes, revision) =
         prepared(ctx, Operation::Image(input), input.id, asked.document_id).await?;
     if asked.revision != revision {
         return Err(ApiError::RevisionChanged);

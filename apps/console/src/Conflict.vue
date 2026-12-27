@@ -2,7 +2,8 @@
 import { computed, onMounted, ref } from "vue";
 import { LostSession, type Edit } from "./api";
 import { discard, isText, key, valid, reapply, stored, type Work } from "./queue";
-import { effect, labels } from "./strings";
+import { label } from "./display";
+import { effect, kinds, labels, place } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
@@ -27,6 +28,7 @@ const open = computed(() => props.work.halted !== "gone" && !!props.work.fresh?.
 function describe(edit: Edit) {
   if (edit.op === "notices") return props.work.fresh ? effect(edit.value, props.work.fresh.defaults).join(" ") : "";
   if (edit.op === "person") return visible(`${edit.name} · ${edit.email} · ${edit.order}`);
+  if (edit.op === "place") return [label(kinds, edit.type), place.page(edit.page), place.at(edit.box.x, edit.box.y)].join(" · ");
   if (!("id" in edit)) return "";
   const all = edit.op === "removePerson" ? props.work.fresh?.people : props.work.fresh?.documents;
   return visible(all?.find(one => one.id === edit.id)?.name ?? edit.id);

@@ -144,6 +144,16 @@ pub struct TabItem {
 }
 
 impl TabItem {
+    /// An item that is alone in its list, as the console makes one.
+    pub(crate) fn one(tab_type: TabType, input: TabInput) -> TabItem {
+        TabItem {
+            tab_type,
+            index: 0,
+            input,
+            bad_long_currency: false,
+        }
+    }
+
     /// The item's path in the request (`textTabs[2]`).
     pub fn path(&self) -> String {
         format!("{}[{}]", self.tab_type.list_name(), self.index)
@@ -3557,13 +3567,21 @@ impl Put<'_> {
         // READING: a value sent as it is stored changes nothing (an echo of
         // a read), so one that a form field gave stays the field's. Two
         // items of a list may share a value: the same one must be selected.
-        let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
+        let choice = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
         let mut props = tab.props;
-        if shown.props.from_field && value == shown.value && item(&props) == item(shown.props) {
+        if shown.props.from_field && value == shown.value && choice(&props) == choice(shown.props) {
             props.from_field = true;
             props
                 .field_documents
                 .clone_from(&shown.props.field_documents);
+        }
+        // A dimension that isn't sent keeps how it came about: a text placed
+        // without one is drawn on one line, also after a move.
+        if !present_text(&item.input.width) {
+            props.auto_width = shown.props.auto_width;
+        }
+        if !present_text(&item.input.height) {
+            props.one_line = shown.props.one_line;
         }
         let mut staged = Staged::default();
         match found {
@@ -3987,6 +4005,54 @@ fn put_change(
         change.edit_tabs(UPDATE_TABS_ACTION, edit_details(holder, &written), edits);
     }
     Ok(change)
+}
+
+/// One change of a draft's field as `PUT …/tabs` makes it, but refused as a
+/// whole: the rows it leaves, and whether it clears the marks of forms. A
+/// radio is named in an item of its group.
+pub(crate) fn edit_one(
+    fresh: &Fresh,
+    held: &Held,
+    holder: u32,
+    item: &TabItem,
+) -> Result<(Vec<TabRow>, bool), ApiError> {
+    let row = signer_of(fresh, &holder.to_string())?;
+    let put = Put {
+        holder,
+        guid: row.recipient_id_guid.to_string(),
+        documents: document_ids(fresh),
+        pages: &held.pages,
+        opened: BTreeSet::new(),
+        open_errors: None,
+        draft: true,
+        held,
+        by_id: ById::of(held),
+        seen: BTreeSet::new(),
+        edits: TabEdits::default(),
+        written: Vec::new(),
+        corners: BTreeMap::new(),
+    };
+    let staged = if item.tab_type == TabType::RadioGroup {
+        let missing = || ApiError::TabDoesNotExist { path: item.path() };
+        let group = find_group(&held.tabs, holder, item).ok_or_else(missing)?;
+        let mut staged = Staged::default();
+        for (j, sent) in item.input.radios.iter().enumerate() {
+            let found = put.by_id.radio(group, sent.tab_id.as_deref());
+            put.radio(
+                item,
+                j,
+                group,
+                found.ok_or_else(missing)?,
+                sent,
+                &mut staged,
+            )?;
+        }
+        staged
+    } else {
+        put.tab(item)?.0
+    };
+    let rows = staged.updated.into_iter().map(|(row, _)| row).collect();
+    Ok((rows, staged.clears))
 }
 
 // ---------------------------------------------------------------- DELETE

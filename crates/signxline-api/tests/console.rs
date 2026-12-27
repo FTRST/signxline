@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -3229,21 +3229,21 @@ async fn page_window() {
             assert_eq!(page[side].as_f64(), v[side].as_f64(), "{page}");
         }
         assert_eq!(page["widths"], json!([480, 960, 1600]));
-        let placed = &page["placements"][0];
+        let placed = &snap["fields"][i];
         assert_eq!(
-            (&placed["box"], &placed["source"], &placed["personId"]),
+            (&placed["box"], &placed["source"], &placed["ownerId"]),
             (&v["box"], &json!("ordinary"), &json!("1"))
         );
         assert_eq!(
-            (&placed["kind"], &placed["label"]),
+            (&placed["type"], &placed["label"]),
             (&json!("text"), &json!(format!("t{i}")))
         );
     }
-    let anchored = first[4]["placements"].as_array().unwrap();
+    let anchored = &snap["fields"].as_array().unwrap()[4..];
     assert_eq!(anchored.len(), 2);
     for one in anchored {
         assert_eq!(
-            (&one["source"], &one["query"], &one["kind"]),
+            (&one["source"], &one["query"], &one["type"]),
             (&json!("anchor"), &json!("Sign"), &json!("signHere"))
         );
     }
@@ -3318,4 +3318,274 @@ async fn page_window() {
     .await;
     assert_eq!(answer.status(), 200);
     assert_eq!(get(&image(2, 480, &revision)).await.status(), 200);
+}
+
+/// Placing, moving and sizing one field as the page of the console does it.
+async fn field_box() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let pages = [
+        common::pdf::Page::with_text("Sign"),
+        common::pdf::Page::with_text("").rotate(90),
+    ];
+    let mut signer = common::person(1, 1);
+    signer["tabs"] = json!({"signHereTabs":[{"anchorString":"Sign"}],
+        "textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"600","yPosition":"5","tabLabel":"raw"}],
+        "radioGroupTabs":[{"documentId":"1","groupName":"g","radios":[
+            {"pageNumber":"1","xPosition":"10","yPosition":"300","value":"a"},
+            {"pageNumber":"1","xPosition":"10","yPosition":"330","value":"b"}]}]});
+    let mut copy = common::person(3, 3);
+    copy["email"] = json!("copy@example.com");
+    let definition = json!({"status":"created","emailSubject":"Fields",
+        "documents":[common::inline_doc(1,&common::pdf::pdf(&pages)), common::inline_doc(2,&common::pdf::letter_hello())],
+        "recipients":{"signers":[signer, common::person(2, 2)],"carbonCopies":[copy]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let path = format!("envelopes/{id}");
+    let place = async |edits: Value| {
+        let now = console_snapshot(&app, &c, &s, id).await;
+        let edits = json!({"edits":edits});
+        let answer = write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &path,
+            now["revision"].as_str(),
+            &edits,
+        )
+        .await;
+        let status = answer.status().as_u16();
+        let after = console_snapshot(&app, &c, &s, id).await;
+        if status != 200 {
+            assert_eq!(after["fields"], now["fields"]);
+        }
+        (status, after)
+    };
+    let edit = |id: Option<&str>, t: &str, owner: &str, page: u32, at: [f64; 4]| {
+        let mut edit = json!({"op":"place","type":t,"ownerId":owner,"documentId":"1","page":page,
+            "box":{"x":at[0] as i64,"y":at[1] as i64,"width":at[2] as i64,"height":at[3] as i64}});
+        if let Some(id) = id {
+            edit["id"] = json!(id);
+        }
+        edit
+    };
+    let new =
+        |t: &str, owner: &str, page: u32, at: [f64; 4]| json!([edit(None, t, owner, page, at)]);
+    // Never on pages that nobody has measured.
+    assert_eq!(
+        place(new("text", "1", 1, [10., 10., 120., 17.])).await.0,
+        400
+    );
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+
+    let find = |snap: &Value, test: &dyn Fn(&Value) -> bool| {
+        let all = snap["fields"].as_array().unwrap();
+        all.iter().find(|f| test(f)).cloned().unwrap_or_default()
+    };
+    // Every type fits exactly into the last corner of the turned page, and
+    // not one unit further.
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    let types = snap["fieldTypes"].as_array().unwrap();
+    assert_eq!(types.len(), 16);
+    let revision = snap["documents"][0]["revision"].clone();
+    let mut last = snap.clone();
+    for one in types {
+        let t = one["type"].as_str().unwrap();
+        let [w, h] = ["width", "height"].map(|k| one[k].as_f64().unwrap());
+        let corner = [792.0 - w, 612.0 - h, w, h];
+        for over in [[1., 0., 0., 0.], [0., 1., 0., 0.]] {
+            let at = [0, 1, 2, 3].map(|i| corner[i] + over[i]);
+            assert_eq!(place(new(t, "2", 2, at)).await.0, 400, "{t}");
+        }
+        let (status, after) = place(new(t, "2", 2, corner)).await;
+        assert_eq!(status, 200, "{t}");
+        let made = find(&after, &|f| f["type"] == t && f["ownerId"] == "2");
+        assert_eq!(
+            made["box"],
+            json!({"x":corner[0] as i64,"y":corner[1] as i64,"width":w as i64,"height":h as i64}),
+            "{t}"
+        );
+        assert_eq!(
+            (&made["page"], &made["source"]),
+            (&json!(2), &json!("ordinary"))
+        );
+        last = after;
+    }
+    // The pages stay as they are.
+    assert_eq!(
+        (
+            &last["documents"][0]["state"],
+            &last["documents"][0]["revision"]
+        ),
+        (&json!("ready"), &revision)
+    );
+
+    for (why, bad) in [
+        (
+            "a copy takes no fields",
+            new("text", "3", 1, [10., 10., 50., 17.]),
+        ),
+        ("nobody", new("text", "9", 1, [10., 10., 50., 17.])),
+        ("no page", new("text", "1", 3, [10., 10., 50., 17.])),
+        ("no size", new("text", "1", 1, [10., 10., 0., 17.])),
+        ("outside", new("text", "1", 1, [-1., 10., 50., 17.])),
+        ("no such type", new("radio", "1", 1, [10., 10., 12., 12.])),
+        (
+            "too small a signature",
+            new("signHere", "1", 1, [10., 10., 69., 20.]),
+        ),
+    ] {
+        assert_eq!(place(bad).await.0, 400, "{why}");
+    }
+
+    // One that lies over the edge stays as it was sent until it is moved.
+    let raw = find(&last, &|f| f["label"] == "raw");
+    assert_eq!(raw["box"], json!({"x":600,"y":5,"width":120,"height":17}));
+    let key = raw["id"].as_str().unwrap();
+    assert_eq!(
+        place(json!([edit(
+            Some(key),
+            "text",
+            "1",
+            1,
+            [600., 6., 120., 17.]
+        )]))
+        .await
+        .0,
+        400
+    );
+    // The person, the page and the place at once.
+    let (status, after) = place(json!([edit(
+        Some(key),
+        "text",
+        "2",
+        2,
+        [20., 30., 120., 17.]
+    )]))
+    .await;
+    assert_eq!(status, 200);
+    let moved = find(&after, &|f| f["id"] == key);
+    assert_eq!(
+        (&moved["ownerId"], &moved["page"], &moved["box"]["x"]),
+        (&json!("2"), &json!(2), &json!(20))
+    );
+    let one_line = async || {
+        let mut tx = e.store.begin().await.unwrap();
+        let viewer = signxline_store::Viewer {
+            user: e.sender_a.id,
+            admin: false,
+        };
+        let rows = tx
+            .tabs(e.a.id, &viewer, id, &Default::default())
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let row = rows.iter().find(|t| t.tab_id.to_string() == key).unwrap();
+        (row.props.auto_width, row.props.one_line)
+    };
+    // A move doesn't change how its text is drawn, a new size does.
+    assert_eq!(one_line().await, (true, true));
+    // Two edits of one field in a batch: the last one stays.
+    let twice = json!([
+        edit(Some(key), "text", "1", 2, [20., 30., 120., 17.]),
+        edit(Some(key), "text", "2", 1, [21., 31., 90., 40.])
+    ]);
+    let (status, after) = place(twice).await;
+    assert_eq!(status, 200);
+    let moved = find(&after, &|f| f["id"] == key);
+    assert_eq!(
+        (&moved["ownerId"], &moved["page"], &moved["box"]),
+        (
+            &json!("2"),
+            &json!(1),
+            &json!({"x":21,"y":31,"width":90,"height":40})
+        )
+    );
+    assert_eq!(one_line().await, (false, false));
+
+    // The height of a signature follows its width.
+    let sign = find(&after, &|f| {
+        f["type"] == "signHere" && f["source"] == "ordinary"
+    });
+    let sign = sign["id"].as_str().unwrap();
+    for (width, height) in [(70, 20), (99, 28), (280, 80)] {
+        let at = [5., 5., f64::from(width), f64::from(height)];
+        let (status, after) = place(json!([edit(Some(sign), "signHere", "2", 1, at)])).await;
+        assert_eq!(status, 200);
+        let made = find(&after, &|f| f["id"] == sign);
+        assert_eq!(
+            (&made["box"]["width"], &made["box"]["height"]),
+            (&json!(width), &json!(height))
+        );
+    }
+
+    // What was made from a text stays there, and an option in its group.
+    let anchored = find(&after, &|f| f["source"] == "anchor");
+    let at = [50., 50., 140., 40.];
+    assert_eq!(
+        place(json!([edit(
+            anchored["id"].as_str(),
+            "signHere",
+            "1",
+            1,
+            at
+        )]))
+        .await
+        .0,
+        400
+    );
+    let radio = find(&after, &|f| f["type"] == "radio");
+    let radio = radio["id"].as_str();
+    for (owner, page, size) in [("2", 1, 12.), ("1", 1, 13.)] {
+        assert_eq!(
+            place(json!([edit(
+                radio,
+                "radio",
+                owner,
+                page,
+                [40., 300., size, size]
+            )]))
+            .await
+            .0,
+            400
+        );
+    }
+    let (status, after) = place(json!([edit(radio, "radio", "1", 2, [40., 300., 12., 12.])])).await;
+    assert_eq!(status, 200);
+    let made = find(&after, &|f| f["id"].as_str() == radio);
+    assert_eq!((&made["page"], &made["box"]["x"]), (&json!(2), &json!(40)));
+    let other = find(&after, &|f| {
+        f["type"] == "radio" && f["id"].as_str() != radio
+    });
+    assert_eq!(
+        (&other["page"], &other["box"]["x"]),
+        (&json!(1), &json!(10))
+    );
+
+    // Nobody gets a field on a file they may not see.
+    let mut blind = common::person(1, 1);
+    blind["excludedDocuments"] = json!([1]);
+    let definition = json!({"status":"created","emailSubject":"Hidden","enforceSignerVisibility":true,
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello()), common::inline_doc(2,&common::pdf::letter_hello())],
+        "recipients":{"signers":[blind, common::person(2, 2)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let path = format!("envelopes/{id}");
+    for (owner, status) in [("1", 400), ("2", 200)] {
+        let now = console_snapshot(&app, &c, &s, id).await;
+        let edits = json!({"edits":new("text", owner, 1, [10., 10., 50., 17.])});
+        let answer = write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &path,
+            now["revision"].as_str(),
+            &edits,
+        )
+        .await;
+        assert_eq!(answer.status(), status, "{owner}");
+    }
 }

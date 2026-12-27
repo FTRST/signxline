@@ -39,7 +39,7 @@ function store() {
   <template v-else>
   <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
   <People v-if="work.base" :work="work" @lost="emit('lost')" />
-  <Pages v-if="work.base?.documents.length" :snapshot="work.base" @lost="emit('lost')" @stale="emit('stale')" />
+  <Pages v-if="work.base?.documents.length" :snapshot="work.base" :work="work" @lost="emit('lost')" @stale="emit('stale')" />
   <Notices v-if="work.base" :work="work" @store="store" />
   <form @submit.prevent="store">
     <h3>{{ words.title }}</h3>

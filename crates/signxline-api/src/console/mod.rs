@@ -2,6 +2,7 @@
 mod assets;
 mod dependencies;
 mod edit;
+mod fields;
 mod pages;
 mod people;
 mod policy;

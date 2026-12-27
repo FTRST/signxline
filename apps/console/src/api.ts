@@ -148,6 +148,7 @@ export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
   documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[]; missing: Missing[];
+  fields: FieldInfo[]; fieldTypes: FieldType[];
   notice: Notice; defaults: Notice; workflow: WorkflowInfo;
   version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
@@ -180,10 +181,16 @@ export async function download(input: FileKey): Promise<Blob> {
 }
 
 /** A page as it is displayed, in 1/72 inch. The server has turned it already. */
-export interface PageInfo { number: number; width: number; height: number; widths: number[]; placements: PlacementInfo[] }
-export interface PlacementInfo extends Id {
-  source: "ordinary" | "anchor" | "imported"; query?: string; personId: string; kind: string; label: string; box: Box;
+export interface PageInfo { number: number; width: number; height: number; widths: number[] }
+export interface FieldInfo extends Id, Spot {
+  label: string; source: "ordinary" | "anchor" | "imported"; query?: string;
 }
+/** Where a field is and whose it is. */
+export interface Spot { type: string; ownerId: string; documentId: string; page: number; box: Box }
+/** The size a new field of a type gets. A scaled one keeps its shape. */
+export interface FieldType { type: string; width: number; height: number; scaled: boolean }
+/** Without an ID the field is a new one. */
+export interface PlaceEdit extends Spot { op: "place"; id?: string }
 /** A text that fields should be placed at and that no file has. */
 export interface Missing extends Id { personId: string; query: string; kind: string; required: boolean }
 export interface WindowInfo { pages: PageInfo[] }
@@ -218,6 +225,7 @@ export type Edit = { op: TextOp; value: string }
   | { op: "replaceFile"; id: string; handle: string; deleteIds: string[] }
   | { op: "removeFile"; id: string; deleteIds: string[] }
   | PersonEdit
+  | PlaceEdit
   | { op: "removePerson"; id: string; deleteIds: string[]; assign: Assignment[] };
 export type Kind = "signer" | "carbonCopy" | "certifiedDelivery";
 /** Without an accessCode the stored one stays, an empty one removes it. */
