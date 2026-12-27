@@ -63,16 +63,16 @@ use signxline_oauth::{random, token};
 use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
-    BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx,
-    Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived, Detach, DisclosureRow,
-    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, HmacKeyRow,
-    InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, LostCodes,
-    MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, PageImageRow,
-    PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow, RefreshToken, RefreshUse,
-    Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow,
-    SigningSessionRow, SigningTx, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User,
-    UserStatus, ViewUse, Viewer,
+    Account, AccountChange, AccountFieldRow, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow,
+    AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse,
+    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived,
+    Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow,
+    EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse,
+    LoginSession, LostCodes, MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery,
+    NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow,
+    RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled,
+    SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, SourceState, Store, StoreError,
+    TabFilter, TabRow, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -1551,6 +1551,16 @@ insert_bulk_list(owner: signxline_store::Owner, list: &signxline_store::BulkList
 replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &str) -> Result<bool, StoreError>;
 delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
 audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
+}
+forward_tx! { AccountSettingsTx,
+    lock_account_settings(account: AccountId) -> Result<Value, StoreError>;
+    set_account_settings(account: AccountId, settings: &Value) -> Result<(), StoreError>;
+    append_account_change(change: &AccountChange) -> Result<u64, StoreError>;
+    account_changes(account: AccountId) -> Result<Vec<(u64, AccountChange)>, StoreError>;
+    account_fields(account: AccountId) -> Result<Vec<AccountFieldRow>, StoreError>;
+    insert_account_field(field: &AccountFieldRow) -> Result<u32, StoreError>;
+    update_account_field(field: &AccountFieldRow) -> Result<bool, StoreError>;
+    delete_account_field(account: AccountId, field_id: u32) -> Result<bool, StoreError>;
 }
 forward_tx! { WorkflowTx,
 notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;

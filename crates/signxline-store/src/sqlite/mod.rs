@@ -1,5 +1,6 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+mod account_settings;
 mod bulk;
 mod completion;
 mod connect;
@@ -144,6 +145,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "bulk",
         sql: include_str!("../../migrations/sqlite/0018_bulk.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "account_settings",
+        sql: include_str!("../../migrations/sqlite/0019_account_settings.sql"),
     },
 ];
 
@@ -1387,7 +1393,7 @@ impl Tx for SqliteTx {
         sqlx::query(
             "INSERT INTO account (id, name, wrapped_key, settings, created_at) VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
-                name = excluded.name, wrapped_key = excluded.wrapped_key, settings = excluded.settings",
+                name = excluded.name, wrapped_key = excluded.wrapped_key",
         )
         .bind(a.id.to_string())
         .bind(&a.name)
