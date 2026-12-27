@@ -128,6 +128,9 @@ pub(crate) fn events(
     let actor = match action {
         // Changes no status, so there is nothing to read it off.
         Action::AuthenticationFailed { recipient_id } => {
+            if after.route_plan.skipped.contains(recipient_id) {
+                return vec![];
+            }
             let event = ConnectEvent::RecipientAuthenticationFailed;
             return vec![(event, Some(*recipient_id))];
         }
@@ -169,7 +172,11 @@ fn between(
         let old = old.get(&r.recipient_id).map(|r| r.status_times);
         old.unwrap_or_default()
     };
-    let mut recipients: Vec<&RecipientState> = after.recipients.iter().collect();
+    let mut recipients: Vec<&RecipientState> = after
+        .recipients
+        .iter()
+        .filter(|r| !after.route_plan.skipped.contains(&r.recipient_id))
+        .collect();
     recipients.sort_by_key(|r| (r.routing_order, r.recipient_id));
     let (acting, others): (Vec<_>, Vec<_>) = recipients
         .into_iter()

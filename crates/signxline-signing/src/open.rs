@@ -63,6 +63,15 @@ pub(crate) async fn open(
         }
         Opening::Unknown => return Err(SigningError::UnknownLink),
     };
+    entered(&state, opened, &headers).await
+}
+
+/// The answer to whoever has just got a session.
+pub(crate) async fn entered(
+    state: &SigningState,
+    opened: Opened,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, SigningError> {
     let Opened {
         session,
         secret,
@@ -71,9 +80,9 @@ pub(crate) async fn open(
     } = opened;
     let framed = view.is_some_and(|view| !view.frame_ancestors.is_empty());
     let cookie = session::cookie(&state.config, session.id, &secret, framed);
-    let now = Visit::of(&state, writer, &headers)
+    let now = Visit::of(state, writer, headers)
         .await?
-        .state(&state)
+        .state(state)
         .await?;
     let mut body = json!({ "id": session.id, "state": now });
     if framed {

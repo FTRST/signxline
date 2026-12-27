@@ -18,7 +18,7 @@ test("weekly issue accepts only known cells", () => {
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
   validate([cell]);
-  for (const change of [{ scenario: 14 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
+  for (const change of [{ scenario: 22 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
     assert.throws(() => validate([{ ...cell, ...change }]));
   }
 });

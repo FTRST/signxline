@@ -178,15 +178,60 @@ pub(crate) async fn go(
     ))
 }
 
-fn check_document(f: &Fresh, id: u32) -> Result<(), Error> {
-    if !f
-        .documents
-        .iter()
-        .any(|d| d.document_id == id && d.envelope_id == f.envelope.id)
-    {
-        return Err(Error::Fault(StatusCode::NOT_FOUND));
+use signxline_core::visibility::Audience;
+use signxline_store::{DocumentRow, SessionGrant};
+
+pub(crate) struct VisibleContent<'a> {
+    pub documents: Vec<&'a DocumentRow>,
+    pub hashes: Vec<(u32, [u8; 32])>,
+    pub fields: Vec<PlacedField>,
+}
+
+impl VisibleContent<'_> {
+    fn require_visible(&self, id: u32) -> Result<(), Error> {
+        if self.documents.iter().any(|d| d.document_id == id) {
+            Ok(())
+        } else {
+            Err(Error::Fault(StatusCode::NOT_FOUND))
+        }
     }
-    Ok(())
+}
+
+pub(crate) fn visible_content(f: &Fresh, grant: SessionGrant) -> Result<VisibleContent<'_>, Error> {
+    let at = grant.at;
+    if at.account != f.envelope.account_id
+        || at.envelope != f.envelope.id
+        || !f.session.as_ref().is_some_and(|s| {
+            s.id == grant.session && s.guid == at.guid && s.auth_version == at.auth_version
+        })
+    {
+        return Err(Error::SessionOver);
+    }
+    let r = f
+        .recipients
+        .iter()
+        .find(|r| {
+            r.recipient_id_guid == at.guid
+                && r.recipient_id == at.recipient
+                && r.auth_version == at.auth_version
+        })
+        .ok_or(Error::SessionOver)?;
+    let documents = f.visible_documents(Audience::Recipient(at.guid, at.auth_version));
+    let hashes = documents
+        .iter()
+        .map(|d| {
+            (
+                d.document_id,
+                *f.working_hashes.get(&d.document_id).unwrap_or(&d.sha256),
+            )
+        })
+        .collect::<Vec<_>>();
+    let fields = project(f, r, &hashes);
+    Ok(VisibleContent {
+        documents,
+        hashes,
+        fields,
+    })
 }
 fn failed(e: pages::Failed) -> Error {
     match e {
@@ -197,14 +242,15 @@ fn failed(e: pages::Failed) -> Error {
 pub(crate) async fn pages(
     state: &SigningState,
     writer: &Writer,
-    f: &Fresh,
+    visible: &VisibleContent<'_>,
     id: u32,
 ) -> Result<(Vec<PageBox>, Vec<String>), Error> {
-    check_document(f, id)?;
-    let pages = pages::page_list_of(&state.api, writer.account(), f.envelope.id, id)
+    visible.require_visible(id)?;
+    let grant = writer.signer().ok_or(Error::SessionOver)?;
+    let pages = pages::page_list_of(&state.api, writer.account(), grant, id)
         .await
         .map_err(failed)?;
-    let text = pages::document_text(&state.api, writer.account(), f.envelope.id, id, pages.len())
+    let text = pages::document_text(&state.api, writer.account(), grant, id, pages.len())
         .await
         .unwrap_or_else(|_| {
             tracing::warn!(document = id, "no text for the pages of a document");
@@ -236,11 +282,12 @@ pub(crate) async fn image(
     Query(width): Query<Width>,
 ) -> Result<Response, Error> {
     readable(&s)?;
-    check_document(&s.fresh, p.doc)?;
+    let grant = s.writer.signer().ok_or(Error::SessionOver)?;
+    visible_content(&s.fresh, grant)?.require_visible(p.doc)?;
     pages::page_image_of(
         &state.api,
         s.writer.account(),
-        s.fresh.envelope.id,
+        grant,
         p.doc,
         p.page,
         width.width,
@@ -254,7 +301,8 @@ pub(crate) async fn text(
     Path(p): Path<Page>,
 ) -> Result<Json<Value>, Error> {
     readable(&s)?;
-    let (_, texts) = pages(&state, &s.writer, &s.fresh, p.doc).await?;
+    let visible = visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
+    let (_, texts) = pages(&state, &s.writer, &visible, p.doc).await?;
     let t = texts
         .get(p.page.wrapping_sub(1) as usize)
         .ok_or(Error::Fault(StatusCode::NOT_FOUND))?;
@@ -266,29 +314,23 @@ pub(crate) async fn content(
     s: Signer,
 ) -> Result<Json<Value>, Error> {
     readable(&s)?;
-    let mut docs = s.fresh.documents.iter().collect::<Vec<_>>();
-    docs.sort_by_key(|d| (d.order, d.document_id));
+    let visible = visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
     let mut documents = vec![];
-    let mut hashes = vec![];
-    for d in docs {
-        let (sizes, texts) = pages(&state, &s.writer, &s.fresh, d.document_id).await?;
+    for d in &visible.documents {
+        let (sizes, texts) = pages(&state, &s.writer, &visible, d.document_id).await?;
         let list = sizes
             .iter()
             .zip(texts)
             .map(|(p, t)| json!({"width":p.width,"height":p.height,"hasText":t.chars().any(|c| !c.is_whitespace() && c != char::REPLACEMENT_CHARACTER)}))
             .collect::<Vec<_>>();
         documents.push(json!({"id":d.document_id,"name":d.name,"pages":list}));
-        hashes.push((
-            d.document_id,
-            *s.fresh
-                .working_hashes
-                .get(&d.document_id)
-                .unwrap_or(&d.sha256),
-        ));
     }
     let signed = s.recipient.signed_hash.is_some();
-
-    let placed = project(&s.fresh, &s.recipient, &hashes);
+    let VisibleContent {
+        fields: placed,
+        hashes,
+        ..
+    } = visible;
     let mut adopted = json!({});
     if signed {
         for p in &placed {
@@ -369,6 +411,13 @@ pub(crate) fn project(
             continue;
         };
         let radios = children.remove(&t.tab_id.0).unwrap_or_default();
+        // Never expose a partial set of choices or its shared answer.
+        if radios
+            .iter()
+            .any(|r| !docs.iter().any(|d| Some(d.0) == r.document_id))
+        {
+            continue;
+        }
         let mut places = if kind == Kind::RadioGroup {
             radios
                 .iter()

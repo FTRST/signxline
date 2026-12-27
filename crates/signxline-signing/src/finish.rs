@@ -74,8 +74,16 @@ impl From<Error> for Problem {
     }
 }
 type Answers = BTreeMap<Uuid, Value>;
-fn answers(body: &Final, f: &Fresh, r: &mut RecipientRow) -> Result<Answers, Problem> {
-    let (revision, fields) = fields_of(f, r);
+fn answers(
+    body: &Final,
+    f: &Fresh,
+    r: &mut RecipientRow,
+    grant: signxline_store::SessionGrant,
+) -> Result<Answers, Problem> {
+    if !f.signing_access_complete() {
+        return Err(Error::Conflict.into());
+    }
+    let (revision, fields) = fields_of(f, grant)?;
     if body.revision != hex(revision) {
         return Err(Error::Conflict.into());
     }
@@ -211,7 +219,12 @@ async fn decide(
         let step = screen(f, &recipient, s.disclosure.as_ref());
         let (action, values) = match &decision {
             Ok(body) if step == Step::Fields => {
-                let values = match answers(body, f, &mut recipient) {
+                let values = match answers(
+                    body,
+                    f,
+                    &mut recipient,
+                    s.writer.signer().ok_or(ApiError::EnvelopeInvalidStatus)?,
+                ) {
                     Ok(v) => v,
                     Err(p) => return unchanged(Some(p)),
                 };
@@ -233,8 +246,18 @@ async fn decide(
             .map(str::to_owned);
         let next =
             apply(&f.state(), &action, target.now).map_err(|_| ApiError::EnvelopeInvalidStatus)?;
-        let own =
-            values.is_some() && s.session.view.is_none() && recipient.client_user_id.is_none();
+        let own = values.is_some()
+            && s.session.view.is_none()
+            // The device is the host's.
+            && recipient.host.is_none()
+            && signxline_api::download::file_rights(
+                f,
+                &signxline_store::DownloadTarget::Recipient {
+                    guid: recipient.recipient_id_guid,
+                    version: recipient.auth_version,
+                },
+            )
+            .own_copy;
         let mut change = Change::new(next, (None, own));
         change.signing = Some(SigningChange {
             recipient,
@@ -278,8 +301,13 @@ pub(crate) async fn later(
     let redirect = visit.redirect(&state, "cancel").await?;
     let target = Target::new(&state.api, &visit.writer, grant.at.envelope, None);
     signxline_api::entry::leave(&target).await?;
+    let step = if visit.is_guest() {
+        Step::Returned
+    } else {
+        Step::Later
+    };
     Ok(Json(State {
         redirect,
-        ..State::only(Step::Later, state.api.session_idle)
+        ..State::only(step, state.api.session_idle)
     }))
 }

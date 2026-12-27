@@ -8,10 +8,14 @@ export async function snapshot(folder) {
   return (await readdir(folder)).filter(name => name.endsWith(".eml"));
 }
 
+function recipient(headers) {
+  const address = /^To:\s*(.*)$/im.exec(headers.replace(/\r?\n[ \t]+/g, " "))?.[1];
+  return /<([^>]+)>/.exec(address)?.[1] ?? address;
+}
+
 function invitation(text, to) {
   const [headers, ...body] = text.replaceAll("\r\n", "\n").split("\n\n");
-  const address = /^To:\s*(.*)$/im.exec(headers.replace(/\n[ \t]+/g, " "))?.[1];
-  if ((/<([^>]+)>/.exec(address)?.[1] ?? address) !== to) return;
+  if (recipient(headers) !== to) return;
   const boundary = /boundary="?([^"\s;]+)/i.exec(headers)?.[1];
   if (!boundary || !body.join("\n\n").includes(`--${boundary}--`)) return;
   for (const part of body.join("\n\n").split(`--${boundary}`)) {
@@ -22,6 +26,16 @@ function invitation(text, to) {
       : raw.replace(/=\n/g, "").replace(/=([a-f0-9]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
     return plain.match(/https:\/\/sign\.example\.test\/s\/[\w-]+/)?.[0];
   }
+}
+
+export async function mailCount(folder, since, to) {
+  let count = 0;
+  for (const name of await snapshot(folder)) {
+    if (since.includes(name)) continue;
+    const text = await readFile(join(folder, name), "utf8");
+    if (recipient(text.split(/\r?\n\r?\n/)[0]) === to) count++;
+  }
+  return count;
 }
 
 export async function waitForInvitation(folder, since, to, pause = () => sleep(250)) {

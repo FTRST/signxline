@@ -1,5 +1,5 @@
 import type { Locator } from "playwright-core";
-import { test, expect, button, sign, done, audit } from "./fixtures";
+import { test, expect, button, sign, done, audit, review } from "./fixtures";
 
 test("read and sign with the keyboard", async ({ page, server }) => {
   async function tabTo(target: Locator) {
@@ -97,4 +97,25 @@ test("opening and returning screens", async ({ page, server }) => {
   await button(page, "Finish later").click();
   await expect(page.locator("h1")).toHaveText("One moment…");
   await audit(page);
+});
+
+test("a guest signs on the device of a host", async ({ page, server }) => {
+  const envelope = await server.send({ hosted: true, accessCode: "Guest 7" });
+  await page.goto(await envelope.view(false));
+  await expect(page.locator("h1")).toHaveText("Is Test Signer with you?");
+  await audit(page);
+  const before = page.url();
+  await button(page, "Test Signer is here").click();
+  await page.getByRole("textbox").fill("Guest 7");
+  await audit(page);
+  await button(page, "Continue").click();
+  await expect(page.locator("h1")).toHaveText("Are you Test Signer?");
+  await expect(page.locator("h1")).toBeFocused();
+  expect(page.url()).not.toBe(before);
+  await audit(page);
+  // The guest's session outlives a reload, and the host's doesn't come back.
+  await page.reload();
+  await button(page, "Yes, I’m Test Signer").click();
+  await review(page);
+  await expect(sign(page)).toBeVisible();
 });

@@ -17,6 +17,8 @@ use crate::write::{Target, Writer, append_audit, audit_effect};
 pub enum MailEnd {
     /// The mail server has taken it.
     Sent,
+    /// No longer applicable before handoff.
+    Dropped,
     /// It is given up, and each attempt was refused.
     Failed,
     /// It is given up or no longer applies, and the result of an attempt isn't
@@ -33,13 +35,11 @@ pub struct EndedMail<'a> {
     pub kind: MailKind,
     /// The `recipientId` it was for; none for the sender.
     pub to: Option<u32>,
+    pub notice: Option<signxline_store::NoticeStamp>,
     pub end: MailEnd,
 }
 
-/// Records in `tx` the mails to `recipient` that are still queued and may have
-/// arrived, before the recipient is deleted and these with them. A worker may be
-/// sending one: whatever comes of that, it finds nothing to record it for. One
-/// that nobody got needs no word.
+/// Record pending notices and uncertain deliveries before removing their rows.
 pub(crate) async fn settle_removed(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
@@ -51,9 +51,20 @@ pub(crate) async fn settle_removed(
         let ended = EndedMail {
             account: &target.writer.account,
             envelope,
+            notice: mail.notice,
             kind: mail.kind,
             to: Some(recipient.recipient_id),
-            end: MailEnd::Unconfirmed,
+            end: if mail.notice.is_some()
+                && tx
+                    .mail_place(mail.id)
+                    .await
+                    .map_err(store_error)?
+                    .is_some_and(|m| !m.in_doubt)
+            {
+                MailEnd::Dropped
+            } else {
+                MailEnd::Unconfirmed
+            },
         };
         record_mail(&mut *tx, target.state, &ended, target.now).await?;
     }
@@ -69,17 +80,27 @@ pub async fn record_mail(
     now: OffsetDateTime,
 ) -> Result<(), ApiError> {
     let action = match mail.end {
+        MailEnd::Dropped => "mail_dropped",
         MailEnd::Sent => "mail_sent",
         MailEnd::Failed => "mail_failed",
         MailEnd::Unconfirmed => "mail_unconfirmed",
     };
     let kind = match mail.kind {
+        MailKind::Reminder => "reminder",
+        MailKind::Warning => "warning",
         MailKind::Invitation => "invitation",
         MailKind::Declined => "declined",
         MailKind::Voided => "voided",
         MailKind::Completed => "completed",
+        MailKind::NotSent => "not_sent",
+        MailKind::NoMatch => "no_match",
     };
     let mut details = BTreeMap::from([("mail".to_owned(), kind.to_owned())]);
+    if let Some(n) = mail.notice {
+        details.insert("generation".into(), n.generation.to_string());
+        details.insert("occurrence".into(), n.occurrence.to_string());
+        details.insert("address_version".into(), n.address_version.to_string());
+    }
     if let Some(to) = mail.to {
         details.insert("recipient_id".to_owned(), to.to_string());
     }

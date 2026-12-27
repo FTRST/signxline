@@ -9,10 +9,16 @@ use crate::ids::RecipientIdGuid;
 /// What a mail says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MailKind {
+    Reminder,
+    Warning,
     Invitation,
     Declined,
     Voided,
     Completed,
+    /// To the sender: a planned send went back to a draft.
+    NotSent,
+    /// To the sender: no condition held, and a signer was skipped.
+    NoMatch,
 }
 
 /// Whom a mail goes to.
@@ -67,7 +73,11 @@ pub struct MailSide<'a> {
 impl<'a> MailSide<'a> {
     /// The recipients who get mail at all, by routing order, then ID.
     fn mailed(self) -> Vec<(&'a MailRecipient, &'a RecipientState)> {
-        let states = self.state.recipients.iter();
+        let states = self
+            .state
+            .recipients
+            .iter()
+            .filter(|r| !self.state.route_plan.skipped.contains(&r.recipient_id));
         let states: HashMap<u32, &RecipientState> = states.map(|r| (r.recipient_id, r)).collect();
         let mut out: Vec<_> = self
             .recipients

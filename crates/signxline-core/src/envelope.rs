@@ -143,7 +143,7 @@ impl RecipientStatus {
         matches!(self, Self::Created | Self::Sent)
     }
 
-    fn is_done(self) -> bool {
+    pub(crate) fn is_done(self) -> bool {
         matches!(self, Self::Completed | Self::Declined)
     }
 }
@@ -259,6 +259,7 @@ impl RecipientState {
 /// What the state machine knows of an envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeState {
+    pub route_plan: crate::workflow::RoutePlan,
     pub status: EnvelopeStatus,
     pub folder: Folder,
     pub deleted_at: Option<OffsetDateTime>,
@@ -281,6 +282,7 @@ impl EnvelopeState {
         }
         Self {
             status: EnvelopeStatus::Created,
+            route_plan: Default::default(),
             folder: Folder::Draft,
             deleted_at: None,
             current_routing_order: None,
@@ -294,7 +296,7 @@ impl EnvelopeState {
     /// Whether the envelope waits only for `Finalize`: it is open, and
     /// everyone who can act has (Plan 1.5 spec §4.4).
     pub fn all_acted(&self) -> bool {
-        self.status.is_open() && lowest_pending_order(&self.recipients).is_none()
+        crate::workflow::can_finalize(self)
     }
 }
 
@@ -403,10 +405,46 @@ pub fn apply(
     action: &Action,
     now: OffsetDateTime,
 ) -> Result<Transition, TransitionError> {
+    apply_inner(state, action, now, false)
+}
+
+/// A failed workflow cannot seal, even if everyone has acted.
+pub fn apply_after_failure(
+    state: &EnvelopeState,
+    action: &Action,
+    now: OffsetDateTime,
+) -> Result<Transition, TransitionError> {
+    if !matches!(action, Action::Move(_) | Action::Void { .. }) {
+        return Err(TransitionError::InvalidStatus);
+    }
+    apply_inner(state, action, now, true)
+}
+
+fn apply_inner(
+    state: &EnvelopeState,
+    action: &Action,
+    now: OffsetDateTime,
+    failed: bool,
+) -> Result<Transition, TransitionError> {
     // A draft in the bin is read-only until it is restored (spec §8.5).
     if state.status == EnvelopeStatus::Created
         && state.folder == Folder::RecycleBin
         && !matches!(action, Action::Move(_))
+    {
+        return Err(TransitionError::InvalidStatus);
+    }
+    if state.status.is_open()
+        && (!state.route_plan.gates.is_empty()
+            || state.route_plan.phase == crate::workflow::RoutePhase::Held)
+        && matches!(
+            action,
+            Action::AddRecipient(_)
+                | Action::RemoveRecipient { .. }
+                | Action::ChangeRecipient {
+                    routing_order: Some(_),
+                    ..
+                }
+        )
     {
         return Err(TransitionError::InvalidStatus);
     }
@@ -415,7 +453,7 @@ pub fn apply(
     match action {
         Action::Send => send(&mut next, now, &mut effects)?,
         Action::Void { reason } => {
-            if !next.status.is_open() || next.all_acted() {
+            if !next.status.is_open() || (!failed && next.all_acted()) {
                 return Err(TransitionError::CannotVoidInvalidState);
             }
             if reason.trim().is_empty() {
@@ -443,7 +481,7 @@ pub fn apply(
         Action::RemoveRecipient { recipient_id } => {
             remove_recipient(&mut next, *recipient_id, now, &mut effects)?
         }
-        Action::Move(target) => move_to(&mut next, *target, now, &mut effects)?,
+        Action::Move(target) => move_to(&mut next, *target, now, &mut effects, failed)?,
         Action::Delivered { recipient_id } => {
             delivered(&mut next, *recipient_id, now, &mut effects)?
         }
@@ -493,51 +531,11 @@ fn find(state: &EnvelopeState, recipient_id: u32) -> Result<usize, TransitionErr
         .ok_or(TransitionError::RecipientNotFound)
 }
 
-/// The lowest routing order with a recipient who can act and is not done.
-fn lowest_pending_order(recipients: &[RecipientState]) -> Option<u32> {
-    recipients
-        .iter()
-        .filter(|r| r.kind.can_act() && !r.status.is_done())
-        .map(|r| r.routing_order)
-        .min()
-}
-
-/// Routes an open envelope: the current order is the lowest one with a
-/// recipient who can act and has not completed, and every `created`
-/// recipient at or below it is activated (spec §8.1, D-0133). With no such
-/// recipient left the current order stays, and carbon copies follow it,
-/// until `Finalize` (Plan 1.5 spec §4.4).
-///
-/// Invariant after every action: no recipient above the current order is
-/// `sent`. One who is (the current order went down after an add or a
-/// change) has not acted yet, so it goes back to `created` and waits for
-/// its order again.
-fn route(state: &mut EnvelopeState, now: OffsetDateTime) {
-    let pending = lowest_pending_order(&state.recipients);
-    let Some(order) = pending.or(state.current_routing_order) else {
-        return;
-    };
-    state.current_routing_order = Some(order);
-    for r in &mut state.recipients {
-        if r.status == RecipientStatus::Created && r.routing_order <= order {
-            r.status = RecipientStatus::Sent;
-            r.status_times.sent = Some(now);
-        } else if r.status == RecipientStatus::Sent && r.routing_order > order {
-            r.status = RecipientStatus::Created;
-            r.status_times.sent = None;
-        }
-    }
-}
-
 /// A `sent` envelope is `delivered` once everyone who can act has opened it,
 /// those of later routing orders too (Plan 1.5 spec §4.1, D-0150). It never
 /// goes back to `sent`.
-fn settle_delivered(state: &mut EnvelopeState, now: OffsetDateTime) {
-    let all_opened = state
-        .recipients
-        .iter()
-        .filter(|r| r.kind.can_act())
-        .all(|r| r.status_times.delivered.is_some());
+pub(crate) fn settle_delivered(state: &mut EnvelopeState, now: OffsetDateTime) {
+    let all_opened = crate::workflow::actors(state).all(|r| r.status_times.delivered.is_some());
     if state.status == EnvelopeStatus::Sent && all_opened {
         state.status = EnvelopeStatus::Delivered;
         state.status_times.delivered = Some(now);
@@ -570,17 +568,20 @@ fn send(
         return Err(TransitionError::InvalidStatus);
     }
     if !state.has_documents
-        || !state
-            .recipients
-            .iter()
-            .any(|r| r.kind.can_act() && !r.status.is_done())
+        || crate::workflow::next_order(state).is_none()
+        || state.route_plan.gates.keys().any(|&order| {
+            !state
+                .recipients
+                .iter()
+                .any(|r| r.kind.can_act() && r.routing_order == order)
+        })
     {
         return Err(TransitionError::Incomplete);
     }
     state.status = EnvelopeStatus::Sent;
     state.folder = Folder::SentItems;
     state.status_times.sent = Some(now);
-    route(state, now);
+    crate::workflow::enter_order(state, now);
     effects.push(audit(
         "send",
         [(
@@ -588,6 +589,9 @@ fn send(
             order_text(state.current_routing_order),
         )],
     ));
+    if state.route_plan.phase == crate::workflow::RoutePhase::Held {
+        effects.push(audit("workflow_arm", []));
+    }
     Ok(())
 }
 
@@ -646,7 +650,7 @@ fn add_recipient(
     ));
     state.recipients.push(added);
     if open {
-        route(state, now);
+        crate::workflow::enter_order(state, now);
     }
     Ok(())
 }
@@ -674,7 +678,7 @@ fn change_recipient(
         state.recipients[idx].routing_order = order;
     }
     if open {
-        route(state, now);
+        crate::workflow::enter_order(state, now);
     }
     let r = &state.recipients[idx];
     effects.push(audit(
@@ -715,7 +719,7 @@ fn remove_recipient(
     }
     state.recipients.remove(idx);
     if open {
-        route(state, now);
+        crate::workflow::enter_order(state, now);
     }
     effects.push(audit(
         "remove_recipient",
@@ -731,6 +735,7 @@ fn move_to(
     target: Folder,
     now: OffsetDateTime,
     effects: &mut Vec<Effect>,
+    failed: bool,
 ) -> Result<(), TransitionError> {
     let from = state.folder;
     if target == Folder::Draft {
@@ -741,7 +746,7 @@ fn move_to(
     }
     match target {
         Folder::RecycleBin => {
-            if state.all_acted() {
+            if !failed && state.all_acted() {
                 return Err(TransitionError::CannotVoidInvalidState);
             }
             if state.status.is_open() {
@@ -789,7 +794,7 @@ fn actor_index(state: &EnvelopeState, recipient_id: u32) -> Result<usize, Transi
         return Err(TransitionError::InvalidStatus);
     }
     let idx = find(state, recipient_id)?;
-    if !state.recipients[idx].kind.can_act() {
+    if state.route_plan.skipped.contains(&recipient_id) || !state.recipients[idx].kind.can_act() {
         return Err(TransitionError::InvalidStatus);
     }
     Ok(idx)
@@ -815,7 +820,7 @@ fn delivered(
         r.status_times.completed = Some(now);
     }
     if certified {
-        route(state, now);
+        crate::workflow::enter_order(state, now);
     }
     effects.push(audit(
         "delivered",
@@ -837,7 +842,7 @@ fn completed(
     }
     r.status = RecipientStatus::Completed;
     r.status_times.completed = Some(now);
-    route(state, now);
+    crate::workflow::enter_order(state, now);
     effects.push(audit(
         "completed",
         [("recipient_id", recipient_id.to_string())],

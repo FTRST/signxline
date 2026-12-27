@@ -31,12 +31,12 @@ jobs:
           import { execFileSync } from "node:child_process";
 
           function validate(cells) {
-            if (!Array.isArray(cells) || cells.length > 13) throw Error("invalid list");
+            if (!Array.isArray(cells) || cells.length > 21) throw Error("invalid list");
             for (const c of cells) {
               if (Object.keys(c).sort().join() !== "language,result,scenario" ||
                   !["node","python","java","csharp"].includes(c.language) ||
-                  !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > 13 ||
-                  !["pass","fail","not_run"].includes(c.result)) throw Error("invalid cell");
+                  !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > 21 ||
+                  !["pass","fail","not_run","faulty"].includes(c.result)) throw Error("invalid cell");
             }
           }
 
@@ -53,9 +53,9 @@ jobs:
               lines.push("- " + language + " invalid report");
               continue;
             }
-            if (new Set(cells.map(c => c.scenario)).size !== 13) lines.push("- " + language + " incomplete");
+            if (new Set(cells.map(c => c.scenario)).size !== 21) lines.push("- " + language + " incomplete");
             for (const c of cells) {
-              if (c.result !== "pass") lines.push("- " + language + " " + c.scenario + " " + c.result);
+              if (!["pass","faulty"].includes(c.result)) lines.push("- " + language + " " + c.scenario + " " + c.result);
             }
           }
           const gh = (...args) => execFileSync("gh", ["issue", ...args, "--repo", process.env.GITHUB_REPOSITORY], {encoding:"utf8"});

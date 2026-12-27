@@ -186,6 +186,8 @@ async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
     };
     let rows = tx.recipients(e.account, &anyone, envelope).await.unwrap();
     let mail = MailRow {
+        notice: None,
+        carries_warning: false,
         id: Uuid::new_v4(),
         to: MailTarget::Recipient(rows[0].recipient_id_guid),
         kind: MailKind::Invitation,

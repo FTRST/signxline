@@ -18,6 +18,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use signxline_api::entry;
 use signxline_api::jobs::{self, JobFailure};
+use signxline_api::timers;
 use signxline_api::{ApiConfig, ApiError, ApiState};
 use signxline_connect::{Client, ConnectConfig, DeliverError, Deliverer, Lease};
 use signxline_core::JobId;
@@ -145,6 +146,7 @@ impl WorkerPool {
         let mut periodic = JoinSet::new();
         for (kind, period) in [
             (REPAIR_KIND, REPAIR_PERIOD),
+            (timers::REPAIR_KIND, Duration::from_secs(60)),
             (CONNECT_CLEANUP_KIND, CONNECT_CLEANUP_PERIOD),
             (SEAL_LISTS_KIND, SEAL_LISTS_PERIOD),
             (jobs::RESCUE_KIND, Duration::from_secs(3600)),
@@ -784,5 +786,39 @@ impl JobHandler for CompleteHandler {
         if let Ok(id) = serde_json::from_value(job.payload["envelopeId"].clone()) {
             jobs::completion_stuck(id);
         }
+    }
+}
+
+pub struct WorkflowHandler(pub Arc<ApiState>);
+
+#[async_trait]
+impl JobHandler for WorkflowHandler {
+    async fn run(&self, _app: &App, job: &Job) -> Result<(), JobError> {
+        if job.kind == timers::REPAIR_KIND {
+            return timers::repair_due(&self.0, 100)
+                .await
+                .map(|_| ())
+                .map_err(|e| JobError::Retry(e.to_string()));
+        }
+        let row = serde_json::from_value(job.payload.clone())
+            .map_err(|_| JobError::Permanent("invalid workflow payload".into()))?;
+        timers::run_due(&self.0, &row)
+            .await
+            .map_err(|e| JobError::Retry(format!("{e:?}")))
+    }
+
+    async fn failed(&self, _app: &App, job: &Job) {
+        tracing::error!(kind=%job.kind,"workflow job exhausted retries");
+    }
+}
+
+pub struct BulkHandler(pub Arc<ApiState>);
+
+#[async_trait]
+impl JobHandler for BulkHandler {
+    async fn run(&self, _app: &App, job: &Job) -> Result<(), JobError> {
+        jobs::bulk_job(&self.0, &job.payload, job.attempts >= job.max_attempts)
+            .await
+            .map_err(job_error)
     }
 }

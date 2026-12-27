@@ -56,6 +56,7 @@ fn sample() -> Facts {
                     })
                     .collect(),
             }),
+            host: None,
         }],
     }
 }
@@ -310,4 +311,30 @@ fn paper_and_margins() {
             std::fs::write(format!("{path}/i84-{name}.pdf"), bytes).unwrap();
         }
     }
+}
+
+#[test]
+fn guest_and_host() {
+    let f = Fonts::load(None).unwrap();
+    let mut a = sample();
+    let guest = &mut a.recipients[0];
+    guest.email = String::new();
+    guest.identification = vec![Identification::InPerson];
+    guest.host = Some(Host {
+        name: "Hedda Host".into(),
+        email: "hedda@example.invalid".into(),
+        handed_over: Some("2026-09-02 11:58 UTC".into()),
+        confirmed: Some("2026-09-02 11:59 UTC".into()),
+    });
+    let t = pages(render(&a, &f).unwrap()).concat();
+    for v in [
+        "Not given",
+        "Hedda Host <hedda@example.invalid>",
+        "2026-09-02 11:58 UTC",
+        "2026-09-02 11:59 UTC",
+        "In person, named by the host",
+    ] {
+        assert!(t.contains(v), "{v}: {t}");
+    }
+    assert!(!t.contains("Email link") && !t.contains("Signature of Hedda"));
 }

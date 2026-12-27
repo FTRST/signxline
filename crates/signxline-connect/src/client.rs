@@ -104,11 +104,21 @@ fn system_roots() -> Vec<Certificate> {
 /// Posts messages to receivers. Each goes over a connection of its own.
 #[derive(Clone)]
 pub struct Client {
+    receiver: Option<Receiver>,
     http: reqwest::Client,
     allow_private: bool,
 }
 
+type Receiver = Arc<dyn Fn(reqwest::Request) -> Attempt + Send + Sync>;
 impl Client {
+    /// Capture the final signed request in process for delivery tests.
+    pub fn with_receiver(
+        mut self,
+        receiver: impl Fn(reqwest::Request) -> Attempt + Send + Sync + 'static,
+    ) -> Self {
+        self.receiver = Some(Arc::new(receiver));
+        self
+    }
     pub fn new(config: &ConnectConfig) -> Result<Client, reqwest::Error> {
         Client::with_lookup(config, system_lookup())
     }
@@ -132,6 +142,7 @@ impl Client {
             })
             .build()?;
         Ok(Client {
+            receiver: None,
             http,
             allow_private,
         })
@@ -147,7 +158,11 @@ impl Client {
         for (secret, index) in secrets.iter().zip(1..) {
             request = request.header(header_name(index), signature(secret, &body));
         }
-        match request.body(body).send().await {
+        let request = request.body(body);
+        if let Some(receiver) = &self.receiver {
+            return request.build().map_or(Attempt::Refused, |r| receiver(r));
+        }
+        match request.send().await {
             Ok(answer) if answer.status().is_success() => {
                 Attempt::Delivered(answer.status().as_u16())
             }

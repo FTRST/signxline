@@ -796,6 +796,8 @@ pub struct TabProps {
     /// (`tabLabel` matching), not from the sender: it goes when that field
     /// is read again (D-0147).
     pub from_field: bool,
+    /// All PDFs that supplied the same value for this label.
+    pub field_documents: Vec<u32>,
 }
 
 impl fmt::Debug for TabProps {

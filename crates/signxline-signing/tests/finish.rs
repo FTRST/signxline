@@ -4,6 +4,7 @@ use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
     adoption_order,
+    expired_image,
     lost_save,
     working_revision,
     escaped_value,
@@ -1396,4 +1397,21 @@ async fn wire_budget() {
         charged as usize,
         fonts + serde_json::to_vec(&items).unwrap().len() - 1
     );
+}
+async fn expired_image() {
+    let (s, id, b, _) = setup(text()).await;
+    let image = upload(&s, &b, "signature", png(10)).await;
+    let path = format!("/signatures/{}", image.body["id"].as_str().unwrap());
+    let mut tx = s.env.store.begin().await.unwrap();
+    let mut w = tx.workflow(s.env.a.id, id).await.unwrap().unwrap();
+    w.generation += 1;
+    w.expires_at = Some(1_800_000_000_001);
+    tx.put_workflow(&w).await.unwrap();
+    tx.commit().await.unwrap();
+    let r = s
+        .after_commit(2, call(&s, &b, &path, None), async {
+            s.advance(time::Duration::MILLISECOND)
+        })
+        .await;
+    assert!(!r.status.is_success(), "{r:?}");
 }

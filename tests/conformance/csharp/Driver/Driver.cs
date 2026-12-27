@@ -86,6 +86,8 @@ sealed class Driver
         var name = (string)page["signer"]?["name"];
         var ccEmail = (string)page["copy"]?["email"];
         var ccName = (string)page["copy"]?["name"];
+        var secondName = (string)page["second"]?["name"];
+        var secondEmail = (string)page["second"]?["email"];
         var returnUrl = (string)page["returnUrl"];
         string PingUrl() => new Uri(new Uri(returnUrl), "/").ToString();
 
@@ -125,6 +127,33 @@ sealed class Driver
                 return Read(GetCustomFields.ListAllCustomFieldsForEnvelope(token, basePath, account, id));
             case "13":
                 return Move();
+            case "14":
+                return Read(SendBulkEnvelopes.GetStatus(name, email, ccName, ccEmail, secondName, secondEmail,
+                    (string)page["copy2"]["name"], (string)page["copy2"]["email"],
+                    token, basePath, account, Pdf, "true", "Bulk signatures"));
+            case "15":
+                return new { envelopeId = PauseSignatureWorkflow.PauseWorkflow(
+                    email, name, secondEmail, secondName, token, basePath, account).EnvelopeId };
+            case "16":
+                return new { envelopeId = UnpauseSignatureWorkflow.UnpauseWorkflow(token, basePath, account, id).EnvelopeId };
+            case "17":
+                return new { envelopeId = ConditionalRecipientsWorkflow.SendEnvelope(token, basePath, account,
+                    email, name, secondEmail, secondName,
+                    (string)page["alternate"]["email"], (string)page["alternate"]["name"]).EnvelopeId };
+            case "18":
+                var date = DateTime.ParseExact((string)page["date"], "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+                return new { envelopeId = ScheduledSending.ScheduleEnvelope(email, name, token, basePath, account, Pdf, date) };
+            case "19":
+                return new { envelopeId = DelayedRouting.SendEnvelopeWithDelayedRouting(
+                    email, name, secondEmail, secondName, token, basePath, account, Pdf, 12) };
+            case "20":
+                return new { url = InPersonSigning.SendEnvelopeForInPersonSigning(
+                    (string)page["host"]["email"], (string)page["host"]["name"], name,
+                    token, basePath, account, Pdf, returnUrl, PingUrl()) };
+            case "21":
+                return new { envelopeId = SetDocumentVisibility.SendEnvelopeWithEnvelopeVisibility(
+                    email, name, secondEmail, secondName, ccEmail, ccName,
+                    token, basePath, account, Pdf, Plan, Source + "doc_1.html") };
             default:
                 throw new Exception($"no driver for scenario {scenario}");
         }

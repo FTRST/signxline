@@ -157,6 +157,8 @@ pub struct SigningSessionRow {
     /// The access code was given in this session.
     pub access_ok: bool,
     pub read_only: bool,
+    /// It is the host's, who only hands the device over.
+    pub host: bool,
     pub ended_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
     pub last_seen_at: OffsetDateTime,
@@ -171,6 +173,7 @@ impl fmt::Debug for SigningSessionRow {
             .field("by_view", &self.view.is_some())
             .field("access_ok", &self.access_ok)
             .field("read_only", &self.read_only)
+            .field("host", &self.host)
             .field("ended_at", &self.ended_at)
             .field("created_at", &self.created_at)
             .field("last_seen_at", &self.last_seen_at)
@@ -306,11 +309,22 @@ pub enum MailStatus {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoticeStamp {
+    pub generation: i64,
+    pub occurrence: i64,
+    pub address_version: i64,
+}
+
 /// A mail to send. Its text and its link are made when it is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailRow {
     pub id: Uuid,
     pub to: MailTarget,
+    pub notice: Option<NoticeStamp>,
+    /// An invitation that was queued close to the deadline names it, in place of
+    /// a warning of its own.
+    pub carries_warning: bool,
     pub kind: MailKind,
     pub status: MailStatus,
 }
@@ -381,6 +395,14 @@ pub trait SigningTx: Send {
         envelope: EnvelopeId,
     ) -> Result<bool, StoreError>;
 
+    /// Locate the envelope before consuming a view or creating a session.
+    /// This lookup grants no access.
+    async fn signing_place(
+        &mut self,
+        token_hash: [u8; 32],
+        view: bool,
+    ) -> Result<Option<RecipientAt>, StoreError>;
+
     async fn insert_signing_link(&mut self, link: &SigningLinkRow) -> Result<(), StoreError>;
     /// Opens a session by the link, if it has not expired, is at its
     /// recipient's `link_version`, the recipient has no `client_user_id` and
@@ -422,6 +444,33 @@ pub trait SigningTx: Send {
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<SigningSessionRow>, StoreError>;
+    /// The same for the session of a host, which `granted_session` and
+    /// everything that acts for the signer refuse.
+    async fn host_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<SigningSessionRow>, StoreError>;
+    /// Makes the host's session `grant` the guest's `session`, and ends every
+    /// other session and view of the recipient. The guest starts anew: they have
+    /// not said who they are, given a code or accepted a disclosure. None, and
+    /// nothing changes, if the session doesn't hold or nothing is left to sign.
+    async fn hand_over(
+        &mut self,
+        grant: &SessionGrant,
+        session: Uuid,
+        secret_hash: [u8; 32],
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    /// The guest says once, after the access code, that they are the one named.
+    async fn confirm_guest(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Checked, StoreError>;
     /// The session, for whoever knows only its ID and secret, if it holds at
     /// `now`: not ended, seen less than `idle` ago, no older than [`SIGNING_SESSION_MAX`], and at its recipient's
     /// `auth_version`. Moves its `last_seen_at`. Takes the row locks of the
@@ -596,7 +645,8 @@ pub trait SigningTx: Send {
     ) -> Result<Vec<AdoptedSignatureRow>, StoreError>;
 
     /// Stores a mail, and with one to a recipient a hash of the address they
-    /// have now.
+    /// have now. Mails about a guest go to the host's, but for the completed
+    /// documents.
     async fn insert_mail(&mut self, mail: &MailRow) -> Result<(), StoreError>;
     async fn mail(&mut self, id: Uuid) -> Result<Option<MailRow>, StoreError>;
     /// The mail, and where it belongs. For the server's own work: it checks
@@ -612,13 +662,16 @@ pub trait SigningTx: Send {
     /// [`Sent`](MailStatus::Sent), and nothing else. False, and nothing changes,
     /// if it can't.
     async fn finish_mail(&mut self, id: Uuid, status: MailStatus) -> Result<bool, StoreError>;
-    /// Drops the recipient's mails that are still queued and
+    /// Drops queued notices and any other queued mails that are
     /// [in doubt](MailPlace::in_doubt), and returns them: for a recipient who is
     /// about to be removed, and their mails with them.
     async fn drop_doubtful_mails(
         &mut self,
         guid: RecipientIdGuid,
     ) -> Result<Vec<MailRow>, StoreError>;
+    /// Drops the invitations to the recipient that are only queued. Returns how
+    /// many.
+    async fn drop_invitations(&mut self, guid: RecipientIdGuid) -> Result<u64, StoreError>;
     /// The mails still queued whose job has failed for good.
     async fn mails_of_failed_jobs(&mut self) -> Result<Vec<MailRow>, StoreError>;
     /// The envelope's recipients to whom an invitation may have gone at the
@@ -672,6 +725,7 @@ pub(crate) fn new_session(
         view: None,
         access_ok: false,
         read_only: false,
+        host: false,
         ended_at: None,
         created_at: now,
         last_seen_at: now,
@@ -741,19 +795,27 @@ pub(crate) fn missing(what: &str) -> StoreError {
 
 pub(crate) fn mail_kind(kind: MailKind) -> &'static str {
     match kind {
+        MailKind::Reminder => "reminder",
+        MailKind::Warning => "warning",
         MailKind::Invitation => "invitation",
         MailKind::Declined => "declined",
         MailKind::Voided => "voided",
         MailKind::Completed => "completed",
+        MailKind::NotSent => "not_sent",
+        MailKind::NoMatch => "no_match",
     }
 }
 
 fn mail_kind_from_db(s: &str) -> Result<MailKind, StoreError> {
     match s {
+        "reminder" => Ok(MailKind::Reminder),
+        "warning" => Ok(MailKind::Warning),
         "invitation" => Ok(MailKind::Invitation),
         "declined" => Ok(MailKind::Declined),
         "voided" => Ok(MailKind::Voided),
         "completed" => Ok(MailKind::Completed),
+        "not_sent" => Ok(MailKind::NotSent),
+        "no_match" => Ok(MailKind::NoMatch),
         _ => Err(StoreError::Db(format!("unknown mail kind {s:?}"))),
     }
 }
@@ -795,6 +857,8 @@ pub(crate) fn mail_from_db(
     Ok(MailRow {
         id: crate::time_text::id(id)?,
         to,
+        notice: None,
+        carries_warning: false,
         kind: mail_kind_from_db(kind)?,
         status: MailStatus::from_db(status)?,
     })
@@ -848,6 +912,7 @@ mod tests {
             view: Some(hash),
             access_ok: false,
             read_only: false,
+            host: false,
             ended_at: None,
             created_at: at,
             last_seen_at: at,

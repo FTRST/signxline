@@ -106,6 +106,7 @@ pub struct RecipientRow {
     pub access_code_hash: Option<Secret>,
     pub note: Option<String>,
     pub email_subject: Option<String>,
+    pub role_name: Option<String>,
     pub email_body: Option<String>,
     pub status: RecipientStatus,
     pub sent_at: Option<OffsetDateTime>,
@@ -130,6 +131,21 @@ pub struct RecipientRow {
     pub decline_reason: Option<String>,
     /// SHA-256 of what they signed.
     pub signed_hash: Option<[u8; 32]>,
+    /// Who hands them the device, for a guest who signs in person.
+    pub host: Option<Host>,
+}
+
+/// The member of the account who hosts a guest, by the profile they had then.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Host {
+    pub user: UserId,
+    pub name: String,
+    pub email: String,
+    /// When they last handed the device over, and the guest then said who they
+    /// are. [`Tx::update_recipient`](crate::Tx::update_recipient) ignores both,
+    /// but clears them when it ends the recipient's sessions.
+    pub handed_at: Option<OffsetDateTime>,
+    pub confirmed_at: Option<OffsetDateTime>,
 }
 
 impl fmt::Debug for RecipientRow {
@@ -148,6 +164,7 @@ impl fmt::Debug for RecipientRow {
             .field("declined_at", &self.declined_at)
             .field("auth_version", &self.auth_version)
             .field("link_version", &self.link_version)
+            .field("hosted", &self.host.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -433,6 +450,7 @@ mod tests {
             access_code_hash: Some(Secret(hidden())),
             note: Some(hidden()),
             email_subject: Some(hidden()),
+            role_name: None,
             email_body: Some(hidden()),
             status: RecipientStatus::Created,
             sent_at: None,
@@ -447,6 +465,13 @@ mod tests {
             disclosure: Some(serde_json::json!({ "ip": "marker" })),
             decline_reason: Some(hidden()),
             signed_hash: Some([171; 32]),
+            host: Some(Host {
+                user: UserId(Uuid::nil()),
+                name: hidden(),
+                email: hidden(),
+                handed_at: None,
+                confirmed_at: None,
+            }),
         };
         let text = format!("{r:?}");
         assert!(text.contains("Secret(***)"), "{text}");

@@ -411,6 +411,11 @@ pub fn dev_http(config: &Config) -> bool {
 /// from 1 to 120. Every role of `serve` checks them, the worker too: its
 /// purge job reads the retention.
 pub fn check_api(api: &ApiConfig) -> Result<(), ConfigError> {
+    if api.default_expiry_days > 3650 {
+        return Err(ConfigError::Invalid(
+            "api.default_expiry_days needs 0 to 3650".into(),
+        ));
+    }
     if api.envelope_max_bytes > MAX_ENVELOPE_BYTES {
         return Err(ConfigError::Invalid(format!(
             "api.envelope_max_bytes is {}; it needs at most {MAX_ENVELOPE_BYTES} (1 GiB)",

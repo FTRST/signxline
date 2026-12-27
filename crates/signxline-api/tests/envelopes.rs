@@ -770,7 +770,7 @@ async fn refused_fields_name_the_field() {
     for (i, field) in REFUSED_FIELDS.into_iter().enumerate() {
         for value in [json!([]), Value::Null] {
             // On a recipient, `null` asks for nothing (tests/names.rs).
-            if i > 13 && value.is_null() {
+            if i > 12 && value.is_null() {
                 continue;
             }
             let mut body = json!({
@@ -779,7 +779,7 @@ async fn refused_fields_name_the_field() {
             });
             match i {
                 0..=3 => body[field] = value,
-                4..=13 => body["recipients"][field] = value,
+                4..=12 => body["recipients"][field] = value,
                 _ => body["recipients"]["signers"][0][field] = value,
             }
             let got = create(&e, &token, &body).await;
@@ -2083,6 +2083,15 @@ async fn update_refused_and_ignored_fields() {
     let body = json!({"notification": {"useAccountDefaults": "true"}, "somethingNew": 1});
     let got = update(&e, &token, id, "?advanced_update=true", &body).await;
     assert_updated(&got, id);
+    let got = update(
+        &e,
+        &token,
+        id,
+        "?advanced_update=true",
+        &json!({"somethingNew":1}),
+    )
+    .await;
+    assert_updated(&got, id);
     // `allowReassign`: only `false`, as on create.
     for value in [json!(true), json!("true")] {
         let body = json!({"status": "sent", "allowReassign": value});
@@ -2094,21 +2103,26 @@ async fn update_refused_and_ignored_fields() {
         assert_updated(&got, id);
     }
     let row = read_envelope(&e, id).await;
-    assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 1));
+    assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 2));
 }
 
-/// A `workflow` that asks for something is refused, and nothing is sent; an
-/// empty one is accepted.
+/// A `workflow` that is wrong or asks for something not built yet is refused,
+/// and nothing is sent; an empty one is accepted.
 #[tokio::test]
 async fn update_with_a_workflow_refused() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "created").await;
-    let body = json!({"status": "sent", "workflow": {"workflowSteps": [{}]}});
-    let got = update(&e, &token, id, "", &body).await;
-    assert_code(&got, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
-    let message = got.1["message"].as_str().unwrap();
-    assert!(message.ends_with(": workflow"), "{message}");
+    for (workflow, code) in [
+        (json!({"workflowSteps": [{}]}), "INVALID_REQUEST_BODY"),
+        (
+            json!({"scheduledSending": {"bulkListId": "x"}}),
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+        ),
+    ] {
+        let body = json!({"status": "sent", "workflow": workflow});
+        assert_code(&update(&e, &token, id, "", &body).await, code);
+    }
     let row = read_envelope(&e, id).await;
     assert_eq!((row.status, row.version), (EnvelopeStatus::Created, 1));
 

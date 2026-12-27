@@ -2,7 +2,7 @@
 // with the run's secrets. Check again for links and credentials before upload.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { check, checkLogs, redact, verdicts } from "./results.mjs";
+import { SCENARIOS, check, checkLogs, isSettled, redact, verdicts } from "./results.mjs";
 
 const read = file => JSON.parse(readFileSync(file, "utf8"));
 
@@ -31,14 +31,18 @@ if (import.meta.main) {
     const report = joinReports(languages.map(lang => read(`reports/report-${lang}.json`)));
     const { problems, compared } = check(report, { languages });
     assert.deepEqual(problems, []);
-    assert.equal(compared, 13 * languages.length);
-    assert.ok(verdicts(report).every(cell => cell.result === "pass"));
+    assert.equal(compared, SCENARIOS.length * languages.length);
+    assert.ok(verdicts(report).every(isSettled));
     if (languages.length === 4) checkProduction(read("reports/report-prod.json"), report.image);
     console.log("Compared", compared, "cells");
   } else {
     const folder = "tests/conformance/.cache/report";
     const report = read(folder + "/report.json");
     assert.deepEqual(checkLogs(report, folder), []);
+    const [task] = languages;
+    if (task && task !== "prod" && task !== "arm") {
+      assert.deepEqual(report.cells.map(c => [c.language, c.scenario]), SCENARIOS.map((_, i) => [task, i + 1]));
+    }
     JSON.stringify(report, (_, value) => {
       if (typeof value === "string") assert.ok(redact(value) === value, "unredacted report");
       return value;

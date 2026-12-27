@@ -51,6 +51,14 @@ pub(crate) fn opt_str_or_num<'de, D: Deserializer<'de>>(
     Ok(Option::<StrOrNum>::deserialize(deserializer)?.map(|StrOrNum(s)| s))
 }
 
+/// [`opt_str_or_num`] of each item of a list.
+pub(crate) fn opt_strs_or_nums<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let list = Option::<Vec<StrOrNum>>::deserialize(deserializer)?;
+    Ok(list.map(|list| list.into_iter().map(|StrOrNum(s)| s).collect()))
+}
+
 /// An optional field the contract types as a string that holds a boolean:
 /// absent or `null` is `None`.
 pub(crate) fn opt_str_or_bool<'de, D: Deserializer<'de>>(
@@ -121,6 +129,60 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 
 // ------------------------------------------------------------- requests
 
+fn any_leaf(v: &serde_json::Value, leaf: fn(&serde_json::Value) -> bool) -> bool {
+    match v {
+        serde_json::Value::Object(o) => o.values().any(|v| any_leaf(v, leaf)),
+        v => leaf(v),
+    }
+}
+
+fn asks_leaf(v: &serde_json::Value) -> bool {
+    crate::fields::asks(v).unwrap_or(true)
+}
+
+/// An object that asks for nothing is as good as absent.
+pub(crate) fn unless_empty<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    if !any_leaf(&value, asks_leaf) {
+        return Ok(None);
+    }
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+/// `notification` in an envelope's body. A placeholder (`null`, `false`, `{}`
+/// and the like) is as good as absent. An object that sets something, if only to
+/// false, is kept, and marked when it asks for nothing: a draft takes it, while
+/// on a sent envelope it must not stand in the way of a resend or a void.
+fn optional_notification<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::notices::NotificationInput>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let sets = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    let asks = any_leaf(&value, asks_leaf);
+    if !asks && !(value.is_object() && any_leaf(&value, sets)) {
+        return Ok(None);
+    }
+    match serde_json::from_value::<crate::notices::NotificationInput>(value) {
+        Ok(mut input) => {
+            input.neutral = !asks;
+            Ok(Some(input))
+        }
+        Err(_) if !asks => Ok(None),
+        Err(e) => Err(serde::de::Error::custom(e)),
+    }
+}
+
 /// The body of `POST /envelopes` (the contract's `envelopeDefinition`): the
 /// fields signxline reads (design §2.3, spec §8.2). Every other field is
 /// ignored here; [`crate::fields`] refuses or logs, before this type is
@@ -128,6 +190,12 @@ pub fn envelope_uri(id: EnvelopeId) -> String {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
+    #[serde(default, deserialize_with = "unless_empty")]
+    pub workflow: Option<crate::workflow::WorkflowInput>,
+    #[serde(default, deserialize_with = "optional_notification")]
+    pub notification: Option<crate::notices::NotificationInput>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub enforce_signer_visibility: Option<bool>,
     /// `created` (the default) or `sent`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,
@@ -249,6 +317,10 @@ pub fn includes_tabs(raw: Option<&str>) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
+    #[serde(default, deserialize_with = "unless_empty")]
+    pub workflow: Option<crate::workflow::WorkflowInput>,
+    #[serde(default, deserialize_with = "optional_notification")]
+    pub notification: Option<crate::notices::NotificationInput>,
     /// `created`, `sent` or `voided`, in any case (D-0181).
     #[serde(default)]
     pub status: Option<String>,
@@ -426,6 +498,8 @@ pub struct EnvelopeSummary {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<serde_json::Value>,
     pub envelope_id: String,
     pub status: String,
     pub status_changed_date_time: String,

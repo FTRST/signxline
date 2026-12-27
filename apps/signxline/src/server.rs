@@ -408,6 +408,13 @@ async fn run(
         });
     }
     if role != ServeRole::Api {
+        let mut handlers = handlers;
+        let workflow = Arc::new(crate::worker::WorkflowHandler(state.clone()));
+        handlers.insert(signxline_api::timers::DUE_KIND, workflow.clone());
+        handlers.insert(signxline_api::timers::REPAIR_KIND, workflow);
+        if let Err(e) = signxline_api::timers::repair_due(&state, 100).await {
+            tracing::warn!(error=%e,"startup workflow repair failed");
+        }
         // Preparation and completion share the API state and render slots:
         // the same preparer, render pool, blob store and build. It has a
         // pool of its own with a worker for each job slot: a job that runs
@@ -420,6 +427,10 @@ async fn run(
         });
         let render_jobs = HashMap::from([
             (PREPARE_KIND, prepare),
+            (
+                signxline_api::jobs::BULK_KIND,
+                Arc::new(crate::worker::BulkHandler(state.clone())) as Arc<dyn JobHandler>,
+            ),
             (signxline_api::jobs::COMPLETE_KIND, complete),
         ]);
         let job_workers = app.config.render.job_workers;

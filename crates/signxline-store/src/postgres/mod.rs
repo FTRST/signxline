@@ -1,9 +1,11 @@
 //! The PostgreSQL driver.
 
+mod bulk;
 mod completion;
 mod connect;
 mod seal;
 mod signing;
+mod workflow;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::str::FromStr;
@@ -101,6 +103,46 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "completion",
         sql: include_str!("../../migrations/postgres/0010_completion.sql"),
+    },
+    Migration {
+        version: 11,
+        name: "workflow",
+        sql: include_str!("../../migrations/postgres/0011_workflow.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "document_access",
+        sql: include_str!("../../migrations/postgres/0012_document_access.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "restricted_delivery",
+        sql: include_str!("../../migrations/postgres/0013_restricted_delivery.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "workflow_step",
+        sql: include_str!("../../migrations/postgres/0014_workflow_step.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "workflow_due",
+        sql: include_str!("../../migrations/postgres/0015_workflow_due.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "notice",
+        sql: include_str!("../../migrations/postgres/0016_notice.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "hosted",
+        sql: include_str!("../../migrations/postgres/0017_hosted.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "bulk",
+        sql: include_str!("../../migrations/postgres/0018_bulk.sql"),
     },
 ];
 
@@ -719,15 +761,21 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
-     r.disclosure, r.decline_reason, r.signed_hash";
+     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name,
+     r.handed_at, r.guest_confirmed_at";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
-const SAME_WAY_IN: &str = "email = $8 AND client_user_id IS NOT DISTINCT FROM $9";
+const SAME_WAY_IN: &str =
+    "COALESCE(host_email, email) = COALESCE($28, $8) AND client_user_id IS NOT DISTINCT FROM $9
+     AND host_user_id IS NOT DISTINCT FROM $26 AND host_name IS NOT DISTINCT FROM $27
+     AND host_email IS NOT DISTINCT FROM $28";
 
 /// There too: a session or a view stays good.
 const SAME_AUTH: &str = "name = $7 AND email = $8 AND client_user_id IS NOT DISTINCT FROM $9
-     AND access_code_hash IS NOT DISTINCT FROM $10";
+     AND access_code_hash IS NOT DISTINCT FROM $10
+     AND host_user_id IS NOT DISTINCT FROM $26 AND host_name IS NOT DISTINCT FROM $27
+     AND host_email IS NOT DISTINCT FROM $28";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
@@ -818,6 +866,7 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
             .map(Secret),
         note: r.try_get("note")?,
         email_subject: r.try_get("email_subject")?,
+        role_name: r.try_get("role_name")?,
         email_body: r.try_get("email_body")?,
         status: recipient_status(&r.try_get::<String, _>("status")?)?,
         sent_at: r.try_get("sent_at")?,
@@ -837,6 +886,18 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
         signed_hash: r
             .try_get::<Option<Vec<u8>>, _>("signed_hash")?
             .map(hash32)
+            .transpose()?,
+        host: r
+            .try_get::<Option<String>, _>("host_user_id")?
+            .map(|user| {
+                Ok::<_, StoreError>(crate::Host {
+                    user: id(&user)?,
+                    name: r.try_get("host_name")?,
+                    email: r.try_get("host_email")?,
+                    handed_at: r.try_get("handed_at")?,
+                    confirmed_at: r.try_get("guest_confirmed_at")?,
+                })
+            })
             .transpose()?,
     })
 }
@@ -1370,6 +1431,18 @@ impl Tx for PgTx {
         .iter()
         .map(membership_row)
         .collect()
+    }
+
+    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError> {
+        let held = sqlx::query(
+            "SELECT 1 FROM app_user u JOIN membership m ON m.user_id = u.id
+             WHERE u.id = $1 AND m.account_id = $2 AND u.status = 'active' FOR SHARE OF u, m",
+        )
+        .bind(user.to_string())
+        .bind(account.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(held.is_some())
     }
 
     async fn insert_blob_meta(&mut self, b: &BlobMeta) -> Result<(), StoreError> {
@@ -2090,15 +2163,15 @@ impl Tx for PgTx {
         Ok(())
     }
 
-    async fn get_envelope(
+    async fn versioned_envelope(
         &mut self,
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
-    ) -> Result<Option<EnvelopeRow>, StoreError> {
+    ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         visible_query(
             format!(
-                "SELECT {ENVELOPE_COLUMNS} FROM envelope e
+                "SELECT {ENVELOPE_COLUMNS}, policy_version FROM envelope e
                  WHERE {VISIBLE}"
             ),
             account,
@@ -2108,16 +2181,17 @@ impl Tx for PgTx {
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
-        .map(envelope_row)
+        .map(|r| Ok((envelope_row(r)?, u64_from_db(r.try_get("policy_version")?)?)))
         .transpose()
     }
 
-    async fn update_envelope_if_version(
+    async fn update_with_policy(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         row: &EnvelopeRow,
         expected: u64,
+        policy: Option<&crate::WorkflowRow>,
     ) -> Result<bool, StoreError> {
         check_account(row.account_id, account)?;
         let done = visible_query(
@@ -2153,7 +2227,11 @@ impl Tx for PgTx {
         .bind(u64_to_db(expected)?)
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        crate::workflow::advance(self, account, row.id, policy).await?;
+        Ok(true)
     }
 
     async fn recipients(
@@ -2195,9 +2273,10 @@ impl Tx for PgTx {
                                         access_code_hash, note, email_subject, email_body,
                                         status, sent_at, delivered_at, completed_at,
                                         declined_at, delivery_ip, signing_ip, user_agent,
-                                        decline_reason, signed_hash, disclosure)
+                                        decline_reason, signed_hash, disclosure,
+                                        host_user_id, host_name, host_email, role_name)
                  SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23, $24, $25, $26
+                        $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2226,6 +2305,10 @@ impl Tx for PgTx {
         .bind(&r.decline_reason)
         .bind(r.signed_hash.map(|h| h.to_vec()))
         .bind(r.disclosure.as_ref().map(to_json))
+        .bind(r.host.as_ref().map(|h| h.user.to_string()))
+        .bind(r.host.as_ref().map(|h| &h.name))
+        .bind(r.host.as_ref().map(|h| &h.email))
+        .bind(&r.role_name)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -2253,7 +2336,10 @@ impl Tx for PgTx {
                     auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                     link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
-                    locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
+                    locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
+                    host_user_id = $26, host_name = $27, host_email = $28, role_name = $29,
+                    handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
+                    guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
                  WHERE envelope_id = $2 AND recipient_id = $19
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -2283,6 +2369,10 @@ impl Tx for PgTx {
         .bind(&r.decline_reason)
         .bind(r.signed_hash.map(|h| h.to_vec()))
         .bind(r.disclosure.as_ref().map(to_json))
+        .bind(r.host.as_ref().map(|h| h.user.to_string()))
+        .bind(r.host.as_ref().map(|h| &h.name))
+        .bind(r.host.as_ref().map(|h| &h.email))
+        .bind(&r.role_name)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {

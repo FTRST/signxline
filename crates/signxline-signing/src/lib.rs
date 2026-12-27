@@ -13,6 +13,7 @@ pub mod deliver;
 mod download;
 pub mod error;
 mod finish;
+mod hosted;
 pub mod open;
 pub mod routes;
 pub mod session;

@@ -1,9 +1,11 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+mod bulk;
 mod completion;
 mod connect;
 mod seal;
 mod signing;
+mod workflow;
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
@@ -19,7 +21,7 @@ use signxline_core::{
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
+use sqlx::{Connection, QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -103,11 +105,56 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "completion",
         sql: include_str!("../../migrations/sqlite/0010_completion.sql"),
     },
+    Migration {
+        version: 11,
+        name: "workflow",
+        sql: include_str!("../../migrations/sqlite/0011_workflow.sql"),
+    },
+    Migration {
+        version: 12,
+        name: "document_access",
+        sql: include_str!("../../migrations/sqlite/0012_document_access.sql"),
+    },
+    Migration {
+        version: 13,
+        name: "restricted_delivery",
+        sql: include_str!("../../migrations/sqlite/0013_restricted_delivery.sql"),
+    },
+    Migration {
+        version: 14,
+        name: "workflow_step",
+        sql: include_str!("../../migrations/sqlite/0014_workflow_step.sql"),
+    },
+    Migration {
+        version: 15,
+        name: "workflow_due",
+        sql: include_str!("../../migrations/sqlite/0015_workflow_due.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "notice",
+        sql: include_str!("../../migrations/sqlite/0016_notice.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "hosted",
+        sql: include_str!("../../migrations/sqlite/0017_hosted.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "bulk",
+        sql: include_str!("../../migrations/sqlite/0018_bulk.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
 /// queue on `busy_timeout` instead of failing when one upgrades a read.
 const BEGIN: &str = "BEGIN IMMEDIATE";
+
+/// How long a statement waits for another writer.
+const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// How long `migrate` does, for another process that is migrating too.
+const MIGRATE_WAIT: Duration = Duration::from_secs(300);
 
 pub struct SqliteStore {
     pool: SqlitePool,
@@ -121,7 +168,7 @@ impl SqliteStore {
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_millis(5000));
+            .busy_timeout(BUSY_WAIT);
         // Switching a new file to WAL needs an exclusive lock that
         // busy_timeout doesn't wait for, so a second process opening the
         // same new file at once gets SQLITE_BUSY: retry for up to 5 s.
@@ -140,6 +187,61 @@ impl SqliteStore {
             }
         };
         Ok(SqliteStore { pool })
+    }
+
+    async fn migrate_on(
+        conn: &mut SqliteConnection,
+        migrations: &[Migration],
+    ) -> Result<u32, StoreError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_migration (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_support (
+                version INTEGER PRIMARY KEY,
+                oldest_server INTEGER NOT NULL
+            )",
+        )
+        .execute(&mut *conn)
+        .await?;
+        let applied = Self::applied(&mut *conn).await?;
+        migrate::check(&applied, migrations)?;
+        let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
+        let mut count = 0;
+        for m in migrate::pending(migrations, db) {
+            let mut tx = conn.begin_with(BEGIN).await?;
+            // Another process may have applied it since the check, or another one
+            // of this number.
+            let applied = Self::applied(&mut tx).await?;
+            migrate::check(&applied, migrations)?;
+            if applied.iter().any(|a| a.version >= m.version) {
+                tx.rollback().await?;
+                continue;
+            }
+            sqlx::raw_sql(m.sql).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO schema_migration (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
+                .bind(m.version)
+                .bind(m.name)
+                .bind(crate::migration_checksum(m.sql))
+                .bind(format(time::OffsetDateTime::now_utc()))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES (?, ?)")
+                .bind(m.version)
+                .bind(m.oldest_server())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     async fn applied(conn: &mut SqliteConnection) -> Result<Vec<Applied>, StoreError> {
@@ -217,57 +319,16 @@ impl Store for SqliteStore {
     }
 
     async fn migrate_with(&self, migrations: &[Migration]) -> Result<u32, StoreError> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS schema_migration (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                checksum TEXT NOT NULL,
-                applied_at TEXT NOT NULL
-            )",
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS schema_support (
-                version INTEGER PRIMARY KEY,
-                oldest_server INTEGER NOT NULL
-            )",
-        )
-        .execute(&self.pool)
-        .await?;
-        let mut conn = self.pool.acquire().await?;
-        let applied = Self::applied(&mut conn).await?;
-        drop(conn);
-        migrate::check(&applied, migrations)?;
-        let db = applied.iter().map(|a| a.version).max().unwrap_or(0);
-        let mut count = 0;
-        for m in migrate::pending(migrations, db) {
-            let mut tx = self.pool.begin_with(BEGIN).await?;
-            // Another process may have applied it since the check, or another one
-            // of this number.
-            let applied = Self::applied(&mut tx).await?;
-            migrate::check(&applied, migrations)?;
-            if applied.iter().any(|a| a.version >= m.version) {
-                tx.rollback().await?;
-                continue;
-            }
-            sqlx::raw_sql(m.sql).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO schema_migration (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
-                .bind(m.version)
-                .bind(m.name)
-                .bind(crate::migration_checksum(m.sql))
-                .bind(format(time::OffsetDateTime::now_utc()))
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT INTO schema_support (version, oldest_server) VALUES (?, ?)")
-                .bind(m.version)
-                .bind(m.oldest_server())
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            count += 1;
-        }
-        Ok(count)
+        // SQLite's lock isn't fair: a second process that migrates can miss its
+        // turn until the first has applied everything, which on a busy disk
+        // takes longer than a write may wait.
+        // A connection of its own, so that the longer wait never gets into the pool.
+        let options = self.pool.connect_options();
+        let options = (*options).clone().busy_timeout(MIGRATE_WAIT);
+        let mut conn = SqliteConnection::connect_with(&options).await?;
+        let done = Self::migrate_on(&mut conn, migrations).await;
+        conn.close().await?;
+        done
     }
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
@@ -744,17 +805,23 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
-     r.disclosure, r.decline_reason, r.signed_hash";
+     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name,
+     r.handed_at, r.guest_confirmed_at";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "recipient.email = new.email AND recipient.client_user_id IS new.client_user_id";
+    "COALESCE(recipient.host_email, recipient.email) = COALESCE(new.host_email, new.email)
+     AND recipient.client_user_id IS new.client_user_id
+     AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
+     AND recipient.host_email IS new.host_email";
 
 /// There too: a session or a view stays good.
 const SAME_AUTH: &str = "recipient.name = new.name AND recipient.email = new.email
      AND recipient.client_user_id IS new.client_user_id
-     AND recipient.access_code_hash IS new.access_code_hash";
+     AND recipient.access_code_hash IS new.access_code_hash
+     AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
+     AND recipient.host_email IS new.host_email";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
@@ -852,6 +919,7 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
             .map(Secret),
         note: r.try_get("note")?,
         email_subject: r.try_get("email_subject")?,
+        role_name: r.try_get("role_name")?,
         email_body: r.try_get("email_body")?,
         status: recipient_status(&r.try_get::<String, _>("status")?)?,
         sent_at: opt_time(r, "sent_at")?,
@@ -871,6 +939,18 @@ fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
         signed_hash: r
             .try_get::<Option<Vec<u8>>, _>("signed_hash")?
             .map(hash32)
+            .transpose()?,
+        host: r
+            .try_get::<Option<String>, _>("host_user_id")?
+            .map(|user| {
+                Ok::<_, StoreError>(crate::Host {
+                    user: id(&user)?,
+                    name: r.try_get("host_name")?,
+                    email: r.try_get("host_email")?,
+                    handed_at: opt_time(r, "handed_at")?,
+                    confirmed_at: opt_time(r, "guest_confirmed_at")?,
+                })
+            })
             .transpose()?,
     })
 }
@@ -1407,6 +1487,18 @@ impl Tx for SqliteTx {
         .iter()
         .map(membership_row)
         .collect()
+    }
+
+    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError> {
+        let held = sqlx::query(
+            "SELECT 1 FROM app_user u JOIN membership m ON m.user_id = u.id
+             WHERE u.id = ?1 AND m.account_id = ?2 AND u.status = 'active'",
+        )
+        .bind(user.to_string())
+        .bind(account.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(held.is_some())
     }
 
     async fn insert_blob_meta(&mut self, b: &BlobMeta) -> Result<(), StoreError> {
@@ -2115,14 +2207,14 @@ impl Tx for SqliteTx {
         Ok(())
     }
 
-    async fn get_envelope(
+    async fn versioned_envelope(
         &mut self,
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
-    ) -> Result<Option<EnvelopeRow>, StoreError> {
+    ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {ENVELOPE_COLUMNS} FROM envelope
+            "SELECT {ENVELOPE_COLUMNS}, policy_version FROM envelope
              WHERE account_id = ? AND id = ? AND (? OR sender_user_id = ?)"
         )))
         .bind(account.to_string())
@@ -2132,16 +2224,17 @@ impl Tx for SqliteTx {
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
-        .map(envelope_row)
+        .map(|r| Ok((envelope_row(r)?, u64_from_db(r.try_get("policy_version")?)?)))
         .transpose()
     }
 
-    async fn update_envelope_if_version(
+    async fn update_with_policy(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         e: &EnvelopeRow,
         expected: u64,
+        policy: Option<&crate::WorkflowRow>,
     ) -> Result<bool, StoreError> {
         check_account(e.account_id, account)?;
         let done = sqlx::query(
@@ -2176,7 +2269,11 @@ impl Tx for SqliteTx {
         .bind(viewer.user.to_string())
         .execute(&mut *self.tx)
         .await?;
-        Ok(done.rows_affected() == 1)
+        if done.rows_affected() != 1 {
+            return Ok(false);
+        }
+        crate::workflow::advance(self, account, e.id, policy).await?;
+        Ok(true)
     }
 
     async fn recipients(
@@ -2217,8 +2314,9 @@ impl Tx for SqliteTx {
                                     access_code_hash, note, email_subject, email_body, status,
                                     sent_at, delivered_at, completed_at, declined_at,
                                     delivery_ip, signing_ip, user_agent, decline_reason,
-                                    signed_hash, disclosure)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    signed_hash, disclosure, host_user_id, host_name,
+                                    host_email, role_name)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -2242,7 +2340,11 @@ impl Tx for SqliteTx {
         .bind(&r.user_agent)
         .bind(&r.decline_reason)
         .bind(r.signed_hash.map(|h| h.to_vec()))
-        .bind(r.disclosure.as_ref().map(to_json));
+        .bind(r.disclosure.as_ref().map(to_json))
+        .bind(r.host.as_ref().map(|h| h.user.to_string()))
+        .bind(r.host.as_ref().map(|h| &h.name))
+        .bind(r.host.as_ref().map(|h| &h.email))
+.bind(&r.role_name);
         let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
@@ -2270,9 +2372,14 @@ impl Tx for SqliteTx {
                 auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                 link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                 code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
-                locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END
+                locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
+                host_user_id = new.host_user_id, host_name = new.host_name,
+                host_email = new.host_email, role_name = new.role_name,
+                handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
+                guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
-                          ? AS disclosure) new
+                          ? AS disclosure, ? AS host_user_id, ? AS host_name,
+                          ? AS host_email, ? AS role_name) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -2297,6 +2404,10 @@ impl Tx for SqliteTx {
         .bind(&r.client_user_id)
         .bind(r.access_code_hash.as_ref().map(Secret::expose))
         .bind(r.disclosure.as_ref().map(to_json))
+        .bind(r.host.as_ref().map(|h| h.user.to_string()))
+        .bind(r.host.as_ref().map(|h| &h.name))
+        .bind(r.host.as_ref().map(|h| &h.email))
+        .bind(&r.role_name)
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer)
@@ -3777,5 +3888,41 @@ impl Tx for SqliteTx {
     async fn rollback(self: Box<Self>) -> Result<(), StoreError> {
         self.tx.rollback().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A migration waits longer for the lock than a write may. A cancelled one
+    /// leaves no such connection behind.
+    #[tokio::test]
+    async fn migrate_keeps_the_pools_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+        let store = SqliteStore::open(&url).await.unwrap();
+        // Polled a few times, then dropped in the middle.
+        for polls in 1..12 {
+            let mut run = Box::pin(store.migrate());
+            for _ in 0..polls {
+                tokio::select! {
+                    biased;
+                    _ = &mut run => break,
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        }
+        store.migrate().await.unwrap();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let mut conn = store.pool.acquire().await.unwrap();
+            let wait: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(wait, 5000);
+            held.push(conn);
+        }
     }
 }

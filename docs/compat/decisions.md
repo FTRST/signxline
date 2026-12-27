@@ -209,8 +209,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused at the top level** of a create: `templateId`,
     `templateRoles`, `compositeTemplates`, `documentBase64`.
     `PUT …/documents` refuses these and `recipients`.
-  - **Refused recipient types:** `inPersonSigners`, `editors`, `agents`,
-    `intermediaries`, `witnesses`, `notaries`, `seals`,
+  - **Refused recipient types:** `editors`, `agents`, `intermediaries`,
+    `witnesses`, `notaries`, `seals`,
     `authorizedSignatories`, `participants`, `notaryWitnesses`.
   - **Refused on a recipient:** `signingGroupId`, `identityVerification`,
     `phoneAuthentication`, `smsAuthentication`,
@@ -246,7 +246,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     change; they have operations of their own.
   - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
-  - **Ignored and logged:** `brandId`, `notification`, `emailSettings`,
+  - **Ignored and logged:** `brandId`, `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
     create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
     documents (a create and a draft's `PUT` store it, D-0149). The log names the field, never its value, once per account
@@ -2607,21 +2607,24 @@ explicit opt-out.
 
 ## D-0184: Who runs an example and what counts as a pass
 
-- **Basis:** signxline's own choice. Example — All 13 scenarios.
+- **Basis:** signxline's own choice. Example — All 21 scenarios.
 - **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** A test that stops at an envelope ID cannot tell whether
   someone can sign or retrieve the promised file.
 - **Sources:** Plan 1.8 design §4 and the harness in `tests/conformance`,
   in particular `pins.toml` and `lib/{results,scenarios,sealed}.mjs`.
 - **Decision:** In Node, Python, Java and C#, our driver calls each of
-  examples 1 to 13 and checks the result against a separate API read.
+  examples 1 to 21 and checks the result against a separate API read.
   For 1, 2 and 10 the upstream suite must also pass exactly the pinned
   tests. For 1, 2, 10 and 11 the driver has a browser sign at both B-T
   and B-B, waits for completion and checks the seals with pyHanko and
   DSS. The harness records veraPDF separately. Other drivers run once.
   Examples 4 and 5 need 1, 6 to 8 need 2, and 9 and 12 need 10. If the
-  source fails, its dependants count as `not run`.
-- **Rationale:** Each of the 52 cells needs the pinned source and a
+  source fails, its dependants count as `not run`. 16 needs 15. An
+  example that can't work at the pinned commit counts as `faulty example`.
+  `results.mjs` names each with its reason, the run has to see that very
+  fault, and the corrected request has to work. Today that is Node's 16.
+- **Rationale:** Each of the 84 cells needs the pinned source and a
   passing report with exactly one of each required run, each with its
   own log and a nonnegative elapsed time. A missing check cannot earn
   a pass. Elapsed time is evidence only.
@@ -2747,3 +2750,245 @@ explicit opt-out.
 - **Rationale:** A name for programs, such as `ref_2`, says nothing to a signer.
 - **Sources:** `esignature.rest.swagger-v2.1.json` in
   `docusign/OpenAPI-Specifications`, read on 2026-12-26.
+
+## D-0250 Routing and completion
+
+A held order has no current recipient. Its actors stay created until release.
+Copies below the hold can proceed. A skipped slot leaves its parallel peers
+responsible for their own actions. Completion and recovery both wait for
+every remaining actor and every closed gate.
+
+The envelope version decides which transition wins. The same transaction
+records step decisions, audit, mail, Connect deliveries and completion work.
+File trials run after rollback. A changed policy, proposed edit or evidence
+invalidates the trial. A lost commit reply never triggers a second create.
+These are local consistency and recovery rules.
+
+## D-0251 Durable workflow deadlines
+
+Store absolute UTC milliseconds and enqueue the wakeup with its timer. A
+per-envelope counter gives each replacement a new generation. Under the
+envelope lock, compare the occurrence, generation, deadline and current time
+before consuming a timer with its effect. Startup and minute scans repair
+overdue jobs with a persisted minute between attempts. A backward clock jump
+delays work. Synchronise hosts and alert on drift because skew can send early.
+Queue retries cannot guarantee exactly-once SMTP delivery.
+
+An unowned deadline closes access and records one workflow failure. Only
+the sender sees its code in `workflow.workflowStatus` on an envelope read.
+
+## D-0252 Notification settings and expiry
+
+The envelope notification references give 120 days from first send. Use
+`api.default_expiry_days` for all accounts (0 disables the default). Snapshot
+it on send, including for older drafts. Envelopes sent before upgrade keep
+no deadline. An enabled override requires 1–3650 days. A warning must be
+shorter than the lifetime. Zero suppresses it. Expiry voids with “Expired”.
+
+Days are 86,400 seconds. Reminder delay and frequency are 0–3650 days from
+activation and between reminders respectively. Zero delay counts the invitation
+and zero frequency stops after one occurrence. Replacing settings preserves
+activation times and skips elapsed reminders. This supersedes D-0005 for
+`notification` only.
+
+## D-0253 Scheduled sending
+
+Per `how-to/schedule-an-envelope`, an envelope with a schedule reads as `sent`
+at once. `envelope-sent` fires then, but nobody is reached and no deadline runs
+until the planned time. Consumers of webhooks must not read `sent` as proof of
+an invitation.
+
+A schedule has one rule: a delay, as `[days.]hours:mm:ss`, or a `resumeDate`
+with a time zone. We read a date alone (`YYYY-MM-DD` or `MM/DD/YYYY`) as midnight
+UTC. The time must lie ahead, by 30 days at most. It is checked when the rule is
+written and again when the envelope is sent.
+
+During the countdown PUT of the schedule sets a new time. DELETE of the schedule
+works in a draft only and otherwise gets `WORKFLOW_UPDATE_NOT_ALLOWED`; PUT or
+DELETE of the whole workflow takes the send back, as in D-0254. With a pause as
+well, the envelope goes out once both are over, in either order.
+
+If the sender's user is disabled or has left the account at the planned time,
+nothing is sent. The envelope becomes a draft again, its audit trail says why,
+and the sender gets a mail. The documentation we read doesn't cover this.
+
+`bulkListId` is refused.
+
+## D-0254 Pauses and delays
+
+An initial pause marks the envelope as sent and fires `envelope-sent`, but
+nobody is reached, copies included, and no deadline runs until it ends. The
+deadline runs through every pause before a routing order.
+
+Per `how-to/unpause-workflow`, the envelope PUT ends a pause. With
+`resend_envelope=true` it still sends one invitation per newly active recipient.
+A request ends only the pause it found first: with two pauses in a row, the
+loser of a race gets `WORKFLOW_UPDATE_NOT_ALLOWED`. A later request ends the
+next one, so clients should read the workflow first. The workflow PUT describes
+a workflow and never ends a pause.
+
+Before the dispatch the envelope is locked. PUT or DELETE of the whole workflow
+takes the send back: the envelope is a draft again, without a sent date, and
+needs a new send. The documentation we read doesn't say what happens to
+`envelope-sent`; we fire it again with the new send.
+
+The next recipients are invited in the sender's name. If the sender's user is
+disabled or has left the account, a pause can't be ended until they are back. An
+admin can void the envelope.
+
+A step with `delayedRouting` waits for the clock instead, and a request can't
+end it. Its one rule is written as in D-0253, but a date needs a time and a time
+zone, and may have passed: then the order opens as soon as it is reached. A
+delay counts from the last action of the order before, or from the dispatch for
+the first order. The envelope's deadline runs on, and wins if both end at once.
+
+While the envelope is out, PUT of a step or of its delay changes a step that is
+still to come, and PUT of a running delay starts it again from now. DELETE of a
+delay leaves a pause. It is refused once the delay runs, as are changes of a
+step that was reached. If the sender's user is disabled or has left the account
+when a delay ends, the order stays closed. We look again every hour, and an
+admin can void the envelope. An order without a step follows the one before it
+even then, as in an envelope without a workflow.
+
+A void or a decline ends every step that is left: they read as `completed`,
+without a `completedDate`.
+
+`workflowStatus`, IDs, dates and progress in a request are ignored where a client
+may be sending back what it read, except for the values that ask for a pause or
+its end.
+
+## D-0255 Conditional recipients
+
+A step with `recipientRouting` chooses its signer by what earlier signers
+answered. `how-to/use-conditional-recipients` shows one rule with two people and
+two conditions on a checkbox. We support one such signer per envelope: by email,
+without `clientUserId`, access code or signing group. Until somebody is chosen,
+the recipient is a placeholder. Its address may be a dummy or missing, and nobody
+writes to it. The step adds no pause of its own.
+
+Limits: eight people, 32 conditions and eight filters per condition. A filter
+names a field of a signer with a lower routing order, by `tabId` or by a
+`tabLabel` that only one of that signer's fields has. It is tied to the field
+when the envelope is sent. Checkboxes know `equals` and `selected`. Text and
+amounts also know `filled` and the four comparisons of numbers. An unchecked box
+is an answer, `false`.
+
+The guide says that every test of a rule has to hold, and its example has
+opposite conditions for two people. So a person is chosen if all conditions
+with their `recipientLabel` hold. If several people qualify, the rule with the
+lowest `order` wins, and in it the person with the lowest condition order. The
+guide doesn't cover this case.
+
+The choice is made once, when the routing order is reached and before a delay
+starts. The audit trail has the result without the address. The people who were
+not chosen show up only in the workflow that senders and admins read. Connect
+messages and certificates leave the placeholder out until somebody is chosen.
+
+If nobody qualifies, the signer is skipped for good and the sender gets a mail.
+Others at the same order still wait for its delay. The documentation we read
+doesn't cover this. As a filter always needs an earlier signer, an envelope can't
+be completed without any signature.
+
+Before the send we try the completion with each person and without any. If one
+of these can't be printed, the send fails. While the choice is open, the
+placeholder, the rules and the fields they use can't be changed.
+
+If the sender's user is disabled or has left the account when the choice is
+made, the invitation waits for them as at the end of a delay (D-0254).
+
+## D-0256 In-person signing
+
+`inPersonSigners` holds guests who sign on the device of a host.
+`how-to/send-envelope-to-in-person-signer` gives `hostName`, `hostEmail` and
+`signerName`. We require these three. `signerEmail` is optional. Names and
+addresses have at most 100 characters. `inPersonSigningType` is `inPersonSigner`
+or absent: `notary` isn't built. A guest has no `clientUserId`, and no condition
+can choose one.
+
+The host has to be an active member of the account with exactly this name and
+address. Anything else gets the same `INVALID_REQUEST_PARAMETER`, so a caller
+can't find out who the members are. If the host leaves, or their name or address
+changes, nobody gets in any more until the sender names a host who fits. A `GET`
+lists the guest under `inPersonSigners` only, without `name` and `email`.
+
+Only the guest signs. The host gets a session that shows who is expected and
+nothing of the envelope. When they hand over the device, it becomes the guest's
+session with a new secret, and all other sessions and views of this recipient
+end. The guest gives the access code, if there is one, and says that they are the
+one named. Everything else is as for any signer. No copy stays on the device. A
+visit that was broken off starts again from the host's link, which works until
+the guest has signed. Nothing that an earlier visitor entered or drew is there
+then, and the guest opens the documents again: the recipient is `sent` until
+they do. From the handover on, name, address and host are settled.
+A new access code ends the visit, and then they can be changed again.
+
+The invitation, reminders, warnings and the notice of a void or a decline go to
+the host, as long as they are a member. The completed documents go to the guest, if they gave an address. The
+invitation waits for one minute. A recipient view made in that minute takes its
+place. The view is asked for with the host's `userName` and `email`, without
+`clientUserId`. If the same host has two guests at once, it needs `recipientId`,
+or the call is `INVALID_REQUEST_PARAMETER`.
+
+The audit trail names the host for the handover and the guest for what follows.
+The certificate shows the host, both times and that the host pointed the guest
+out. Nobody else has checked who the guest is, and it doesn't claim so.
+
+## D-0257 Document visibility
+
+All local accounts can enable signer visibility when creating an envelope.
+Following the document visibility guide, signers see their assigned documents
+and documents without recipient tabs. Placement includes converted fields and
+expanded anchors. A true override cannot grant another signer's document.
+
+The visibility PUT operations protect assigned documents and keep copies and
+certified deliveries visible. We honour explicit creation exclusions for those
+roles because their recipient definitions allow them. Draft patches are atomic.
+GET reports effective access. Send freezes the matrix and missing pairs deny
+access. Restricted recipients receive individual sealed files only. Managers
+retain the full evidence. Senders must keep shared text free of private details.
+
+## D-0258 Bulk send
+
+A list and its batches belong to one sender. Test checks the list against
+that sender's draft and reserves nothing. Send accepts up to 1,000 copies
+per list and 2,000 queued copies per account. Each copy names every
+recipient once by role or by ID. A role can stand in for a missing name or
+address on a draft. Ordinary send refuses incomplete roles and drafts with
+a mailingListId. A role does not make an email address mandatory for an
+in-person guest or a conditional signer awaiting selection.
+
+We keep each copy's inputs and freeze the draft until the last copy settles.
+A queued child is frozen too, including for preparation. The sender can
+still read the draft and can change or delete the list. Each child
+gets its own files, recipients and tabs, with the copy's text and field
+values. A copy's subject and blurb each override the corresponding
+recipient message. Otherwise we keep what the sender wrote for the role.
+We always keep its note. A text value fills every text field with that
+label for that recipient, including locked fields, since the sender is
+filling in their own draft. Certified deliveries can go out too.
+
+We keep visibility, pauses, delays, reminders, expiry and event
+notifications. We drop mailingListId. Access codes, embedded recipients,
+in-person signing, conditional signers and scheduled sending are refused.
+
+Each child goes through ordinary send. The send and the copy's sent count
+commit together. A retry uses the same envelope ID. After an uncertain
+insert we leave file cleanup to the sweep. The last copy to settle puts
+any outstanding draft preparation back on the queue.
+A failed send leaves its draft with the sender and does not stop the other
+copies. The batch reports dispatch counts and failure codes. A later void
+or decline does not change a sent count.
+
+## D-0259 Features that meet
+
+Every wait before a send has to end before anything goes out, whichever ends
+first. The deadline of an envelope runs on through pauses, delays and visits. If
+it falls together with anything else, the void wins.
+
+Whoever is chosen for a conditional signer, and a guest who signs in person, sees
+the documents meant for that signer. A host sees none, and has no way in before
+the guest's turn. Reminders go to the host until the guest has signed.
+
+Only the sender and the admins of the account manage an envelope's workflow, and
+only its sender sends it in bulk. Work in the background checks the sender again.
+A sender who has left holds up what still waits for them, never a deadline.

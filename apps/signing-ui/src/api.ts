@@ -6,6 +6,9 @@ import { ref } from "vue";
 export type Step =
   // The server's.
   | "waiting"
+  | "host_presence"
+  | "guest_identity"
+  | "returned"
   | "access_code"
   | "locked"
   | "disclosure"
@@ -53,6 +56,13 @@ export interface Envelope {
   documents: Document[];
 }
 
+/** A guest signs in person on the device of a host. */
+export interface InPerson {
+  hostName: string;
+  guestName: string;
+  guestEmail?: string;
+}
+
 export interface State {
   step: Step;
   problem?: Problem;
@@ -62,6 +72,7 @@ export interface State {
   idleSeconds?: number;
   sender?: Sender;
   envelope?: Envelope;
+  inPerson?: InPerson;
 }
 
 export interface Disclosure {
@@ -148,6 +159,7 @@ export const answered = ref({ sent: 0, received: 0 });
 let others: BroadcastChannel | undefined;
 
 const SESSIONS = "/signing/api/sessions";
+const HANDOFF = "/handoff";
 /** Enough for a signature of 1 MiB on a slow phone. */
 const PATIENCE = 60_000;
 
@@ -261,8 +273,10 @@ async function request(method: string, url: string, body?: unknown): Promise<any
     // Left empty.
   }
   const code = typeof given?.error === "string" ? given.error : "fault";
-  if (url === SESSIONS) {
+  if (url === SESSIONS || url.endsWith(HANDOFF)) {
     if (good && given?.id) {
+      // The host's is over when the guest's begins.
+      forgetSecret();
       use(given.id, given);
       delete given.secret;
       tell(sent);
@@ -322,6 +336,9 @@ export async function putSignature(
 
 export const finish = (revision: string, values: Record<string, Value | null>): Promise<State> =>
   post("/finish", { revision, values });
+/** The device goes to the guest: from here on, the calls are for their session. */
+export const handOver = (): Promise<{ id: string; state: State }> => post(HANDOFF);
+export const confirmGuest = (): Promise<State> => post("/confirm");
 export const later = (): Promise<State> => post("/later");
 export const decline = (reason: string): Promise<State> => post("/decline", { reason });
 

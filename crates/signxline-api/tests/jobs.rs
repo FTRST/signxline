@@ -150,7 +150,9 @@ async fn purge_enqueued_with_retention() {
 async fn purge_job_deletes_rows_then_blobs() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
-    let id = e.create_envelope(&token, &draft()).await;
+    let mut body = draft();
+    body["notification"] = json!({"useAccountDefaults":true});
+    let id = e.create_envelope(&token, &body).await;
     let blob = e.read_documents(id).await[0].blob_id;
     assert_eq!(e.blob_count(), 1);
     move_to(&e, &token, "recyclebin", id).await;

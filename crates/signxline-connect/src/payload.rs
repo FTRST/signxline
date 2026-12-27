@@ -12,8 +12,61 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::settings::Settings;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryScope {
+    Metadata,
+    Full,
+}
+
+/// A retry can narrow the original audience, never widen it.
+pub fn delivery_scope(
+    restricted: bool,
+    policy: Option<&signxline_store::WorkflowRow>,
+) -> DeliveryScope {
+    if restricted || policy.is_some_and(|p| p.visibility_enabled) {
+        DeliveryScope::Metadata
+    } else {
+        DeliveryScope::Full
+    }
+}
+
+pub fn strip_workflow(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, _| {
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "workflow"
+                        | "workflowstatus"
+                        | "workflowsteps"
+                        | "currentworkflowstepid"
+                        | "workflowstepid"
+                        | "resumedate"
+                        | "triggereddate"
+                        | "completeddate"
+                        | "workflowstep"
+                        | "envelopedelayrule"
+                        | "recipientrouting"
+                        | "conditionalrecipients"
+                        | "scheduledsending"
+                        | "delayedrouting"
+                        | "routingrules"
+                        | "recipientgroups"
+                        | "excludeddocuments"
+                        | "enforcesignervisibility"
+                        | "documentvisibility"
+                )
+            });
+            fields.values_mut().for_each(strip_workflow);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_workflow),
+        _ => {}
+    }
+}
+
 /// Everything a body is made of.
 pub struct Message<'a> {
+    pub scope: DeliveryScope,
     pub event: ConnectEvent,
     pub account: AccountId,
     /// The envelope's sender.
@@ -65,10 +118,17 @@ impl Message<'_> {
         documents: Option<&BTreeMap<u32, Vec<u8>>>,
         max: u64,
     ) -> Result<Vec<u8>, PayloadError> {
-        let summary = self.snapshot.filter(|_| self.settings.wants_summary());
+        let summary = match self.scope {
+            DeliveryScope::Metadata => None,
+            DeliveryScope::Full => self.snapshot.filter(|_| self.settings.wants_summary()),
+        };
         let certificate = self.settings.include_certificate
             && summary.is_some_and(|v| v["status"] == "completed");
-        let wanted = self.settings.wants_documents() || certificate;
+        let wanted = self.settings.wants_documents()
+            || certificate
+            || (summary.is_none()
+                && self.settings.include_certificate
+                && self.event == ConnectEvent::EnvelopeCompleted);
         let listed = (certificate && !self.settings.wants_documents())
             || summary.is_some_and(|s| s.get("envelopeDocuments").is_some());
         let fits = |body: &Vec<u8>| body.len() as u64 <= max;
@@ -122,7 +182,9 @@ impl Message<'_> {
         if let Some(summary) = summary {
             let summary = summary.as_object().ok_or(PayloadError::Snapshot)?;
             let summary = self.summary(summary.clone(), documents);
-            data.insert("envelopeSummary".into(), Value::Object(summary));
+            let mut summary = Value::Object(summary);
+            strip_workflow(&mut summary);
+            data.insert("envelopeSummary".into(), summary);
         }
         let mut body = json!({
             "event": self.event.as_str(),

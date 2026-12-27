@@ -97,7 +97,49 @@ def delete_or_restore(given):
     return {"data": plain(controller.move_envelope_to_folder({**args, "folder_id": folder_id}))}
 
 
+def workflow(number, module, name):
+    def run(given):
+        from app.ds_config import DS_CONFIG
+
+        controller = getattr(example(module), name)
+        if number in (18, 19):
+            args = importlib.import_module(f"app.eSignature.views.{module}").get_args()
+        elif number == 20:
+            return embedded(controller, given)
+        else:
+            args = controller.get_args()
+        docs = [DS_CONFIG["doc_docx"], DS_CONFIG["doc_pdf"]] if number == 21 else []
+        result = controller.worker(args, *docs)
+        if number == 14:
+            return {"data": plain(result)}
+        if number == 15:
+            return {"envelopeId": result["paused_envelope_id"]}
+        return made(result)
+    return run
+
+
+def workflow_form(given):
+    fields = {"resume_date": given["date"], "delay": "12"}
+    for key in ("name", "email"):
+        first, second = given["signer"][key], given["second"][key]
+        fields[f"signer1_{key}"] = fields[f"signer_{key}_1"] = first
+        fields[f"signer2_{key}"] = fields[f"signer_{key}_2"] = second
+        fields[f"signer_{key}2"] = fields[f"signer_2a_{key}"] = second
+        fields[f"signer_2b_{key}"] = given["alternate"][key]
+        fields[f"cc_{key}_1"] = given["copy"][key]
+        fields[f"cc_{key}_2"] = given["copy2"][key]
+    return fields
+
+
 SCENARIOS = {
+    "14": workflow(14, "eg031_bulk_send", "Eg031BulkSendController"),
+    "15": workflow(15, "eg032_pause_signature_workflow", "Eg032PauseSignatureWorkflowController"),
+    "16": workflow(16, "eg033_unpause_signature_workflow", "Eg033UnpauseSignatureWorkflowController"),
+    "17": workflow(17, "eg034_use_conditional_recipients", "Eg034UseConditionalRecipientsController"),
+    "18": workflow(18, "eg035_scheduled_sending", "Eg035ScheduledSendingController"),
+    "19": workflow(19, "eg036_delayed_routing", "Eg036DelayedRoutingController"),
+    "20": workflow(20, "eg039_in_person_signer", "Eg039InPersonSigner"),
+    "21": workflow(21, "eg040_document_visibility", "Eg040DocumentVisibility"),
     "1": lambda given: embedded(example("eg001_embedded_signing").Eg001EmbeddedSigningController, given),
     "2": via_email,
     "3": binary,
@@ -142,6 +184,8 @@ def main(scenario, text):
         "accessCode": given.get("accessCode"),
         "document_id": given.get("documentId"),
     }
+    if int(scenario) >= 14:
+        form.update(workflow_form(given))
     from app import app
     from flask import session
 
@@ -149,6 +193,11 @@ def main(scenario, text):
     form = {name: value for name, value in form.items() if value is not None}
     with app.test_request_context(base_url=f"{site.scheme}://{site.netloc}", method="POST", data=form):
         fill(session, given)
+        if scenario == "16":
+            session["paused_envelope_id"] = given["envelopeId"]
+        if scenario == "20":
+            session["ds_user_email"] = given["host"]["email"]
+            session["ds_user_name"] = given["host"]["name"]
         answer = {"envelopeId": given.get("envelopeId"), **SCENARIOS[scenario](given)}
     return {name: value for name, value in answer.items() if value is not None}
 

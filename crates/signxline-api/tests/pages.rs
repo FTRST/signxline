@@ -741,11 +741,18 @@ async fn a4_image_from_stored_sizes() {
     let token = e.token_a(&e.sender_a).await;
     let id = sent(&e, &token, &pdf(&[Page::empty(A4)])).await;
     assert_eq!(pages_of(&e, id).await.len(), 1);
+    let locks = || {
+        e.faults
+            .envelope_locks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    let before = locks();
     e.renderer.clear();
     let got = image(&e, &token, id, "1", "").await;
     assert_eq!(assert_png(&got), (777, 1099));
     let got = image(&e, &token, id, "1", "?max_width=960").await;
     assert_eq!(assert_png(&got), (960, 1358));
+    assert_eq!(locks(), before);
     let requests = e.renderer.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
@@ -1227,7 +1234,14 @@ async fn pages_without_a_caller() {
 
     // Nothing is stored yet: the list is made once, and kept.
     for _ in 0..2 {
-        let pages = page_list_of(&e.api, &e.a, id, 1).await.unwrap();
+        let pages = page_list_of(
+            &e.api,
+            &e.a,
+            signxline_api::pages::PageScope::full_account_view(id),
+            1,
+        )
+        .await
+        .unwrap();
         let sizes: Vec<_> = pages
             .iter()
             .map(|p| (p.number, p.width, p.height))
@@ -1236,7 +1250,16 @@ async fn pages_without_a_caller() {
         assert_eq!(renderer.requests().len(), 1);
     }
     let of_api = image(&e, &token, id, "1", "?max_width=960").await;
-    let got = page_image_of(&e.api, &e.a, id, 1, 1, 960).await.unwrap();
+    let got = page_image_of(
+        &e.api,
+        &e.a,
+        signxline_api::pages::PageScope::full_account_view(id),
+        1,
+        1,
+        960,
+    )
+    .await
+    .unwrap();
     let (parts, body) = got.into_parts();
     let png = axum::body::to_bytes(body, usize::MAX).await.unwrap();
     let got = (parts.status, parts.headers, png.to_vec());
@@ -1253,13 +1276,28 @@ async fn pages_without_a_caller() {
         (&e.b, id, 1, 1, 960, "ENVELOPE_DOES_NOT_EXIST"),
     ];
     for (account, id, document, page, width, code) in asked {
-        let got = page_image_of(&e.api, account, id, document, page, width).await;
+        let got = page_image_of(
+            &e.api,
+            account,
+            signxline_api::pages::PageScope::full_account_view(id),
+            document,
+            page,
+            width,
+        )
+        .await;
         let Err(Failed::Api(error)) = got else {
             panic!("{code}: {got:?}");
         };
         assert_eq!(error.code(), code);
     }
-    let Err(Failed::Api(error)) = page_list_of(&e.api, &e.b, id, 1).await else {
+    let Err(Failed::Api(error)) = page_list_of(
+        &e.api,
+        &e.b,
+        signxline_api::pages::PageScope::full_account_view(id),
+        1,
+    )
+    .await
+    else {
         panic!("another account's envelope");
     };
     assert_eq!(error.code(), "ENVELOPE_DOES_NOT_EXIST");

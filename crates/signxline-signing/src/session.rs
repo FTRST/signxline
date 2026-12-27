@@ -13,7 +13,7 @@ use serde::Deserialize;
 use signxline_api::ApiError;
 use signxline_api::disclosure;
 use signxline_api::entry;
-use signxline_api::write::{Fresh, SignerView, Target, Writer};
+use signxline_api::write::{Fresh, HostStep, InPerson, SignerView, Target, Writer};
 use signxline_core::Secret;
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_oauth::random;
@@ -152,6 +152,34 @@ impl Visit {
                     ..only(Step::Locked)
                 });
             }
+            SignerView::Host(people, at) => {
+                let (step, event) = match at {
+                    HostStep::Waiting => return Ok(only(Step::Waiting)),
+                    HostStep::Present => (Step::HostPresence, None),
+                    HostStep::Over(RecipientStatus::Completed) => {
+                        (Step::Returned, Some("signing_complete"))
+                    }
+                    HostStep::Over(RecipientStatus::Declined) => (Step::Returned, Some("decline")),
+                    HostStep::Over(_) => (Step::Returned, Some("exception")),
+                };
+                let redirect = match event {
+                    Some(event) => self.redirect(state, event).await?,
+                    None => None,
+                };
+                return Ok(State {
+                    redirect,
+                    sender: Some(self.sender(state).await?),
+                    in_person: Some(people.clone().into()),
+                    ..only(step)
+                });
+            }
+            SignerView::Guest(people) => {
+                return Ok(State {
+                    sender: Some(self.sender(state).await?),
+                    in_person: Some(people.clone().into()),
+                    ..only(Step::GuestIdentity)
+                });
+            }
             SignerView::Envelope(fresh) => fresh,
         };
         let recipient = signer(&self.writer, fresh)?;
@@ -167,8 +195,8 @@ impl Visit {
             Some(event) => self.redirect(state, event).await?,
             None => None,
         };
-        let mut documents: Vec<_> = fresh.documents.iter().collect();
-        documents.sort_by_key(|d| (d.order, d.document_id));
+        let grant = self.writer.signer().ok_or(SigningError::SessionOver)?;
+        let documents = crate::content::visible_content(fresh, grant)?.documents;
         let mut listed = Vec::new();
         for doc in documents {
             let mut item = Document {
@@ -181,7 +209,7 @@ impl Visit {
                 item.pages = signxline_api::pages::page_list_of(
                     &state.api,
                     self.writer.account(),
-                    fresh.envelope.id,
+                    grant,
                     doc.document_id,
                 )
                 .await
@@ -193,13 +221,40 @@ impl Visit {
         Ok(State {
             redirect,
             sender: Some(self.sender(state).await?),
-            envelope: Some(Envelope {
+            // The device goes back to the host.
+            envelope: (event.is_none() || recipient.host.is_none()).then(|| Envelope {
                 subject: own_or(&recipient.email_subject, &fresh.envelope.email_subject),
                 message: own_or(&recipient.email_body, &fresh.envelope.email_blurb),
                 documents: listed,
             }),
+            in_person: InPerson::of(recipient).map(Into::into),
             ..only(step)
         })
+    }
+
+    pub(crate) fn is_host(&self) -> bool {
+        matches!(self.view, SignerView::Host(..))
+    }
+
+    /// The device can be handed over.
+    pub(crate) fn is_host_present(&self) -> bool {
+        matches!(self.view, SignerView::Host(_, HostStep::Present))
+    }
+
+    /// The guest still has to say who they are.
+    pub(crate) fn is_unnamed_guest(&self) -> bool {
+        matches!(self.view, SignerView::Guest(_))
+    }
+
+    /// The device is a guest's now.
+    pub(crate) fn is_guest(&self) -> bool {
+        match &self.view {
+            SignerView::Guest(_) => true,
+            SignerView::Envelope(fresh) => {
+                signer(&self.writer, fresh).is_ok_and(|r| r.host.is_some())
+            }
+            _ => false,
+        }
     }
 
     async fn sender(&self, state: &SigningState) -> Result<Sender, SigningError> {

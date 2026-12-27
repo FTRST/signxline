@@ -10,7 +10,7 @@ import { inspect } from "node:util";
 import { folder } from "./fixture.mjs";
 import { LANGUAGES, parsePins } from "./pins.mjs";
 import {
-  check, checkLogs, intoMatrix, keySecrets, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
+  SCENARIOS as labels, check, checkLogs, intoMatrix, keySecrets, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
 } from "./results.mjs";
 
 const script = fileURLToPath(new URL("results.mjs", import.meta.url));
@@ -44,7 +44,7 @@ function withLogs(t, of) {
   return dir;
 }
 
-const SCENARIOS = Array.from({ length: 13 }, (_, i) => i + 1);
+const SCENARIOS = Array.from({ length: 21 }, (_, i) => i + 1);
 
 function report(languages = LANGUAGES, more = {}) {
   return {
@@ -70,15 +70,15 @@ test("each cell needs the runs of the spec's section 4", () => {
     assert.deepEqual(text(scenario), ["suite null", "driver B-T", "driver B-B"]);
   }
   assert.deepEqual(text(11), ["driver B-T", "driver B-B"]);
-  for (const scenario of [3, 4, 5, 6, 7, 8, 9, 12, 13]) {
+  for (const scenario of [3, 4, 5, 6, 7, 8, 9, 12, 13, ...SCENARIOS.slice(13)]) {
     assert.deepEqual(text(scenario), ["driver null"]);
   }
-  assert.throws(() => required(14));
+  assert.throws(() => required(22));
 });
 
-test("a full run in which everything passed is 52 passes", () => {
+test("a full run in which everything passed is 84 passes", () => {
   const all = verdicts(report(), pins);
-  assert.equal(all.length, 52);
+  assert.equal(all.length, 84);
   assert.deepEqual(all.filter((c) => c.result !== "pass"), []);
 });
 
@@ -228,7 +228,7 @@ test("only a full run of the pins reaches the matrix", () => {
     "a cell less": (r) => r.cells.pop(),
     "a cell twice": (r) => r.cells.push(r.cells[0]),
     "a cell for another": (r) => (r.cells[0] = r.cells[1]),
-    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 14 }),
+    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 22 }),
     "older pins": (r) => (r.pins.sources.java.sdk = "docusign-esign-java 6.3.0"),
     "other tests in its pins": (r) => (r.pins.sources.node.tests[2] = []),
     "a source less": (r) => r.sources.pop(),
@@ -251,15 +251,15 @@ test("a result from a named image, or of a part, isn't a full run", () => {
   assert.equal(kindOf({ ...all, weekly: true }), "weekly");
 });
 
-test("a release needs exactly the 52 cells, all passed", (t) => {
+test("a release needs exactly the 84 cells, all passed", (t) => {
   const matrix = intoMatrix(matrixText, toMatrix(report(), pins));
   const folderOfLogs = withLogs(t, report());
   const release = (made, more = {}) => check(made, { release: true, matrix, pins, folder: folderOfLogs, ...more });
-  assert.deepEqual(release(report()), { problems: [], compared: 52 });
+  assert.deepEqual(release(report()), { problems: [], compared: 84 });
   const changes = {
     "a cell less": (r) => r.cells.pop(),
     "a cell twice": (r) => r.cells.push(r.cells[0]),
-    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 14 }),
+    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 22 }),
     "a cell not run": (r) => (find(r, 3, "node").runs = []),
     "a cell failed": (r) => (find(r, 3, "node").runs[0].result = "fail"),
     partial: (r) => (r.kind = "partial"),
@@ -294,7 +294,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   find(full, 3, "python").runs = [];
   const matrix = intoMatrix(matrixText, toMatrix(full, pins));
   const node = (made) => check(made, { languages: ["node"], matrix, pins });
-  assert.deepEqual(node(report(["node"])), { problems: [], compared: 13 });
+  assert.deepEqual(node(report(["node"])), { problems: [], compared: 21 });
 
   const failed = report(["node"]);
   find(failed, 3, "node").runs = [];
@@ -308,7 +308,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
 
   const short = report(["node"]);
   short.cells.pop();
-  assert.match(node(short).problems.join(), /13, node: not in the report/);
+  assert.match(node(short).problems.join(), /21, node: not in the report/);
   assert.notDeepEqual(node(report(["java"])).problems, []);
   assert.notDeepEqual(node(report(["node"], { kind: "stand_in" })).problems, []);
   assert.notDeepEqual(node(report(["node"], { kind: "weekly" })).problems, []);
@@ -317,10 +317,11 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   assert.throws(() => check(report(["node"]), { languages: ["ruby"], matrix, pins }), /no such language/);
 });
 
-test("CI compares all 13 Node cells with the repository matrix", () => {
+test("CI compares all 21 Node cells with the repository matrix", () => {
   assert.deepEqual(check(report(["node"]), { languages: ["node"], matrix: matrixText, pins }), {
-    problems: [],
-    compared: 13,
+    // The report here passes everywhere, but one example of Node's is faulty.
+    problems: ["16, node: the matrix says faulty example, this run says pass"],
+    compared: 21,
   });
 });
 
@@ -815,4 +816,21 @@ test("production checks cover Node scenarios 1 to 8 on the compared image", asyn
   }
   delete prod.cells[0].runs[1].validators;
   assert.throws(() => checkProduction(prod, prod.image));
+});
+
+test("only a known faulty example may say so", () => {
+  const known = report();
+  const node = find(known, 16, "node");
+  node.runs[0].result = "faulty";
+  assert.equal(verdict(known, 16).result, "fail");
+  node.result = "faulty";
+  assert.equal(verdict(known, 16).result, "faulty");
+  assert.match(toMatrix(known, pins), /^- 16, Node: faulty example: /m);
+  const other = report();
+  Object.assign(find(other, 16, "python"), { result: "faulty" }).runs[0].result = "faulty";
+  assert.equal(verdict(other, 16, "python").result, "fail");
+  const text = intoMatrix(matrixText, toMatrix(known, pins));
+  assert.deepEqual(check(known, { languages: ["node"], matrix: text, pins }).problems, []);
+  // An example that was mended has to change the matrix.
+  assert.match(check(report(), { languages: ["node"], matrix: text, pins }).problems.join(), /16, node/);
 });

@@ -567,7 +567,7 @@ pub(crate) fn props_to_json(p: &TabProps) -> Result<Value, StoreError> {
         "bold": p.bold,
         "maxLength": p.max_length,
         "numerical": p.numerical.as_ref().map(numerical_to_json),
-        "fromField": p.from_field,"autoWidth":p.auto_width,"oneLine":p.one_line,
+        "fieldDocuments":p.field_documents, "fromField": p.from_field,"autoWidth":p.auto_width,"oneLine":p.one_line,
         "unscaledWidth": p.unscaled.map(|(width, _)| width),
         "unscaledHeight": p.unscaled.map(|(_, height)| height),
     }))
@@ -613,6 +613,11 @@ pub(crate) fn props_from_json(v: &Value) -> Result<TabProps, StoreError> {
         bold: opt_flag(v, "bold")?,
         max_length: opt_u32(v, "maxLength")?,
         numerical,
+        field_documents: v
+            .get("fieldDocuments")
+            .map(|ids| serde_json::from_value(ids.clone()).map_err(|_| bad()))
+            .transpose()?
+            .unwrap_or_default(),
         from_field: added_flag(v, "fromField")?,
         auto_width: added_flag(v, "autoWidth")?,
         one_line: added_flag(v, "oneLine")?,
@@ -798,6 +803,7 @@ mod tests {
                 negative_format: NEGATIVE_FORMATS[2],
             }),
             from_field: true,
+            field_documents: vec![1, 3],
             auto_width: true,
             one_line: false,
             unscaled: Some((80, 60)),
@@ -814,7 +820,12 @@ mod tests {
         let mut stored = props_to_json(&empty).unwrap();
         assert!(props_from_json(&stored).unwrap() == empty);
         // As rows were written before these were added.
-        for key in ["fromField", "unscaledWidth", "unscaledHeight"] {
+        for key in [
+            "fieldDocuments",
+            "fromField",
+            "unscaledWidth",
+            "unscaledHeight",
+        ] {
             assert!(stored.as_object_mut().unwrap().remove(key).is_some());
         }
         assert!(props_from_json(&stored).unwrap() == empty);

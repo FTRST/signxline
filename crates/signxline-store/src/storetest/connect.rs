@@ -285,6 +285,7 @@ impl Stream {
             recipient_id: Some(3),
             occurred_at: at(0) + ms(250),
             snapshot_id: None,
+            restricted: false,
         }
     }
 
@@ -370,6 +371,7 @@ pub(super) async fn deliveries_go_out_one_by_one(store: Arc<dyn Store>) {
             recipient_id: Some(3),
             occurred_at: at(0) + ms(250),
             snapshot_id: None,
+            restricted: false,
             status: DeliveryStatus::Pending,
             attempts: 0,
             last_status: None,

@@ -304,7 +304,7 @@ pub struct Preparation {
     pub transformed: Vec<(u32, Vec<Tab>)>,
     /// A checked value for a sender tab (a fixed tab, or a source and every
     /// tab placed from it), from `tabLabel` matching.
-    pub sender_values: Vec<(TabId, String)>,
+    pub sender_values: Vec<(TabId, String, Vec<u32>)>,
     /// The sender's tabs that took a field, by the ID of their
     /// [`SenderWork`], and the absent sources that would have.
     pub met_fields: Vec<TabId>,
@@ -335,7 +335,7 @@ impl fmt::Debug for Preparation {
         let values: Vec<(TabId, usize)> = self
             .sender_values
             .iter()
-            .map(|(id, value)| (*id, value.len()))
+            .map(|(id, value, _)| (*id, value.len()))
             .collect();
         f.debug_struct("Preparation")
             .field("documents", &self.documents)
@@ -804,7 +804,7 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
 
     // The transforms (spec §7).
     let mut total = work.stored_tab_count;
-    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut values: BTreeMap<String, (String, Vec<u32>)> = BTreeMap::new();
     for run in &runs {
         let document_id = run.document_id;
         let Some(doc) = work
@@ -858,13 +858,13 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
             return Err((invalid_on(document_id), document_id));
         }
         for (label, value) in mapped.values_for_sender {
-            match values.get(&label) {
+            match values.get_mut(&label) {
                 // READING: two documents giving one sender tab two values
                 // fail the later document (fail closed).
-                Some(v) if *v != value => return Err((invalid_on(document_id), document_id)),
-                Some(_) => {}
+                Some((v, _)) if *v != value => return Err((invalid_on(document_id), document_id)),
+                Some((_, docs)) => docs.push(document_id),
                 None => {
-                    values.insert(label, value);
+                    values.insert(label, (value, vec![document_id]));
                 }
             }
         }
@@ -872,14 +872,14 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
         out.working_copies.push((document_id, rewritten.clone()));
         out.transformed.push((document_id, mapped.tabs));
     }
-    for (label, value) in values {
+    for (label, (value, docs)) in values {
         let Some(owner) = owners.get(&label) else {
             return Err((
                 ApiError::internal("prepare", &"a matched label has no one sender tab"),
                 first,
             ));
         };
-        out.sender_values.push((*owner, value));
+        out.sender_values.push((*owner, value, docs));
     }
     out.met_fields = taken
         .iter()
@@ -1338,6 +1338,7 @@ fn transformed_rows(
 /// a `list`, the item with that value is selected and every other one is
 /// not.
 fn set_value(
+    docs: &[u32],
     tab_type: TabKind,
     value: &str,
     row_value: &mut String,
@@ -1355,6 +1356,7 @@ fn set_value(
     }
     *row_value = value.to_owned();
     props.from_field = true;
+    props.field_documents = docs.to_vec();
     Ok(())
 }
 
@@ -1366,6 +1368,7 @@ pub(crate) fn take_back_value(row_value: &mut String, props: &mut TabProps) {
         item.selected = false;
     }
     props.from_field = false;
+    props.field_documents.clear();
 }
 
 /// The radio groups that have a selected radio, while anchored radios are
@@ -1562,7 +1565,7 @@ pub(crate) fn plan_write(
             source_rows.insert(source.source_id, source);
         }
     }
-    for (tab_id, value) in &prep.sender_values {
+    for (tab_id, value, docs) in &prep.sender_values {
         let mut source_id = Some(*tab_id);
         if let Some(named) = tabs.get(tab_id) {
             source_id = source_of(named);
@@ -1578,7 +1581,7 @@ pub(crate) fn plan_write(
             };
             for row in rows {
                 let mut row = row.clone();
-                set_value(row.tab_type, value, &mut row.value, &mut row.props)
+                set_value(docs, row.tab_type, value, &mut row.value, &mut row.props)
                     .map_err(|e| (e, row.document_id.unwrap_or(0)))?;
                 out.tab_updates.push(row);
             }
@@ -1601,8 +1604,14 @@ pub(crate) fn plan_write(
                 .entry(stored.source_id)
                 .or_insert_with(|| (*stored).clone());
             let fields = &mut source.fields;
-            set_value(source.tab_type, value, &mut fields.value, &mut fields.props)
-                .map_err(|e| (e, work.first_document()))?;
+            set_value(
+                docs,
+                source.tab_type,
+                value,
+                &mut fields.value,
+                &mut fields.props,
+            )
+            .map_err(|e| (e, work.first_document()))?;
         }
     }
 
@@ -1666,6 +1675,115 @@ pub(crate) fn plan_write(
     out.source_updates = source_rows.into_values().collect();
     out.absent_sources = prep.absent_sources.clone();
     Ok(out)
+}
+
+/// Supply the final fixed, transformed and anchor rows together. A radio group
+/// shares one answer across all documents containing its choices.
+pub fn document_access(
+    documents: &[u32],
+    recipients: &[signxline_store::RecipientRow],
+    tabs: &[TabRow],
+    exclusions: &[(u32, u32)],
+    overrides: &[(u32, u32, bool)],
+) -> Result<Vec<signxline_core::visibility::AccessPair>, ApiError> {
+    placement_access(documents, recipients, tabs, exclusions, overrides, false)
+}
+
+pub(crate) fn placement_access(
+    documents: &[u32],
+    recipients: &[signxline_store::RecipientRow],
+    tabs: &[TabRow],
+    exclusions: &[(u32, u32)],
+    overrides: &[(u32, u32, bool)],
+    draft: bool,
+) -> Result<Vec<signxline_core::visibility::AccessPair>, ApiError> {
+    use signxline_core::visibility::{AccessError, Placed, placement_matrix};
+    let ids: BTreeMap<_, _> = recipients
+        .iter()
+        .map(|r| (r.recipient_id, r.recipient_id_guid))
+        .collect();
+    let guid = |id: u32| {
+        ids.get(&id)
+            .copied()
+            .ok_or_else(|| ApiError::UnknownEnvelopeRecipient {
+                recipient_id: id.to_string(),
+            })
+    };
+    let document = |id| {
+        if documents.contains(&id) {
+            Ok(id)
+        } else {
+            Err(ApiError::DocumentDoesNotExist { document_id: id })
+        }
+    };
+    let mut placed = Vec::new();
+    let mut groups = BTreeMap::new();
+    let mut dependencies = Vec::new();
+    let mut values = Vec::new();
+    for t in tabs {
+        if let Some(d) = t.document_id {
+            placed.push((guid(t.recipient_id)?, document(d)?));
+            if t.props.from_field {
+                // Older rows lack provenance. Any PDF could have supplied the value.
+                let sources = if t.props.field_documents.is_empty() {
+                    documents
+                } else {
+                    &t.props.field_documents
+                };
+                values.extend(sources.iter().map(|&source| (source, d)));
+            }
+            if let Some(group) = t.parent_tab_id
+                && let Some(other) = groups.insert(group, d)
+                && other != d
+            {
+                dependencies.push((other, d));
+            }
+        }
+    }
+    let roles = recipients
+        .iter()
+        .map(|r| (r.recipient_id_guid, r.kind))
+        .collect::<Vec<_>>();
+    let exclusions = exclusions
+        .iter()
+        .map(|&(r, d)| Ok((guid(r)?, document(d)?)))
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let overrides = overrides
+        .iter()
+        .map(|&(r, d, v)| Ok((guid(r)?, document(d)?, v)))
+        .collect::<Result<Vec<_>, ApiError>>()?;
+    let pairs = placement_matrix(
+        &Placed {
+            documents,
+            recipients: &roles,
+            tabs: &placed,
+            dependencies: &dependencies,
+        },
+        &exclusions,
+        &overrides,
+        draft,
+    )
+    .map_err(|e| match e {
+        AccessError::Invalid => ApiError::InvalidRequestParameter,
+        _ => ApiError::internal("visibility", &"unresolved placement"),
+    })?;
+    // Checked here, to name the document.
+    let allowed: BTreeMap<_, _> = pairs
+        .iter()
+        .map(|p| ((p.document_id, p.recipient_guid), p.allowed))
+        .collect();
+    for (source, document) in values {
+        let sees = |d, r| allowed.get(&(d, r)).copied();
+        if roles
+            .iter()
+            .any(|&(r, _)| sees(source, r) != sees(document, r))
+        {
+            return Err(ApiError::ValueOfOtherViewers {
+                document_id: source,
+            });
+        }
+    }
+    Ok(pairs)
 }
 
 #[cfg(test)]
@@ -1819,7 +1937,7 @@ mod tests {
             }],
             absent_sources: vec![TabId::new()],
             transformed: vec![(2, Vec::new())],
-            sender_values: vec![(source, MARKER.to_owned())],
+            sender_values: vec![(source, MARKER.to_owned(), vec![1])],
             met_fields: vec![source],
         };
         let shown = format!("{prep:?}");
