@@ -54,20 +54,30 @@ jobs:
             target
           key: clippy-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
+  # The tests are divided into tracks that run side by side, each under 15 minutes. The
+  # script has the list, and puts a new crate or test file into one by itself.
+  tracks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node --test scripts/test-track.test.mjs
+      - id: list
+        run: echo "names=$(node scripts/test-track.mjs --json)" >> "$GITHUB_OUTPUT"
+
   sqlite:
+    name: sqlite (${{ matrix.track }})
+    needs: tracks
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # Each part takes under 15 minutes. A new crate goes to `rest` by itself.
-        include:
-          - part: server
-            crates: -p signxline
-          - part: api
-            crates: -p signxline-api
-          - part: rest
-            crates: --workspace --exclude signxline --exclude signxline-api
+        track: ${{ fromJSON(needs.tracks.outputs.names) }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
@@ -80,12 +90,12 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
-      - run: cargo test ${{ matrix.crates }}
+      - run: node scripts/test-track.mjs ${{ matrix.track }}
       # Only from main, which all other branches can read.
-      - if: github.ref == 'refs/heads/main' && matrix.part == 'server'
+      - if: github.ref == 'refs/heads/main' && matrix.track == 'server'
         run: scripts/prune-target.sh target
       - name: Keep the compiled dependencies
-        if: github.ref == 'refs/heads/main' && matrix.part == 'server'
+        if: github.ref == 'refs/heads/main' && matrix.track == 'server'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -106,30 +116,41 @@ jobs:
 
   # The PDFs of signxline-pdf that aren't in the repository: fetched at pinned
   # commits, checked by SHA-256, and run.
-  pdf-corpus:
+  corpus:
+    name: corpus (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each builds another program for release, which takes most of the time.
+        part: [pdf, complete]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: rustup show
-      - run: make test-corpus
+      - run: make test-corpus-${{ matrix.part }}
+
+  # The name that the rules of main require. It passes only if every part has.
+  pdf-corpus:
+    needs: corpus
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.corpus.result }}
 
   postgres:
+    name: postgres (${{ matrix.track }})
+    needs: tracks
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        # Each part takes under 15 minutes. A new crate goes to `rest` by itself.
-        include:
-          - part: server
-            crates: -p signxline
-          - part: api
-            crates: -p signxline-api
-          - part: rest
-            crates: --workspace --exclude signxline --exclude signxline-api
+        track: ${{ fromJSON(needs.tracks.outputs.names) }}
     services:
       postgres:
         image: postgres:15
@@ -157,7 +178,7 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
-      - run: cargo test ${{ matrix.crates }}
+      - run: node scripts/test-track.mjs ${{ matrix.track }}
 
   # The name that the rules of main require. It passes only if every part has.
   test-postgres:
