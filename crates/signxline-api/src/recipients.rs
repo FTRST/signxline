@@ -1486,6 +1486,7 @@ fn new_row(
 ) -> Result<RecipientRow, ApiError> {
     let host = new.host()?;
     Ok(RecipientRow {
+        template_required: None,
         envelope_id,
         recipient_id: new.recipient_id,
         recipient_id_guid: RecipientIdGuid::new(),

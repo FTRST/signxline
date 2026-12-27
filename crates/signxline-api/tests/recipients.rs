@@ -161,6 +161,7 @@ async fn recipients_crud_on_draft() {
         json!({"recipientUpdateResults": [{"recipientId": "3", "recipientIdGuid": guid}]})
     );
     let expected = RecipientRow {
+        template_required: None,
         name: "New".to_owned(),
         note: Some("N".to_owned()),
         // The new name ends their sessions, not their links.
@@ -782,6 +783,7 @@ async fn empty_access_code_clears_it() {
     let (_, got) = put(&e, &token, id, body).await;
     assert_eq!(result_codes(&got), vec![""]);
     let expected = RecipientRow {
+        template_required: None,
         access_code_hash: None,
         client_user_id: None,
         auth_version: 2,

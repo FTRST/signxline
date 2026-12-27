@@ -79,8 +79,8 @@ async fn store_from_url_picks_the_driver() {
 
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
-async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
-    let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
+async fn stored_audit_event(store: &dyn Store, url: &str) -> (AccountId, Viewer, AuditEventRow) {
+    let (account, viewer, event) = stored_envelope(store, url, |_| Actor::System).await;
     let mut tx = store.begin().await.unwrap();
     assert!(
         tx.append_audit_event(
@@ -98,8 +98,65 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
 
 /// Stores an account, its sender and an envelope. Returns the envelope's
 /// first audit event too, by the `actor` made from the sender, not stored.
+
+/// Writes a document the way a server before the templates migration did:
+/// the document insert's visibility check reads the envelope's `kind` column.
+async fn insert_old_document(raw: &mut PgConnection, d: &DocumentRow) {
+    sqlx::query(
+        "INSERT INTO document (envelope_id, document_id, doc_order, name, file_extension,
+                               blob_id, size, sha256, source_blob_id, source_extension)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL)",
+    )
+    .bind(d.envelope_id.to_string())
+    .bind(i32::try_from(d.document_id).unwrap())
+    .bind(i32::try_from(d.order).unwrap())
+    .bind(&d.name)
+    .bind(&d.file_extension)
+    .bind(d.blob_id.to_string())
+    .bind(i64::try_from(d.size).unwrap())
+    .bind(d.sha256.to_vec())
+    .execute(&mut *raw)
+    .await
+    .unwrap();
+}
+
+/// Writes an envelope the way a server before the templates migration did:
+/// without the `kind` column, which defaults to `envelope` (Plan 2.1 §7).
+async fn insert_old_envelope(raw: &mut PgConnection, e: &EnvelopeRow) {
+    sqlx::query(
+        "INSERT INTO envelope (id, account_id, sender_user_id, status, version, folder,
+            deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
+            last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
+            purge_state, transform_pdf_fields)
+         VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+    )
+    .bind(e.id.to_string())
+    .bind(e.account_id.to_string())
+    .bind(e.sender_user_id.to_string())
+    .bind(e.status.as_str())
+    .bind(e.folder.as_str())
+    .bind(e.deleted_at)
+    .bind(e.created_at)
+    .bind(e.sent_at)
+    .bind(e.delivered_at)
+    .bind(e.completed_at)
+    .bind(e.declined_at)
+    .bind(e.voided_at)
+    .bind(e.last_status_at)
+    .bind(&e.email_subject)
+    .bind(&e.email_blurb)
+    .bind(e.current_routing_order.map(|n| i32::try_from(n).unwrap()))
+    .bind(&e.voided_reason)
+    .bind(&e.purge_state)
+    .bind(e.transform_pdf_fields)
+    .execute(&mut *raw)
+    .await
+    .unwrap();
+}
+
 async fn stored_envelope(
     store: &dyn Store,
+    url: &str,
     actor: impl FnOnce(&User) -> Actor,
 ) -> (AccountId, Viewer, AuditEventRow) {
     let at =
@@ -166,8 +223,10 @@ async fn stored_envelope(
     let mut tx = store.begin().await.unwrap();
     tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
-    tx.insert_envelope(account.id, &envelope).await.unwrap();
     tx.commit().await.unwrap();
+    let mut raw = PgConnection::connect(url).await.unwrap();
+    insert_old_envelope(&mut raw, &envelope).await;
+    raw.close().await.unwrap();
     (account.id, viewer, event)
 }
 
@@ -198,7 +257,7 @@ async fn refused(statements: &[&'static str], expected: &str) {
     };
     let store = PgStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
-    let (account, viewer, event) = stored_audit_event(&store).await;
+    let (account, viewer, event) = stored_audit_event(&store, &url).await;
 
     let mut raw = PgConnection::connect(&url).await.unwrap();
     for &sql in statements {
@@ -275,7 +334,7 @@ async fn an_older_audit_event_still_verifies() {
         .migrate_with(migrations_before(&store, "signing"))
         .await
         .unwrap();
-    let (account, viewer, event) = stored_envelope(&store, |user| Actor::User {
+    let (account, viewer, event) = stored_envelope(&store, &url, |user| Actor::User {
         id: user.id,
         name: user.name.clone(),
     })
@@ -381,7 +440,7 @@ async fn preparation_error_pair_checked() {
     };
     let store = PgStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
-    let (_, _, event) = stored_audit_event(&store).await;
+    let (_, _, event) = stored_audit_event(&store, &url).await;
     let e = event.record.envelope_id.to_string();
 
     let mut raw = PgConnection::connect(&url).await.unwrap();
@@ -418,7 +477,7 @@ async fn preparation_error_pair_checked() {
 /// (order 2), a draft with the flag and no document, a draft without the
 /// flag and a sent envelope with it, each but the second with a document.
 /// Only store methods that the schema before Plan 1.4b has are used.
-async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId; 4]) {
+async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [EnvelopeId; 4]) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -500,31 +559,32 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
     let mut tx = store.begin().await.unwrap();
     tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut raw = PgConnection::connect(url).await.unwrap();
     for e in &envelopes {
-        tx.insert_envelope(a, e).await.unwrap();
+        insert_old_envelope(&mut raw, e).await;
     }
+    raw.close().await.unwrap();
     let docs = [
         (envelopes[0].id, 2, 1),
         (envelopes[0].id, 1, 2),
         (envelopes[2].id, 1, 1),
         (envelopes[3].id, 1, 1),
     ];
+    let mut tx = store.begin().await.unwrap();
+    let mut written = Vec::new();
     for (e, document_id, order) in docs {
         let b = blob();
         tx.insert_blob_meta(&b).await.unwrap();
-        assert!(
-            tx.insert_document(
-                a,
-                &v,
-                e,
-                &document(e, document_id, order, &b),
-                signxline_store::EnvelopeKind::Envelope
-            )
-            .await
-            .unwrap()
-        );
+        written.push(document(e, document_id, order, &b));
     }
     tx.commit().await.unwrap();
+    let mut raw = PgConnection::connect(url).await.unwrap();
+    for d in &written {
+        insert_old_document(&mut raw, d).await;
+    }
+    raw.close().await.unwrap();
+    let _ = (a, v);
     (a, v, envelopes.map(|e| e.id))
 }
 
@@ -540,7 +600,7 @@ async fn migration_blocks_transform_drafts() {
     let store = PgStore::open(&url).await.unwrap();
     let before = migrations_before(&store, "pdf_server");
     store.migrate_with(before).await.unwrap();
-    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
+    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store, &url).await;
     store.migrate().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();

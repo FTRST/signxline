@@ -766,7 +766,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
-     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name,
+     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
      r.handed_at, r.guest_confirmed_at";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
@@ -876,6 +876,7 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
         note: r.try_get("note")?,
         email_subject: r.try_get("email_subject")?,
         role_name: r.try_get("role_name")?,
+        template_required: r.try_get("template_required")?,
         email_body: r.try_get("email_body")?,
         status: recipient_status(&r.try_get::<String, _>("status")?)?,
         sent_at: r.try_get("sent_at")?,
@@ -2298,9 +2299,10 @@ impl Tx for PgTx {
                                         status, sent_at, delivered_at, completed_at,
                                         declined_at, delivery_ip, signing_ip, user_agent,
                                         decline_reason, signed_hash, disclosure,
-                                        host_user_id, host_name, host_email, role_name)
+                                        host_user_id, host_name, host_email, role_name,
+                                        template_required)
                  SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
+                        $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2334,6 +2336,7 @@ impl Tx for PgTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
+        .bind(r.template_required)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -2364,6 +2367,7 @@ impl Tx for PgTx {
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
                     host_user_id = $26, host_name = $27, host_email = $28, role_name = $29,
+                    template_required = $30,
                     handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                     guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
                  WHERE envelope_id = $2 AND recipient_id = $19
@@ -2400,6 +2404,7 @@ impl Tx for PgTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
+        .bind(r.template_required)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {

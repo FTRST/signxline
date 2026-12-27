@@ -93,10 +93,12 @@ async fn signing(store: Arc<dyn Store>) -> Signing {
         ..envelope(&team, at(0))
     };
     let first = RecipientRow {
+        template_required: None,
         status: RecipientStatus::Delivered,
         ..recipient(envelope.id, 1, 1)
     };
     let second = RecipientRow {
+        template_required: None,
         status: RecipientStatus::Sent,
         ..recipient(envelope.id, 2, 1)
     };
@@ -2093,6 +2095,7 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     // The save first: the change waits for it, and then deletes the value.
     let grant = s.come_in(1).await;
     let moved = |email: &str, row: RecipientRow| RecipientRow {
+        template_required: None,
         email: email.to_owned(),
         ..row
     };
@@ -2163,6 +2166,7 @@ pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
         let (store, account, v) = (s.store.clone(), s.account(), s.team.sender());
         let (envelope, session) = (s.envelope.id, session.clone());
         let done = RecipientRow {
+            template_required: None,
             status: RecipientStatus::Completed,
             ..s.read(1).await
         };
@@ -2387,6 +2391,7 @@ pub(super) async fn images_go_with_their_adoption(store: Arc<dyn Store>) {
         // A change nobody may make takes nothing.
         let mut tx = s.store.begin().await.unwrap();
         let strangers = RecipientRow {
+            template_required: None,
             name: "New".to_owned(),
             ..s.first.clone()
         };

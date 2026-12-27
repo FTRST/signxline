@@ -109,6 +109,8 @@ pub struct RecipientRow {
     pub note: Option<String>,
     pub email_subject: Option<String>,
     pub role_name: Option<String>,
+    /// Whether the role of a template must be filled when it is used (Plan 2.1 §5.1).
+    pub template_required: Option<bool>,
     pub email_body: Option<String>,
     pub status: RecipientStatus,
     pub sent_at: Option<OffsetDateTime>,
@@ -447,6 +449,7 @@ mod tests {
     fn recipient_debug_hides_personal_data() {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
+            template_required: None,
             envelope_id: EnvelopeId(Uuid::nil()),
             recipient_id: 1,
             recipient_id_guid: RecipientIdGuid(Uuid::nil()),

@@ -1042,6 +1042,7 @@ impl Rows {
                 .find(|s| s.recipient_id == r.recipient_id)
                 .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
             recipients.push(RecipientRow {
+                template_required: None,
                 envelope_id,
                 recipient_id: r.recipient_id,
                 recipient_id_guid: RecipientIdGuid::new(),

@@ -1456,6 +1456,7 @@ impl<T> Change<T> {
                     && signing.session == SessionChange::Keep
                     && *r
                         == (RecipientRow {
+                            template_required: None,
                             disclosure: r.disclosure.clone(),
                             ..row.clone()
                         })
@@ -1463,6 +1464,7 @@ impl<T> Change<T> {
                     && self.events == [(expected, old.status)];
             }
             let allowed = RecipientRow {
+                template_required: None,
                 delivery_ip: r.delivery_ip.clone(),
                 signing_ip: r.signing_ip.clone(),
                 user_agent: r.user_agent.clone(),
@@ -1793,6 +1795,7 @@ impl Decision {
             .iter()
             .find(|r| r.recipient_id == self.slot)?;
         Some(RecipientRow {
+            template_required: None,
             name: name.clone(),
             email: email.clone(),
             ..row.clone()
@@ -4164,6 +4167,7 @@ mod tests {
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
+            template_required: None,
             envelope_id: EnvelopeId::new(),
             recipient_id,
             recipient_id_guid: RecipientIdGuid::new(),
@@ -4236,6 +4240,7 @@ mod tests {
         c.recipients_removed = vec![2];
         c.recipients_added = vec![row(4, "D")];
         let renamed = RecipientRow {
+            template_required: None,
             name: "New".to_owned(),
             ..old[0].clone()
         };
@@ -4244,6 +4249,7 @@ mod tests {
         c.state.recipients[0].routing_order = 7;
         c.state.recipients[0].status = RecipientStatus::Sent;
         let added = RecipientRow {
+            template_required: None,
             routing_order: 7,
             status: RecipientStatus::Sent,
             ..c.recipients_added[0].clone()

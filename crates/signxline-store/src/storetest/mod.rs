@@ -52,6 +52,7 @@ macro_rules! cases {
 }
 
 const CASES: &[(&str, Case)] = cases![
+    a_template_is_not_an_envelope,
     account_roundtrip,
     user_email_lookup_case_insensitive,
     duplicate_email_conflicts,
@@ -2713,6 +2714,7 @@ async fn put_envelope(store: &Arc<dyn Store>, e: &EnvelopeRow) {
 
 fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> RecipientRow {
     RecipientRow {
+        template_required: None,
         envelope_id: envelope,
         recipient_id,
         recipient_id_guid: RecipientIdGuid::new(),
@@ -3343,6 +3345,7 @@ async fn recipient_ids_unique_in_envelope(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     let same_guid = RecipientRow {
+        template_required: None,
         recipient_id_guid: first.recipient_id_guid,
         ..recipient(e2.id, 7, 1)
     };
@@ -3432,6 +3435,7 @@ async fn recipient_update_and_delete(store: Arc<dyn Store>) {
     );
     // The GUID stays.
     let updated = RecipientRow {
+        template_required: None,
         recipient_id_guid: r1.recipient_id_guid,
         auth_version: 2,
         link_version: 2,
@@ -8249,4 +8253,184 @@ async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
     tx.rollback().await.unwrap();
     assert!(read_pages(&store, ids, 2).await.is_empty());
     assert_eq!(read_pages(&store, ids, 1).await, good);
+}
+
+/// Plan 2.1 §11: a template is a row of `envelope` with kind `template`.
+/// Envelope checks and reads find nothing for it; a template list finds it;
+/// its status never changes; a live one is not purged.
+async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let at = now();
+    let draft = envelope(&t, at);
+    let mut tpl = envelope(&t, at + ms(1));
+    tpl.kind = crate::EnvelopeKind::Template;
+
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &draft).await.unwrap();
+    tx.insert_envelope(t.account.id, &tpl).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // The CHECK refuses a template with any status but created.
+    let mut sent = tpl.clone();
+    sent.status = EnvelopeStatus::Sent;
+    let mut tx = store.begin().await.unwrap();
+    assert!(matches!(
+        tx.insert_envelope(t.account.id, &sent).await,
+        Err(StoreError::Db(_))
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    // The visibility check takes the kind: each finds only its own.
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            tpl.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            tpl.id,
+            &t.sender(),
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            draft.id,
+            &t.sender(),
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    // Child reads and locks find nothing under the wrong kind.
+    assert!(
+        tx.recipients(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        tx.documents(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        tx.audit_events(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        !tx.lock_envelope(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.lock_envelope(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+    );
+    // A template's status cannot change through update_with_policy.
+    let mut moved = tpl.clone();
+    moved.status = EnvelopeStatus::Sent;
+    assert!(
+        !tx.update_with_policy(t.account.id, &t.sender(), &moved, 1, None)
+            .await
+            .unwrap()
+    );
+    // A live template is not purged.
+    let live = tx
+        .purge_draft(t.account.id, tpl.id, at, Duration::ZERO, at + ms(3))
+        .await
+        .unwrap();
+    assert!(matches!(live, Purge::Gone));
+    tx.commit().await.unwrap();
+
+    // Lists never mix the kinds.
+    let envelope_filter = EnvelopeFilter {
+        kind: crate::EnvelopeKind::Envelope,
+        ..all()
+    };
+    let template_filter = EnvelopeFilter {
+        kind: crate::EnvelopeKind::Template,
+        ..all()
+    };
+    let (ids, total) = list_ids(&store, t.account.id, &t.sender(), &envelope_filter).await;
+    assert_eq!((ids, total), (vec![draft.id], 1));
+    let (ids, total) = list_ids(&store, t.account.id, &t.sender(), &template_filter).await;
+    assert_eq!((ids, total), (vec![tpl.id], 1));
+
+    // A template moves to the bin like a draft (D-0212).
+    let mut tx = store.begin().await.unwrap();
+    let mut binned = tpl.clone();
+    binned.folder = Folder::RecycleBin;
+    binned.deleted_at = Some(at + ms(2));
+    assert!(
+        tx.update_with_policy(t.account.id, &t.sender(), &binned, 1, None)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    // A template in the bin is purged as a draft (D-0212).
+    let mut tx = store.begin().await.unwrap();
+    let purged = tx
+        .purge_draft(t.account.id, tpl.id, at + ms(2), Duration::ZERO, at + ms(3))
+        .await
+        .unwrap();
+    assert!(matches!(purged, Purge::Purged(_)));
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            tpl.id,
+            &t.sender(),
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tx.rollback().await.unwrap();
 }
