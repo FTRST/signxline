@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::pdf::{
     Doc, Page, choice_field, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group,
     signed_form, text_field, two_pages,
@@ -2315,6 +2315,229 @@ async fn send_without_a_free_slot_is_503() {
         }
         assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
     }
+}
+
+/// Answers as `ok_reply` every request for document 1 (`first`: its
+/// bytes). Once `stuck` is set, a request for any other document never
+/// ends: it waits for a slot, as when every send slot is held, if `waits`;
+/// else it never ends at work.
+struct HeldRenderer {
+    first: Vec<u8>,
+    waits: bool,
+    stuck: AtomicBool,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Renderer for HeldRenderer {
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let other = request.document[..] != self.first[..];
+        if other && self.stuck.load(Ordering::SeqCst) {
+            if self.waits {
+                waiting_for_slot(std::future::pending::<()>()).await;
+            }
+            std::future::pending::<()>().await;
+        }
+        let mut output = empty_output();
+        for call in &request.calls {
+            output.replies.push(ok_reply(call).unwrap());
+        }
+        Ok(output)
+    }
+}
+
+/// An environment whose worker is a [`HeldRenderer`] (not yet stuck) and
+/// whose budget is one second, and an envelope sent with document 1 and
+/// document 2, signer 1 holding no tab; document 2's pages are forgotten,
+/// so that a tab on it needs worker work.
+async fn held_env(waits: bool) -> (Arc<HeldRenderer>, Env, String, EnvelopeId) {
+    let first = letter_hello();
+    let renderer = Arc::new(HeldRenderer {
+        first: first.clone(),
+        waits,
+        stuck: AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
+    });
+    let worker: Arc<dyn Renderer> = renderer.clone();
+    let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
+    let config = ApiConfig {
+        send_budget_secs: 1,
+        ..ApiConfig::default()
+    };
+    let e = env_full(config, Some(Arc::new(preparer))).await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = vec![inline_doc(1, &first), inline_doc(2, &two_pages())];
+    let id = created_id(&create(&e, &token, &definition("sent", documents, json!({}))).await);
+    forget_pages(&e, id, 2).await;
+    (renderer, e, token, id)
+}
+
+/// A fixed tab on page 1 of document 2.
+fn on_two(x: &str, y: &str) -> Value {
+    let mut tab = fixed(x, y);
+    tab["documentId"] = json!("2");
+    tab
+}
+
+/// A call on envelope `id`, with the answer's headers.
+async fn on_envelope_with_headers(
+    e: &Env,
+    (op_id, method): (&str, Method),
+    id: EnvelopeId,
+    rest: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let path = account_path(e.a.id, &format!("/envelopes/{id}{rest}"));
+    e.call(op_id, method, &path, Some(token), body).await
+}
+
+/// `503` with `Retry-After: 5` and no body.
+fn assert_busy(got: &(StatusCode, HeaderMap, Value)) {
+    assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE, "{}", got.2);
+    assert_eq!(
+        got.1.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    assert_eq!(got.2, Value::Null, "a body");
+}
+
+/// #73 (spec §2): a recipient added after the send with tabs, while every
+/// send slot is held, gets no slot within the call's budget: the whole
+/// call answers `503` with `Retry-After: 5` and no body, and the recipient
+/// is not added.
+#[tokio::test]
+async fn after_send_recipients_busy_is_503() {
+    let (renderer, e, token, id) = held_env(true).await;
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [on_two("10", "20")]});
+    let body = json!({"signers": [three]});
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let got = on_envelope_with_headers(&e, post, id, "/recipients", &token, Some(&body)).await;
+    assert_busy(&got);
+
+    // It waited on document 2; nothing of the call is stored.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 1);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// #73 (spec §2): tabs of a recipient added after the send, while the
+/// worker waits for a slot until the budget ends: `POST …/tabs` and the
+/// `PUT …/tabs` that moves a tab onto a document not yet opened each answer
+/// `503` with `Retry-After: 5` and no body; nothing of either is stored.
+#[tokio::test]
+async fn after_send_tabs_busy_is_503() {
+    let (renderer, e, token, id) = held_env(true).await;
+    // Recipient 3, added after the send with a tab on document 1, whose
+    // pages the send stored: no worker work.
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let got = post_recipients(&e, &token, id, &json!({"signers": [three]})).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec![""]);
+    let tabs = tabs_of(&e, id).await;
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert_eq!(tabs[0].recipient_id, 3);
+    let rest = "/recipients/3/tabs";
+    let get = || ("Recipients_GetRecipientTabs", Method::GET);
+    let shown = e.on_envelope(get(), id, rest, &token, None).await;
+    assert_eq!(shown.0, StatusCode::OK, "{}", shown.1);
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let post = ("Recipients_PostRecipientTabs", Method::POST);
+    let body = json!({"signHereTabs": [on_two("10", "20")]});
+    let got = on_envelope_with_headers(&e, post, id, rest, &token, Some(&body)).await;
+    assert_busy(&got);
+
+    let mut moved = on_two("30", "40");
+    moved["tabId"] = json!(tabs[0].tab_id.to_string());
+    let put = ("Recipients_PutRecipientTabs", Method::PUT);
+    let body = json!({"signHereTabs": [moved]});
+    let got = on_envelope_with_headers(&e, put, id, rest, &token, Some(&body)).await;
+    assert_busy(&got);
+
+    // Each waited on document 2; neither stored anything.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 2);
+    assert_eq!(e.on_envelope(get(), id, rest, &token, None).await, shown);
+    assert_eq!(tabs_of(&e, id).await, tabs);
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// #73 (spec §2): a `POST …/recipients` of two items, the first placed
+/// (its worker request on document 1 answered), the second meeting `Busy`
+/// on document 2: `503`, and neither item's tabs nor pages are stored,
+/// although the first item's opened pages were kept for the call.
+#[tokio::test]
+async fn after_send_busy_drops_earlier_items() {
+    let (renderer, e, token, id) = held_env(true).await;
+    forget_pages(&e, id, 1).await;
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let mut four = person(4, 2);
+    four["tabs"] = json!({"signHereTabs": [on_two("10", "20")]});
+    let body = json!({"signers": [three, four]});
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let got = on_envelope_with_headers(&e, post, id, "/recipients", &token, Some(&body)).await;
+    assert_busy(&got);
+
+    // Two worker requests: document 1 for the first item, answered, and
+    // document 2 for the second, which waited.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 2);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 1).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// #73 (spec §2): a worker still at work when the call's budget ends is
+/// not `Busy`: that item fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+/// document, as before (D-0006), and the call's other items commit.
+#[tokio::test]
+async fn after_send_working_stays_unable_to_load() {
+    let (renderer, e, token, id) = held_env(false).await;
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [on_two("10", "20")]});
+    let body = json!({"signers": [three, person(4, 2)]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(
+        codes(&got.1, "signers"),
+        vec!["UNABLE_TO_LOAD_DOCUMENT", ""]
+    );
+    let detail = &got.1["signers"][0]["errorDetails"]["message"];
+    assert_eq!(detail, "Document 2 could not be loaded.", "{}", got.1);
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 1);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
 }
 
 /// Answers as `ok_reply`; once `late` is set, only after two seconds.

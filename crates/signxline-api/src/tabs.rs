@@ -1327,7 +1327,9 @@ impl SentEnvelope {
 /// `others` counts the envelope's tabs besides these (stored, and added by
 /// the call before). Gives the rows to write, the placed tabs, the sources'
 /// states and the pages the rows need that this call opened, or the item's
-/// error (`ApiError::Internal` is a server fault, the whole call's). The
+/// error (`ApiError::Internal` is a server fault and `ApiError::Busy` the
+/// server's state when no render slot came free in time, each the whole
+/// call's). The
 /// pages it opens are kept in `sent` for the next item, whatever becomes of
 /// this one. Task 11's `POST …/tabs` calls it too.
 pub(crate) async fn place_after_send(
@@ -1426,20 +1428,31 @@ pub(crate) async fn place_after_send(
         };
         let first = needed.first().copied().unwrap_or(0);
         // READING: one budget of `api.send_budget_secs` holds for the
-        // worker work of the whole call; an item whose work does not end
-        // within it fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
-        // document, as a send does (D-0006), and so does every later item
-        // that needs worker work.
+        // worker work of the whole call, run under `run_until` as a send
+        // does (#73, D-0149). When it ends while the work still waits for a
+        // render slot, the server is busy: `ApiError::Busy`, which ends the
+        // whole call with `503` and `Retry-After: 5` (every caller returns
+        // it as it does `Internal`). When it ends while a worker is at
+        // work, the item fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+        // document (D-0006), and so does every later item that needs
+        // worker work.
         // The budget may be spent before this item's work starts: then it
-        // fails at once, whatever the worker would answer.
+        // fails at once with `UNABLE_TO_LOAD_DOCUMENT`, whatever the worker
+        // would answer: no slot was waited for.
         if tokio::time::Instant::now() >= deadline {
             return Err(ApiError::UnableToLoadDocument { document_id: first });
         }
         let run = state.preparer.prepare(&work);
-        let prepared = match tokio::time::timeout_at(deadline, run).await {
+        let prepared = match crate::render::run_until(deadline, run).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err((err, _document_id))) => return Err(err),
-            Err(_elapsed) => return Err(ApiError::UnableToLoadDocument { document_id: first }),
+            Err(crate::render::OutOfTime::NoSlot) => {
+                tracing::warn!("no render slot came free within a call's budget");
+                return Err(ApiError::Busy);
+            }
+            Err(crate::render::OutOfTime::Working) => {
+                return Err(ApiError::UnableToLoadDocument { document_id: first });
+            }
         };
         // Fails closed, whatever the preparer was.
         check_complete(&work, &prepared)?;
@@ -2735,8 +2748,14 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             }
             Err(e) => Err(e),
         };
-        if matches!(placed, Err(ApiError::Internal)) {
-            return Err(ApiError::Internal);
+        // `Busy` (no render slot came free within the budget) is the
+        // server's state, not the item's: like `Internal` it ends the call
+        // (#73, D-0149). Nothing of the call is stored by then: the read
+        // above was rolled back, `place_after_send` only reads blobs and
+        // keeps what it opens in `sent`, and the write and `store_opened`
+        // come after this function.
+        if let Err(e @ (ApiError::Internal | ApiError::Busy)) = &placed {
+            return Err(e.clone());
         }
         if let Ok(p) = &placed {
             added.extend(p.writes.clone());
@@ -3148,7 +3167,12 @@ async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Open
         .await
         {
             Ok(_) => {}
-            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            // `Busy` (no render slot came free within the budget) is the
+            // server's state, not the document's: like `Internal` it ends
+            // the call (#73, D-0149). Nothing is stored by then: the read
+            // above was rolled back, `place_after_send` only reads blobs and
+            // keeps what it opens in `sent`, and the write comes after.
+            Err(e @ (ApiError::Internal | ApiError::Busy)) => return Err(e),
             Err(e) => {
                 errors.insert(document_id, e);
             }
