@@ -7,7 +7,7 @@ import { dirty, keep, track, work } from "./queue";
 const documents = ["lease.pdf", "terms.pdf"].map((name, i) => ({ id: String(i + 1), name, revision: "1", state: "ready" as const, pages: 1 }));
 const field = (id: string, parent: string, source = "ordinary") => ({ id, parent, source, protected: source !== "ordinary" });
 const snap = (revision: string, more: object = {}) => ({ id: "a", version: revision, revision, subject: "", message: "",
-  owner: "Pat", status: "created", rights: ["save"], locks: [], turns: [], files: [], completion: "none", documents,
+  owner: "Pat", status: "created", rights: ["save"], locks: [], turns: [], files: [], completion: "none", documents, people: [], held: [],
   dependencies: [field("x", "1"), field("y", "1"), field("z", "2", "anchor")], ...more }) as unknown as Snapshot;
 const ok = (value: unknown) => ({ ok: true, status: 200, json: async () => value });
 const saved = (revision: string, more: object) => ok({ ref: { kind: "envelope", id: "a", revision }, snapshot: snap(revision, more) });

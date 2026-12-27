@@ -3809,6 +3809,29 @@ impl Tx for SqliteTx {
         Ok(done)
     }
 
+    async fn move_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+        recipient_id: u32,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tab SET recipient_id = ?
+             WHERE envelope_id = ? AND tab_id = ? AND origin = 'fixed'
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab.envelope_id AND {VISIBLE})"
+        )))
+        .bind(i64::from(recipient_id))
+        .bind(envelope.to_string())
+        .bind(tab_id.to_string());
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn delete_tab(
         &mut self,
         account: AccountId,

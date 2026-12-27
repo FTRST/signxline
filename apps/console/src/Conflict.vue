@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { LostSession } from "./api";
+import { LostSession, type Edit } from "./api";
 import { discard, key, valid, reapply, stored, type Work } from "./queue";
 import { labels } from "./strings";
 import { visible } from "./switch";
@@ -24,8 +24,11 @@ const chosen = ref<string[]>([]);
 const selected = computed(() => props.work.pending.filter(e => chosen.value.includes(key(e))));
 const open = computed(() => props.work.halted !== "gone" && !!props.work.fresh?.rights.includes("save"));
 
-function name(id: string) {
-  return visible(props.work.fresh?.documents.find(d => d.id === id)?.name ?? id);
+function describe(edit: Edit) {
+  if (edit.op === "person") return visible(`${edit.name} · ${edit.email} · ${edit.order}`);
+  if (!("id" in edit)) return "";
+  const all = edit.op === "removePerson" ? props.work.fresh?.people : props.work.fresh?.documents;
+  return visible(all?.find(one => one.id === edit.id)?.name ?? edit.id);
 }
 async function apply() {
   const fresh = props.work.fresh;
@@ -54,7 +57,7 @@ onMounted(() => heading.value?.focus());
     <form @submit.prevent="apply">
       <section v-for="edit in work.pending" :key="key(edit)">
         <h4>{{ labels[edit.op] }}</h4>
-        <p v-if="!('value' in edit)">{{ 'id' in edit ? name(edit.id) : "" }}</p>
+        <p v-if="!('value' in edit)">{{ describe(edit) }}</p>
         <div v-else class="versions">
           <div v-if="work.fresh"><strong>{{ words.current }}</strong>
             <p><bdi>{{ visible(stored(work.fresh, edit.op)) || words.empty }}</bdi></p></div>

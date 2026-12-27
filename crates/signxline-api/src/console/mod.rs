@@ -2,6 +2,7 @@
 mod assets;
 mod dependencies;
 mod edit;
+mod people;
 mod policy;
 mod preparation;
 mod read;
@@ -157,11 +158,13 @@ async fn dispatch(
     let mut refreshed = false;
     let mut retry_list = op == Operation::List;
     let mut staged = None;
+    let mut hashes = None;
     loop {
         let mut store_file = None;
         let mut record = op.records_success();
         let mut pending = None;
         let mut removed = Vec::new();
+        let mut codes = None;
         let mut reserve = None;
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
@@ -245,7 +248,15 @@ async fn dispatch(
                     Json(answer).into_response()
                 }
                 Operation::Save(key) => {
-                    let mut saved = edit::apply_batch(&mut ctx, key, &bytes).await?;
+                    let applied =
+                        edit::apply_batch(&mut ctx, key, &bytes, hashes.as_deref()).await?;
+                    let mut saved = match applied {
+                        edit::Applied::Saved(saved) => saved,
+                        edit::Applied::Hash(new) => {
+                            codes = Some(new);
+                            return Ok(None);
+                        }
+                    };
                     record = !saved.replayed;
                     removed = std::mem::take(&mut saved.removed);
                     Json(saved).into_response()
@@ -332,6 +343,15 @@ async fn dispatch(
                         .await;
                     let meta = stored.map_err(|e| ApiError::internal("blob put", &e))?;
                     staged = Some((place, meta));
+                    continue;
+                }
+                if let Some(codes) = codes {
+                    tx.rollback().await.map_err(store_error)?;
+                    let mut made = Vec::new();
+                    for code in codes {
+                        made.push(crate::envelopes::hash_access_code(code).await?);
+                    }
+                    hashes = Some(made);
                     continue;
                 }
                 if let Some(account) = reserve {

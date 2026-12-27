@@ -1,7 +1,8 @@
 const numbers = new Intl.NumberFormat();
 
 export const labels = { setSubject: "Subject", setMessage: "Message", addFile: "Added file",
-  orderFiles: "Order of the files", replaceFile: "Replaced file", removeFile: "Removed file" };
+  orderFiles: "Order of the files", replaceFile: "Replaced file", removeFile: "Removed file",
+  person: "Person", removePerson: "Removed person" };
 
 export const en = {
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",

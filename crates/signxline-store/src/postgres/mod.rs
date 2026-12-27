@@ -3836,6 +3836,32 @@ impl Tx for PgTx {
         Ok(done)
     }
 
+    async fn move_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+        recipient_id: u32,
+    ) -> Result<bool, StoreError> {
+        let done = visible_query(
+            format!(
+                "UPDATE tab SET recipient_id = $6
+                 WHERE envelope_id = $2 AND tab_id = $5 AND origin = 'fixed'
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = tab.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(tab_id.to_string())
+        .bind(u32_to_i32(recipient_id)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn delete_tab(
         &mut self,
         account: AccountId,

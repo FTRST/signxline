@@ -985,6 +985,16 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         tab: &TabRow,
         detach: Detach,
     ) -> Result<bool, StoreError>;
+    /// Gives a fixed tab another holder. A group's radios are moved one by
+    /// one with it.
+    async fn move_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+        recipient_id: u32,
+    ) -> Result<bool, StoreError>;
     /// Deletes the tab (a group with its radios). A tab placed from a
     /// source that leaves no tab placed from it sets the source `deleted`;
     /// a radio that leaves its group without radios deletes the group too,

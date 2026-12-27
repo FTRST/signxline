@@ -144,7 +144,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
-  documents: DocumentInfo[]; dependencies: Dependency[];
+  documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[];
   version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
@@ -180,7 +180,25 @@ export type Edit = { op: TextOp; value: string }
   | { op: "addFile"; handle: string }
   | { op: "orderFiles"; ids: string[] }
   | { op: "replaceFile"; id: string; handle: string; deleteIds: string[] }
-  | { op: "removeFile"; id: string; deleteIds: string[] };
+  | { op: "removeFile"; id: string; deleteIds: string[] }
+  | PersonEdit
+  | { op: "removePerson"; id: string; deleteIds: string[]; assign: Assignment[] };
+export type Kind = "signer" | "carbonCopy" | "certifiedDelivery";
+/** Without an accessCode the stored one stays, an empty one removes it. */
+export interface PersonEdit { op: "person"; id?: string; kind: Kind; name: string; email: string; order: number; accessCode?: string }
+export interface Assignment { fieldId: string; ownerId: string }
+export interface Person extends Id {
+  kind: Kind; name: string; email: string; order: number;
+  embedded: boolean; eligible: boolean; role?: string; incomplete: boolean; hasCode: boolean; locked: boolean;
+}
+/** Those who act together, in the order of their turns. */
+export function turns(people: Person[]): Person[][] {
+  const groups = new Map<number, Person[]>();
+  for (const person of [...people].sort((a, b) => a.order - b.order)) {
+    groups.set(person.order, [...groups.get(person.order) ?? [], person]);
+  }
+  return [...groups.values()];
+}
 export interface Batch { edits: Edit[] }
 export interface RequestKey { requestId: string }
 export interface Receipt extends Id { kind: string; revision?: string }
@@ -244,7 +262,7 @@ export function prepare(input: Id): Promise<Snapshot> {
   return postDraft("envelopes" + envelope(input) + "/preparation", crypto.randomUUID(), "{}");
 }
 
-/** A field that goes with its document, the parent. */
+/** A field that goes with its document or its holder, the parent. */
 export interface Dependency extends Id { parent: string; source: string; protected: boolean }
 export function affected(id: string, rows: Dependency[]): string[] {
   return rows.filter(row => row.parent === id).map(row => row.id);

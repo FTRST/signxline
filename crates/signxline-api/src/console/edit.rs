@@ -1,7 +1,9 @@
 use super::*;
+use crate::recipients::PersonEdit;
 use crate::{documents::FileEdit, envelopes::Gathered, write::Target};
 use dependencies::Destroyed;
 use serde::Deserialize;
+use signxline_core::Secret;
 use signxline_store::ConsoleReceipt;
 
 #[derive(Deserialize)]
@@ -30,6 +32,13 @@ enum Edit {
         handle: String,
         delete_ids: Vec<String>,
     },
+    Person(people::PersonInput),
+    #[serde(rename_all = "camelCase")]
+    RemovePerson {
+        id: String,
+        delete_ids: Vec<String>,
+        assign: Vec<people::Assignment>,
+    },
     #[serde(rename_all = "camelCase")]
     RemoveFile {
         id: String,
@@ -52,11 +61,19 @@ pub(super) struct Saved {
     pub(super) snapshot: read::Snapshot,
 }
 
+pub(super) enum Applied {
+    Saved(Box<Saved>),
+    /// Nothing is written yet: these access codes are hashed first, without
+    /// a transaction open.
+    Hash(Vec<Secret>),
+}
+
 pub(super) async fn apply_batch(
     ctx: &mut Context<'_>,
     input: read::Id,
     bytes: &[u8],
-) -> Result<Saved, ApiError> {
+    hashes: Option<&[Secret]>,
+) -> Result<Applied, ApiError> {
     let id = input.id;
     let writer = read::open(ctx, Operation::Save(input), id).await?;
     let invalid = || ApiError::InvalidRequestParameter;
@@ -71,12 +88,12 @@ pub(super) async fn apply_batch(
     let (digest, existing) =
         receipt::lookup(ctx, &key, axum::http::Method::PATCH, bytes, expected).await?;
     if let Some(row) = existing {
-        return Ok(Saved {
+        return Ok(Applied::Saved(Box::new(Saved {
             replayed: true,
             removed: vec![],
             r#ref: row.into(),
             snapshot: read::snapshot(ctx, input).await?,
-        });
+        })));
     }
     revision::compare(expected, &revision::current(ctx, &writer, id).await?)?;
     if !policy::single(ctx.headers, "content-type")
@@ -88,6 +105,22 @@ pub(super) async fn apply_batch(
     if batch.edits.is_empty() {
         return Err(invalid());
     }
+    let codes: Vec<Secret> = batch
+        .edits
+        .iter()
+        .filter_map(|edit| match edit {
+            Edit::Person(person) => person.new_code(),
+            _ => None,
+        })
+        .collect();
+    if batch.edits.len() > crate::model::MAX_ITEMS {
+        return Err(invalid());
+    }
+    let Some(hashes) = hashes.or(codes.is_empty().then_some(&[])) else {
+        return Ok(Applied::Hash(codes));
+    };
+    let mut hashes = hashes.iter().cloned();
+    let (mut persons, mut leaving) = (vec![], vec![]);
     let (mut subject, mut message) = (None, None);
     let (mut files, mut destroyed) = (vec![], vec![]);
     for edit in batch.edits {
@@ -99,6 +132,26 @@ pub(super) async fn apply_batch(
             Edit::SetMessage { value } => {
                 crate::envelopes::check_blurb(Some(&value))?;
                 message = Some(value)
+            }
+            Edit::Person(person) => {
+                let hash = match person.new_code() {
+                    Some(_) => Some(hashes.next().ok_or(ApiError::Internal)?),
+                    None => None,
+                };
+                persons.push(person.edit(hash)?);
+            }
+            Edit::RemovePerson {
+                id: old,
+                delete_ids,
+                assign,
+            } => {
+                let person = crate::recipients::checked_id(&old)?;
+                persons.push(PersonEdit::Remove(person));
+                leaving.push(people::Leaving {
+                    person,
+                    delete: delete_ids,
+                    assign,
+                });
             }
             Edit::AddFile { handle } => {
                 let file = upload::consume(ctx, &key, &handle, Some(id)).await?;
@@ -147,6 +200,9 @@ pub(super) async fn apply_batch(
     let mut change = crate::envelopes::draft_text(fresh, subject, message, target.now)?;
     crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
     dependencies::validate_dependencies(&gathered, &destroyed, &mut change)?;
+    people::check_unlocked(fresh, &persons)?;
+    crate::recipients::edit_people(fresh, persons, &mut change, target.now)?;
+    people::reassign(&gathered, &leaving, &mut change)?;
     crate::workflow::check_edit(fresh, &change)?;
     let removed = crate::write::save_draft(ctx.tx, &target, fresh, change).await?;
     let snapshot = read::snapshot(ctx, input).await?;
@@ -163,10 +219,10 @@ pub(super) async fn apply_batch(
         .save_receipt(&key, &row, ctx.now + time::Duration::hours(24))
         .await
         .map_err(store_error)?;
-    Ok(Saved {
+    Ok(Applied::Saved(Box::new(Saved {
         replayed: false,
         removed,
         r#ref: row.into(),
         snapshot,
-    })
+    })))
 }

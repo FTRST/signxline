@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, prepare, type DocumentInfo, type Edit } from "./api";
-import { attach, detach, enqueue, flush, send, track, type Work } from "./queue";
+import { attach, detach, enqueue, flush, ready, send, track, type Work } from "./queue";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
@@ -23,8 +23,7 @@ const words = {
   retry: "Try again", drop: "Don't add it",
 };
 const documents = computed(() => props.work.base?.documents ?? []);
-// One change of the files at a time, so that each is made on what is shown.
-const locked = computed(() => !!props.work.upload || props.work.state === "saving" || props.work.state === "failed");
+const locked = computed(() => !ready(props.work));
 const review = ref<{ file: DocumentInfo; action: "remove" | "replace"; ids: string[]; kept: boolean }>();
 const panel = ref<HTMLElement>();
 const list = ref<HTMLElement>();

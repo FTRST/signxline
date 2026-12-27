@@ -1,12 +1,13 @@
 import { markRaw, reactive, ref } from "vue";
 import { LostSession, Refused, connected, createDraft, receipt, save, snapshot, upload,
-  type CreateRequest, type Edit, type Receipt, type RequestKey, type Saved, type SaveRequest,
+  type CreateRequest, type Edit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
 
 // Edits live only in this page's memory, never in storage. They survive a
 // hidden tab, and are dropped with the session that made them.
 interface Attempt<T extends RequestKey> { request: T; at: number; uncertain: boolean; confirmed?: Receipt }
 interface Staging extends RequestKey { file: File; revision?: string; replaces?: Replaced; failed?: boolean }
+export interface PersonForm { id?: string; kind: PersonEdit["kind"]; name: string; email: string; order: string; code: string; clear: boolean }
 export interface Replaced { id: string; deleteIds: string[] }
 export interface Work {
   id: string;
@@ -17,6 +18,8 @@ export interface Work {
   attempt?: Attempt<SaveRequest>;
   // A file on its way to the server. The edit that uses it comes after.
   upload?: Staging;
+  // A person being typed, not applied yet.
+  form?: PersonForm;
   state: "saved" | "unsaved" | "saving" | "failed" | "conflict";
   // Set when the person has to decide. Nothing is written until then.
   halted?: "changed" | "expired" | "gone";
@@ -55,19 +58,23 @@ export function track(fresh: Snapshot) {
     } else work.base = fresh;
     return;
   }
-  if (fresh.rights.includes("save")) works.set(fresh.id, start(fresh, work?.upload));
+  if (fresh.rights.includes("save")) works.set(fresh.id, start(fresh, work));
   else works.delete(fresh.id);
 }
 
-function start(fresh: Snapshot, upload?: Staging): Work {
-  return { upload, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
+function start(fresh: Snapshot, old?: Work): Work {
+  return { upload: old?.upload, form: old?.form, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
 }
 
 export function work(id: string) { return works.get(id); }
 export function abandon(id: string) { works.delete(id); }
 export function opened(): string | undefined { return works.keys().next().value; }
 export function changed(work: Work) {
-  return !!work.upload || edited(work);
+  return !!work.upload || !!work.form || edited(work);
+}
+/** Whether files and people can change. One such change at a time, made on what is shown. */
+export function ready(work: Work) {
+  return !work.upload && work.state !== "saving" && work.state !== "failed" && work.pending.every(e => "value" in e);
 }
 function edited(work: Work) {
   return !!work.attempt || !!work.halted || work.pending.length > 0;
@@ -96,6 +103,11 @@ const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
   replaceFile: { target: e => e.id, matches: () => false, valid: () => true, replaces: true },
   removeFile: { target: e => e.id, valid: () => true, replaces: true,
     matches: (s, e) => !s.documents.some(d => d.id === e.id) },
+  person: { target: e => e.id ?? JSON.stringify([e.kind, e.name, e.email, e.order]), valid: () => true, replaces: true,
+    matches: (s, e) => e.accessCode === undefined && s.people.some(p => p.id === e.id && p.kind === e.kind
+      && p.name === e.name && p.email === e.email && p.order === e.order) },
+  removePerson: { target: e => e.id, valid: () => true, replaces: true,
+    matches: (s, e) => !s.people.some(p => p.id === e.id) },
 };
 // The rule of an edit's own op takes that edit.
 const rule = (edit: Edit) => rules[edit.op] as Rule<Edit>;
@@ -328,7 +340,7 @@ async function halt(work: Work, why: NonNullable<Work["halted"]>) {
     const fresh = await snapshot(work);
     if (!alive(work)) return;
     work.fresh = fresh;
-    if (work.pending.every(e => rule(e).matches(fresh, e))) works.set(work.id, start(fresh, work.upload));
+    if (work.pending.every(e => rule(e).matches(fresh, e))) works.set(work.id, start(fresh, work));
   } catch (error) {
     if (error instanceof LostSession) throw error;
     if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") gone(work.id);
@@ -339,7 +351,7 @@ export async function reapply(fresh: Snapshot, selected: Edit[]): Promise<void> 
   const work = works.get(fresh.id);
   if (!work || work.halted === "gone" || work.fresh?.revision !== fresh.revision
     || !fresh.rights.includes("save") || !selected.length || !selected.every(valid)) return;
-  works.set(fresh.id, start(fresh, work.upload));
+  works.set(fresh.id, start(fresh, work));
   enqueue(fresh.id, selected);
   await flush(fresh.id);
 }
@@ -355,7 +367,7 @@ export function gone(id: string) {
   const item = work(id);
   if (!item) return;
   release(item);
-  item.base = item.fresh = item.upload = undefined;
+  item.base = item.fresh = item.upload = item.form = undefined;
   item.revision = "";
   if (!item.pending.length) return abandon(id);
   item.state = "conflict";

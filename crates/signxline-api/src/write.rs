@@ -1088,6 +1088,9 @@ pub(crate) struct TabEdits {
     /// `pending` sources as they will be (their anchor unchanged).
     pub(crate) sources_updated: Vec<AnchorSourceRow>,
     pub(crate) deleted: Vec<TabId>,
+    /// Fixed tabs that get another holder, only on a draft from the console.
+    /// Written before a recipient goes, who would take theirs along.
+    pub(crate) moved: Vec<(TabId, u32)>,
     /// `pending` sources set `deleted`.
     pub(crate) sources_deleted: Vec<TabId>,
     /// The rows of spec §9.2's table that only these operations reach: a
@@ -1102,6 +1105,7 @@ impl TabEdits {
         self.updated.is_empty()
             && self.sources_updated.is_empty()
             && self.deleted.is_empty()
+            && self.moved.is_empty()
             && self.sources_deleted.is_empty()
     }
 }
@@ -1271,6 +1275,7 @@ impl<T> Change<T> {
         mine.updated.extend(edits.updated);
         mine.sources_updated.extend(edits.sources_updated);
         mine.deleted.extend(edits.deleted);
+        mine.moved.extend(edits.moved);
         mine.sources_deleted.extend(edits.sources_deleted);
         mine.clears_marks |= edits.clears_marks;
     }
@@ -2159,56 +2164,18 @@ where
             .map_err(store_error)?;
     }
     save_prep(&mut *tx, target, prep.as_ref()).await?;
-    // Keep the storage keys while the adoption rows still exist. After
-    // the write, discard only objects whose metadata the store removed.
-    let mut images = Vec::new();
-    for row in &fresh.recipients {
-        let removed = change.recipients_removed.contains(&row.recipient_id);
-        let replaced = recipients.updated.iter().any(|new| {
-            new.recipient_id == row.recipient_id
-                && (new.name != row.name
-                    || new.email != row.email
-                    || new.client_user_id != row.client_user_id)
-        });
-        if removed || replaced {
-            let at = RecipientAt {
-                account,
-                envelope: envelope_id,
-                recipient: row.recipient_id,
-                guid: row.recipient_id_guid,
-                auth_version: row.auth_version,
-            };
-            for adoption in tx.adopted_signatures(&at).await.map_err(store_error)? {
-                if let Some(meta) = tx
-                    .get_blob_meta(account, adoption.blob)
-                    .await
-                    .map_err(store_error)?
-                {
-                    images.push(meta);
-                }
-            }
-            if !removed {
-                continue;
-            }
-            if policy.as_ref().is_some_and(|p| p.notification.is_some()) {
-                crate::notices::cancel(&mut *tx, target, row).await?;
-            }
-            entry::settle_removed(&mut *tx, target, &at).await?;
-            mails::settle_removed(&mut *tx, target, &envelope, row).await?;
-        }
-    }
-    write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
+    let images = write_people(
+        &mut *tx,
+        target,
+        &fresh,
+        &change.recipients_removed,
+        &recipients,
+        policy.as_ref(),
+        &envelope,
+    )
+    .await?;
     let mut discard = write_content(&mut *tx, target, &fresh, &change, clearing).await?;
-    for meta in images {
-        if tx
-            .get_blob_meta(account, meta.id)
-            .await
-            .map_err(store_error)?
-            .is_none()
-        {
-            discard.push(meta);
-        }
-    }
+    discard.extend(images);
     if let Some(preparation) = &change.preparation {
         discard
             .extend(write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?);
@@ -2343,6 +2310,71 @@ where
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
     Ok(Pass::Done(change.value))
+}
+
+/// Writes and removes recipients, and ends what a removed or replaced one had.
+/// Returns the metas of the blobs to delete after the commit.
+async fn write_people(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    fresh: &Fresh,
+    gone: &[u32],
+    recipients: &RecipientWrites,
+    policy: Option<&WorkflowRow>,
+    envelope: &EnvelopeRow,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    let account = target.account().id;
+    // Keep the storage keys while the adoption rows still exist. After
+    // the write, discard only objects whose metadata the store removed.
+    let mut images = Vec::new();
+    for row in &fresh.recipients {
+        let removed = gone.contains(&row.recipient_id);
+        let replaced = recipients.updated.iter().any(|new| {
+            new.recipient_id == row.recipient_id
+                && (new.name != row.name
+                    || new.email != row.email
+                    || new.client_user_id != row.client_user_id)
+        });
+        if removed || replaced {
+            let at = RecipientAt {
+                account,
+                envelope: target.envelope_id,
+                recipient: row.recipient_id,
+                guid: row.recipient_id_guid,
+                auth_version: row.auth_version,
+            };
+            for adoption in tx.adopted_signatures(&at).await.map_err(store_error)? {
+                if let Some(meta) = tx
+                    .get_blob_meta(account, adoption.blob)
+                    .await
+                    .map_err(store_error)?
+                {
+                    images.push(meta);
+                }
+            }
+            if !removed {
+                continue;
+            }
+            if policy.is_some_and(|p| p.notification.is_some()) {
+                crate::notices::cancel(tx, target, row).await?;
+            }
+            entry::settle_removed(tx, target, &at).await?;
+            mails::settle_removed(tx, target, envelope, row).await?;
+        }
+    }
+    write_recipients(tx, target, gone, recipients).await?;
+    let mut discard = Vec::new();
+    for meta in images {
+        if tx
+            .get_blob_meta(account, meta.id)
+            .await
+            .map_err(store_error)?
+            .is_none()
+        {
+            discard.push(meta);
+        }
+    }
+    Ok(discard)
 }
 
 /// The documents, fields and pages of `change`, and with `clearing` what a
@@ -3827,9 +3859,11 @@ pub(crate) async fn save_draft(
         return Ok(Vec::new());
     }
     let row = change.envelope(&fresh.envelope, target.now);
+    let recipients = change.recipients(&fresh.recipients)?;
+    let people = recipients != RecipientWrites::default() || !change.recipients_removed.is_empty();
     // The workflow's rows are written again only with what they rest on.
     let mut policy = None;
-    if change.writes_items() {
+    if change.writes_items() || people {
         policy = fresh.policy()?;
         if let Some(p) = &mut policy {
             p.generation = p.generation.checked_add(1).ok_or(ApiError::Internal)?;
@@ -3851,7 +3885,24 @@ pub(crate) async fn save_draft(
     }
     let prep = change.prep(&fresh.prep, true, change.changes_documents());
     save_prep(tx, target, prep.as_ref()).await?;
-    let discard = write_content(tx, target, fresh, &change, true).await?;
+    for (tab, holder) in &change.tab_edits.moved {
+        let written = tx
+            .move_tab(account, &viewer, target.envelope_id, *tab, *holder)
+            .await
+            .map_err(store_error)?;
+        done(written, "a tab was not moved")?;
+    }
+    let mut discard = write_people(
+        tx,
+        target,
+        fresh,
+        &change.recipients_removed,
+        &recipients,
+        policy.as_ref(),
+        &row,
+    )
+    .await?;
+    discard.extend(write_content(tx, target, fresh, &change, true).await?);
     if policy.is_some_and(|p| p.visibility_enabled) {
         crate::visibility::after_edit(tx, target, fresh, true).await?;
     }

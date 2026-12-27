@@ -1636,6 +1636,7 @@ forward_tx! { SealTx,
 }
 
 fault_tx! {
+    move_tab(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,tab_id:TabId,recipient_id:u32)->Result<bool,StoreError>;
     order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32)->Result<bool,StoreError>;
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;

@@ -6,7 +6,7 @@ import { changed, discard, enqueue, flush, keep, local, reapply, track, work } f
 
 const snap = (revision: string, subject = "", more: object = {}) => ({
   id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
-  rights: ["save"], locks: [], turns: [], documents: [], dependencies: [], files: [], completion: "none", ...more,
+  rights: ["save"], locks: [], turns: [], documents: [], dependencies: [], people: [], held: [], files: [], completion: "none", ...more,
 }) as Snapshot;
 const saved = (revision: string, subject: string, message = "") => ({
   ref: { kind: "envelope", id: "a", revision }, snapshot: snap(revision, subject, { message }),

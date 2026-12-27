@@ -10,6 +10,7 @@ use axum::{
 };
 use common::{OAUTH_HOST, env, on_postgres};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use signxline_core::Secret;
 use signxline_oauth::{Clock, random};
 use signxline_store::Role;
@@ -18,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -2617,5 +2618,266 @@ async fn file_dependencies() {
         assert_eq!(snapshot(&id).await["revision"], snap["revision"]);
         let edits = json!([{"op":"removeFile","id":"2","deleteIds":[]}]);
         assert_eq!(edit(&id, &snap["revision"], edits).await.status(), 200);
+    }
+}
+
+async fn people_rules() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let snapshot = async |id: &str| {
+        let path = format!("/console/api/envelopes/{id}");
+        let answer = send(&app, &path, &c, None, Some(&s)).await;
+        serde_json::from_str::<Value>(&body(answer).await).unwrap()
+    };
+    let edit = async |id: &str, edits: Value| {
+        let revision = snapshot(id).await["revision"].clone();
+        let path = format!("envelopes/{id}");
+        let input = json!({ "edits": edits });
+        write(&app, &c, &s, "PATCH", &path, revision.as_str(), &input).await
+    };
+    let person = |id: Option<&str>, kind: &str, name: &str, order: u32| {
+        let email = format!("{}@example.test", name.to_lowercase());
+        let mut one = json!({"op":"person","kind":kind,"name":name,"email":email,"order":order});
+        if let Some(id) = id {
+            one["id"] = json!(id);
+        }
+        one
+    };
+    let code = |mut one: Value, code: &str| {
+        one["accessCode"] = json!(code);
+        one
+    };
+    let definition = json!({"status":"created","emailSubject":"Before",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())]});
+    let id = e.create_envelope(&token, &definition).await;
+    let text = id.to_string();
+    let draft = text.as_str();
+
+    let edits = json!([
+        code(person(None, "signer", "Mina", 1), "Secret 1"),
+        person(None, "carbonCopy", "Jo", 1),
+        person(None, "certifiedDelivery", "Sam", 2),
+        {"op":"setSubject","value":"After"},
+    ]);
+    let empty = snapshot(draft).await;
+    assert_eq!(edit(draft, edits.clone()).await.status(), 200);
+    let snap = snapshot(draft).await;
+    assert_eq!(snap["subject"], "After");
+    let shown = |snap: &Value| {
+        let all = snap["people"].as_array().unwrap();
+        all.iter()
+            .map(|p| {
+                format!(
+                    "{} {} {} {} {}",
+                    p["id"], p["name"], p["order"], p["eligible"], p["hasCode"]
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+            .replace('"', "")
+    };
+    assert_eq!(
+        shown(&snap),
+        "1 Mina 1 true true; 2 Jo 1 false false; 3 Sam 2 false false"
+    );
+    assert!(
+        !snap.to_string().to_lowercase().contains("secret"),
+        "{snap}"
+    );
+    let hash = async || {
+        let rows = e.read_recipients(id).await;
+        let mina = rows.iter().find(|r| r.recipient_id == 1).unwrap();
+        mina.access_code_hash
+            .as_ref()
+            .map(|h| h.expose().to_owned())
+    };
+    // The receipt of a body with a code can't be used to guess the code.
+    let path = format!("envelopes/{id}");
+    let sent = json!({ "edits": edits }).to_string();
+    let request = random::hash(&format!("{path}{:?}{sent}", empty["revision"].as_str()));
+    let key = signxline_store::ReceiptKey {
+        actor: e.sender_a.id,
+        account: e.a.id,
+        scope: s["scope"].as_str().unwrap().into(),
+        request: request.iter().map(|b| format!("{b:02x}")).collect(),
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    let receipt = tx.console_receipt(&key, e.clock.now()).await.unwrap();
+    tx.rollback().await.unwrap();
+    let revision = format!("\"{}\"", empty["revision"].as_str().unwrap());
+    let uri = format!("/console/api/{path}");
+    for expected in [revision.as_str(), revision.trim_matches('"')] {
+        let mut plain = Sha256::new();
+        for part in ["PATCH", &uri, &sent, expected] {
+            plain.update((part.len() as u64).to_be_bytes());
+            plain.update(part);
+        }
+        assert_ne!(receipt.as_ref().unwrap().digest, plain.finalize().to_vec());
+    }
+    let first = hash().await.unwrap();
+    assert!(first.starts_with("$argon2id$"));
+
+    // One bad person refuses the whole batch.
+    for bad in [
+        person(Some("2"), "carbonCopy", "Jo", 0),
+        person(Some("2"), "signer", "Jo", 1),
+        person(Some("9"), "signer", "Jo", 1),
+        person(None, "signer", " ", 1),
+        code(person(Some("1"), "signer", "Mina", 1), "[omitted]"),
+        json!({"op":"person","kind":"signer","name":"A","email":"nobody","order":1}),
+        json!({"op":"removePerson","id":"9","deleteIds":[],"assign":[]}),
+    ] {
+        let edits = json!([{"op":"setSubject","value":"Lost"}, bad]);
+        assert_eq!(edit(draft, edits).await.status(), 400, "{bad}");
+    }
+    assert_eq!(snapshot(draft).await["revision"], snap["revision"]);
+
+    // Without a code the stored one stays, an empty one clears it.
+    let edits = json!([person(Some("1"), "signer", "Mina", 3)]);
+    assert_eq!(edit(draft, edits).await.status(), 200);
+    assert_eq!(hash().await.as_ref(), Some(&first));
+    let edits = json!([code(person(Some("1"), "signer", "Mina", 3), "another")]);
+    assert_eq!(edit(draft, edits).await.status(), 200);
+    assert_ne!(hash().await.unwrap(), first);
+    let edits = json!([code(person(Some("1"), "signer", "Mina", 1), "")]);
+    assert_eq!(edit(draft, edits).await.status(), 200);
+    assert_eq!(hash().await, None);
+    let reopened = snapshot(draft).await;
+    assert_eq!(
+        shown(&reopened),
+        "1 Mina 1 true false; 2 Jo 1 false false; 3 Sam 2 false false"
+    );
+    assert_eq!(
+        (&reopened["subject"], &reopened["message"]),
+        (&json!("After"), &snap["message"])
+    );
+
+    // Fields go to a signer or are deleted, each named once.
+    let at = |x: &str| json!({"documentId":"1","pageNumber":"1","xPosition":x,"yPosition":"20"});
+    let mut holder = common::person(1, 1);
+    holder["tabs"] = json!({"textTabs":[at("10"), at("90")],
+        "radioGroupTabs":[{"documentId":"1","groupName":"g","radios":[
+            {"pageNumber":"1","xPosition":"30","yPosition":"40","value":"a"},
+            {"pageNumber":"1","xPosition":"30","yPosition":"60","value":"b"}]}]});
+    let definition = json!({"status":"created","emailSubject":"Fields",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[holder, common::person(2,2)],"carbonCopies":[common::person(3,3)]}});
+    let fields = e.create_envelope(&token, &definition).await.to_string();
+    let fields = fields.as_str();
+    let before = snapshot(fields).await;
+    let held: Vec<Value> = before["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert_eq!(
+                (&d["parent"], &d["protected"]),
+                (&json!("1"), &json!(false))
+            );
+            d["id"].clone()
+        })
+        .collect();
+    assert_eq!(held.len(), 5);
+    let remove = |delete: &[Value], assign: &[Value], owner: &str| {
+        let assign: Vec<_> = assign
+            .iter()
+            .map(|f| json!({"fieldId":f,"ownerId":owner}))
+            .collect();
+        json!([{"op":"removePerson","id":"1","deleteIds":delete,"assign":assign}])
+    };
+    for bad in [
+        remove(&[], &[], "2"),
+        remove(&held[1..], &[], "2"),
+        remove(&held, &held[..1], "2"),
+        remove(&held[..1], &held[1..], "3"),
+        remove(&held[..1], &held[1..], "1"),
+    ] {
+        assert_eq!(edit(fields, bad.clone()).await.status(), 400, "{bad}");
+    }
+    // A radio can't leave its group.
+    let rows = before["held"].as_array().unwrap();
+    assert_eq!(
+        edit(fields, remove(&held[..4], &held[4..], "2"))
+            .await
+            .status(),
+        400,
+        "{rows:?}"
+    );
+    assert_eq!(snapshot(fields).await["revision"], before["revision"]);
+    assert_eq!(
+        edit(fields, remove(&held[..1], &held[1..], "2"))
+            .await
+            .status(),
+        200
+    );
+    let after = snapshot(fields).await;
+    let kept: std::collections::BTreeSet<_> = after["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert_eq!(d["parent"], "2");
+            d["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        held[1..]
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    );
+    // The ID of somebody who left isn't used again.
+    let edits = json!([
+        {"op":"removePerson","id":"3","deleteIds":[],"assign":[]},
+        person(None, "carbonCopy", "New", 1),
+    ]);
+    assert_eq!(edit(fields, edits).await.status(), 200);
+    let ids: Vec<_> = snapshot(fields).await["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].clone())
+        .collect();
+    assert_eq!(ids, ["4", "2"]);
+
+    // Fields that a text made, and people that a rule names, stay.
+    let mut anchored = common::person(1, 1);
+    anchored["tabs"] = json!({"signHereTabs":[{"anchorString":"Hello"}]});
+    let mut hidden = common::person(1, 1);
+    hidden["excludedDocuments"] = json!([1]);
+    for (signer, rule) in [(anchored, false), (hidden, true)] {
+        let definition = json!({"status":"created","emailSubject":"Kept","enforceSignerVisibility":rule,
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":[signer, common::person(2,2)]}});
+        let id = e.create_envelope(&token, &definition).await.to_string();
+        let snap = snapshot(&id).await;
+        assert_eq!(snap["people"][0]["locked"], rule, "{snap}");
+        let ids: Vec<_> = snap["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].clone())
+            .collect();
+        assert_eq!(ids.is_empty(), rule);
+        assert_eq!(edit(&id, remove(&ids, &[], "2")).await.status(), 400);
+        // Neither can they be gone and come back in one save.
+        let mut both = remove(&ids, &[], "2");
+        both.as_array_mut()
+            .unwrap()
+            .push(person(None, "signer", "Mina", 1));
+        assert_eq!(edit(&id, both).await.status(), 400);
+        let allowed = edit(&id, json!([person(None, "signer", "Mina", 1)]))
+            .await
+            .status();
+        assert_eq!(allowed, if rule { 400 } else { 200 });
+        assert_eq!(
+            edit(&id, json!([{"op":"setSubject","value":"Free"}]))
+                .await
+                .status(),
+            200
+        );
     }
 }

@@ -3,6 +3,7 @@ import { computed, watch } from "vue";
 import { LostSession, type TextOp } from "./api";
 import Conflict from "./Conflict.vue";
 import Documents from "./Documents.vue";
+import People from "./People.vue";
 import { discard, enqueue, flush, local, valid, type Work } from "./queue";
 import { labels } from "./strings";
 
@@ -35,6 +36,7 @@ function store() {
   <Conflict v-if="work.halted" :work="work" @lost="emit('lost')" @discarded="emit('discarded')" @retry="store" />
   <template v-else>
   <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
+  <People v-if="work.base" :work="work" @lost="emit('lost')" />
   <form @submit.prevent="store">
     <h3>{{ words.title }}</h3>
     <label>{{ labels.setSubject }}

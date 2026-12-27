@@ -1,5 +1,5 @@
 use super::*;
-use sha2::{Digest, Sha256};
+use aws_lc_rs::hmac;
 use signxline_store::{ConsoleReceipt, ReceiptKey};
 
 #[derive(Serialize)]
@@ -43,17 +43,21 @@ pub(super) async fn lookup(
     bytes: &[u8],
     expected: Option<&str>,
 ) -> Result<(Vec<u8>, Option<ConsoleReceipt>), ApiError> {
-    let mut hash = Sha256::new();
+    // A body may hold an access code, which a plain digest would let a reader
+    // of the database guess. Only the caller has this key, for as long as the
+    // receipt's scope.
+    let secret = hmac::Key::new(hmac::HMAC_SHA256, ctx.secret.expose().as_bytes());
+    let mut hash = hmac::Context::with_key(&secret);
     for part in [
         method.as_str().as_bytes(),
         ctx.uri.path().as_bytes(),
         bytes,
         expected.unwrap_or_default().as_bytes(),
     ] {
-        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(&(part.len() as u64).to_be_bytes());
         hash.update(part);
     }
-    let digest = hash.finalize().to_vec();
+    let digest = hash.sign().as_ref().to_vec();
     // Authentication holds the login lock through commit, including across different targets.
     let existing = ctx
         .tx
