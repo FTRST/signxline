@@ -1,4 +1,5 @@
 use super::*;
+use crate::notices::{Notice, effective};
 use crate::{
     download as files,
     model::date_time,
@@ -39,6 +40,9 @@ pub(super) struct Snapshot {
     dependencies: Vec<dependencies::Dependency>,
     people: Vec<people::Person>,
     held: Vec<dependencies::Dependency>,
+    notice: Notice,
+    defaults: Notice,
+    workflow: workflow::WorkflowInfo,
 }
 #[derive(Serialize)]
 struct Turn {
@@ -102,6 +106,10 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let people = people::people(&gathered.fresh);
     let held = people::held(&gathered);
     let mut fresh = gathered.fresh;
+    let lifetime = ctx.state.config.default_expiry_days;
+    let sent = fresh.envelope.sent_at.is_some();
+    let notice = effective(fresh.workflow.as_ref(), lifetime, sent)?.into();
+    let workflow = workflow::workflow_info(ctx, &fresh).await?;
     let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
     let completion = crate::complete::progress(ctx.tx, &fresh).await?;
     if !signed {
@@ -150,6 +158,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         workflow::{RoutePhase, next_order},
     };
     let editable = fresh.check_documents_open().is_ok() && !crate::workflow::armed(&fresh);
+    let unknown = crate::workflow::unknown(&fresh);
     let state = fresh.state();
     let next = next_order(&state);
     let mut turns: Vec<_> = fresh
@@ -179,6 +188,13 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let row = fresh.envelope;
     let revision = revision::current(ctx, &writer, id).await?;
     let mut locks = Vec::new();
+    if unknown {
+        locks.push(revision::Lock {
+            kind: "envelope",
+            id,
+            reason: "unknown",
+        });
+    }
     if ctx
         .tx
         .bulk_frozen(writer.account.id, id)
@@ -211,6 +227,9 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         dependencies,
         people,
         held,
+        notice,
+        defaults: Notice::installation(lifetime),
+        workflow,
     })
 }
 

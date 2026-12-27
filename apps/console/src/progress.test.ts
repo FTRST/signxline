@@ -7,6 +7,8 @@ it.each(["session", "download", "snapshot", "history"])("progress clears revoked
   vi.useFakeTimers();
   const snap = { version:"1",id:"a", subject:"Lease", owner:"Pat", status:"sent", message:"Hello", rights:[],
     turns:[1,1,2].map((order,i)=>({ order, name:"Person "+i, state:i===2?"waiting":"active" })),
+    locks:[], people:[], documents:[], notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
+  defaults: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 }, workflow: { phase: "draft", visits: [], pauses: [], branches: [], due: [] },
     completion:"retrying", files:[{id:"1",name:"a/b.pdf",kind:"document",signed:false}] };
   const history = { version:"1", events:[{at:"2027-01-15T08:00:00Z",kind:"create",actor:"Pat"}] };
   const fetch = vi.fn();

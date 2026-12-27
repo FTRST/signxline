@@ -3863,11 +3863,14 @@ pub(crate) async fn save_draft(
     let people = recipients != RecipientWrites::default() || !change.recipients_removed.is_empty();
     // The workflow's rows are written again only with what they rest on.
     let mut policy = None;
-    if change.writes_items() || people {
+    if change.writes_items() || people || change.notice.is_some() {
         policy = fresh.policy()?;
         if let Some(p) = &mut policy {
             p.generation = p.generation.checked_add(1).ok_or(ApiError::Internal)?;
         }
+    }
+    if change.notice.is_some() {
+        crate::notices::start_clocks(target, &mut policy, change.notice, None)?;
     }
     if !tx
         .update_versioned(

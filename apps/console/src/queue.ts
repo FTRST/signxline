@@ -1,6 +1,6 @@
 import { markRaw, reactive, ref } from "vue";
 import { LostSession, Refused, connected, createDraft, receipt, save, snapshot, upload,
-  type CreateRequest, type Edit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
+  type CreateRequest, type Edit, type Notice, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
 
 // Edits live only in this page's memory, never in storage. They survive a
@@ -94,9 +94,20 @@ const text = (read: (s: Snapshot) => string, most = Infinity): Rule<Variant<Text
   valid: e => [...e.value].length <= most, replaces: true,
 });
 const fields: Record<TextOp, (snapshot: Snapshot) => string> = { setSubject: s => s.subject, setMessage: s => s.message };
+// What is switched off has no numbers.
+function plain(of: Notice): Notice {
+  const none = { remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
+  if (of.defaults) return { defaults: true, ...none };
+  return { ...none, defaults: false, ...of.remind && { remind: true, delay: of.delay, repeat: of.repeat },
+    ...of.expire && { expire: true, days: of.days, warn: of.warn } };
+}
+const whole = (n: number) => Number.isInteger(n) && n >= 0 && n <= 3650;
 const rules: { [O in Edit["op"]]: Rule<Variant<O>> } = {
   setSubject: text(fields.setSubject),
   setMessage: text(fields.setMessage, longest),
+  notices: { target: () => "envelope", replaces: true,
+    matches: (s, e) => JSON.stringify(plain(s.notice)) === JSON.stringify(plain(e.value)),
+    valid: ({ value: v }) => [v.delay, v.repeat, v.days, v.warn].every(whole) && (!v.expire || v.warn < v.days) },
   addFile: { target: e => e.handle, matches: () => false, valid: () => true, replaces: false },
   orderFiles: { target: () => "envelope", valid: () => true, replaces: true,
     matches: (s, e) => s.documents.map(d => d.id).join() === e.ids.join() },
@@ -122,6 +133,15 @@ export function local(work: Work, op: TextOp) {
   const edit = all.find((e): e is Variant<TextOp> => e.op === op);
   return edit ? edit.value : stored(work.base, op);
 }
+
+export function notice(work: Work) {
+  const all = merge(work.attempt?.request.batch.edits ?? [], work.pending);
+  return all.find((e): e is Variant<"notices"> => e.op === "notices")?.value ?? work.base?.notice;
+}
+export function setNotice(work: Work, value: Notice) {
+  enqueue(work.id, [{ op: "notices", value: plain(value) }]);
+}
+export const isText = (edit: Edit): edit is Variant<TextOp> => edit.op in fields;
 
 export function valid(edit: Edit) {
   return rule(edit).valid(edit);

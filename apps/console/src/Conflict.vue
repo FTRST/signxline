@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { LostSession, type Edit } from "./api";
-import { discard, key, valid, reapply, stored, type Work } from "./queue";
-import { labels } from "./strings";
+import { discard, isText, key, valid, reapply, stored, type Work } from "./queue";
+import { effect, labels } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
@@ -25,6 +25,7 @@ const selected = computed(() => props.work.pending.filter(e => chosen.value.incl
 const open = computed(() => props.work.halted !== "gone" && !!props.work.fresh?.rights.includes("save"));
 
 function describe(edit: Edit) {
+  if (edit.op === "notices") return props.work.fresh ? effect(edit.value, props.work.fresh.defaults).join(" ") : "";
   if (edit.op === "person") return visible(`${edit.name} · ${edit.email} · ${edit.order}`);
   if (!("id" in edit)) return "";
   const all = edit.op === "removePerson" ? props.work.fresh?.people : props.work.fresh?.documents;
@@ -57,14 +58,14 @@ onMounted(() => heading.value?.focus());
     <form @submit.prevent="apply">
       <section v-for="edit in work.pending" :key="key(edit)">
         <h4>{{ labels[edit.op] }}</h4>
-        <p v-if="!('value' in edit)">{{ describe(edit) }}</p>
+        <p v-if="!isText(edit)">{{ describe(edit) }}</p>
         <div v-else class="versions">
           <div v-if="work.fresh"><strong>{{ words.current }}</strong>
             <p><bdi>{{ visible(stored(work.fresh, edit.op)) || words.empty }}</bdi></p></div>
           <div><strong>{{ words.yours }}</strong>
             <p><bdi>{{ visible(edit.value) || words.empty }}</bdi></p></div>
         </div>
-        <label v-if="open && 'value' in edit && edit.op === 'setMessage'">{{ labels.setMessage }}
+        <label v-if="open && isText(edit) && edit.op === 'setMessage'">{{ labels.setMessage }}
           <textarea v-model="edit.value" :aria-invalid="!valid(edit)" />
           <span v-if="!valid(edit)" role="alert">{{ words.long }}</span>
         </label>

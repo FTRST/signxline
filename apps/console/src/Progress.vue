@@ -6,6 +6,7 @@ import Draft from "./Draft.vue";
 import { abandon, gone, changed, flush, track, work } from "./queue";
 import { en } from "./strings";
 import { mayLeave, visible } from "./switch";
+import Workflow from "./Workflow.vue";
 
 const props = defineProps<{ id: string }>();
 const emit = defineEmits<{ back: [saved: boolean]; lost: []; unavailable: [] }>();
@@ -156,6 +157,7 @@ onUnmounted(() => { active = false; });
       <h4>{{ words.order(order) }}</h4>
       <p v-for="(person,i) in people" :key="i"><bdi>{{ visible(person.name) }}</bdi> · {{ label(words.states, person.state) }}</p>
     </section>
+    <Workflow :snapshot="detail" :editing="!!draft" />
     <h3>{{ words.files }}</h3>
     <ul>
       <li v-for="file in detail.files" :key="file.id">

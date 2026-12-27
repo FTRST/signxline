@@ -178,6 +178,22 @@ impl BulkTx for PgTx {
         .await?
         .is_some())
     }
+    async fn bulk_origin(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT CASE
+               WHEN EXISTS (SELECT 1 FROM bulk_copy WHERE account_id=$1 AND child_id=$2) THEN 'copy'
+               WHEN EXISTS (SELECT 1 FROM bulk_batch WHERE account_id=$1 AND source_id=$2) THEN 'source'
+             END",
+        )
+        .bind(account.to_string())
+        .bind(envelope.to_string())
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
     async fn bulk_queued(&mut self, account: AccountId) -> Result<i64, StoreError> {
         Ok(sqlx::query_scalar(
             "SELECT COUNT(*) FROM bulk_copy WHERE account_id=$1 AND state='queued'",

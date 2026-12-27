@@ -94,6 +94,12 @@ pub trait BulkTx: Send {
         account: AccountId,
         source: EnvelopeId,
     ) -> Result<bool, StoreError>;
+    /// `copy` for one that a bulk send made, `source` for one it was made from.
+    async fn bulk_origin(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+    ) -> Result<Option<String>, StoreError>;
     async fn bulk_queued(&mut self, account: AccountId) -> Result<i64, StoreError>;
     /// The oldest first.
     async fn bulk_lists(&mut self, owner: Owner) -> Result<Vec<BulkListSummary>, StoreError>;

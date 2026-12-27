@@ -145,6 +145,7 @@ export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
   documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[];
+  notice: Notice; defaults: Notice; workflow: WorkflowInfo;
   version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
@@ -177,6 +178,7 @@ export async function download(input: FileKey): Promise<Blob> {
 
 export type TextOp = "setSubject" | "setMessage";
 export type Edit = { op: TextOp; value: string }
+  | { op: "notices"; value: Notice }
   | { op: "addFile"; handle: string }
   | { op: "orderFiles"; ids: string[] }
   | { op: "replaceFile"; id: string; handle: string; deleteIds: string[] }
@@ -198,6 +200,21 @@ export function turns(people: Person[]): Person[][] {
     groups.set(person.order, [...groups.get(person.order) ?? [], person]);
   }
   return [...groups.values()];
+}
+/** Days. No repeat: one reminder. No warn: no warning. Without expire the server's own deadline holds. */
+export interface Notice { defaults: boolean; remind: boolean; delay: number; repeat: number; expire: boolean; days: number; warn: number }
+/** A time to wait as [days.]hours:minutes:seconds, or an instant. */
+export interface Clock { delay?: string; at?: string }
+/** The rules of an envelope, for display only. */
+export interface WorkflowInfo {
+  phase: string;
+  visits: { host: string; signer: string }[];
+  access?: { personId: string; documentId: string }[];
+  pauses: { order?: number; clock?: Clock; decided: boolean }[];
+  schedule?: Clock;
+  bulk?: string;
+  branches: { slot: string; signer: string; when: { person: string; field: string; operator: string; value?: string }[] }[];
+  due: { kind: string; at: string }[];
 }
 export interface Batch { edits: Edit[] }
 export interface RequestKey { requestId: string }

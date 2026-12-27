@@ -1562,6 +1562,7 @@ bulk_report(owner:signxline_store::Owner,batch:Uuid)->Result<Option<(signxline_s
 missing_copies(limit:i64)->Result<Vec<(AccountId,EnvelopeId)>,StoreError>;
 
 bulk_frozen(account: AccountId,source:EnvelopeId)->Result<bool,StoreError>;
+bulk_origin(account: AccountId,envelope:EnvelopeId)->Result<Option<String>,StoreError>;
 bulk_queued(account: AccountId)->Result<i64,StoreError>;
 bulk_lists(owner: signxline_store::Owner) -> Result<Vec<signxline_store::BulkListSummary>, StoreError>;
 bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<Option<signxline_store::BulkList>, StoreError>;

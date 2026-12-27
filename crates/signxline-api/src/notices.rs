@@ -489,7 +489,7 @@ impl EffectiveNotification {
     }
 }
 
-fn effective(
+pub(crate) fn effective(
     w: Option<&WorkflowRow>,
     default: u16,
     sent: bool,
@@ -504,6 +504,87 @@ fn effective(
         settings.lifetime = default;
     }
     Ok(settings)
+}
+
+/// The notices as the console shows and edits them.
+#[derive(Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Notice {
+    defaults: bool,
+    remind: bool,
+    /// Days to the first reminder.
+    delay: u16,
+    /// Days between the next ones. 0: there is only one.
+    repeat: u16,
+    /// Whether the envelope has a deadline of its own.
+    expire: bool,
+    days: u16,
+    /// Days before the deadline. 0: no warning.
+    warn: u16,
+}
+
+impl From<EffectiveNotification> for Notice {
+    fn from(of: EffectiveNotification) -> Self {
+        Self {
+            defaults: of.defaults,
+            remind: of.delay.is_some(),
+            delay: of.delay.unwrap_or_default(),
+            repeat: of.frequency,
+            expire: of.explicit,
+            days: of.lifetime,
+            warn: of.warning,
+        }
+    }
+}
+
+impl Notice {
+    /// What an envelope without settings of its own has.
+    pub(crate) fn installation(lifetime: u16) -> Self {
+        EffectiveNotification {
+            defaults: true,
+            lifetime,
+            ..Default::default()
+        }
+        .into()
+    }
+
+    pub(crate) fn resolve(self, default: u16) -> Result<EffectiveNotification, ApiError> {
+        let input = NotificationInput {
+            use_account_defaults: Some(self.defaults),
+            reminders: Some(Reminders {
+                reminder_enabled: Some(self.remind),
+                reminder_delay: Some(self.delay.to_string()),
+                reminder_frequency: Some(self.repeat.to_string()),
+                ..Reminders::default()
+            }),
+            expirations: Some(Expirations {
+                expire_enabled: Some(self.expire),
+                expire_after: Some(self.days.to_string()),
+                expire_warn: Some(self.warn.to_string()),
+            }),
+            neutral: false,
+        };
+        resolve_notification(input, default)
+    }
+}
+
+/// Changes the notices of a draft, unless they are the same already.
+pub(crate) fn edit_notices(
+    fresh: &crate::write::Fresh,
+    notice: Notice,
+    default: u16,
+    change: &mut Change<()>,
+) -> Result<(), ApiError> {
+    let next = notice.resolve(default)?;
+    let current = effective(fresh.workflow.as_ref(), default, false)?;
+    if Notice::from(next) != Notice::from(current) {
+        change.notice = Some(next);
+        change.events.push((
+            audit_effect("notification_updated", Default::default()),
+            fresh.envelope.status,
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn new_policy(t: &Target<'_>) -> WorkflowRow {

@@ -161,7 +161,7 @@ fn one_rule(
     )
 }
 
-fn delay(s: &StepRow) -> Option<&Value> {
+pub(crate) fn delay(s: &StepRow) -> Option<&Value> {
     s.rule.get("delay")
 }
 
@@ -187,7 +187,7 @@ fn utc(at: OffsetDateTime) -> Result<String, ApiError> {
     crate::model::date_time(at.to_offset(time::UtcOffset::UTC))
 }
 
-fn schedule(p: &WorkflowRow) -> Option<&Value> {
+pub(crate) fn schedule(p: &WorkflowRow) -> Option<&Value> {
     p.definition.get("scheduledSending")
 }
 
@@ -326,7 +326,7 @@ pub(crate) async fn bind(
     Ok(())
 }
 
-fn initial_pause(p: &WorkflowRow) -> bool {
+pub(crate) fn initial_pause(p: &WorkflowRow) -> bool {
     p.definition["initialPause"] == true
 }
 
@@ -543,7 +543,7 @@ fn schedule_value(p: &WorkflowRow, rule: &Value) -> Result<Value, ApiError> {
     Ok(v)
 }
 
-fn instant(ms: i64) -> Result<String, ApiError> {
+pub(crate) fn instant(ms: i64) -> Result<String, ApiError> {
     let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .map_err(|_| ApiError::Internal)?;
     crate::model::date_time(at)
@@ -884,6 +884,39 @@ pub fn delete_schedule(f: &Fresh) -> Result<Change<()>, ApiError> {
     let mut new = Edit::of(f);
     new.schedule = None;
     edit(f, new, ())
+}
+
+/// Whether a later release wrote something here that this one doesn't know.
+/// The console then changes nothing, as it can't tell what rests on it.
+pub(crate) fn unknown(f: &Fresh) -> bool {
+    let beyond = |v: &Value, known: &[&str]| {
+        v.as_object()
+            .is_none_or(|all| all.keys().any(|k| !known.contains(&k.as_str())))
+    };
+    f.workflow.as_ref().is_some_and(|p| {
+        beyond(
+            &p.definition,
+            &["version", "initialPause", "scheduledSending"],
+        ) || p.notification.as_ref().is_some_and(|n| {
+            let known = [
+                "version",
+                "generation",
+                "defaults",
+                "delay",
+                "frequency",
+                "lifetime",
+                "warning",
+                "explicit",
+                "legacy",
+            ];
+            beyond(n, &known)
+        })
+    }) || f.steps.iter().any(|s| {
+        beyond(
+            &s.rule,
+            &["version", "delay", "routing", "skippedRecipientId"],
+        )
+    })
 }
 
 pub(crate) fn structure_frozen(f: &Fresh) -> bool {

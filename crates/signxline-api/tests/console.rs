@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -2880,4 +2880,278 @@ async fn people_rules() {
             200
         );
     }
+}
+
+async fn console_snapshot(
+    app: &Router,
+    c: &str,
+    s: &Value,
+    id: signxline_core::EnvelopeId,
+) -> Value {
+    let path = format!("/console/api/envelopes/{id}");
+    let answer = send(app, &path, c, None, Some(s)).await;
+    serde_json::from_str(&body(answer).await).unwrap()
+}
+
+/// A bulk send that commits between the read and the save of the console.
+async fn bulk_lock() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let definition = json!({"status":"created","emailSubject":"Before",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let source = e.create_envelope(&token, &definition).await;
+    let copy = e.create_envelope(&token, &definition).await;
+    let other = e.create_envelope(&token, &definition).await;
+    let batch = signxline_store::BulkBatch {
+        id: uuid::Uuid::new_v4(),
+        owner: signxline_store::Owner {
+            account: e.a.id,
+            user: e.sender_a.id,
+        },
+        list: uuid::Uuid::new_v4(),
+        source,
+        name: "Batch".into(),
+        submitted_at: 1,
+    };
+    let edits = json!({"edits":[{"op":"setSubject","value":"After"}]});
+    let before = console_snapshot(&app, &c, &s, source).await;
+    let revision = before["revision"].as_str();
+    let mut tx = e.store.begin().await.unwrap();
+    let viewer = signxline_store::Viewer {
+        user: e.sender_a.id,
+        admin: false,
+    };
+    assert!(tx.lock_envelope(e.a.id, &viewer, source).await.unwrap());
+    tx.insert_batch(&batch).await.unwrap();
+    tx.insert_copy(&batch, 1, copy, "{}").await.unwrap();
+    let path = format!("envelopes/{source}");
+    // However long the save takes to get here, it finds the freeze.
+    let (answer, ()) = tokio::join!(
+        write(&app, &c, &s, "PATCH", &path, revision, &edits),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tx.commit().await.unwrap();
+        }
+    );
+    assert_eq!(answer.status(), 400);
+
+    let handle = json!({"envelope": source.to_string(), "file": "%PDF-1.7"});
+    for (id, origin) in [(source, "source"), (copy, "copy")] {
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        assert_eq!(snap["workflow"]["bulk"], origin);
+        assert_eq!(snap["locks"][0]["reason"], "bulk");
+        assert!(!snap["rights"].as_array().unwrap().contains(&json!("save")));
+        let revision = snap["revision"].as_str();
+        let path = format!("envelopes/{id}");
+        let answer = write(&app, &c, &s, "PATCH", &path, revision, &edits).await;
+        assert_eq!(answer.status(), 400);
+        let path = format!("{path}/preparation");
+        let answer = write(&app, &c, &s, "POST", &path, None, &json!({})).await;
+        assert_eq!(answer.status(), 400);
+        // What there is can still be looked at.
+        // (Combining files takes the PDF worker, which isn't here.)
+        let path = format!("/console/api/envelopes/{id}/files/1");
+        assert_eq!(send(&app, &path, &c, None, Some(&s)).await.status(), 200);
+    }
+    let answer = write(&app, &c, &s, "POST", "uploads", revision, &handle).await;
+    assert_eq!(answer.status(), 400);
+    let snap = console_snapshot(&app, &c, &s, other).await;
+    assert_eq!(
+        (&snap["workflow"]["bulk"], &snap["locks"]),
+        (&Value::Null, &json!([]))
+    );
+
+    let mut tx = e.store.begin().await.unwrap();
+    tx.settle_copy(copy, Some("INVALID_REQUEST_PARAMETER"), 2)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let after = console_snapshot(&app, &c, &s, source).await;
+    assert_eq!(
+        (&after["revision"], &after["subject"]),
+        (&before["revision"], &json!("Before"))
+    );
+    assert_eq!(after["locks"], json!([]));
+    let path = format!("envelopes/{source}/preparation");
+    let answer = write(&app, &c, &s, "POST", &path, None, &json!({})).await;
+    assert_eq!(answer.status(), 200);
+    let path = format!("envelopes/{source}");
+    let mut again = edits.clone();
+    again["edits"][0]["value"] = json!("Free");
+    let answer = write(&app, &c, &s, "PATCH", &path, revision, &again).await;
+    assert_eq!(answer.status(), 200);
+}
+
+/// The rules of an envelope are shown, and an edit of something else leaves
+/// them as they were stored.
+async fn workflow_kept() {
+    let e = common::env_pdf().await;
+    let host = e.add_user("Hedda Host", "hedda@example.test").await;
+    e.add_member(host.id, e.a.id, Role::Sender).await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let edit = async |id: signxline_core::EnvelopeId, edits: Value| {
+        let revision = console_snapshot(&app, &c, &s, id).await["revision"].clone();
+        let path = format!("envelopes/{id}");
+        let input = json!({ "edits": edits });
+        write(&app, &c, &s, "PATCH", &path, revision.as_str(), &input)
+            .await
+            .status()
+    };
+    let stored = async |id: signxline_core::EnvelopeId| {
+        let mut tx = e.store.begin().await.unwrap();
+        let mut people = tx
+            .recipients(
+                e.a.id,
+                &signxline_store::Viewer {
+                    user: e.sender_a.id,
+                    admin: false,
+                },
+                id,
+            )
+            .await
+            .unwrap();
+        people.sort_by_key(|r| r.recipient_id);
+        let people: Vec<_> = people
+            .iter()
+            .map(|r| {
+                (
+                    r.recipient_id_guid,
+                    r.routing_order,
+                    r.name.clone(),
+                    r.host
+                        .as_ref()
+                        .map(|h| (h.user, h.name.clone(), h.email.clone())),
+                )
+            })
+            .collect();
+        let mut rules = tx.workflow(e.a.id, id).await.unwrap();
+        // It counts the versions of the envelope.
+        rules.iter_mut().for_each(|r| r.generation = 0);
+        let steps = tx.load_steps(e.a.id, id).await.unwrap();
+        let access = tx.read_access(e.a.id, id).await.unwrap();
+        let due: Vec<_> = tx
+            .scan_due(i64::MAX, None, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.key.kind, d.key.subject))
+            .collect();
+        format!("{people:?} {rules:?} {steps:?} {access:?} {due:?}")
+    };
+    let pause = |order: &str, more: Value| {
+        let mut step =
+            json!({"action":"pause_before","triggerOnItem":"routing_order","itemId":order});
+        for (key, value) in more.as_object().unwrap() {
+            step[key] = value.clone();
+        }
+        step
+    };
+    let base = |more: Value| {
+        let mut all = json!({"status":"created","emailSubject":"Before",
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":[common::person(1,1), common::person(2,2)]}});
+        for (key, value) in more.as_object().unwrap() {
+            all[key] = value.clone();
+        }
+        all
+    };
+    let mut first = common::person(1, 1);
+    first["excludedDocuments"] = json!([1]);
+    let mut asked = common::person(1, 1);
+    asked["tabs"] = json!({"checkboxTabs":[{"tabId":"ok","tabLabel":"Approval","documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    let choice = |n: u32| json!({"recipientLabel":format!("c{n}"),"name":format!("Option {n}"),"email":format!("o{n}@example.test"),"roleName":"r"});
+    let when = |n: u32, value: &str| json!({"order":n,"recipientLabel":format!("c{n}"),"filters":[{"scope":"tabs","recipientId":"1","tabId":"ok","tabLabel":"Approval","tabType":"checkbox","operator":"equals","value":value}]});
+    let routing = json!({"recipientRouting":{"rules":{"conditionalRecipients":[{"recipientId":"2","order":"0",
+        "recipientGroup":{"groupName":"g","groupMessage":"m","recipients":[choice(1),choice(2)]},
+        "conditions":[when(1,"false"),when(2,"true")]}]}}});
+    let delayed = json!({"delayedRouting":{"rules":[{"delay":"1.02:00:00"}]}});
+    let cases = [
+        (
+            base(
+                json!({"enforceSignerVisibility":true,"recipients":{"signers":[first, common::person(2,2)]}}),
+            ),
+            json!({"access":[{"personId":"2","documentId":"1"}]}),
+        ),
+        (
+            base(
+                json!({"workflow":{"scheduledSending":{"rules":[{"delay":"0.01:00:00"}]},"workflowSteps":[pause("2", delayed)]}}),
+            ),
+            json!({"schedule":{"delay":"0.01:00:00"},"pauses":[{"order":2,"clock":{"delay":"1.02:00:00"},"decided":false}]}),
+        ),
+        (
+            base(
+                json!({"recipients":{"inPersonSigners":[{"recipientId":"1","hostName":"Hedda Host","hostEmail":"hedda@example.test","signerName":"Gus Guest"}]}}),
+            ),
+            json!({"visits":[{"host":"Hedda Host","signer":"Gus Guest"}]}),
+        ),
+        (
+            base(
+                json!({"recipients":{"signers":[asked, common::person(2,2)]},"workflow":{"workflowSteps":[pause("2", routing)]}}),
+            ),
+            json!({"pauses":[{"order":2,"decided":true}],"branches":[
+                {"slot":"2","signer":"Option 1","when":[{"person":"1","field":"Approval","operator":"equals","value":"false"}]},
+                {"slot":"2","signer":"Option 2","when":[{"person":"1","field":"Approval","operator":"equals","value":"true"}]}]}),
+        ),
+    ];
+    for (definition, shown) in cases {
+        let id = e.create_envelope(&token, &definition).await;
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let mut expected = json!({"phase":"draft","visits":[],"pauses":[],"branches":[],"due":[]});
+        for (key, value) in shown.as_object().unwrap() {
+            expected[key] = value.clone();
+        }
+        assert_eq!(snap["workflow"], expected);
+        let before = stored(id).await;
+        let edits = json!([{"op":"setSubject","value":"After"}]);
+        assert_eq!(edit(id, edits).await, 200);
+        assert_eq!(stored(id).await, before);
+
+        // Notices change nothing of the rules either.
+        let days = e.api.config.default_expiry_days;
+        let installed = json!({"defaults":true,"remind":false,"delay":0,"repeat":0,"expire":false,"days":days,"warn":0});
+        assert_eq!(snap["defaults"], installed);
+        let own = json!({"defaults":false,"remind":true,"delay":3,"repeat":0,"expire":true,"days":30,"warn":0});
+        assert_eq!(edit(id, json!([{"op":"notices","value":own}])).await, 200);
+        let after = console_snapshot(&app, &c, &s, id).await;
+        assert_eq!(
+            (&after["notice"], &after["workflow"]),
+            (&own, &snap["workflow"])
+        );
+        // The warning would come before the start.
+        let mut bad = own.clone();
+        bad["warn"] = json!(30);
+        let edits = json!([{"op":"setSubject","value":"Lost"},{"op":"notices","value":bad}]);
+        assert_eq!(edit(id, edits).await, 400);
+        assert_eq!(edit(id, json!([{"op":"notices","value":own}])).await, 200);
+        assert_eq!(
+            console_snapshot(&app, &c, &s, id).await["revision"],
+            after["revision"]
+        );
+    }
+    // A rule of a later release, which nobody here can judge.
+    let id = e
+        .create_envelope(
+            &token,
+            &base(json!({"workflow":{"scheduledSending":{"rules":[{"delay":"0.01:00:00"}]}}})),
+        )
+        .await;
+    let mut tx = e.store.begin().await.unwrap();
+    let mut rules = tx.workflow(e.a.id, id).await.unwrap().unwrap();
+    rules.definition["later"] = json!(true);
+    let text = rules.definition.to_string();
+    drop(tx);
+    let sql: &'static str =
+        format!("UPDATE workflow SET definition='{text}' WHERE envelope_id='{id}'").leak();
+    execute(&e, sql).await;
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snap["locks"][0]["reason"], "unknown");
+    assert_eq!(
+        edit(id, json!([{"op":"setSubject","value":"After"}])).await,
+        400
+    );
 }

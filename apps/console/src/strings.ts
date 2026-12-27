@@ -1,8 +1,29 @@
+import type { Notice } from "./api";
+
 const numbers = new Intl.NumberFormat();
 
 export const labels = { setSubject: "Subject", setMessage: "Message", addFile: "Added file",
   orderFiles: "Order of the files", replaceFile: "Replaced file", removeFile: "Removed file",
-  person: "Person", removePerson: "Removed person" };
+  person: "Person", removePerson: "Removed person", notices: "Reminders and deadline" };
+
+const days = (n: number) => n === 1 ? "1 day" : `${numbers.format(n)} days`;
+export const notices = {
+  remind: (delay: number, repeat: number) => repeat
+    ? `First reminder after ${days(delay)}, then every ${days(repeat)}.` : `One reminder after ${days(delay)}.`,
+  quiet: "No reminders.",
+  expire: (after: number) => `Expires ${days(after)} after it is sent.`,
+  warn: (before: number) => `Warning ${days(before)} before that.`,
+  unwarned: "No warning before that.", endless: "Never expires.",
+};
+/** What a notice means in effect. */
+export function effect(of: Notice, installed: Notice) {
+  const own = of.expire && !of.defaults;
+  const lifetime = own ? of.days : of.defaults ? installed.days : of.days;
+  return [
+    !of.defaults && of.remind ? notices.remind(of.delay, of.repeat) : notices.quiet,
+    ...lifetime ? [notices.expire(lifetime), own && of.warn ? notices.warn(of.warn) : notices.unwarned] : [notices.endless],
+  ];
+}
 
 export const en = {
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",

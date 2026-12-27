@@ -1,4 +1,5 @@
 use super::*;
+use crate::notices::Notice;
 use crate::recipients::PersonEdit;
 use crate::{documents::FileEdit, envelopes::Gathered, write::Target};
 use dependencies::Destroyed;
@@ -31,6 +32,9 @@ enum Edit {
         id: String,
         handle: String,
         delete_ids: Vec<String>,
+    },
+    Notices {
+        value: Notice,
     },
     Person(people::PersonInput),
     #[serde(rename_all = "camelCase")]
@@ -121,7 +125,7 @@ pub(super) async fn apply_batch(
     };
     let mut hashes = hashes.iter().cloned();
     let (mut persons, mut leaving) = (vec![], vec![]);
-    let (mut subject, mut message) = (None, None);
+    let (mut subject, mut message, mut notice) = (None, None, None);
     let (mut files, mut destroyed) = (vec![], vec![]);
     for edit in batch.edits {
         match edit {
@@ -133,6 +137,7 @@ pub(super) async fn apply_batch(
                 crate::envelopes::check_blurb(Some(&value))?;
                 message = Some(value)
             }
+            Edit::Notices { value } => notice = Some(value),
             Edit::Person(person) => {
                 let hash = match person.new_code() {
                     Some(_) => Some(hashes.next().ok_or(ApiError::Internal)?),
@@ -197,9 +202,16 @@ pub(super) async fn apply_batch(
         .await?
         .ok_or(ApiError::Busy)?;
     let fresh = &gathered.fresh;
+    if crate::workflow::unknown(fresh) {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    }
     let mut change = crate::envelopes::draft_text(fresh, subject, message, target.now)?;
     crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
     dependencies::validate_dependencies(&gathered, &destroyed, &mut change)?;
+    if let Some(notice) = notice {
+        let default = ctx.state.config.default_expiry_days;
+        crate::notices::edit_notices(fresh, notice, default, &mut change)?;
+    }
     people::check_unlocked(fresh, &persons)?;
     crate::recipients::edit_people(fresh, persons, &mut change, target.now)?;
     people::reassign(&gathered, &leaving, &mut change)?;

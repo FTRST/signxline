@@ -10,6 +10,7 @@ mod receipt;
 mod revision;
 mod session;
 mod upload;
+mod workflow;
 use policy::{Operation, Resource};
 
 use crate::{ApiError, ApiState, envelopes::store_error};
