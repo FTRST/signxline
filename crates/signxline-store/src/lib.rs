@@ -689,6 +689,15 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         document: &DocumentRow,
     ) -> Result<bool, StoreError>;
+    /// Moves a document to another place in the envelope's order.
+    async fn order_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        order: u32,
+    ) -> Result<bool, StoreError>;
     /// Points the document with the row's ID at the row's blob and metadata,
     /// deletes the old `blob` row and returns its meta, in this transaction.
     /// `None`, and nothing changes, if there is no such document, the

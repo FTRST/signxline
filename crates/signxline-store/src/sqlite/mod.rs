@@ -2886,6 +2886,29 @@ impl Tx for SqliteTx {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn order_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        order: u32,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE document SET doc_order = ?
+             WHERE envelope_id = ? AND document_id = ?
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = document.envelope_id AND {VISIBLE})"
+        )))
+        .bind(i64::from(order))
+        .bind(envelope.to_string())
+        .bind(i64::from(document_id));
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn replace_document(
         &mut self,
         account: AccountId,

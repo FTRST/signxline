@@ -144,7 +144,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
-  documents: DocumentInfo[];
+  documents: DocumentInfo[]; dependencies: Dependency[];
   version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
@@ -175,7 +175,12 @@ export async function download(input: FileKey): Promise<Blob> {
   return bytes;
 }
 
-export interface Edit { op: "setSubject" | "setMessage"; value: string }
+export type TextOp = "setSubject" | "setMessage";
+export type Edit = { op: TextOp; value: string }
+  | { op: "addFile"; handle: string }
+  | { op: "orderFiles"; ids: string[] }
+  | { op: "replaceFile"; id: string; handle: string; deleteIds: string[] }
+  | { op: "removeFile"; id: string; deleteIds: string[] };
 export interface Batch { edits: Edit[] }
 export interface RequestKey { requestId: string }
 export interface Receipt extends Id { kind: string; revision?: string }
@@ -237,6 +242,12 @@ export function createDraft({ handle, requestId }: CreateRequest): Promise<Saved
 /** Starts a preparation again that failed for good. Repeating it changes nothing. */
 export function prepare(input: Id): Promise<Snapshot> {
   return postDraft("envelopes" + envelope(input) + "/preparation", crypto.randomUUID(), "{}");
+}
+
+/** A field that goes with its document, the parent. */
+export interface Dependency extends Id { parent: string; source: string; protected: boolean }
+export function affected(id: string, rows: Dependency[]): string[] {
+  return rows.filter(row => row.parent === id).map(row => row.id);
 }
 
 export interface DocumentInfo {

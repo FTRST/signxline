@@ -2949,7 +2949,7 @@ fn find_group<'a>(tabs: &'a [TabRow], holder: u32, item: &TabItem) -> Option<&'a
 
 /// The details of the one audit event of a `PUT` or `DELETE`: the recipient
 /// and each tab the call wrote as `tabId:type`, as `add_tabs` names them.
-fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
+pub(crate) fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
     let tabs: Vec<String> = written
         .iter()
         .map(|(id, kind)| format!("{id}:{}", kind_name(*kind)))

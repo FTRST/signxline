@@ -18,7 +18,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -2254,28 +2254,8 @@ async fn mixed(race: bool, broken: bool) {
     change("UPDATE document_page SET width=width+1 WHERE document_id=2 AND page=2").await;
     assert_ne!(snapshot().await["documents"][1]["revision"], revision);
     let post = async |method: &str, path: &str, revision: Option<&str>, body: Value| {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(format!("/console/api/envelopes/{id}{path}"))
-            .header("host", OAUTH_HOST)
-            .header("origin", "http://auth.example")
-            .header("cookie", &c)
-            .header("x-console-scope", s["scope"].as_str().unwrap())
-            .header("x-console-account", s["account"].as_str().unwrap())
-            .header("x-console-csrf", s["csrf"].as_str().unwrap())
-            .header("content-type", "application/json")
-            .header(
-                "x-request-id",
-                random::hash(&body.to_string())
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
-            );
-        if let Some(r) = revision {
-            request = request.header("if-match", format!("\"{r}\""));
-        }
-        let request = request.body(Body::from(body.to_string())).unwrap();
-        app.clone().oneshot(request).await.unwrap()
+        let path = format!("envelopes/{id}{path}");
+        write(&app, &c, &s, method, &path, revision, &body).await
     };
     let unusual = "UPDATE document SET sha256=(SELECT sha256 FROM document WHERE document_id=1) WHERE document_id=2";
     for (n, step) in ["converter", "option", "source", "page"]
@@ -2374,4 +2354,268 @@ async fn mixed(race: bool, broken: bool) {
     let conversions = converter.conversions.load(Ordering::SeqCst);
     send_now().await;
     assert_eq!(converter.conversions.load(Ordering::SeqCst), conversions);
+}
+
+/// A protected write as the page sends it. Its request ID follows its body.
+async fn write(
+    app: &axum::Router,
+    cookie: &str,
+    session: &Value,
+    method: &str,
+    path: &str,
+    revision: Option<&str>,
+    input: &Value,
+) -> axum::response::Response {
+    let field = |name: &str| session[name].as_str().unwrap().to_owned();
+    let bytes = random::hash(&format!("{path}{revision:?}{input}"));
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/console/api/{path}"))
+        .header("host", OAUTH_HOST)
+        .header("origin", "http://auth.example")
+        .header("cookie", cookie)
+        .header("x-console-scope", field("scope"))
+        .header("x-console-account", field("account"))
+        .header("x-console-csrf", field("csrf"))
+        .header("x-request-id", key);
+    if let Some(r) = revision {
+        request = request.header("if-match", format!("\"{r}\""));
+    }
+    let (mime, body) = match input["file"].as_str() {
+        Some(file) => {
+            let id = input["envelope"].as_str().unwrap();
+            ("multipart/form-data; boundary=part", {
+                let text = format!(
+                    "--part\r\nContent-Disposition: form-data; name=\"envelopeId\"\r\n\r\n{id}\r\n--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"new.pdf\"\r\n\r\n{file}\r\n--part--\r\n"
+                );
+                text.chars()
+                    .map(|c| u8::try_from(c).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        }
+        None => ("application/json", input.to_string().into_bytes()),
+    };
+    let request = request.header("content-type", mime);
+    app.clone()
+        .oneshot(request.body(Body::from(body)).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn file_dependencies() {
+    let converter = std::sync::Arc::new(Html {
+        broken: true,
+        ..Default::default()
+    });
+    let e = common::env_pdf_with(|state| state.converter = converter.clone()).await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let snapshot = async |id: &str| {
+        let path = format!("/console/api/envelopes/{id}");
+        let answer = send(&app, &path, &c, None, Some(&s)).await;
+        serde_json::from_str::<Value>(&body(answer).await).unwrap()
+    };
+    let edit = async |id: &str, revision: &Value, edits: Value| {
+        let path = format!("envelopes/{id}");
+        let input = json!({ "edits": edits });
+        write(&app, &c, &s, "PATCH", &path, revision.as_str(), &input).await
+    };
+    let stage = async |id: &str, bytes: &[u8]| {
+        let revision = snapshot(id).await["revision"].clone();
+        // One character for each byte.
+        let file: String = bytes.iter().map(|b| char::from(*b)).collect();
+        let input = json!({"envelope": id, "file": file});
+        let answer = write(&app, &c, &s, "POST", "uploads", revision.as_str(), &input).await;
+        assert_eq!(answer.status(), 200);
+        serde_json::from_str::<Value>(&body(answer).await).unwrap()["handle"].clone()
+    };
+    let prepare = async || {
+        let job = e.faults.enqueued(signxline_api::jobs::PREPARE_KIND);
+        signxline_api::jobs::prepare_job(&e.api, &job.last().unwrap().1.payload)
+            .await
+            .unwrap();
+    };
+    let ids = |snap: &Value| {
+        let all = snap["documents"].as_array().unwrap();
+        all.iter()
+            .map(|d| d["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut html = common::inline_doc(2, b"<p>Hello</p>");
+    html["name"] = json!("lease.html");
+    let mut signer = common::person(1, 1);
+    let at = |document: &str, x: &str| json!({"documentId":document,"pageNumber":"1","xPosition":x,"yPosition":"20"});
+    signer["tabs"] = json!({
+        "textTabs": [at("1", "10"), at("2", "10"), at("2", "90")],
+        "radioGroupTabs": [{"documentId":"2","groupName":"g","radios":[
+            {"pageNumber":"1","xPosition":"30","yPosition":"40","value":"a"},
+            {"pageNumber":"1","xPosition":"30","yPosition":"60","value":"b"}]}],
+    });
+    let definition = json!({
+        "status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello()),html],
+        "recipients":{"signers":[signer]}
+    });
+    let id = e.create_envelope(&token, &definition).await.to_string();
+    let id = id.as_str();
+    prepare().await;
+    let before = snapshot(id).await;
+    assert_eq!(before["documents"][1]["remedy"], "replace", "{before}");
+    let rows = before["dependencies"].as_array().unwrap();
+    let of = |parent: &str| {
+        let rows = rows.iter().filter(|d| d["parent"] == parent);
+        rows.map(|d| {
+            assert_eq!(
+                (&d["source"], &d["protected"]),
+                (&json!("ordinary"), &json!(false))
+            );
+            d["id"].clone()
+        })
+        .collect::<Vec<_>>()
+    };
+    let affected = of("2");
+    assert_eq!((of("1").len(), affected.len()), (1, 5), "{before}");
+
+    // One field left out refuses the whole batch.
+    let blobs = e.blob_count();
+    let handle = stage(id, &common::pdf::two_pages()).await;
+    let order = json!({"op":"orderFiles","ids":["2","1"]});
+    let replace =
+        |ids: &[Value]| json!({"op":"replaceFile","id":"2","handle":handle,"deleteIds":ids});
+    let revision = &before["revision"];
+    let partial = json!([order, replace(&affected[1..])]);
+    assert_eq!(edit(id, revision, partial).await.status(), 400);
+    assert_eq!(snapshot(id).await["revision"], *revision);
+    assert_eq!(ids(&snapshot(id).await), ["1", "2"]);
+    let mut foreign = affected.clone();
+    foreign.push(of("1")[0].clone());
+    assert_eq!(
+        edit(id, revision, json!([replace(&foreign)]))
+            .await
+            .status(),
+        400
+    );
+    // An unknown file, an unknown order and an outdated revision change nothing.
+    let unknown = json!([order, {"op":"addFile","handle":"unknown"}]);
+    assert_eq!(edit(id, revision, unknown).await.status(), 404);
+    for list in [json!(["2"]), json!(["2", "2"]), json!(["2", "3"])] {
+        let edits = json!([{"op":"orderFiles","ids":list}]);
+        assert_eq!(edit(id, revision, edits).await.status(), 400);
+    }
+    assert_eq!(edit(id, &json!("0"), json!([order])).await.status(), 412);
+    assert_eq!(ids(&snapshot(id).await), ["1", "2"]);
+
+    let saved = edit(id, revision, json!([replace(&affected)])).await;
+    assert_eq!(saved.status(), 200);
+    let saved: Value = serde_json::from_str(&body(saved).await).unwrap();
+    let snap = &saved["snapshot"];
+    assert_ne!(snap["revision"], *revision);
+    assert_eq!(snap["documents"][1]["state"], "waiting", "{snap}");
+    assert_eq!(snap["documents"][1]["name"], "new.pdf");
+    assert_eq!(snap["dependencies"].as_array().unwrap().len(), 1, "{snap}");
+    // The old content is gone, the new one is there once.
+    assert_eq!(e.blob_count(), blobs);
+    let count = e.faults.enqueued(signxline_api::jobs::PREPARE_KIND).len();
+    prepare().await;
+    let snap = snapshot(id).await;
+    assert_eq!(snap["documents"][1]["state"], "ready", "{snap}");
+    assert_eq!(snap["documents"][1]["pages"], 2);
+
+    // Another order needs no new preparation.
+    let saved = edit(id, &snap["revision"], json!([order])).await;
+    assert_eq!(saved.status(), 200);
+    let snap = snapshot(id).await;
+    assert_eq!(ids(&snap), ["2", "1"]);
+    assert_eq!(snap["documents"][0]["state"], "ready");
+    assert_eq!(
+        e.faults.enqueued(signxline_api::jobs::PREPARE_KIND).len(),
+        count
+    );
+    let again = json!([{"op":"addFile","handle":handle}]);
+    assert_eq!(edit(id, &snap["revision"], again).await.status(), 404);
+
+    let remove = json!([{"op":"removeFile","id":"2","deleteIds":[]}]);
+    assert_eq!(edit(id, &snap["revision"], remove).await.status(), 200);
+    let handle = stage(id, &common::pdf::two_pages()).await;
+    let snap = snapshot(id).await;
+    assert_eq!(ids(&snap), ["1"]);
+    let add = json!([{"op":"addFile","handle":handle}]);
+    assert_eq!(edit(id, &snap["revision"], add).await.status(), 200);
+    assert_eq!(ids(&snapshot(id).await), ["1", "2"]);
+
+    // Who sees which file is worked out again for an added one, and keeps
+    // the others where they are.
+    let mut signer = common::person(1, 1);
+    signer["excludedDocuments"] = json!([1]);
+    let page = || common::pdf::letter_hello();
+    let definition = json!({"status":"created","emailSubject":"Rules","enforceSignerVisibility":true,
+        "documents":[common::inline_doc(1,&page()),common::inline_doc(2,&page())],
+        "recipients":{"signers":[signer]}});
+    let rules = e.create_envelope(&token, &definition).await;
+    let id = rules.to_string();
+    let access = async || {
+        let mut tx = e.store.begin().await.unwrap();
+        let pairs = tx.read_access(e.a.id, rules).await.unwrap();
+        tx.rollback().await.unwrap();
+        let mut seen: Vec<_> = pairs.iter().map(|p| (p.document_id, p.excluded)).collect();
+        seen.sort_unstable();
+        seen
+    };
+    assert_eq!(access().await, [(1, true), (2, false)]);
+    let handle = stage(&id, &common::pdf::two_pages()).await;
+    let snap = snapshot(&id).await;
+    let edits = json!([{"op":"removeFile","id":"2","deleteIds":["visibility"]}]);
+    assert_eq!(edit(&id, &snap["revision"], edits).await.status(), 400);
+    let edits = json!([{"op":"addFile","handle":handle}]);
+    assert_eq!(edit(&id, &snap["revision"], edits).await.status(), 200);
+    assert_eq!(access().await, [(1, true), (2, false), (3, false)]);
+
+    // Fields made from a text or a form keep their document.
+    let mut form = common::inline_doc(1, &common::pdf::form_pdf());
+    form["transformPdfFields"] = json!("true");
+    let mut anchored = common::person(1, 1);
+    anchored["tabs"] = json!({"signHereTabs":[{"anchorString":"Hello"}]});
+    let text = common::inline_doc(1, &common::pdf::letter_hello());
+    for (document, person, source) in [
+        (form, common::person(1, 1), "imported"),
+        (text, anchored, "anchor"),
+    ] {
+        let definition = json!({"status":"created","emailSubject":source,
+            "documents":[document, common::inline_doc(2,&common::pdf::two_pages())],
+            "recipients":{"signers":[person]}});
+        let id = e.create_envelope(&token, &definition).await.to_string();
+        if source == "anchor" {
+            // Before the preparation the text can be in any document.
+            let snap = snapshot(&id).await;
+            assert_eq!(snap["dependencies"].as_array().unwrap().len(), 2, "{snap}");
+            let edits = json!([{"op":"removeFile","id":"2","deleteIds":[]}]);
+            assert_eq!(edit(&id, &snap["revision"], edits).await.status(), 400);
+        }
+        prepare().await;
+        let snap = snapshot(&id).await;
+        let rows = snap["dependencies"].as_array().unwrap();
+        assert!(!rows.is_empty(), "{snap}");
+        for row in rows {
+            assert_eq!(
+                (&row["parent"], &row["source"], &row["protected"]),
+                (&json!("1"), &json!(source), &json!(true))
+            );
+        }
+        let all: Vec<_> = rows.iter().map(|d| d["id"].clone()).collect();
+        let handle = stage(&id, &common::pdf::two_pages()).await;
+        for edit_ in [
+            json!({"op":"removeFile","id":"1","deleteIds":all}),
+            json!({"op":"replaceFile","id":"1","handle":handle,"deleteIds":all}),
+        ] {
+            assert_eq!(
+                edit(&id, &snap["revision"], json!([edit_])).await.status(),
+                400
+            );
+        }
+        assert_eq!(snapshot(&id).await["revision"], snap["revision"]);
+        let edits = json!([{"op":"removeFile","id":"2","deleteIds":[]}]);
+        assert_eq!(edit(&id, &snap["revision"], edits).await.status(), 200);
+    }
 }

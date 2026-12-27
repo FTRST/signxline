@@ -948,14 +948,17 @@ pub(crate) struct DocumentFlags {
 /// One write of a document's row.
 pub(crate) enum DocumentWrite {
     /// Replaces the document with the row's ID if the envelope has one, else
-    /// adds it. `meta` is the new blob's, whose object is there already.
+    /// adds it. `meta` is the new blob's, whose object is there already, or
+    /// `None` when its row is too.
     /// `flags`, when given, become the document's preparation state; `None`
     /// keeps the stored ones (a new document's are the defaults).
     Put {
         row: DocumentRow,
-        meta: Box<BlobMeta>,
+        meta: Option<Box<BlobMeta>>,
         flags: Option<DocumentFlags>,
     },
+    /// Gives a document another place in the order.
+    Order { document_id: u32, order: u32 },
     /// Points the document with the row's ID at the PDF it was converted to,
     /// and keeps the original as its source. `meta` is the PDF's blob, whose
     /// object is there already.
@@ -1451,6 +1454,13 @@ impl<T> Change<T> {
                 target.now,
             ))
         })
+    }
+
+    /// Whether a document's content changes, or one goes.
+    fn changes_documents(&self) -> bool {
+        self.documents
+            .iter()
+            .any(|w| matches!(w, DocumentWrite::Put { .. } | DocumentWrite::Delete(_)))
     }
 
     /// Whether anything of the envelope's documents, custom fields, tabs or
@@ -2002,10 +2012,7 @@ where
     let clearing = target.is_caller()
         && !change.events.is_empty()
         && envelope.status == EnvelopeStatus::Created;
-    let documents_change = change
-        .documents
-        .iter()
-        .any(|w| matches!(w, DocumentWrite::Put { .. } | DocumentWrite::Delete(_)));
+    let documents_change = change.changes_documents();
     // A document's content changes only in such a write, so that no path
     // keeps the mark of a replaced document (fail closed).
     if documents_change && !clearing {
@@ -2191,10 +2198,7 @@ where
         }
     }
     write_recipients(&mut *tx, target, &change.recipients_removed, &recipients).await?;
-    // The blobs to delete after the commit: of the documents replaced or
-    // deleted, and every meta `take_derived_blobs` took.
-    let mut discard =
-        write_documents(&mut *tx, target, &fresh.documents, &change.documents).await?;
+    let mut discard = write_content(&mut *tx, target, &fresh, &change, clearing).await?;
     for meta in images {
         if tx
             .get_blob_meta(account, meta.id)
@@ -2204,37 +2208,6 @@ where
         {
             discard.push(meta);
         }
-    }
-    let mut remakes = false;
-    if clearing {
-        // A tab added, and (Plan 1.4b Task 11) a tab that is not
-        // transformed deleted or its label or value changed, clear the
-        // marks alike.
-        // So does a document deleted: a sender's tab that went with it may
-        // have taken the place of a field of another document.
-        let deleted = change
-            .documents
-            .iter()
-            .any(|w| matches!(w, DocumentWrite::Delete(_)));
-        // And a document changed while a field's value is in a sender's
-        // tab, or an anchor has a field's label: the fields left have to
-        // give the value again, and the anchors, placed again, may leave
-        // the field its own tab.
-        let tabs_added = !change.tabs.is_empty()
-            || change.tab_edits.clears_marks
-            || deleted
-            || documents_change && depends_on_fields(&mut *tx, target).await?;
-        let routing = routing_changed(&fresh.recipients, &change.state.recipients);
-        remakes = tabs_added || routing;
-        discard.extend(clear_transforms(&mut *tx, target, tabs_added, routing).await?);
-    }
-    write_custom_fields(&mut *tx, target, &change.custom_fields).await?;
-    write_pages(&mut *tx, target, &change.pages).await?;
-    write_tabs(&mut *tx, target, &change.tabs).await?;
-    write_tab_edits(&mut *tx, target, &change.tab_edits).await?;
-    if remakes {
-        // After the caller's own edits: a value they gave stays.
-        take_back_field_values(&mut *tx, target).await?;
     }
     if let Some(preparation) = &change.preparation {
         discard
@@ -2370,6 +2343,52 @@ where
         .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
     Ok(Pass::Done(change.value))
+}
+
+/// The documents, fields and pages of `change`, and with `clearing` what a
+/// caller's change of a draft clears of its preparation. Returns the metas of
+/// the blobs to delete after the commit.
+async fn write_content<T>(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    fresh: &Fresh,
+    change: &Change<T>,
+    clearing: bool,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    let documents_change = change.changes_documents();
+    let mut discard = write_documents(tx, target, &fresh.documents, &change.documents).await?;
+    let mut remakes = false;
+    if clearing {
+        // A tab added, and (Plan 1.4b Task 11) a tab that is not
+        // transformed deleted or its label or value changed, clear the
+        // marks alike.
+        // So does a document deleted: a sender's tab that went with it may
+        // have taken the place of a field of another document.
+        let deleted = change
+            .documents
+            .iter()
+            .any(|w| matches!(w, DocumentWrite::Delete(_)));
+        // And a document changed while a field's value is in a sender's
+        // tab, or an anchor has a field's label: the fields left have to
+        // give the value again, and the anchors, placed again, may leave
+        // the field its own tab.
+        let tabs_added = !change.tabs.is_empty()
+            || change.tab_edits.clears_marks
+            || deleted
+            || documents_change && depends_on_fields(tx, target).await?;
+        let routing = routing_changed(&fresh.recipients, &change.state.recipients);
+        remakes = tabs_added || routing;
+        discard.extend(clear_transforms(tx, target, tabs_added, routing).await?);
+    }
+    write_custom_fields(tx, target, &change.custom_fields).await?;
+    write_pages(tx, target, &change.pages).await?;
+    write_tabs(tx, target, &change.tabs).await?;
+    write_tab_edits(tx, target, &change.tab_edits).await?;
+    if remakes {
+        // After the caller's own edits: a value they gave stays.
+        take_back_field_values(tx, target).await?;
+    }
+    Ok(discard)
 }
 
 pub(crate) fn millis(now: OffsetDateTime) -> i64 {
@@ -3260,7 +3279,9 @@ async fn write_documents(
         match write {
             DocumentWrite::Put { row, meta, flags } => {
                 changed = true;
-                tx.insert_blob_meta(meta).await.map_err(store_error)?;
+                if let Some(meta) = meta {
+                    tx.insert_blob_meta(meta).await.map_err(store_error)?;
+                }
                 let replacing = stored.iter().any(|d| d.document_id == row.document_id);
                 if replacing {
                     // Its working copy and cached images first, with the
@@ -3293,6 +3314,13 @@ async fn write_documents(
                 if flags.is_some() {
                     *entry = *flags;
                 }
+            }
+            DocumentWrite::Order { document_id, order } => {
+                let written = tx
+                    .order_document(account, &viewer, envelope_id, *document_id, *order)
+                    .await
+                    .map_err(store_error)?;
+                done(written, "a document was not moved")?;
             }
             DocumentWrite::Convert { row, meta } => {
                 tx.insert_blob_meta(meta).await.map_err(store_error)?;
@@ -3780,12 +3808,12 @@ pub(crate) fn audit_rows(
     Ok(rows)
 }
 
-pub(crate) async fn save_text(
+pub(crate) async fn save_draft(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     fresh: &Fresh,
     change: Change<()>,
-) -> Result<(), ApiError> {
+) -> Result<Vec<BlobMeta>, ApiError> {
     let account = target.account().id;
     let viewer = target.viewer();
     if tx
@@ -3796,16 +3824,24 @@ pub(crate) async fn save_text(
         return Err(ApiError::EnvelopeInvalidStatus);
     }
     if change.events.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let row = change.envelope(&fresh.envelope, target.now);
+    // The workflow's rows are written again only with what they rest on.
+    let mut policy = None;
+    if change.writes_items() {
+        policy = fresh.policy()?;
+        if let Some(p) = &mut policy {
+            p.generation = p.generation.checked_add(1).ok_or(ApiError::Internal)?;
+        }
+    }
     if !tx
         .update_versioned(
             account,
             &viewer,
             &row,
             fresh.envelope.version,
-            None,
+            policy.as_ref(),
             Some(target.now),
         )
         .await
@@ -3813,8 +3849,12 @@ pub(crate) async fn save_text(
     {
         return Err(ApiError::Busy);
     }
-    let prep = change.prep(&fresh.prep, true, false);
+    let prep = change.prep(&fresh.prep, true, change.changes_documents());
     save_prep(tx, target, prep.as_ref()).await?;
+    let discard = write_content(tx, target, fresh, &change, true).await?;
+    if policy.is_some_and(|p| p.visibility_enabled) {
+        crate::visibility::after_edit(tx, target, fresh, true).await?;
+    }
     append_audit(tx, target, change.events).await?;
     enqueue_if_unprepared(
         tx,
@@ -3834,7 +3874,8 @@ pub(crate) async fn save_text(
         false,
         &net_events(&fresh.state(), &change.state),
     )
-    .await
+    .await?;
+    Ok(discard)
 }
 
 #[cfg(test)]

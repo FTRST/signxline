@@ -6,7 +6,7 @@ import { changed, discard, enqueue, flush, keep, local, reapply, track, work } f
 
 const snap = (revision: string, subject = "", more: object = {}) => ({
   id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
-  rights: ["save"], locks: [], turns: [], documents: [], files: [], completion: "none", ...more,
+  rights: ["save"], locks: [], turns: [], documents: [], dependencies: [], files: [], completion: "none", ...more,
 }) as Snapshot;
 const saved = (revision: string, subject: string, message = "") => ({
   ref: { kind: "envelope", id: "a", revision }, snapshot: snap(revision, subject, { message }),
@@ -257,7 +257,7 @@ it("shows both versions and applies only what is chosen", async () => {
 
 it("coalesces replacements within a batch in last edit order", () => {
   enqueue("a", [{op:"setSubject",value:"A"},{op:"setMessage",value:"B"},{op:"setSubject",value:"C"}]);
-  expect(work("a")!.pending.map(e => e.value)).toEqual(["B","C"]);
+  expect(work("a")!.pending.map(e => "value" in e && e.value)).toEqual(["B","C"]);
 });
 
 it("only reloads after a confirmed receipt", async () => {
@@ -376,4 +376,15 @@ it("clears the loaded history and server values on a denied save", async () => {
     expect(work("a")!.fresh).toBeUndefined();
     expect(writes()).toHaveLength(1);
   } finally { app.unmount(); }
+});
+
+it("keeps edits of two files apart", async () => {
+  const documents = ["1", "2", "3"].map(id => ({ id, name: id, revision: "1", state: "ready" as const, pages: 1 }));
+  track(snap("1", "", { documents }));
+  const remove = (id: string, deleteIds: string[]) => ({ op: "removeFile" as const, id, deleteIds });
+  enqueue("a", [remove("1", ["x"]), remove("2", []), remove("1", ["x", "y"]), { op: "orderFiles", ids: ["3"] }]);
+  expect(work("a")!.pending).toEqual([remove("2", []), remove("1", ["x", "y"]), { op: "orderFiles", ids: ["3"] }]);
+  // One that another person removed already needs no save, the other still does.
+  enqueue("a", [remove("9", [])]);
+  expect(work("a")!.pending).toHaveLength(3);
 });

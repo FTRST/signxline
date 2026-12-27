@@ -24,6 +24,9 @@ const chosen = ref<string[]>([]);
 const selected = computed(() => props.work.pending.filter(e => chosen.value.includes(key(e))));
 const open = computed(() => props.work.halted !== "gone" && !!props.work.fresh?.rights.includes("save"));
 
+function name(id: string) {
+  return visible(props.work.fresh?.documents.find(d => d.id === id)?.name ?? id);
+}
 async function apply() {
   const fresh = props.work.fresh;
   if (!fresh) return;
@@ -51,13 +54,14 @@ onMounted(() => heading.value?.focus());
     <form @submit.prevent="apply">
       <section v-for="edit in work.pending" :key="key(edit)">
         <h4>{{ labels[edit.op] }}</h4>
-        <div class="versions">
+        <p v-if="!('value' in edit)">{{ 'id' in edit ? name(edit.id) : "" }}</p>
+        <div v-else class="versions">
           <div v-if="work.fresh"><strong>{{ words.current }}</strong>
             <p><bdi>{{ visible(stored(work.fresh, edit.op)) || words.empty }}</bdi></p></div>
           <div><strong>{{ words.yours }}</strong>
             <p><bdi>{{ visible(edit.value) || words.empty }}</bdi></p></div>
         </div>
-        <label v-if="open && edit.op === 'setMessage'">{{ labels.setMessage }}
+        <label v-if="open && 'value' in edit && edit.op === 'setMessage'">{{ labels.setMessage }}
           <textarea v-model="edit.value" :aria-invalid="!valid(edit)" />
           <span v-if="!valid(edit)" role="alert">{{ words.long }}</span>
         </label>

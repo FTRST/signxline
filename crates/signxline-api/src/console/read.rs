@@ -36,6 +36,7 @@ pub(super) struct Snapshot {
     completion: &'static str,
     files: Vec<FileInfo>,
     documents: Vec<preparation::DocumentInfo>,
+    dependencies: Vec<dependencies::Dependency>,
 }
 #[derive(Serialize)]
 struct Turn {
@@ -95,6 +96,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         .ok_or(ApiError::Busy)?;
     let job = preparation::job(ctx.tx, &gathered.fresh.envelope).await?;
     let documents = preparation::preparation(ctx.state, &gathered, job.as_deref());
+    let dependencies = dependencies::dependencies(&gathered)?;
     let mut fresh = gathered.fresh;
     let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
     let completion = crate::complete::progress(ctx.tx, &fresh).await?;
@@ -202,6 +204,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         completion,
         files,
         documents,
+        dependencies,
     })
 }
 

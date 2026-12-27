@@ -2863,6 +2863,32 @@ impl Tx for PgTx {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn order_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        order: u32,
+    ) -> Result<bool, StoreError> {
+        let done = visible_query(
+            format!(
+                "UPDATE document SET doc_order = $6
+                 WHERE envelope_id = $2 AND document_id = $5
+                   AND EXISTS (SELECT 1 FROM envelope e
+                               WHERE e.id = document.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+        )
+        .bind(u32_to_i32(document_id)?)
+        .bind(u32_to_i32(order)?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn replace_document(
         &mut self,
         account: AccountId,

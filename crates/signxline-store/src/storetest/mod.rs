@@ -3333,6 +3333,17 @@ async fn document_insert_replace_delete(store: Arc<dyn Store>) {
         [d2.clone(), d1.clone()]
     );
 
+    assert!(tx.order_document(a, &v, e.id, 1, 1).await.unwrap());
+    assert!(tx.order_document(a, &v, e.id, 2, 2).await.unwrap());
+    assert!(!tx.order_document(a, &v, e.id, 9, 1).await.unwrap());
+    let ids = |rows: Vec<DocumentRow>| rows.iter().map(|d| d.document_id).collect::<Vec<_>>();
+    assert_eq!(ids(tx.documents(a, &v, e.id).await.unwrap()), [1, 2]);
+    for d in [&d1, &d2] {
+        tx.order_document(a, &v, e.id, d.document_id, d.order)
+            .await
+            .unwrap();
+    }
+
     let mut new1 = document(e.id, 1, 3, &b3);
     new1.name = "Replaced".to_owned();
     new1.file_extension = "docx".to_owned();

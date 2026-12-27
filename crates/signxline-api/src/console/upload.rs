@@ -230,6 +230,22 @@ pub(super) async fn stage(
     ))
 }
 
+/// Takes the staged file of `handle` for the envelope `id`, or for a new one.
+/// It can be taken once.
+pub(super) async fn consume(
+    ctx: &mut Context<'_>,
+    key: &ReceiptKey,
+    handle: &str,
+    id: Option<EnvelopeId>,
+) -> Result<ConsoleUpload, ApiError> {
+    ctx.tx
+        .console_upload(key, hash(handle), ctx.now, true)
+        .await
+        .map_err(store_error)?
+        .filter(|f| f.envelope == id)
+        .ok_or(ApiError::ResourceNotFound)
+}
+
 pub(super) async fn create_draft(
     ctx: &mut Context<'_>,
     bytes: &[u8],
@@ -254,19 +270,14 @@ pub(super) async fn create_draft(
         let id = row.id.parse().map_err(|_| ApiError::Internal)?;
         return Ok(edit::Saved {
             replayed: true,
+            removed: vec![],
             r#ref: row.into(),
             snapshot: read::snapshot(ctx, read::Id { id }).await?,
         });
     }
     let input: CreateDraft =
         serde_json::from_slice(bytes).map_err(|_| ApiError::InvalidRequestParameter)?;
-    let file = ctx
-        .tx
-        .console_upload(&key, hash(&input.handle), ctx.now, true)
-        .await
-        .map_err(store_error)?
-        .filter(|f| f.envelope.is_none())
-        .ok_or(ApiError::ResourceNotFound)?;
+    let file = consume(ctx, &key, &input.handle, None).await?;
     let user = ctx
         .tx
         .get_user(key.actor)
@@ -297,6 +308,7 @@ pub(super) async fn create_draft(
         .map_err(store_error)?;
     Ok(edit::Saved {
         replayed: false,
+        removed: vec![],
         r#ref: row.into(),
         snapshot,
     })

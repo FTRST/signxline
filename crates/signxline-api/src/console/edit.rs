@@ -1,5 +1,6 @@
 use super::*;
-use crate::write::{Fresh, Target};
+use crate::{documents::FileEdit, envelopes::Gathered, write::Target};
+use dependencies::Destroyed;
 use serde::Deserialize;
 use signxline_store::ConsoleReceipt;
 
@@ -11,14 +12,42 @@ struct Batch {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Edit {
-    SetSubject { value: String },
-    SetMessage { value: String },
+    SetSubject {
+        value: String,
+    },
+    SetMessage {
+        value: String,
+    },
+    AddFile {
+        handle: String,
+    },
+    OrderFiles {
+        ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ReplaceFile {
+        id: String,
+        handle: String,
+        delete_ids: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoveFile {
+        id: String,
+        delete_ids: Vec<String>,
+    },
+}
+
+fn document(id: &str) -> Result<u32, ApiError> {
+    signxline_core::envelope::caller_id(id).map_err(|_| ApiError::InvalidRequestParameter)
 }
 
 #[derive(Serialize)]
 pub(super) struct Saved {
     #[serde(skip)]
     pub replayed: bool,
+    /// Blobs no document needs any more, to delete after the commit.
+    #[serde(skip)]
+    pub removed: Vec<signxline_store::BlobMeta>,
     pub(super) r#ref: receipt::Receipt,
     pub(super) snapshot: read::Snapshot,
 }
@@ -44,6 +73,7 @@ pub(super) async fn apply_batch(
     if let Some(row) = existing {
         return Ok(Saved {
             replayed: true,
+            removed: vec![],
             r#ref: row.into(),
             snapshot: read::snapshot(ctx, input).await?,
         });
@@ -59,6 +89,7 @@ pub(super) async fn apply_batch(
         return Err(invalid());
     }
     let (mut subject, mut message) = (None, None);
+    let (mut files, mut destroyed) = (vec![], vec![]);
     for edit in batch.edits {
         match edit {
             Edit::SetSubject { value } => {
@@ -69,13 +100,55 @@ pub(super) async fn apply_batch(
                 crate::envelopes::check_blurb(Some(&value))?;
                 message = Some(value)
             }
+            Edit::AddFile { handle } => {
+                let file = upload::consume(ctx, &key, &handle, Some(id)).await?;
+                files.push(FileEdit::Add(file));
+            }
+            Edit::OrderFiles { ids } => {
+                let ids = ids
+                    .iter()
+                    .map(|id| document(id))
+                    .collect::<Result<_, _>>()?;
+                files.push(FileEdit::Order(ids));
+            }
+            Edit::ReplaceFile {
+                id: old,
+                handle,
+                delete_ids,
+            } => {
+                let old = document(&old)?;
+                let file = upload::consume(ctx, &key, &handle, Some(id)).await?;
+                files.push(FileEdit::Replace(old, file));
+                destroyed.push(Destroyed {
+                    document: old,
+                    delete: delete_ids,
+                    replaced: true,
+                });
+            }
+            Edit::RemoveFile {
+                id: old,
+                delete_ids,
+            } => {
+                let old = document(&old)?;
+                files.push(FileEdit::Remove(old));
+                destroyed.push(Destroyed {
+                    document: old,
+                    delete: delete_ids,
+                    replaced: false,
+                });
+            }
         }
     }
     let target = Target::new(ctx.state, &writer, id, None);
-    let fresh = Fresh::read(ctx.tx, &target).await?;
-    let change = crate::envelopes::draft_text(&fresh, subject, message, target.now)?;
-    crate::workflow::check_edit(&fresh, &change)?;
-    crate::write::save_text(ctx.tx, &target, &fresh, change).await?;
+    let gathered = Gathered::read_in(ctx.tx, &target)
+        .await?
+        .ok_or(ApiError::Busy)?;
+    let fresh = &gathered.fresh;
+    let mut change = crate::envelopes::draft_text(fresh, subject, message, target.now)?;
+    crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
+    dependencies::validate_dependencies(&gathered, &destroyed, &mut change)?;
+    crate::workflow::check_edit(fresh, &change)?;
+    let removed = crate::write::save_draft(ctx.tx, &target, fresh, change).await?;
     let snapshot = read::snapshot(ctx, input).await?;
     ctx.access.owner = Some(fresh.envelope.sender_user_id);
     ctx.access.version = Some(snapshot.version);
@@ -92,6 +165,7 @@ pub(super) async fn apply_batch(
         .map_err(store_error)?;
     Ok(Saved {
         replayed: false,
+        removed,
         r#ref: row.into(),
         snapshot,
     })

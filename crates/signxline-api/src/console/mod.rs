@@ -1,5 +1,6 @@
 //! Same-origin operations with browser credentials.
 mod assets;
+mod dependencies;
 mod edit;
 mod policy;
 mod preparation;
@@ -160,6 +161,7 @@ async fn dispatch(
         let mut store_file = None;
         let mut record = op.records_success();
         let mut pending = None;
+        let mut removed = Vec::new();
         let mut reserve = None;
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
@@ -243,8 +245,9 @@ async fn dispatch(
                     Json(answer).into_response()
                 }
                 Operation::Save(key) => {
-                    let saved = edit::apply_batch(&mut ctx, key, &bytes).await?;
+                    let mut saved = edit::apply_batch(&mut ctx, key, &bytes).await?;
                     record = !saved.replayed;
+                    removed = std::mem::take(&mut saved.removed);
                     Json(saved).into_response()
                 }
                 Operation::Prepare(key) => {
@@ -373,6 +376,7 @@ async fn dispatch(
                     }
                     return Err(store_error(error));
                 }
+                crate::intake::discard(&state.blobs, &removed).await;
             }
             _ => {
                 let rollback = tx.rollback().await;
