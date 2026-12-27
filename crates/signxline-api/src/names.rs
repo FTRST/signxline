@@ -133,6 +133,27 @@ impl RequestBody for NotificationDefaults {
     const CONTRACT: ContractType = ContractType::NotificationDefaults;
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct AccountSettings {}
+impl RequestBody for AccountSettings {
+    const CONTRACT: ContractType = ContractType::AccountSettingsInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct TabSettings {}
+impl RequestBody for TabSettings {
+    const CONTRACT: ContractType = ContractType::TabAccountSettings;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct PasswordRules {}
+impl RequestBody for PasswordRules {
+    const CONTRACT: ContractType = ContractType::AccountPasswordRules;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct AccountCustomField {}
+impl RequestBody for AccountCustomField {
+    const CONTRACT: ContractType = ContractType::CustomField;
+}
+
 /// An object has the same name twice, with different values, or the body has too
 /// many levels or values.
 #[derive(Debug, PartialEq, Eq)]
@@ -815,6 +836,20 @@ mod tests {
             of::<TabsBody>("Recipients_PostRecipientTabs", &mut unknown),
             of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
             of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
+            of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::TabSettings>("TabSettings_PutSettings", &mut unknown),
+            of::<super::PasswordRules>(
+                "AccountPasswordRules_PutAccountPasswordRules",
+                &mut unknown,
+            ),
+            of::<super::AccountCustomField>(
+                "AccountCustomFields_PostAccountCustomFields",
+                &mut unknown,
+            ),
+            of::<super::AccountCustomField>(
+                "AccountCustomFields_PutAccountCustomFields",
+                &mut unknown,
+            ),
         ];
         ours.sort();
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../api/esignature.yaml");

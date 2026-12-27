@@ -10,7 +10,7 @@ every value that the API shows is true.
 **Architecture:** `signxline-api/src/account_settings.rs` holds one table of
 properties. GET, PUT, the checks and the record all come from it. The store keeps
 what an admin has set in `account.settings` and writes each change to
-`account_change`. Later tasks read a setting with the constant that names it.
+`account_change`. Later tasks add a function with a name for each thing they read.
 
 **Spec:** [`2026-12-27-signxline-plan-3.5-account-settings-design.md`](../specs/2026-12-27-signxline-plan-3.5-account-settings-design.md)
 ("the spec"). Where the two differ, the spec wins and the plan is corrected.
@@ -57,14 +57,13 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 
 **Interfaces:**
 
-- `Property { path: &'static str, kind: Kind, class: Class, value: Default }`: `path` is
+- `Property { path: &'static str, kind: Kind, class: Class, value: Origin }`: `path` is
   the full path below `/settings`, such as `tabAccountSettings.textTabsEnabled`.
 - `enum Kind { Flag, Number { min: u32, max: u32 }, Word(&'static [&'static str]), Text }`
 - `enum Class { Enforced, Fixed }`. A property of the contract without a row is not
   offered.
 - `Current::read(tx: &mut dyn Tx, state: &ApiState, account: AccountId) -> Result<Current, ApiError>`
-- `Current::flag(&self, &Property) -> bool`, `Current::number(&self, &Property) -> u32`,
-  `Current::text(&self, &Property) -> &str`
+- `Current::answer(&self, admin: bool) -> Map<String, Value>`
 - `get_settings`, `get_tab_settings`: axum handlers.
 - `GET` and `PUT /settings/password_rules` and the four custom field operations answer
   `NOT_IMPLEMENTED_IN_THIS_RELEASE` (`routes.rs::unsupported`) until tasks 8 and 9: six
@@ -73,12 +72,13 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 **Tests** (`tests/account_settings.rs`):
 
 - [ ] `defaults_are_todays`: GET of a fresh account has exactly the properties and
-  values of spec §3.2, §3.3 and §6; `api.default_expiry_days` and `session_idle` show.
-- [ ] `only_admins_write`: a member reads; every `…Metadata` says `read_only`; the
-  member of another account gets `USER_AUTHENTICATION_FAILED`.
-- [ ] `metadata_follows_the_contract`: each shown property that has a `…Metadata` in the
-  contract gets it, with `rights`, and `options` for a list of words.
-- [ ] `tabs_are_the_same_in_both_places`: `/settings/tabs` equals `tabAccountSettings`.
+  values of spec §3.2, §3.3 and §6.
+  Each has its `…Metadata` where the contract has one, with `options` for a list of
+  words. `/settings/tabs` equals `tabAccountSettings`.
+- [ ] `members_read`: every `…Metadata` says `read_only`; the member of another account
+  gets `USER_AUTHENTICATION_FAILED`.
+- [ ] `facts_of_the_server_show`: `api.default_expiry_days`, `session_idle` and an operator's
+  date format.
 - [ ] `later_operations_are_refused`: the six named above.
 - [ ] Unit test `every_row_is_in_the_contract`: each path exists in `contract_names.rs`,
   no path twice.
@@ -169,6 +169,8 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 
 **Interfaces:**
 
+- `Current::flag(&self, path: &str) -> bool`, `Current::number(&self, path: &str) -> u32`:
+  private to the module; the functions with a name, such as the next one, are what others call.
 - `Defaults { reminder: Option<(u16, u16)>, lifetime: u16, warning: u16 }`,
   `Current::notification(&self) -> Defaults`
 - `resolve_notification(input: NotificationInput) -> Result<EffectiveNotification, ApiError>`: keeps

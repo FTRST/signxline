@@ -1924,6 +1924,37 @@ fn case(op: Operation) -> Case {
         Operation::ConnectHmacDeleteConnectSecret => {
             Case::new(Method::DELETE, "/connect/secret/{keyId}", AdminOnly)
         }
+        Operation::SettingsGetSettings => Case::new(Method::GET, "/settings", AccountRead),
+        Operation::SettingsPutSettings => {
+            Case::new(Method::PUT, "/settings", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::TabSettingsGetTabSettings => {
+            Case::new(Method::GET, "/settings/tabs", AccountRead)
+        }
+        Operation::TabSettingsPutSettings => {
+            Case::new(Method::PUT, "/settings/tabs", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::AccountPasswordRulesGetAccountPasswordRules => {
+            Case::new(Method::GET, "/settings/password_rules", Kind::Refused)
+        }
+        Operation::AccountPasswordRulesPutAccountPasswordRules => {
+            Case::new(Method::PUT, "/settings/password_rules", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::AccountCustomFieldsGetAccountCustomFields => {
+            Case::new(Method::GET, "/custom_fields", Kind::Refused)
+        }
+        Operation::AccountCustomFieldsPostAccountCustomFields => {
+            Case::new(Method::POST, "/custom_fields", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::AccountCustomFieldsPutAccountCustomFields => {
+            Case::new(Method::PUT, "/custom_fields/{customFieldId}", Kind::Refused)
+                .body(|_| json!({}))
+        }
+        Operation::AccountCustomFieldsDeleteAccountCustomFields => Case::new(
+            Method::DELETE,
+            "/custom_fields/{customFieldId}",
+            Kind::Refused,
+        ),
     }
 }
 
@@ -1942,6 +1973,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{bulkSendListId}", envelope)
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
+        .replace("{customFieldId}", "1")
         .replace("{folderId}", c.folder);
     format!("{path}{}", c.query)
 }
@@ -2042,8 +2074,8 @@ async fn signer_tabs(e: &Env, envelope: &str) -> Value {
 /// What a refusal must leave as it was, each with its name: the two
 /// envelopes, their audit events and their signer 1's tabs as their
 /// senders read them, the
-/// envelopes each account lists, each account's disclosure, and its Connect
-/// configurations and keys as the store has them.
+/// envelopes each account lists, each account's disclosure and settings, and its
+/// Connect configurations and keys as the store has them.
 async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static str, String)> {
     let connect_a = connect_state(e, e.a).await;
     let connect_b = connect_state(e, e.b).await;
@@ -2090,6 +2122,8 @@ async fn snapshot(e: &Env, t: &ApiTokens, ea: &str, eb: &str) -> Vec<(&'static s
             "B's lists",
             read_ok(e, e.b, "/bulk_send_lists", &t.b1).await,
         ),
+        ("A's settings", read_ok(e, e.a, "/settings", &t.a1).await),
+        ("B's settings", read_ok(e, e.b, "/settings", &t.b1).await),
         ("A's Connect state", connect_a),
         ("B's Connect state", connect_b),
     ]

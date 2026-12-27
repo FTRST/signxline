@@ -540,7 +540,8 @@ fn map_copy(source: &Gathered, copy: &ListCopy) -> Result<Vec<u32>, ApiError> {
     Ok(ids)
 }
 
-const LIMIT: i64 = 2000;
+/// The most copies of an account that wait to be sent.
+pub(crate) const LIMIT: i64 = 2000;
 pub const KIND: &str = "bulk.copy";
 
 pub(crate) async fn enqueue(
