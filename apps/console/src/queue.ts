@@ -1,6 +1,6 @@
 import { markRaw, reactive, ref } from "vue";
 import { LostSession, Refused, connected, createDraft, receipt, save, snapshot, upload,
-  type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PropertiesEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
+  type ActionRequest, type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PropertiesEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
 import { changed as withProperties, current, same as sameProperties } from "./properties";
 
@@ -23,6 +23,8 @@ export interface Work {
   form?: PersonForm;
   // Settings of fields being typed, by the field's ID, not applied yet.
   settings?: Record<string, PropertiesEdit>;
+  // An action whose outcome isn't known yet. Nothing repeats it by itself.
+  action?: Attempt<ActionRequest>;
   // The server refused the last edits of fields for good. They are dropped.
   refused?: boolean;
   state: "saved" | "unsaved" | "saving" | "failed" | "conflict";
@@ -33,7 +35,7 @@ export interface Work {
 
 const works = reactive(new Map<string, Work>());
 const runs = new WeakMap<Work, Promise<Saved | undefined>>();
-const retention = 24 * 60 * 60 * 1000;
+export const retention = 24 * 60 * 60 * 1000;
 const longest = 10_000;
 // The file of a draft that doesn't exist yet, or may.
 export interface Creation extends RequestKey { file: File; attempt?: Attempt<CreateRequest> }
@@ -68,14 +70,14 @@ export function track(fresh: Snapshot) {
 }
 
 function start(fresh: Snapshot, old?: Work): Work {
-  return { upload: old?.upload, form: old?.form, settings: old?.settings, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
+  return { action: old?.action, upload: old?.upload, form: old?.form, settings: old?.settings, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
 }
 
 export function work(id: string) { return works.get(id); }
 export function abandon(id: string) { works.delete(id); }
 export function opened(): string | undefined { return works.keys().next().value; }
 export function changed(work: Work) {
-  return !!work.upload || !!work.form || Object.keys(work.settings ?? {}).length > 0 || edited(work);
+  return !!work.action || !!work.upload || !!work.form || Object.keys(work.settings ?? {}).length > 0 || edited(work);
 }
 /** Whether files and people can change. One such change at a time, made on what is shown. */
 export function ready(work: Work) {

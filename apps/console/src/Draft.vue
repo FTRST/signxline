@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
-import { LostSession, type Problem, type TextOp } from "./api";
+import { LostSession, type Problem, type Snapshot, type TextOp } from "./api";
 import Conflict from "./Conflict.vue";
 import Documents from "./Documents.vue";
 import Notices from "./Notices.vue";
@@ -11,7 +11,7 @@ import { discard, enqueue, flush, local, valid, type Work } from "./queue";
 import { labels } from "./strings";
 
 const props = defineProps<{ work: Work }>();
-const emit = defineEmits<{ lost: []; discarded: []; resolved: []; stale: [] }>();
+const emit = defineEmits<{ lost: []; discarded: []; resolved: []; stale: []; sent: [snapshot: Snapshot] }>();
 const words = {
   title: "Email", save: "Save", retry: "Try again", discard: "Discard my changes", review: "Review before sending",
   long: "The message can have at most 10,000 characters.",
@@ -21,7 +21,8 @@ const words = {
 };
 const tooLong = computed(() => !valid({ op: "setMessage", value: local(props.work, "setMessage") }));
 
-const reviewing = ref(false);
+// An action with an unknown outcome is settled first.
+const reviewing = ref(!!props.work.action);
 const opener = ref<HTMLElement>();
 const pages = ref<InstanceType<typeof Pages>>();
 async function close() {
@@ -51,7 +52,7 @@ function store() {
 <template>
   <Conflict v-if="work.halted" :work="work" @lost="emit('lost')" @discarded="emit('discarded')" @retry="store" />
   <template v-else>
-  <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @stale="emit('stale')" />
+  <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @stale="emit('stale')" @sent="emit('sent', $event)" />
   <div v-show="!reviewing">
   <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
   <People v-if="work.base" :work="work" @lost="emit('lost')" />

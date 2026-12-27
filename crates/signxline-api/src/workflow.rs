@@ -192,7 +192,7 @@ pub(crate) fn schedule(p: &WorkflowRow) -> Option<&Value> {
 }
 
 /// Checked again whenever its clock starts: a planned date may have passed.
-fn deadline(rule: &Value, now: OffsetDateTime) -> Result<i64, ApiError> {
+pub(crate) fn deadline(rule: &Value, now: OffsetDateTime) -> Result<i64, ApiError> {
     end(rule, now, true)
 }
 

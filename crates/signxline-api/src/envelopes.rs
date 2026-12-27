@@ -2081,14 +2081,14 @@ async fn send_draft(
     Err(ApiError::EnvelopeInvalidStatus)
 }
 
-/// Sends a draft that still has this version, if `last` agrees.
+/// Sends a draft that still has this version, once. A guard of its writer has
+/// the last word.
 pub(crate) async fn send_checked(
     target: &Target<'_>,
     version: u64,
-    last: Arc<dyn crate::write::Last>,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let update = sending(target)?;
-    send_once(target, &update, Instant::now(), Some((version, last))).await
+    send_once(target, &update, Instant::now(), Some(version)).await
 }
 
 async fn prepare_send(
@@ -2198,7 +2198,7 @@ async fn send_once(
     target: &Target<'_>,
     update: &Update,
     start: Instant,
-    last: Option<(u64, Arc<dyn crate::write::Last>)>,
+    expected: Option<u64>,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let state = target.state;
     let account = target.account();
@@ -2209,7 +2209,7 @@ async fn send_once(
     }
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
-    if last.as_ref().is_some_and(|(v, _)| *v != version) {
+    if expected.is_some_and(|v| v != version) {
         return Err(WriteError::Lost);
     }
     let slot = crate::workflow::open_slot(&fresh.steps)?;
@@ -2275,7 +2275,6 @@ async fn send_once(
             }
         }
         change.deadline = Some(deadline);
-        change.last = last.as_ref().map(|(_, last)| last.clone());
         change.add_preparation(preparation.clone(), fresh.envelope.status);
         Ok(change)
     })

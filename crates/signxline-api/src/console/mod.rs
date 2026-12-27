@@ -1,4 +1,5 @@
 //! Same-origin operations with browser credentials.
+mod actions;
 mod assets;
 mod dependencies;
 mod edit;
@@ -81,6 +82,14 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             post(
                 |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
                     dispatch(s, h, u, Operation::Review(key), bytes, None)
+                },
+            ),
+        )
+        .route(
+            "/console/api/envelopes/{id}/actions/{action}",
+            post(
+                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Act(key), bytes, None)
                 },
             ),
         )
@@ -185,6 +194,7 @@ async fn dispatch(
     let mut hashes = None;
     let mut image: Option<Response> = None;
     let mut reviewed: Option<review::Review> = None;
+    let mut tried: Option<ApiError> = None;
     loop {
         let mut store_file = None;
         let mut record = op.records_success();
@@ -193,6 +203,7 @@ async fn dispatch(
         let mut codes = None;
         let mut render = None;
         let mut trial = None;
+        let mut confirmed = None;
         let mut reserve = None;
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
@@ -297,12 +308,27 @@ async fn dispatch(
                     if let Some(made) = reviewed.take() {
                         Json(made).into_response()
                     } else {
-                        match review::begin(&mut ctx, key, checked, &bytes).await? {
+                        let proposal = serde_json::from_slice(&bytes)
+                            .map_err(|_| ApiError::InvalidRequestParameter)?;
+                        match review::begin(&mut ctx, key.id, checked, &proposal).await? {
                             review::Begun::Refused(made) => Json(made).into_response(),
                             review::Begun::Trial(begun) => {
                                 trial = Some(begun);
                                 return Ok(None);
                             }
+                        }
+                    }
+                }
+                Operation::Act(key) => {
+                    match actions::confirm(&mut ctx, key, &bytes, tried.take()).await? {
+                        actions::Confirmed::Saved(saved) => {
+                            // The action itself is on record.
+                            record = false;
+                            Json(saved).into_response()
+                        }
+                        actions::Confirmed::Trial(guarded) => {
+                            confirmed = Some(guarded);
+                            return Ok(None);
                         }
                     }
                 }
@@ -408,6 +434,16 @@ async fn dispatch(
                 if let Some(trial) = trial {
                     tx.rollback().await.map_err(store_error)?;
                     reviewed = Some(trial.run(&state).await?);
+                    continue;
+                }
+                if let Some(guarded) = confirmed {
+                    tx.rollback().await.map_err(store_error)?;
+                    // Even after an unclear commit the receipt knows.
+                    tried = Some(match guarded.run(&state).await {
+                        Ok(()) => ApiError::Internal,
+                        Err(crate::write::WriteError::Lost) => ApiError::RevisionChanged,
+                        Err(error) => error.into(),
+                    });
                     continue;
                 }
                 if let Some(codes) = codes {

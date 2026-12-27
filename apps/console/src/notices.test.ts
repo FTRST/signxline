@@ -7,7 +7,7 @@ import { dirty, keep, track, work } from "./queue";
 import Workflow from "./Workflow.vue";
 
 const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 120, warn: 0 };
-const rules = { phase: "draft", visits: [], pauses: [], branches: [], due: [] };
+const rules = { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] };
 const snap = (revision: string, more: object = {}) => ({ id: "a", version: revision, revision, subject: "", message: "", owner: "Pat",
   status: "created", rights: ["save"], locks: [], turns: [], files: [], completion: "none", documents: [], dependencies: [], missing: [], fields: [], fieldTypes: [],
   people: [], held: [], notice: none, defaults: none, workflow: rules, ...more }) as unknown as Snapshot;
@@ -90,7 +90,7 @@ it("notices give instants with the offset that holds on that day", () => {
 it("notices leave the rules readable and say why nothing can change", () => {
   const people = [{ id: "1", name: "Ada" }, { id: "2", name: "Bo" }];
   const snapshot = snap("1", { people, documents: [{ id: "1", name: "lease.pdf" }], locks: [{ kind: "envelope", id: "a", reason: "bulk" }],
-    workflow: { phase: "draft", bulk: "source", visits: [{ host: "Hedda", signer: "Gus" }], access: [{ personId: "2", documentId: "1" }],
+    workflow: { phase: "draft", waits: [], bulk: "source", visits: [{ host: "Hedda", signer: "Gus" }], access: [{ personId: "2", documentId: "1" }],
       schedule: { delay: "01:00:00" }, due: [{ kind: "expire", at: "2026-03-29T01:30:00Z" }],
       pauses: [{ decided: false }, { order: 2, decided: false, clock: { delay: "1.02:00:00" } }, { order: 3, decided: true }],
       branches: [{ slot: "2", signer: "Kim", when: [{ person: "1", field: "Approval", operator: "equals", value: "true" }] }] } });

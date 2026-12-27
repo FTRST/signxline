@@ -264,6 +264,8 @@ export interface Clock { delay?: string; at?: string }
 /** The rules of an envelope, for display only. */
 export interface WorkflowInfo {
   phase: string;
+  /** What a sent envelope waits for before anybody is invited. */
+  waits: ("schedule" | "pause")[];
   visits: { host: string; signer: string }[];
   access?: { personId: string; documentId: string }[];
   pauses: { order?: number; clock?: Clock; decided: boolean }[];
@@ -350,6 +352,15 @@ export interface Review {
 /** Changes nothing on the server. */
 export function review({ id, revision, proposal }: ReviewRequest): Promise<Review> {
   return postDraft("envelopes" + envelope({ id }) + "/review", crypto.randomUUID(), JSON.stringify(proposal), revision);
+}
+
+/** All warnings of the review have to be acknowledged. */
+export interface Confirmation { proposal: Proposal; token: string; acknowledged: string[] }
+export interface ActionRequest extends Id, RequestKey { revision: string; action: Proposal["action"]; confirmation: Confirmation }
+
+/** With the same request ID it is done once at most. */
+export function confirm({ id, revision, requestId, action, confirmation }: ActionRequest): Promise<Saved> {
+  return postDraft("envelopes" + envelope({ id }) + "/actions/" + action, requestId, JSON.stringify(confirmation), revision);
 }
 
 /** A field that goes with its document or its holder, the parent. */

@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -3101,7 +3101,8 @@ async fn workflow_kept() {
     for (definition, shown) in cases {
         let id = e.create_envelope(&token, &definition).await;
         let snap = console_snapshot(&app, &c, &s, id).await;
-        let mut expected = json!({"phase":"draft","visits":[],"pauses":[],"branches":[],"due":[]});
+        let mut expected =
+            json!({"phase":"draft","waits":[],"visits":[],"pauses":[],"branches":[],"due":[]});
         for (key, value) in shown.as_object().unwrap() {
             expected[key] = value.clone();
         }
@@ -4073,4 +4074,224 @@ async fn review_mail() {
     let mail = found["mail"].as_array().unwrap();
     assert!(mail.iter().all(|m| m["when"] != "now"), "{found}");
     assert_eq!(mail.iter().filter(|m| m["when"] == "later").count(), 2);
+}
+
+async fn one_send() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let admin = e.token_a(&e.admin_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let config = json!({"configurationType":"custom","name":"Orders",
+        "urlToPublishTo":"https://hooks.example.test/in","allUsers":"true",
+        "eventData":{"version":"restv2.1"},"allowEnvelopePublish":true,"events":["envelope-sent"]});
+    let (status, _, _) = e
+        .call(
+            "Connect_PostConnectConfiguration",
+            axum::http::Method::POST,
+            &common::account_path(e.a.id, "/connect"),
+            Some(&admin),
+            Some(&config),
+        )
+        .await;
+    assert!(status.is_success());
+    let field = |x: u32| json!({"documentId":"1","pageNumber":"1","xPosition":x.to_string(),"yPosition":"300"});
+    let mut jo = common::person(1, 1);
+    jo["tabs"] = json!({"signHereTabs":[field(100), field(120)]});
+    let definition = json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[jo, common::person(2, 2)]}});
+    let draft = async |definition: &Value| {
+        let id = e.create_envelope(&token, definition).await;
+        assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+        id
+    };
+    let post = async |id: signxline_core::EnvelopeId, what: &str, revision: &str, input: &Value| {
+        let path = format!("envelopes/{id}/{what}");
+        write(&app, &c, &s, "POST", &path, Some(revision), input).await
+    };
+    let read =
+        async |answer: Response| -> Value { serde_json::from_str(&body(answer).await).unwrap() };
+    let code = async |answer: Response| {
+        let status = answer.status().as_u16();
+        let bytes = to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (status, body["errorCode"].as_str().unwrap_or("").to_owned())
+    };
+    let proposal = json!({"action":"send"});
+    // What confirms the envelope as it is now, with its revision.
+    let ask = async |id: signxline_core::EnvelopeId| {
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let revision = snap["revision"].as_str().unwrap().to_owned();
+        let review = read(post(id, "review", &revision, &proposal).await).await;
+        assert_eq!(review["errors"], json!([]));
+        let given =
+            json!({"proposal":proposal,"token":review["token"],"acknowledged":review["warnings"]});
+        (revision, given)
+    };
+    // Sends, invitations and events.
+    let effects = async || {
+        query_counts(
+            &e,
+            "SELECT (SELECT count(*) FROM audit_event WHERE action='send'),
+            (SELECT count(*) FROM email_outbox WHERE kind='invitation'),
+            (SELECT count(*) FROM connect_delivery)",
+        )
+        .await
+    };
+    let id = draft(&definition).await;
+    let (revision, given) = ask(id).await;
+    assert_eq!(given["acknowledged"].as_array().unwrap().len(), 2);
+
+    // Every warning has to be seen, and only what was reviewed goes out.
+    let mut hasty = given.clone();
+    hasty["acknowledged"] = json!([given["acknowledged"][0]]);
+    let mut forged = given.clone();
+    forged["token"] = json!("AAAA");
+    let refused = |status: u16, code: &str| (status, code.to_owned());
+    for (input, expected) in [
+        (hasty, refused(400, "INVALID_REQUEST_PARAMETER")),
+        (forged, refused(409, "REVIEW_CHANGED")),
+    ] {
+        let answer = post(id, "actions/send", &revision, &input).await;
+        assert_eq!(code(answer).await, expected);
+    }
+    let answer = post(id, "actions/burn", &revision, &given).await;
+    assert_eq!(answer.status(), 400);
+
+    // The sender's own mail would now go to another address.
+    let mut sender = e.sender_a.clone();
+    sender.email = "moved@example.test".into();
+    let rename = async |user: &signxline_store::User| {
+        let mut tx = e.store.begin().await.unwrap();
+        tx.upsert_user(user).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    let old = {
+        let mut tx = e.store.begin().await.unwrap();
+        let user = tx.get_user(e.sender_a.id).await.unwrap().unwrap();
+        tx.rollback().await.unwrap();
+        user
+    };
+    sender.password_hash.clone_from(&old.password_hash);
+    rename(&sender).await;
+    let answer = post(id, "actions/send", &revision, &given).await;
+    assert_eq!(code(answer).await, refused(409, "REVIEW_CHANGED"));
+    rename(&old).await;
+
+    // A field that moved since asks for a new review, whichever revision.
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    let mut at = snap["fields"][0].clone();
+    let mut edit = json!({"op":"place"});
+    for key in ["id", "type", "ownerId", "documentId", "page", "box"] {
+        edit[key] = at[key].take();
+    }
+    edit["box"]["y"] = json!(500);
+    let path = format!("envelopes/{id}");
+    let edits = json!({"edits":[edit]});
+    let saved = write(&app, &c, &s, "PATCH", &path, Some(&revision), &edits).await;
+    assert_eq!(saved.status(), 200);
+    let answer = post(id, "actions/send", &revision, &given).await;
+    assert_eq!(code(answer).await, refused(412, "REVISION_CHANGED"));
+    let (revision, now) = ask(id).await;
+    let answer = post(id, "actions/send", &revision, &given).await;
+    assert_eq!(code(answer).await, refused(409, "REVIEW_CHANGED"));
+    let given = now;
+    assert_eq!(given["acknowledged"], json!([]));
+
+    // A commit that fails leaves a draft, one whose reply is lost is found.
+    let files = files_in(&e.blob_dir);
+    e.faults.set_commit(common::CommitMode::Fail);
+    let answer = post(id, "actions/send", &revision, &given).await;
+    assert_eq!(answer.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    assert_eq!(effects().await, (0, 0, 0));
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snap["status"], "created");
+    assert_eq!(files_in(&e.blob_dir), files);
+    e.faults.set_commit(common::CommitMode::Unclear);
+    let sent = read(post(id, "actions/send", &revision, &given).await).await;
+    e.faults.set_commit(common::CommitMode::Pass);
+    assert_eq!(sent["snapshot"]["status"], "sent");
+    assert_eq!(effects().await, (1, 1, 1));
+    let again = read(post(id, "actions/send", &revision, &given).await).await;
+    assert_eq!(again["ref"], sent["ref"]);
+    let mut other = given.clone();
+    other["acknowledged"] = json!(["overlap:x"]);
+    let answer = post(id, "actions/send", &revision, &other).await;
+    assert_eq!(answer.status(), 412);
+    assert_eq!(effects().await, (1, 1, 1));
+    let access = "SELECT count(*),count(DISTINCT request_id),count(envelope_id) FROM console_access WHERE kind='send' AND outcome='success'";
+    assert_eq!(query_counts(&e, access).await, (1, 1, 1));
+
+    // The same request twice at once is one send.
+    let twin = draft(&definition).await;
+    let (revision, given) = ask(twin).await;
+    let (a, b) = tokio::join!(
+        post(twin, "actions/send", &revision, &given),
+        post(twin, "actions/send", &revision, &given)
+    );
+    assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
+    assert_eq!(effects().await, (2, 2, 2));
+
+    // Nobody is invited and no deadline runs before both waits are over.
+    let mut planned = definition.clone();
+    planned["workflow"] = json!({"scheduledSending":{"rules":[{"resumeDate":"DATE"}]},
+        "workflowStatus":"paused"});
+    let date = |after: Duration| {
+        let at = e.clock.now() + after;
+        at.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    planned["workflow"]["scheduledSending"]["rules"][0]["resumeDate"] =
+        json!(date(Duration::hours(2)));
+    let id = draft(&planned).await;
+    let (revision, given) = ask(id).await;
+    let sent = read(post(id, "actions/send", &revision, &given).await).await;
+    let snap = &sent["snapshot"];
+    assert_eq!(snap["status"], "sent");
+    let kinds = |snap: &Value| -> Vec<Value> {
+        let due = snap["workflow"]["due"].as_array().unwrap();
+        due.iter().map(|d| d["kind"].clone()).collect()
+    };
+    assert_eq!(kinds(snap), ["send"]);
+    assert_eq!(snap["workflow"]["waits"], json!(["schedule", "pause"]));
+    assert_eq!(effects().await.1, 2);
+
+    // A date that passes during the review refuses the send.
+    let waiting = id;
+    let id = draft(&planned).await;
+    let (revision, given) = ask(id).await;
+    e.clock.advance(Duration::hours(3));
+    let answer = post(id, "actions/send", &revision, &given).await;
+    assert!(answer.status().is_client_error(), "{}", answer.status());
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snap["status"], "created");
+    assert_eq!(effects().await.1, 2);
+    let review = read(post(id, "review", &revision, &proposal).await).await;
+    let passed = json!([{"target":"envelope","path":"","message":"datePassed"}]);
+    assert_eq!(review["errors"], passed);
+
+    // First the date comes, then the sender ends the pause.
+    let mut tx = e.store.begin().await.unwrap();
+    let due = tx.scan_due(i64::MAX, None, 100).await.unwrap();
+    tx.rollback().await.unwrap();
+    for row in due.iter().filter(|d| d.key.kind == "dispatch") {
+        Box::pin(signxline_api::timers::run_due(&e.api, row))
+            .await
+            .unwrap();
+    }
+    let snap = console_snapshot(&app, &c, &s, waiting).await;
+    assert_eq!(snap["workflow"]["waits"], json!(["pause"]));
+    assert!(!kinds(&snap).contains(&json!("expire")));
+    assert_eq!(effects().await.1, 2);
+    let resume = json!({"workflow":{"workflowStatus":"in_progress"}});
+    let put = ("Envelopes_PutEnvelope", axum::http::Method::PUT);
+    let token = e.token_a(&e.sender_a).await;
+    let (status, answer) = e.on_envelope(put, waiting, "", &token, Some(&resume)).await;
+    assert_eq!(status, 200, "{answer}");
+    let snap = console_snapshot(&app, &c, &s, waiting).await;
+    assert_eq!(snap["workflow"]["waits"], json!([]));
+    assert!(kinds(&snap).contains(&json!("expire")));
+    assert_eq!(effects().await.1, 3);
 }

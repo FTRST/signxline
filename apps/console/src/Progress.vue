@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { LostSession, Refused, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
 import { dates, zone, label } from "./display";
 import Draft from "./Draft.vue";
@@ -23,6 +23,17 @@ const words = {
   completion: { pending: "Completion pending", retrying: "Retrying completion",
     operator: "Operator intervention needed", completed: "Completion finished", none: "" },
 };
+/** What a sent envelope is doing. */
+const stages = {
+  schedule: "Delivery is scheduled. Nobody has been invited yet.", pause: "Paused. Nobody is invited until the sender ends the pause.",
+  waiting: "The next turn is on hold.", routing: "Those whose turn it is have been invited.",
+};
+const stage = computed(() => {
+  const { status, workflow } = detail.value!;
+  if (status !== "sent" && status !== "delivered") return [];
+  if (workflow.waits.length) return workflow.waits.map(wait => stages[wait]);
+  return [workflow.phase === "waiting" ? stages.waiting : stages.routing];
+});
 const heading = ref<HTMLElement>();
 const detail = ref<Snapshot>();
 const log = ref<History>();
@@ -64,6 +75,15 @@ watch(() => draft.value?.fresh ?? draft.value?.base, shown => {
 
 function store() {
   flush(props.id).catch(error => { if (error instanceof LostSession) emit("lost"); });
+}
+
+async function sent(now: Snapshot) {
+  track(now);
+  detail.value = now;
+  stale = true;
+  await nextTick();
+  heading.value?.focus();
+  await load(true);
 }
 
 let leaving = false;
@@ -159,8 +179,9 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
-  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @stale="load(true)" @resolved="heading?.focus()" />
+  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @stale="load(true)" @resolved="heading?.focus()" @sent="sent" />
   <template v-if="detail">
+    <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
     <dl>
       <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>
       <dt>{{ en.status }}</dt><dd>{{ label(en.statuses, detail.status) }}</dd>

@@ -402,6 +402,7 @@ fn listed(e: &ApiError) {
         | ApiError::RevisionRequired
         | ApiError::ReceiptConflict
         | ApiError::RevisionChanged
+        | ApiError::ReviewChanged
         | ApiError::Busy
         | ApiError::Unprintable(_)
         | ApiError::Internal => {}
@@ -687,6 +688,7 @@ async fn error_codes_listed() {
         (ApiError::RevisionRequired, 428),
         (ApiError::ReceiptConflict, 409),
         (ApiError::RevisionChanged, 412),
+        (ApiError::ReviewChanged, 409),
     ] {
         listed(&error);
         assert!(!distinct.contains(error.code()));

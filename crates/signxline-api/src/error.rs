@@ -225,6 +225,8 @@ pub enum ApiError {
     RevisionRequired,
     ReceiptConflict,
     RevisionChanged,
+    /// What would happen isn't what the caller has confirmed.
+    ReviewChanged,
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -313,6 +315,7 @@ impl ApiError {
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
             ApiError::RevisionRequired => "REVISION_REQUIRED",
             ApiError::ReceiptConflict => "REQUEST_ID_REUSED",
+            ApiError::ReviewChanged => "REVIEW_CHANGED",
             ApiError::RevisionChanged => "REVISION_CHANGED",
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
@@ -329,7 +332,7 @@ impl ApiError {
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::RevisionRequired => StatusCode::PRECONDITION_REQUIRED,
-            ApiError::ReceiptConflict => StatusCode::CONFLICT,
+            ApiError::ReceiptConflict | ApiError::ReviewChanged => StatusCode::CONFLICT,
             ApiError::RevisionChanged => StatusCode::PRECONDITION_FAILED,
             ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -526,6 +529,7 @@ impl ApiError {
             }
             ApiError::RevisionRequired => "Supply the edit revision.".into(),
             ApiError::ReceiptConflict => "Request ID already used.".into(),
+            ApiError::ReviewChanged => "The effects differ from the ones confirmed.".into(),
             ApiError::RevisionChanged => "The envelope has changed.".into(),
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => {
                 "The server could not complete the request.".to_owned()

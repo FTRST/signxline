@@ -1,0 +1,184 @@
+//! Does what was reviewed, once.
+use super::*;
+use crate::write::{Before, Guard, Target, WriteError, Writer};
+use review::{Action, Guarded, Proposal, Seal};
+use serde::Deserialize;
+use signxline_store::{ConsoleReceipt, ReceiptKey};
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ActionKey {
+    pub id: EnvelopeId,
+    pub action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    proposal: Proposal,
+    token: String,
+    /// Warnings of the review, by their whole text.
+    acknowledged: Vec<String>,
+}
+
+pub(super) enum Confirmed {
+    Saved(Box<edit::Saved>),
+    Trial(Box<Guarded>),
+}
+
+/// Answers from the receipt of this request if there is one. Otherwise `tried`
+/// says why the action failed, or it still has to be tried.
+pub(super) async fn confirm(
+    ctx: &mut Context<'_>,
+    input: ActionKey,
+    bytes: &[u8],
+    tried: Option<ApiError>,
+) -> Result<Confirmed, ApiError> {
+    let writer = read::open(ctx, Operation::Act(input), input.id).await?;
+    let invalid = || ApiError::InvalidRequestParameter;
+    let request = policy::single(ctx.headers, "x-request-id").ok_or_else(invalid)?;
+    let key = receipt::key(ctx, request)?;
+    let expected = policy::single(ctx.headers, "if-match");
+    if expected.is_none() && ctx.headers.contains_key("if-match") {
+        return Err(invalid());
+    }
+    let method = axum::http::Method::POST;
+    let (digest, existing) = receipt::lookup(ctx, &key, method, bytes, expected).await?;
+    if let Some(row) = existing {
+        return Ok(Confirmed::Saved(Box::new(edit::Saved {
+            replayed: true,
+            removed: vec![],
+            r#ref: row.into(),
+            snapshot: read::snapshot(ctx, read::Id { id: input.id }).await?,
+        })));
+    }
+    if let Some(error) = tried {
+        return Err(error);
+    }
+    let revision = revision::current(ctx, &writer, input.id).await?;
+    revision::compare(expected, &revision)?;
+    let given: Confirmation = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    if given.proposal.action != input.action {
+        return Err(invalid());
+    }
+    let begun = review::begin(ctx, input.id, (writer, revision), &given.proposal).await?;
+    let review::Begun::Trial(trial) = begun else {
+        return Err(ApiError::ReviewChanged);
+    };
+    let headers = ctx.headers.clone();
+    let guard = |seal| Confirm {
+        seal,
+        token: given.token,
+        acknowledged: given.acknowledged,
+        headers,
+        key,
+        digest,
+    };
+    Ok(Confirmed::Trial(Box::new(trial.guarded(guard))))
+}
+
+/// Lets the action through only if it does what was confirmed, by somebody who
+/// still may, and notes that it did.
+struct Confirm {
+    seal: Seal,
+    token: String,
+    acknowledged: Vec<String>,
+    headers: HeaderMap,
+    key: ReceiptKey,
+    digest: Vec<u8>,
+}
+
+impl Confirm {
+    /// The login may have ended or changed since the request was checked.
+    async fn allowed(
+        &self,
+        tx: &mut dyn Tx,
+        state: &ApiState,
+        writer: &Writer,
+    ) -> Result<(), ApiError> {
+        let now = state.oauth.clock.now();
+        let (_, grant) = policy::authenticate(tx, &self.headers, now).await?;
+        let (user, account) = (self.key.actor, self.key.account);
+        if (grant.user_id, grant.account_id, &grant.scope) != (user, Some(account), &self.key.scope)
+            || !tx.hold_member(account, user).await.map_err(store_error)?
+        {
+            return Err(ApiError::UserAuthenticationFailed);
+        }
+        let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
+        if crate::guard::viewer(user, account, &memberships) != writer.viewer {
+            return Err(ApiError::UserLacksPermissions);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Guard for Confirm {
+    /// The login before the envelope, as every request of the console.
+    async fn first(&self, tx: &mut dyn Tx, target: &Target<'_>) -> Result<(), WriteError> {
+        self.allowed(tx, target.state, target.writer).await?;
+        let now = target.state.oauth.clock.now();
+        let done = tx.console_receipt(&self.key, now).await;
+        if done.map_err(store_error)?.is_some() {
+            // The same request got here first.
+            return Err(WriteError::Lost);
+        }
+        Ok(())
+    }
+
+    async fn last(
+        &self,
+        tx: &mut dyn Tx,
+        target: &Target<'_>,
+        before: Before<'_>,
+    ) -> Result<(), WriteError> {
+        let owner = before.fresh.envelope.sender_user_id;
+        let version = before.fresh.envelope.version + 1;
+        let review = review::effects(tx, target, before, &self.seal).await?;
+        if review.token.as_deref() != Some(self.token.as_str()) {
+            return Err(ApiError::ReviewChanged.into());
+        }
+        if !review
+            .warnings
+            .iter()
+            .all(|w| self.acknowledged.contains(w))
+        {
+            return Err(ApiError::InvalidRequestParameter.into());
+        }
+        let revision = tx
+            .edit_revision(
+                target.writer.account.id,
+                target.envelope_id,
+                &target.writer.viewer,
+            )
+            .await
+            .map_err(store_error)?;
+        let now = target.state.oauth.clock.now();
+        let row = ConsoleReceipt {
+            digest: self.digest.clone(),
+            kind: "envelope".into(),
+            id: target.envelope_id.to_string(),
+            revision: revision.map(|r| r.to_string()),
+        };
+        tx.save_receipt(&self.key, &row, now + time::Duration::hours(24))
+            .await
+            .map_err(store_error)?;
+        tx.append_console_access(&signxline_store::ConsoleAccess {
+            at: now,
+            kind: self.seal.action.name(),
+            request_id: Some(self.key.request.clone()),
+            outcome: "success",
+            actor: Some(self.key.actor),
+            owner: Some(owner),
+            client: None,
+            visit_kind: Some("normal"),
+            envelope: Some(target.envelope_id),
+            affected_ids: vec![target.envelope_id.to_string()],
+            version: Some(version),
+            account: Some(self.key.account),
+        })
+        .await
+        .map_err(store_error)?;
+        Ok(())
+    }
+}

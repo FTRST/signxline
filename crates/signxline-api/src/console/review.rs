@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     envelopes::Gathered,
-    write::{Before, Last, Target, WriteError, Writer, caused_mails},
+    write::{Before, Guard, Target, WriteError, Writer, caused_mails},
 };
 use aws_lc_rs::hmac;
 use base64::Engine;
@@ -15,16 +15,24 @@ use signxline_core::{
 use signxline_store::RecipientRow;
 use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Action {
     Send,
 }
 
+impl Action {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Send => "send",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Proposal {
-    action: Action,
+    pub action: Action,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -32,11 +40,11 @@ pub(super) struct Review {
     /// Stands for all of this and for what it is about. Absent: it can't be
     /// confirmed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
+    pub token: Option<String>,
     delivery: Vec<Delivery>,
     mail: Vec<MailInfo>,
     /// Each is `kind:id` and has to be acknowledged.
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
     errors: Vec<Problem>,
     deadlines: Vec<workflow::Due>,
 }
@@ -81,6 +89,13 @@ pub(super) struct Trial {
     seal: Seal,
 }
 
+/// A trial that ends for good in what its guard decides.
+pub(super) struct Guarded {
+    writer: Writer,
+    id: EnvelopeId,
+    version: u64,
+}
+
 pub(super) enum Begun {
     Refused(Review),
     Trial(Box<Trial>),
@@ -99,13 +114,11 @@ pub(super) async fn check(
 
 pub(super) async fn begin(
     ctx: &mut Context<'_>,
-    input: read::Id,
+    id: EnvelopeId,
     (writer, revision): (Writer, String),
-    bytes: &[u8],
+    proposal: &Proposal,
 ) -> Result<Begun, ApiError> {
-    let proposal: Proposal =
-        serde_json::from_slice(bytes).map_err(|_| ApiError::InvalidRequestParameter)?;
-    let target = Target::new(ctx.state, &writer, input.id, None);
+    let target = Target::new(ctx.state, &writer, id, None);
     let gathered = Gathered::read_in(ctx.tx, &target)
         .await?
         .ok_or(ApiError::Busy)?;
@@ -122,13 +135,14 @@ pub(super) async fn begin(
     }
     let seal = Seal {
         key: hmac::Key::new(hmac::HMAC_SHA256, ctx.secret.expose().as_bytes()),
-        about: serde_json::to_string(&(&ctx.grant.scope, input.id, revision, &proposal))
+        action: proposal.action,
+        about: serde_json::to_string(&(&ctx.grant.scope, id, revision, proposal))
             .map_err(|_| ApiError::Internal)?,
     };
     let version = gathered.fresh.envelope.version;
     Ok(Begun::Trial(Box::new(Trial {
         writer,
-        id: input.id,
+        id,
         version,
         seal,
     })))
@@ -156,6 +170,10 @@ fn problems(
     }
     if !fresh.recipients.iter().any(|r| r.kind.can_act()) {
         add("envelope", String::new(), "noPeople");
+    }
+    let plan = fresh.workflow.as_ref().and_then(crate::workflow::schedule);
+    if plan.is_some_and(|rule| crate::workflow::deadline(rule, now).is_err()) {
+        add("envelope", String::new(), "datePassed");
     }
     for document in preparation::preparation(state, gathered, None) {
         if document.state != "ready" {
@@ -211,29 +229,55 @@ fn refused(error: ApiError) -> Result<Problem, ApiError> {
     })
 }
 
-impl Trial {
-    pub async fn run(self, state: &ApiState) -> Result<Review, ApiError> {
+impl Guarded {
+    /// Runs the action. The receipt tells whether it came through.
+    pub async fn run(self, state: &ApiState) -> Result<(), WriteError> {
         let target = Target::new(state, &self.writer, self.id, None);
-        let last = Arc::new(Rehearsal {
+        crate::envelopes::send_checked(&target, self.version)
+            .await
+            .map(|_| ())
+    }
+}
+
+impl Trial {
+    pub fn guarded<G: Guard + 'static>(self, guard: impl FnOnce(Seal) -> G) -> Guarded {
+        let mut writer = self.writer;
+        writer.guard = Some(Arc::new(guard(self.seal)));
+        Guarded {
+            writer,
+            id: self.id,
+            version: self.version,
+        }
+    }
+
+    pub async fn run(self, state: &ApiState) -> Result<Review, ApiError> {
+        let rehearsal = Arc::new(Rehearsal {
             seal: self.seal,
             seen: OnceLock::new(),
         });
-        let done = crate::envelopes::send_checked(&target, self.version, last.clone()).await;
-        match done {
-            Err(WriteError::Stopped) => last.seen.get().cloned().ok_or(ApiError::Internal),
+        let mut writer = self.writer;
+        writer.guard = Some(rehearsal.clone());
+        let trial = Guarded {
+            writer,
+            id: self.id,
+            version: self.version,
+        };
+        match trial.run(state).await {
+            Err(WriteError::Stopped) => rehearsal.seen.get().cloned().ok_or(ApiError::Internal),
             Err(WriteError::Lost) => Err(ApiError::RevisionChanged),
             Err(WriteError::Refused(error)) => Ok(Review {
                 errors: vec![refused(error)?],
                 ..Review::default()
             }),
             Err(error) => Err(error.into()),
-            Ok(_) => Err(ApiError::internal("review", &"a review was committed")),
+            Ok(()) => Err(ApiError::internal("review", &"a review was committed")),
         }
     }
 }
 
 /// Makes the token. Only the caller's own session gives the key.
-struct Seal {
+pub(super) struct Seal {
+    pub action: Action,
     key: hmac::Key,
     /// The scope, envelope, revision and proposal.
     about: String,
@@ -271,8 +315,8 @@ struct Rehearsal {
 }
 
 #[async_trait::async_trait]
-impl Last for Rehearsal {
-    async fn check(
+impl Guard for Rehearsal {
+    async fn last(
         &self,
         tx: &mut dyn Tx,
         target: &Target<'_>,
@@ -298,7 +342,7 @@ fn named(kind: MailKind) -> &'static str {
 }
 
 /// Reads what the transaction has written.
-async fn effects(
+pub(super) async fn effects(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     before: Before<'_>,

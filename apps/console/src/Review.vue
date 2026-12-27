@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { LostSession, Refused, review, type Delivery, type MailInfo, type Problem, type Review } from "./api";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { act } from "./actions";
+import { LostSession, Refused, review, type Delivery, type MailInfo, type Problem, type Review, type Snapshot } from "./api";
 import { label, localInstant, zone } from "./display";
 import { changed, flush, gone, work as current, type Work } from "./queue";
 import { effect, kinds, labels, place } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
-const emit = defineEmits<{ lost: []; stale: []; close: []; show: [problem: Problem] }>();
+const emit = defineEmits<{ lost: []; stale: []; close: []; show: [problem: Problem]; sent: [snapshot: Snapshot] }>();
 const count = new Intl.NumberFormat();
 const words = {
   title: "Review before sending", back: "Back to editing", again: "Review again", nothing: "Nothing has been sent.",
@@ -16,11 +17,19 @@ const words = {
     asking: "Checking the envelope…", done: "",
     unsaved: "Some changes are not saved yet. Go back and apply or discard them.",
     changed: "The envelope has changed since this review.",
+    sending: "Sending…", unknown: "No answer came from the server. The envelope may or may not have been sent. “Try again” asks first and never sends it twice.",
+    expired: "It can't be found out here any more whether the envelope was sent. Look at its status, then review it again.",
     failed: "The review could not be made.", busy: "The server is busy. Try again in a moment.",
   },
   ready: "The envelope can be sent as shown here.",
+  differs: "Something has changed since the last review, so nothing was sent. This is the new one.",
+  seen: "I have checked this", unseen: "Check every point above first.", retry: "Try again",
+  confirm: "Send now", plan: "Schedule delivery",
+  planned: (at: string) => `Nobody is invited before ${at}.`,
+  paused: "Nobody is invited until you end the pause.", both: "The pause has to be ended as well.",
   errors: "This has to be put right first", show: "Show",
   envelope: { noFiles: "There is no file.", noPeople: "There is nobody who has to act.",
+    datePassed: "The time it was planned to be sent at has passed. Set a new one where the envelope was made.",
     ENVELOPE_IS_INCOMPLETE: "Something is missing in the envelope.",
     ENVELOPE_INVALID_STATUS: "The envelope can't be sent in its present state." },
   file: { waiting: "is not prepared yet.", failed: "could not be prepared.",
@@ -51,6 +60,9 @@ const words = {
 type Phase = keyof typeof words.phases;
 const phase = ref<Phase>("saving");
 const made = ref<Review>();
+const differs = ref(false);
+const seen = ref<string[]>([]);
+const alarming = computed(() => ["failed", "busy", "unsaved", "changed", "unknown", "expired"].includes(phase.value));
 const heading = ref<HTMLElement>();
 const base = computed(() => props.work.base);
 const preparing = computed(() => !!base.value?.documents.some(d => d.state === "waiting" && !d.remedy));
@@ -61,6 +73,8 @@ async function run() {
   const mine = ++runs;
   const stopped = () => !active || mine !== runs;
   made.value = undefined;
+  seen.value = [];
+  if (props.work.action) return void (phase.value = "unknown");
   phase.value = "saving";
   try {
     await flush(props.work.id);
@@ -85,6 +99,32 @@ async function run() {
       emit("stale");
     }
   }
+}
+async function confirm(again = false) {
+  const { work: item } = props;
+  const token = made.value?.token;
+  if (phase.value === "sending" || (!again && !token)) return;
+  runs++;
+  phase.value = "sending";
+  const proposal = { action: "send" } as const;
+  try {
+    const outcome = await act(item, again ? undefined
+      : { id: item.id, revision: item.revision, action: "send", confirmation: { proposal, token: token!, acknowledged: seen.value } });
+    if (!active) return;
+    if (typeof outcome === "object") return emit("sent", outcome);
+    made.value = undefined;
+    phase.value = outcome;
+  } catch (error) {
+    if (!active) return;
+    if (error instanceof LostSession) return emit("lost");
+    if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") return gone(item.id);
+    // It was refused for good. A new review says why, or shows what is different.
+    differs.value = true;
+    if (error instanceof Refused && error.code !== "REVIEW_CHANGED") emit("stale");
+    await run();
+  }
+  await nextTick();
+  heading.value?.focus();
 }
 watch(preparing, now => { if (!now && phase.value === "preparing") void run(); });
 // What somebody else saved isn't what was reviewed.
@@ -114,6 +154,8 @@ function said({ target, message }: Problem) {
   const known: Record<string, string> = words[target];
   return Object.hasOwn(known, message) ? known[message] : words.other(visible(message));
 }
+const plan = computed(() => made.value?.deadlines.find(d => d.kind === "send"));
+const pause = computed(() => !!base.value?.workflow.pauses.some(p => p.order === undefined));
 /** The server's warnings are `kind:id`. */
 const warnings = computed(() => (made.value?.warnings ?? []).map(key => {
   const [kind, id] = key.split(":");
@@ -132,11 +174,13 @@ const mails = computed(() => (["now", "later", "end"] as const).map(when =>
   <section>
     <h3 ref="heading" tabindex="-1">{{ words.title }}</h3>
     <p>{{ words.nothing }}</p>
-    <button type="button" @click="emit('close')">{{ words.back }}</button>
-    <p :role="['failed', 'busy', 'unsaved', 'changed'].includes(phase) ? 'alert' : 'status'">
-      {{ words.phases[phase] }}<template v-if="made?.token">{{ words.ready }}</template>
+    <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ words.back }}</button>
+    <p v-if="differs && phase === 'done'" role="alert">{{ words.differs }}</p>
+    <p :role="alarming ? 'alert' : 'status'">
+      {{ words.phases[phase] }}<template v-if="made?.token && phase === 'done'">{{ words.ready }}</template>
     </p>
-    <button v-if="['failed', 'busy', 'unsaved', 'changed'].includes(phase)" type="button" @click="run">{{ words.again }}</button>
+    <button v-if="phase === 'unknown'" type="button" @click="confirm(true)">{{ words.retry }}</button>
+    <button v-else-if="alarming" type="button" @click="run">{{ words.again }}</button>
     <template v-if="made && base">
       <section v-if="made.errors.length" role="alert">
         <h4>{{ words.errors }}</h4>
@@ -154,6 +198,7 @@ const mails = computed(() => (["now", "later", "end"] as const).map(when =>
             <li v-for="warning in warnings" :key="warning.key">
               <bdi>{{ about(warning.problem) }}</bdi>: {{ warning.text }}
               <button type="button" :aria-label="`${words.show}: ${about(warning.problem)}`" @click="emit('show', warning.problem)">{{ words.show }}</button>
+              <label><input v-model="seen" type="checkbox" :value="warning.key" /> {{ words.seen }}</label>
             </li>
           </ul>
         </section>
@@ -197,6 +242,11 @@ const mails = computed(() => (["now", "later", "end"] as const).map(when =>
         <p v-for="due in made.deadlines" :key="due.kind + due.at">{{ label(words.due, due.kind) }}: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
         <p v-if="made.deadlines.some(d => d.kind === 'expire')">{{ words.counted }}</p>
         <p>{{ labels.notices }}: {{ effect(base.notice, base.defaults).join(" ") }}</p>
+        <p v-if="plan">{{ words.planned(localInstant(plan.at, zone)) }} <template v-if="pause">{{ words.both }}</template></p>
+        <p v-else-if="pause">{{ words.paused }}</p>
+        <button type="button" :disabled="phase !== 'done' || seen.length < warnings.length"
+          :aria-describedby="seen.length < warnings.length ? 'unseen' : undefined" @click="confirm()">{{ plan ? words.plan : words.confirm }}</button>
+        <span v-if="seen.length < warnings.length" id="unseen"> {{ words.unseen }}</span>
       </template>
     </template>
   </section>
@@ -205,5 +255,6 @@ const mails = computed(() => (["now", "later", "end"] as const).map(when =>
 <style scoped>
 .body { white-space: pre-wrap; }
 dd { overflow-wrap: anywhere; }
-li button { min-height: 2.75rem; }
+button { min-height: 2.75rem; }
+label { display: block; }
 </style>

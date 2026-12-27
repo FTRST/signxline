@@ -7,6 +7,9 @@ use crate::write::Fresh;
 #[serde(rename_all = "camelCase")]
 pub(super) struct WorkflowInfo {
     phase: String,
+    /// What a sent envelope still waits for before anybody is invited:
+    /// `schedule`, `pause` or both.
+    waits: Vec<&'static str>,
     visits: Vec<Visit>,
     /// Who sees which document. Absent: everybody sees all of them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,6 +133,15 @@ pub(super) async fn workflow_info(
         Some((_, routing)) => serde_json::to_value(routing.branches()),
         None => Ok(serde_json::json!([])),
     };
+    let mut waits = Vec::new();
+    if let Some(p) = policy.filter(|p| p.phase == "armed") {
+        if schedule(p).is_some() && !p.schedule_ready {
+            waits.push("schedule");
+        }
+        if p.manual_hold {
+            waits.push("pause");
+        }
+    }
     let visit = |r: &signxline_store::RecipientRow| {
         let host = r.host.as_ref()?;
         Some(Visit {
@@ -139,6 +151,7 @@ pub(super) async fn workflow_info(
     };
     Ok(WorkflowInfo {
         phase: policy.map_or("draft", |p| p.phase.as_str()).to_owned(),
+        waits,
         visits: fresh.recipients.iter().filter_map(visit).collect(),
         access,
         pauses,

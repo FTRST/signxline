@@ -14,7 +14,7 @@ const base = {
   people: [person("1", "Mina", { embedded: true, hasCode: true }), person("2", "Jo")],
   documents: [{ id: "1", name: "lease.pdf", revision: "1", state: "waiting", pages: 0 }],
   fields: [{ id: "f", type: "text", ownerId: "2", documentId: "1", page: 1, label: "text", source: "ordinary", box: { x: 1, y: 1, width: 9, height: 9 }, props: {} }],
-  workflow: { phase: "draft", visits: [], pauses: [], branches: [], due: [] },
+  workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] },
 } as unknown as api.Snapshot;
 const ready = { ...base, documents: [{ ...base.documents[0], state: "ready" as const, pages: 1 }] };
 const full: api.Review = {
@@ -42,14 +42,15 @@ async function open(start: api.Snapshot, answers: (Response | object)[]) {
   const root = document.createElement("div");
   document.body.append(root);
   const stale = vi.fn();
-  const app = createApp({ render: () => h(Draft, { work: work("a")!, onStale: stale }) });
+  const sent = vi.fn();
+  const app = createApp({ render: () => work("a") && h(Draft, { work: work("a")!, onStale: stale, onSent: sent }) });
   app.mount(root);
   const press = async (text: string) => {
     [...root.querySelectorAll("button")].find(b => b.textContent!.trim() === text)!.click();
     await nextTick();
   };
   const close = () => { app.unmount(); root.remove(); keep(); api.clearSession(); vi.unstubAllGlobals(); };
-  return { root, asked, press, stale, close };
+  return { root, asked, press, stale, sent, close };
 }
 const shown = (root: HTMLElement) => (root.querySelector("section") as HTMLElement).textContent!;
 
@@ -110,5 +111,71 @@ it("review tells a change by others from a busy server", async () => {
     expect(page.stale).toHaveBeenCalledOnce();
     await page.press("Review again");
     await vi.waitFor(() => expect(shown(page.root)).toContain("can be sent as shown"));
+  } finally { page.close(); }
+});
+
+const button = (root: HTMLElement, text: string) => [...root.querySelectorAll("button")].find(b => b.textContent!.trim() === text)!;
+const after = { ...ready, status: "sent", rights: [], revision: "2" };
+const missing = () => Response.json({ errorCode: "RESOURCE_NOT_FOUND" }, { status: 404 });
+
+it("schedule names the time and the pause, and wants every warning seen", async () => {
+  const planned = { ...ready, workflow: { ...ready.workflow, pauses: [{ decided: false }], schedule: { at: "2027-05-01T10:00:00Z" } } };
+  const due = [{ kind: "send", at: "2027-05-01T10:00:00Z" }];
+  const page = await open(planned, [{ ...full, deadlines: due }, { ref: { id: "a", kind: "envelope" }, snapshot: after }]);
+  try {
+    await page.press("Review before sending");
+    await vi.waitFor(() => expect(shown(page.root)).toContain("can be sent as shown"));
+    const text = shown(page.root);
+    expect(text).toMatch(/Nobody is invited before .*2027.* UTC\. The pause has to be ended as well\./);
+    expect(button(page.root, "Send now")).toBeUndefined();
+    const plan = button(page.root, "Schedule delivery");
+    expect(plan.disabled).toBe(true);
+    (page.root.querySelector('input[type="checkbox"]') as HTMLInputElement).click();
+    await nextTick();
+    expect(plan.disabled).toBe(false);
+    plan.click();
+    plan.click();
+    await vi.waitFor(() => expect(page.sent).toHaveBeenCalledWith(after));
+    const [, [url, request]] = page.asked;
+    expect(url).toBe("/console/api/envelopes/a/actions/send");
+    expect(JSON.parse(request.body as string)).toEqual({ proposal: { action: "send" }, token: "secret", acknowledged: ["overlap:f"] });
+    expect(page.asked).toHaveLength(2);
+    expect(work("a")!.action).toBeUndefined();
+  } finally { page.close(); }
+});
+
+it("send never repeats itself when no answer comes", async () => {
+  const lost = () => new Response(null, { status: 502 });
+  const clean = { ...full, warnings: [] };
+  const page = await open(ready, [clean, lost(), missing(), missing(), lost(), { id: "a", kind: "envelope" }, after]);
+  try {
+    await page.press("Review before sending");
+    await vi.waitFor(() => expect(button(page.root, "Send now")?.disabled).toBe(false));
+    await page.press("Send now");
+    await vi.waitFor(() => expect(shown(page.root)).toContain("may or may not have been sent"));
+    expect(page.asked).toHaveLength(3);
+    expect(button(page.root, "Back to editing").disabled).toBe(true);
+    // Only the person repeats it, as the same request.
+    await page.press("Try again");
+    await vi.waitFor(() => expect(page.sent).toHaveBeenCalledWith(after));
+    const sends = page.asked.filter(([url]) => url.endsWith("/actions/send"))
+      .map(([, r]) => [new Headers(r.headers).get("X-Request-ID"), r.body]);
+    expect(sends).toHaveLength(2);
+    expect(sends[1]).toEqual(sends[0]);
+  } finally { page.close(); }
+});
+
+it("send shows the new review when the effects differ", async () => {
+  const clean = { ...full, warnings: [] };
+  const differs = Response.json({ errorCode: "REVIEW_CHANGED" }, { status: 409 });
+  const page = await open(ready, [clean, differs, { ...clean, token: "other", mail: [] }]);
+  try {
+    await page.press("Review before sending");
+    await vi.waitFor(() => expect(button(page.root, "Send now")?.disabled).toBe(false));
+    await page.press("Send now");
+    await vi.waitFor(() => expect(shown(page.root)).toContain("so nothing was sent"));
+    expect(shown(page.root)).not.toContain("Invitation: Jo");
+    expect(page.sent).not.toHaveBeenCalled();
+    expect(work("a")!.action).toBeUndefined();
   } finally { page.close(); }
 });

@@ -175,15 +175,21 @@ pub enum WriteError {
     Refused(ApiError),
     /// `commit` was called and failed: the change may have been applied.
     AtCommit(ApiError),
-    /// The [`Last`] of the change only wanted to see it.
+    /// The [`Guard`] only wanted to see the change.
     Stopped,
 }
 
-/// Looks at a change that is written but not committed. An error rolls it
-/// back.
+/// Stands beside every write of a [`Writer`] that has one. An error rolls the
+/// write back.
 #[async_trait::async_trait]
-pub(crate) trait Last: Send + Sync {
-    async fn check(
+pub(crate) trait Guard: Send + Sync {
+    /// Before anything is read or locked.
+    async fn first(&self, _: &mut dyn Tx, _: &Target<'_>) -> Result<(), WriteError> {
+        Ok(())
+    }
+
+    /// Once all is written but the mails, right before the commit.
+    async fn last(
         &self,
         tx: &mut dyn Tx,
         target: &Target<'_>,
@@ -247,6 +253,7 @@ pub struct Writer {
     pub(crate) bulk: bool,
     /// The session of a recipient who signs, checked in every write.
     signer: Option<SessionGrant>,
+    pub(crate) guard: Option<Arc<dyn Guard>>,
 }
 
 impl Writer {
@@ -261,6 +268,7 @@ impl Writer {
             bulk: false,
             job: None,
             signer: None,
+            guard: None,
         }
     }
 
@@ -297,6 +305,7 @@ impl Writer {
             bulk: false,
             job: None,
             signer: Some(grant),
+            guard: None,
         }
     }
 
@@ -317,6 +326,7 @@ impl Writer {
             bulk: false,
             job: Some(JobScope { id, version }),
             signer: None,
+            guard: None,
         }
     }
 
@@ -332,6 +342,7 @@ impl Writer {
             bulk: false,
             job: None,
             signer: None,
+            guard: None,
         }
     }
 }
@@ -1083,8 +1094,6 @@ pub struct Change<T> {
     pub(crate) resend: bool,
     /// Whether the sender ends the hold the envelope is in.
     pub(crate) resume: bool,
-    /// Asked right before the commit.
-    pub(crate) last: Option<Arc<dyn Last>>,
     /// What [`write_envelope`] returns once the change is committed.
     pub value: T,
 }
@@ -1187,7 +1196,6 @@ impl<T> Change<T> {
             notice: None,
             resend: false,
             resume: false,
-            last: None,
             value,
         }
     }
@@ -1219,7 +1227,6 @@ impl<T> Change<T> {
             signing: self.signing,
             resend: self.resend,
             resume: self.resume,
-            last: self.last,
             value,
         }
     }
@@ -1909,6 +1916,9 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    if let Some(guard) = &target.writer.guard {
+        guard.first(&mut *tx, target).await?;
+    }
     if let Some(grant) = &target.writer.signer {
         tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
     }
@@ -2316,13 +2326,13 @@ where
     if decision.is_some_and(|d| d.chosen.is_none()) {
         tell_sender(&mut *tx, target, mail::MailKind::NoMatch).await?;
     }
-    if let Some(last) = &change.last {
+    if let Some(guard) = &target.writer.guard {
         let before = Before {
             fresh: &fresh,
             after: &change.state,
             resend: change.resend,
         };
-        last.check(&mut *tx, target, before).await?;
+        guard.last(&mut *tx, target, before).await?;
     }
     commit_route(
         &mut *tx,

@@ -11,7 +11,7 @@ it.each(["session", "download", "snapshot", "history"])("progress clears revoked
   const snap = { version:"1",id:"a", subject:"Lease", owner:"Pat", status:"sent", message:"Hello", rights:[],
     turns:[1,1,2].map((order,i)=>({ order, name:"Person "+i, state:i===2?"waiting":"active" })),
     locks:[], people:[], documents:[], notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
-  defaults: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 }, workflow: { phase: "draft", visits: [], pauses: [], branches: [], due: [] },
+  defaults: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 }, workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] },
     completion:"retrying", files:[{id:"1",name:"a/b.pdf",kind:"document",signed:false}] };
   const history = { version:"1", events:[{at:"2027-01-15T08:00:00Z",kind:"create",actor:"Pat"}] };
   const fetch = vi.fn();
@@ -86,7 +86,7 @@ it("progress shows a prepared file by itself, never over unsaved changes", async
     ? { version: "1", events: [] } : url.includes("/pages") ? { pages: [] }
     : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "created", rights: ["save"], turns: [],
       locks: [], people: [], dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], completion: "none", notice: none, defaults: none,
-      workflow: { phase: "draft", visits: [], pauses: [], branches: [], due: [] },
+      workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] },
       documents: [{ id: "1", name: "Lease.pdf", revision: state, state, pages: state === "ready" ? 1 : 0 }] } }));
   vi.stubGlobal("fetch", fetch);
   accept({ account: "42", scope: "one", csrf: "t", rights: ["list"] } as unknown as Session);
@@ -117,4 +117,25 @@ it("progress shows a prepared file by itself, never over unsaved changes", async
     vi.unstubAllGlobals();
     vi.useRealTimers();
   }
+});
+
+it("progress tells a scheduled, paused and invited envelope apart", async () => {
+  const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
+  let workflow = { phase: "armed", waits: ["schedule", "pause"], visits: [], pauses: [], branches: [], due: [] };
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => Response.json(url.endsWith("/history") ? { version: "1", events: [] }
+    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "sent", rights: [], turns: [], locks: [], people: [],
+      dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], documents: [], completion: "none", notice: none, defaults: none, workflow })));
+  accept({ account: "42", scope: "one", csrf: "t", rights: ["list"] } as unknown as Session);
+  const root = document.createElement("div");
+  const app = createApp(Progress, { id: "a" });
+  app.mount(root);
+  const shows = (text: string) => vi.waitFor(() => expect(root.textContent).toContain(text));
+  try {
+    await shows("Delivery is scheduled.");
+    expect(root.textContent).toContain("Paused.");
+    workflow = { ...workflow, phase: "routing", waits: [] };
+    [...root.querySelectorAll("button")].find(b => b.textContent === "Refresh")!.click();
+    await shows("have been invited");
+    expect(root.textContent).not.toContain("scheduled");
+  } finally { app.unmount(); clearSession(); vi.unstubAllGlobals(); }
 });

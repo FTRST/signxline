@@ -10,6 +10,7 @@ pub(super) enum Operation {
     Save(super::read::Id),
     Prepare(super::read::Id),
     Review(super::read::Id),
+    Act(super::actions::ActionKey),
     Receipt,
     Snapshot(super::read::Id),
     History(super::read::Id),
@@ -31,6 +32,7 @@ impl Operation {
             | Self::Save(_)
             | Self::Prepare(_)
             | Self::Review(_)
+            | Self::Act(_)
             | Self::Logout
             | Self::Switch(_) => true,
             Self::Receipt
@@ -57,6 +59,7 @@ impl Operation {
             Self::Save(_) => "save",
             Self::Prepare(_) => "prepare",
             Self::Review(_) => "review",
+            Self::Act(key) => key.action.name(),
             Self::Receipt => "receipt",
             Self::Snapshot(_) => "snapshot",
             Self::History(_) => "history",
@@ -148,6 +151,7 @@ pub(super) async fn authorize_console(
                 | Operation::Save(_)
                 | Operation::Prepare(_)
                 | Operation::Review(_)
+                | Operation::Act(_)
                 | Operation::Snapshot(_)
                 | Operation::History(_)
                 | Operation::Download(_)
