@@ -470,6 +470,44 @@ migration number at merge time.
   is refused by name and what is ignored and logged: the rules of §4 to §6 and
   D-0216, compared with these definitions and with the operations' envelope
   twins.
+
+### Order of work
+
+1. Migration in both drivers: `envelope.kind` and its two `CHECK`s,
+   `recipient.template_required`, the `template` table; `-- oldest-server: this`;
+   the changelog "Upgrade" note. `storetest` cases for the default, the kinds
+   and a template that cannot leave `created`.
+2. Store: `EnvelopeKind` in the checks and in the methods of the §11 table; the
+   list filter and purging. `storetest` for every method with the wrong kind,
+   and one test per area that leaves a template alone.
+3. Core: the kind on the envelope model; the core refuses to send or sign a
+   template; a template's recipients carry `roleName` (unique per template,
+   byte for byte) and `templateRequired`; no preparation of a template; the
+   template table row written on create and its `last_used_at` on use.
+4. API: the 25 operations in `api/operations.yaml` (`make api`, `make api-check`,
+   `contract_names.rs`), a thin handler per operation onto the draft code, the
+   list's filters and `include`, the folders bin (D-0212), `TEMPLATE_DOES_NOT_EXIST`.
+5. Envelope create from templates: the core function of §2.2; `templateId` with
+   `templateRoles`; `compositeTemplates`; the rules of §5.1, §5.2 and §6; the
+   limits of §7.
+6. Docs: `docs/compat/decisions.md` entries with sources, the matrix rows, the
+   changelog "Upgrade" note.
+
+### Tests
+
+- The requests of the four example programs as each of the four languages
+  builds them ("Create a template", "Use a template", "Add a document to a
+  template", "Set template tab values"), and the envelopes can be signed.
+- Every store method with the wrong kind; a template is not sent, signed,
+  listed, completed, purged by another operation, or touched by Connect,
+  workflow, notice, bulk send or lists.
+- Each row of the §5.1 table; each rule of §5.2 and §6; the limits of §7; the
+  `purgeState` refusal and the bin of D-0212.
+- Each operation's errors; `TEMPLATE_DOES_NOT_EXIST` for a missing template and
+  one the caller may not see; `ENVELOPE_DOES_NOT_EXIST` for a template ID given
+  to an envelope operation.
+- `make test-pg` for the store (both databases), `make test-convert` where
+  conversion is touched, `make api-check` after the contract change.
 - The order of work, and the tests: every store method with the wrong kind, the
   four examples' requests, each row of §5.1 and each rule of §5.2 and §6.
 - `docs/compat/decisions.md` entries with their sources, and the matrix.
