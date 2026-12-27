@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -4447,4 +4447,236 @@ async fn one_send() {
     assert_eq!(snap["workflow"]["waits"], json!([]));
     assert!(kinds(&snap).contains(&json!("expire")));
     assert_eq!(effects().await.1, 3);
+}
+
+async fn correct_mail() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    for resend in [false, true] {
+        let mut embedded = common::person(4, 1);
+        embedded["clientUserId"] = json!("local");
+        use signxline_api::write::{
+            Change, Retry, SessionChange, SigningChange, Target, write_envelope,
+        };
+        use signxline_core::{
+            envelope::{Action, apply},
+            fields,
+        };
+        let mut signer = common::person(5, 1);
+        signer["tabs"] = json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"50","yPosition":"50","width":"120","height":"30","tabLabel":"firm"}]});
+        let definition = json!({
+            "status":"sent","emailSubject":"Lease",
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":[common::person(1,1),common::person(2,1),common::person(3,2),embedded,signer]}
+        });
+        let id = e.create_envelope(&token, &definition).await;
+        let rows = e.read_recipients(id).await;
+        let link = async |n: u32| {
+            common::link(&e, rows.iter().find(|r| r.recipient_id == n).unwrap()).await
+        };
+        let (a, b) = (link(1).await, link(2).await);
+        // The fifth person signs between review and confirmation.
+        let initial = console_snapshot(&app, &c, &s, id).await;
+        let early = json!({"action":"correct","changes":[{"id":"5","name":"Other","email":"other@example.test","order":1}]});
+        let ask = async |path: &str, data: &Value| {
+            write(
+                &app,
+                &c,
+                &s,
+                "POST",
+                &format!("envelopes/{id}/{path}"),
+                initial["revision"].as_str(),
+                data,
+            )
+            .await
+        };
+        let preview: Value =
+            serde_json::from_str(&body(ask("review", &early).await).await).unwrap();
+        assert!(preview["token"].is_string());
+        let writer = common::signer_writer(&e, id, 5).await;
+        let target = Target::new(&e.api, &writer, id, None);
+        for action in [
+            Action::Delivered { recipient_id: 5 },
+            Action::Completed { recipient_id: 5 },
+        ] {
+            write_envelope(&target, Retry::Fresh, |fresh| {
+                let mut change =
+                    Change::new(apply(&fresh.state(), &action, target.now).unwrap(), ());
+                if matches!(action, Action::Completed { .. }) {
+                    change.signing = Some(SigningChange {
+                        recipient: fresh
+                            .recipients
+                            .iter()
+                            .find(|r| r.recipient_id == 5)
+                            .unwrap()
+                            .clone(),
+                        values: Some(std::collections::BTreeMap::from([(
+                            fresh.tabs[0].tab_id.0,
+                            fields::Value::Text("Mine".into()),
+                        )])),
+                        session: SessionChange::End,
+                    });
+                }
+                Ok(change)
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            ask(
+                "actions/correct",
+                &json!({"proposal":early,"token":preview["token"],"acknowledged":[]})
+            )
+            .await
+            .status(),
+            412
+        );
+        let count = async || {
+            query_counts(
+                &e,
+                "SELECT count(*), count(*), count(*) FROM email_outbox WHERE kind='invitation'",
+            )
+            .await
+            .0
+        };
+        let before = count().await;
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let post = async |what: &str, input: &Value| {
+            write(
+                &app,
+                &c,
+                &s,
+                "POST",
+                &format!("envelopes/{id}/{what}"),
+                snap["revision"].as_str(),
+                input,
+            )
+            .await
+        };
+        let read = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
+        let proposal = json!({"action":"correct","changes":[
+            {"id":"1","name":"A","email":"a@example.test","order":1},
+            {"id":"3","name":"Person 3","email":"person3@example.test","order":1}
+        ],"resend":resend});
+        let review = read(post("review", &proposal).await).await;
+        assert_eq!(review["errors"], json!([]), "{review}");
+        let mut emails: Vec<_> = review["mail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["when"] == "now")
+            .map(|m| m["email"].as_str().unwrap())
+            .collect();
+        emails.sort();
+        let mut expected = vec!["a@example.test", "person3@example.test"];
+        if resend {
+            expected.insert(1, "person2@example.test");
+        }
+        assert_eq!(emails, expected);
+        for invalid in [
+            json!({"action":"resend","resend":false}),
+            json!({"action":"void","changes":[]}),
+            json!({"action":"correct","changes":[]}),
+            json!({"action":"send","reason":null}),
+        ] {
+            assert_eq!(post("review", &invalid).await.status(), 400);
+        }
+        let mut bad = proposal.clone();
+        bad["changes"][1]["email"] = json!("bad");
+        let problem = read(post("review", &bad).await).await;
+        assert_eq!(problem["errors"][0]["target"], "person");
+        assert_eq!(problem["errors"][0]["path"], "3");
+        let blank = post("review", &json!({"action":"void","reason":"  "})).await;
+        let refusal = read(blank).await;
+        assert!(refusal["token"].is_null());
+        assert!(!refusal["errors"].as_array().unwrap().is_empty());
+        let given =
+            json!({"proposal":proposal,"token":review["token"],"acknowledged":review["warnings"]});
+        let refused = read(post("review", &early).await).await;
+        assert_eq!(refused["errors"][0]["path"], "5");
+        assert_eq!(count().await, before);
+        for _ in 0..2 {
+            let saved = read(post("actions/correct", &given).await).await;
+            assert_eq!(saved["snapshot"]["revision"], "4");
+            assert_eq!(count().await - before, expected.len() as i64);
+        }
+        let mut tx = e.store.begin().await.unwrap();
+        let viewer = signxline_store::Viewer {
+            user: e.sender_a.id,
+            admin: false,
+        };
+        let tabs = tx
+            .tabs(e.a.id, &viewer, id, &Default::default())
+            .await
+            .unwrap();
+        assert_eq!(tabs[0].value, "Mine");
+        // Correction wins the other race. Only A loses the old link.
+        for (token, opens) in [(a, false), (b, true)] {
+            let result = tx
+                .open_signing_link(
+                    random::hash(&token),
+                    uuid::Uuid::new_v4(),
+                    [9; 32],
+                    common::t0(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(result, signxline_store::LinkUse::Opened(..)),
+                opens
+            );
+        }
+        tx.rollback().await.unwrap();
+        for proposal in [
+            json!({"action":"resend"}),
+            json!({"action":"void","reason":"Wrong file"}),
+        ] {
+            let snap = console_snapshot(&app, &c, &s, id).await;
+            let call = async |what: &str, data: &Value| {
+                read(
+                    write(
+                        &app,
+                        &c,
+                        &s,
+                        "POST",
+                        &format!("envelopes/{id}/{what}"),
+                        snap["revision"].as_str(),
+                        data,
+                    )
+                    .await,
+                )
+                .await
+            };
+            let review = call("review", &proposal).await;
+            let mails = review["mail"].as_array().unwrap();
+            assert!(!mails.is_empty());
+            let void = proposal["action"] == "void";
+            if void {
+                assert!(mails.iter().all(|m| m["kind"] == "voided"));
+            } else {
+                assert_eq!(mails.len(), 3);
+            }
+            let given = json!({"proposal":proposal,"token":review["token"],"acknowledged":[]});
+            let saved = call(
+                if void {
+                    "actions/void"
+                } else {
+                    "actions/resend"
+                },
+                &given,
+            )
+            .await;
+            if void {
+                assert_eq!(saved["snapshot"]["status"], "voided");
+                assert!(
+                    !saved["snapshot"]["rights"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("correct"))
+                );
+            }
+        }
+    }
 }

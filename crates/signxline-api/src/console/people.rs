@@ -55,7 +55,7 @@ pub(super) struct Person {
     incomplete: bool,
     has_code: bool,
     /// A rule or a host names them, so they can't be changed here.
-    locked: bool,
+    pub locked: bool,
 }
 
 /// Whether rules rest on who is in the envelope and in which order.
@@ -85,7 +85,7 @@ pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
             row.host.is_some(),
         ),
         has_code: row.access_code_hash.is_some(),
-        locked: all || row.host.is_some(),
+        locked: all || row.host.is_some() || !row.status.is_unacted(),
     };
     fresh.recipients.iter().map(person).collect()
 }

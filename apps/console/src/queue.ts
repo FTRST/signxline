@@ -25,6 +25,8 @@ export interface Work {
   // Settings of fields being typed, by the field's ID, not applied yet.
   originals?: Record<string, PropertiesEdit>;
   settings?: Record<string, PropertiesEdit>;
+  // Sent envelopes can have a pending action but never draft edits.
+  staging?: boolean;
   // An action whose outcome isn't known yet. Nothing repeats it by itself.
   action?: Attempt<ActionRequest>;
   // The server refused the last edits of fields for good. They are dropped.
@@ -67,8 +69,15 @@ export function track(fresh: Snapshot) {
     } else work.base = fresh;
     return;
   }
-  if (fresh.rights.includes("save")) works.set(fresh.id, start(fresh, work));
+  if (work?.staging) {
+    work.base = fresh;
+    work.revision = fresh.revision;
+  } else if (fresh.rights.includes("save")) works.set(fresh.id, start(fresh, work));
   else works.delete(fresh.id);
+}
+
+export function stageAction(fresh: Snapshot) {
+  works.set(fresh.id, { ...start(fresh), staging: true });
 }
 
 function start(fresh: Snapshot, old?: Work): Work {
@@ -83,16 +92,16 @@ export function work(id: string) { return works.get(id); }
 export function abandon(id: string) { works.delete(id); }
 export function opened(): string | undefined { return works.keys().next().value; }
 export function changed(work: Work) {
-  return !!work.action || !!work.upload || !!work.form || Object.keys(work.settings ?? {}).length > 0 || edited(work);
+  return !!work.staging || !!work.action || !!work.upload || !!work.form || Object.keys(work.settings ?? {}).length > 0 || edited(work);
 }
 /** Whether files and people can change. One such change at a time, made on what is shown. */
 export function ready(work: Work) {
-  return !work.upload && work.state !== "saving" && work.state !== "failed" && work.pending.every(e => "value" in e);
+  return !work.staging && !work.upload && work.state !== "saving" && work.state !== "failed" && work.pending.every(e => "value" in e);
 }
 /** Whether fields can be placed. That doesn't wait for the save of others. */
 export function placeable(work: Work) {
   const all = [...work.attempt?.request.batch.edits ?? [], ...work.pending];
-  return !work.upload && !work.halted && work.state !== "failed" && all.every(e => "value" in e || ofField(e));
+  return !work.staging && !work.upload && !work.halted && work.state !== "failed" && all.every(e => "value" in e || ofField(e));
 }
 type FieldEdit = PlaceEdit | PropertiesEdit | Edit & { op: "duplicate" | "delete" };
 const ofField = (e: Edit): e is FieldEdit => ["place", "properties", "duplicate", "delete"].includes(e.op);
@@ -216,7 +225,7 @@ function needed(work: Work, e: Edit, i: number, edits: Edit[]) {
 
 export function enqueue(id: string, edits: Edit[]): void {
   const work = works.get(id);
-  if (!work) return;
+  if (!work || work.staging) return;
   work.refused = false;
   work.pending = merge(work.pending, edits)
     .filter((e, i, all) => needed(work, e, i, all));

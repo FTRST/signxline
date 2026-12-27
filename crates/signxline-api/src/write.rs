@@ -1944,7 +1944,7 @@ where
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
-    if fresh.envelope.status == EnvelopeStatus::Created {
+    if fresh.envelope.status == EnvelopeStatus::Created || target.writer.guard.is_some() {
         if !tx
             .lock_envelope(account, &viewer, envelope_id)
             .await
@@ -1977,7 +1977,10 @@ where
         if crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?
             == crate::timers::Gate::Expired
         {
-            tx.commit().await.map_err(store_error)?;
+            // A review or refused confirmation must leave expiry to the timer.
+            if target.writer.guard.is_none() {
+                tx.commit().await.map_err(store_error)?;
+            }
             return Err(ApiError::EnvelopeInvalidStatus.into());
         }
     }

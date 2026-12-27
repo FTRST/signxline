@@ -215,6 +215,11 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     }
     if editable && locks.is_empty() {
         rights.push("save");
+    } else if row.status.is_open() && locks.is_empty() {
+        if people.iter().any(|p| !p.locked) {
+            rights.push("correct");
+        }
+        rights.extend(["resend", "void"]);
     }
     Ok(Snapshot {
         version: row.version,

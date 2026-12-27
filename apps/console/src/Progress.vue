@@ -2,9 +2,10 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { LostSession, Refused, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
 import { dates, zone, label } from "./display";
+import Correct from "./Correct.vue";
 import Draft from "./Draft.vue";
 import Pages from "./Pages.vue";
-import { abandon, gone, changed, flush, track, work } from "./queue";
+import { abandon, gone, changed, flush, stageAction, track, work } from "./queue";
 import { en } from "./strings";
 import { mayLeave, visible } from "./switch";
 import Workflow from "./Workflow.vue";
@@ -12,6 +13,7 @@ import Workflow from "./Workflow.vue";
 const props = defineProps<{ id: string }>();
 const emit = defineEmits<{ back: [saved: boolean]; lost: []; unavailable: [] }>();
 const words = {
+  correct: "Correct", resend: "Resend", void: "Void",
   back: "Back to envelopes", turns: "Routing", history: "History", files: "Files",
   signed: "Signed", working: "Working copy", message: "Message",
   order: (n: number) => `Order ${new Intl.NumberFormat().format(n)}`,
@@ -64,7 +66,19 @@ function failed(error: unknown, again: () => Promise<void>) {
   else if (!unavailable.value) retry.value = again;
 }
 
-const draft = computed(() => work(props.id));
+const tracked = computed(() => work(props.id));
+const draft = computed(() => tracked.value?.staging ? undefined : tracked.value);
+const mode = ref<"correct" | "void" | "resend">();
+function start(action: NonNullable<typeof mode.value>) {
+  stageAction(detail.value!);
+  mode.value = action;
+}
+async function cancel() {
+  abandon(props.id);
+  mode.value = undefined;
+  await nextTick();
+  heading.value?.focus();
+}
 watch(() => draft.value?.halted, reason => { if (reason === "gone") clearEnvelope(); }, { flush: "sync", immediate: true });
 // What a save or a conflict brought is newer than what was loaded.
 watch(() => draft.value?.fresh ?? draft.value?.base, shown => {
@@ -78,6 +92,7 @@ function store() {
 }
 
 async function sent(now: Snapshot) {
+  if (mode.value) await cancel();
   track(now);
   detail.value = now;
   stale = true;
@@ -88,7 +103,7 @@ async function sent(now: Snapshot) {
 
 let leaving = false;
 async function settled() {
-  const dirty = () => !!draft.value && changed(draft.value);
+  const dirty = () => !!tracked.value && changed(tracked.value);
   // The first click saves what is left. A second one, or a failure, asks.
   if (detail.value && dirty() && !leaving) {
     leaving = true;
@@ -103,10 +118,14 @@ async function settled() {
   }
   if (!active || !mayLeave(dirty(), dirty() && window.confirm(words.abandon))) return false;
   abandon(props.id);
+  mode.value = undefined;
   return true;
 }
 async function leave() { if (await settled()) emit("back", stale); }
-async function refresh() { if (await settled()) await load(); }
+async function refresh() {
+  if (mode.value) await load(true);
+  else if (await settled()) await load();
+}
 
 async function load(keep = false) {
   if (unavailable.value) return;
@@ -143,7 +162,7 @@ function look() {
   clearTimeout(timer);
   if (!active || !preparing.value || retry.value) return;
   timer = setTimeout(async () => {
-    if (!document.hidden && !(draft.value && (changed(draft.value) || draft.value.state !== "saved"))) await load(true);
+    if (!mode.value && !document.hidden && !(draft.value && (changed(draft.value) || draft.value.state !== "saved"))) await load(true);
     look();
   }, 2000);
 }
@@ -183,6 +202,12 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
   <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="heading?.focus()" @sent="sent" />
   <template v-if="detail">
+    <Correct v-if="mode && tracked" :mode="mode" :work="tracked" @cancel="cancel" @sent="sent" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
+    <div v-else-if="!draft" class="actions">
+      <button v-if="detail.rights.includes('correct')" @click="start('correct')">{{ words.correct }}</button>
+      <button v-if="detail.rights.includes('resend')" @click="start('resend')">{{ words.resend }}</button>
+      <button v-if="detail.rights.includes('void')" @click="start('void')">{{ words.void }}</button>
+    </div>
     <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
     <dl>
       <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>
@@ -215,3 +240,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
     </ul>
   </template>
 </template>
+
+<style scoped>
+.actions button { min-height: 2.75rem; }
+</style>

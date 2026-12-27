@@ -1,4 +1,4 @@
-import { LostSession, Refused, confirm, receipt, snapshot, type ActionRequest, type Snapshot } from "./api";
+import { LostSession, Refused, confirm, receipt, snapshot, type ActionRequest, type Correction, type Person, type Snapshot } from "./api";
 import { retention, work, type Work } from "./queue";
 
 /** `unknown`: no answer came, and the server has no record of the action either. `expired`: it can't be known any more. */
@@ -52,4 +52,11 @@ async function outcome(request: ActionRequest): Promise<Snapshot | undefined> {
     throw error;
   }
   return snapshot(request);
+}
+
+export function differences(before: Person[], after: Correction[]): Correction[] {
+  return after.filter(row => {
+    const old = before.find(p => p.id === row.id);
+    return old && (row.name !== old.name || row.email !== old.email || row.order !== old.order);
+  });
 }

@@ -339,7 +339,8 @@ export function prepare(input: Id): Promise<Snapshot> {
   return postDraft("envelopes" + envelope(input) + "/preparation", crypto.randomUUID(), "{}");
 }
 
-export interface Proposal { action: "send" }
+export type Correction = Pick<Person, "id" | "name" | "email" | "order">;
+export type Proposal = { action: "send" | "resend" } | { action: "correct"; changes: Correction[]; resend: boolean } | { action: "void"; reason: string };
 export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
 export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
 /** Sent `now`, `later` with their turn, or at the `end`. */

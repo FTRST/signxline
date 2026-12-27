@@ -1,16 +1,28 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { act } from "./actions";
-import { LostSession, Refused, review, type Delivery, type MailInfo, type Problem, type Review, type Snapshot } from "./api";
+import { LostSession, Refused, review, type Proposal, type Delivery, type MailInfo, type Problem, type Review, type Snapshot } from "./api";
 import { label, localInstant, zone } from "./display";
 import { changed, flush, work as current, type Work } from "./queue";
 import { effect, kinds, labels, place } from "./strings";
 import { visible } from "./switch";
 
-const props = defineProps<{ work: Work }>();
+const props = defineProps<{ work: Work; proposal?: Proposal }>();
+const proposed = computed<Proposal>(() => props.proposal ?? { action: "send" });
+const button = computed(() => {
+  const p = proposed.value;
+  if (p.action === "correct") return p.resend ? words.bothActions : words.apply;
+  return p.action === "void" ? words.void : words.resend;
+});
 const emit = defineEmits<{ unavailable: []; lost: []; stale: []; close: []; show: [problem: Problem]; sent: [snapshot: Snapshot] }>();
 const count = new Intl.NumberFormat();
 const words = {
+  cancel: "Cancel", now: "Right away", revised: "The action changed. Check the new review.",
+  apply: "Apply", bothActions: "Apply and resend", void: "Void envelope", resend: "Resend invitations",
+  action: {
+    unknown: "The outcome is unknown. Try again to check before repeating the same request.",
+    expired: "The receipt expired. Check the envelope before trying again.", sending: "Applying…",
+  },
   title: "Review before sending", back: "Back to editing", again: "Review again", nothing: "Nothing has been sent.",
   phases: {
     saving: "Saving your changes…", preparing: "The files are being prepared. The review starts by itself.",
@@ -31,10 +43,13 @@ const words = {
   envelope: { noFiles: "There is no file.", noPeople: "There is nobody who has to act.",
     datePassed: "The time it was planned to be sent at has passed. Set a new one where the envelope was made.",
     ENVELOPE_IS_INCOMPLETE: "Something is missing in the envelope.",
-    ENVELOPE_INVALID_STATUS: "The envelope can't be sent in its present state." },
+    ENVELOPE_INVALID_STATUS: "This can't be done in the present state of the envelope." },
   file: { waiting: "is not prepared yet.", failed: "could not be prepared.",
     PDF_VALIDATION_FAILED: "can't be completed: a text in it or in its fields can't be drawn." },
-  person: { role: "has a role without a name or an email address." },
+  person: { role: "has a role without a name or an email address.",
+    INVALID_EMAIL_ADDRESS_FOR_RECIPIENT: "needs a valid email address.",
+    RECIPIENT_UPDATE_FAILED: "has already opened or finished it and can't be changed.",
+    ENVELOPE_INVALID_STATUS: "can't have a turn before somebody who has already opened it." },
   field: { clipped: "The text doesn't fit into the field, not even in the smallest size. Make the field larger or the text shorter." },
   text: { missing: "may be the missing text that caused preparation to fail." },
   other: (code: string) => `The server refused it: ${code}`,
@@ -53,11 +68,12 @@ const words = {
   subject: "Subject", body: "Message",
   mails: "Emails", when: { soon: "Within a few minutes, unless the application opens the page itself", maybe: "Only if the rule selects this person", now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
   nobody: "None.", someone: "Not known yet",
-  mail: { invitation: "Invitation", completed: "Completed files" },
+  mail: { voided: "Notice that it is void", invitation: "Invitation", completed: "Completed files" },
   deadlines: "Deadlines", due: { reminder: "Reminder", warning: "Expiry warning", send: "Will be sent", resume: "Pause ends", expire: "Expires" },
   counted: "The time until it expires is counted from now here, but starts when the envelope is sent.",
 };
 type Phase = keyof typeof words.phases;
+const phases = computed(() => props.proposal ? { ...words.phases, ...words.action } : words.phases);
 const phase = ref<Phase>("saving");
 const made = ref<Review>();
 const differs = ref(false);
@@ -80,11 +96,11 @@ async function run() {
     await flush(props.work.id);
     if (stopped()) return;
     const now = current(props.work.id);
-    if (!now || changed(now)) return void (phase.value = "unsaved");
-    if (preparing.value) return void (phase.value = "preparing");
+    if (!now || (!props.proposal && changed(now))) return void (phase.value = "unsaved");
+    if (!props.proposal && preparing.value) return void (phase.value = "preparing");
     phase.value = "asking";
     const revision = now.revision;
-    const answer = await review({ id: now.id, revision, proposal: { action: "send" } });
+    const answer = await review({ id: now.id, revision, proposal: proposed.value });
     if (stopped()) return;
     if (current(now.id)?.revision !== revision) return void (phase.value = "changed");
     made.value = answer;
@@ -108,10 +124,10 @@ async function confirm(again = false) {
   if (phase.value === "sending" || (!again && !token)) return;
   runs++;
   phase.value = "sending";
-  const proposal = { action: "send" } as const;
+  const proposal = proposed.value;
   try {
     const outcome = await act(item, again ? undefined
-      : { id: item.id, revision: item.revision, action: "send", confirmation: { proposal, token: token!, acknowledged: seen.value } });
+      : { id: item.id, revision: item.revision, action: proposal.action, confirmation: { proposal, token: token!, acknowledged: seen.value } });
     if (!active) return;
     if (typeof outcome === "object") return emit("sent", outcome);
     made.value = undefined;
@@ -122,8 +138,12 @@ async function confirm(again = false) {
     if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") return emit("unavailable");
     // It was refused for good. A new review says why, or shows what is different.
     differs.value = true;
-    if (error instanceof Refused && error.code !== "REVIEW_CHANGED") emit("stale");
-    await run();
+    if (error instanceof Refused && error.code !== "REVIEW_CHANGED") {
+      emit("stale");
+      made.value = undefined;
+      phase.value = "changed";
+    }
+    if (!props.proposal || phase.value !== "changed") await run();
   }
   await nextTick();
   heading.value?.focus();
@@ -170,17 +190,18 @@ const groups = computed(() => {
 });
 const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const).map(when =>
   ({ when, rows: made.value?.mail.filter(m => m.when === when) ?? [] as MailInfo[] }))
-  .filter(({ when, rows }) => rows.length || (when !== "maybe" && when !== "soon")));
+  .filter(({ when, rows }) => rows.length || (props.proposal ? when === "now" : when !== "maybe" && when !== "soon")));
 </script>
 
 <template>
   <section>
-    <h3 ref="heading" tabindex="-1">{{ words.title }}</h3>
-    <p>{{ words.nothing }}</p>
-    <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ words.back }}</button>
-    <p v-if="differs && phase === 'done'" role="alert">{{ words.differs }}</p>
+    <h3 ref="heading" tabindex="-1">{{ proposal ? button : words.title }}</h3>
+    <p v-if="!proposal">{{ words.nothing }}</p>
+    <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ proposal?.action === "resend" ? words.cancel : words.back }}</button>
+    <p v-if="differs && phase === 'done'" role="alert">{{ proposal ? words.revised : words.differs }}</p>
     <p :role="alarming ? 'alert' : 'status'">
-      {{ words.phases[phase] }}<template v-if="made?.token && phase === 'done'">{{ words.ready }}</template>
+      {{ phases[phase] }}
+      <template v-if="!proposal && made?.token && phase === 'done'">{{ words.ready }}</template>
     </p>
     <button v-if="phase === 'unknown'" type="button" @click="confirm(true)">{{ words.retry }}</button>
     <button v-else-if="alarming" type="button" @click="run">{{ words.again }}</button>
@@ -205,6 +226,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
             </li>
           </ul>
         </section>
+        <template v-if="!proposal">
         <h4>{{ words.files }}</h4>
         <ol><li v-for="file in base.documents" :key="file.id"><bdi>{{ visible(file.name) }}</bdi> · {{ words.pages(file.pages) }}</li></ol>
         <h4>{{ words.turns }}</h4>
@@ -231,9 +253,10 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
             </li>
           </ul>
         </section>
+        </template>
         <h4>{{ words.mails }}</h4>
         <template v-for="{ when, rows } in mails" :key="when">
-          <h5>{{ words.when[when] }}</h5>
+          <h5>{{ proposal && when === 'now' ? words.now : words.when[when] }}</h5>
           <p v-if="!rows.length">{{ words.nobody }}</p>
           <ul v-else>
             <li v-for="(row, i) in rows" :key="i">
@@ -241,14 +264,16 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
             </li>
           </ul>
         </template>
+        <template v-if="!proposal">
         <h4>{{ words.deadlines }}</h4>
         <p v-for="(due, i) in made.deadlines" :key="i">{{ label(words.due, due.kind) }}<template v-if="due.person"> · <bdi>{{ visible(due.person) }}</bdi></template>: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
         <p v-if="made.deadlines.some(d => d.kind === 'expire')">{{ words.counted }}</p>
         <p>{{ labels.notices }}: {{ effect(base.notice, base.defaults).join(" ") }}</p>
         <p v-if="plan">{{ words.planned(localInstant(plan.at, zone)) }} <template v-if="pause">{{ words.both }}</template></p>
         <p v-else-if="pause">{{ words.paused }}</p>
-        <button type="button" :disabled="phase !== 'done' || seen.length < warnings.length"
-          :aria-describedby="seen.length < warnings.length ? 'unseen' : undefined" @click="confirm()">{{ plan ? words.plan : words.confirm }}</button>
+        </template>
+        <button type="button" :disabled="!made.token || (proposal?.action === 'resend' && !made.mail.length) || phase !== 'done' || seen.length < warnings.length"
+          :aria-describedby="seen.length < warnings.length ? 'unseen' : undefined" @click="confirm()">{{ proposal ? button : plan ? words.plan : words.confirm }}</button>
         <span v-if="seen.length < warnings.length" id="unseen"> {{ words.unseen }}</span>
       </template>
     </template>

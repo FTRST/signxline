@@ -19,12 +19,18 @@ use std::sync::OnceLock;
 #[serde(rename_all = "camelCase")]
 pub(super) enum Action {
     Send,
+    Correct,
+    Resend,
+    Void,
 }
 
 impl Action {
     pub fn name(self) -> &'static str {
         match self {
             Self::Send => "send",
+            Self::Correct => "correct",
+            Self::Resend => "resend",
+            Self::Void => "void",
         }
     }
 }
@@ -33,6 +39,103 @@ impl Action {
 #[serde(deny_unknown_fields)]
 pub(super) struct Proposal {
     pub action: Action,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    changes: Option<Vec<Correction>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    resend: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reason: Option<String>,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Correction {
+    id: String,
+    name: String,
+    email: String,
+    order: u32,
+}
+
+impl Proposal {
+    fn change(
+        &self,
+        fresh: &crate::write::Fresh,
+        now: OffsetDateTime,
+        person: &OnceLock<String>,
+    ) -> Result<crate::write::Change<()>, ApiError> {
+        use crate::{
+            envelopes::transition_error,
+            recipients::{self, PersonEdit, RecipientInput},
+        };
+        use signxline_core::envelope::{Action as Core, apply};
+        let mut change = fresh.unchanged();
+        if self.action == Action::Correct {
+            if people::ruled(fresh) || fresh.recipients.iter().any(|r| r.host.is_some()) {
+                return Err(ApiError::EnvelopeInvalidStatus);
+            }
+            let mut seen = std::collections::HashSet::new();
+            for c in self.changes.iter().flatten() {
+                let mut edit = || {
+                    let id = recipients::checked_id(&c.id)?;
+                    let row = fresh
+                        .recipients
+                        .iter()
+                        .find(|r| r.recipient_id == id)
+                        .ok_or(ApiError::InvalidRequestParameter)?;
+                    if !row.status.is_unacted() || !seen.insert(id) {
+                        return Err(ApiError::RecipientUpdateFailed);
+                    }
+                    let input =
+                        RecipientInput::person(c.name.clone(), c.email.clone(), c.order, None);
+                    let edit = PersonEdit::Put(Some(id), row.kind, Box::new(input), None);
+                    recipients::edit_people(fresh, vec![edit], &mut change, now)
+                };
+                edit().inspect_err(|_| {
+                    let _ = person.set(c.id.clone());
+                })?;
+            }
+            if change.recipients_changed.is_empty() {
+                return Err(ApiError::InvalidRequestParameter);
+            }
+            if self.resend == Some(true) {
+                change.take(apply(&change.state, &Core::Resend, now).map_err(transition_error)?);
+                change.resend = true;
+            }
+        } else {
+            let action = match self.action {
+                Action::Void => Core::Void {
+                    reason: self.reason.clone().unwrap_or_default(),
+                },
+                Action::Resend => Core::Resend,
+                _ => return Err(ApiError::InvalidRequestParameter),
+            };
+            change.take(
+                fresh
+                    .sender_action(&action, now)
+                    .map_err(transition_error)?,
+            );
+            change.resend = self.action == Action::Resend;
+        }
+        Ok(change)
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -88,6 +191,7 @@ pub(super) struct Trial {
     writer: Writer,
     id: EnvelopeId,
     version: u64,
+    proposal: Proposal,
     seal: Seal,
 }
 
@@ -96,6 +200,7 @@ pub(super) struct Guarded {
     writer: Writer,
     id: EnvelopeId,
     version: u64,
+    proposal: Proposal,
 }
 
 pub(super) enum Begun {
@@ -124,16 +229,29 @@ pub(super) async fn begin(
     let gathered = Gathered::read_in(ctx.tx, &target)
         .await?
         .ok_or(ApiError::Busy)?;
-    if gathered.fresh.envelope.status != EnvelopeStatus::Created {
-        return Err(ApiError::EnvelopeInvalidStatus);
+    if (proposal.action != Action::Correct
+        && (proposal.changes.is_some() || proposal.resend.is_some()))
+        || (proposal.action != Action::Void && proposal.reason.is_some())
+        || (proposal.action == Action::Correct
+            && proposal.changes.as_ref().is_none_or(Vec::is_empty))
+    {
+        return Err(ApiError::InvalidRequestParameter);
     }
-    let dates = ctx.tx.account_dates(writer.account.id).await;
-    let errors = problems(ctx.state, &gathered, &dates.map_err(store_error)?, ctx.now)?;
-    if !errors.is_empty() {
-        return Ok(Begun::Refused(Review {
-            errors,
-            ..Review::default()
-        }));
+    if proposal.action == Action::Send {
+        if gathered.fresh.envelope.status != EnvelopeStatus::Created {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+        let dates = ctx.tx.account_dates(writer.account.id).await;
+        let errors = problems(ctx.state, &gathered, &dates.map_err(store_error)?, ctx.now)?;
+        if !errors.is_empty() {
+            return Ok(Begun::Refused(Review {
+                errors,
+                ..Review::default()
+            }));
+        }
+    } else if !gathered.fresh.envelope.status.is_open() || crate::workflow::unknown(&gathered.fresh)
+    {
+        return Err(ApiError::EnvelopeInvalidStatus);
     }
     let seal = Seal {
         key: hmac::Key::new(hmac::HMAC_SHA256, ctx.secret.expose().as_bytes()),
@@ -146,6 +264,7 @@ pub(super) async fn begin(
         writer,
         id,
         version,
+        proposal: proposal.clone(),
         seal,
     })))
 }
@@ -208,7 +327,7 @@ fn problems(
     Ok(all)
 }
 
-/// What a refusal by the send itself is about.
+/// What the refused action was about.
 fn refused(error: ApiError) -> Result<Problem, ApiError> {
     use ApiError::*;
     let path = match &error {
@@ -234,7 +353,21 @@ fn refused(error: ApiError) -> Result<Problem, ApiError> {
 impl Guarded {
     /// Runs the action. The receipt tells whether it came through.
     pub async fn run(self, state: &ApiState) -> Result<(), WriteError> {
+        self.execute(state, &OnceLock::new()).await
+    }
+
+    async fn execute(self, state: &ApiState, person: &OnceLock<String>) -> Result<(), WriteError> {
         let target = Target::new(state, &self.writer, self.id, None);
+        if self.proposal.action != Action::Send {
+            return crate::write::write_envelope(
+                &target,
+                crate::write::Retry::Never {
+                    version: self.version,
+                },
+                |fresh| self.proposal.change(fresh, target.now, person),
+            )
+            .await;
+        }
         crate::envelopes::send_checked(&target, self.version)
             .await
             .map(|_| ())
@@ -249,6 +382,7 @@ impl Trial {
             writer,
             id: self.id,
             version: self.version,
+            proposal: self.proposal,
         }
     }
 
@@ -263,12 +397,21 @@ impl Trial {
             writer,
             id: self.id,
             version: self.version,
+            proposal: self.proposal,
         };
-        match trial.run(state).await {
+        let person = OnceLock::new();
+        match trial.execute(state, &person).await {
             Err(WriteError::Stopped) => rehearsal.seen.get().cloned().ok_or(ApiError::Internal),
             Err(WriteError::Lost) => return Ok(None),
             Err(WriteError::Refused(error)) => Ok(Review {
-                errors: vec![refused(error)?],
+                errors: vec![{
+                    let mut problem = refused(error)?;
+                    if let Some(id) = person.into_inner() {
+                        problem.target = "person";
+                        problem.path = id;
+                    }
+                    problem
+                }],
                 ..Review::default()
             }),
             Err(error) => Err(error.into()),
@@ -402,7 +545,7 @@ pub(super) async fn effects(
         };
         mails.push(mail(to, m.kind, "now"));
     }
-    if fresh.envelope.status.is_open() {
+    if fresh.envelope.status.is_open() && seal.action != Action::Resend {
         for r in &people {
             let waits = r.kind.can_act() && r.status == RecipientStatus::Created;
             if waits && r.client_user_id.is_none() {
@@ -442,6 +585,10 @@ pub(super) async fn effects(
         errors: Vec::new(),
         deadlines: workflow::due(tx, fresh, target.now).await?,
     };
+    if seal.action != Action::Send {
+        review.warnings.clear();
+        review.delivery.clear();
+    }
     review.token = Some(seal.token(&review, &rows, target.state)?);
     Ok(review)
 }
