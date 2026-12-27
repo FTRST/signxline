@@ -1826,7 +1826,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     document, 10 s and 15 s for a page request. Three kinds of slot run
     them: 2 for sends and tabs after the send, 1 for the job, 2 for page
     images, so that neither page requests nor the job can hold the slots a
-    send waits for.
+    send waits for. One account holds at most half of the send slots,
+    rounded up, as for the job (#73): its sends, tabs after a send and
+    completion trials wait for its share, and that wait counts as waiting
+    for a slot (`503`), so one account cannot keep the others waiting.
   - **Platforms.** Where memory cannot be limited (any system but Linux),
     `serve` refuses to start unless `render.allow_unenforced_memory_limit`
     is true.

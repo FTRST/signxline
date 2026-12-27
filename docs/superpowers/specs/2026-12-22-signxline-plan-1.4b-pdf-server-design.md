@@ -1378,7 +1378,14 @@ waiting for a slot, or for a child to start in it, when its budget ends answers 
 and no body, as a page request does (§8.4): the server was busy, and the
 document is not at fault (D-0149). The three kinds of slot are separate,
 so page requests and background jobs cannot hold the slots a send waits
-for. Each process (`api`, `worker`, `all`) has its own slots (a process
+for. One account holds at most half of a process's send slots, rounded up
+(`send_workers.div_ceil(2)`, as the job's lanes in §9.2): its sends, its
+tabs after a send and its completion trials (whose width is capped at that
+share) wait for its own share first, then for a slot, and both waits count
+as waiting for a slot, so a budget that ends in either answers `503`; tabs
+after a send that waited answer `503` for the whole call (D-0149, #73).
+A send slot asked for without an account is refused as a fault of the
+server (`500`). Each process (`api`, `worker`, `all`) has its own slots (a process
 without the API role starts no `send_workers` or `image_workers`; in the
 role `all` the API and the `prepare_envelope` handler share the one pool),
 so the memory children may use is at most the sum of its slots times `memory_mib`
