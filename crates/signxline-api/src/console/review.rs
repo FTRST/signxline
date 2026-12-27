@@ -54,7 +54,7 @@ pub(super) struct Proposal {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    resend: Option<bool>,
+    pub resend: Option<bool>,
     #[serde(
         default,
         deserialize_with = "present",

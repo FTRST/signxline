@@ -4,6 +4,7 @@ import { onMounted, onUnmounted, ref } from "vue";
 import { accept, clearSession, logout, LostSession, session, switchAccount, type Session } from "./api";
 import { dirty, flushAll, keep } from "./queue";
 import { leaveGuard, visible } from "./switch";
+import { leave, longest, visiting } from "./visit";
 import SessionBar from "./Session.vue";
 
 import List from "./List.vue";
@@ -13,7 +14,10 @@ const identity = ref<Session>();
 const failed = ref(false);
 const unavailable = ref(false);
 
-const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("console") : undefined;
+const visit = visiting();
+const over = ref(false);
+// A visit doesn't depend on the login.
+const channel = !visit && typeof BroadcastChannel === "function" ? new BroadcastChannel("console") : undefined;
 let switching: Promise<Session> | undefined;
 let generation = 0;
 let expiry: number | undefined;
@@ -36,7 +40,8 @@ function clear() {
 function lost() {
   keep();
   clear();
-  failed.value = true;
+  if (visit) void leave().then(gone => { over.value = !gone; });
+  else failed.value = true;
 }
 
 function check() {
@@ -70,9 +75,10 @@ async function load(accountId?: string) {
     if (!(remaining > 0) || (!expected && scope && user.scope !== scope)) return lost();
     switching = undefined;
     accept(user);
-    keep(user.scope, remaining);
+    keep(user.scope, visit ? longest : remaining);
     scope = user.scope;
-    expiry = window.setTimeout(lost, remaining);
+    // Changes have kept a visit open for longer than it said.
+    expiry = window.setTimeout(visit ? check : lost, remaining);
     identity.value = user;
   } catch (error) {
     if (request !== generation) return;
@@ -143,6 +149,7 @@ onUnmounted(() => {
     <div role="status">
       <p v-if="logoutFailed">{{ en.logoutFailed }} <button @click="signOut">{{ en.retry }}</button></p>
       <p v-else-if="unavailable">{{ en.unavailable }} <button @click="check">{{ en.retryLoad }}</button></p>
+      <p v-else-if="over">{{ en.over }}</p>
       <p v-else-if="failed || signedOut">{{ signedOut ? en.signedOut : en.failed }} <a href="/console/login">{{ en.login }}</a></p>
       <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
       <p v-else-if="!identity">{{ signingOut ? en.signingOut : en.loading }}</p>

@@ -3,8 +3,8 @@ use super::{ApiError, Context, EnvelopeId, HeaderMap, Viewer, console, store_err
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use signxline_core::{IntegrationKeyId, Secret};
 use signxline_oauth::random;
-use signxline_store::{Account, ConsoleGrant, Tx, VISIT_LIMIT};
-use time::{Duration, OffsetDateTime};
+use signxline_store::{Account, ConsoleGrant, Tx};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// What a request came in by. It limits the rights of the person.
@@ -55,6 +55,8 @@ pub(super) enum Operation {
     Folders,
     Logout,
     Switch(super::session::AccountChoice),
+    Step(super::visit::StepChange),
+    Finish(super::visit::Finish),
 }
 
 impl Operation {
@@ -67,7 +69,9 @@ impl Operation {
             | Self::Review(_)
             | Self::Act(_)
             | Self::Logout
-            | Self::Switch(_) => true,
+            | Self::Switch(_)
+            | Self::Step(_)
+            | Self::Finish(_) => true,
             Self::Receipt
             | Self::Snapshot(_)
             | Self::History(_)
@@ -104,6 +108,8 @@ impl Operation {
             Self::Folders => "folders",
             Self::Switch(_) => "switch",
             Self::Logout => "logout",
+            Self::Step(_) => "step",
+            Self::Finish(_) => "finish",
         }
     }
 }
@@ -118,9 +124,6 @@ pub(super) struct Authority {
     pub account: Option<Account>,
     pub scope: String,
 }
-
-/// Without a change that long, a visit is over.
-const VISIT_IDLE: Duration = Duration::minutes(30);
 
 /// Whose credential a request has to bring. Only its path says so.
 #[derive(Clone, Copy)]
@@ -158,7 +161,7 @@ pub(super) async fn authenticate(
         let visit = visit
             .filter(|v| verify_slices_are_equal(&v.secret_hash, &hash).is_ok())
             .ok_or(Denied)?;
-        let expires_at = (visit.last_active_at + VISIT_IDLE).min(visit.started_at + VISIT_LIMIT);
+        let expires_at = super::visit::ends_at(&visit);
         if now >= expires_at {
             return Err(Denied);
         }

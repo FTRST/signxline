@@ -1660,6 +1660,9 @@ fault_tx! {
     set_integration_key_disabled(id: IntegrationKeyId, disabled: bool) -> Result<bool, StoreError>;
     insert_console_ticket(hash:[u8;32],ticket:&signxline_store::ConsoleTicket)->Result<(),StoreError>;
     take_console_ticket(hash:[u8;32])->Result<Option<signxline_store::ConsoleTicket>,StoreError>;
+    set_visit_step(id:uuid::Uuid,step:&str)->Result<(),StoreError>;
+    insert_console_exit(id:uuid::Uuid,secret:[u8;32],deadline:OffsetDateTime,redirect:&str)->Result<(),StoreError>;
+    console_exit(id:uuid::Uuid,secret:[u8;32],now:OffsetDateTime)->Result<Option<String>,StoreError>;
     insert_console_visit(visit:&signxline_store::ConsoleVisit)->Result<(),StoreError>;
     hold_console_visit(id:uuid::Uuid)->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
     touch_console_visit(id:uuid::Uuid,now:OffsetDateTime)->Result<(),StoreError>;

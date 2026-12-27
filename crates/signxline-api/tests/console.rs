@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    denied_cells, one_open, visit_ends,
+    denied_cells, one_open, visit_ends, first_exit, moving_limit,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
@@ -5227,6 +5227,284 @@ async fn visit(
     (c, s)
 }
 
+/// What confirms sending the envelope as it is now, with its revision.
+async fn reviewed(
+    app: &Router,
+    c: &str,
+    s: &Value,
+    id: signxline_core::EnvelopeId,
+    proposal: &Value,
+) -> (String, Value) {
+    let snap = console_snapshot(app, c, s, id).await;
+    let revision = snap["revision"].as_str().unwrap().to_owned();
+    let path = format!("envelopes/{id}/review");
+    let answer = write(app, c, s, "POST", &path, Some(&revision), proposal).await;
+    let review: Value = serde_json::from_str(&body(answer).await).unwrap();
+    assert_eq!(review["errors"], json!([]));
+    let given =
+        json!({"proposal":proposal,"token":review["token"],"acknowledged":review["warnings"]});
+    (revision, given)
+}
+
+/// However a visit ends, it ends once and leads back for five minutes.
+async fn first_exit() {
+    use signxline_api::VisitKind::{Console, Correct, Edit, Sender};
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let client = visit_client(&e).await;
+    let definition = json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let draft = async || {
+        let id = e.create_envelope(&token, &definition).await;
+        assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+        id
+    };
+    let read = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
+    let back = async |c: &str, s: &Value| {
+        read(send(&app, &format!("{}/exit", base(s)), c, None, None).await).await
+    };
+    let open = async |c: &str, s: &Value| {
+        let path = format!("{}/session", base(s));
+        send(&app, &path, c, None, None).await.status() == 200
+    };
+    let finish = async |c: &str, s: &Value, outcome: &str| {
+        write(
+            &app,
+            c,
+            s,
+            "POST",
+            "finish",
+            None,
+            &json!({"outcome":outcome}),
+        )
+        .await
+    };
+    let step = async |c: &str, s: &Value, direction: &str| {
+        write(
+            &app,
+            c,
+            s,
+            "POST",
+            "step",
+            None,
+            &json!({"direction":direction}),
+        )
+        .await
+    };
+    let to = |event: &str| json!({"redirect":format!("https://app.example/finish?event={event}")});
+    let with = |event: &str, id: signxline_core::EnvelopeId| json!({"redirect":format!("https://app.example/finish?event={event}&envelopeId={id}")});
+
+    // Two tabs: one cancels while the other sends.
+    let id = draft().await;
+    let (c, s) = visit(&e, &app, client, Sender, Some(id), &json!({})).await;
+    assert_eq!(back(&c, &s).await, json!({}));
+    let (revision, given) = reviewed(&app, &c, &s, id, &json!({"action":"send"})).await;
+    let action = format!("envelopes/{id}/actions/send");
+    let (sent, left) = tokio::join!(
+        write(&app, &c, &s, "POST", &action, Some(&revision), &given),
+        finish(&c, &s, "cancel")
+    );
+    let status = e.read_envelope(id).await.status;
+    let first = if sent.status() == 200 {
+        assert_eq!(left.status(), 401);
+        assert_eq!(read(sent).await, json!({"exit":with("send", id)}));
+        assert_eq!(status, signxline_core::envelope::EnvelopeStatus::Sent);
+        with("send", id)
+    } else {
+        assert_eq!(
+            (sent.status(), left.status().as_u16()),
+            (axum::http::StatusCode::UNAUTHORIZED, 200)
+        );
+        assert_eq!(read(left).await, to("cancel"));
+        assert_eq!(status, signxline_core::envelope::EnvelopeStatus::Created);
+        to("cancel")
+    };
+    // Nothing else is left of it, for its holder and for five minutes.
+    let receipt = format!("receipts/{}", "0".repeat(64));
+    for path in [format!("envelopes/{id}"), receipt] {
+        let r = send(&app, &format!("{}/{path}", base(&s)), &c, None, Some(&s)).await;
+        assert_eq!(r.status(), 401);
+    }
+    assert_eq!(back(&c, &s).await, first);
+    assert_eq!(back("__Secure-signxline_visit=wrong", &s).await, json!({}));
+    assert_eq!(back("", &s).await, json!({}));
+    e.clock.advance(Duration::seconds(299));
+    assert_eq!(back(&c, &s).await, first);
+    e.clock.advance(Duration::seconds(1));
+    assert_eq!(back(&c, &s).await, json!({}));
+
+    // Every other way to end it.
+    let id = draft().await;
+    let mut sent = definition.clone();
+    sent["status"] = json!("sent");
+    let sent = e.create_envelope(&token, &sent).await;
+    let come =
+        async |kind, settings: Value| visit(&e, &app, client, kind, Some(id), &settings).await;
+    let (c, s) = come(Edit, json!({"showBackButton":"false"})).await;
+    assert_eq!(finish(&c, &s, "cancel").await.status(), 403);
+    assert_eq!(read(finish(&c, &s, "save").await).await, with("save", id));
+    let (c, s) = come(Edit, json!({})).await;
+    assert_eq!(read(finish(&c, &s, "error").await).await, to("error"));
+    let (c, s) = come(Console, json!({})).await;
+    assert_eq!(step(&c, &s, "forward").await.status(), 403);
+    assert_eq!(step(&c, &s, "activity").await.status(), 200);
+    let plain = json!({"redirect":"https://app.example/finish"});
+    assert_eq!(read(finish(&c, &s, "save").await).await, plain);
+
+    // The steps, and who may go back.
+    let (c, s) = come(Sender, json!({})).await;
+    for (direction, expected) in [
+        ("back", "Prepare"),
+        ("forward", "Tagger"),
+        ("forward", "Tagger"),
+        ("activity", "Tagger"),
+        ("back", "Prepare"),
+    ] {
+        assert_eq!(read(step(&c, &s, direction).await).await["step"], expected);
+    }
+    let answer = step(&c, &s, "sideways").await;
+    assert!(answer.status().is_client_error());
+    for settings in [
+        json!({"showBackButton":"false"}),
+        json!({"backButtonAction":"redirect"}),
+    ] {
+        let (c, s) = come(Sender, settings).await;
+        assert_eq!(read(step(&c, &s, "forward").await).await["step"], "Tagger");
+        assert_eq!(step(&c, &s, "back").await.status(), 403);
+    }
+
+    // Time runs out: 30 minutes without a change, or two hours. The five
+    // minutes count from then, whenever somebody asks.
+    let (c, s) = come(Sender, json!({})).await;
+    e.clock.advance(Duration::minutes(29));
+    assert_eq!(step(&c, &s, "activity").await.status(), 200);
+    e.clock.advance(Duration::minutes(29));
+    assert!(open(&c, &s).await);
+    assert_eq!(back(&c, &s).await, json!({}));
+    e.clock.advance(Duration::minutes(1));
+    assert!(!open(&c, &s).await);
+    e.clock.advance(Duration::seconds(299));
+    assert_eq!(back(&c, &s).await, to("sessionEnd"));
+    e.clock.advance(Duration::seconds(1));
+    assert_eq!(back(&c, &s).await, json!({}));
+    let (c, s) = come(Sender, json!({})).await;
+    for _ in 0..4 {
+        e.clock.advance(Duration::minutes(29));
+        assert_eq!(step(&c, &s, "activity").await.status(), 200);
+    }
+    e.clock.advance(Duration::minutes(4));
+    // Asking for the way back is enough.
+    assert_eq!(back(&c, &s).await, to("sessionEnd"));
+    let (c, s) = come(Sender, json!({})).await;
+    e.clock.advance(Duration::minutes(35));
+    assert_eq!(back(&c, &s).await, json!({}));
+    let log = "SELECT count(*), count(actor_id), count(client_id) FROM console_access
+        WHERE kind='sessionEnd' AND outcome='success' AND visit_kind='sender'";
+    assert_eq!(query_counts(&e, log).await, (3, 3, 3));
+
+    // A visit that is refused leads nowhere.
+    let (c, s) = come(Sender, json!({})).await;
+    let user = e.sender_a.id;
+    let set = |status| format!("UPDATE app_user SET status='{status}' WHERE id='{user}'").leak();
+    execute(&e, set("closed")).await;
+    assert_eq!(back(&c, &s).await, json!({}));
+    execute(&e, set("active")).await;
+    assert_eq!(back(&c, &s).await, json!({}));
+
+    // A correction is applied or cancelled, a draft can be thrown away.
+    for resend in [false, true] {
+        let (c, s) = visit(&e, &app, client, Correct, Some(sent), &json!({})).await;
+        assert_eq!(finish(&c, &s, "save").await.status(), 403);
+        let snap = console_snapshot(&app, &c, &s, sent).await;
+        let person = &snap["people"][0];
+        let name = format!("Someone {resend}");
+        let change =
+            json!({"id":person["id"],"name":name,"email":person["email"],"order":person["order"]});
+        let proposal = json!({"action":"correct","changes":[change],"resend":resend});
+        let (revision, given) = reviewed(&app, &c, &s, sent, &proposal).await;
+        let path = format!("envelopes/{sent}/actions/correct");
+        let answer = write(&app, &c, &s, "POST", &path, Some(&revision), &given).await;
+        let event = if resend { "send" } else { "save" };
+        assert_eq!(read(answer).await, json!({"exit":with(event, sent)}));
+        assert!(!open(&c, &s).await);
+    }
+    let (c, s) = come(Sender, json!({})).await;
+    let proposal = json!({"action":"move","folder":"recyclebin"});
+    let (revision, given) = reviewed(&app, &c, &s, id, &proposal).await;
+    let path = format!("envelopes/{id}/actions/move");
+    e.faults.set_commit(common::CommitMode::Fail);
+    let answer = write(&app, &c, &s, "POST", &path, Some(&revision), &given).await;
+    assert_eq!(answer.status(), 500);
+    e.faults.set_commit(common::CommitMode::Pass);
+    assert!(open(&c, &s).await);
+    // The answer is lost after the commit: the way back is still there.
+    e.faults.set_commit(common::CommitMode::Unclear);
+    let answer = write(&app, &c, &s, "POST", &path, Some(&revision), &given).await;
+    e.faults.set_commit(common::CommitMode::Pass);
+    assert_ne!(answer.status(), 200);
+    assert_eq!(back(&c, &s).await, to("cancel"));
+}
+
+/// Another tab extends the visit while a confirmed send is on its way: before
+/// each of its transactions in turn.
+async fn moving_limit() {
+    use signxline_core::envelope::EnvelopeStatus;
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let client = visit_client(&e).await;
+    let definition = json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let mut drafts = Vec::new();
+    for _ in 0..12 {
+        drafts.push(e.create_envelope(&token, &definition).await);
+    }
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let pause = || e.faults.pause_at.lock().unwrap().push("begin");
+    let mut last = 0;
+    for (stop, id) in (1..).zip(drafts) {
+        let kind = signxline_api::VisitKind::Sender;
+        let (c, s) = visit(&e, &app, client, kind, Some(id), &json!({})).await;
+        let (revision, given) = reviewed(&app, &c, &s, id, &json!({"action":"send"})).await;
+        e.clock.advance(Duration::minutes(29));
+        let path = format!("envelopes/{id}/actions/send");
+        let sending = write(&app, &c, &s, "POST", &path, Some(&revision), &given);
+        let mut sending = std::pin::pin!(sending);
+        let (mut seen, mut sent) = (0, false);
+        pause();
+        let answer = loop {
+            tokio::select! {
+                answer = &mut sending => break answer,
+                () = e.faults.reached.notified() => {
+                    seen += 1;
+                    if seen == stop {
+                        let stay = json!({"direction":"activity"});
+                        let stayed = write(&app, &c, &s, "POST", "step", None, &stay).await;
+                        // After the write the visit is over.
+                        sent = e.read_envelope(id).await.status == EnvelopeStatus::Sent;
+                        assert_eq!(stayed.status(), if sent { 401 } else { 200 });
+                        e.clock.advance(Duration::minutes(2));
+                    } else {
+                        pause();
+                    }
+                    e.faults.release.notify_one();
+                }
+            }
+        };
+        e.faults.pause_at.lock().unwrap().clear();
+        assert_eq!(answer.status(), 200, "{stop}: {}", said_by(answer).await);
+        if sent {
+            break;
+        }
+        last = stop;
+    }
+    // Two pauses at the beginning of each. The write is at least the second.
+    assert!((3..12).contains(&last), "{last}");
+}
+
 /// The text of any answer.
 async fn said_by(r: Response) -> String {
     let bytes = to_bytes(r.into_body(), 1 << 20).await.unwrap();
@@ -5374,11 +5652,16 @@ async fn visit_ends() {
     let mut mixed = s.clone();
     mixed["csrf"] = session["csrf"].clone();
     assert_eq!(edit(&c, &mixed, "No").await, 403);
+    let saved_from = console_snapshot(&app, &c, &s, id).await;
     assert_eq!(edit(&c, &s, "Yes").await, 200);
     // Neither does a receipt of one help another.
-    let request = random::hash("receipt");
+    let revision = saved_from["revision"].as_str();
+    let input = json!({"edits":[{"op":"setSubject","value":"Yes"}]});
+    let request = random::hash(&format!("{file}{revision:?}{input}"));
     let request: String = request.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(get(&c, &s, &format!("receipts/{request}")).await, 404);
+    let receipt = format!("receipts/{request}");
+    assert_eq!(get(&c, &s, &receipt).await, 200);
+    assert_eq!(get(&c2, &s2, &receipt).await, 404);
     assert_eq!(get(&c2, &s2, "envelopes").await, 200);
     for path in ["account", "logout"] {
         let data = if path == "account" {

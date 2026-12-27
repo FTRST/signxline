@@ -52,6 +52,15 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .route("/console/open/{ticket}", get(visit::open))
         .merge(operations("/console/api", &state))
         .merge(operations("/console/visit/{visit}/api", &state))
+        .route(
+            "/console/visit/{visit}/api/step",
+            post(|s, h, u, Json(change)| run(s, h, u, Operation::Step(change))),
+        )
+        .route(
+            "/console/visit/{visit}/api/finish",
+            post(|s, h, u, Json(finish)| run(s, h, u, Operation::Finish(finish))),
+        )
+        .route("/console/visit/{visit}/api/exit", get(visit::exit))
         .with_state(state.clone())
         .merge(console::login_router(state.oauth.clone()))
         .layer(middleware::from_fn_with_state(
@@ -214,6 +223,7 @@ async fn dispatch(
     let mut hashes = None;
     let mut image: Option<Response> = None;
     let mut losses = 0;
+    let mut leaves = false;
     let mut reviewed: Option<review::Review> = None;
     let mut tried: Option<ApiError> = None;
     loop {
@@ -358,6 +368,7 @@ async fn dispatch(
                             Json(saved).into_response()
                         }
                         actions::Confirmed::Trial(guarded) => {
+                            leaves = visit::result(ctx.entry, key.action, false).is_some();
                             confirmed = Some(guarded);
                             return Ok(None);
                         }
@@ -402,6 +413,12 @@ async fn dispatch(
                             return Ok(None);
                         }
                     }
+                }
+                Operation::Step(change) => {
+                    Json(visit::step(&mut ctx, change).await?).into_response()
+                }
+                Operation::Finish(finish) => {
+                    Json(visit::finish(&mut ctx, finish).await?).into_response()
                 }
                 Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
                 Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
@@ -479,6 +496,11 @@ async fn dispatch(
                     tx.rollback().await.map_err(store_error)?;
                     // Even after an unclear commit the receipt knows.
                     tried = Some(match guarded.run(&state).await {
+                        // Nobody is left to read the envelope for.
+                        Ok(()) if leaves => {
+                            let exit = visit::way_back(&state, door, &headers).await?;
+                            return Ok(Json(serde_json::json!({ "exit": exit })).into_response());
+                        }
                         Ok(()) => ApiError::Internal,
                         Err(crate::write::WriteError::Lost) => {
                             losses += 1;
@@ -554,8 +576,12 @@ async fn dispatch(
                 rollback.map_err(store_error)?;
                 if let policy::Door::Visit(id) = door
                     && matches!(result, Err(ApiError::UserAuthenticationFailed))
+                    && let Some(visit) = visit::settle(&state, id, &headers).await?
                 {
-                    visit::end(&state, id, &headers, &mut event).await?;
+                    event.actor = Some(visit.issuer);
+                    event.account = Some(visit.account);
+                    event.client = Some(visit.client);
+                    event.visit_kind = Some(visit::entry(&visit)?.kind());
                 }
                 if event.actor.is_some()
                     && matches!(

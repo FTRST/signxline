@@ -423,6 +423,21 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         &mut self,
         hash: [u8; 32],
     ) -> Result<Option<ConsoleTicket>, StoreError>;
+    async fn set_visit_step(&mut self, id: Uuid, step: &str) -> Result<(), StoreError>;
+    /// Where the holder of a visit that has ended may go until `deadline`.
+    async fn insert_console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        deadline: OffsetDateTime,
+        redirect: &str,
+    ) -> Result<(), StoreError>;
+    async fn console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, StoreError>;
     async fn insert_console_visit(&mut self, visit: &ConsoleVisit) -> Result<(), StoreError>;
     /// Holds the visit, its issuer and its client until commit. `None` also if
     /// the issuer isn't active or the client is disabled.
@@ -1229,6 +1244,10 @@ pub struct ConsoleVisit {
     pub last_active_at: OffsetDateTime,
 }
 
+/// Without a change that long, a visit is over.
+pub const VISIT_IDLE: time::Duration = time::Duration::minutes(30);
+/// For so long after its end a visit's holder can ask for the way back.
+pub const VISIT_EXIT: time::Duration = time::Duration::minutes(5);
 /// No visit lasts longer, whatever happens in it.
 pub const VISIT_LIMIT: time::Duration = time::Duration::hours(2);
 

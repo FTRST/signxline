@@ -1147,6 +1147,48 @@ async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
     let nobody = IntegrationKeyId::new();
     assert!(!tx.set_integration_key_disabled(nobody, true).await.unwrap());
     tx.commit().await.unwrap();
+
+    // Its requests and new visits wait for the key, or it for them.
+    for round in 0..15 {
+        let (id, hash) = (Uuid::new_v4(), [100 + round; 32]);
+        let mut tx = store.begin().await.unwrap();
+        tx.insert_console_visit(&visit(id)).await.unwrap();
+        let fresh = ticket(plus(now(), 600));
+        tx.insert_console_ticket(hash, &fresh).await.unwrap();
+        tx.commit().await.unwrap();
+        let race = async {
+            tokio::join!(
+                async {
+                    for _ in 0..3 {
+                        let mut tx = store.begin().await.unwrap();
+                        if tx.hold_console_visit(id).await.unwrap().is_some() {
+                            tx.touch_console_visit(id, now()).await.unwrap();
+                        }
+                        tx.commit().await.unwrap();
+                    }
+                },
+                async {
+                    let mut tx = store.begin().await.unwrap();
+                    if tx.take_console_ticket(hash).await.unwrap().is_some() {
+                        let other = visit(Uuid::new_v4());
+                        tx.insert_console_visit(&other).await.unwrap();
+                        tx.hold_console_visit(other.id).await.unwrap();
+                    }
+                    tx.commit().await.unwrap();
+                },
+                async {
+                    let mut tx = store.begin().await.unwrap();
+                    tx.set_integration_key_disabled(k.id, true).await.unwrap();
+                    tx.commit().await.unwrap();
+                }
+            )
+        };
+        timeout(RACE_WAIT, race).await.expect("deadlock");
+        let mut tx = store.begin().await.unwrap();
+        tx.set_integration_key_disabled(k.id, false).await.unwrap();
+        assert!(tx.hold_console_visit(id).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+    }
 }
 
 async fn integration_key_delete_cascades(store: Arc<dyn Store>) {

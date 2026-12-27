@@ -69,6 +69,7 @@ pub(super) async fn confirm(
         return Err(ApiError::ReviewChanged);
     };
     let door = policy::door(ctx.uri)?;
+    let resend = given.proposal.resend == Some(true);
     let headers = ctx.headers.clone();
     let expires = ctx.grant.expires_at;
     let guard = |seal| Confirm {
@@ -76,8 +77,9 @@ pub(super) async fn confirm(
         token: given.token,
         acknowledged: given.acknowledged,
         door,
+        resend,
         headers,
-        expires,
+        expires: std::sync::Mutex::new(expires),
         key,
         digest,
     };
@@ -91,8 +93,10 @@ struct Confirm {
     token: String,
     acknowledged: Vec<String>,
     door: policy::Door,
+    resend: bool,
     headers: HeaderMap,
-    expires: OffsetDateTime,
+    /// Another tab can have extended a visit since this request came in.
+    expires: std::sync::Mutex<OffsetDateTime>,
     key: ReceiptKey,
     digest: Vec<u8>,
 }
@@ -122,6 +126,7 @@ impl Confirm {
         if crate::guard::viewer(user, account, &memberships) != writer.viewer {
             return Err(ApiError::UserLacksPermissions);
         }
+        *self.expires.lock().map_err(|_| ApiError::Internal)? = grant.expires_at;
         Ok(())
     }
 }
@@ -154,7 +159,8 @@ impl Guard for Confirm {
     ) -> Result<(), WriteError> {
         // The envelope's lock may have taken its time.
         let now = target.state.oauth.clock.now();
-        if now >= self.expires {
+        let expires = *self.expires.lock().map_err(|_| ApiError::Internal)?;
+        if now >= expires {
             return Err(ApiError::UserAuthenticationFailed.into());
         }
         let plan = before.fresh.workflow.as_ref();
@@ -210,6 +216,12 @@ impl Guard for Confirm {
         })
         .await
         .map_err(store_error)?;
+        // The visit was locked before the envelope.
+        if let policy::Door::Visit(id) = self.door
+            && let Some(event) = visit::result(self.seal.entry, self.seal.action, self.resend)
+        {
+            visit::close(tx, id, &self.headers, event, now).await?;
+        }
         Ok(())
     }
 }

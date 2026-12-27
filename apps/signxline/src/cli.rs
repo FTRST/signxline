@@ -192,7 +192,8 @@ pub enum IntegrationKeyCommand {
         scope: Vec<String>,
     },
     /// Refuses the key: no new tokens, and what it opened in the console
-    /// ends. Access tokens already given out last until they expire.
+    /// ends. Access tokens already given out last until they expire. During
+    /// an upgrade it counts once every server has been replaced.
     Disable {
         #[arg(long)]
         key: IntegrationKeyId,

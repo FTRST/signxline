@@ -84,6 +84,10 @@ impl Entry {
             Image(_) | Pages(_) => "pages",
             Folders | List => "list",
             Act(key) => return self.action(key.action, None),
+            Step(_) | Finish(_) if self == Self::Normal => {
+                return Err(ApiError::UserLacksPermissions);
+            }
+            Step(_) | Finish(_) => return Ok(()),
             Session | Receipt | Review(_) | Snapshot(_) | History(_) | Download(_) | Switch(_)
             | Logout | Save(_) => op.name(),
         })

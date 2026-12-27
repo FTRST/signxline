@@ -174,6 +174,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_visit",
         sql: include_str!("../../migrations/postgres/0024_console_visit.sql"),
     },
+    Migration {
+        version: 25,
+        name: "console_exit",
+        sql: include_str!("../../migrations/postgres/0025_console_exit.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -2166,6 +2171,14 @@ impl Tx for PgTx {
         &mut self,
         hash: [u8; 32],
     ) -> Result<Option<crate::ConsoleTicket>, StoreError> {
+        // The key first, as whoever disables it does.
+        sqlx::query(
+            "SELECT 1 FROM integration_key WHERE id =
+             (SELECT client_id FROM console_ticket WHERE ticket_hash = $1) FOR SHARE",
+        )
+        .bind(hash.to_vec())
+        .execute(&mut *self.tx)
+        .await?;
         let row = sqlx::query("DELETE FROM console_ticket WHERE ticket_hash = $1 RETURNING *")
             .bind(hash.to_vec())
             .fetch_optional(&mut *self.tx)
@@ -2214,10 +2227,18 @@ impl Tx for PgTx {
         &mut self,
         id: Uuid,
     ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
+        // The key first, as whoever disables it does.
+        sqlx::query(
+            "SELECT 1 FROM integration_key WHERE id =
+             (SELECT client_id FROM console_visit WHERE id = $1) FOR SHARE",
+        )
+        .bind(id.to_string())
+        .execute(&mut *self.tx)
+        .await?;
         sqlx::query(
             "SELECT v.* FROM console_visit v
              JOIN app_user u ON u.id = v.issuer_id JOIN integration_key k ON k.id = v.client_id
-             WHERE v.id = $1 AND u.status = 'active' AND NOT k.disabled FOR UPDATE OF v FOR SHARE OF u, k",
+             WHERE v.id = $1 AND u.status = 'active' AND NOT k.disabled FOR UPDATE OF v FOR SHARE OF u",
         )
         .bind(id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -2253,6 +2274,50 @@ impl Tx for PgTx {
             .as_ref()
             .map(console_visit_row)
             .transpose()
+    }
+
+    async fn set_visit_step(&mut self, id: Uuid, step: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE console_visit SET current_step = $1 WHERE id = $2")
+            .bind(step)
+            .bind(id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        deadline: OffsetDateTime,
+        redirect: &str,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_exit (visit_id, secret_hash, deadline, redirect)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id.to_string())
+        .bind(secret.to_vec())
+        .bind(deadline)
+        .bind(redirect);
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, StoreError> {
+        let q = sqlx::query_scalar(
+            "SELECT redirect FROM console_exit
+             WHERE visit_id = $1 AND secret_hash = $2 AND deadline > $3",
+        )
+        .bind(id.to_string())
+        .bind(secret.to_vec())
+        .bind(now);
+        Ok(q.fetch_optional(&mut *self.tx).await?)
     }
 
     async fn append_console_access(
@@ -2640,16 +2705,23 @@ impl Tx for PgTx {
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_exit WHERE deadline <= $1")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
         deleted += sqlx::query("DELETE FROM console_ticket WHERE expires_at <= $1")
             .bind(now)
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
-        deleted += sqlx::query("DELETE FROM console_visit WHERE started_at <= $1")
-            .bind(now - crate::VISIT_LIMIT)
-            .execute(&mut *self.tx)
-            .await?
-            .rows_affected();
+        deleted +=
+            sqlx::query("DELETE FROM console_visit WHERE started_at <= $1 OR last_active_at <= $2")
+                .bind(now - crate::VISIT_LIMIT - crate::VISIT_EXIT)
+                .bind(now - crate::VISIT_IDLE - crate::VISIT_EXIT)
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected();
         deleted += sqlx::query("DELETE FROM console_receipt WHERE expires_at <= $1")
             .bind(now)
             .execute(&mut *self.tx)

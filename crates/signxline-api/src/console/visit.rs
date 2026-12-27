@@ -2,18 +2,23 @@
 //! in a link, used up once, becomes a visit with a cookie of its own.
 use super::{
     policy::Entry,
+    review::Action,
     settings::{Settings, Step, VisitKind},
     *,
 };
-use crate::views::is_return_url;
+use crate::views::{callback, is_return_url};
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use axum::{
     extract::Path,
     http::{HeaderValue, Method, header},
 };
+use serde::Deserialize;
 use serde_json::Value;
 use signxline_core::{IntegrationKeyId, envelope::EnvelopeStatus};
 use signxline_oauth::random;
-use signxline_store::{ConsoleAccess, ConsoleTicket, ConsoleVisit};
+use signxline_store::{
+    ConsoleAccess, ConsoleTicket, ConsoleVisit, VISIT_EXIT, VISIT_IDLE, VISIT_LIMIT,
+};
 use time::Duration;
 use uuid::Uuid;
 
@@ -192,26 +197,257 @@ pub(super) fn entry(visit: &ConsoleVisit) -> Result<Entry, ApiError> {
     })
 }
 
-/// Ends the visit whose holder has lost the right to it, and says in `event`
-/// who that was. Nobody else can end it.
-pub(super) async fn end(
+pub(super) fn ends_at(visit: &ConsoleVisit) -> OffsetDateTime {
+    (visit.last_active_at + VISIT_IDLE).min(visit.started_at + VISIT_LIMIT)
+}
+
+/// Ends the visit of somebody who isn't let in any more, if it is theirs, and
+/// returns it. Only one that ran out of time leaves a way back.
+pub(super) async fn settle(
     state: &ApiState,
     id: Uuid,
     headers: &HeaderMap,
-    event: &mut ConsoleAccess,
-) -> Result<(), ApiError> {
-    let Some(secret) = console::visit_credential(headers) else {
-        return Ok(());
+) -> Result<Option<ConsoleVisit>, ApiError> {
+    let Some(hash) = credential(headers) else {
+        return Ok(None);
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let ended = tx.end_console_visit(id, random::hash(secret.expose()));
-    if let Some(visit) = ended.await.map_err(store_error)? {
-        event.actor = Some(visit.issuer);
-        event.account = Some(visit.account);
-        event.client = Some(visit.client);
-        event.visit_kind = Some(read::<VisitKind>(&visit.kind)?.name());
+    let held = tx.hold_console_visit(id).await.map_err(store_error)?;
+    let ended = match held {
+        // Its issuer or client is refused, or it is gone.
+        None => tx.end_console_visit(id, hash).await.map_err(store_error)?,
+        Some(visit) if verify_slices_are_equal(&visit.secret_hash, &hash).is_err() => None,
+        Some(visit) => {
+            let member = tx.hold_member(visit.account, visit.issuer).await;
+            let end = ends_at(&visit);
+            if !member.map_err(store_error)? {
+                tx.end_console_visit(id, hash).await.map_err(store_error)?
+            } else if state.oauth.clock.now() < end {
+                None
+            } else {
+                close(&mut *tx, id, headers, "sessionEnd", end).await?;
+                tx.append_console_access(&ConsoleAccess {
+                    owner: None,
+                    client: Some(visit.client),
+                    visit_kind: Some(entry(&visit)?.kind()),
+                    envelope: visit.target,
+                    affected_ids: vec![],
+                    version: None,
+                    request_id: None,
+                    at: end,
+                    kind: "sessionEnd",
+                    outcome: "success",
+                    actor: Some(visit.issuer),
+                    account: Some(visit.account),
+                })
+                .await
+                .map_err(store_error)?;
+                Some(visit)
+            }
+        }
+    };
+    tx.commit().await.map_err(store_error)?;
+    Ok(ended)
+}
+
+/// Ends the visit. All that is left of it is the way back, for five minutes
+/// from `at`, for whoever has its cookie.
+pub(super) async fn close(
+    tx: &mut dyn Tx,
+    id: Uuid,
+    headers: &HeaderMap,
+    event: &str,
+    at: OffsetDateTime,
+) -> Result<Exit, ApiError> {
+    use ApiError::UserAuthenticationFailed as Denied;
+    let hash = credential(headers).ok_or(Denied)?;
+    let ended = tx.end_console_visit(id, hash).await.map_err(store_error)?;
+    let visit = ended.ok_or(Denied)?;
+    let redirect = match (visit.return_url, read(&visit.kind)?) {
+        (None, _) => None,
+        // An account's own link isn't told of what happened, and nobody is sent
+        // there without asking.
+        (Some(url), VisitKind::Console) => (event != "sessionEnd").then_some(url),
+        (Some(url), _) => {
+            let target = visit.target.filter(|_| ["send", "save"].contains(&event));
+            Some(callback(
+                &url,
+                event,
+                target.map(|id| id.to_string()).as_deref(),
+            ))
+        }
+    };
+    if let Some(to) = &redirect {
+        tx.insert_console_exit(id, hash, at + VISIT_EXIT, to)
+            .await
+            .map_err(store_error)?;
     }
-    tx.commit().await.map_err(store_error)
+    Ok(Exit { redirect })
+}
+
+fn credential(headers: &HeaderMap) -> Option<[u8; 32]> {
+    console::visit_credential(headers).map(|secret| random::hash(secret.expose()))
+}
+
+#[derive(Serialize)]
+pub(super) struct Exit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect: Option<String>,
+}
+
+/// `GET …/exit`: where the holder of a visit that has ended may go. Whoever
+/// else asks, or asks too late, is told nothing.
+pub(super) async fn exit(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Result<Json<Exit>, ApiError> {
+    let Ok(door) = policy::door(&uri) else {
+        return Ok(Json(Exit { redirect: None }));
+    };
+    if let policy::Door::Visit(id) = door {
+        settle(&state, id, &headers).await?;
+    }
+    way_back(&state, door, &headers).await.map(Json)
+}
+
+pub(super) async fn way_back(
+    state: &ApiState,
+    door: policy::Door,
+    headers: &HeaderMap,
+) -> Result<Exit, ApiError> {
+    let (policy::Door::Visit(id), Some(hash)) = (door, credential(headers)) else {
+        return Ok(Exit { redirect: None });
+    };
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let found = tx.console_exit(id, hash, state.oauth.clock.now()).await;
+    let redirect = found.map_err(store_error)?;
+    tx.rollback().await.map_err(store_error)?;
+    Ok(Exit { redirect })
+}
+
+/// What an action ends the visit with. A visit to the account goes on.
+pub(super) fn result(entry: Entry, action: Action, resend: bool) -> Option<&'static str> {
+    let Entry::Visit { kind, .. } = entry else {
+        return None;
+    };
+    match action {
+        _ if kind == VisitKind::Console => None,
+        Action::Send => Some("send"),
+        Action::Correct if resend => Some("send"),
+        Action::Correct => Some("save"),
+        Action::Move => Some("cancel"),
+        Action::Restore | Action::Void | Action::Resend => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StepChange {
+    direction: Direction,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Forward,
+    Back,
+    /// Stays, and says that somebody is still there.
+    Activity,
+}
+
+pub(super) async fn step(
+    ctx: &mut Context<'_>,
+    change: StepChange,
+) -> Result<session::Session, ApiError> {
+    let denied = ApiError::UserLacksPermissions;
+    policy::authorize_console(
+        ctx,
+        policy::Resource {
+            operation: policy::Operation::Step(change),
+            envelope_id: None,
+        },
+    )
+    .await?;
+    let policy::Door::Visit(id) = policy::door(ctx.uri)? else {
+        return Err(denied);
+    };
+    let Entry::Visit {
+        client,
+        kind,
+        settings,
+        step,
+        target,
+    } = ctx.entry
+    else {
+        return Err(denied);
+    };
+    let single = kind != VisitKind::Console;
+    // Another tab may have gone there already.
+    let step = match (change.direction, step) {
+        (Direction::Activity, _) => step,
+        (Direction::Forward, _) if single => Step::Tagger,
+        (Direction::Back, Step::Prepare) if single => step,
+        (Direction::Back, Step::Tagger) if single && settings.back && !settings.redirect_back => {
+            Step::Prepare
+        }
+        _ => return Err(denied),
+    };
+    let stored = ctx.tx.set_visit_step(id, &name(step)?).await;
+    stored.map_err(store_error)?;
+    ctx.entry = Entry::Visit {
+        client,
+        kind,
+        settings,
+        step,
+        target,
+    };
+    let held = ctx.tx.hold_console_visit(id).await.map_err(store_error)?;
+    let mut visit = held.ok_or(ApiError::UserAuthenticationFailed)?;
+    visit.last_active_at = ctx.now;
+    ctx.grant.expires_at = ends_at(&visit);
+    session::session(ctx, ()).await
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Finish {
+    outcome: Outcome,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Outcome {
+    Save,
+    Cancel,
+    /// The page can't go on.
+    Error,
+}
+
+/// Leaves without an action. What was saved stays.
+pub(super) async fn finish(ctx: &mut Context<'_>, given: Finish) -> Result<Exit, ApiError> {
+    let denied = ApiError::UserLacksPermissions;
+    policy::authorize_console(
+        ctx,
+        policy::Resource {
+            operation: policy::Operation::Finish(given),
+            envelope_id: None,
+        },
+    )
+    .await?;
+    let (policy::Door::Visit(id), Entry::Visit { kind, settings, .. }) =
+        (policy::door(ctx.uri)?, ctx.entry)
+    else {
+        return Err(denied);
+    };
+    let event = match given.outcome {
+        Outcome::Error => "error",
+        Outcome::Cancel if kind == VisitKind::Console || settings.back => "cancel",
+        // A correction is applied or not. There is nothing to save.
+        Outcome::Save if kind != VisitKind::Correct => "save",
+        _ => return Err(denied),
+    };
+    close(ctx.tx, id, ctx.headers, event, ctx.now).await
 }
 
 fn event(

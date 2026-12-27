@@ -1,4 +1,5 @@
 import type { Box } from "../../page-layout/index.ts";
+import { base } from "./visit";
 
 export interface MembershipInfo { id: string; name: string; role: string }
 
@@ -64,7 +65,7 @@ export class Refused extends Error {
 }
 
 async function read<T>(name: "session" | "folders" | "envelopes", headers?: HeadersInit, query = ""): Promise<T> {
-  const response = await fetch(`/console/api/${name}${query}`, {
+  const response = await fetch(`${base()}${name}${query}`, {
     ...options, headers, signal: requests.signal,
   });
   await check(response);
@@ -128,7 +129,7 @@ export async function folders(): Promise<Folders> {
 
 async function post(name: "logout" | "account", body: object) {
   if (!current) throw new Error("Missing session");
-  const response = await fetch(`/console/api/${name}`, {
+  const response = await fetch(`${base()}${name}`, {
     ...options, referrerPolicy: "same-origin", method: "POST", body: JSON.stringify(body),
     headers: { ...binding(current), "X-Request-ID": name === "logout" ? logoutId ??= crypto.randomUUID() : crypto.randomUUID(), "Content-Type": "application/json", "X-Console-CSRF": current.csrf },
   });
@@ -183,7 +184,7 @@ export function history(input: Id): Promise<History> {
 
 export async function download(input: FileKey): Promise<Blob> {
   const { signal } = requests;
-  const response = await fetch("/console/api/envelopes" + envelope(input) + "/files/" + encodeURIComponent(input.file), {
+  const response = await fetch(base() + "envelopes" + envelope(input) + "/files/" + encodeURIComponent(input.file), {
     ...options, headers: envelopeHeaders(), signal,
   });
   await check(response);
@@ -224,7 +225,7 @@ export interface ImageQuery extends Id { documentId: string; page: number; width
 async function part(id: Id, name: "pages" | "image", query: object, signal: AbortSignal): Promise<Response> {
   const text = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]));
   const both = AbortSignal.any([signal, requests.signal]);
-  const response = await fetch("/console/api/envelopes" + envelope(id) + "/" + name + "?" + text, {
+  const response = await fetch(base() + "envelopes" + envelope(id) + "/" + name + "?" + text, {
     ...options, headers: envelopeHeaders(), signal: both,
   });
   await check(response);
@@ -291,12 +292,13 @@ export interface WorkflowInfo {
 export interface Batch { edits: Edit[] }
 export interface RequestKey { requestId: string }
 export interface Receipt extends Id { kind: string; revision?: string }
-export interface Saved { ref: Receipt; snapshot: Snapshot }
+/** An action that ends a visit answers with the exit alone. */
+export interface Saved { ref: Receipt; snapshot: Snapshot; exit?: Exit }
 export interface SaveRequest extends Id, RequestKey { revision: string; batch: Batch }
 
 export async function save(input: SaveRequest): Promise<Saved> {
   if (!current?.account) throw new Error("Missing account");
-  const response = await fetch("/console/api/envelopes" + envelope(input), {
+  const response = await fetch(base() + "envelopes" + envelope(input), {
     ...options, referrerPolicy: "same-origin", method: "PATCH", body: JSON.stringify(input.batch),
     headers: { ...binding(current), "Content-Type": "application/json",
       "X-Console-CSRF": current.csrf, "X-Request-ID": input.requestId,
@@ -307,7 +309,7 @@ export async function save(input: SaveRequest): Promise<Saved> {
 }
 
 export async function receipt(input: RequestKey): Promise<Receipt> {
-  const response = await fetch("/console/api/receipts/" + encodeURIComponent(input.requestId), {
+  const response = await fetch(base() + "receipts/" + encodeURIComponent(input.requestId), {
     ...options, headers: envelopeHeaders(), signal: requests.signal,
   });
   await check(response);
@@ -326,7 +328,7 @@ async function postDraft<T>(path: string, requestId: string, body: FormData | st
   headers.set("X-Request-ID", requestId);
   if (typeof body === "string") headers.set("Content-Type", "application/json");
   if (revision !== undefined) headers.set("If-Match", '"' + revision + '"');
-  const response = await fetch("/console/api/" + path, {
+  const response = await fetch(base() + path, {
     ...options, referrerPolicy: "same-origin", method: "POST", headers, body, signal,
   });
   await check(response);
@@ -368,6 +370,27 @@ export interface Review {
 /** Changes nothing on the server. */
 export function review({ id, revision, proposal }: ReviewRequest): Promise<Review> {
   return postDraft("envelopes" + envelope({ id }) + "/review", crypto.randomUUID(), JSON.stringify(proposal), revision);
+}
+
+export type Outcome = "save" | "cancel" | "error";
+/** Without a redirect the visitor stays here. */
+export interface Exit { redirect?: string }
+
+/** `activity` stays where it is and keeps the visit open. */
+export function step(direction: "forward" | "back" | "activity"): Promise<Session> {
+  return postDraft("step", crypto.randomUUID(), JSON.stringify({ direction }));
+}
+
+/** Ends the visit without an action. */
+export function finish(outcome: Outcome): Promise<Exit> {
+  return postDraft("finish", crypto.randomUUID(), JSON.stringify({ outcome }));
+}
+
+/** Where a visit that is over leads. */
+export async function exit(): Promise<Exit> {
+  const response = await fetch(base() + "exit", options);
+  await check(response);
+  return response.json();
 }
 
 /** All warnings of the review have to be acknowledged. */

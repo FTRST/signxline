@@ -1,5 +1,6 @@
 import { LostSession, Refused, confirm, receipt, snapshot, type ActionRequest, type Correction, type Person, type Snapshot } from "./api";
 import { retention, work, type Work } from "./queue";
+import { ended } from "./visit";
 
 /** `unknown`: no answer came, and the server has no record of the action either. `expired`: it can't be known any more. */
 export type Outcome = Snapshot | "unknown" | "expired";
@@ -27,6 +28,10 @@ export async function act(target: Work, request?: Omit<ActionRequest, "requestId
     attempt.uncertain = true;
     const saved = await confirm(attempt.request);
     forget();
+    if (saved.exit) {
+      ended(saved.exit);
+      throw new LostSession("exit");
+    }
     return saved.snapshot;
   } catch (error) {
     if (error instanceof LostSession) throw error;

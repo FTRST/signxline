@@ -449,9 +449,15 @@ pub fn framed_by(ancestors: &[String], dev: bool) -> String {
 /// parts too, and the fragment stay as they were given; an `event` that was
 /// there is replaced.
 pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
-    let (url, fragment) = match row.return_url.split_once('#') {
+    callback(&row.return_url, event, None)
+}
+
+/// `url` with `event` and, if given, `envelopeId` set. What had these names
+/// is replaced; all else stays as it was given.
+pub(crate) fn callback(url: &str, event: &str, envelope: Option<&str>) -> String {
+    let (url, fragment) = match url.split_once('#') {
         Some((url, fragment)) => (url, Some(fragment)),
-        None => (row.return_url.as_str(), None),
+        None => (url, None),
     };
     let (base, query) = match url.split_once('?') {
         Some((base, query)) => (base, Some(query)),
@@ -460,13 +466,19 @@ pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
     // An empty query has no parts, though splitting it gives one.
     let parts = query.filter(|query| !query.is_empty());
     let parts = parts.into_iter().flat_map(|query| query.split('&'));
+    let replaced =
+        |part: &str| names(part, "event") || (envelope.is_some() && names(part, "envelopeId"));
     let mut to = format!("{base}?");
-    for part in parts.filter(|part| !names_event(part)) {
+    for part in parts.filter(|part| !replaced(part)) {
         to.push_str(part);
         to.push('&');
     }
     to.push_str("event=");
     to.push_str(event);
+    if let Some(id) = envelope {
+        to.push_str("&envelopeId=");
+        to.push_str(id);
+    }
     if let Some(fragment) = fragment {
         to.push('#');
         to.push_str(fragment);
@@ -474,11 +486,11 @@ pub fn return_to(row: &RecipientViewRow, event: &str) -> String {
     to
 }
 
-/// Whether a pair of a query is one that the receiver reads as `event`, also
+/// Whether a pair of a query is one that the receiver reads as `wanted`, also
 /// with a letter that is percent-encoded.
-fn names_event(pair: &str) -> bool {
+fn names(pair: &str, wanted: &str) -> bool {
     let mut pairs = form_urlencoded::parse(pair.as_bytes());
-    pairs.next().is_some_and(|(name, _)| name == "event")
+    pairs.next().is_some_and(|(name, _)| name == wanted)
 }
 
 #[cfg(test)]
@@ -488,6 +500,19 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
+
+    #[test]
+    fn callback_names_the_envelope() {
+        let url = "https://a.test/x?%65vent=x&a=1&envelope%49d=9&eventful=2#f";
+        assert_eq!(
+            callback(url, "save", Some("7")),
+            "https://a.test/x?a=1&eventful=2&event=save&envelopeId=7#f"
+        );
+        assert_eq!(
+            callback(url, "cancel", None),
+            "https://a.test/x?a=1&envelope%49d=9&eventful=2&event=cancel#f"
+        );
+    }
 
     #[test]
     fn event_keeps_the_query() {

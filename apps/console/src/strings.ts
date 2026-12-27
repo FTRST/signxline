@@ -38,6 +38,7 @@ export function effect(of: Notice, installed: Notice) {
 }
 
 export const en = {
+  over: "This visit has ended. Go back to the application and open it again.",
   move: "Move to the recycle bin", restore: "Restore", purge: "Eligible for permanent deletion from",
   stop: "Signing stops for everybody and can't be started again.",
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",

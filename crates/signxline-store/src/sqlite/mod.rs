@@ -175,6 +175,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_visit",
         sql: include_str!("../../migrations/sqlite/0024_console_visit.sql"),
     },
+    Migration {
+        version: 25,
+        name: "console_exit",
+        sql: include_str!("../../migrations/sqlite/0025_console_exit.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -707,8 +712,6 @@ fn totp_row(r: &SqliteRow) -> Result<Option<(SealedSecret, Option<u64>)>, StoreE
         Some(s) => Ok(Some((json(&s)?, last.map(step_from_db).transpose()?))),
     }
 }
-
-const VISIT_MILLIS: i64 = crate::VISIT_LIMIT.whole_seconds() * 1000;
 
 const VISIT_COLUMNS: &str =
     "id, secret_hash, issuer_id, client_id, account_id, kind, target_id, settings, return_url,
@@ -2309,6 +2312,50 @@ impl Tx for SqliteTx {
             .transpose()
     }
 
+    async fn set_visit_step(&mut self, id: Uuid, step: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE console_visit SET current_step = ? WHERE id = ?")
+            .bind(step)
+            .bind(id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        deadline: OffsetDateTime,
+        redirect: &str,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_exit (visit_id, secret_hash, deadline, redirect)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(secret.to_vec())
+        .bind(millis(deadline))
+        .bind(redirect);
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, StoreError> {
+        let q = sqlx::query_scalar(
+            "SELECT redirect FROM console_exit
+             WHERE visit_id = ? AND secret_hash = ? AND deadline > ?",
+        )
+        .bind(id.to_string())
+        .bind(secret.to_vec())
+        .bind(millis(now));
+        Ok(q.fetch_optional(&mut *self.tx).await?)
+    }
+
     async fn append_console_access(
         &mut self,
         event: &crate::ConsoleAccess,
@@ -2690,16 +2737,25 @@ impl Tx for SqliteTx {
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_exit WHERE deadline <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
         deleted += sqlx::query("DELETE FROM console_ticket WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
-        deleted += sqlx::query("DELETE FROM console_visit WHERE started_at <= ?")
-            .bind(now - VISIT_MILLIS)
-            .execute(&mut *self.tx)
-            .await?
-            .rows_affected();
+        // For as long after its end somebody can ask for the way back.
+        let since = |life: time::Duration| (life + crate::VISIT_EXIT).whole_seconds() * 1000;
+        deleted +=
+            sqlx::query("DELETE FROM console_visit WHERE started_at <= ? OR last_active_at <= ?")
+                .bind(now - since(crate::VISIT_LIMIT))
+                .bind(now - since(crate::VISIT_IDLE))
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected();
         deleted += sqlx::query("DELETE FROM console_receipt WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *self.tx)
