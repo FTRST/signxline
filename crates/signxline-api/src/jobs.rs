@@ -53,6 +53,7 @@
 //! lines carry IDs, codes and the blob store's error text at most, never
 //! document bytes or a tab's value.
 
+pub use crate::bulk::{KIND as BULK_KIND, bulk_job};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -176,6 +177,7 @@ pub(crate) async fn schedule_prepare(
     envelope: EnvelopeId,
     sender: UserId,
     version: u64,
+    dedupe: bool,
 ) -> Result<(), StoreError> {
     tx.enqueue_job(NewJob {
         kind: PREPARE_KIND.to_owned(),
@@ -185,7 +187,7 @@ pub(crate) async fn schedule_prepare(
             "senderUserId": sender.to_string(),
             "version": version,
         }),
-        dedupe_key: Some(format!("prepare:{envelope}:{version}")),
+        dedupe_key: dedupe.then(|| format!("prepare:{envelope}:{version}")),
         lane: Some(format!("prepare:{account}")),
         ..NewJob::default()
     })
@@ -246,7 +248,7 @@ pub async fn prepare_job_within(
         return Ok(());
     };
     // The sender's own view, never an admin's (spec §9.2).
-    let writer = Writer::preparing(account.clone(), job.sender_user_id);
+    let writer = Writer::job(account.clone(), job.sender_user_id, envelope_id, version);
     let mut target = Target::new(state, &writer, envelope_id, None);
     let gathered = match Gathered::read(&target).await {
         Ok(gathered) => gathered,
@@ -258,7 +260,9 @@ pub async fn prepare_job_within(
     let envelope = &fresh.envelope;
     // READING: a draft without documents has nothing to prepare; its send
     // refuses it.
-    if envelope.status != EnvelopeStatus::Created
+    if gathered.frozen
+        || fresh.failed()
+        || envelope.status != EnvelopeStatus::Created
         || envelope.folder == Folder::RecycleBin
         || envelope.version != version
         || fresh.prep.preparation_blocked
@@ -355,6 +359,11 @@ pub async fn prepare_job_within(
         Err(WriteError::Lost | WriteError::Refused(ApiError::EnvelopeDoesNotExist)) => {
             discard_copies(state, &copies).await;
             Ok(())
+        }
+        // Retrying unchanged access cannot make a shared field safe.
+        Err(WriteError::Refused(err @ ApiError::ValueOfOtherViewers { document_id })) => {
+            discard_copies(state, &copies).await;
+            store_failed(&target, version, &err, document_id).await
         }
         Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
             discard_copies(state, &copies).await;

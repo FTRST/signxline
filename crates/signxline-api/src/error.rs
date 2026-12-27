@@ -14,10 +14,21 @@ use serde::Serialize;
 use tokio::task::JoinError;
 
 /// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
-/// §11.2): the twenty-one the public pages list, the one a public DocuSign
+/// §11.2): the codes the public pages list, the one a public DocuSign
 /// repository shows, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
+    "BULK_SEND_ACCOUNT_HAS_TOO_MANY_QUEUED_ENVELOPES",
+    "BULK_SEND_TAB_LABEL_DOES_NOT_EXIST_IN_ENVELOPE",
+    "BULK_SEND_RECIPIENT_ID_DOES_NOT_EXIST_IN_ENVELOPE",
+    "BULK_SEND_ENVELOPE_LIST_CONTAINS_NO_COPIES",
+    "BULK_SEND_ENVELOPE_NOT_IN_SENDABLE_STATE",
+    "BULK_SEND_LIST_NOT_FOUND",
+    "BULK_SEND_ENVELOPE_NOT_FOUND",
+    "BULK_SEND_EMAIL_ADDRESS_NOT_VALID",
+    "BULK_SEND_RECIPIENT_IDS_MUST_BE_UNIQUE",
+    "BULK_SEND_MAX_COPIES_EXCEEDED",
+    "WORKFLOW_UPDATE_NOT_ALLOWED",
     "ENVELOPE_DOES_NOT_EXIST",
     "ENVELOPE_INVALID_STATUS",
     "ENVELOPE_CANNOT_VOID_INVALID_STATE",
@@ -65,6 +76,18 @@ pub const INTERNAL_CODE: &str = "INTERNAL_SERVER_ERROR";
 /// two, one per message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
+    BulkSendAccountHasTooManyQueuedEnvelopes,
+    BulkSendTabLabelDoesNotExistInEnvelope,
+    BulkSendRecipientIdDoesNotExistInEnvelope,
+    BulkSendEnvelopeListContainsNoCopies,
+    BulkSendEnvelopeNotInSendableState,
+    BulkSendListNotFound,
+    BulkSendEnvelopeNotFound,
+    BulkSendEmailAddressNotValid,
+    BulkSendRecipientIdsMustBeUnique,
+    BulkSendMaxCopiesExceeded,
+    UnsupportedOption(String),
+    WorkflowUpdateNotAllowed,
     Unprintable(uuid::Uuid),
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
     /// not see (spec §7.3, D-0130).
@@ -87,6 +110,11 @@ pub enum ApiError {
     },
     /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
     EnvelopeHasDuplicateRecipients,
+    /// `INVALID_REQUEST_PARAMETER`: a form field of this document gave its value
+    /// to a tab in a document that other people see.
+    ValueOfOtherViewers {
+        document_id: u32,
+    },
     /// `DOCUMENT_DOES_NOT_EXIST`, with the caller's `documentId`.
     DocumentDoesNotExist {
         document_id: u32,
@@ -217,7 +245,9 @@ impl ApiError {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
-            ApiError::InvalidRequestParameter => "INVALID_REQUEST_PARAMETER",
+            ApiError::InvalidRequestParameter | ApiError::ValueOfOtherViewers { .. } => {
+                "INVALID_REQUEST_PARAMETER"
+            }
             ApiError::InvalidRecipientId { .. } => "INVALID_RECIPIENT_ID",
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
@@ -249,7 +279,30 @@ impl ApiError {
             ApiError::CustomFieldDoesNotExist { .. } => "CUSTOM_FIELD_DOES_NOT_EXIST",
             ApiError::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
             ApiError::RequestTooLarge => "REQUEST_TOO_LARGE",
-            ApiError::NotImplementedInThisRelease { .. } => "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+            ApiError::UnsupportedOption(_) | ApiError::NotImplementedInThisRelease { .. } => {
+                "NOT_IMPLEMENTED_IN_THIS_RELEASE"
+            }
+            ApiError::BulkSendAccountHasTooManyQueuedEnvelopes => {
+                "BULK_SEND_ACCOUNT_HAS_TOO_MANY_QUEUED_ENVELOPES"
+            }
+            ApiError::BulkSendTabLabelDoesNotExistInEnvelope => {
+                "BULK_SEND_TAB_LABEL_DOES_NOT_EXIST_IN_ENVELOPE"
+            }
+            ApiError::BulkSendRecipientIdDoesNotExistInEnvelope => {
+                "BULK_SEND_RECIPIENT_ID_DOES_NOT_EXIST_IN_ENVELOPE"
+            }
+            ApiError::BulkSendEnvelopeListContainsNoCopies => {
+                "BULK_SEND_ENVELOPE_LIST_CONTAINS_NO_COPIES"
+            }
+            ApiError::BulkSendEnvelopeNotInSendableState => {
+                "BULK_SEND_ENVELOPE_NOT_IN_SENDABLE_STATE"
+            }
+            ApiError::BulkSendListNotFound => "BULK_SEND_LIST_NOT_FOUND",
+            ApiError::BulkSendEnvelopeNotFound => "BULK_SEND_ENVELOPE_NOT_FOUND",
+            ApiError::BulkSendEmailAddressNotValid => "BULK_SEND_EMAIL_ADDRESS_NOT_VALID",
+            ApiError::BulkSendRecipientIdsMustBeUnique => "BULK_SEND_RECIPIENT_IDS_MUST_BE_UNIQUE",
+            ApiError::BulkSendMaxCopiesExceeded => "BULK_SEND_MAX_COPIES_EXCEEDED",
+            ApiError::WorkflowUpdateNotAllowed => "WORKFLOW_UPDATE_NOT_ALLOWED",
             ApiError::AnchorTagProcessingFailure { .. } => "ANCHOR_TAG_PROCESSING_FAILURE",
             ApiError::PageImageNotFound => "PAGE_IMAGE_NOT_FOUND",
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
@@ -275,6 +328,7 @@ impl ApiError {
             | ApiError::EnvelopeInvalidStatus
             | ApiError::EnvelopeCannotVoidInvalidState
             | ApiError::InvalidRequestParameter
+            | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
             | ApiError::EnvelopeHasDuplicateRecipients
@@ -296,7 +350,19 @@ impl ApiError {
             | ApiError::FolderDoesNotExist
             | ApiError::CustomFieldDoesNotExist { .. }
             | ApiError::UnsupportedFileType
+            | ApiError::UnsupportedOption(_)
             | ApiError::NotImplementedInThisRelease { .. }
+            | ApiError::BulkSendAccountHasTooManyQueuedEnvelopes
+            | ApiError::BulkSendTabLabelDoesNotExistInEnvelope
+            | ApiError::BulkSendRecipientIdDoesNotExistInEnvelope
+            | ApiError::BulkSendEnvelopeListContainsNoCopies
+            | ApiError::BulkSendEnvelopeNotInSendableState
+            | ApiError::BulkSendListNotFound
+            | ApiError::BulkSendEnvelopeNotFound
+            | ApiError::BulkSendEmailAddressNotValid
+            | ApiError::BulkSendRecipientIdsMustBeUnique
+            | ApiError::BulkSendMaxCopiesExceeded
+            | ApiError::WorkflowUpdateNotAllowed
             | ApiError::AnchorTagProcessingFailure { .. }
             | ApiError::PageImageNotFound
             | ApiError::AnchorTabStringNotFound { .. }
@@ -309,6 +375,31 @@ impl ApiError {
     /// the caller sent or a field's path.
     pub fn message(&self) -> String {
         match self {
+            ApiError::BulkSendAccountHasTooManyQueuedEnvelopes => {
+                "The account has too many queued envelopes.".to_owned()
+            }
+            ApiError::BulkSendTabLabelDoesNotExistInEnvelope => {
+                "The envelope has no such tab label.".to_owned()
+            }
+            ApiError::BulkSendRecipientIdDoesNotExistInEnvelope => {
+                "The envelope has no such recipient ID.".to_owned()
+            }
+            ApiError::BulkSendEnvelopeListContainsNoCopies => {
+                "The list contains no copies.".to_owned()
+            }
+            ApiError::BulkSendEnvelopeNotInSendableState => {
+                "The envelope cannot be sent in its current state.".to_owned()
+            }
+            ApiError::BulkSendListNotFound => "The bulk send list was not found.".to_owned(),
+            ApiError::BulkSendEnvelopeNotFound => {
+                "The bulk send envelope was not found.".to_owned()
+            }
+            ApiError::BulkSendEmailAddressNotValid => "An email address is invalid.".to_owned(),
+            ApiError::BulkSendRecipientIdsMustBeUnique => {
+                "Recipient IDs must be unique.".to_owned()
+            }
+            ApiError::BulkSendMaxCopiesExceeded => "The list contains too many copies.".to_owned(),
+            ApiError::WorkflowUpdateNotAllowed => "The workflow cannot be updated now.".to_owned(),
             ApiError::EnvelopeDoesNotExist => "The envelope does not exist.".to_owned(),
             ApiError::EnvelopeInvalidStatus => {
                 "The envelope's status does not allow this operation.".to_owned()
@@ -316,6 +407,10 @@ impl ApiError {
             ApiError::EnvelopeCannotVoidInvalidState => {
                 "Only a sent or delivered envelope can be voided.".to_owned()
             }
+            ApiError::ValueOfOtherViewers { document_id } => format!(
+                "A form field of document {document_id} fills a tab in a document with other \
+                 viewers."
+            ),
             ApiError::InvalidRequestParameter => {
                 "A request parameter is missing or not valid.".to_owned()
             }
@@ -400,6 +495,9 @@ impl ApiError {
             }
             ApiError::RequestTooLarge => {
                 "The request, or a document in it, is larger than this server accepts.".to_owned()
+            }
+            ApiError::UnsupportedOption(field) => {
+                format!("This release does not implement: {field}")
             }
             ApiError::NotImplementedInThisRelease { field } => {
                 format!("This release does not implement: {field}")

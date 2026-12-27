@@ -72,6 +72,33 @@ jobs:
       - run: cargo install --locked cargo-deny --version 0.22.3
       - run: make desktop-deny
 
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the version of Node
+        run: node apps/desktop/release/check-node.mjs
+      - name: Install the system packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev xvfb
+      - run: rustup show
+      - name: Check the lock file
+        run: cd apps/desktop/src-tauri && cargo fetch --locked
+      # `tests/security.rs` runs on Linux only, in the job `checks`.
+      - name: Run the unit tests
+        run: |
+          make desktop-page
+          cd apps/desktop/src-tauri && cargo test --locked --lib
+
   package:
     strategy:
       # Each platform can fail in its own way, so all of them are tried.
@@ -101,12 +128,6 @@ jobs:
         # In the folder with rust-toolchain.toml, so that it is added to that toolchain.
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - run: cargo install --locked cargo-about --version 0.9.3 --features cli
-
-      # `tests/security.rs` runs on Linux only, in the job `checks`.
-      - name: Run the unit tests
-        run: |
-          make desktop-page
-          cd apps/desktop/src-tauri && cargo test --locked --lib
 
       - name: Make the packages
         if: runner.os != 'macOS'

@@ -35,6 +35,7 @@ signing:
 #   document_max_bytes: 26214400   # one document, 25 MiB
 #   envelope_max_bytes: 104857600  # all documents of an envelope, 100 MiB
 #   draft_retention_days: 30       # a deleted draft is purged after this
+#   default_expiry_days: 120       # 1 to 3650 days from send, or 0 to disable
 #   send_budget_secs: 30           # preparing the documents of one send
 #   sweep_orphans: false           # delete stored objects this database does not know; see README
 # The PDF worker's slots and limits, shown with their defaults. On a system

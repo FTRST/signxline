@@ -1,3 +1,13 @@
+import com.docusign.DSConfiguration;
+import com.docusign.controller.eSignature.services.SetDocumentVisibilityService;
+import com.docusign.controller.eSignature.services.InPersonSigningService;
+import com.docusign.controller.eSignature.services.DelayedRoutingService;
+import com.docusign.controller.eSignature.services.ScheduledSendlingService;
+import com.docusign.controller.eSignature.services.UseConditionalRecipientsService;
+import com.docusign.controller.eSignature.services.UnpauseSignatureWorkflowService;
+import com.docusign.controller.eSignature.services.PauseSignatureWorkflowService;
+import com.docusign.controller.eSignature.services.BulkSendEnvelopesService;
+import com.docusign.esign.api.BulkEnvelopesApi;
 import com.docusign.common.WorkArguments;
 import com.docusign.controller.eSignature.examples.EG007ControllerEnvelopeGetDoc;
 import com.docusign.controller.eSignature.examples.EnvelopeHelpers;
@@ -111,7 +121,58 @@ public final class Driver {
 
     private void run(String scenario) throws Exception {
         WorkArguments form = form();
+        String secondName = given.at("/second/name").textValue();
+        String secondEmail = given.at("/second/email").textValue();
+        String pdf = "World_Wide_Corp_lorem.pdf";
         switch (scenario) {
+            case "14": {
+                BulkEnvelopesApi bulk = new BulkEnvelopesApi(client);
+                String batch = BulkSendEnvelopesService.bulkSendEnvelopes(bulk, client, name, email,
+                        form.getCcName(), form.getCcEmail(), secondName, secondEmail,
+                        given.at("/copy2/name").textValue(), given.at("/copy2/email").textValue(), account);
+                read(BulkSendEnvelopesService.getBulkSendBatchStatus(bulk, account, batch, 15L));
+                break;
+            }
+            case "15":
+                made(PauseSignatureWorkflowService.pauseSignatureWorkflow(envelopes, account,
+                        PauseSignatureWorkflowService.createEnvelope(name, email, secondName, secondEmail)).getEnvelopeId());
+                break;
+            case "16":
+                made(UnpauseSignatureWorkflowService.unpauseSignatureWorkflow(envelopes, account, envelopeId).getEnvelopeId());
+                break;
+            case "17":
+                made(UseConditionalRecipientsService.useConditionalRecipients(envelopes, account,
+                        UseConditionalRecipientsService.createEnvelope(secondName, secondEmail,
+                                given.at("/alternate/name").textValue(), given.at("/alternate/email").textValue(),
+                                name, email)).getEnvelopeId());
+                break;
+            case "18":
+                made(envelopes.createEnvelope(account, ScheduledSendlingService.makeEnvelope(
+                        email, name, text("date"), "sent")).getEnvelopeId());
+                break;
+            case "19":
+                made(envelopes.createEnvelope(account, DelayedRoutingService.makeEnvelope(
+                        name, email, secondName, secondEmail, "12", "sent")).getEnvelopeId());
+                break;
+            case "20": {
+                String hostEmail = given.at("/host/email").textValue();
+                String hostName = given.at("/host/name").textValue();
+                String id = envelopes.createEnvelope(account, InPersonSigningService.makeEnvelope(
+                        hostEmail, hostName, name, 10, 20, pdf, "Lorem Ipsum")).getEnvelopeId();
+                made(id);
+                DSConfiguration site = new DSConfiguration() {
+                    public String getDsReturnUrl() { return text("returnUrl"); }
+                    public String getDsPingUrl() { return pingUrl(); }
+                };
+                view(InPersonSigningService.inPersonSigning(envelopes, account, id,
+                        InPersonSigningService.makeRecipientViewRequest(hostEmail, hostName, site)).getUrl());
+                break;
+            }
+            case "21":
+                made(envelopes.createEnvelope(account, SetDocumentVisibilityService.makeEnvelope(
+                        email, name, secondEmail, secondName, form.getCcEmail(), form.getCcName(), pdf,
+                        "World_Wide_Corp_Battle_Plan_Trafalgar.docx", "doc_1.html")).getEnvelopeId());
+                break;
             case "1": {
                 String clientId = "1000";
                 String made = EmbeddedSigningService.createEnvelope(client, account, EmbeddedSigningService.makeEnvelope(

@@ -194,8 +194,8 @@ test("Java's driver", async (t) => {
   });
 
   await t.test("passes on the address to return to, and the link that the example got", () => {
-    for (const scenario of ["1", "10"]) {
-      const said = answer(scenario, { envelopeId: undefined }, {
+    for (const scenario of ["1", "10", "20"]) {
+      const said = answer(scenario, { envelopeId: undefined, host: input.copy }, {
         "POST /envelopes": [201, { envelopeId: "new" }],
         "POST /envelopes/new/views/recipient": [201, { url: "https://x.example.test/?to=<to>" }],
       });
@@ -235,8 +235,8 @@ test("Java's driver", async (t) => {
   });
 
   await t.test("tells an error as its answer", () => {
-    const { status, lines } = run(["driver", "14", "{}"]);
-    assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 14" }]);
+    const { status, lines } = run(["driver", "22", "{}"]);
+    assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 22" }]);
     const refused = answer("5", {}, { "GET /envelopes/e": [404, { errorCode: "ENVELOPE_DOES_NOT_EXIST" }] });
     assert.equal(refused.status, 1);
     assert.match(refused.error, /404.*ENVELOPE_DOES_NOT_EXIST/);

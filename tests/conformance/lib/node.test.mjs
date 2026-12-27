@@ -26,6 +26,46 @@ test("each suite of Node runs exactly the pinned test, and doesn't pass without 
 });
 
 test("Node's driver tells an error as its answer", async (t) => {
-  const { status, lines } = await inRunner(t, "node", ["driver", "14", "{}"]);
-  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 14" }]);
+  const { status, lines } = await inRunner(t, "node", ["driver", "22", "{}"]);
+  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 22" }]);
+});
+
+test("Node supplies the page inputs to each workflow example", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { createRequire } = await import("node:module");
+  const builtin = createRequire(import.meta.url);
+  const code = readFileSync(join(harness, "node/driver.js"), "utf8");
+  const person = name => ({ name, email: name + "@example.test" });
+  const page = {
+    returnUrl: "https://app.example.test/ds-return", envelopeId: "paused", date: "2030-04-05",
+    signer: person("one"), second: person("two"), alternate: person("three"),
+    copy: person("copy"), copy2: person("other"), host: person("sender"),
+  };
+  const methods = [
+    "bulkSendEnvelopes", "pauseSignatureWorkflow", "unpauseSignatureWorkflow", "useConditionalRecipients",
+    "scheduleEnvelope", "SendEnvelopeWithDelayedRouting", "sendEnvelopeForInPersonSigning", "sendEnvelope",
+  ];
+  const inputs = [];
+  for (const [i, method] of methods.entries()) {
+    const require = file => !file.startsWith("/source/") ? builtin(file) : {
+      [method]: args => {
+        inputs.push(args);
+        return { envelopeId: "made", redirectUrl: "view", batchId: "batch" };
+      },
+    };
+    const answer = await new Promise(resolve => runInNewContext(code, {
+      process: { argv: ["node", "driver", String(i + 14), JSON.stringify(page)] },
+      URL, require, console: { log: text => resolve(JSON.parse(text)) },
+    }));
+    assert.equal(answer.error, undefined);
+    if (i === 6) assert.equal(answer.url, "view");
+  }
+  assert.equal(inputs[0].list2.cc.email, page.copy2.email);
+  assert.equal(inputs[1].envelopeArgs.signer2Name, page.second.name);
+  assert.equal(inputs[2].envelopeId, "paused");
+  assert.equal(inputs[3].envelopeArgs.signer2bEmail, page.alternate.email);
+  assert.equal(inputs[4].envelopeArgs.resumeDate, page.date);
+  assert.equal(inputs[5].envelopeArgs.delay, "12");
+  assert.equal(inputs[6].envelopeArgs.hostName, page.host.name);
+  assert.match(inputs[7].envelopeArgs.doc2File, /\.docx$/);
 });

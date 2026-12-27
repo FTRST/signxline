@@ -7,9 +7,9 @@
 //
 //   {"pins": <parsePins>, "sources": [{"language", "commit", "added": [file]}],
 //    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
-//    "cells": [{"scenario", "language", "result": "pass|fail|not_run", "reason",
+//    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
-//        "result": "pass|fail|not_run", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
+//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
 //
 // Sealed driver runs also record both validators and the informational
 // verapdf verdict (pass, fail or unavailable).
@@ -33,16 +33,22 @@ export const SCENARIOS = [
   "Embedded signing", "Signing via email", "Send binary documents", "List envelopes", "Envelope info",
   "Envelope recipients", "List envelope documents", "Download a document", "Envelope tab data", "Set tab values",
   "Access code", "Custom field data", "Delete and restore",
+  "Bulk send", "Pause signature workflow", "Unpause signature workflow", "Conditional recipients",
+  "Scheduled sending", "Delayed routing", "Signing in person", "Document visibility",
 ];
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // The scenario whose envelope each of these uses.
-export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10 };
-// Those for which DocuSign has a test of its own, and those in which a browser
-// signs, so that there is a sealed file of each level.
+export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15 };
+// Examples with upstream tests, and those repeated for both seal levels.
 const SUITE = [1, 2, 10];
 const SIGNED = [1, 2, 10, 11];
 const NAMES = { node: "Node", python: "Python", java: "Java", csharp: "C#" };
-const SHOWN = { pass: "pass", fail: "fail", not_run: "not run" };
+const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty example" };
+// Examples that can't work at the pinned commit, whatever the server does. Only
+// these cells may say so, and only if the run saw that very fault.
+export const FAULTY = {
+  "16, node": "the example gives the workflow under a name that its SDK ignores, so the request has no body",
+};
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const MATRIX = here("../../../docs/compat/matrix.md");
@@ -104,9 +110,12 @@ export function validSeal(rows, level) {
     rows.some(row => row?.validator === name && row.verdict === "pass" && row.level === level));
 }
 
+// Whether this cell is settled: passed, or an example that can't work.
+export const isSettled = ({ result }) => result === "pass" || result === "faulty";
+
 // Why this run is no pass, or nothing.
 function fault(run, scenario, language, pins) {
-  if (run.result !== "pass") {
+  if (run.result !== "pass" && !(run.result === "faulty" && FAULTY[`${scenario}, ${language}`])) {
     return "didn't pass";
   }
   if (!isLog(run.log)) {
@@ -169,6 +178,11 @@ function judge(report, scenario, language, pins) {
   }
   if (runs.length !== needed.length) {
     return answer("fail", "it has a run that the scenario doesn't have");
+  }
+  if (cell.result === "faulty" || runs.some((run) => run.result === "faulty")) {
+    return cell.result === "faulty" && runs.every((run) => run.result === "faulty")
+      ? answer("faulty", FAULTY[`${scenario}, ${language}`])
+      : answer("fail", "the report and its runs disagree on a faulty example");
   }
   if (cell.result !== "pass") {
     return answer(cell.result === "not_run" ? "not_run" : "fail", "the report doesn't say that it passed");
@@ -302,8 +316,8 @@ function table(text) {
   return said;
 }
 
-// Holds a report against the matrix. `release` needs a full run in which all 52
-// passed, with its logs in `folder`, and the matrix of that image and those
+// Holds a report against the matrix. `release` needs a full run in which all 84
+// passed or have a known faulty example, with its logs in `folder`, and the matrix of that image and those
 // commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
 // which is none before the first full run.
@@ -337,7 +351,7 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
     for (const language of wanted) {
       const { result, reason } = judge(report, scenario, language, pins);
       const key = `${scenario}, ${language}`;
-      if (release && result !== "pass") {
+      if (release && !isSettled({ result })) {
         problems.push(`${key}: ${SHOWN[result]}: ${reason}`);
       }
       if (said.has(key)) {

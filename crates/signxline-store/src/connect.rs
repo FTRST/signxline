@@ -134,6 +134,7 @@ pub struct NewDelivery {
     pub recipient_id: Option<u32>,
     pub occurred_at: OffsetDateTime,
     pub snapshot_id: Option<Uuid>,
+    pub restricted: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +183,7 @@ pub struct DeliveryRow {
     pub recipient_id: Option<u32>,
     pub occurred_at: OffsetDateTime,
     pub snapshot_id: Option<Uuid>,
+    pub restricted: bool,
     pub status: DeliveryStatus,
     /// Attempts begun so far.
     pub attempts: u32,

@@ -168,6 +168,8 @@ pub async fn on_postgres(test: impl Future<Output = ()>) {
 /// PostgreSQL in a schema of its own.
 #[allow(dead_code)]
 pub async fn apart(case: impl Future<Output = ()>) {
+    // On the heap: in a test build a case can fill a thread's stack.
+    let case = Box::pin(case);
     if POSTGRES.try_with(|_| ()).is_ok() {
         Box::pin(on_postgres(case)).await;
     } else {
@@ -420,8 +422,8 @@ impl Env {
             iss: ISS.to_owned(),
             sub: user.id,
             scope: scopes.join(" "),
-            iat: t0(),
-            exp: t0() + Duration::hours(1),
+            iat: self.clock.now(),
+            exp: self.clock.now() + Duration::hours(1),
             client_id: IntegrationKeyId::new(),
             jti: signxline_oauth::random::token().expose().to_owned(),
             accounts: vec![account],
@@ -1032,10 +1034,15 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    /// Simulate commits between the first and last reads of a draft.
+    pub changing_versions: AtomicUsize,
+    pub changing_policy: AtomicUsize,
     /// Inject a fault on the nth write of a finish (zero disables it).
     pub fail_write: AtomicUsize,
     /// Change one event on read, leaving its stored hash alone.
     pub change_event: AtomicBool,
+    pub revoke_download_on_read: AtomicUsize,
+    pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
@@ -1043,6 +1050,8 @@ pub struct Faults {
     /// How many of the next `update_envelope_if_version` calls lose: they
     /// answer `false`, writing nothing.
     pub lose_updates: AtomicUsize,
+    /// Whether the retry of a lost update waits, as at a method in `pause_at`.
+    pub pause_retry: AtomicBool,
     commit: Mutex<CommitMode>,
     /// Signalled once a held commit has committed.
     pub committed: Notify,
@@ -1055,6 +1064,9 @@ pub struct Faults {
     pub deliveries: AtomicUsize,
     /// Calls of `lock_connect_config`.
     pub config_locks: AtomicUsize,
+    pub pause_at: Mutex<Vec<&'static str>>,
+    pub reached: Notify,
+    pub envelope_locks: AtomicUsize,
     /// How many blob objects were on disk at the last `insert_envelope`.
     pub blobs_at_insert: AtomicUsize,
     /// Every job enqueued through the REST state's store, in order, with the
@@ -1072,6 +1084,21 @@ pub struct Faults {
 }
 
 impl Faults {
+    async fn pause(&self, method: &str) {
+        let pause = {
+            let mut at = self.pause_at.lock().unwrap();
+            let hit = at.contains(&method);
+            if hit {
+                at.clear();
+            }
+            hit
+        };
+        if pause {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
+
     fn writing(&self) -> Result<(), StoreError> {
         if self
             .fail_write
@@ -1084,18 +1111,26 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            changing_versions: AtomicUsize::new(0),
+            changing_policy: AtomicUsize::new(0),
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
+            revoke_download_on_read: AtomicUsize::new(0),
+            forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
+            pause_retry: AtomicBool::new(false),
             commit: Mutex::new(CommitMode::Pass),
             committed: Notify::new(),
             release: Notify::new(),
             insert_envelope_calls: AtomicUsize::new(0),
             deliveries: AtomicUsize::new(0),
             config_locks: AtomicUsize::new(0),
+            pause_at: Mutex::default(),
+            reached: Notify::new(),
+            envelope_locks: AtomicUsize::new(0),
             blobs_at_insert: AtomicUsize::new(0),
             enqueued: Mutex::new(Vec::new()),
             mails: Mutex::new(Vec::new()),
@@ -1167,6 +1202,7 @@ pub struct FaultStore {
 
 /// A transaction of a [`FaultStore`].
 pub struct FaultTx<'a> {
+    read_version: bool,
     inner: Box<dyn Tx + 'a>,
     faults: Arc<Faults>,
     /// The `set_envelope_prep` calls of this transaction.
@@ -1188,8 +1224,11 @@ macro_rules! fault_store {
             }
 
             async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+                self.faults.pause("begin").await;
+                self.faults.pause("begin").await;
                 let inner = self.inner.begin().await?;
                 Ok(Box::new(FaultTx {
+                    read_version: false,
                     inner,
                     faults: self.faults.clone(),
                     prep_writes: 0,
@@ -1231,10 +1270,29 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
             )*
+
+            async fn versioned_envelope(
+                &mut self,
+                account: AccountId,
+                id: EnvelopeId,
+                viewer: &Viewer,
+            ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
+                let mut row = self.inner.versioned_envelope(account, id, viewer).await?;
+                if self.read_version && let Some((env, generation)) = &mut row {
+                    let changed = |counter: &AtomicUsize| {
+                        counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
+                    };
+                    env.version += u64::from(changed(&self.faults.changing_versions));
+                    *generation += u64::from(changed(&self.faults.changing_policy));
+                }
+                self.read_version = true;
+                Ok(row)
+            }
 
             async fn audit_events(
                 &mut self,
@@ -1264,21 +1322,23 @@ macro_rules! fault_tx {
                 self.inner.insert_envelope(account, envelope).await
             }
 
-            async fn update_envelope_if_version(
+            async fn update_with_policy(
                 &mut self,
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: &EnvelopeRow,
-                expected: u64,
-            ) -> Result<bool, StoreError> {
+expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, StoreError> {
                 self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
                     self.faults.lose_updates.store(left - 1, Ordering::SeqCst);
+                    if self.faults.pause_retry.swap(false, Ordering::SeqCst) {
+                        self.faults.pause_at.lock().unwrap().push("begin");
+                    }
                     return Ok(false);
                 }
                 self.inner
-                    .update_envelope_if_version(account, viewer, envelope, expected)
+                    .update_with_policy(account,viewer,envelope,expected,policy)
                     .await
             }
 
@@ -1312,6 +1372,7 @@ macro_rules! fault_tx {
                     inner,
                     faults,
                     prep_writes,
+                    ..
                 } = *self;
                 match faults.commit_mode() {
                     CommitMode::Unclear => {
@@ -1434,6 +1495,8 @@ macro_rules! fault_signing_tx {
 
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.faults.pause(stringify!($name)).await;
+                    if stringify!($name)=="lock_envelope"{ self.faults.envelope_locks.fetch_add(1,Ordering::SeqCst); }
                     if matches!(stringify!($name),"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
@@ -1451,6 +1514,9 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     open_recipient_view(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
+    host_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
+    hand_over(grant: &SessionGrant, session: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    confirm_guest(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     session_for_redirect(id: Uuid, secret_hash: [u8; 32]) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
     grant_read_only(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
     end_signing_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Checked, StoreError>;
@@ -1462,6 +1528,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     begin_mail(id: Uuid) -> Result<bool, StoreError>;
     refuse_mail(id: Uuid) -> Result<bool, StoreError>;
     code_locked_until(at: &RecipientAt, now: OffsetDateTime) -> Result<Option<OffsetDateTime>, StoreError>;
+    signing_place(token_hash: [u8; 32], view: bool) -> Result<Option<RecipientAt>, StoreError>;
     open_signing_link(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<LinkUse, StoreError>;
     put_signing_value(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime, field: Uuid, seq: u64, value: Option<&Value>) -> Result<Save, StoreError>;
     saved_answers(at:&RecipientAt)->Result<Vec<(Uuid,u64,Option<Value>)>,StoreError>;
@@ -1474,6 +1541,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
     mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
     drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
+    drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
     delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;
@@ -1484,11 +1552,13 @@ use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
 
 /// Forward transaction methods, counting writes of files and links.
 macro_rules! forward_tx {
-    ($trait:ident, $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    ($trait:ident, $({$extra:item})? $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> signxline_store::$trait for FaultTx<'a> {
+            $($extra)?
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    self.faults.pause(stringify!($name)).await;
                     if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
                 }
@@ -1497,7 +1567,54 @@ macro_rules! forward_tx {
     };
 }
 
+forward_tx! { BulkTx,
+lock_bulk_account(account:AccountId)->Result<(),StoreError>;
+insert_batch(batch:&signxline_store::BulkBatch)->Result<(),StoreError>;
+insert_copy(batch:&signxline_store::BulkBatch,ordinal:i32,child:EnvelopeId,copy:&str)->Result<(),StoreError>;
+hold_copy(child:EnvelopeId)->Result<Option<(signxline_store::BulkBatch,signxline_store::BulkCopy)>,StoreError>;
+settle_copy(child:EnvelopeId,error:Option<&str>,at:i64)->Result<(),StoreError>;
+bulk_report(owner:signxline_store::Owner,batch:Uuid)->Result<Option<(signxline_store::BulkBatch,Vec<signxline_store::BulkCopy>)>,StoreError>;
+missing_copies(limit:i64)->Result<Vec<(AccountId,EnvelopeId)>,StoreError>;
+
+bulk_frozen(account: AccountId,source:EnvelopeId)->Result<bool,StoreError>;
+bulk_queued(account: AccountId)->Result<i64,StoreError>;
+bulk_lists(owner: signxline_store::Owner) -> Result<Vec<signxline_store::BulkListSummary>, StoreError>;
+bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<Option<signxline_store::BulkList>, StoreError>;
+insert_bulk_list(owner: signxline_store::Owner, list: &signxline_store::BulkList) -> Result<(), StoreError>;
+replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &str) -> Result<bool, StoreError>;
+delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
+audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
+}
+forward_tx! { WorkflowTx,
+notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;
+save_notice(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid,cursor:Option<&signxline_store::NoticeCursor>)->Result<(),StoreError>;
+lock_due(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
+allocate_due(key:&signxline_store::DueKey)->Result<i64,StoreError>;
+save_due(row:&signxline_store::DueRow)->Result<(),StoreError>;
+take_due(row:&signxline_store::DueRow)->Result<bool,StoreError>;
+scan_due(now:i64,cursor:Option<&signxline_store::DueRow>,limit:u32)->Result<Vec<signxline_store::DueRow>,StoreError>;
+
+load_steps(account:AccountId,id:EnvelopeId)->Result<Vec<signxline_store::StepRow>,StoreError>;
+save_steps(account:AccountId,id:EnvelopeId,generation:u64,steps:&[signxline_store::StepRow])->Result<(),StoreError>;
+read_access(account: AccountId,id: EnvelopeId)->Result<Vec<signxline_core::visibility::AccessPair>,StoreError>;
+start_visibility(row:&signxline_store::WorkflowRow,pairs:&[signxline_core::visibility::AccessPair])->Result<(),StoreError>;
+replace_access(account: AccountId,id: EnvelopeId,generation:u64,pairs:&[signxline_core::visibility::AccessPair])->Result<(),StoreError>;
+ workflow_at(account: AccountId, id: EnvelopeId,expected: Option<u64>) -> Result<Option<signxline_store::WorkflowRow>, StoreError>;
+ put_workflow(row: &signxline_store::WorkflowRow) -> Result<(), StoreError>;
+}
+
 forward_tx! { CompletionTx,
+    {
+        async fn download_session(&mut self, hash: &[u8; 32]) -> Result<Option<DownloadSession>, StoreError> {
+            let left = self.faults.revoke_download_on_read.fetch_update(
+                Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1),
+            );
+            if left == Ok(1) {
+                return Ok(None);
+            }
+            self.inner.download_session(hash).await
+        }
+    }
     envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
     insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
@@ -1505,7 +1622,6 @@ forward_tx! { CompletionTx,
     insert_download_link(link: &DownloadLink) -> Result<(), StoreError>;
     download_link(hash: &[u8; 32]) -> Result<Option<DownloadLink>, StoreError>;
     insert_download_session(session: &DownloadSession) -> Result<(), StoreError>;
-    download_session(hash: &[u8; 32]) -> Result<Option<DownloadSession>, StoreError>;
     insert_laid_values(values: &[LaidValue]) -> Result<(), StoreError>;
     laid_values(envelope: EnvelopeId) -> Result<Vec<LaidValue>, StoreError>;
     keep_font(hash: &[u8; 32], bytes: &[u8]) -> Result<(), StoreError>;
@@ -1541,6 +1657,7 @@ fault_tx! {
     find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
+    hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
     get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
@@ -1589,8 +1706,7 @@ fault_tx! {
     mark_totp_passed(session: [u8; 32]) -> Result<Option<bool>, StoreError>;
     count_totp_failure(session: [u8; 32]) -> Result<Option<u32>, StoreError>;
     delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
-    get_envelope(account: AccountId, id: EnvelopeId, viewer: &Viewer)
-        -> Result<Option<EnvelopeRow>, StoreError>;
+
     recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Vec<RecipientRow>, StoreError>;
     insert_recipient(

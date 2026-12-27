@@ -43,6 +43,7 @@ fn message<'a>(
     snapshot: Option<&'a Value>,
 ) -> Message<'a> {
     Message {
+        scope: signxline_connect::payload::DeliveryScope::Full,
         event,
         account: "00000000-0000-4000-8000-00000000000a".parse().unwrap(),
         sender: "00000000-0000-4000-8000-00000000000b".parse().unwrap(),
@@ -343,4 +344,60 @@ fn completed_certificate_counts_toward_the_limit() {
         parse(m.body(Some(&files), max).unwrap())["data"]["documentsOmitted"],
         true
     );
+}
+
+#[test]
+fn nested_workflow_is_private() {
+    let settings = settings(&["recipients", "tabs"]);
+    let mut snap = snapshot();
+    snap["workflow"] = json!({"workflowStatus":"PRIVATE"});
+    snap["recipients"]["signers"][0]["recipientRouting"] =
+        json!({"conditionalRecipients":["PRIVATE"]});
+    snap["recipients"]["signers"][0]["scheduledSending"] = json!("PRIVATE");
+    let bytes = message(ConnectEvent::EnvelopeVoided, &settings, Some(&snap))
+        .body(None, MAX)
+        .unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains("PRIVATE"));
+}
+
+#[test]
+fn withheld_certificate_is_reported() {
+    let mut s = settings(&[]);
+    s.include_certificate = true;
+    let m = message(ConnectEvent::EnvelopeCompleted, &s, None);
+    let data = &parse(m.body(None, MAX).unwrap())["data"];
+    assert_eq!(data["documentsOmitted"], true);
+    assert_eq!(data["summaryOmitted"], true);
+}
+
+#[test]
+fn restricted_retry() {
+    let mut s = settings(&["recipients", "documents", "tabs"]);
+    s.include_documents = true;
+    let snap = snapshot();
+    let mut m = message(ConnectEvent::EnvelopeCompleted, &s, Some(&snap));
+    m.retry_count = 1;
+    m.scope = signxline_connect::payload::DeliveryScope::Metadata;
+    let data = &parse(
+        m.body(
+            Some(&BTreeMap::from([(1, b"private".to_vec()), (2, vec![2])])),
+            MAX,
+        )
+        .unwrap(),
+    )["data"];
+    assert_eq!(data["summaryOmitted"], true);
+    assert_eq!(data["documentsOmitted"], true);
+    assert!(data.get("envelopeSummary").is_none());
+}
+#[test]
+fn workflow_retry() {
+    let s = settings(&["recipients"]);
+    let mut snap = snapshot();
+    snap["currentWorkflowStepId"] = json!("private");
+    snap["recipients"]["signers"][0]["nested"] =
+        json!([{"WorkflowStepId":"private","resumeDate":"private","keep":true}]);
+    let mut m = message(ConnectEvent::EnvelopeCompleted, &s, Some(&snap));
+    m.retry_count = 2;
+    let body = parse(m.body(None, MAX).unwrap()).to_string();
+    assert!(body.contains("keep") && !body.contains("private"), "{body}");
 }

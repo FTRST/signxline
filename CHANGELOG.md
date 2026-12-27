@@ -9,8 +9,38 @@ The desktop app has versions and releases of its own.
 
 ## [Unreleased]
 
+### Upgrade
+
+- Stop and drain **all HTTP servers, schedulers and workers** before the
+  workflow migration. Older processes can bypass holds and visibility checks.
+  Take a backup before migrating. SQLite blocks all writes and PostgreSQL
+  takes an exclusive lock on the envelope table until migration commits.
+  The new schema rejects older binaries at startup. To roll back before
+  reopening traffic, restore the backup. Once writes resume, fix forward.
+  Existing envelopes keep their previous behaviour.
+
 ### Added
 
+- **Workflows over the API.** These work as in DocuSign's API, unless
+  [the matrix](docs/compat/matrix.md) or the
+  [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:
+  - Pause before an order of signers, and go on when you say so.
+  - Send at a planned time, or let an order wait for a time after the one
+    before it. The workers look for what is due, so nothing goes out early and
+    a send can be a little late.
+  - Reminders, a warning before the deadline, and a deadline after which an
+    envelope is voided.
+  - One signer per envelope whose choice of person depends on a checkbox, an
+    option or a list that an earlier signer filled in.
+  - Signing in person: a host opens the envelope and hands the device to the
+    guest.
+  - Documents that only some recipients see. Whoever can't see all of them gets
+    each of their documents by itself, without the combined file and the
+    certificate.
+  - Bulk sending: one draft to up to 1,000 sets of recipients, with 2,000 copies
+    waiting per account at most. Drafts with an access code, embedded or
+    in-person signers, a conditional signer or a planned time can't be sent in
+    bulk yet.
 - **A template format of our own,** `.sxl.json`: contracts as text with blanks, lists,
   tables and places to sign. A library turns a template into a PDF (tagged,
   PDF/A-2b) with a field in each place, ready to send as an ordinary envelope. The
@@ -24,6 +54,9 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- Newly sent envelopes expire after 120 days by default. Set
+  `api.default_expiry_days` to 1–3650 days to change the default or 0 to
+  turn it off. Envelopes sent before the upgrade keep no deadline.
 - A send checks up to four documents of its envelope at the same time, as far as
   `render.send_workers` allows, and no longer keeps the uploads in memory while it
   waits.

@@ -25,6 +25,7 @@ fn message() -> Message {
         body: "Please sign by Friday.\n.\nA line with a dot alone doesn't end the mail.",
         link: Some(LINK),
         reason: None,
+        guest: None,
     };
     let id = "4f9c@example.test".to_owned();
     render(MailKind::Invitation, ("ben@example.test", "Ben"), &vars, id)

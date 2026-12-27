@@ -25,7 +25,7 @@ const CONFIG_COLUMNS: &str = "account_id, connect_id, name, enabled, all_users, 
 
 const DELIVERY_COLUMNS: &str =
     "id, account_id, envelope_id, target, generation, seq, event, recipient_id,
-     occurred_at, snapshot_id, status, attempts, last_status, last_error, job_id, finished_at,
+     occurred_at, snapshot_id, restricted, status, attempts, last_status, last_error, job_id, finished_at,
      (SELECT e.sender_user_id FROM envelope e WHERE e.id = envelope_id) AS sender_user_id";
 
 fn config_row(r: &PgRow) -> Result<ConnectConfigRow, StoreError> {
@@ -76,6 +76,7 @@ fn delivery_row(r: &PgRow) -> Result<DeliveryRow, StoreError> {
             .map(u32_from_db)
             .transpose()?,
         occurred_at: r.try_get("occurred_at")?,
+        restricted: r.try_get("restricted")?,
         snapshot_id: opt_id("snapshot_id")?,
         status: DeliveryStatus::from_db(&r.try_get::<String, _>("status")?)?,
         attempts: u32_from_db(r.try_get("attempts")?)?,
@@ -456,9 +457,9 @@ impl ConnectTx for PgTx {
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO connect_delivery (id, account_id, envelope_id, target, seq, event,
-                                           recipient_id, occurred_at, snapshot_id, generation,
+                                           recipient_id, occurred_at, snapshot_id, generation, restricted,
                                            status, attempts)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', 0)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending', 0)",
         )
         .bind(id.to_string())
         .bind(d.account_id.to_string())
@@ -470,6 +471,7 @@ impl ConnectTx for PgTx {
         .bind(d.occurred_at)
         .bind(d.snapshot_id.map(|s| s.to_string()))
         .bind(u64_to_db(d.generation)?)
+        .bind(d.restricted)
         .execute(&mut *self.tx)
         .await?;
         ensure_head_job(&mut self.tx, &envelope, &target).await?;

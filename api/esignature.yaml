@@ -3401,6 +3401,350 @@ definitions:
       totalSetSize:
         type: string
     type: object
+  bulkSendBatchActionRequest:
+    properties:
+      action:
+        type: string
+      notification:
+        $ref: '#/definitions/notification'
+      voidReason:
+        type: string
+    type: object
+  bulkSendBatchRequest:
+    properties:
+      batchName:
+        type: string
+    type: object
+  bulkSendBatchStatus:
+    properties:
+      action:
+        type: string
+      actionStatus:
+        type: string
+      batchId:
+        type: string
+      batchName:
+        type: string
+      batchSize:
+        type: string
+      bulkErrors:
+        items:
+          $ref: '#/definitions/bulkSendErrorStatus'
+        type: array
+      envelopeIdOrTemplateId:
+        type: string
+      envelopesInfo:
+        $ref: '#/definitions/bulkSendEnvelopesInfo'
+      envelopesUri:
+        type: string
+      failed:
+        type: string
+      mailingListId:
+        type: string
+      mailingListName:
+        type: string
+      ownerUserId:
+        type: string
+      queued:
+        type: string
+      resendsRemaining:
+        type: string
+      senderUserId:
+        type: string
+      sent:
+        type: string
+      submittedDate:
+        type: string
+    type: object
+  bulkSendBatchSummaries:
+    properties:
+      batchSizeLimit:
+        type: string
+      bulkBatchSummaries:
+        items:
+          $ref: '#/definitions/bulkSendBatchSummary'
+        type: array
+      bulkProcessQueueLimit:
+        type: string
+      bulkProcessTotalQueued:
+        type: string
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      queueLimit:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalQueued:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
+  bulkSendBatchSummary:
+    properties:
+      action:
+        type: string
+      actionStatus:
+        type: string
+      batchId:
+        type: string
+      batchName:
+        type: string
+      batchSize:
+        type: string
+      batchUri:
+        type: string
+      failed:
+        type: string
+      queued:
+        type: string
+      sent:
+        type: string
+      submittedDate:
+        type: string
+    type: object
+  bulkSendEnvelopesInfo:
+    properties:
+      authoritativeCopy:
+        type: string
+      completed:
+        type: string
+      correct:
+        type: string
+      created:
+        type: string
+      declined:
+        type: string
+      deleted:
+        type: string
+      delivered:
+        type: string
+      digitalSignaturesPending:
+        type: string
+      sent:
+        type: string
+      signed:
+        type: string
+      timedOut:
+        type: string
+      transferCompleted:
+        type: string
+      voided:
+        type: string
+    type: object
+  bulkSendErrorStatus:
+    properties:
+      created:
+        type: string
+      envelopeId:
+        type: string
+      errorMessage:
+        type: string
+      recipientEmails:
+        items:
+          type: string
+        type: array
+    type: object
+  bulkSendRequest:
+    properties:
+      batchName:
+        type: string
+      envelopeOrTemplateId:
+        type: string
+    type: object
+  bulkSendResponse:
+    properties:
+      batchId:
+        type: string
+      batchName:
+        type: string
+      batchSize:
+        type: string
+      envelopeOrTemplateId:
+        type: string
+      errorDetails:
+        items:
+          type: string
+        type: array
+      errors:
+        items:
+          type: string
+        type: array
+      queueLimit:
+        type: string
+      totalQueued:
+        type: string
+    type: object
+  bulkSendTestResponse:
+    properties:
+      canBeSent:
+        type: boolean
+      validationErrorDetails:
+        items:
+          type: string
+        type: array
+      validationErrors:
+        items:
+          type: string
+        type: array
+    type: object
+  bulkSendingCopy:
+    properties:
+      customFields:
+        items:
+          $ref: '#/definitions/bulkSendingCopyCustomField'
+        type: array
+      docGenFormFields:
+        items:
+          $ref: '#/definitions/bulksendingCopyDocGenFormField'
+        type: array
+      emailBlurb:
+        type: string
+      emailSubject:
+        type: string
+      prefillTabs:
+        items:
+          $ref: '#/definitions/bulkSendingCopyPrefillTab'
+        type: array
+      recipients:
+        items:
+          $ref: '#/definitions/bulkSendingCopyRecipient'
+        type: array
+    type: object
+  bulkSendingCopyCustomField:
+    properties:
+      name:
+        type: string
+      value:
+        type: string
+    type: object
+  bulkSendingCopyDocGenFormFieldRowValue:
+    properties:
+      docGenFormFieldList:
+        items:
+          $ref: '#/definitions/bulksendingCopyDocGenFormField'
+        type: array
+    type: object
+  bulkSendingCopyPrefillTab:
+    properties:
+      initialValue:
+        type: string
+      tabLabel:
+        type: string
+    type: object
+  bulkSendingCopyRecipient:
+    properties:
+      accessCode:
+        type: string
+      clientUserId:
+        type: string
+      customFields:
+        items:
+          type: string
+        type: array
+      deliveryMethod:
+        type: string
+      email:
+        type: string
+      emailNotification:
+        $ref: '#/definitions/recipientEmailNotification'
+      embeddedRecipientStartURL:
+        type: string
+      faxNumber:
+        type: string
+      hostEmail:
+        type: string
+      hostName:
+        type: string
+      idCheckConfigurationName:
+        type: string
+      idCheckInformationInput:
+        $ref: '#/definitions/idCheckInformationInput'
+      identificationMethod:
+        type: string
+      identityVerification:
+        $ref: '#/definitions/recipientIdentityVerification'
+      name:
+        type: string
+      note:
+        type: string
+      phoneAuthentication:
+        $ref: '#/definitions/recipientPhoneAuthentication'
+      recipientId:
+        type: string
+      recipientSignatureProviders:
+        items:
+          $ref: '#/definitions/recipientSignatureProvider'
+        type: array
+      roleName:
+        type: string
+      signerName:
+        type: string
+      signingGroupId:
+        type: string
+      smsAuthentication:
+        $ref: '#/definitions/recipientSMSAuthentication'
+      socialAuthentications:
+        items:
+          $ref: '#/definitions/socialAuthentication'
+        type: array
+      tabs:
+        items:
+          $ref: '#/definitions/bulkSendingCopyTab'
+        type: array
+    type: object
+  bulkSendingCopyTab:
+    properties:
+      initialValue:
+        type: string
+      tabLabel:
+        type: string
+    type: object
+  bulkSendingList:
+    properties:
+      bulkCopies:
+        items:
+          $ref: '#/definitions/bulkSendingCopy'
+        type: array
+      listId:
+        type: string
+      name:
+        type: string
+    type: object
+  bulkSendingListSummaries:
+    properties:
+      bulkListSummaries:
+        items:
+          $ref: '#/definitions/bulkSendingListSummary'
+        type: array
+    type: object
+  bulkSendingListSummary:
+    properties:
+      bulkSendListId:
+        type: string
+      createdByUser:
+        type: string
+      createdDate:
+        type: string
+      name:
+        type: string
+    type: object
+  bulksendingCopyDocGenFormField:
+    properties:
+      name:
+        type: string
+      rowValues:
+        items:
+          $ref: '#/definitions/bulkSendingCopyDocGenFormFieldRowValue'
+        type: array
+      value:
+        type: string
+    type: object
   carbonCopy:
     properties:
       accessCode:
@@ -6660,6 +7004,13 @@ definitions:
       visible:
         type: string
     type: object
+  documentVisibilityList:
+    properties:
+      documentVisibility:
+        items:
+          $ref: '#/definitions/documentVisibility'
+        type: array
+    type: object
   draw:
     properties:
       agreementAttribute:
@@ -8208,6 +8559,15 @@ definitions:
       allowCorrect:
         type: string
       enableSignWithNotary:
+        type: string
+    type: object
+  envelopeNotificationRequest:
+    properties:
+      expirations:
+        $ref: '#/definitions/expirations'
+      reminders:
+        $ref: '#/definitions/reminders'
+      useAccountDefaults:
         type: string
     type: object
   envelopeSummary:
@@ -11689,6 +12049,20 @@ definitions:
       useAccountDefaults:
         type: string
     type: object
+  notificationDefaultSettings:
+    properties:
+      senderEmailNotifications:
+        $ref: '#/definitions/senderEmailNotifications'
+      signerEmailNotifications:
+        $ref: '#/definitions/signerEmailNotifications'
+    type: object
+  notificationDefaults:
+    properties:
+      apiEmailNotifications:
+        $ref: '#/definitions/notificationDefaultSettings'
+      emailNotifications:
+        $ref: '#/definitions/notificationDefaultSettings'
+    type: object
   number:
     properties:
       agreementAttribute:
@@ -13957,6 +14331,33 @@ definitions:
       yPositionMetadata:
         $ref: '#/definitions/propertyMetadata'
     type: object
+  senderEmailNotifications:
+    properties:
+      changedSigner:
+        type: string
+      clickwrapResponsesLimitNotificationEmail:
+        type: string
+      commentsOnlyPrivateAndMention:
+        type: string
+      commentsReceiveAll:
+        type: string
+      deliveryFailed:
+        type: string
+      envelopeComplete:
+        type: string
+      offlineSigningFailed:
+        type: string
+      powerformResponsesLimitNotificationEmail:
+        type: string
+      purgeDocuments:
+        type: string
+      recipientViewed:
+        type: string
+      senderEnvelopeDeclined:
+        type: string
+      withdrawnConsent:
+        type: string
+    type: object
   senderName:
     properties:
       agreementAttribute:
@@ -14788,6 +15189,41 @@ definitions:
         type: string
       yPositionMetadata:
         $ref: '#/definitions/propertyMetadata'
+    type: object
+  signerEmailNotifications:
+    properties:
+      agentNotification:
+        type: string
+      carbonCopyNotification:
+        type: string
+      certifiedDeliveryNotification:
+        type: string
+      commentsOnlyPrivateAndMention:
+        type: string
+      commentsReceiveAll:
+        type: string
+      documentMarkupActivation:
+        type: string
+      envelopeActivation:
+        type: string
+      envelopeComplete:
+        type: string
+      envelopeCorrected:
+        type: string
+      envelopeDeclined:
+        type: string
+      envelopeVoided:
+        type: string
+      faxReceived:
+        type: string
+      offlineSigningFailed:
+        type: string
+      purgeDocuments:
+        type: string
+      reassignedSigner:
+        type: string
+      whenSigningGroupMember:
+        type: string
     type: object
   smartContractInformation:
     properties:
@@ -16968,6 +17404,384 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_batch:
+    get:
+      operationId: BulkSendV2Batch_GetBulkSendBatches
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: batch_ids
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: from_date
+        required: false
+        type: string
+      - in: query
+        name: search_text
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: status
+        required: false
+        type: string
+      - in: query
+        name: to_date
+        required: false
+        type: string
+      - in: query
+        name: user_id
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendBatchSummaries'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_batch/{bulkSendBatchId}:
+    get:
+      operationId: BulkSendV2Batch_GetBulkSendBatchStatus
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendBatchId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendBatchStatus'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: BulkSendV2Batch_PutBulkSendBatchStatus
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendBatchId
+        required: true
+        type: string
+      - in: body
+        name: bulkSendBatchRequest
+        required: false
+        schema:
+          $ref: '#/definitions/bulkSendBatchRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendBatchStatus'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_batch/{bulkSendBatchId}/envelopes:
+    get:
+      operationId: BulkSendV2Envelopes_GetBulkSendBatchEnvelopes
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendBatchId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      - in: query
+        name: order
+        required: false
+        type: string
+      - in: query
+        name: order_by
+        required: false
+        type: string
+      - in: query
+        name: search_text
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: status
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/envelopesInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_batch/{bulkSendBatchId}/{bulkAction}:
+    put:
+      operationId: BulkSendV2Batch_PutBulkSendBatchAction
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkAction
+        required: true
+        type: string
+      - in: path
+        name: bulkSendBatchId
+        required: true
+        type: string
+      - in: body
+        name: bulkSendBatchActionRequest
+        required: false
+        schema:
+          $ref: '#/definitions/bulkSendBatchActionRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendBatchStatus'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_lists:
+    get:
+      operationId: BulkSendV2CRUD_GetBulkSendLists
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendingListSummaries'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: BulkSendV2CRUD_PostBulkSendList
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: bulkSendingList
+        required: false
+        schema:
+          $ref: '#/definitions/bulkSendingList'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/bulkSendingList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_lists/{bulkSendListId}:
+    delete:
+      operationId: BulkSendV2CRUD_DeleteBulkSendList
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendListId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendingListSummaries'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: BulkSendV2CRUD_GetBulkSendList
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendListId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendingList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: BulkSendV2CRUD_PutBulkSendList
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendListId
+        required: true
+        type: string
+      - in: body
+        name: bulkSendingList
+        required: false
+        schema:
+          $ref: '#/definitions/bulkSendingList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/bulkSendingList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_lists/{bulkSendListId}/send:
+    post:
+      operationId: BulkSendV2Send_PostBulkSendRequest
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendListId
+        required: true
+        type: string
+      - in: body
+        name: bulkSendRequest
+        required: false
+        schema:
+          $ref: '#/definitions/bulkSendRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/bulkSendResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/bulk_send_lists/{bulkSendListId}/test:
+    post:
+      operationId: BulkSendV2Test_PostBulkSendTestRequest
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: bulkSendListId
+        required: true
+        type: string
+      - in: body
+        name: bulkSendRequest
+        required: false
+        schema:
+          $ref: '#/definitions/bulkSendRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/bulkSendTestResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/bulksend/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/connect:
     get:
       operationId: Connect_GetConnectConfigs
@@ -18094,6 +18908,60 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/notification:
+    get:
+      operationId: Notification_GetEnvelopesEnvelopeIdNotification
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/notification'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/getnotificationsettings/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Notification_PutEnvelopesEnvelopeIdNotification
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: envelopeNotificationRequest
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeNotificationRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/notification'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/updatenotificationsettings/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients:
     delete:
       operationId: Recipients_DeleteRecipients
@@ -18238,6 +19106,36 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients/document_visibility:
+    put:
+      operationId: Recipients_PutRecipientsDocumentVisibility
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: documentVisibilityList
+        required: false
+        schema:
+          $ref: '#/definitions/documentVisibilityList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/documentVisibilityList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipients/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients/{recipientId}:
     delete:
       operationId: Recipients_DeleteRecipient
@@ -18333,6 +19231,68 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeconsumerdisclosures/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/recipients/{recipientId}/document_visibility:
+    get:
+      operationId: Recipients_GetRecipientDocumentVisibility
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/documentVisibilityList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipients/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Recipients_PutRecipientDocumentVisibility
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: body
+        name: documentVisibilityList
+        required: false
+        schema:
+          $ref: '#/definitions/documentVisibilityList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/documentVisibilityList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/enveloperecipients/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
@@ -18503,6 +19463,364 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/workflow:
+    delete:
+      operationId: EnvelopeWorkflowDefinitionV2_DeleteEnvelopeWorkflowDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: EnvelopeWorkflowDefinitionV2_GetEnvelopeWorkflowDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/workflow'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: EnvelopeWorkflowDefinitionV2_PutEnvelopeWorkflowDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: workflow
+        required: false
+        schema:
+          $ref: '#/definitions/workflow'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/workflow'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/workflow/scheduledSending:
+    delete:
+      operationId: EnvelopeWorkflowScheduledSending_DeleteEnvelopeScheduledSendingDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: EnvelopeWorkflowScheduledSending_GetEnvelopeScheduledSendingDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/scheduledSending'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: EnvelopeWorkflowScheduledSending_PutEnvelopeScheduledSendingDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: scheduledSending
+        required: false
+        schema:
+          $ref: '#/definitions/scheduledSending'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/scheduledSending'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/workflow/steps:
+    post:
+      operationId: EnvelopeWorkflowStep_PostEnvelopeWorkflowStepDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: body
+        name: workflowStep
+        required: false
+        schema:
+          $ref: '#/definitions/workflowStep'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/workflowStep'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/workflow/steps/{workflowStepId}:
+    delete:
+      operationId: EnvelopeWorkflowStep_DeleteEnvelopeWorkflowStepDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: workflowStepId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: EnvelopeWorkflowStep_GetEnvelopeWorkflowStepDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: workflowStepId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/workflowStep'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: EnvelopeWorkflowStep_PutEnvelopeWorkflowStepDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: workflowStepId
+        required: true
+        type: string
+      - in: body
+        name: workflowStep
+        required: false
+        schema:
+          $ref: '#/definitions/workflowStep'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/workflowStep'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/envelopes/{envelopeId}/workflow/steps/{workflowStepId}/delayedRouting:
+    delete:
+      operationId: EnvelopeWorkflowDelayedRouting_DeleteEnvelopeDelayedRoutingDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: workflowStepId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: EnvelopeWorkflowDelayedRouting_GetEnvelopeDelayedRoutingDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: workflowStepId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/delayedRouting'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: EnvelopeWorkflowDelayedRouting_PutEnvelopeDelayedRoutingDefinition
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: envelopeId
+        required: true
+        type: string
+      - in: path
+        name: workflowStepId
+        required: true
+        type: string
+      - in: body
+        name: delayedRouting
+        required: false
+        schema:
+          $ref: '#/definitions/delayedRouting'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/delayedRouting'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/folders:
     get:
       operationId: Folders_GetFolders
@@ -18634,6 +19952,52 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/folders/folders/moveenvelopes/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/settings/notification_defaults:
+    get:
+      operationId: NotificationDefaults_GetNotificationDefaults
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/notificationDefaults'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountsettings/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: NotificationDefaults_PutNotificationDefaults
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: notificationDefaults
+        required: false
+        schema:
+          $ref: '#/definitions/notificationDefaults'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/notificationDefaults'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountsettings/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

@@ -34,9 +34,9 @@ test("C# runs the pinned tests and refuses missing and skipped tests", async (t)
     assert.equal(result.name, name);
     assert.equal(result.result, status ? "fail" : "pass");
   }
-  const answer = run(["driver", "14", "{}"]);
+  const answer = run(["driver", "22", "{}"]);
   assert.equal(answer.status, 1);
-  assert.match(JSON.parse(answer.lines.join("\n")).error, /scenario 14/);
+  assert.match(JSON.parse(answer.lines.join("\n")).error, /scenario 22/);
 });
 
 test("the C# image contains exactly the packages in the list with their hashes", async (t) => {
@@ -51,4 +51,35 @@ test("the C# image contains exactly the packages in the list with their hashes",
     return `${hash}  ${file}`;
   });
   assert.deepEqual(lines.sort(), expected.sort());
+});
+
+test("C# in-person signing returns only a URL, so check the newly created guest envelope", async () => {
+  const { answerOf, runScenario } = await import("./scenarios.mjs");
+  const url = "https://sign.example.test/signing/view/" + "x".repeat(43);
+  const returnUrl = "https://app.example.test/ds-return";
+  let guest;
+  let signed = false;
+  const call = async input => {
+    guest = input.signer.name;
+    return answerOf(JSON.stringify({ url }), 0, 20);
+  };
+  const api = { get: async path => {
+    if (path.startsWith("/envelopes?")) {
+      const envelopes = [{ envelopeId: "old" }];
+      if (signed) envelopes.push({ envelopeId: "new" });
+      return { envelopes };
+    }
+    if (path === "/envelopes/new/recipients") return { inPersonSigners: [{ signerName: guest }] };
+    assert.equal(path, "/envelopes/new");
+    return { status: "completed" };
+  } };
+  const browser = async (action, input) => {
+    if (action === "snapshot") return [];
+    assert.equal(action, "sign");
+    assert.deepEqual(input, { url, expect: { name: guest, hosted: true, returnUrl } });
+    signed = true;
+    return { finished: true };
+  };
+  await runScenario(20, call, api, null, browser, returnUrl, "csharp");
+  assert.ok(signed);
 });

@@ -2,6 +2,7 @@
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
 mod blobs;
+mod bulk;
 mod completion;
 mod connect;
 mod envelopes;
@@ -18,6 +19,9 @@ pub mod sqlite;
 pub mod storetest;
 mod tabs;
 mod time_text;
+mod workflow;
+pub use bulk::{BulkBatch, BulkCopy, BulkList, BulkListSummary, BulkTx, Owner};
+pub use workflow::{DueKey, DueRow, NoticeCursor, StepRow, WorkflowRow, WorkflowTx};
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -38,8 +42,8 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Purge,
-    RecipientRow, SourceDocument, Viewer,
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Host,
+    Purge, RecipientRow, SourceDocument, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -53,8 +57,8 @@ pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub use signing::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
     DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
-    MailTarget, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save, SessionGrant, Settled,
-    SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
+    MailTarget, NoticeStamp, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save,
+    SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
 };
 pub use tabs::{
     AnchorSourceRow, Derived, Detach, DocumentPrepRow, EnvelopePrepRow, InsertPages, PageImageRow,
@@ -174,7 +178,7 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx {
+pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx {
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 
@@ -188,6 +192,9 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx {
     async fn upsert_membership(&mut self, membership: &Membership) -> Result<(), StoreError>;
     /// The default first, then by account name.
     async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError>;
+    /// Whether `user` is active and a member of `account`. If so, neither can
+    /// end before this transaction does.
+    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
 
     async fn insert_blob_meta(&mut self, meta: &BlobMeta) -> Result<(), StoreError>;
     async fn get_blob_meta(
@@ -469,16 +476,39 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx {
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
-    ) -> Result<Option<EnvelopeRow>, StoreError>;
+    ) -> Result<Option<EnvelopeRow>, StoreError> {
+        Ok(self
+            .versioned_envelope(account, id, viewer)
+            .await?
+            .map(|(row, _)| row))
+    }
+    async fn versioned_envelope(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<(EnvelopeRow, u64)>, StoreError>;
     /// Writes every mutable column of `envelope` and adds one to `version`,
-    /// in one statement, only if the envelope is visible and its version is
-    /// `expected`. False, and nothing changes, otherwise.
+    /// only if the envelope is visible and its version is `expected`.
+    /// Advances an enabled policy in the same transaction. Roll back on error.
+    /// A lost version returns false and changes nothing.
     async fn update_envelope_if_version(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: &EnvelopeRow,
         expected: u64,
+    ) -> Result<bool, StoreError> {
+        self.update_with_policy(account, viewer, envelope, expected, None)
+            .await
+    }
+    async fn update_with_policy(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+        policy: Option<&WorkflowRow>,
     ) -> Result<bool, StoreError>;
 
     /// The envelope's recipients by routing order, then recipient ID.

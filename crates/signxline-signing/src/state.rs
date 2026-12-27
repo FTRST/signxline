@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use signxline_api::ApiState;
 use signxline_api::views::is_safe;
+use signxline_api::write;
 use url::Url;
 
 /// `signing`: where the signing pages are and how long a way in lasts (Plan
@@ -116,6 +117,12 @@ pub struct SigningState {
 pub enum Step {
     Waiting,
     Later,
+    /// The host of a guest is asked whether the guest is there.
+    HostPresence,
+    /// The guest is asked whether they are the one named.
+    GuestIdentity,
+    /// The device goes back to the host. It says nothing of the envelope.
+    Returned,
     AccessCode,
     Locked,
     Disclosure,
@@ -145,6 +152,28 @@ pub struct State {
     pub sender: Option<Sender>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envelope: Option<Envelope>,
+    /// Who meets at the device, when a guest signs in person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_person: Option<InPerson>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InPerson {
+    pub host_name: String,
+    pub guest_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_email: Option<String>,
+}
+
+impl From<write::InPerson> for InPerson {
+    fn from(p: write::InPerson) -> InPerson {
+        InPerson {
+            host_name: p.host,
+            guest_name: p.guest,
+            guest_email: p.guest_email,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -182,6 +211,7 @@ impl State {
             idle_seconds: idle.as_secs(),
             sender: None,
             envelope: None,
+            in_person: None,
         }
     }
 }

@@ -74,6 +74,14 @@ pub fn router(state: Arc<SigningState>) -> Router {
             "/signing/api/sessions/{id}/documents/{doc}/pages/{page}/image",
             get(crate::content::image),
         )
+        .route(
+            "/signing/api/sessions/{id}/handoff",
+            post(crate::hosted::handoff),
+        )
+        .route(
+            "/signing/api/sessions/{id}/confirm",
+            post(crate::hosted::confirm),
+        )
         .route("/signing/api/sessions/{id}", get(look))
         .route("/signing/api/sessions/{id}/access-code", post(access_code))
         .route_layer(middleware::from_fn_with_state(state.clone(), with_way_back));
@@ -144,7 +152,14 @@ async fn own_page(Shared(state): Shared<Arc<SigningState>>, req: Request, next: 
 }
 
 async fn headers(req: Request, next: Next) -> Response {
+    let session = req.uri().path().starts_with("/signing/api/sessions");
     let mut answer = next.run(req).await;
+    if session {
+        answer.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
     // Only the app's own files say that they may be kept.
     answer
         .headers_mut()

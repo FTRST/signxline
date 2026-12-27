@@ -58,9 +58,10 @@ request for the feature gets `NOT_IMPLEMENTED_IN_THIS_RELEASE`.
 Add reference links and operations to the manifest and regenerate both outputs.
 Register each JSON body in the API `names.rs` RequestBody tests. Keep wire booleans
 and counts as strings where specified. Read numeric `itemId` too, as shown by
-`Envelopes_PutEnvelope`. Reject writes to generated IDs, timestamps and progress
-fields except initial pending steps, created recipients, initial pause and explicit
-resume. Return the resource named by each GET or PUT, 201 for step POST and 200
+`Envelopes_PutEnvelope`. Ignore generated IDs,
+timestamps and other read-only fields: clients send back what they read. Of the
+progress fields accept pending steps, created recipients, the initial pause and an
+explicit resume, and reject any other value. Return the resource named by each GET or PUT, 201 for step POST and 200
 without a body for workflow DELETEs per their response schemas.
 
 Use API `error.rs::ApiError::status` and fixed messages. Below “invalid” means 400
@@ -472,6 +473,8 @@ tabs. Reject cross-document dependencies where access differs.
 
 ## 8. Bulk send v2 (D-0258)
 
+D-0258 replaces the snapshot below with a frozen source draft and stored copies.
+
 `BulkSendV2CRUD_GetBulkSendLists` scopes lists to the current user. Use account plus
 owner for all list and batch operations, even for admins. POST issues a UUID, PUT
 replaces, DELETE returns remaining summaries. `bulkSendingCopyRecipient.roleName`
@@ -560,7 +563,7 @@ release, never expiry.
 | Host × reminder or expiry | A view suppresses pending host invitation mail. Host reminders stop at guest finish. Expiry revokes both sessions. |
 | Host × visibility or pause | A hold blocks host views. The host has no preview. Guest sees the slot's allowed set only after release and handoff. |
 | Hidden document × completion | Even one hidden file excludes the global combined PDF and certificate. Other recipients with full access keep both. |
-| Bulk × workflow | Each child inherits visibility and notification settings with fresh clocks. Refuse pauses, delays, scheduling, conditional and hosted recipients in bulk. Each child can be corrected, resent, declined, deleted or voided separately. |
+| Bulk × workflow | Each child inherits visibility and notification settings with fresh clocks. Pauses and delays are carried over. Refuse scheduling, conditional and hosted recipients in bulk. Each child can be corrected, resent, declined, deleted or voided separately. |
 | Bulk × quota or retries | Reserve up to 2,000 queued copies per account. All copies count, including repeated addresses across copies. Worker replay cannot create a second child. Separate submissions can. |
 
 ## 10. Decisions to record

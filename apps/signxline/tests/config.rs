@@ -419,7 +419,7 @@ fn api_limits_checked() {
     let defaults = ApiConfig::default();
     assert_eq!(serving().api, defaults);
 
-    let refusals: [(&str, ApiConfig); 8] = [
+    let refusals: [(&str, ApiConfig); 9] = [
         // 1 GiB and one byte (a body is read into memory whole).
         (
             "api.envelope_max_bytes",
@@ -439,6 +439,13 @@ fn api_limits_checked() {
             "api.document_max_bytes",
             ApiConfig {
                 document_max_bytes: defaults.envelope_max_bytes + 1,
+                ..defaults
+            },
+        ),
+        (
+            "api.default_expiry_days",
+            ApiConfig {
+                default_expiry_days: 3651,
                 ..defaults
             },
         ),
@@ -485,7 +492,9 @@ fn api_limits_checked() {
         let err = refused(&c);
         assert!(err.contains(key), "{api:?}: {err}");
         assert!(
-            err.contains("needs 1 to") || err.contains("needs at most 1073741824"),
+            err.contains("needs 0 to 3650")
+                || err.contains("needs 1 to")
+                || err.contains("needs at most 1073741824"),
             "{api:?}: {err}"
         );
     }
@@ -494,12 +503,14 @@ fn api_limits_checked() {
         ApiConfig {
             document_max_bytes: 1,
             draft_retention_days: 1,
+            default_expiry_days: 0,
             send_budget_secs: 1,
             ..defaults
         },
         ApiConfig {
             document_max_bytes: defaults.envelope_max_bytes,
             draft_retention_days: 3650,
+            default_expiry_days: 3650,
             send_budget_secs: 120,
             ..defaults
         },

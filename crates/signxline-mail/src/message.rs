@@ -32,9 +32,13 @@ impl fmt::Debug for Message {
 }
 
 impl Message {
+    /// Links only, even when the recipient can download every document.
+    fn metadata_body(&self) -> MultiPart {
+        MultiPart::alternative_plain_html(self.text.clone(), self.html.clone())
+    }
     /// Refuses a line break or other control character in anything that goes
     /// into a header. [`render`](crate::render) leaves none.
-    pub(crate) fn to_email(&self, from: &Mailbox) -> Result<lettre::Message, MailError> {
+    pub fn to_email(&self, from: &Mailbox) -> Result<lettre::Message, MailError> {
         let permanent = |problem: &str| MailError::Permanent(problem.to_owned());
         let headers = [&self.to, &self.to_name, &self.subject, &self.message_id];
         if headers.iter().any(|value| value.contains(breaks_line)) {
@@ -51,10 +55,7 @@ impl Message {
             .to(Mailbox::new(name.map(str::to_owned), to))
             .subject(&self.subject)
             .message_id(Some(format!("<{}>", self.message_id)))
-            .multipart(MultiPart::alternative_plain_html(
-                self.text.clone(),
-                self.html.clone(),
-            ))
+            .multipart(self.metadata_body())
             .map_err(|_| permanent("the mail can't be put together"))
     }
 }

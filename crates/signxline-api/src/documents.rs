@@ -244,13 +244,15 @@ fn answered(
 
 // ----------------------------------------------------------------- read
 
-/// `Documents_GetDocuments`: the metadata of the envelope's documents. The
-/// query parameters the contract lists are ignored.
+/// `Documents_GetDocuments`: the metadata of the envelope's documents.
+/// Refuse requests to combine visibility across routing orders.
 pub async fn get_documents(
     State(state): State<Arc<ApiState>>,
     caller: Caller,
+    uri: axum::http::Uri,
     params: Result<RawPathParams, RawPathParamsRejection>,
 ) -> Result<Json<EnvelopeDocumentsResult<EnvelopeDocumentResponse>>, ApiError> {
+    crate::fields::check_query(uri.query(), crate::routes::Operation::DocumentsGetDocuments)?;
     let envelope_id = path_envelope_id(&params)?;
     let writer = caller.writer();
     let target = Target::new(&state, &writer, envelope_id, None);

@@ -18,6 +18,8 @@ pub struct ApiConfig {
     pub envelope_max_bytes: u64,
     /// Days a draft stays in the recycle bin before it is purged (D-0136).
     pub draft_retention_days: u32,
+    /// Default lifetime from dispatch. Zero disables expiry.
+    pub default_expiry_days: u16,
     /// Seconds a send may spend preparing its documents (design §6.2).
     pub send_budget_secs: u64,
     /// Whether the worker deletes, once a day, stored objects that this
@@ -34,6 +36,7 @@ impl Default for ApiConfig {
             document_max_bytes: 26_214_400,
             envelope_max_bytes: 104_857_600,
             draft_retention_days: 30,
+            default_expiry_days: 120,
             send_budget_secs: 30,
             sweep_orphans: false,
         }

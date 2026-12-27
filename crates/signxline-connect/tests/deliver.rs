@@ -238,6 +238,7 @@ impl Env {
             event,
             recipient_id,
             occurred_at,
+            restricted: false,
             snapshot_id,
         };
         let (id, _) = tx.append_delivery(&new).await.unwrap().unwrap();

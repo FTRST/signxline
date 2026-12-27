@@ -522,8 +522,17 @@ pub(crate) async fn enqueue(
     }
 
     let any = |f: fn(&Settings) -> bool| wanted.iter().any(|(_, s, _)| f(s));
-    let snapshot = if any(Settings::wants_summary) {
-        let now = Fresh::read_held(&mut *tx, target).await?;
+    let policy = tx
+        .workflow(account, envelope_id)
+        .await
+        .map_err(store_error)?;
+    let restricted = signxline_connect::payload::delivery_scope(false, policy.as_ref())
+        == signxline_connect::payload::DeliveryScope::Metadata;
+    let snapshot = if !restricted && any(Settings::wants_summary) {
+        let mut now = Fresh::read_held(&mut *tx, target).await?;
+        if let Some(slot) = crate::workflow::open_slot(&now.steps)? {
+            now.recipients.retain(|r| r.recipient_id != slot);
+        }
         // The documents as `GET` embeds them, with their page lists read in
         // this transaction (Plan 1.4b Task 9c).
         let documents = if any(Settings::wants_documents) {
@@ -561,6 +570,7 @@ pub(crate) async fn enqueue(
             crate::tabs::embed(recipients, &now.recipients, &tabs, &sources)?;
         }
         let mut summary = to_json(&summary)?;
+        signxline_connect::payload::strip_workflow(&mut summary);
         if fit_summary(&mut summary, MAX_SUMMARY) {
             tx.insert_connect_snapshot(account, envelope_id, &summary)
                 .await
@@ -587,6 +597,7 @@ pub(crate) async fn enqueue(
                 event,
                 recipient_id,
                 occurred_at: target.now,
+                restricted,
                 snapshot_id: snapshot.filter(|_| settings.wants_summary()),
             };
             tx.append_delivery(&delivery)

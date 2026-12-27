@@ -509,3 +509,23 @@ pub fn attributes(answer: &Answer) -> BTreeMap<String, String> {
         })
         .collect()
 }
+
+impl Signing {
+    pub async fn waiting<T>(
+        &self,
+        names: Vec<&'static str>,
+        request: impl Future<Output = T>,
+        during: impl Future<Output = ()>,
+    ) -> T {
+        let f = &self.env.faults;
+        *f.pause_at.lock().unwrap() = names;
+        tokio::pin!(request);
+        tokio::select! {
+            _=&mut request=>panic!("request missed lock"),
+            ()=f.reached.notified()=>{}
+        }
+        during.await;
+        f.release.notify_one();
+        request.await
+    }
+}

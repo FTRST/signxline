@@ -164,6 +164,7 @@ pub(crate) async fn adopt(
     let id = Uuid::new_v4();
     let prepared = async {
         let mut tx = state.api.store.begin().await.map_err(fault)?;
+        tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
         tx.insert_blob_meta(&meta).await.map_err(fault)?;
         let now = state.api.oauth.clock.now();
         let row = AdoptedSignatureRow {
@@ -259,14 +260,48 @@ pub(crate) async fn read(
     if !matches!(s.step, Step::Fields | Step::ReadOnly) {
         return Err(Error::WrongStep);
     }
+    let visible =
+        crate::content::visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
+    let missing = || Error::Fault(StatusCode::NOT_FOUND);
     let a = s
         .fresh
         .adopted
         .iter()
         .find(|a| a.id.to_string() == path.image)
-        .ok_or(Error::InvalidValue)?;
+        .ok_or_else(missing)?;
+    let used = visible.fields.iter().any(|p| {
+        matches!(p.field.initial, Some(signxline_core::fields::Value::Adopted(id)) if id == a.id)
+    });
+    if visible.documents.is_empty() || (s.recipient.signed_hash.is_some() && !used) {
+        return Err(missing());
+    }
     let account = s.writer.account();
     let mut tx = state.api.store.begin().await.map_err(fault)?;
+    let grant = s.writer.signer().ok_or(Error::SessionOver)?;
+    tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
+    tx.granted_session(&grant, state.api.session_idle, state.api.oauth.clock.now())
+        .await
+        .map_err(fault)?
+        .ok_or(Error::SessionOver)?;
+    // Visibility and the signed fields came from this version. Somebody else's
+    // change isn't the end of this session: the page can ask again.
+    if tx
+        .get_envelope(account.id, grant.at.envelope, &s.writer.viewer())
+        .await
+        .map_err(fault)?
+        .is_none_or(|row| row.version != s.fresh.envelope.version)
+    {
+        return Err(Error::Busy);
+    }
+    if !tx
+        .adopted_signatures(&grant.at)
+        .await
+        .map_err(fault)?
+        .iter()
+        .any(|row| row.id == a.id && row.blob == a.blob && row.sha256 == a.sha256)
+    {
+        return Err(missing());
+    }
     let meta = tx
         .get_blob_meta(account.id, a.blob)
         .await

@@ -45,9 +45,11 @@ tokio::task_local! {
 }
 
 /// Runs `work` for `account`, so that the send slots it asks for count
-/// against that account's share.
-pub async fn for_account<F: Future>(account: AccountId, work: F) -> F::Output {
-    SEND_ACCOUNT.scope(account, work).await
+/// against that account's share. `work` goes on the heap once, here: it can
+/// be a whole send or trial, and moving it by value through this wrapper's
+/// futures overflowed a test thread's stack in a debug build.
+pub fn for_account<F: Future>(account: AccountId, work: F) -> impl Future<Output = F::Output> {
+    SEND_ACCOUNT.scope(account, Box::pin(work))
 }
 
 /// The account of the work in hand, where [`for_account`] named one.

@@ -71,7 +71,14 @@ impl CompletionTx for PgTx {
             "SELECT e.id, e.version FROM envelope e
              WHERE e.status IN ('sent','delivered')
              AND NOT EXISTS (SELECT 1 FROM recipient r WHERE r.envelope_id=e.id
-                 AND r.kind IN ('signer','certified_delivery') AND r.status NOT IN ('completed','declined'))
+                 AND r.kind IN ('signer','certified_delivery') AND r.status NOT IN ('completed','declined')
+                 AND NOT EXISTS (SELECT 1 FROM workflow_step s WHERE s.envelope_id=e.id
+                     AND s.routing_order=r.routing_order AND (s.status='skipped'
+                         OR CAST(s.rule::jsonb->>'skippedRecipientId' AS TEXT)=CAST(r.recipient_id AS TEXT))))
+             AND NOT EXISTS (SELECT 1 FROM workflow_step s WHERE s.envelope_id=e.id
+                 AND s.status IN ('pending','waiting'))
+             AND (e.policy_version=0 OR EXISTS (SELECT 1 FROM workflow w WHERE w.envelope_id=e.id
+                 AND w.failure_code IS NULL AND w.generation=e.policy_version AND w.phase IN ('routing','delivered','sealing')))
              AND NOT EXISTS (SELECT 1 FROM job j WHERE j.status IN ('queued','running')
                  AND j.dedupe_key='complete:' || e.id || ':' || CAST(e.version AS TEXT))
              ORDER BY e.last_status_at,e.id LIMIT $1",

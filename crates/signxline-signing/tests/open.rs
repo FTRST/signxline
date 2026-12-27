@@ -93,7 +93,10 @@ async fn cookie_is_limited_to_its_session() {
     assert_eq!(attributes(&framed.opened), given(&none));
     assert_eq!(s.look(&framed).await.status, StatusCode::OK);
     let secret = framed.cookie.split_once('=').unwrap().1;
-    assert_eq!(framed.opened.headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        framed.opened.headers[header::CACHE_CONTROL],
+        "private, no-store"
+    );
     assert!(framed.opened.body["secret"] == secret);
     let get = |id: &str, auth: &str, cookie: &str| {
         let req = Request::get(path(id))

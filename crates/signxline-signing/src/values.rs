@@ -1,6 +1,7 @@
 //! Validate against the same projection the browser sees.
 use crate::{
-    Signer, SigningError as Error, SigningState, content::project, session::fault, state::Step,
+    Signer, SigningError as Error, SigningState, content::visible_content, session::fault,
+    state::Step,
 };
 use axum::{
     Json,
@@ -12,27 +13,16 @@ use serde::Deserialize;
 use serde_json::json;
 use signxline_api::write::Fresh;
 use signxline_core::fields::{self, Field, FieldKind, Value};
-use signxline_store::{RecipientRow, Save};
+use signxline_store::{Save, SessionGrant};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(crate) fn fields_of(f: &Fresh, r: &RecipientRow) -> ([u8; 32], Vec<Field>) {
-    let mut docs = f.documents.iter().collect::<Vec<_>>();
-    docs.sort_by_key(|d| (d.order, d.document_id));
-    let hashes = docs
-        .iter()
-        .map(|d| {
-            (
-                d.document_id,
-                *f.working_hashes.get(&d.document_id).unwrap_or(&d.sha256),
-            )
-        })
-        .collect::<Vec<_>>();
-    let placed = project(f, r, &hashes);
-    (
-        fields::content_revision(&hashes, &placed),
-        placed.into_iter().map(|p| p.field).collect(),
-    )
+pub(crate) fn fields_of(f: &Fresh, grant: SessionGrant) -> Result<([u8; 32], Vec<Field>), Error> {
+    let visible = visible_content(f, grant)?;
+    Ok((
+        fields::content_revision(&visible.hashes, &visible.fields),
+        visible.fields.into_iter().map(|p| p.field).collect(),
+    ))
 }
 
 pub(crate) fn validate(f: &Fresh, field: &Field, value: &Value) -> Result<(), Error> {
@@ -68,8 +58,7 @@ pub(crate) async fn save(
         return Err(Error::WrongStep);
     }
     let Json(body) = body.map_err(|_| Error::InvalidValue)?;
-    let now = state.api.oauth.clock.now();
-    let (_, fields) = fields_of(&s.fresh, &s.recipient);
+    let (_, fields) = fields_of(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
     let invalid = || Error::InvalidFields(vec![path.field]);
     let field = fields
         .iter()
@@ -89,6 +78,14 @@ pub(crate) async fn save(
     }
     let grant = s.writer.signer().ok_or(Error::SessionOver)?;
     let mut tx = state.api.store.begin().await.map_err(fault)?;
+    tx = match signxline_api::timers::require_live(tx, &state.api, &grant.at).await {
+        Ok(tx) => tx,
+        Err(signxline_api::write::WriteError::SessionOver) => {
+            return crate::session::after_refusal(&state, s.writer, &headers).await;
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let now = state.api.oauth.clock.now();
     let result = tx
         .put_signing_value(
             &grant,

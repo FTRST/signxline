@@ -350,14 +350,41 @@ async fn read_document(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     raw: &str,
+    grant: Option<signxline_store::SessionGrant>,
 ) -> Result<DocumentState, ApiError> {
+    if let Some(g) = grant {
+        crate::write::check_session(tx, target, &g)
+            .await
+            .map_err(|e| match e {
+                crate::write::WriteError::Refused(error) => error,
+                _ => ApiError::ResourceNotFound,
+            })?;
+    }
     let fresh = Fresh::read(&mut *tx, target).await?;
     let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
+    let audience = match grant.map(|g| g.at) {
+        None => crate::visibility::Audience::Manager,
+        Some(at)
+            if at.account == fresh.envelope.account_id
+                && at.envelope == fresh.envelope.id
+                && fresh
+                    .recipients
+                    .iter()
+                    .any(|r| r.recipient_id_guid == at.guid && r.recipient_id == at.recipient) =>
+        {
+            crate::visibility::Audience::Recipient(at.guid, at.auth_version)
+        }
+        Some(_) => return Err(ApiError::ResourceNotFound),
+    };
     let doc = fresh
-        .documents
-        .iter()
+        .visible_documents(audience)
+        .into_iter()
         .find(|d| d.document_id == document_id)
-        .ok_or(ApiError::DocumentDoesNotExist { document_id })?;
+        .ok_or(if grant.is_some() {
+            ApiError::ResourceNotFound
+        } else {
+            ApiError::DocumentDoesNotExist { document_id }
+        })?;
     let account = target.account().id;
     let viewer = target.viewer();
     let current = tx
@@ -718,7 +745,7 @@ async fn page_image(
     )?;
     let writer = caller.writer();
     let target = Target::new(state, &writer, envelope_id, None);
-    read_page_image(&target, raw_document, raw_page, &rule).await
+    read_page_image(&target, raw_document, raw_page, &rule, None).await
 }
 
 async fn read_page_image(
@@ -726,9 +753,11 @@ async fn read_page_image(
     raw_document: &str,
     raw_page: &str,
     rule: &ImageRule,
+    grant: Option<signxline_store::SessionGrant>,
 ) -> Result<Response, Failed> {
     for _ in 0..ATTEMPTS {
-        if let Some(response) = page_image_once(target, raw_document, raw_page, rule).await? {
+        if let Some(response) = page_image_once(target, raw_document, raw_page, rule, grant).await?
+        {
             return Ok(response);
         }
     }
@@ -745,12 +774,18 @@ async fn page_image_once(
     raw_document: &str,
     raw_page: &str,
     rule: &ImageRule,
+    grant: Option<signxline_store::SessionGrant>,
 ) -> Result<Option<Response>, Failed> {
     let state = target.state;
     let account = target.account().id;
     let viewer = target.viewer();
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let doc = read_document(&mut *tx, target, raw_document).await?;
+    if let Some(g) = grant {
+        tx = crate::timers::for_page(tx, state, &g.at)
+            .await
+            .map_err(|_| ApiError::ResourceNotFound)?;
+    }
+    let doc = read_document(&mut *tx, target, raw_document, grant).await?;
     let page = page_number(raw_page)?.ok_or(ApiError::PageImageNotFound)?;
     if !doc.pdf {
         return Err(ApiError::PageImageNotFound.into());
@@ -916,7 +951,7 @@ async fn page_images_once(
 ) -> Result<Option<PageImages>, Failed> {
     let state = target.state;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let doc = read_document(&mut *tx, target, raw_document).await?;
+    let doc = read_document(&mut *tx, target, raw_document, None).await?;
     tx.rollback().await.map_err(store_error)?;
     if !doc.pdf {
         return Err(ApiError::PageImageNotFound.into());
@@ -1076,17 +1111,29 @@ fn page_images_answer(
 
 // ------------------------------------------------- for the signing pages
 
+/// Signing callers supply their checked grant. A bare envelope is for trusted
+/// account reads only.
+pub struct PageScope(EnvelopeId, Option<signxline_store::SessionGrant>);
+impl PageScope {
+    pub fn full_account_view(id: EnvelopeId) -> Self {
+        Self(id, None)
+    }
+}
+impl From<signxline_store::SessionGrant> for PageScope {
+    fn from(g: signxline_store::SessionGrant) -> Self {
+        Self(g.at.envelope, Some(g))
+    }
+}
+
 /// The page `page` of a document, `width` pixels wide, with the answer, the
 /// cache and the limits of `GET …/page_image?max_width=`. `width` is one of
 /// [`APP_WIDTHS`], else `INVALID_REQUEST_PARAMETER`.
 ///
-/// **It checks no right to the envelope**, only that it is the account's: the
-/// caller has checked the signer's session and may give it only what comes
-/// from that session.
+/// Recheck the recipient's document rights before each cache lookup.
 pub async fn page_image_of(
     state: &ApiState,
     account: &Account,
-    envelope_id: EnvelopeId,
+    scope: impl Into<PageScope>,
     document_id: u32,
     page: u32,
     width: u32,
@@ -1100,9 +1147,17 @@ pub async fn page_image_of(
         max_height: None,
         list_caps: false,
     };
+    let PageScope(envelope_id, grant) = scope.into();
     let writer = Writer::system(account.clone());
     let target = Target::new(state, &writer, envelope_id, None);
-    read_page_image(&target, &document_id.to_string(), &page.to_string(), &rule).await
+    read_page_image(
+        &target,
+        &document_id.to_string(),
+        &page.to_string(),
+        &rule,
+        grant,
+    )
+    .await
 }
 
 /// The pages of a document with their sizes, in order: the stored list, else
@@ -1111,14 +1166,20 @@ pub async fn page_image_of(
 pub async fn page_list_of(
     state: &ApiState,
     account: &Account,
-    envelope_id: EnvelopeId,
+    scope: impl Into<PageScope>,
     document_id: u32,
 ) -> Result<Vec<PageBox>, Failed> {
+    let PageScope(envelope_id, grant) = scope.into();
     let writer = Writer::system(account.clone());
     let target = Target::new(state, &writer, envelope_id, None);
     for _ in 0..ATTEMPTS {
         let mut tx = state.store.begin().await.map_err(store_error)?;
-        let doc = read_document(&mut *tx, &target, &document_id.to_string()).await?;
+        if let Some(g) = grant {
+            tx = crate::timers::for_page(tx, state, &g.at)
+                .await
+                .map_err(|_| ApiError::ResourceNotFound)?;
+        }
+        let doc = read_document(&mut *tx, &target, &document_id.to_string(), grant).await?;
         tx.rollback().await.map_err(store_error)?;
         if !doc.pdf {
             return Err(ApiError::PageImageNotFound.into());
@@ -1141,14 +1202,20 @@ pub async fn page_list_of(
 pub async fn document_text(
     state: &ApiState,
     account: &Account,
-    envelope: EnvelopeId,
+    scope: impl Into<PageScope>,
     id: u32,
     count: usize,
 ) -> Result<Vec<String>, Failed> {
+    let PageScope(envelope_id, grant) = scope.into();
     let writer = Writer::system(account.clone());
-    let target = Target::new(state, &writer, envelope, None);
+    let target = Target::new(state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let doc = read_document(&mut *tx, &target, &id.to_string()).await?;
+    if let Some(g) = grant {
+        tx = crate::timers::for_page(tx, state, &g.at)
+            .await
+            .map_err(|_| ApiError::ResourceNotFound)?;
+    }
+    let doc = read_document(&mut *tx, &target, &id.to_string(), grant).await?;
     tx.rollback().await.map_err(store_error)?;
     if !doc.pdf {
         return Err(ApiError::PageImageNotFound.into());

@@ -33,6 +33,10 @@ fn fill(path: &str) -> String {
         .replace("{langCode}", "en")
         .replace("{pageNumber}", "1")
         .replace("{connectId}", "1")
+        .replace("{bulkSendBatchId}", "1")
+        .replace("{bulkSendListId}", "1")
+        .replace("{workflowStepId}", "1")
+        .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
 }
 
@@ -63,18 +67,39 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 46);
+    assert_eq!(ROUTES.len(), 78);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 46);
+    assert_eq!(ops.len(), 78);
 }
 
 #[tokio::test]
 async fn every_route_is_served() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
+    // Both report routes deliberately return 404 for a missing batch.
+    let batch = signxline_store::BulkBatch {
+        id: uuid::Uuid::new_v4(),
+        owner: signxline_store::Owner {
+            account: e.a.id,
+            user: e.sender_a.id,
+        },
+        list: uuid::Uuid::new_v4(),
+        source: signxline_core::EnvelopeId::new(),
+        name: "Test".into(),
+        submitted_at: 0,
+    };
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_batch(&batch).await.unwrap();
+    tx.insert_copy(&batch, 1, signxline_core::EnvelopeId::new(), "{}")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     for (method, path, op) in ROUTES {
-        let uri = account_path(e.a.id, &fill(path));
+        let uri = account_path(
+            e.a.id,
+            &fill(&path.replace("{bulkSendBatchId}", &batch.id.to_string())),
+        );
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e
             .call(
@@ -332,6 +357,7 @@ fn listed(e: &ApiError) {
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
+        | ApiError::ValueOfOtherViewers { .. }
         | ApiError::DocumentDoesNotExist { .. }
         | ApiError::DocumentUploadNotAllowed
         | ApiError::UnknownEnvelopeRecipient { .. }
@@ -355,6 +381,18 @@ fn listed(e: &ApiError) {
         | ApiError::CustomFieldDoesNotExist { .. }
         | ApiError::UnsupportedFileType
         | ApiError::RequestTooLarge
+        | ApiError::BulkSendAccountHasTooManyQueuedEnvelopes
+        | ApiError::BulkSendTabLabelDoesNotExistInEnvelope
+        | ApiError::BulkSendRecipientIdDoesNotExistInEnvelope
+        | ApiError::BulkSendEnvelopeListContainsNoCopies
+        | ApiError::BulkSendEnvelopeNotInSendableState
+        | ApiError::BulkSendListNotFound
+        | ApiError::BulkSendEnvelopeNotFound
+        | ApiError::BulkSendEmailAddressNotValid
+        | ApiError::BulkSendRecipientIdsMustBeUnique
+        | ApiError::BulkSendMaxCopiesExceeded
+        | ApiError::WorkflowUpdateNotAllowed
+        | ApiError::UnsupportedOption(_)
         | ApiError::NotImplementedInThisRelease { .. }
         | ApiError::AnchorTagProcessingFailure { .. }
         | ApiError::PageImageNotFound
@@ -408,6 +446,11 @@ async fn error_codes_listed() {
         (
             ApiError::EnvelopeHasDuplicateRecipients,
             "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
+            bad,
+        ),
+        (
+            ApiError::ValueOfOtherViewers { document_id: 4 },
+            "INVALID_REQUEST_PARAMETER",
             bad,
         ),
         (
@@ -520,6 +563,66 @@ async fn error_codes_listed() {
             StatusCode::PAYLOAD_TOO_LARGE,
         ),
         (
+            ApiError::BulkSendAccountHasTooManyQueuedEnvelopes,
+            "BULK_SEND_ACCOUNT_HAS_TOO_MANY_QUEUED_ENVELOPES",
+            bad,
+        ),
+        (
+            ApiError::BulkSendTabLabelDoesNotExistInEnvelope,
+            "BULK_SEND_TAB_LABEL_DOES_NOT_EXIST_IN_ENVELOPE",
+            bad,
+        ),
+        (
+            ApiError::BulkSendRecipientIdDoesNotExistInEnvelope,
+            "BULK_SEND_RECIPIENT_ID_DOES_NOT_EXIST_IN_ENVELOPE",
+            bad,
+        ),
+        (
+            ApiError::BulkSendEnvelopeListContainsNoCopies,
+            "BULK_SEND_ENVELOPE_LIST_CONTAINS_NO_COPIES",
+            bad,
+        ),
+        (
+            ApiError::BulkSendEnvelopeNotInSendableState,
+            "BULK_SEND_ENVELOPE_NOT_IN_SENDABLE_STATE",
+            bad,
+        ),
+        (
+            ApiError::BulkSendListNotFound,
+            "BULK_SEND_LIST_NOT_FOUND",
+            bad,
+        ),
+        (
+            ApiError::BulkSendEnvelopeNotFound,
+            "BULK_SEND_ENVELOPE_NOT_FOUND",
+            bad,
+        ),
+        (
+            ApiError::BulkSendEmailAddressNotValid,
+            "BULK_SEND_EMAIL_ADDRESS_NOT_VALID",
+            bad,
+        ),
+        (
+            ApiError::BulkSendRecipientIdsMustBeUnique,
+            "BULK_SEND_RECIPIENT_IDS_MUST_BE_UNIQUE",
+            bad,
+        ),
+        (
+            ApiError::BulkSendMaxCopiesExceeded,
+            "BULK_SEND_MAX_COPIES_EXCEEDED",
+            bad,
+        ),
+        (
+            ApiError::WorkflowUpdateNotAllowed,
+            "WORKFLOW_UPDATE_NOT_ALLOWED",
+            bad,
+        ),
+        (
+            ApiError::UnsupportedOption("order_by".into()),
+            "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+            bad,
+        ),
+        (
             ApiError::NotImplementedInThisRelease {
                 field: "templateId",
             },
@@ -553,8 +656,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 32);
-    assert_eq!(distinct.len(), 32);
+    assert_eq!(ALL_CODES.len(), 43);
+    assert_eq!(distinct.len(), 43);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

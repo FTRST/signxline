@@ -41,7 +41,7 @@ use axum::extract::rejection::{QueryRejection, RawPathParamsRejection};
 use axum::extract::{Query, RawPathParams, Request, State};
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
-use signxline_core::envelope::{Action, Folder, apply};
+use signxline_core::envelope::{Action, EnvelopeStatus, Folder};
 use signxline_store::{EnvelopeFilter, EnvelopePrepRow, EnvelopeRow};
 use time::OffsetDateTime;
 
@@ -355,6 +355,15 @@ async fn check_moves(
     }
     let now = now_millis(&*state.oauth.clock);
     for row in found {
+        if row.status == EnvelopeStatus::Created
+            && tx
+                .bulk_frozen(caller.account.id, row.id)
+                .await
+                .map_err(store_error)?
+        {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+
         // The core decides a move on the envelope's status and folder, and an
         // open one goes to the bin only while someone can still act.
         let recipients = if to == Folder::RecycleBin && row.status.is_open() {
@@ -365,6 +374,15 @@ async fn check_moves(
             Vec::new()
         };
         let fresh = Fresh {
+            steps: tx
+                .load_steps(caller.account.id, row.id)
+                .await
+                .map_err(store_error)?,
+            access: Vec::new(),
+            workflow: tx
+                .workflow(caller.account.id, row.id)
+                .await
+                .map_err(store_error)?,
             signing_date: String::new(),
             areas: Default::default(),
             laid: vec![],
@@ -379,7 +397,9 @@ async fn check_moves(
             signing_values: Vec::new(),
             adopted: Vec::new(),
         };
-        apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
+        fresh
+            .sender_action(&Action::Move(to), now)
+            .map_err(transition_error)?;
     }
     tx.rollback().await.map_err(store_error)?;
     Ok(())
@@ -393,7 +413,9 @@ fn move_change(
     to: Folder,
     now: OffsetDateTime,
 ) -> Result<Change<EnvelopeSummary>, ApiError> {
-    let transition = apply(&fresh.state(), &Action::Move(to), now).map_err(transition_error)?;
+    let transition = fresh
+        .sender_action(&Action::Move(to), now)
+        .map_err(transition_error)?;
     let row = &fresh.envelope;
     let status = transition.state.status;
     // As the written row will have it: the time moves only with the status.

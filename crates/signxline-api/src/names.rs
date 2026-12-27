@@ -77,6 +77,62 @@ pub trait RequestBody: DeserializeOwned {
     const CONTRACT: ContractType;
 }
 
+// Read the whole object before refusing a resource so malformed JSON still fails.
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkSendBatchRequest {}
+impl RequestBody for BulkSendBatchRequest {
+    const CONTRACT: ContractType = ContractType::BulkSendBatchRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct BulkSendBatchActionRequest {}
+impl RequestBody for BulkSendBatchActionRequest {
+    const CONTRACT: ContractType = ContractType::BulkSendBatchActionRequest;
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BulkSendRequest {
+    pub batch_name: Option<String>,
+    #[serde(flatten)]
+    pub options: std::collections::BTreeMap<String, serde_json::Value>,
+    pub envelope_or_template_id: Option<String>,
+}
+impl RequestBody for BulkSendRequest {
+    const CONTRACT: ContractType = ContractType::BulkSendRequest;
+}
+pub(crate) type EnvelopeNotificationRequest = crate::notices::NotificationInput;
+impl RequestBody for EnvelopeNotificationRequest {
+    const CONTRACT: ContractType = ContractType::EnvelopeNotificationRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct DocumentVisibilityList {
+    #[serde(default, rename = "documentVisibility")]
+    pub pairs: Vec<crate::visibility::VisibilityPatch>,
+}
+impl RequestBody for DocumentVisibilityList {
+    const CONTRACT: ContractType = ContractType::DocumentVisibilityList;
+}
+pub(crate) type Workflow = crate::workflow::WorkflowInput;
+impl RequestBody for Workflow {
+    const CONTRACT: ContractType = ContractType::Workflow;
+}
+pub(crate) type ScheduledSending = crate::workflow::ScheduleInput;
+impl RequestBody for ScheduledSending {
+    const CONTRACT: ContractType = ContractType::ScheduledSending;
+}
+pub(crate) type WorkflowStep = crate::workflow::StepInput;
+impl RequestBody for WorkflowStep {
+    const CONTRACT: ContractType = ContractType::WorkflowStep;
+}
+pub(crate) type DelayedRouting = crate::workflow::DelayInput;
+impl RequestBody for DelayedRouting {
+    const CONTRACT: ContractType = ContractType::DelayedRouting;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct NotificationDefaults {}
+impl RequestBody for NotificationDefaults {
+    const CONTRACT: ContractType = ContractType::NotificationDefaults;
+}
+
 /// An object has the same name twice, with different values, or the body has too
 /// many levels or values.
 #[derive(Debug, PartialEq, Eq)]
@@ -301,6 +357,15 @@ fn decode(string: &[u8]) -> Option<Cow<'_, str>> {
 
 /// The field of `object` with this name in any case.
 fn field(object: ContractType, name: &str) -> Option<(&'static str, Shape)> {
+    // A draft update can send the envelope. Never drop a template supplied
+    // there just because the contract lists it only on creation.
+    if matches!(object, ContractType::Envelope) {
+        for template in ["templateId", "templateRoles", "compositeTemplates"] {
+            if template.eq_ignore_ascii_case(name) {
+                return Some((template, Shape::Value));
+            }
+        }
+    }
     let fields = object.fields();
     let found = fields.binary_search_by(|(field, _)| cmp_in_any_case(field, name));
     found.ok().map(|i| fields[i])
@@ -566,8 +631,13 @@ pub(crate) mod walk {
     impl<'de> Deserializer<'de> for Walk<'_> {
         type Error = Error;
 
+        /// A reader that takes any JSON gets an object as an empty one: the names
+        /// in it are compared where its own type is read.
         fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
-            visitor.visit_str("true")
+            match self.0 {
+                Shape::Object(_) => self.deserialize_map(visitor),
+                Shape::Value | Shape::List(_) => visitor.visit_str("true"),
+            }
         }
 
         fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
@@ -655,6 +725,15 @@ mod tests {
         Some(String::from_utf8(read.into_owned()).unwrap())
     }
 
+    /// `notification` in an envelope's body is read as any JSON first, so its
+    /// names are only compared as the body of its own operation.
+    #[test]
+    fn both_notification_types_have_the_same_fields() {
+        let same = ContractType::Notification.fields();
+        assert!(!same.is_empty());
+        assert_eq!(ContractType::EnvelopeNotificationRequest.fields(), same);
+    }
+
     /// Every operation with a JSON body, with the type its body is read into.
     /// An operation that the contract gets must be added here.
     #[test]
@@ -665,6 +744,54 @@ mod tests {
         }
         let mut unknown = BTreeSet::new();
         let mut ours = vec![
+            of::<super::BulkSendBatchRequest>(
+                "BulkSendV2Batch_PutBulkSendBatchStatus",
+                &mut unknown,
+            ),
+            of::<super::BulkSendBatchActionRequest>(
+                "BulkSendV2Batch_PutBulkSendBatchAction",
+                &mut unknown,
+            ),
+            of::<crate::bulk::ListInput>("BulkSendV2CRUD_PostBulkSendList", &mut unknown),
+            of::<crate::bulk::ListInput>("BulkSendV2CRUD_PutBulkSendList", &mut unknown),
+            of::<super::BulkSendRequest>("BulkSendV2Send_PostBulkSendRequest", &mut unknown),
+            of::<super::BulkSendRequest>("BulkSendV2Test_PostBulkSendTestRequest", &mut unknown),
+            of::<super::EnvelopeNotificationRequest>(
+                "Notification_PutEnvelopesEnvelopeIdNotification",
+                &mut unknown,
+            ),
+            of::<super::DocumentVisibilityList>(
+                "Recipients_PutRecipientDocumentVisibility",
+                &mut unknown,
+            ),
+            of::<super::DocumentVisibilityList>(
+                "Recipients_PutRecipientsDocumentVisibility",
+                &mut unknown,
+            ),
+            of::<super::Workflow>(
+                "EnvelopeWorkflowDefinitionV2_PutEnvelopeWorkflowDefinition",
+                &mut unknown,
+            ),
+            of::<super::ScheduledSending>(
+                "EnvelopeWorkflowScheduledSending_PutEnvelopeScheduledSendingDefinition",
+                &mut unknown,
+            ),
+            of::<super::WorkflowStep>(
+                "EnvelopeWorkflowStep_PostEnvelopeWorkflowStepDefinition",
+                &mut unknown,
+            ),
+            of::<super::WorkflowStep>(
+                "EnvelopeWorkflowStep_PutEnvelopeWorkflowStepDefinition",
+                &mut unknown,
+            ),
+            of::<super::DelayedRouting>(
+                "EnvelopeWorkflowDelayedRouting_PutEnvelopeDelayedRoutingDefinition",
+                &mut unknown,
+            ),
+            of::<super::NotificationDefaults>(
+                "NotificationDefaults_PutNotificationDefaults",
+                &mut unknown,
+            ),
             of::<ConfigInput>("Connect_PostConnectConfiguration", &mut unknown),
             of::<ConfigInput>("Connect_PutConnectConfiguration", &mut unknown),
             of::<DisclosureInput>("ConsumerDisclosure_PutConsumerDisclosure", &mut unknown),
@@ -699,12 +826,26 @@ mod tests {
             .collect();
         assert_eq!(ours, theirs);
         // One type reads both kinds of custom field, and only a list has items.
-        // One reads all recipients too, and the tabs of a certified delivery
-        // are ignored.
-        assert_eq!(
-            Vec::from_iter(unknown),
-            ["CertifiedDelivery.tabs", "TextCustomField.listItems"]
-        );
+        // One reads all recipients too, where only an in-person signer has a host,
+        // and the tabs of a certified delivery are ignored.
+        let mut expected = vec![
+            "CertifiedDelivery.tabs".to_owned(),
+            "TextCustomField.listItems".to_owned(),
+        ];
+        for other in ["CarbonCopy", "CertifiedDelivery", "Signer"] {
+            expected.extend(
+                [
+                    "hostEmail",
+                    "hostName",
+                    "inPersonSigningType",
+                    "signerEmail",
+                    "signerName",
+                ]
+                .map(|field| format!("{other}.{field}")),
+            );
+        }
+        expected.sort();
+        assert_eq!(Vec::from_iter(unknown), expected);
     }
 
     #[test]

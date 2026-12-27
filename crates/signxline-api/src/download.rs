@@ -117,6 +117,10 @@ pub async fn get_document(
     query: Result<Query<DocumentQuery>, QueryRejection>,
     req: Request,
 ) -> Result<Response, ApiError> {
+    crate::fields::check_query(
+        req.uri().query(),
+        crate::routes::Operation::DocumentsGetDocument,
+    )?;
     let id = path_envelope_id(&params)?;
     let writer = caller.writer();
     let t = Target::new(&state, &writer, id, client_ip(&req));
@@ -136,19 +140,84 @@ pub async fn get_document(
     .await
 }
 
+/// A download grant never inherits the viewer used to lock its envelope.
+pub struct FileRights {
+    pub individual: HashSet<u32>,
+    pub combined: bool,
+    pub own_copy: bool,
+}
+
+impl FileRights {
+    pub fn allows(&self, file: &str) -> bool {
+        match file {
+            "combined" => self.combined,
+            "own-copy" => self.own_copy,
+            n => caller_id(n).is_ok_and(|id| self.individual.contains(&id)),
+        }
+    }
+}
+
+pub fn file_rights(fresh: &Fresh, target: &DownloadTarget) -> FileRights {
+    use crate::visibility::Audience;
+    let audience = match target {
+        DownloadTarget::Recipient { guid, version }
+            if fresh.recipients.iter().any(|r| {
+                r.recipient_id_guid == *guid
+                    && r.auth_version == *version
+                    && r.client_user_id.is_none()
+            }) =>
+        {
+            Audience::Recipient(*guid, *version)
+        }
+        DownloadTarget::Sender { user, .. } if *user == fresh.envelope.sender_user_id => {
+            Audience::Manager
+        }
+        _ => Audience::None,
+    };
+    let individual: HashSet<_> = fresh
+        .visible_documents(audience)
+        .iter()
+        .map(|d| d.document_id)
+        .collect();
+    let combined = !individual.is_empty() && individual.len() == fresh.documents.len();
+    FileRights {
+        individual,
+        combined,
+        own_copy: combined && matches!(target, DownloadTarget::Recipient { .. }),
+    }
+}
+
+/// Called after checking the link or session and locking its envelope.
+pub async fn download_listing(
+    tx: &mut dyn signxline_store::Tx,
+    t: &Target<'_>,
+    session: &DownloadSession,
+) -> Result<(FileRights, Vec<DocumentRow>), ApiError> {
+    let fresh = Fresh::read_held(tx, t).await?;
+    let rights = file_rights(&fresh, &session.target);
+    let docs = fresh
+        .documents
+        .into_iter()
+        .filter(|d| rights.individual.contains(&d.document_id))
+        .collect();
+    Ok((rights, docs))
+}
+
 /// Serve only the file collection authorized by the download session.
 pub async fn session_file(
     t: Target<'_>,
     session: &DownloadSession,
     file: &str,
 ) -> Result<Response, ApiError> {
-    serve(t, false, Some(session), || match (session.kind, file) {
-        (DownloadKind::OwnCopy, "own-copy") => Ok(Asked::Combined(false)),
-        (DownloadKind::Sealed, "combined") => Ok(Asked::Combined(true)),
-        (DownloadKind::Sealed, n) => Ok(Asked::Single(
-            caller_id(n).map_err(|_| ApiError::InvalidRequestParameter)?,
-        )),
-        _ => Err(ApiError::InvalidRequestParameter),
+    serve(t, false, Some((session, file)), || {
+        match (session.kind, file) {
+            (DownloadKind::OwnCopy, "own-copy") => Ok(Asked::Combined(false)),
+            (DownloadKind::Sealed, "combined") => Ok(Asked::Combined(true)),
+            (DownloadKind::Sealed, n) => Ok(Asked::Single(
+                caller_id(n).map_err(|_| ApiError::InvalidRequestParameter)?,
+            )),
+            _ => Err(ApiError::InvalidRequestParameter),
+        }
     })
     .await
 }
@@ -156,7 +225,7 @@ pub async fn session_file(
 async fn serve(
     mut t: Target<'_>,
     base64: bool,
-    download: Option<&DownloadSession>,
+    download: Option<(&DownloadSession, &str)>,
     ask: impl Fn() -> Result<Asked, ApiError>,
 ) -> Result<Response, ApiError> {
     let (state, a, v, id) = (t.state, t.account().id, &t.viewer(), t.envelope_id);
@@ -167,7 +236,17 @@ async fn serve(
         if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
             return Err(ApiError::EnvelopeDoesNotExist);
         }
-        let fresh = if let Some(session) = download {
+        match crate::timers::expire_if_due(&mut *tx, state, a, id).await? {
+            crate::timers::Gate::Expired => {
+                tx.commit().await.map_err(store_error)?;
+                continue;
+            }
+            crate::timers::Gate::Blocked if download.is_some() => {
+                return Err(ApiError::ResourceNotFound);
+            }
+            _ => {}
+        }
+        let fresh = if let Some((session, file)) = download {
             // A permit may have taken time. Recheck the grant against the
             // same locked snapshot that supplies the file.
             let fresh = Fresh::read_held(&mut *tx, &t).await?;
@@ -189,6 +268,16 @@ async fn serve(
             if !current || session.envelope != id || session.expires_at <= state.oauth.clock.now() {
                 return Err(ApiError::EnvelopeDoesNotExist);
             }
+            if tx
+                .download_session(&session.hash)
+                .await
+                .map_err(store_error)?
+                .as_ref()
+                != Some(session)
+                || !file_rights(&fresh, &session.target).allows(file)
+            {
+                return Err(ApiError::ResourceNotFound);
+            }
             fresh
         } else {
             Fresh::read(&mut *tx, &t).await?
@@ -200,7 +289,7 @@ async fn serve(
             Vec::new()
         };
         let sealed = !sealed_files.is_empty();
-        let own = download.is_some_and(|s| s.kind == DownloadKind::OwnCopy);
+        let own = download.is_some_and(|(s, _)| s.kind == DownloadKind::OwnCopy);
         if download.is_some()
             && !(sealed
                 || own

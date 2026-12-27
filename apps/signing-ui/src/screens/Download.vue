@@ -4,6 +4,7 @@ import { t } from "../strings.ts";
 
 type Page = {
   step: "open" | "access_code" | "locked" | "ready" | "ended";
+  canCombine?: boolean;
   subject?: string;
   documents?: { id: number; name: string }[];
 };
@@ -55,7 +56,7 @@ async function proceed() {
       page.step === "locked" ? t("locked.title") :
       page.step === "access_code" ? t("code.title") : t("download.title") }}</h1>
     <template v-if="page.step === 'ready'">
-      <a :href="api + '/files/combined'" download>{{ t("download.all") }}</a>
+      <a v-if="page.canCombine" :href="api + '/files/combined'" download>{{ t("download.all") }}</a>
       <ul>
         <li v-for="doc in page.documents" :key="doc.id">
           <a :href="api + '/files/' + doc.id" download>{{ doc.name }}</a>

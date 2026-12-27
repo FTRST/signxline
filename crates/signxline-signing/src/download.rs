@@ -61,6 +61,8 @@ pub(crate) enum Page {
     Locked,
     OwnCopy,
     Ready {
+        #[serde(rename = "canCombine")]
+        can_combine: bool,
         subject: String,
         documents: Vec<Document>,
     },
@@ -119,6 +121,14 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
     };
     if !tx.lock_envelope(a, &viewer, id).await.map_err(fault)? {
         return Err(gone);
+    }
+    match signxline_api::timers::expire_if_due(&mut *tx, &s.api, a, id).await? {
+        signxline_api::timers::Gate::Live => {}
+        signxline_api::timers::Gate::Blocked => return Err(gone),
+        signxline_api::timers::Gate::Expired => {
+            tx.commit().await.map_err(fault)?;
+            return Err(gone);
+        }
     }
     let e = tx
         .get_envelope(a, id, &viewer)
@@ -211,23 +221,31 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
     };
     let page = if let Some(c) = challenge {
         c
-    } else if own {
-        Page::OwnCopy
     } else {
-        let mut docs = tx.documents(a, &viewer, id).await.map_err(fault)?;
-        docs.sort_by_key(|d| (d.order, d.document_id));
-        let docs = docs
-            .into_iter()
-            .map(|d| Document {
-                id: d.document_id,
-                name: d.name,
-                pages: None,
-                without_text: None,
-            })
-            .collect();
-        Page::Ready {
-            subject: e.email_subject,
-            documents: docs,
+        let t = Target::new(&s.api, &writer, id, None);
+        let (rights, mut docs) =
+            signxline_api::download::download_listing(&mut *tx, &t, &session).await?;
+        if own {
+            if !rights.own_copy {
+                return Err(gone);
+            }
+            Page::OwnCopy
+        } else {
+            docs.sort_by_key(|d| (d.order, d.document_id));
+            let docs = docs
+                .into_iter()
+                .map(|d| Document {
+                    id: d.document_id,
+                    name: d.name,
+                    pages: None,
+                    without_text: None,
+                })
+                .collect();
+            Page::Ready {
+                can_combine: rights.combined,
+                subject: e.email_subject,
+                documents: docs,
+            }
         }
     };
     if link.is_some() {
@@ -294,6 +312,16 @@ pub(crate) async fn file(
 ) -> Result<Response, Error> {
     let v = visit(&s, key(&s, &h)?, None).await?;
     let own = v.session.kind == DownloadKind::OwnCopy;
+    if matches!(
+        v.page,
+        Page::Ready {
+            can_combine: false,
+            ..
+        }
+    ) && file == "own-copy"
+    {
+        return Err(signxline_api::ApiError::ResourceNotFound.into());
+    }
     if !matches!(v.page, Page::Ready { .. } | Page::OwnCopy) || own != (file == "own-copy") {
         return Err(Error::WrongStep);
     }

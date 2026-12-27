@@ -60,6 +60,7 @@ pub async fn rescue(store: &dyn Store) -> Result<()> {
 }
 
 type Source = (BlobMeta, Vec<PageRow>, [u8; 32], Option<u32>);
+#[derive(Clone)]
 pub(crate) struct Input {
     laid: Vec<signxline_store::LaidValue>,
     kept: Vec<Vec<u8>>,
@@ -80,7 +81,7 @@ async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>, trial: bool) -> Result<Option
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
     let fresh = Fresh::read(tx, t).await?;
-    if !trial && !fresh.state().all_acted() {
+    if fresh.failed() || (!trial && !fresh.state().all_acted()) {
         return Ok(None);
     }
     Ok(Some(inputs(tx, t, fresh, trial).await?))
@@ -95,6 +96,9 @@ pub(crate) async fn inputs(
     trial: bool,
 ) -> Result<Input> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
+    if !trial && let Some(slot) = crate::workflow::open_slot(&fresh.steps)? {
+        fresh.recipients.retain(|r| r.recipient_id != slot);
+    }
     let sender = tx
         .get_user(fresh.envelope.sender_user_id)
         .await?
@@ -274,6 +278,8 @@ pub async fn complete(
                 .await?
                 .context("missing envelope")?;
             if row.version != input.fresh.envelope.version
+                || tx.workflow(a, id).await? != input.fresh.workflow
+                || tx.load_steps(a, id).await? != input.fresh.steps
                 || tx.last_audit_event(a, &v, id).await?.as_ref() != Some(&input.head)
             {
                 tx.rollback().await?;
@@ -293,8 +299,13 @@ pub async fn complete(
                 "completion differs from projection"
             );
             let after = change.envelope(&row, t.now);
+            let mut policy = input.fresh.policy()?;
+            if let Some(p) = &mut policy {
+                p.generation += 1;
+                crate::write::set_phase(p, &input.fresh.steps, &change.state)?;
+            }
             ensure!(
-                tx.update_envelope_if_version(a, &v, &after, row.version)
+                tx.update_with_policy(a, &v, &after, row.version, policy.as_ref())
                     .await?,
                 "lost envelope"
             );
@@ -454,7 +465,8 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
         .fresh
         .recipients
         .iter()
-        .filter(|r| r.client_user_id.is_none())
+        // A guest who signed in person may have given no address.
+        .filter(|r| r.client_user_id.is_none() && !r.email.is_empty())
         .map(|r| {
             (
                 MailTarget::Recipient(r.recipient_id_guid),
@@ -476,6 +488,8 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
         })
         .await?;
         tx.insert_mail(&MailRow {
+            notice: None,
+            carries_warning: false,
             id,
             to,
             kind: MailKind::Completed,
@@ -553,7 +567,9 @@ async fn prepare(
     let tabs = std::sync::Arc::new(f.tabs.clone());
     let laid = std::sync::Arc::new(input.laid.clone());
     for r in recipients(f, projected)? {
-        let mut identification = vec![if r.client_user_id.is_some() {
+        let mut identification = vec![if r.host.is_some() {
+            cert::Identification::InPerson
+        } else if r.client_user_id.is_some() {
             cert::Identification::Application(
                 input
                     .views
@@ -601,7 +617,14 @@ async fn prepare(
                 rgba,
             });
         }
+        let host = r.host.map(|h| cert::Host {
+            name: h.name,
+            email: h.email,
+            handed_over: h.handed_at.map(cert::timestamp),
+            confirmed: h.confirmed_at.map(cert::timestamp),
+        });
         facts.recipients.push(cert::Recipient {
+            host,
             name: r.name,
             email: r.email,
             role: r.kind.as_str().into(),
@@ -1410,20 +1433,107 @@ pub(crate) async fn save_budget(
     Ok(())
 }
 
-pub(crate) async fn trial(
-    mut tx: Box<dyn Tx + '_>,
-    t: &Target<'_>,
-    deadline: Option<tokio::time::Instant>,
-) -> Result<signxline_store::EnvelopePrepRow, ApiError> {
-    let input = snapshot(&mut *tx, t, true)
+// The audit head covers the evidence. Compare the actual staged rows too:
+// replay can run a closure again with different proposed edits.
+#[derive(PartialEq)]
+pub(crate) struct TrialKey {
+    version: u64,
+    policy_version: u64,
+    plan_digest: [u8; 32],
+    access: Vec<signxline_core::visibility::AccessPair>,
+    envelope: signxline_store::EnvelopeRow,
+    recipients: Vec<RecipientRow>,
+    custom_fields: Vec<signxline_store::CustomFieldRow>,
+    files: Vec<signxline_store::DocumentRow>,
+    prep: signxline_store::EnvelopePrepRow,
+    tabs: Vec<TabRow>,
+    documents: Vec<Source>,
+    adoptions: Vec<(Uuid, u32, bool, BlobMeta)>,
+    laid: Vec<signxline_store::LaidValue>,
+    head: [u8; 32],
+    sender: (signxline_core::UserId, String, String),
+    dates: signxline_store::DateSettings,
+}
+
+pub(crate) struct TrialBudget {
+    key: TrialKey,
+    prep: signxline_store::EnvelopePrepRow,
+}
+
+async fn trial_input(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(Input, TrialKey), ApiError> {
+    let input = snapshot(tx, t, true)
         .await
         .map_err(|e| ApiError::internal("trial snapshot", &e))?
         .ok_or(ApiError::Internal)?;
+    let f = &input.fresh;
     let dates = tx
         .account_dates(t.account().id)
         .await
         .map_err(store_error)?;
+    let plan = serde_json::to_vec(&(&f.workflow, &f.steps)).map_err(|_| ApiError::Internal)?;
+    let key = TrialKey {
+        version: f.envelope.version,
+        policy_version: f.workflow.as_ref().map_or(0, |p| p.generation),
+        plan_digest: Sha256::digest(plan).into(),
+        access: f.access.clone(),
+        envelope: f.envelope.clone(),
+        recipients: f.recipients.clone(),
+        custom_fields: f.custom_fields.clone(),
+        files: f.documents.clone(),
+        prep: f.prep.clone(),
+        tabs: f.tabs.clone(),
+        documents: input.documents.clone(),
+        adoptions: input.adoptions.clone(),
+        laid: input.laid.clone(),
+        head: input.head.hash,
+        sender: (
+            input.sender.id,
+            input.sender.name.clone(),
+            input.sender.email.clone(),
+        ),
+        dates,
+    };
+    Ok((input, key))
+}
+
+impl TrialBudget {
+    /// The preparation state the trial computed, with its budget.
+    pub(crate) fn row(&self) -> &signxline_store::EnvelopePrepRow {
+        &self.prep
+    }
+}
+
+/// Whether `tx` holds the state the trial ran on, with the trial's budget
+/// already written in the preparation state: the caller writes that state
+/// once, with the budget (spec §4 of #73). `before` is the budget the caller
+/// read, which it replaced with the trial's. The stored budget must be the
+/// trial's, and the key with `before` as its budget must equal the trial's
+/// key in full, the budget the trial read included (its correction for laid
+/// values depends on it). A `false` writes nothing: the caller puts `before`
+/// back before it runs the trial again, or gives up.
+pub(crate) async fn accept_trial(
+    tx: &mut dyn Tx,
+    t: &Target<'_>,
+    budget: &TrialBudget,
+    before: Option<i64>,
+) -> Result<bool, ApiError> {
+    let (_, mut key) = trial_input(tx, t).await?;
+    if key.prep.completion_budget != budget.prep.completion_budget {
+        return Ok(false);
+    }
+    key.prep.completion_budget = before;
+    Ok(key == budget.key)
+}
+
+pub(crate) async fn trial(
+    mut tx: Box<dyn Tx + '_>,
+    t: &Target<'_>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Box<TrialBudget>, ApiError> {
+    let (input, key) = trial_input(&mut *tx, t).await?;
+    let dates = key.dates.clone();
     tx.rollback().await.map_err(store_error)?;
+    let outcomes = outcomes(&input.fresh)?;
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
     let base = trial_weight(bytes, input.fresh.tabs.len());
@@ -1436,17 +1546,27 @@ pub(crate) async fn trial(
             .acquire_many(weight)
             .await
             .map_err(|_| ApiError::Internal)?;
+        let each = async {
+            let mut least: Option<signxline_store::EnvelopePrepRow> = None;
+            for outcome in &outcomes {
+                let prep = run_trial(outcome.of(&input), t, dates.clone()).await?;
+                if least
+                    .as_ref()
+                    .is_none_or(|l| prep.completion_budget < l.completion_budget)
+                {
+                    least = Some(prep);
+                }
+            }
+            least.ok_or(ApiError::Internal)
+        };
         // The trial's children are polled in this task (`trial_documents`),
         // so each takes its send slot within the account's share.
         crate::render::TRIAL_WIDTH
-            .scope(
-                width,
-                crate::render::for_account(account, run_trial(input, t, dates)),
-            )
+            .scope(width, crate::render::for_account(account, each))
             .await
     };
-    if let Some(end) = deadline {
-        let end = end + trial_time(pages);
+    let mut prep = if let Some(end) = deadline {
+        let end = end + trial_time(pages) * outcomes.len() as u32;
         let result = tokio::time::timeout_at(end, work).await.map_err(|_| {
             tracing::warn!(pages, "no time left to try the completion of an envelope");
             ApiError::Busy
@@ -1457,6 +1577,67 @@ pub(crate) async fn trial(
         result
     } else {
         work.await
+    }?;
+    // A correction cannot refund space already charged to signed values.
+    if !key.laid.is_empty()
+        && let (Some(old), Some(new)) = (key.prep.completion_budget, prep.completion_budget)
+    {
+        prep.completion_budget = Some(old.min(new));
+    }
+    Ok(Box::new(TrialBudget { key, prep }))
+}
+
+/// Who signs in the end, as far as the answers can change it.
+enum Outcome {
+    Settled,
+    Chosen {
+        slot: u32,
+        name: String,
+        email: String,
+    },
+    Skipped(u32),
+}
+
+/// Every one of them has to work out: the signers can't be asked again.
+fn outcomes(f: &Fresh) -> Result<Vec<Outcome>, ApiError> {
+    use signxline_core::workflow::GateState;
+    let Some((step, routing)) = crate::workflow::conditional(&f.steps)? else {
+        return Ok(vec![Outcome::Settled]);
+    };
+    let slot = routing.slot;
+    if step.status != GateState::Pending {
+        let skipped = step.skipped_recipient() == Some(slot);
+        return Ok(vec![if skipped {
+            Outcome::Skipped(slot)
+        } else {
+            Outcome::Settled
+        }]);
+    }
+    let chosen = routing.choices().map(|(_, who)| Outcome::Chosen {
+        slot,
+        name: who.name.clone(),
+        email: who.email.clone(),
+    });
+    Ok(chosen.chain([Outcome::Skipped(slot)]).collect())
+}
+
+impl Outcome {
+    fn of(&self, input: &Input) -> Input {
+        let mut input = input.clone();
+        let f = &mut input.fresh;
+        match self {
+            Outcome::Settled => {}
+            Outcome::Chosen { slot, name, email } => {
+                for r in f.recipients.iter_mut().filter(|r| r.recipient_id == *slot) {
+                    (r.name, r.email) = (name.clone(), email.clone());
+                }
+            }
+            Outcome::Skipped(slot) => {
+                f.recipients.retain(|r| r.recipient_id != *slot);
+                f.tabs.retain(|t| t.recipient_id != *slot);
+            }
+        }
+        input
     }
 }
 
@@ -1548,10 +1729,18 @@ async fn run_trial(
         }
     }
     for r in &mut f.recipients {
-        if !printable(&r.name) || !printable(&r.email) {
+        let host = r.host.as_ref();
+        if !printable(&r.name)
+            || !printable(&r.email)
+            || host.is_some_and(|h| !printable(&h.name) || !printable(&h.email))
+        {
             return Err(invalid(first));
         }
         if r.completed_at.is_none() {
+            if let Some(h) = &mut r.host {
+                h.handed_at.get_or_insert(t.now);
+                h.confirmed_at.get_or_insert(t.now);
+            }
             r.user_agent = Some("W".repeat(256));
             r.delivery_ip = Some("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".into());
             r.signing_ip.clone_from(&r.delivery_ip);

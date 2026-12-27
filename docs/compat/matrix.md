@@ -19,8 +19,9 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | REST: account | Partly implemented | `GET` of the account returns `accountIdGuid`, `accountName` and `createdDate` only. |
 | Envelopes: create, get, send, void, resend | Implemented, differs | Statuses `created` and `sent` on create, JSON or multipart. `resend_envelope` writes an audit event and sends the invitation again to the recipients whose turn it is. An `emailBlurb` of more than the documented 10,000 characters is refused (D-0175); the documented lengths of `emailSubject` (100) and `voidedReason` (200) are neither checked nor cut. |
 | Envelopes: list | Implemented, differs | `GET /envelopes` needs `from_date`, `envelope_ids` or `folder_ids`; `transaction_ids` is not supported. It also reads `to_date` (exclusive), `status`, `count` (100 by default, at most 1000), `start_position` and `include`, and ignores other filters, so a list can hold more than such a filter asks for. The recycle bin is listed only when `folder_ids` names it (D-0004). `PUT /envelopes/status` takes only `envelope_ids=request_body`. It leaves out envelopes in the recycle bin (D-0004, D-0005). |
-| Envelopes: ignored fields | Differs | Accepted without effect (D-0005): `eventNotification` in a `PUT` (a create reads it, D-0171); `envelopeIdStamping` in a `PUT …/documents` (a create and a draft's `PUT` store it, D-0149); `brandId`, `notification`, `emailSettings` and unknown fields; `include` values other than `recipients`, `documents`, `custom_fields` and `tabs`; `advanced_update` and `recycle_on_void`. |
-| Envelopes: refused fields | Not offered | `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming the field: templates, recipient types other than signers, carbon copies and certified deliveries, signing groups, and phone, SMS, ID-check and certificate authentication of a recipient. `PUT` of an envelope refuses `recipients`, `envelopeDocuments` and `documentBase64`. `requireIdLookup` and `allowReassign` may only be false. Refused when the value asks for something: copying an envelope by `envelopeId`, `envelopeDocuments`, `anySigner`, `workflow`, a `signingLocation` other than online, document visibility (`enforceSignerVisibility`, `documentVisibility`, `excludedDocuments`), documents from cloud storage, document generation fields, `encryptedWithKeyManager`, `signerMustAcknowledge` other than `no_interaction`, a `deliveryMethod` other than email, social authentication, bulk recipients, a signer's notary, and signing on paper, with an uploaded signature or at each location (D-0005). On a document, non-empty `tabs` and an `applyAnchorTabs` other than null or true; tab lists and tab fields as "Tabs: refused lists and fields" says, `senderRequired` true among them (D-0145). |
+| Envelopes: ignored fields | Differs | Accepted without effect (D-0005): `eventNotification` in a `PUT` (a create reads it, D-0171); `envelopeIdStamping` in a `PUT …/documents` (a create and a draft's `PUT` store it, D-0149); `brandId`, `emailSettings` and unknown fields; `include` values other than `recipients`, `documents`, `custom_fields`, `tabs` and `workflow`; `advanced_update` and `recycle_on_void`. |
+| Recipient document visibility | Supported | Enable `enforceSignerVisibility` at creation. Use `excludedDocuments` or draft visibility PUTs for one or all recipients. GET returns effective string flags for one recipient. Rights changes are refused. Send freezes access (D-0257). |
+| Envelopes: refused fields | Not offered | `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming the field: templates, recipient types other than signers, carbon copies and certified deliveries, signing groups, and phone, SMS, ID-check and certificate authentication of a recipient. `PUT` of an envelope refuses `recipients`, `envelopeDocuments` and `documentBase64`. `requireIdLookup` and `allowReassign` may only be false. Refused when the value asks for something: copying an envelope by `envelopeId`, `envelopeDocuments`, `anySigner`, a `workflow` with a `bulkListId` (any `workflow` when documents are replaced), a `signingLocation` other than online, inline `documentVisibility`, documents from cloud storage, document generation fields, `encryptedWithKeyManager`, `signerMustAcknowledge` other than `no_interaction`, a `deliveryMethod` other than email, social authentication, bulk recipients, a signer's notary, and signing on paper, with an uploaded signature or at each location (D-0005). On a document, non-empty `tabs` and an `applyAnchorTabs` other than null or true; tab lists and tab fields as "Tabs: refused lists and fields" says, `senderRequired` true among them (D-0145). |
 | Recipients | Implemented, differs | Recipients need unique positive integer IDs. Each envelope holds at most 1000 recipients, 1000 documents and 1000 custom fields. Recipients who have not acted may be changed or removed after the send, but not the last one who can act. `PUT` adds an unknown recipient to a draft; after the send it reports the item as unknown. A recipient added at the current order becomes `sent` without `resend_envelope` (D-0133). `currentRoutingOrder` is answered inside `recipients` only. An access code is returned as `[omitted]`, and its documented length (50) is not checked (D-0134). |
 | Completion | Implemented, differs | The worker draws saved values and seals each PDF before completion. Combined excludes the certificate unless `certificate=true`. Archive contains documents and certificate. Only the sealed certificate claims PDF/A-2b (D-0160 to D-0167). |
 | Completion mail | Implemented, differs | Sender and email recipients get 90-day links. Embedded delivery belongs to the app. Download sessions last 20 minutes (D-0168). |
@@ -67,10 +68,10 @@ table above. For fields checked by value, null, false, blank text, the text
 | REST JSON (D-0180) | Contract names match in any case. Caller keys keep their spelling. In contract objects even unknown names collide across case. Repeats must agree in type and value, including in ignored fields, or give `INVALID_REQUEST_BODY`. The scan stops above 1000 levels or 2 million names and values, counting containers twice. |
 | Envelopes (D-0181, D-0182) | Request `status` matches in any case and answers are lowercase. An unclosed multipart filename quote still permits a final `;documentid=` followed only by digits. |
 | Create and replace documents | Both refuse top-level `templateId`, `templateRoles`, `compositeTemplates` and `documentBase64`. Replacing documents also refuses `recipients`. Document fields checked by value include `docGenFormFields`, `isDocGenDocument` and `remoteUrl`. Updates ignore body `envelopeId` and envelope PUT ignores `customFields`. |
-| Refused recipient lists | `inPersonSigners`, `editors`, `agents`, `intermediaries`, `witnesses`, `notaries`, `seals`, `authorizedSignatories`, `participants`, `notaryWitnesses`. Even null counts here and for fields refused by presence at the top level. |
+| Refused recipient lists | `editors`, `agents`, `intermediaries`, `witnesses`, `notaries`, `seals`, `authorizedSignatories`, `participants`, `notaryWitnesses`. Even null counts here and for fields refused by presence at the top level. |
 | Refused recipient options | Any non-null `signingGroupId`, `identityVerification`, `phoneAuthentication`, `smsAuthentication`, `idCheckConfigurationName`, `idCheckInformationInput`. Signers alone also refuse non-null `recipientSignatureProviders` and `requireSignerCertificate`. Checked by value are `signingGroupName`, `signingGroupUsers`, `socialAuthentications` and, on signers alone, `isBulkRecipient`, `notaryId`, `requireSignOnPaper`, `requireUploadSignature` and `signInEachLocation`. Other types ignore signer-only options. |
 | Ignored envelope and document options | `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`, `useDisclosure`, `display`, `htmlDefinition`, `includeInDownload`, `expireAfter`, `expireEnabled`, `documentTemplateId`, `isSignatureProviderEnvelope`. |
-| Ignored recipient options | `signatureInfo`, `embeddedRecipientStartURL`, `additionalNotifications`, `phoneNumber`, `suppressEmails`, `signerMustAcknowledgeUseAccountDefault`, `password`, `recipientAttachments`, `bulkRecipientsUri`, `delegatedBy`, `delegatedTo`, `bulkSendV2Recipient`. Neither `firstName`, `lastName` nor `fullName` replaces `name`. |
+| Ignored recipient options | `signatureInfo`, `embeddedRecipientStartURL`, `additionalNotifications`, `phoneNumber`, `suppressEmails`, `signerMustAcknowledgeUseAccountDefault`, `password`, `recipientAttachments`, `bulkRecipientsUri`, `delegatedBy`, `delegatedTo`. Neither `firstName`, `lastName` nor `fullName` replaces `name`. |
 | Ignored query options | Recipient calls ignore `combine_same_order_recipients` and `resend_envelope`. Other ignored options include `change_routing_order`, `merge_roles_on_draft`, `offline_signing`, `watermark` and `show_changes`. Downloads refuse `encrypt=true`. Only `combined` reads `certificate`. |
 | Tab fields checked by value | The conditional, shared, seal and validation fields above are `conditionalParentLabel`, `conditionalParentValue`, `shared`, `requireAll`, `requireInitialOnSharedChange`, `shareToRecipients`, `isSealSignTab`, `validationPattern` and `validationMessage`. |
 | Ignored tab input | `italic`, `underline`, `fontColor`, `caption`, `disableAutoSize`, `templateLocked`, `templateRequired`, metadata objects, `anchorTabProcessorVersion`, `source`, `status` and computed list and numerical `value`. PUT cannot change `tabId`, `recipientId` or anchor fields. |
@@ -96,13 +97,13 @@ table above. For fields checked by value, null, false, blank text, the text
 
 ## DocuSign's example programs
 
-The 13 scenarios in Node, Python, Java and C#, with DocuSign's example code
+The 21 scenarios in Node, Python, Java and C#, with DocuSign's example code
 unchanged (`tests/conformance`, pass rules in D-0184). Only `make conformance-matrix` writes the block
 below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:a173e73b56307602257f38753abc707985864092878d432e5300374b0361049c`, in dev mode.
+From a full run of the image `sha256:a904e71513a4977200db6fdd388fffb24ac343c41016605d92aed3086be051a5`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
@@ -120,4 +121,59 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 11 | Access code | pass | pass | pass | pass |
 | 12 | Custom field data | pass | pass | pass | pass |
 | 13 | Delete and restore | pass | pass | pass | pass |
+| 14 | Bulk send | pass | pass | pass | pass |
+| 15 | Pause signature workflow | pass | pass | pass | pass |
+| 16 | Unpause signature workflow | faulty example | pass | pass | pass |
+| 17 | Conditional recipients | pass | pass | pass | pass |
+| 18 | Scheduled sending | pass | pass | pass | pass |
+| 19 | Delayed routing | pass | pass | pass | pass |
+| 20 | Signing in person | pass | pass | pass | pass |
+| 21 | Document visibility | pass | pass | pass | pass |
+
+- 16, Node: faulty example: the example gives the workflow under a name that its SDK ignores, so the request has no body
 <!-- conformance:end -->
+
+## Workflow inputs and client evidence
+
+Create and draft updates accept `notification`. GET and PUT on the envelope’s
+`/notification` resource read and replace reminders and expiry (D-0252).
+Smart reminders and maximum reminder counts remain unsupported.
+
+Create, envelope PUT and the workflow and step operations accept pauses before
+the dispatch (`workflowStatus` `paused`) or before a routing order (one
+`pause_before` step per order). An envelope PUT with `workflowStatus`
+`in_progress` ends the current pause, with or without `resend_envelope=true`
+(D-0254). `scheduledSending` with one rule, in the workflow or by its own
+operations, sends the envelope at a later time (D-0253). `delayedRouting` with
+one rule on a step, or by its own operations, opens a routing order after a time
+(D-0254). `recipientRouting` on a step chooses one signer by earlier answers
+(D-0255). `inPersonSigners` sign on the device of a host (D-0256).
+`include=workflow` embeds the workflow. The field stays out of lists
+and Connect messages.
+
+Senders can create private bulk lists, test and send their own drafts,
+and read batch status and paged envelopes (D-0258). Drafts accept
+`roleName` and the custom field `mailingListId`. Ordinary send refuses
+linked drafts. Scheduled lists, templates, per-copy webhooks, batch
+listing, rename, actions and notification defaults return
+`NOT_IMPLEMENTED_IN_THIS_RELEASE`. Reads refuse
+`documents_by_userid=true`, `folder_ids=expiring_soon`
+and `order_by=expire`. Legacy top-level expiry
+fields retain D-0005 behaviour. Connect's `eventNotification` is separate.
+
+The stems below matched the pinned MIT example blobs. See the
+[client inventory](../superpowers/specs/2026-12-26-signxline-plan-2.5-workflow-features-design.md#client-scenarios)
+for commits, directories and suffixes. No client was run. None combines reminders
+and expiry. Numeric step IDs, date-only schedule formats, TimeSpan delays and
+conditional ordering differences still need confirmation before activation.
+
+| Scenario | Node | Python | Java | C# |
+|---|---|---|---|---|
+| eg031 | bulkSendEnvelope | eg031_bulk_send | BulkSendEnvelopes | SendBulkEnvelopes |
+| eg032 | pauseSignatureWorkflow | eg032_pause_signature_workflow | PauseSignatureWorkflow | PauseSignatureWorkflow |
+| eg033 | unpauseSignatureWorkflow | eg033_unpause_signature_workflow | UnpauseSignatureWorkflow | UnpauseSignatureWorkflow |
+| eg034 | useConditionalRecipients | eg034_use_conditional_recipients | UseConditionalRecipients | ConditionalRecipientsWorkflow |
+| eg035 | scheduledSending | eg035_scheduled_sending | ScheduledSendling | ScheduledSending |
+| eg036 | delayedRouting | eg036_delayed_routing | DelayedRouting | DelayedRouting |
+| eg039 | signingInPerson | eg039_in_person_signer | InPersonSigning | InPersonSigning |
+| eg040 | setDocumentVisibility | eg040_document_visibility | SetDocumentVisibility | SetDocumentVisibility |

@@ -533,7 +533,8 @@ pub fn take_definition_tabs(
     };
     let mut signers = Vec::new();
     let mut items = 0;
-    for signer in recipients.signers.iter_mut().flatten() {
+    let guests = recipients.in_person_signers.iter_mut().flatten();
+    for signer in recipients.signers.iter_mut().flatten().chain(guests) {
         let parsed = parse_tabs(signer.tabs.take().as_ref())?;
         items += parsed.items.len();
         signers.push(parsed);
@@ -2097,7 +2098,8 @@ pub(crate) fn embed(
     sources: &[AnchorSourceRow],
 ) -> Result<(), ApiError> {
     let guids = guids_of(rows);
-    for signer in &mut response.signers {
+    let guests = response.in_person_signers.iter_mut();
+    for signer in response.signers.iter_mut().chain(guests) {
         let id = signer
             .recipient_id
             .parse::<u32>()
@@ -2405,6 +2407,7 @@ pub async fn get_form_data(
     let in_order = listed
         .signers
         .iter()
+        .chain(&listed.in_person_signers)
         .chain(&listed.carbon_copies)
         .chain(&listed.certified_deliveries);
     for r in in_order {
@@ -2424,8 +2427,10 @@ pub async fn get_form_data(
             .collect();
         let mut m = Map::new();
         set(&mut m, "recipientId", r.recipient_id.as_str());
-        set(&mut m, "name", r.name.as_str());
-        set(&mut m, "email", r.email.as_str());
+        let name = r.name.as_ref().or(r.signer_name.as_ref());
+        let email = r.email.as_ref().or(r.signer_email.as_ref());
+        set(&mut m, "name", name.cloned().unwrap_or_default());
+        set(&mut m, "email", email.cloned().unwrap_or_default());
         // The times of the recipient row (`sent_at`, `delivered_at`,
         // `completed_at`, `declined_at`), as `GET …/recipients` answers
         // them; each left out when the recipient has none.
@@ -3576,19 +3581,22 @@ impl Put<'_> {
             shown.value.to_owned()
         };
         // READING: a value sent as it is stored changes nothing (an echo of
-        // a read), so one that a form field gave stays the field's. For a
-        // list the whole list of items (text, value and selection of each,
-        // in order) must be unchanged too: items may share a value, so a
-        // swap of two of them, or an earlier item given the selected value,
-        // is a sender's choice that a later replacement of the PDF must not
-        // undo. A `PUT` without `listItems` keeps the stored list
-        // (`overlay`), so it compares equal.
-        let props = TabProps {
-            from_field: shown.props.from_field
-                && value == shown.value
-                && tab.props.list_items == shown.props.list_items,
-            ..tab.props
-        };
+        // a read), so one that a form field gave stays the field's, with the
+        // documents it came from. For a list the whole list of items (text,
+        // value and selection of each, in order) must be unchanged too: items
+        // may share a value, so a swap of two of them, or an earlier item
+        // given the selected value, is a sender's choice that a later
+        // replacement of the PDF must not undo. A `PUT` without `listItems`
+        // keeps the stored list (`overlay`), so it compares equal.
+        let mut props = tab.props;
+        props.from_field = shown.props.from_field
+            && value == shown.value
+            && props.list_items == shown.props.list_items;
+        if props.from_field {
+            props
+                .field_documents
+                .clone_from(&shown.props.field_documents);
+        }
         let mut staged = Staged::default();
         match found {
             Found::Row(row) => {

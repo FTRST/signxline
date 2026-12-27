@@ -57,14 +57,33 @@ pub fn content<'a>(a: &'a Facts, fonts: &Fonts) -> Vec<Block<'a>> {
         v.extend([
             Heading(format!("Recipient {}", i + 1)),
             Row("Name", r.name.clone()),
-            Row("Email", r.email.clone()),
+            Row(
+                "Email",
+                if r.email.is_empty() {
+                    "Not given".into()
+                } else {
+                    r.email.clone()
+                },
+            ),
             Row("Role", r.role.clone()),
         ]);
+        if let Some(h) = &r.host {
+            v.push(Row("Host", format!("{} <{}>", h.name, h.email)));
+            for (label, at) in [
+                ("Device handed over", &h.handed_over),
+                ("Guest confirmed name", &h.confirmed),
+            ] {
+                if let Some(at) = at {
+                    v.push(Row(label, at.clone()));
+                }
+            }
+        }
         for id in &r.identification {
             v.push(Row(
                 "Identification",
                 match id {
                     Identification::EmailLink => "Email link".into(),
+                    Identification::InPerson => "In person, named by the host".into(),
                     Identification::AccessCode => "Access code".into(),
                     Identification::Application(s) => {
                         format!("Sender application reported {}", recorded(s, fonts))

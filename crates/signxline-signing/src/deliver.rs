@@ -30,7 +30,7 @@ use signxline_api::mails::{EndedMail, MailEnd, record_mail};
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_core::mail::MailKind;
 use signxline_core::{RecipientIdGuid, UserId};
-use signxline_mail::{MailError, Mailer, Vars, render};
+use signxline_mail::{MailError, Mailer, Vars, render_with_expiry};
 use signxline_oauth::random;
 use signxline_store::{
     Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
@@ -211,7 +211,7 @@ impl Held {
         let told = to.is_none_or(|to| self.invited.contains(&to.recipient_id_guid));
         match self.mail.kind {
             // At a new address another one is queued.
-            MailKind::Invitation => {
+            MailKind::Invitation | MailKind::Reminder | MailKind::Warning => {
                 matches!(status, Sent | Delivered)
                     && self.same_address
                     && to.is_some_and(|to| {
@@ -225,6 +225,26 @@ impl Held {
             MailKind::Declined => status == Declined && told,
             MailKind::Voided => status == Voided && told,
             MailKind::Completed => status == EnvelopeStatus::Completed && self.same_address,
+            MailKind::NotSent => status == EnvelopeStatus::Created,
+            MailKind::NoMatch => matches!(status, Sent | Delivered | EnvelopeStatus::Completed),
+        }
+    }
+
+    /// False for a mail to a host who is no member any more, or has another
+    /// name or address by now.
+    async fn host_holds(&self, tx: &mut (dyn Tx + '_)) -> Result<bool, JobFailure> {
+        let host = match self.mail.to {
+            MailTarget::Recipient(guid) if self.mail.kind != MailKind::Completed => {
+                self.recipient(guid).and_then(|r| r.host.as_ref())
+            }
+            _ => None,
+        };
+        let Some(host) = host else { return Ok(true) };
+        let account = self.account.id;
+        match signxline_api::hosted::match_host(tx, account, &host.name, &host.email).await {
+            Ok(now) => Ok(now.user == host.user),
+            Err(ApiError::InvalidRequestParameter) => Ok(false),
+            Err(_) => Err(JobFailure::Retry("cannot read the host".into())),
         }
     }
 
@@ -256,6 +276,7 @@ impl Held {
         let ended = EndedMail {
             account: &self.account,
             envelope: &self.envelope,
+            notice: self.mail.notice,
             kind: self.mail.kind,
             to,
             end,
@@ -280,12 +301,72 @@ async fn send(
     if !held.queued() {
         return Ok(());
     }
-    if !held.applies() {
-        // One that nobody got needs no word.
+    let blocked = held.envelope.status.is_open()
+        && signxline_api::timers::expire_if_due(
+            &mut *tx,
+            &state.api,
+            held.account.id,
+            held.envelope.id,
+        )
+        .await
+        .map_err(|_| retry(StoreError::Db("workflow check".into())))?
+            != signxline_api::timers::Gate::Live;
+    let mut expires = None;
+    let notice = matches!(held.mail.kind, MailKind::Reminder | MailKind::Warning);
+    let mut applies = !blocked && held.applies() && held.host_holds(&mut *tx).await?;
+    if applies
+        && held.mail.carries_warning
+        && let Some(w) = tx
+            .workflow(held.account.id, held.envelope.id)
+            .await
+            .map_err(retry)?
+    {
+        expires = w
+            .expires_at
+            .and_then(|at| {
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000).ok()
+            })
+            .map(|time| time.date().to_string());
+    }
+    if notice && applies {
+        applies = false;
+        if let MailTarget::Recipient(guid) = held.mail.to
+            && let Some(r) = held.recipient(guid)
+            && let Some(w) = tx
+                .workflow(held.account.id, held.envelope.id)
+                .await
+                .map_err(retry)?
+        {
+            applies = signxline_api::notices::notice_applies(
+                &mut *tx,
+                &w,
+                r,
+                &held.mail,
+                now_millis(&*state.api.oauth.clock),
+            )
+            .await
+            .map_err(retry)?;
+            if held.mail.kind == MailKind::Warning {
+                expires = w
+                    .expires_at
+                    .and_then(|at| {
+                        OffsetDateTime::from_unix_timestamp_nanos(i128::from(at) * 1_000_000).ok()
+                    })
+                    .map(|time| time.date().to_string());
+                applies &= expires.is_some();
+            }
+        }
+    }
+    if !applies {
+        // Notices have a disposition even if never handed to SMTP.
         let dropped = match held.in_doubt {
             true => {
                 let end = MailEnd::Unconfirmed;
                 held.finish(&mut *tx, state, MailStatus::Dropped, end, now)
+                    .await
+            }
+            false if notice => {
+                held.finish(&mut *tx, state, MailStatus::Dropped, MailEnd::Dropped, now)
                     .await
             }
             false => tx.finish_mail(id, MailStatus::Dropped).await,
@@ -302,7 +383,9 @@ async fn send(
         MailTarget::Recipient(guid) => {
             let to = held.recipient(guid);
             let link = match (held.mail.kind, to) {
-                (MailKind::Invitation, Some(to)) => Some(link(&mut *tx, state, to, now).await?),
+                (MailKind::Invitation | MailKind::Reminder | MailKind::Warning, Some(to)) => {
+                    Some(link(&mut *tx, state, to, now).await?)
+                }
                 _ => None,
             };
             (to, link)
@@ -350,7 +433,13 @@ async fn send(
         .find(|r| r.status == RecipientStatus::Declined);
     let about = match held.mail.kind {
         MailKind::Declined => decliner,
-        MailKind::Invitation | MailKind::Voided | MailKind::Completed => to,
+        MailKind::Invitation
+        | MailKind::Reminder
+        | MailKind::Warning
+        | MailKind::Voided
+        | MailKind::Completed
+        | MailKind::NotSent
+        | MailKind::NoMatch => to,
     };
     let subject = to.map_or_else(
         || held.envelope.email_subject.clone(),
@@ -367,15 +456,28 @@ async fn send(
         body: &body,
         link: link.as_deref(),
         // For the sender only.
+        guest: to
+            .filter(|r| r.host.is_some() && held.mail.kind != MailKind::Completed)
+            .map(|r| &*r.name),
         reason: match to {
             None => decliner.and_then(|r| r.decline_reason.as_deref()),
             Some(_) => None,
         },
     };
     let address = to.map_or((&*sender.email, &*sender.name), |to| {
-        (&*to.email, &*to.name)
+        match &to.host {
+            // The guest gets the completed documents, the host all the rest.
+            Some(host) if held.mail.kind != MailKind::Completed => (&*host.email, &*host.name),
+            _ => (&*to.email, &*to.name),
+        }
     });
-    let mail = render(held.mail.kind, address, &vars, mailer.message_id(id));
+    let mail = render_with_expiry(
+        held.mail.kind,
+        address,
+        &vars,
+        mailer.message_id(id),
+        expires.as_deref(),
+    );
     mailer.send(&mail).await.map_err(|e| match e {
         MailError::Retry(e) => Failure::Refused(JobFailure::Retry(e)),
         MailError::Permanent(e) => Failure::Refused(JobFailure::Permanent(e)),
