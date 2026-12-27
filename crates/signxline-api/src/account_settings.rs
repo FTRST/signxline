@@ -31,6 +31,9 @@ use crate::json::{de_str_or_bool, de_str_or_num, parse_json};
 use crate::names::{AccountSettings, ContractType, Shape, TabSettings};
 use crate::state::ApiState;
 
+/// The object with an envelope's default expiry.
+const EXPIRATIONS: &str = "accountNotification.expirations.";
+
 const SIGN_DATE_FORMAT: &str = "signDateFormat";
 
 /// The object of `/settings` that `/settings/tabs` is about.
@@ -198,6 +201,15 @@ const fn fixed(path: &'static str, kind: Kind, value: Origin) -> Property {
     }
 }
 
+const fn enforced(path: &'static str, kind: Kind, value: Origin) -> Property {
+    Property {
+        path,
+        kind,
+        class: Class::Enforced,
+        value,
+    }
+}
+
 const fn on(path: &'static str) -> Property {
     fixed(path, Kind::Flag, Origin::Is("true"))
 }
@@ -210,38 +222,41 @@ const fn only(words: &'static [&'static str]) -> Kind {
     Kind::Word { words, later: &[] }
 }
 
-/// A number of days.
-const fn zero(path: &'static str) -> Property {
-    fixed(path, Kind::Number(MAX_DAYS), Origin::Is("0"))
+/// A number of days, 0 by default.
+const fn days(path: &'static str) -> Property {
+    enforced(path, Kind::Number(MAX_DAYS), Origin::Is("0"))
 }
 
 /// Every property that is shown. Those of spec §3.2 stay fixed until the server
 /// acts on them.
 const ROWS: &[Property] = &[
     // Spec §3.2. The signing page and the PDF read this one from its column.
-    Property {
-        path: SIGN_DATE_FORMAT,
-        kind: Kind::Word {
+    enforced(
+        SIGN_DATE_FORMAT,
+        Kind::Word {
             words: DATE_FORMATS,
             later: LATER_DATE_FORMATS,
         },
-        class: Class::Enforced,
-        value: Origin::Of(|f| f.dates.date_format.clone()),
-    },
-    fixed(
+        Origin::Of(|f| f.dates.date_format.clone()),
+    ),
+    enforced(
         "accountNotification.expirations.expireEnabled",
         Kind::Flag,
         Origin::Of(|f| (f.expiry_days != 0).to_string()),
     ),
-    fixed(
+    enforced(
         "accountNotification.expirations.expireAfter",
         Kind::Number(MAX_DAYS),
         Origin::Of(|f| f.expiry_days.to_string()),
     ),
-    zero("accountNotification.expirations.expireWarn"),
-    off("accountNotification.reminders.reminderEnabled"),
-    zero("accountNotification.reminders.reminderDelay"),
-    zero("accountNotification.reminders.reminderFrequency"),
+    days("accountNotification.expirations.expireWarn"),
+    enforced(
+        "accountNotification.reminders.reminderEnabled",
+        Kind::Flag,
+        Origin::Is("false"),
+    ),
+    days("accountNotification.reminders.reminderDelay"),
+    days("accountNotification.reminders.reminderFrequency"),
     off("envelopeStampingDefaultValue"),
     off("accessCodeFormat.formatRequired"),
     fixed(
@@ -320,6 +335,33 @@ const ROWS: &[Property] = &[
     off("tabAccountSettings.savingCustomTabsEnabled"),
     off("tabAccountSettings.sharedCustomTabsEnabled"),
 ];
+
+/// What the settings mean for envelopes. Whoever acts on a setting reads this in
+/// the transaction that uses it ([`rules`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Rules {
+    pub(crate) notification: NotificationDefaults,
+}
+
+/// The account's default expiry and reminders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NotificationDefaults {
+    /// Days before the first reminder and between the next ones.
+    pub(crate) reminder: Option<(u16, u16)>,
+    /// Days until the expiry, 0 for none.
+    pub(crate) lifetime: u16,
+    /// Days between the warning and the expiry, 0 for no warning.
+    pub(crate) warning: u16,
+}
+
+/// The account's rules as `tx` sees them.
+pub(crate) async fn rules(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+) -> Result<Rules, ApiError> {
+    Ok(Current::read(tx, state, account).await?.rules())
+}
 
 /// A value that a request changes.
 struct Change {
@@ -478,7 +520,72 @@ impl<'r> Current<'r> {
                 json!({"old": row.kind.store(&old), "new": new_value}),
             );
         }
+        // All three, as they were checked together: else the operator could
+        // later change one of them, and they wouldn't fit.
+        if record.keys().any(|path| path.starts_with(EXPIRATIONS)) {
+            for (row, value) in self.rows.iter().zip(&self.values) {
+                if let Some((section, name)) = place(row)
+                    && row.path.starts_with(EXPIRATIONS)
+                {
+                    self.stored[section][name] = row.kind.store(value);
+                }
+            }
+        }
         record
+    }
+
+    /// The rules between properties, after [`Current::apply`].
+    fn check(&self) -> Result<(), ApiError> {
+        if !self.flag("accountNotification.expirations.expireEnabled") {
+            return Ok(());
+        }
+        let expiry = self.notification();
+        if expiry.lifetime == 0 {
+            return Err(invalid("accountNotification.expirations.expireAfter"));
+        }
+        if expiry.warning >= expiry.lifetime {
+            return Err(invalid("accountNotification.expirations.expireWarn"));
+        }
+        Ok(())
+    }
+
+    fn value(&self, path: &str) -> &str {
+        let mut values = self.rows.iter().zip(&self.values);
+        let (_, value) = values
+            .find(|(row, _)| row.path == path)
+            .expect("a path of the table");
+        value
+    }
+
+    fn flag(&self, path: &str) -> bool {
+        self.value(path) == "true"
+    }
+
+    /// A number of days. None is above [`MAX_DAYS`].
+    fn days(&self, path: &str) -> u16 {
+        self.value(path).parse().expect("a number of days")
+    }
+
+    fn rules(&self) -> Rules {
+        Rules {
+            notification: self.notification(),
+        }
+    }
+
+    fn notification(&self) -> NotificationDefaults {
+        let expires = self.flag("accountNotification.expirations.expireEnabled");
+        let reminds = self.flag("accountNotification.reminders.reminderEnabled");
+        let when = |on: bool, path| if on { self.days(path) } else { 0 };
+        NotificationDefaults {
+            reminder: reminds.then(|| {
+                (
+                    self.days("accountNotification.reminders.reminderDelay"),
+                    self.days("accountNotification.reminders.reminderFrequency"),
+                )
+            }),
+            lifetime: when(expires, "accountNotification.expirations.expireAfter"),
+            warning: when(expires, "accountNotification.expirations.expireWarn"),
+        }
     }
 
     /// The contract's `accountSettingsInformation`.
@@ -641,6 +748,7 @@ async fn write(
         return Ok(current.answer(true));
     }
     let record = current.apply(changes);
+    current.check()?;
     let names = record.keys().cloned().collect::<Vec<_>>().join(", ");
     let stored = Value::Object(current.stored.clone());
     let written = tx.set_account_settings(account, &stored).await;
@@ -704,7 +812,9 @@ mod tests {
     use serde_json::{Map, Value, json};
     use signxline_store::DateSettings;
 
-    use super::{Class, Current, Facts, Property, ROWS, metadata, parent, split};
+    use super::{
+        Class, Current, Facts, NotificationDefaults, Property, ROWS, metadata, parent, split,
+    };
 
     fn facts() -> Facts {
         Facts {
@@ -782,6 +892,36 @@ mod tests {
             // What is read back is what was shown.
             let again = Current::new(&rows, facts(), stored.clone()).unwrap();
             assert_eq!(again.answer(true), current.answer(true));
+        }
+    }
+
+    /// Until an admin sets a part of the expiry: then all of it is theirs.
+    #[test]
+    fn the_operator_sets_an_unset_expiry() {
+        let operator = |expiry_days| Facts {
+            expiry_days,
+            ..facts()
+        };
+        let read = |days, stored: &Value| {
+            let current = Current::new(ROWS, operator(days), stored.clone()).unwrap();
+            current.check().unwrap();
+            current.rules().notification
+        };
+        let expiry = |lifetime, warning| NotificationDefaults {
+            reminder: None,
+            lifetime,
+            warning,
+        };
+        assert_eq!(read(120, &json!({})), expiry(120, 0));
+        assert_eq!(read(0, &json!({})), expiry(0, 0));
+        let mut current = Current::new(ROWS, operator(120), json!({})).unwrap();
+        let body = json!({"accountNotification": {"expirations": {"expireWarn": 20}}});
+        let changes = current.changes(&object(body)).unwrap();
+        let record = current.apply(changes);
+        assert_eq!(record.len(), 1, "only what the admin changed");
+        let stored = Value::Object(current.stored);
+        for days in [0, 10, 120] {
+            assert_eq!(read(days, &stored), expiry(120, 20));
         }
     }
 

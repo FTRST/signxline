@@ -4,7 +4,7 @@ use common::*;
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use time::Duration;
-on_both_databases! {inline_replaces,neutral_input,default_snapshot,notice_bounds,replace_policy,disabled,inline,due_wins,legacy,}
+on_both_databases! {inline_replaces,neutral_input,default_snapshot,notice_bounds,replace_policy,disabled,inline,due_wins,legacy,account_defaults_apply,the_envelopes_own_values_win,own_reminders_with_the_accounts_expiry,drafts_follow_the_account,sent_envelopes_keep_theirs,an_unset_account_follows_the_operator,}
 
 fn send() -> Value {
     json!({"status":"sent","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}})
@@ -307,4 +307,190 @@ async fn inline_replaces() {
     assert_eq!(due.len(), 1);
     assert_eq!(due[0].key.kind, "expiry");
     assert_eq!(due[0].due_at, far - 80 * 86_400_000);
+}
+
+/// Expiry after 30 days with a warning 5 days before; reminders after 2 days,
+/// then every 3.
+fn account_defaults() -> Value {
+    json!({"accountNotification": {
+        "expirations": {"expireEnabled": true, "expireAfter": 30, "expireWarn": 5},
+        "reminders": {"reminderEnabled": true, "reminderDelay": 2, "reminderFrequency": 3},
+    }})
+}
+
+fn shown(expiry: [&str; 3], reminders: [&str; 3]) -> (Value, Value) {
+    let [enabled, after, warn] = expiry;
+    let expiry = json!({"expireEnabled": enabled, "expireAfter": after, "expireWarn": warn});
+    let [enabled, delay, every] = reminders;
+    let reminders =
+        json!({"reminderEnabled": enabled, "reminderDelay": delay, "reminderFrequency": every});
+    (expiry, reminders)
+}
+
+/// What the envelope's notification shows.
+async fn read(e: &Env, id: EnvelopeId, t: &str) -> (Value, Value) {
+    let v = settings(e, id, t, None).await;
+    (v["expirations"].clone(), v["reminders"].clone())
+}
+
+const REMINDED: [&str; 3] = ["true", "2", "3"];
+const SILENT: [&str; 3] = ["false", "0", "0"];
+
+/// The kinds of the timers of the envelope, with their days from `t0`.
+async fn timers(e: &Env, id: EnvelopeId) -> Vec<(String, i64)> {
+    let mut tx = e.store.begin().await.unwrap();
+    let far = (t0() + Duration::days(4000)).unix_timestamp() * 1000;
+    let due = tx.scan_due(far, None, 100).await.unwrap();
+    let start = t0().unix_timestamp() * 1000;
+    let mut found: Vec<_> = due
+        .into_iter()
+        .filter(|d| d.key.envelope == id)
+        .map(|d| (d.key.kind, (d.due_at - start) / 86_400_000))
+        .collect();
+    found.sort();
+    found
+}
+
+async fn account_defaults_apply() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    e.set_settings(&account_defaults()).await;
+    // It says that reminders are there, and they are.
+    assert_eq!(e.settings().await["allowReminders"], "true");
+    for notification in [
+        json!(null),
+        json!({}),
+        // Its other fields don't count then.
+        json!({"useAccountDefaults": true, "expirations": {"expireEnabled": true, "expireAfter": 2}}),
+    ] {
+        let mut body = send();
+        body["notification"] = notification;
+        let id = e.create_envelope(&t, &body).await;
+        assert_eq!(read(&e, id, &t).await, shown(["true", "30", "5"], REMINDED));
+        let due = [("expiry".to_owned(), 30), ("reminder".to_owned(), 2)];
+        assert_eq!(timers(&e, id).await, due);
+    }
+    // Only a warning, and then no expiry at all.
+    let off = json!({"accountNotification": {"reminders": {"reminderEnabled": false}}});
+    e.set_settings(&off).await;
+    let id = e.create_envelope(&t, &send()).await;
+    let due = [("expiry".to_owned(), 30), ("warning".to_owned(), 25)];
+    assert_eq!(timers(&e, id).await, due);
+    let off = json!({"accountNotification": {"expirations": {"expireEnabled": false}}});
+    e.set_settings(&off).await;
+    let id = e.create_envelope(&t, &send()).await;
+    assert_eq!(read(&e, id, &t).await, shown(SILENT, SILENT));
+    assert_eq!(timers(&e, id).await, []);
+}
+
+async fn the_envelopes_own_values_win() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    e.set_settings(&account_defaults()).await;
+    let mut body = send();
+    body["notification"] = json!({
+        "useAccountDefaults": false,
+        "expirations": {"expireEnabled": true, "expireAfter": 7},
+        "reminders": {"reminderEnabled": true, "reminderDelay": 1},
+    });
+    let id = e.create_envelope(&t, &body).await;
+    let own = shown(["true", "7", "0"], ["true", "1", "0"]);
+    assert_eq!(read(&e, id, &t).await, own);
+    let due = [("expiry".to_owned(), 7), ("reminder".to_owned(), 1)];
+    assert_eq!(timers(&e, id).await, due);
+}
+
+async fn own_reminders_with_the_accounts_expiry() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    e.set_settings(&account_defaults()).await;
+    let expiry = ["true", "30", "5"];
+    for (reminders, expected) in [
+        (json!({"reminderEnabled": false}), SILENT),
+        (
+            json!({"reminderEnabled": true, "reminderDelay": 4}),
+            ["true", "4", "0"],
+        ),
+    ] {
+        let mut body = send();
+        body["notification"] = json!({"reminders": reminders});
+        let id = e.create_envelope(&t, &body).await;
+        assert_eq!(read(&e, id, &t).await, shown(expiry, expected));
+        // The same through the operation, on an envelope that is out.
+        let other = e.create_envelope(&t, &send()).await;
+        let answer = settings(&e, other, &t, Some(json!({"reminders": reminders}))).await;
+        let answer = (answer["expirations"].clone(), answer["reminders"].clone());
+        assert_eq!(answer, shown(expiry, expected));
+        assert_eq!(read(&e, other, &t).await, answer);
+    }
+}
+
+async fn drafts_follow_the_account() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let mut plain = send();
+    plain["status"] = json!("created");
+    let mut asked = plain.clone();
+    asked["notification"] = json!({"useAccountDefaults": true});
+    let mut own = plain.clone();
+    own["notification"] = json!({"reminders": {"reminderEnabled": false}});
+    let mut drafts = Vec::new();
+    for (body, reminders) in [(plain, REMINDED), (asked, REMINDED), (own, SILENT)] {
+        let id = e.create_envelope(&t, &body).await;
+        assert_eq!(read(&e, id, &t).await, shown(["true", "120", "0"], SILENT));
+        drafts.push((id, reminders));
+    }
+    e.set_settings(&account_defaults()).await;
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    for (id, reminders) in drafts {
+        let expected = shown(["true", "30", "5"], reminders);
+        assert_eq!(read(&e, id, &t).await, expected);
+        let sent = json!({"status": "sent"});
+        let (status, v) = e.on_envelope(op.clone(), id, "", &t, Some(&sent)).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(read(&e, id, &t).await, expected);
+        assert_eq!(timers(&e, id).await[0], ("expiry".to_owned(), 30));
+    }
+}
+
+async fn sent_envelopes_keep_theirs() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let id = e.create_envelope(&t, &send()).await;
+    let (row, due) = (e.read_envelope(id).await, timers(&e, id).await);
+    e.set_settings(&account_defaults()).await;
+    assert_eq!(e.read_envelope(id).await, row);
+    assert_eq!(timers(&e, id).await, due);
+    assert_eq!(read(&e, id, &t).await, shown(["true", "120", "0"], SILENT));
+    // Another change of it doesn't bring them either.
+    let change = json!({"signers": [{"recipientId": "1", "note": "Hello"}]});
+    let op = ("Recipients_PutRecipients", Method::PUT);
+    let (status, v) = e
+        .on_envelope(op, id, "/recipients", &t, Some(&change))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(timers(&e, id).await, due);
+}
+
+async fn an_unset_account_follows_the_operator() {
+    let e = env_with(signxline_api::ApiConfig {
+        default_expiry_days: 45,
+        ..Default::default()
+    })
+    .await;
+    let t = e.token_a(&e.sender_a).await;
+    // The echo of the expiry sets nothing.
+    let body = json!({"accountNotification": {
+        "expirations": {"expireEnabled": "true", "expireAfter": "45", "expireWarn": "0"},
+        "reminders": {"reminderEnabled": true, "reminderDelay": 2},
+    }});
+    e.set_settings(&body).await;
+    let id = e.create_envelope(&t, &send()).await;
+    let expected = shown(["true", "45", "0"], ["true", "2", "0"]);
+    assert_eq!(read(&e, id, &t).await, expected);
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(
+        tx.lock_account_settings(e.a.id).await.unwrap(),
+        json!({"version": 1, "notification": {"reminderEnabled": true, "reminderDelay": 2}})
+    );
 }

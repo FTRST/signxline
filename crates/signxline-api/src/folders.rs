@@ -392,6 +392,7 @@ async fn check_moves(
             documents: Vec::new(),
             custom_fields: Vec::new(),
             prep: EnvelopePrepRow::default(),
+            rules: None,
             session: None,
             tabs: Vec::new(),
             signing_values: Vec::new(),

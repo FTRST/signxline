@@ -165,7 +165,7 @@ pub async fn create_envelope(
     let notice = definition
         .notification
         .take()
-        .map(|v| crate::notices::resolve_notification(v, state.config.default_expiry_days))
+        .map(crate::notices::resolve_notification)
         .transpose()?;
     let visibility = crate::visibility::definition(&definition)?;
     let slot = definition.workflow.as_ref().and_then(|w| w.slot());
@@ -1180,6 +1180,7 @@ async fn write_rows(
             ))
         }
     };
+    let rules = crate::account_settings::rules(&mut *tx, target.state, account).await?;
     tx.insert_envelope(account, &rows.envelope)
         .await
         .map_err(store_error)?;
@@ -1259,7 +1260,8 @@ async fn write_rows(
         let held = new.workflow.as_ref().is_some_and(|edit| edit.held());
         let released = rows.envelope.sent_at.filter(|_| !held);
         let released = released.map(crate::write::millis);
-        crate::notices::start_clocks(target, &mut policy, new.notice, released)?;
+        let defaults = &rules.notification;
+        crate::notices::start_clocks(target, &mut policy, new.notice, defaults, released)?;
     }
     let steps = new.workflow.as_ref().map_or(&[][..], |edit| &edit.steps);
     if let Some(edit) = &new.workflow {
@@ -1524,8 +1526,7 @@ pub async fn put_envelope(
     let ignored = crate::fields::check_update_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
     let now = now_millis(&*state.oauth.clock);
-    let default = state.config.default_expiry_days;
-    let update = check_update(&query, body.parse()?, default, now)?;
+    let update = check_update(&query, body.parse()?, now)?;
     drop(body);
 
     let writer = caller.writer();
@@ -1588,7 +1589,6 @@ struct Update {
 fn check_update(
     query: &UpdateQuery,
     body: EnvelopeUpdate,
-    default: u16,
     now: OffsetDateTime,
 ) -> Result<Update, ApiError> {
     if body.allow_reassign == Some(true) {
@@ -1624,7 +1624,7 @@ fn check_update(
     Ok(Update {
         notice: body
             .notification
-            .map(|v| crate::notices::resolve_notification(v, default))
+            .map(crate::notices::resolve_notification)
             .transpose()?,
         workflow,
         action,
@@ -1945,7 +1945,6 @@ pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> 
             status: Some("sent".into()),
             ..Default::default()
         },
-        target.state.config.default_expiry_days,
         target.now,
     )?;
     send_draft(target, &update).await.map(|_| ())

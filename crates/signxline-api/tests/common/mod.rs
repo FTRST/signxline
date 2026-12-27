@@ -567,6 +567,41 @@ impl Env {
         (status, headers, body)
     }
 
+    /// The settings of account A.
+    #[allow(dead_code)]
+    pub async fn settings(&self) -> Value {
+        let token = self.token_a(&self.admin_a).await;
+        let path = account_path(self.a.id, "/settings");
+        let (status, _, answer) = self
+            .call(
+                "Settings_GetSettings",
+                Method::GET,
+                &path,
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// An admin of account A changes its settings.
+    #[allow(dead_code)]
+    pub async fn set_settings(&self, body: &Value) {
+        let token = self.token_a(&self.admin_a).await;
+        let path = account_path(self.a.id, "/settings");
+        let (status, _, answer) = self
+            .call(
+                "Settings_PutSettings",
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
     /// As [`Env::call`], reading an answer of up to [`LARGE_BODY`]; every
     /// JSON answer is checked against the contract as `call` checks it.
     pub async fn call_large(

@@ -696,9 +696,28 @@ async fn two_seeds_at_once_make_one_configuration() {
 async fn account_dates() {
     let dir = tempfile::tempdir().unwrap();
     let app = common::app(dir.path()).await;
+    dates_of_the_operator(&app, dir.path()).await;
+}
+
+#[tokio::test]
+async fn account_dates_on_postgres() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    dates_of_the_operator(&app, dir.path()).await;
+    drop(app);
+    schema.drop().await;
+}
+
+/// The seed and `account set` change the dates of an account, and record it.
+async fn dates_of_the_operator(app: &signxline::App, dir: &std::path::Path) {
     let account = A1.parse().unwrap();
     let seed=parse_seed(&format!("accounts:\n  - id: {A1}\n    name: First\n    dateFormat: yyyy-MM-dd\n    timeZone: Asia/Tokyo\n  - id: {A2}\n    name: Second\n")).unwrap();
-    apply_seed(&app, &seed).await.unwrap();
+    apply_seed(app, &seed).await.unwrap();
     let mut tx = app.store.begin().await.unwrap();
     let first = tx.account_dates(account).await.unwrap();
     assert_eq!(first.date_format, "yyyy-MM-dd");
@@ -709,13 +728,13 @@ async fn account_dates() {
     tx.rollback().await.unwrap();
     let cfg = &app.config;
     let key = cfg.crypto.master_key.as_ref().unwrap().expose();
-    let yaml = dir.path().join("c.yaml");
+    let yaml = dir.join("c.yaml");
     std::fs::write(
         &yaml,
         format!(
             "store:\n  url: {}\nblobs:\n  kind: disk\n  path: {}\ncrypto:\n  master_key: {key}\n",
             cfg.store.url,
-            dir.path().join("blobs").display()
+            dir.join("blobs").display()
         ),
     )
     .unwrap();
@@ -740,7 +759,7 @@ async fn account_dates() {
 
     // The formats of the seed and of the command are recorded without a user. The
     // time zone isn't, nor is what changes nothing.
-    apply_seed(&app, &seed).await.unwrap();
+    apply_seed(app, &seed).await.unwrap();
     for format in ["dd.MM.yyyy", "dd.MM.yyyy", "dd-MM"] {
         let set = Command::cargo_bin("signxline")
             .unwrap()

@@ -1,7 +1,7 @@
 # Plan 3.5 — Account settings Implementation Plan
 
 > **For agentic workers:** implement this plan task by task, as
-> CONTRIBUTING §4 describes. Steps use checkbox (`- [ ]`) syntax.
+> CONTRIBUTING §4 describes. Steps use checkbox (`- [x]`) syntax.
 
 **Goal:** An account admin reads and changes the account's settings, password
 rules, tab settings and custom fields through the documented operations, and
@@ -71,18 +71,18 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 
 **Tests** (`tests/account_settings.rs`):
 
-- [ ] `defaults_are_todays`: GET of a fresh account has exactly the properties and
+- [x] `defaults_are_todays`: GET of a fresh account has exactly the properties and
   values of spec §3.2, §3.3 and §6.
   Each has its `…Metadata` where the contract has one, with `options` for a list of
   words. `/settings/tabs` equals `tabAccountSettings`.
-- [ ] `members_read`: every `…Metadata` says `read_only`; the member of another account
+- [x] `members_read`: every `…Metadata` says `read_only`; the member of another account
   gets `USER_AUTHENTICATION_FAILED`.
-- [ ] `facts_of_the_server_show`: `api.default_expiry_days`, `session_idle` and an operator's
+- [x] `facts_of_the_server_show`: `api.default_expiry_days`, `session_idle` and an operator's
   date format.
-- [ ] `later_operations_are_refused`: the six named above.
-- [ ] Unit test `every_row_is_in_the_contract`: each path exists in `contract_names.rs`,
+- [x] `later_operations_are_refused`: the six named above.
+- [x] Unit test `every_row_is_in_the_contract`: each path exists in `contract_names.rs`,
   no path twice.
-- [ ] `routes_match_contract` and `each_body_is_read_as_the_contracts_type` cover the ten
+- [x] `routes_match_contract` and `each_body_is_read_as_the_contracts_type` cover the ten
   operations.
 
 ### Task 2: Migration, store methods, `account_change`
@@ -112,15 +112,15 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 
 **Tests** (`storetest/account_settings.rs`, on both drivers):
 
-- [ ] `account_rename_keeps_settings`: an upsert from an old copy changes only the name.
-- [ ] `account_settings_are_locked`: two transactions that each add a key under the
+- [x] `account_rename_keeps_settings`: an upsert from an old copy changes only the name.
+- [x] `account_settings_are_locked`: two transactions that each add a key under the
   lock leave both keys.
-- [ ] `account_changes_in_order`: `seq` per account, with and without a user, all columns.
-- [ ] `account_field_ids_not_reused`: IDs start at 1,000,000,000, count per account, and a
+- [x] `account_changes_in_order`: `seq` per account, with and without a user, all columns.
+- [x] `account_field_ids_not_reused`: IDs start at 1,000,000,000, count per account, and a
   deleted one never returns.
-- [ ] `account_fields_scoped_to_account`: list, change and delete touch one account; names
+- [x] `account_fields_scoped_to_account`: list, change and delete touch one account; names
   are unique in it.
-- [ ] `tests/sqlite.rs` and `tests/postgres.rs`, `account_change_is_append_only`: update,
+- [x] `tests/sqlite.rs` and `tests/postgres.rs`, `account_change_is_append_only`: update,
   delete, and replace (SQLite) or truncate (PostgreSQL) are refused.
 
 ### Task 3: PUT: merge, checks, lock, record
@@ -145,37 +145,37 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 
 **Tests:**
 
-- [ ] `every_property_has_a_class`: each property of the contract, also in nested objects, is
+- [x] `every_property_has_a_class`: each property of the contract, also in nested objects, is
   enforced, fixed or refused by its name, and a refused one stores nothing.
-- [ ] `an_echo_changes_nothing`: PUT of a whole GET is 200 without a record, also with the
+- [x] `an_echo_changes_nothing`: PUT of a whole GET is 200 without a record, also with the
   operator's `dd/MM/yyyy`; so are `{}`, no body and `null`.
-- [ ] `fixed_settings_refuse_another_value`: the error names the first one in the contract's
+- [x] `fixed_settings_refuse_another_value`: the error names the first one in the contract's
   order; a valid change in the same body isn't stored.
-- [ ] `wrong_types_and_ranges`: text booleans, digits, paths in errors, the twelve other
+- [x] `wrong_types_and_ranges`: text booleans, digits, paths in errors, the twelve other
   documented date formats against an unknown one.
-- [ ] `only_admins_write`: 403 before the body is read.
-- [ ] `changes_are_recorded`: one row with user, address, old and new value; none after a refusal
+- [x] `only_admins_write`: 403 before the body is read.
+- [x] `changes_are_recorded`: one row with user, address, old and new value; none after a refusal
   or a repeat; a failed commit leaves neither.
-- [ ] `damaged_settings_are_an_error`: stored text of another shape is `500`, not the default.
-- [ ] `account_with_settings`: `include_account_settings` in any form.
-- [ ] Unit test `partial_updates_merge`: with all rows enforced, two changes of different
+- [x] `damaged_settings_are_an_error`: stored text of another shape is `500`, not the default.
+- [x] `account_with_settings`: `include_account_settings` in any form.
+- [x] Unit test `partial_updates_merge`: with all rows enforced, two changes of different
   properties both stay, and a key this version doesn't know is kept.
-- [ ] `seed.rs::account_dates`: the date format of the command and of the seed is recorded
+- [x] `seed.rs::account_dates`: the date format of the command and of the seed is recorded
   without a user, a repeat isn't.
 
-### Task 4: Notification defaults
+### Task 4: Notification defaults (done)
 
 **Files:** modify `crates/signxline-api/src/{account_settings,notices,envelopes,bulk}.rs`,
 `tests/notification_policy.rs`.
 
 **Interfaces:**
 
-- `Current::flag(&self, path: &str) -> bool`, `Current::number(&self, path: &str) -> u32`:
-  private to the module; the functions with a name, such as the next one, are what others call.
-- `Defaults { reminder: Option<(u16, u16)>, lifetime: u16, warning: u16 }`,
-  `Current::notification(&self) -> Defaults`
+- `rules(tx, state, account) -> Result<Rules, ApiError>` reads the settings in the transaction that
+  uses them. `Rules` has a typed field for each setting and one function for each check, so that
+  every caller, the console too, asks the same one. A sender's write finds them in `Fresh::rules()`.
+- `NotificationDefaults { reminder: Option<(u16, u16)>, lifetime: u16, warning: u16 }`
 - `resolve_notification(input: NotificationInput) -> Result<EffectiveNotification, ApiError>`: keeps
-  "not sent" apart from "off". `EffectiveNotification::with(self, &Defaults) -> Result<Self, ApiError>`
+  "not sent" apart from "off". `EffectiveNotification::with(self, &NotificationDefaults) -> Self`
   runs in the transaction. The `default` arguments go away.
 - `check`: bounds of D-0252 on the merged result. A change of one of the three expiry values
   stores all three, so that a later `api.default_expiry_days` can't contradict them.
@@ -184,8 +184,9 @@ regenerate `api/esignature.yaml` and `crates/signxline-api/src/contract_names.rs
 **Tests** (`notification_policy.rs`): `account_defaults_apply` (expiry, warning, reminders; no
 `notification` and `useAccountDefaults`), `the_envelopes_own_values_win`,
 `own_reminders_with_the_accounts_expiry`, `drafts_follow_the_account`,
-`sent_envelopes_keep_theirs`, `an_unset_account_follows_the_operator`,
-`merged_defaults_are_checked`.
+`sent_envelopes_keep_theirs`, `an_unset_account_follows_the_operator`.
+In `account_settings.rs`: `enforced_settings_change`, `merged_defaults_are_checked`,
+`two_admins_at_once`.
 
 ### Task 5: Date format, stamping default, access code format
 

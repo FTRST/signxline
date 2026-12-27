@@ -130,6 +130,7 @@ use signxline_store::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::account_settings::{Rules, rules};
 use crate::connect;
 use crate::entry;
 use crate::envelopes::{now_millis, store_error};
@@ -380,6 +381,8 @@ pub struct Fresh {
     /// The envelope's preparation state (`envelopeIdStamping`, Plan 1.4b spec
     /// §4).
     pub(crate) prep: EnvelopePrepRow,
+    /// Set in a sender's write only ([`Fresh::rules`]).
+    pub(crate) rules: Option<Rules>,
     /// The signer's session as this transaction found it. None for a user.
     pub session: Option<SigningSessionRow>,
     /// The signer's own tabs, by `seq`: a radio group and each of its radios
@@ -523,6 +526,12 @@ impl Fresh {
         self.workflow
             .as_ref()
             .is_some_and(|p| p.failure_code.is_some())
+    }
+
+    /// The account's settings, read in the transaction of the write.
+    pub(crate) fn rules(&self) -> Result<&Rules, ApiError> {
+        let missing = || ApiError::internal("write", &"the account's settings were not read");
+        self.rules.as_ref().ok_or_else(missing)
     }
 
     pub fn policy(&self) -> Result<Option<signxline_store::WorkflowRow>, ApiError> {
@@ -794,6 +803,7 @@ impl Fresh {
                 documents,
                 custom_fields,
                 prep,
+                rules: None,
                 session: None,
                 tabs,
                 signing_values,
@@ -1884,7 +1894,7 @@ where
     } else {
         None
     };
-    let fresh = match &target.writer.signer {
+    let mut fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
@@ -1927,6 +1937,10 @@ where
     }
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
+    }
+    // A signer and a job do nothing that the settings are about.
+    if target.is_caller() || target.writer.bulk {
+        fresh.rules = Some(rules(&mut *tx, target.state, account).await?);
     }
     let held = if read_held {
         Held::read(&mut *tx, target, &fresh).await?
@@ -2069,7 +2083,8 @@ where
         } else {
             released.or(envelope.sent_at.map(millis))
         };
-        crate::notices::start_clocks(target, &mut policy, change.notice, base)?;
+        let defaults = &fresh.rules()?.notification;
+        crate::notices::start_clocks(target, &mut policy, change.notice, defaults, base)?;
     }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
@@ -2527,7 +2542,8 @@ async fn apply_locked(
     let mut policy = Some(policy);
     if dispatched {
         let now = Some(millis(target.now));
-        crate::notices::start_clocks(target, &mut policy, None, now)?;
+        let defaults = rules(&mut *tx, target.state, account).await?.notification;
+        crate::notices::start_clocks(target, &mut policy, None, &defaults, now)?;
     }
     let mut policy = policy.ok_or(ApiError::Internal)?;
     if envelope.sent_at.is_none() {

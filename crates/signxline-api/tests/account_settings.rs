@@ -29,6 +29,9 @@ on_both_databases! {
     wrong_types_and_ranges,
     only_admins_write,
     changes_are_recorded,
+    merged_defaults_are_checked,
+    enforced_settings_change,
+    two_admins_at_once,
     damaged_settings_are_an_error,
     account_with_settings,
 }
@@ -355,7 +358,7 @@ async fn every_property_has_a_class() {
             Some(number) if number.parse::<u32>().is_ok() => json!("7"),
             Some(_) => json!("other"),
         };
-        if path == "signDateFormat" {
+        if at(&enforced(), path).is_some() {
             continue;
         }
         let got = put(&e, &token, &nested(path, other)).await;
@@ -369,7 +372,7 @@ async fn every_property_has_a_class() {
         }
     }
     assert!(
-        fixed > 50 && refused > 200,
+        fixed > 40 && refused > 200,
         "{fixed} fixed, {refused} refused"
     );
     for path in SILENT {
@@ -377,6 +380,88 @@ async fn every_property_has_a_class() {
     }
     assert_eq!(read(&e, &token).await, shown);
     assert_eq!(changes(&e).await, []);
+}
+
+/// Another value for every setting that an admin can change.
+fn enforced() -> Value {
+    json!({
+        "signDateFormat": "yyyy-MM-dd",
+        "accountNotification": {
+            "expirations": {"expireEnabled": "true", "expireAfter": "30", "expireWarn": "5"},
+            "reminders": {
+                "reminderEnabled": "true",
+                "reminderDelay": "2",
+                "reminderFrequency": "3",
+            },
+        },
+    })
+}
+
+/// `into` with the values of `from`, at any depth.
+fn merge(into: &mut Value, from: &Value) {
+    match from.as_object() {
+        Some(from) => from.iter().for_each(|(name, v)| merge(&mut into[name], v)),
+        None => *into = from.clone(),
+    }
+}
+
+async fn enforced_settings_change() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    put_ok(&e, &token, &enforced()).await;
+    let mut expected = defaults();
+    merge(&mut expected, &enforced());
+    let settings = read(&e, &token).await;
+    assert_eq!(values(&settings), expected);
+    // The whole answer again is no change.
+    put_ok(&e, &token, &settings).await;
+    assert_eq!(changes(&e).await.len(), 1);
+}
+
+/// What holds after the merge must fit together, whichever part was sent.
+async fn merged_defaults_are_checked() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let expiry = |name: &str, value: Value| {
+        nested(&format!("accountNotification.expirations.{name}"), value)
+    };
+    put_ok(&e, &token, &expiry("expireWarn", json!(119))).await;
+    let before = read(&e, &token).await;
+    for (name, value, at) in [
+        ("expireWarn", json!(120), "expireWarn"),
+        ("expireAfter", json!(119), "expireWarn"),
+        ("expireAfter", json!(0), "expireAfter"),
+        ("expireAfter", json!(3651), "expireAfter"),
+    ] {
+        let got = put(&e, &token, &expiry(name, value)).await;
+        assert_code(&got, "INVALID_REQUEST_PARAMETER");
+        let message = got.1["message"].as_str().unwrap();
+        assert!(message.ends_with(&format!("expirations.{at}")), "{message}");
+    }
+    assert_eq!(read(&e, &token).await, before);
+    // Without an expiry its numbers mean nothing.
+    put_ok(&e, &token, &expiry("expireEnabled", json!(false))).await;
+    put_ok(&e, &token, &expiry("expireAfter", json!(0))).await;
+    let got = put(&e, &token, &expiry("expireEnabled", json!(true))).await;
+    assert_code(&got, "INVALID_REQUEST_PARAMETER");
+}
+
+/// Two admins who change different settings lose nothing of each other.
+async fn two_admins_at_once() {
+    const ROUNDS: u32 = 15;
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let change = async |name: &str| {
+        for n in 1..=ROUNDS {
+            let path = format!("accountNotification.reminders.{name}");
+            put_ok(&e, &token, &nested(&path, json!(n))).await;
+        }
+    };
+    tokio::join!(change("reminderDelay"), change("reminderFrequency"));
+    let reminders = &read(&e, &token).await["accountNotification"]["reminders"];
+    assert_eq!(reminders["reminderDelay"], ROUNDS.to_string());
+    assert_eq!(reminders["reminderFrequency"], ROUNDS.to_string());
+    assert_eq!(changes(&e).await.len(), 2 * ROUNDS as usize);
 }
 
 /// Not shown, but no error while they ask for nothing.
