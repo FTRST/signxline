@@ -27,8 +27,8 @@ use uuid::Uuid;
 
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
-    envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
-    source_from_db, u32_from_db, u64_from_db, u64_to_db,
+    envelope_kind, envelope_status, folder, purge_cutoff, purge_miss, recipient_kind,
+    recipient_status, source_from_db, u32_from_db, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -45,11 +45,11 @@ use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
     CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
-    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo, IntegrationKey, Job,
-    JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow, PageRow,
-    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
-    SigningKey, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow,
-    Tx, User, UserStatus, Viewer,
+    EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
+    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
+    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
+    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
+    TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -144,6 +144,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "bulk",
         sql: include_str!("../../migrations/sqlite/0018_bulk.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "templates",
+        sql: include_str!("../../migrations/sqlite/0019_templates.sql"),
     },
 ];
 
@@ -796,7 +801,7 @@ fn login_session_row(r: &SqliteRow) -> Result<LoginSession, StoreError> {
 const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
      deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
      last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
-     purge_state, transform_pdf_fields";
+     purge_state, transform_pdf_fields, kind";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
      d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
@@ -835,7 +840,8 @@ const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type
 
 /// The envelope `e` is the account's and visible to the viewer: its sender,
 /// or an admin. [`bind_visible`] binds its four parameters, in this order.
-const VISIBLE: &str = "e.account_id = ? AND e.id = ? AND (? OR e.sender_user_id = ?)";
+const VISIBLE: &str =
+    "e.account_id = ? AND e.id = ? AND (? OR e.sender_user_id = ?) AND e.kind = ?";
 
 type SqliteQuery<'q> = sqlx::query::Query<'q, Sqlite, <Sqlite as sqlx::Database>::Arguments>;
 
@@ -845,11 +851,13 @@ fn bind_visible<'q>(
     account: AccountId,
     envelope: EnvelopeId,
     viewer: &Viewer,
+    kind: EnvelopeKind,
 ) -> SqliteQuery<'q> {
     q.bind(account.to_string())
         .bind(envelope.to_string())
         .bind(viewer.admin)
         .bind(viewer.user.to_string())
+        .bind(kind.as_str())
 }
 
 fn opt_millis(t: Option<OffsetDateTime>) -> Option<i64> {
@@ -868,6 +876,7 @@ fn envelope_row(r: &SqliteRow) -> Result<EnvelopeRow, StoreError> {
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
         status: envelope_status(&r.try_get::<String, _>("status")?)?,
+        kind: envelope_kind(&r.try_get::<String, _>("kind")?)?,
         version: u64_from_db(r.try_get("version")?)?,
         folder: folder(&r.try_get::<String, _>("folder")?)?,
         deleted_at: opt_time(r, "deleted_at")?,
@@ -998,6 +1007,7 @@ async fn document_blob(
     viewer: &Viewer,
     envelope: EnvelopeId,
     document_id: u32,
+    kind: EnvelopeKind,
 ) -> Result<Option<BlobMeta>, StoreError> {
     bind_visible(
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1010,6 +1020,7 @@ async fn document_blob(
         account,
         envelope,
         viewer,
+        kind,
     )
     .bind(i64::from(document_id))
     .fetch_optional(&mut *conn)
@@ -1077,7 +1088,8 @@ fn push_list_where(
         .push_bind(viewer.admin)
         .push(" OR sender_user_id = ")
         .push_bind(viewer.user.to_string())
-        .push(")");
+        .push(") AND kind = ")
+        .push_bind(f.kind.as_str());
     if let Some(from) = f.from {
         q.push(" AND last_status_at >= ").push_bind(millis(from));
     }
@@ -1298,6 +1310,7 @@ async fn document_visible(
     viewer: &Viewer,
     envelope: EnvelopeId,
     document_id: u32,
+    kind: EnvelopeKind,
 ) -> Result<bool, StoreError> {
     Ok(bind_visible(
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1307,6 +1320,7 @@ async fn document_visible(
         account,
         envelope,
         viewer,
+        kind,
     )
     .bind(i64::from(document_id))
     .fetch_optional(&mut *conn)
@@ -2181,7 +2195,7 @@ impl Tx for SqliteTx {
         check_account(e.account_id, account)?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO envelope ({ENVELOPE_COLUMNS})
-             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(e.id.to_string())
         .bind(account.to_string())
@@ -2202,6 +2216,7 @@ impl Tx for SqliteTx {
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
+        .bind(e.kind.as_str())
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -2212,15 +2227,17 @@ impl Tx for SqliteTx {
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {ENVELOPE_COLUMNS}, policy_version FROM envelope
-             WHERE account_id = ? AND id = ? AND (? OR sender_user_id = ?)"
+             WHERE account_id = ? AND id = ? AND (? OR sender_user_id = ?) AND kind = ?"
         )))
         .bind(account.to_string())
         .bind(envelope.to_string())
         .bind(viewer.admin)
         .bind(viewer.user.to_string())
+        .bind(kind.as_str())
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
@@ -2237,6 +2254,9 @@ impl Tx for SqliteTx {
         policy: Option<&crate::WorkflowRow>,
     ) -> Result<bool, StoreError> {
         check_account(e.account_id, account)?;
+        if e.kind == EnvelopeKind::Template && e.status != EnvelopeStatus::Created {
+            return Ok(false);
+        }
         let done = sqlx::query(
             "UPDATE envelope SET
                 status = ?, folder = ?, deleted_at = ?, sent_at = ?, delivered_at = ?,
@@ -2245,7 +2265,7 @@ impl Tx for SqliteTx {
                 voided_reason = ?, purge_state = ?, transform_pdf_fields = ?,
                 version = version + 1
              WHERE account_id = ? AND id = ? AND version = ?
-               AND (? OR sender_user_id = ?)",
+               AND (? OR sender_user_id = ?) AND kind = ?",
         )
         .bind(e.status.as_str())
         .bind(e.folder.as_str())
@@ -2267,6 +2287,7 @@ impl Tx for SqliteTx {
         .bind(u64_to_db(expected)?)
         .bind(viewer.admin)
         .bind(viewer.user.to_string())
+        .bind(e.kind.as_str())
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {
@@ -2281,6 +2302,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2292,6 +2314,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2306,6 +2329,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         r: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2345,7 +2369,7 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
 .bind(&r.role_name);
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -2357,6 +2381,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         r: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
         let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
@@ -2410,7 +2435,7 @@ impl Tx for SqliteTx {
         .bind(&r.role_name)
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         if done.rows_affected() != 1 {
@@ -2428,6 +2453,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
             Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
@@ -2441,7 +2467,7 @@ impl Tx for SqliteTx {
         )))
         .bind(envelope.to_string())
         .bind(i64::from(recipient_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         if done.rows_affected() != 1 {
@@ -2456,6 +2482,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2467,6 +2494,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2481,6 +2509,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let source = d.source.as_ref().map(|s| s.blob_id.to_string());
@@ -2502,7 +2531,7 @@ impl Tx for SqliteTx {
         .bind(&source)
         .bind(d.source.as_ref().map(|s| &s.file_extension))
         .bind(d.blob_id.to_string());
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(&source)
             .bind(&source)
             .execute(&mut *self.tx)
@@ -2516,12 +2545,13 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         // `BEGIN IMMEDIATE` holds the write lock, so nothing changes the
         // document between this read and the update below.
         let Some(old) =
-            document_blob(&mut self.tx, account, viewer, envelope, d.document_id).await?
+            document_blob(&mut self.tx, account, viewer, envelope, d.document_id, kind).await?
         else {
             return Ok(None);
         };
@@ -2546,7 +2576,7 @@ impl Tx for SqliteTx {
         .bind(d.sha256.to_vec())
         .bind(envelope.to_string())
         .bind(i64::from(d.document_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(d.blob_id.to_string())
             .bind(account.to_string())
             .execute(&mut *self.tx)
@@ -2564,6 +2594,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2581,7 +2612,7 @@ impl Tx for SqliteTx {
         .bind(d.sha256.to_vec())
         .bind(envelope.to_string())
         .bind(i64::from(d.document_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(d.blob_id.to_string())
             .bind(account.to_string())
             .execute(&mut *self.tx)
@@ -2595,8 +2626,10 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError> {
-        let Some(old) = document_blob(&mut self.tx, account, viewer, envelope, document_id).await?
+        let Some(old) =
+            document_blob(&mut self.tx, account, viewer, envelope, document_id, kind).await?
         else {
             return Ok(None);
         };
@@ -2608,7 +2641,7 @@ impl Tx for SqliteTx {
         )))
         .bind(envelope.to_string())
         .bind(i64::from(document_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         if done.rows_affected() != 1 {
@@ -2623,6 +2656,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<CustomFieldRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2634,6 +2668,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2648,6 +2683,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         f: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(f.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2663,7 +2699,7 @@ impl Tx for SqliteTx {
         .bind(f.show)
         .bind(f.required)
         .bind(to_json(&f.list_items));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -2675,6 +2711,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         f: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(f.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2692,7 +2729,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&f.list_items))
         .bind(envelope.to_string())
         .bind(i64::from(f.field_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -2704,6 +2741,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         field_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM custom_field
@@ -2713,7 +2751,7 @@ impl Tx for SqliteTx {
         )))
         .bind(envelope.to_string())
         .bind(i64::from(field_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -2724,6 +2762,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         event: &AuditEventRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
@@ -2746,7 +2785,7 @@ impl Tx for SqliteTx {
         .bind(r.prev_hash.to_vec())
         .bind(event.hash.to_vec())
         .bind(actor.kind);
-        let done = bind_visible(q, account, r.envelope_id, viewer)
+        let done = bind_visible(q, account, r.envelope_id, viewer, kind)
             .execute(&mut *self.tx)
             .await
             .map_err(audit_insert_error)?;
@@ -2758,6 +2797,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<AuditEventRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2770,6 +2810,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2783,6 +2824,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2795,6 +2837,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2877,6 +2920,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopePrepRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2887,6 +2931,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2901,6 +2946,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let (code, document) = match &prep.preparation_error {
             Some((code, document)) => (Some(code.as_str()), Some(i64::from(*document))),
@@ -2919,7 +2965,7 @@ impl Tx for SqliteTx {
         .bind(prep.preparation_blocked)
         .bind(prep.completion_budget)
         .bind(envelope.to_string());
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -2930,6 +2976,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentPrepRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2941,6 +2988,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2955,6 +3003,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &DocumentPrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let working = prep.working_blob_id.map(|b| b.to_string());
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2977,7 +3026,7 @@ impl Tx for SqliteTx {
         .bind(envelope.to_string())
         .bind(i64::from(prep.document_id));
         // A working copy is never the document's own original.
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(working.clone())
             .bind(working.clone())
             .bind(working)
@@ -2993,6 +3042,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Vec<PageRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3004,6 +3054,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(i64::from(document_id))
         .fetch_all(&mut *self.tx)
@@ -3020,12 +3071,15 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         document_id: u32,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_pages(document_id, pages)?;
-        if !document_visible(&mut self.tx, account, viewer, envelope, document_id).await? {
+        if !document_visible(&mut self.tx, account, viewer, envelope, document_id, kind).await? {
             return Ok(false);
         }
-        let stored = self.pages(account, viewer, envelope, document_id).await?;
+        let stored = self
+            .pages(account, viewer, envelope, document_id, kind)
+            .await?;
         if same_pages(&stored, pages) {
             return Ok(false);
         }
@@ -3046,6 +3100,7 @@ impl Tx for SqliteTx {
         document_id: u32,
         opened_blob: BlobId,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError> {
         check_pages(document_id, pages)?;
         // `BEGIN IMMEDIATE` holds the write lock, so nothing changes the
@@ -3062,6 +3117,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(i64::from(document_id))
         .bind(opened_blob.to_string())
@@ -3083,6 +3139,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(i64::from(document_id))
         .fetch_optional(&mut *self.tx)
@@ -3102,6 +3159,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError> {
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM document_page
@@ -3111,7 +3169,7 @@ impl Tx for SqliteTx {
         )))
         .bind(envelope.to_string())
         .bind(i64::from(document_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected())
@@ -3185,6 +3243,7 @@ impl Tx for SqliteTx {
         recipient_id: u32,
         group_name: &str,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError> {
         // `json_extract` gives the stored text; `=` compares it with the
         // bound text under the BINARY collation, byte for byte.
@@ -3198,6 +3257,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(i64::from(recipient_id))
         .bind(TabType::RadioGroup.type_name())
@@ -3216,6 +3276,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         t: &TabRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(t.envelope_id, envelope)?;
         check_tab_row(t)?;
@@ -3257,7 +3318,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&props_to_json(&t.props)?));
         // A radio's group is a radio group of the same recipient, on the
         // same document.
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(parent.clone())
             .bind(parent)
             .bind(TabType::RadioGroup.type_name())
@@ -3275,6 +3336,7 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         t: &TabRow,
         detach: Detach,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(t.envelope_id, envelope)?;
         check_tab_row(t)?;
@@ -3290,6 +3352,7 @@ impl Tx for SqliteTx {
                 account,
                 envelope,
                 viewer,
+                kind,
             )
             .bind(t.tab_id.to_string())
             .fetch_optional(&mut *self.tx)
@@ -3333,7 +3396,7 @@ impl Tx for SqliteTx {
         .bind(t.tab_type.as_str())
         .bind(t.parent_tab_id.map(|p| p.to_string()))
         .bind(i64::from(t.recipient_id));
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?
             .rows_affected()
@@ -3374,6 +3437,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let Some(found) = bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3384,6 +3448,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(tab_id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -3401,7 +3466,7 @@ impl Tx for SqliteTx {
         )))
         .bind(envelope.to_string())
         .bind(tab_id.to_string());
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         if done.rows_affected() != 1 {
@@ -3422,6 +3487,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         placed: Placed,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError> {
         // A radio group is never anchor-placed (`check_tab_row`); the type
         // test is a second guard, so that `Anchors` never takes a group.
@@ -3446,7 +3512,7 @@ impl Tx for SqliteTx {
         if let Some(d) = document {
             q = q.bind(d);
         }
-        let deleted = bind_visible(q, account, envelope, viewer)
+        let deleted = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
@@ -3458,7 +3524,7 @@ impl Tx for SqliteTx {
                                WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
             )))
             .bind(envelope.to_string());
-            bind_visible(q, account, envelope, viewer)
+            bind_visible(q, account, envelope, viewer, kind)
                 .execute(&mut *self.tx)
                 .await?;
         }
@@ -3470,6 +3536,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AnchorSourceRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3481,6 +3548,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -3495,6 +3563,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         s: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(s.envelope_id, envelope)?;
         let group = s.group_tab_id.map(|g| g.to_string());
@@ -3516,7 +3585,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&fields_to_json(&s.fields)?))
         .bind(s.state.as_str());
         // A source's group is a radio group.
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(group.clone())
             .bind(group)
             .bind(TabType::RadioGroup.type_name())
@@ -3532,6 +3601,7 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         source_id: TabId,
         s: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(s.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3543,7 +3613,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&fields_to_json(&s.fields)?))
         .bind(envelope.to_string())
         .bind(source_id.to_string());
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -3555,6 +3625,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let Some(found) = bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3564,6 +3635,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(source_id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -3596,6 +3668,7 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         source_id: TabId,
         state: SourceState,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE tab_anchor SET state = ?
@@ -3606,7 +3679,7 @@ impl Tx for SqliteTx {
         .bind(state.as_str())
         .bind(envelope.to_string())
         .bind(source_id.to_string());
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
         let done = done.rows_affected() == 1;
@@ -3632,10 +3705,11 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         document_id: u32,
         derived: Derived,
+        kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError> {
         // `BEGIN IMMEDIATE` holds the write lock: no image is inserted
         // between this check and the deletes below.
-        if !document_visible(&mut self.tx, account, viewer, envelope, document_id).await? {
+        if !document_visible(&mut self.tx, account, viewer, envelope, document_id, kind).await? {
             return Ok(Vec::new());
         }
         let mut taken = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3698,6 +3772,7 @@ impl Tx for SqliteTx {
         rendered_blob: BlobId,
         page: u32,
         width: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError> {
         bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3708,6 +3783,7 @@ impl Tx for SqliteTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(rendered_blob.to_string())
         .bind(i64::from(page))
@@ -3725,6 +3801,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         image: &PageImageRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(image.envelope_id, envelope)?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3748,7 +3825,7 @@ impl Tx for SqliteTx {
         .bind(i64::from(image.height))
         .bind(image.blob_id.to_string());
         // The image's blob is never the document's original or working copy.
-        let done = bind_visible(q, account, envelope, viewer)
+        let done = bind_visible(q, account, envelope, viewer, kind)
             .bind(i64::from(image.document_id))
             .bind(image.rendered_blob_id.to_string())
             .bind(image.blob_id.to_string())

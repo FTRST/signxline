@@ -112,7 +112,14 @@ async fn field_past_the_edge() {
     let body = json!({"status":"sent","documents":[inline_doc(1,&pdf::two_pages())],"recipients":{"signers":[one]}});
     let id = e.create_envelope(&token, &body).await;
     let mut tx = e.store.begin().await.unwrap();
-    let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), id).await;
+    let prep = tx
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(prep.unwrap().unwrap().completion_budget.unwrap() > 0);
 }
 async fn page_limit() {

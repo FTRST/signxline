@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use signxline_core::audit::{Actor, AuditRecord};
+pub use signxline_core::envelope::EnvelopeKind;
 use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientKind, RecipientStatus};
 use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret, UserId};
 use time::OffsetDateTime;
@@ -31,6 +32,7 @@ pub struct EnvelopeRow {
     pub account_id: AccountId,
     pub sender_user_id: UserId,
     pub status: EnvelopeStatus,
+    pub kind: EnvelopeKind,
     pub version: u64,
     pub folder: Folder,
     /// When it was moved to the recycle bin.
@@ -208,8 +210,10 @@ pub struct DisclosureRow {
 /// `folders` names `recyclebin` (D-0004). The list starts at `start` (from
 /// 0) and holds at most `count` rows; a `count` of 0 lists none, but the
 /// total is still counted.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeFilter {
+    /// Envelopes or templates; a list never mixes them.
+    pub kind: EnvelopeKind,
     pub from: Option<OffsetDateTime>,
     pub to: Option<OffsetDateTime>,
     pub statuses: Option<Vec<EnvelopeStatus>>,
@@ -277,6 +281,10 @@ pub(crate) fn purge_miss(found: Option<PurgeState>, payload: OffsetDateTime) -> 
 
 pub(crate) fn envelope_status(s: &str) -> Result<EnvelopeStatus, StoreError> {
     EnvelopeStatus::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope status {s:?}")))
+}
+
+pub(crate) fn envelope_kind(s: &str) -> Result<EnvelopeKind, StoreError> {
+    EnvelopeKind::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope kind {s:?}")))
 }
 
 pub(crate) fn recipient_status(s: &str) -> Result<RecipientStatus, StoreError> {

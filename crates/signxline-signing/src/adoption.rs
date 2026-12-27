@@ -286,7 +286,12 @@ pub(crate) async fn read(
     // Visibility and the signed fields came from this version. Somebody else's
     // change isn't the end of this session: the page can ask again.
     if tx
-        .get_envelope(account.id, grant.at.envelope, &s.writer.viewer())
+        .get_envelope(
+            account.id,
+            grant.at.envelope,
+            &s.writer.viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(fault)?
         .is_none_or(|row| row.version != s.fresh.envelope.version)

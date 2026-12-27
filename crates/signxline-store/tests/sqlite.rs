@@ -34,9 +34,14 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
     let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.append_audit_event(account, &viewer, &event)
-            .await
-            .unwrap()
+        tx.append_audit_event(
+            account,
+            &viewer,
+            &event,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     (account, viewer, event)
@@ -66,6 +71,7 @@ async fn stored_envelope(
         created_at: at,
     };
     let envelope = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -141,9 +147,14 @@ async fn refused_with(sql: &'static str, expected: &str) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.audit_events(account, &viewer, event.record.envelope_id)
-            .await
-            .unwrap(),
+        tx.audit_events(
+            account,
+            &viewer,
+            event.record.envelope_id,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         [event]
     );
     tx.commit().await.unwrap();
@@ -237,7 +248,14 @@ async fn an_older_audit_event_still_verifies() {
 
     store.migrate().await.unwrap();
     let mut tx = store.begin().await.unwrap();
-    let read = tx.audit_events(account, &viewer, r.envelope_id).await;
+    let read = tx
+        .audit_events(
+            account,
+            &viewer,
+            r.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     let read = read.unwrap();
     assert_eq!(read, [event]);
     assert_eq!(
@@ -319,6 +337,7 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
         created_at: at,
     };
     let draft = |transform: bool| EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -341,6 +360,7 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
         transform_pdf_fields: transform,
     };
     let sent = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Sent,
         folder: Folder::SentItems,
         sent_at: Some(at),
@@ -393,9 +413,15 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
         let b = blob();
         tx.insert_blob_meta(&b).await.unwrap();
         assert!(
-            tx.insert_document(a, &v, e, &document(e, document_id, order, &b))
-                .await
-                .unwrap()
+            tx.insert_document(
+                a,
+                &v,
+                e,
+                &document(e, document_id, order, &b),
+                signxline_store::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
     }
     tx.commit().await.unwrap();
@@ -418,7 +444,9 @@ async fn migration_blocks_transform_drafts() {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.envelope_prep(a, &v, blocked).await.unwrap(),
+        tx.envelope_prep(a, &v, blocked, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(EnvelopePrepRow {
             envelope_id_stamping: false,
             preparation_error: Some(("INVALID_REQUEST_PARAMETER".to_owned(), 2)),
@@ -428,13 +456,19 @@ async fn migration_blocks_transform_drafts() {
     );
     for e in [empty, plain, sent] {
         assert_eq!(
-            tx.envelope_prep(a, &v, e).await.unwrap(),
+            tx.envelope_prep(a, &v, e, signxline_store::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             Some(EnvelopePrepRow::default()),
             "{e}"
         );
     }
     for e in [blocked, empty, plain, sent] {
-        for d in tx.document_preps(a, &v, e).await.unwrap() {
+        for d in tx
+            .document_preps(a, &v, e, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+        {
             assert!(!d.transform_pdf_fields, "{e}: {d:?}");
         }
     }

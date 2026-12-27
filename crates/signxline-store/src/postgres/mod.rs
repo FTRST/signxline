@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
-    envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
-    source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
+    envelope_kind, envelope_status, folder, purge_cutoff, purge_miss, recipient_kind,
+    recipient_status, source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -44,11 +44,11 @@ use crate::time_text::{id, json, to_json};
 use crate::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
     CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
-    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo, IntegrationKey, Job,
-    JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow, PageRow,
-    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
-    SigningKey, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow,
-    Tx, User, UserStatus, Viewer,
+    EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
+    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
+    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
+    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
+    TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -143,6 +143,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "bulk",
         sql: include_str!("../../migrations/postgres/0018_bulk.sql"),
+    },
+    Migration {
+        version: 19,
+        name: "templates",
+        sql: include_str!("../../migrations/postgres/0019_templates.sql"),
     },
 ];
 
@@ -752,7 +757,7 @@ fn login_session_row(r: &PgRow) -> Result<LoginSession, StoreError> {
 const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
      deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
      last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
-     purge_state, transform_pdf_fields";
+     purge_state, transform_pdf_fields, kind";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
      d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
@@ -790,7 +795,8 @@ const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type
 /// The envelope `e` is the account's and visible to the viewer: its sender,
 /// or an admin. Its parameters are always `$1` to `$4`, bound first by
 /// [`visible_query`]; a statement's own parameters start at `$5`.
-const VISIBLE: &str = "e.account_id = $1 AND e.id = $2 AND ($3 OR e.sender_user_id = $4)";
+const VISIBLE: &str =
+    "e.account_id = $1 AND e.id = $2 AND ($3 OR e.sender_user_id = $4) AND e.kind = $5";
 
 type PgQuery<'q> = sqlx::query::Query<'q, Postgres, <Postgres as sqlx::Database>::Arguments>;
 
@@ -800,12 +806,14 @@ fn visible_query(
     account: AccountId,
     envelope: EnvelopeId,
     viewer: &Viewer,
+    kind: EnvelopeKind,
 ) -> PgQuery<'static> {
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(account.to_string())
         .bind(envelope.to_string())
         .bind(viewer.admin)
         .bind(viewer.user.to_string())
+        .bind(kind.as_str())
 }
 
 fn order_from_db(n: Option<i32>) -> Result<Option<u32>, StoreError> {
@@ -818,6 +826,7 @@ fn envelope_row(r: &PgRow) -> Result<EnvelopeRow, StoreError> {
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
         status: envelope_status(&r.try_get::<String, _>("status")?)?,
+        kind: envelope_kind(&r.try_get::<String, _>("kind")?)?,
         version: u64_from_db(r.try_get("version")?)?,
         folder: folder(&r.try_get::<String, _>("folder")?)?,
         deleted_at: r.try_get("deleted_at")?,
@@ -946,6 +955,7 @@ async fn document_blob(
     viewer: &Viewer,
     envelope: EnvelopeId,
     document_id: u32,
+    kind: EnvelopeKind,
 ) -> Result<Option<BlobMeta>, StoreError> {
     visible_query(
         format!(
@@ -959,6 +969,7 @@ async fn document_blob(
         account,
         envelope,
         viewer,
+        kind,
     )
     .bind(u32_to_i32(document_id)?)
     .fetch_optional(&mut *conn)
@@ -1014,7 +1025,8 @@ fn push_list_where(
         .push_bind(viewer.admin)
         .push(" OR sender_user_id = ")
         .push_bind(viewer.user.to_string())
-        .push(")");
+        .push(") AND kind = ")
+        .push_bind(f.kind.as_str());
     if let Some(from) = f.from {
         q.push(" AND last_status_at >= ").push_bind(from);
     }
@@ -1247,6 +1259,7 @@ async fn document_visible(
     envelope: EnvelopeId,
     document_id: u32,
     lock: bool,
+    kind: EnvelopeKind,
 ) -> Result<bool, StoreError> {
     let lock = if lock { "FOR UPDATE OF d" } else { "" };
     Ok(visible_query(
@@ -1258,6 +1271,7 @@ async fn document_visible(
         account,
         envelope,
         viewer,
+        kind,
     )
     .bind(u32_to_i32(document_id)?)
     .fetch_optional(&mut *conn)
@@ -2137,7 +2151,7 @@ impl Tx for PgTx {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO envelope ({ENVELOPE_COLUMNS})
              VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                     $17, $18, $19)"
+                     $17, $18, $19, $20)"
         )))
         .bind(e.id.to_string())
         .bind(account.to_string())
@@ -2158,6 +2172,7 @@ impl Tx for PgTx {
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
+        .bind(e.kind.as_str())
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -2168,6 +2183,7 @@ impl Tx for PgTx {
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         visible_query(
             format!(
@@ -2177,6 +2193,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2194,20 +2211,24 @@ impl Tx for PgTx {
         policy: Option<&crate::WorkflowRow>,
     ) -> Result<bool, StoreError> {
         check_account(row.account_id, account)?;
+        if row.kind == EnvelopeKind::Template && row.status != EnvelopeStatus::Created {
+            return Ok(false);
+        }
         let done = visible_query(
             format!(
                 "UPDATE envelope e SET
-                    status = $5, folder = $6, deleted_at = $7, sent_at = $8,
-                    delivered_at = $9, completed_at = $10, declined_at = $11,
-                    voided_at = $12, last_status_at = $13, email_subject = $14,
-                    email_blurb = $15, current_routing_order = $16, voided_reason = $17,
-                    purge_state = $18, transform_pdf_fields = $19,
+                    status = $6, folder = $7, deleted_at = $8, sent_at = $9,
+                    delivered_at = $10, completed_at = $11, declined_at = $12,
+                    voided_at = $13, last_status_at = $14, email_subject = $15,
+                    email_blurb = $16, current_routing_order = $17, voided_reason = $18,
+                    purge_state = $19, transform_pdf_fields = $20,
                     version = e.version + 1
-                 WHERE {VISIBLE} AND e.version = $20"
+                 WHERE {VISIBLE} AND e.version = $21"
             ),
             account,
             row.id,
             viewer,
+            row.kind,
         )
         .bind(row.status.as_str())
         .bind(row.folder.as_str())
@@ -2239,6 +2260,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError> {
         visible_query(
             format!(
@@ -2250,6 +2272,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2264,6 +2287,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         r: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
         let done = visible_query(
@@ -2282,6 +2306,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(r.recipient_id)?)
         .bind(r.recipient_id_guid.to_string())
@@ -2320,6 +2345,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         r: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
         let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
@@ -2347,6 +2373,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(r.kind.as_str())
         .bind(u32_to_i32(r.routing_order)?)
@@ -2390,6 +2417,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
             Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
@@ -2405,6 +2433,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(recipient_id)?)
         .execute(&mut *self.tx)
@@ -2421,6 +2450,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentRow>, StoreError> {
         visible_query(
             format!(
@@ -2432,6 +2462,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2446,6 +2477,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let done = visible_query(
@@ -2462,6 +2494,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(d.document_id)?)
         .bind(u32_to_i32(d.order)?)
@@ -2483,10 +2516,11 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let Some(old) =
-            document_blob(&mut self.tx, account, viewer, envelope, d.document_id).await?
+            document_blob(&mut self.tx, account, viewer, envelope, d.document_id, kind).await?
         else {
             return Ok(None);
         };
@@ -2508,6 +2542,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(d.order)?)
         .bind(&d.name)
@@ -2531,6 +2566,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let done = visible_query(
@@ -2546,6 +2582,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(&d.file_extension)
         .bind(d.blob_id.to_string())
@@ -2563,8 +2600,10 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError> {
-        let Some(old) = document_blob(&mut self.tx, account, viewer, envelope, document_id).await?
+        let Some(old) =
+            document_blob(&mut self.tx, account, viewer, envelope, document_id, kind).await?
         else {
             return Ok(None);
         };
@@ -2578,6 +2617,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .execute(&mut *self.tx)
@@ -2594,6 +2634,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<CustomFieldRow>, StoreError> {
         visible_query(
             format!(
@@ -2605,6 +2646,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2619,6 +2661,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         f: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(f.envelope_id, envelope)?;
         let done = visible_query(
@@ -2631,6 +2674,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(f.field_id)?)
         .bind(&f.kind)
@@ -2650,6 +2694,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         f: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(f.envelope_id, envelope)?;
         let done = visible_query(
@@ -2664,6 +2709,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(&f.kind)
         .bind(&f.name)
@@ -2683,6 +2729,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         field_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
@@ -2694,6 +2741,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(field_id)?)
         .execute(&mut *self.tx)
@@ -2706,6 +2754,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         event: &AuditEventRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
@@ -2721,6 +2770,7 @@ impl Tx for PgTx {
             account,
             r.envelope_id,
             viewer,
+            kind,
         )
         .bind(u64_to_db(r.seq)?)
         .bind(r.at)
@@ -2743,6 +2793,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<AuditEventRow>, StoreError> {
         visible_query(
             format!(
@@ -2755,6 +2806,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2768,6 +2820,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError> {
         visible_query(
             format!(
@@ -2780,6 +2833,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2864,6 +2918,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopePrepRow>, StoreError> {
         visible_query(
             format!(
@@ -2874,6 +2929,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2888,6 +2944,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let (code, document) = match &prep.preparation_error {
             Some((code, document)) => (Some(code.as_str()), Some(u32_to_i32(*document)?)),
@@ -2903,6 +2960,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(prep.envelope_id_stamping)
         .bind(code.map(str::to_owned))
@@ -2918,6 +2976,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentPrepRow>, StoreError> {
         visible_query(
             format!(
@@ -2929,6 +2988,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -2943,6 +3003,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &DocumentPrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
@@ -2960,6 +3021,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(prep.transform_pdf_fields)
         .bind(opt_i32(prep.assign_tabs_to_recipient_id)?)
@@ -2979,6 +3041,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Vec<PageRow>, StoreError> {
         visible_query(
             format!(
@@ -2990,6 +3053,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .fetch_all(&mut *self.tx)
@@ -3006,12 +3070,25 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         document_id: u32,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_pages(document_id, pages)?;
-        if !document_visible(&mut self.tx, account, viewer, envelope, document_id, false).await? {
+        if !document_visible(
+            &mut self.tx,
+            account,
+            viewer,
+            envelope,
+            document_id,
+            false,
+            kind,
+        )
+        .await?
+        {
             return Ok(false);
         }
-        let stored = self.pages(account, viewer, envelope, document_id).await?;
+        let stored = self
+            .pages(account, viewer, envelope, document_id, kind)
+            .await?;
         if same_pages(&stored, pages) {
             return Ok(false);
         }
@@ -3049,6 +3126,7 @@ impl Tx for PgTx {
         document_id: u32,
         opened_blob: BlobId,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError> {
         check_pages(document_id, pages)?;
         let (page, page_id, width, height, rotation) = page_arrays(pages)?;
@@ -3076,6 +3154,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .bind(opened_blob.to_string())
@@ -3100,6 +3179,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .fetch_optional(&mut *self.tx)
@@ -3119,6 +3199,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError> {
         let done = visible_query(
             format!(
@@ -3130,6 +3211,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .execute(&mut *self.tx)
@@ -3195,6 +3277,7 @@ impl Tx for PgTx {
         recipient_id: u32,
         group_name: &str,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError> {
         // `->>` gives the stored text; `=` under the default (deterministic)
         // collation compares it with the bound text byte for byte.
@@ -3208,6 +3291,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(recipient_id)?)
         .bind(TabType::RadioGroup.type_name())
@@ -3226,6 +3310,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         t: &TabRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(t.envelope_id, envelope)?;
         check_tab_row(t)?;
@@ -3251,6 +3336,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(t.tab_id.to_string())
         .bind(u32_to_i32(t.recipient_id)?)
@@ -3286,6 +3372,7 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         t: &TabRow,
         detach: Detach,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(t.envelope_id, envelope)?;
         check_tab_row(t)?;
@@ -3301,6 +3388,7 @@ impl Tx for PgTx {
                 account,
                 envelope,
                 viewer,
+                kind,
             )
             .bind(t.tab_id.to_string())
             .fetch_optional(&mut *self.tx)
@@ -3329,6 +3417,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(opt_i32(t.document_id)?)
         .bind(opt_i32(pos.map(|p| p.page))?)
@@ -3389,6 +3478,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let Some(found) = visible_query(
             format!(
@@ -3399,6 +3489,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(tab_id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -3418,6 +3509,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(tab_id.to_string())
         .execute(&mut *self.tx)
@@ -3440,6 +3532,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         placed: Placed,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError> {
         // A radio group is never anchor-placed (`check_tab_row`); the type
         // test is a second guard, so that `Anchors` never takes a group.
@@ -3461,6 +3554,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         );
         if placed == Placed::Anchors {
             q = q.bind(TabType::RadioGroup.type_name());
@@ -3480,6 +3574,7 @@ impl Tx for PgTx {
                 account,
                 envelope,
                 viewer,
+                kind,
             )
             .execute(&mut *self.tx)
             .await?;
@@ -3492,6 +3587,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AnchorSourceRow>, StoreError> {
         visible_query(
             format!(
@@ -3503,6 +3599,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -3517,6 +3614,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         s: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(s.envelope_id, envelope)?;
         let done = visible_query(
@@ -3534,6 +3632,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(s.source_id.to_string())
         .bind(u32_to_i32(s.recipient_id)?)
@@ -3556,6 +3655,7 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         source_id: TabId,
         s: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(s.envelope_id, envelope)?;
         let done = visible_query(
@@ -3568,6 +3668,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(Json(fields_to_json(&s.fields)?))
         .bind(source_id.to_string())
@@ -3582,6 +3683,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let Some(found) = visible_query(
             format!(
@@ -3591,6 +3693,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(source_id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -3623,6 +3726,7 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         source_id: TabId,
         state: SourceState,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
@@ -3634,6 +3738,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(state.as_str())
         .bind(source_id.to_string())
@@ -3662,11 +3767,22 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         document_id: u32,
         derived: Derived,
+        kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError> {
         // The lock first: an image insert holding the row `FOR SHARE`
         // commits before this returns, and its row is seen below; one that
         // comes later waits, then finds its blob no longer current.
-        if !document_visible(&mut self.tx, account, viewer, envelope, document_id, true).await? {
+        if !document_visible(
+            &mut self.tx,
+            account,
+            viewer,
+            envelope,
+            document_id,
+            true,
+            kind,
+        )
+        .await?
+        {
             return Ok(Vec::new());
         }
         let doc = u32_to_i32(document_id)?;
@@ -3730,6 +3846,7 @@ impl Tx for PgTx {
         rendered_blob: BlobId,
         page: u32,
         width: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError> {
         visible_query(
             format!(
@@ -3740,6 +3857,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(rendered_blob.to_string())
         .bind(u32_to_i32(page)?)
@@ -3757,6 +3875,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         image: &PageImageRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(image.envelope_id, envelope)?;
         // The `EXISTS` locks the document row `FOR SHARE`: it waits for a
@@ -3781,6 +3900,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(image.document_id)?)
         .bind(image.rendered_blob_id.to_string())

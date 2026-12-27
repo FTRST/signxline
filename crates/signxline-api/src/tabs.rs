@@ -1246,7 +1246,12 @@ impl SentEnvelope {
         stored: &BTreeMap<u32, Vec<PageBox>>,
     ) -> Result<SentEnvelope, ApiError> {
         let preps = tx
-            .document_preps(account, viewer, envelope_id)
+            .document_preps(
+                account,
+                viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         let mut out = Vec::with_capacity(documents.len());
@@ -1627,7 +1632,12 @@ pub(crate) async fn read_all_as(
         .await
         .map_err(store_error)?;
     let sources = tx
-        .anchor_sources(account, viewer, envelope_id)
+        .anchor_sources(
+            account,
+            viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     Ok((tabs, sources))
@@ -2842,6 +2852,7 @@ async fn insert_opened(target: &Target<'_>, opened: &[PagesWrite]) -> Result<(),
             write.document_id,
             write.opened_blob,
             &write.pages,
+            signxline_store::EnvelopeKind::Envelope,
         )
         .await
         .map_err(store_error)?;

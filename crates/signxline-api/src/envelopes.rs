@@ -984,6 +984,7 @@ impl Rows {
         let fin = new.sent.as_ref().map_or(&new.draft, |t| &t.state);
         let now = new.now;
         let envelope = EnvelopeRow {
+            kind: signxline_store::EnvelopeKind::Envelope,
             id: envelope_id,
             account_id: caller.account.id,
             sender_user_id: caller.viewer.user,
@@ -1196,47 +1197,83 @@ async fn write_rows(
         .await
         .map_err(store_error)?;
     written(
-        tx.set_envelope_prep(account, &viewer, envelope_id, &rows.prep)
-            .await
-            .map_err(store_error)?,
+        tx.set_envelope_prep(
+            account,
+            &viewer,
+            envelope_id,
+            &rows.prep,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .map_err(store_error)?,
     )?;
     for meta in metas {
         tx.insert_blob_meta(meta).await.map_err(store_error)?;
     }
     for doc in &rows.documents {
         written(
-            tx.insert_document(account, &viewer, envelope_id, doc)
-                .await
-                .map_err(store_error)?,
+            tx.insert_document(
+                account,
+                &viewer,
+                envelope_id,
+                doc,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     for prep in &rows.document_preps {
         written(
-            tx.set_document_prep(account, &viewer, envelope_id, prep)
-                .await
-                .map_err(store_error)?,
+            tx.set_document_prep(
+                account,
+                &viewer,
+                envelope_id,
+                prep,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     for recipient in &rows.recipients {
         written(
-            tx.insert_recipient(account, &viewer, envelope_id, recipient)
-                .await
-                .map_err(store_error)?,
+            tx.insert_recipient(
+                account,
+                &viewer,
+                envelope_id,
+                recipient,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     // A radio group before its radios and their sources.
     for tab in &rows.tabs.tabs {
         written(
-            tx.insert_tab(account, &viewer, envelope_id, tab)
-                .await
-                .map_err(store_error)?,
+            tx.insert_tab(
+                account,
+                &viewer,
+                envelope_id,
+                tab,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     for source in &rows.tabs.sources {
         written(
-            tx.insert_anchor_source(account, &viewer, envelope_id, source)
-                .await
-                .map_err(store_error)?,
+            tx.insert_anchor_source(
+                account,
+                &viewer,
+                envelope_id,
+                source,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     let mut taken = Vec::new();
@@ -1245,9 +1282,15 @@ async fn write_rows(
     }
     for field in &rows.custom_fields {
         written(
-            tx.insert_custom_field(account, &viewer, envelope_id, field)
-                .await
-                .map_err(store_error)?,
+            tx.insert_custom_field(
+                account,
+                &viewer,
+                envelope_id,
+                field,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     if rows.enqueue {
@@ -1347,7 +1390,12 @@ pub async fn get_envelope(
     crate::timers::expire_for_read(&state, &caller, envelope_id).await?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let row = tx
-        .get_envelope(caller.account.id, envelope_id, &caller.viewer)
+        .get_envelope(
+            caller.account.id,
+            envelope_id,
+            &caller.viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -1376,7 +1424,12 @@ pub async fn get_envelope(
     }
     if with_tabs && let Some(recipients) = response.recipients.as_mut() {
         let rows = tx
-            .recipients(caller.account.id, &caller.viewer, envelope_id)
+            .recipients(
+                caller.account.id,
+                &caller.viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         let (tabs, sources) = crate::tabs::read_all(&mut *tx, &caller, envelope_id).await?;
@@ -1402,22 +1455,37 @@ pub(crate) async fn embedded_response(
     // COMMITTED a purge may commit after `row` was read: then the envelope
     // is gone (a list leaves it out).
     let prep = tx
-        .envelope_prep(account, &viewer, envelope_id)
+        .envelope_prep(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let recipients = if includes.recipients {
         Some(
-            tx.recipients(account, &viewer, envelope_id)
-                .await
-                .map_err(store_error)?,
+            tx.recipients(
+                account,
+                &viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )
     } else {
         None
     };
     let documents = if includes.documents {
         let rows = tx
-            .documents(account, &viewer, envelope_id)
+            .documents(
+                account,
+                &viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         // Their page lists in the same transaction (Plan 1.4b Task 9c), and
@@ -1433,9 +1501,14 @@ pub(crate) async fn embedded_response(
     };
     let custom_fields = if includes.custom_fields {
         Some(
-            tx.custom_fields(account, &viewer, envelope_id)
-                .await
-                .map_err(store_error)?,
+            tx.custom_fields(
+                account,
+                &viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )
     } else {
         None
@@ -1823,18 +1896,34 @@ impl Gathered {
             .await
             .map_err(store_error)?;
         let sources = tx
-            .anchor_sources(account, &viewer, envelope_id)
+            .anchor_sources(
+                account,
+                &viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         let preps = tx
-            .document_preps(account, &viewer, envelope_id)
+            .document_preps(
+                account,
+                &viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         let mut pages: BTreeMap<u32, Vec<PageRow>> = BTreeMap::new();
         let mut working: BTreeMap<u32, Option<BlobMeta>> = BTreeMap::new();
         for doc in &fresh.documents {
             let rows = tx
-                .pages(account, &viewer, envelope_id, doc.document_id)
+                .pages(
+                    account,
+                    &viewer,
+                    envelope_id,
+                    doc.document_id,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .map_err(store_error)?;
             pages.insert(doc.document_id, rows);
@@ -1849,7 +1938,12 @@ impl Gathered {
         }
         // Under READ COMMITTED the placements can be newer than the draft.
         let (row, generation) = tx
-            .versioned_envelope(account, envelope_id, &viewer)
+            .versioned_envelope(
+                account,
+                envelope_id,
+                &viewer,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;

@@ -42,8 +42,8 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Host,
-    Purge, RecipientRow, SourceDocument, Viewer,
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeKind,
+    EnvelopeRow, Host, Purge, RecipientRow, SourceDocument, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -476,9 +476,10 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopeRow>, StoreError> {
         Ok(self
-            .versioned_envelope(account, id, viewer)
+            .versioned_envelope(account, id, viewer, kind)
             .await?
             .map(|(row, _)| row))
     }
@@ -487,6 +488,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<(EnvelopeRow, u64)>, StoreError>;
     /// Writes every mutable column of `envelope` and adds one to `version`,
     /// only if the envelope is visible and its version is `expected`.
@@ -517,6 +519,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError>;
     /// False if the envelope is not visible. `Conflict` on a repeated
     /// recipient ID in the envelope or a repeated GUID anywhere.
@@ -526,6 +529,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Updates the recipient with the row's recipient ID; its GUID stays. A
     /// new name, address, client user ID or access code hash raises
@@ -541,6 +545,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the recipient with everything of theirs, and the `blob` rows of
     /// their adopted signatures that nothing else refers to. False if there is
@@ -551,6 +556,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// The envelope's documents by order, then document ID.
@@ -559,6 +565,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentRow>, StoreError>;
     /// False if the envelope is not visible, or the row's blob or its
     /// source's is not the account's. `Conflict` on a repeated document ID, or on a blob that
@@ -569,6 +576,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Points the document with the row's ID at the row's blob and metadata,
     /// deletes the old `blob` row and returns its meta, in this transaction.
@@ -581,6 +589,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError>;
     /// Points the document at the PDF it was converted to, the row's blob
     /// and metadata, and keeps the blob and extension it had as its source,
@@ -594,6 +603,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the document and its `blob` row and returns the blob's meta,
     /// in this transaction. `None` if there is no such document or the
@@ -604,6 +614,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError>;
 
     /// The envelope's custom fields by field ID.
@@ -612,6 +623,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<CustomFieldRow>, StoreError>;
     /// False if the envelope is not visible. `Conflict` on a repeated field
     /// ID or name in the envelope.
@@ -621,6 +633,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         field: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Updates the field with the row's field ID. False if there is none or
     /// the envelope is not visible. `Conflict` on a name taken in the
@@ -631,6 +644,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         field: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// False if there is no such field or the envelope is not visible.
     async fn delete_custom_field(
@@ -639,6 +653,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         field_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Appends the event to its envelope's chain. False if the envelope is
@@ -648,6 +663,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         event: &AuditEventRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// The envelope's event with the highest `seq`.
     async fn last_audit_event(
@@ -655,6 +671,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<AuditEventRow>, StoreError>;
     /// The envelope's events by `seq`.
     async fn audit_events(
@@ -662,6 +679,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError>;
 
     /// The account's envelopes visible to `viewer` that match `filter`
@@ -712,6 +730,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopePrepRow>, StoreError>;
     /// Writes the envelope's preparation state. False if it is not visible.
     async fn set_envelope_prep(
@@ -720,6 +739,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// The preparation state of the envelope's documents, by order, then
     /// document ID.
@@ -728,6 +748,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentPrepRow>, StoreError>;
     /// Writes the preparation state of the document with the row's ID, in
     /// one `UPDATE` of its row (which locks it on PostgreSQL). False if
@@ -741,6 +762,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &DocumentPrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// The document's stored pages, by page number.
@@ -750,6 +772,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Vec<PageRow>, StoreError>;
     /// Inside a preparation's transaction (spec §8.2, §9.1): keeps the
     /// stored pages, and their `pageId`s, when their count and sizes (as
@@ -767,6 +790,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         document_id: u32,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Stores the page list a read derived from `opened_blob` (spec §8.2),
     /// only if that blob is still the document's current one (its working
@@ -789,6 +813,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         document_id: u32,
         opened_blob: BlobId,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError>;
     /// Deletes the document's page list; call it after the `UPDATE` of the
     /// document row. Returns how many pages it deleted.
@@ -798,6 +823,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError>;
 
     /// The envelope's tabs that match `filter`, by `seq`.
@@ -819,6 +845,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         recipient_id: u32,
         group_name: &str,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError>;
     /// Inserts the tab with the next `seq` of the envelope, whatever the
     /// row says. False if the envelope is not visible, or the row names a
@@ -831,6 +858,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab: &TabRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Writes the document, position, label, value, flags, order and props
     /// of the tab with the row's `tab_id`; its type, recipient, group,
@@ -848,6 +876,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         tab: &TabRow,
         detach: Detach,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the tab (a group with its radios). A tab placed from a
     /// source that leaves no tab placed from it sets the source `deleted`;
@@ -860,6 +889,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the placed tabs `placed` names (see [`Placed`]) and returns
     /// how many.
@@ -869,6 +899,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         placed: Placed,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError>;
 
     /// The envelope's anchor sources, by source ID.
@@ -877,6 +908,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AnchorSourceRow>, StoreError>;
     /// False if the envelope is not visible, or the row names a group that
     /// is not a radio group of the envelope. `Conflict` on a repeated
@@ -887,6 +919,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         source: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Writes the sent fields (not the anchor) of the source `source_id`
     /// unless it is `deleted`. False otherwise. The tabs placed from it
@@ -898,6 +931,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         source_id: TabId,
         source: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Sets the `pending` source `source_id` `deleted`; for an anchored
     /// radio, its group goes as `delete_tab` of its last radio would take
@@ -908,6 +942,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Sets the source's state. A `deleted` source stays deleted: false.
     /// An anchored radio set `absent` takes its group, and with it the
@@ -920,6 +955,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         source_id: TabId,
         state: SourceState,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// First locks the document row (`FOR UPDATE` on PostgreSQL), then
@@ -936,6 +972,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
         document_id: u32,
         derived: Derived,
+        kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError>;
     /// The cached image of `page` of `rendered_blob` at `width` pixels.
     async fn page_image(
@@ -946,6 +983,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         rendered_blob: BlobId,
         page: u32,
         width: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError>;
     /// One conditional insert, `ON CONFLICT DO NOTHING`: only if the
     /// row's `rendered_blob_id` is the document's current blob (its
@@ -959,6 +997,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         envelope: EnvelopeId,
         image: &PageImageRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Purges the draft `envelope` of the account deleted at `deleted_at`

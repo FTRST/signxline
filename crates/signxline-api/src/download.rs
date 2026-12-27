@@ -233,7 +233,11 @@ async fn serve(
     let mut previous = None;
     loop {
         let mut tx = state.store.begin().await.map_err(store_error)?;
-        if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
+        if !tx
+            .lock_envelope(a, v, id, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .map_err(store_error)?
+        {
             return Err(ApiError::EnvelopeDoesNotExist);
         }
         match crate::timers::expire_if_due(&mut *tx, state, a, id).await? {
@@ -422,7 +426,11 @@ async fn serve(
         // a preview cannot change the head being signed by a completion worker.
         if sealed {
             let mut tx = state.store.begin().await.map_err(store_error)?;
-            if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
+            if !tx
+                .lock_envelope(a, v, id, signxline_store::EnvelopeKind::Envelope)
+                .await
+                .map_err(store_error)?
+            {
                 return Err(ApiError::EnvelopeDoesNotExist);
             }
             t.stamp();

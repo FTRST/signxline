@@ -505,6 +505,7 @@ async fn pool_runs_purge_and_sweep() {
     let retention = signxline_api::jobs::draft_retention(&app.config.api);
     let deleted_at = now - time::Duration::try_from(retention).unwrap() - time::Duration::days(1);
     let envelope = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -551,9 +552,15 @@ async fn pool_runs_purge_and_sweep() {
         source: None,
     };
     assert!(
-        tx.insert_document(account.id, &viewer, envelope.id, &document)
-            .await
-            .unwrap()
+        tx.insert_document(
+            account.id,
+            &viewer,
+            envelope.id,
+            &document,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let purge_id = tx
         .enqueue_job(NewJob {
@@ -600,7 +607,12 @@ async fn pool_runs_purge_and_sweep() {
 
     let mut tx = app.store.begin().await.unwrap();
     let left = tx
-        .get_envelope(account.id, envelope.id, &viewer)
+        .get_envelope(
+            account.id,
+            envelope.id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     let blob_row = tx.get_blob_meta(account.id, meta.id).await.unwrap();
@@ -659,6 +671,7 @@ async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, Job
         .await
         .unwrap();
     let envelope = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -695,9 +708,15 @@ async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, Job
         source: None,
     };
     assert!(
-        tx.insert_document(account.id, &viewer, envelope.id, &document)
-            .await
-            .unwrap()
+        tx.insert_document(
+            account.id,
+            &viewer,
+            envelope.id,
+            &document,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let job_id = tx
         .enqueue_job(NewJob {
@@ -799,10 +818,32 @@ async fn serve_runs_prepare_jobs() {
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
 
     let mut tx = app.store.begin().await.unwrap();
-    let preps = tx.document_preps(account.id, &viewer, id).await.unwrap();
-    let pages = tx.pages(account.id, &viewer, id, 1).await.unwrap();
+    let preps = tx
+        .document_preps(
+            account.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
+    let pages = tx
+        .pages(
+            account.id,
+            &viewer,
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let row = tx
-        .get_envelope(account.id, id, &viewer)
+        .get_envelope(
+            account.id,
+            id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();

@@ -40,6 +40,7 @@ async fn legacy_upgrade() {
         created_at: at,
     };
     let row = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -80,6 +81,7 @@ async fn legacy_upgrade() {
                 user: user.id,
                 admin: false,
             },
+            signxline_store::EnvelopeKind::Envelope,
         )
         .await
         .unwrap();
@@ -165,7 +167,12 @@ async fn missing_policy() {
     let old = e.read_envelope(id).await;
     let mut tx = e.store.begin().await.unwrap();
     let (_, marker) = tx
-        .versioned_envelope(e.a.id, id, &e.admin_viewer())
+        .versioned_envelope(
+            e.a.id,
+            id,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();

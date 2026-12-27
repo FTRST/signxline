@@ -261,7 +261,15 @@ async fn told(e: &Rest, envelope: EnvelopeId) -> Vec<(String, Option<String>)> {
         admin: true,
     };
     let mut tx = e.app.store.begin().await.unwrap();
-    let trail = tx.audit_events(e.account, &anyone, envelope).await.unwrap();
+    let trail = tx
+        .audit_events(
+            e.account,
+            &anyone,
+            envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let mails = trail.into_iter().map(|row| row.record);
     mails
         .filter(|r| r.action.starts_with("mail_"))

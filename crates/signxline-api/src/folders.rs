@@ -42,7 +42,7 @@ use axum::extract::{Query, RawPathParams, Request, State};
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{Action, EnvelopeStatus, Folder};
-use signxline_store::{EnvelopeFilter, EnvelopePrepRow, EnvelopeRow};
+use signxline_store::{EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow};
 use time::OffsetDateTime;
 
 use crate::envelopes::{
@@ -233,7 +233,11 @@ pub async fn get_folder_items(
             .as_deref()
             .map_or(Ok(DEFAULT_COUNT), parse_number)?
             .min(MAX_COUNT),
-        ..EnvelopeFilter::default()
+        kind: EnvelopeKind::Envelope,
+        from: None,
+        to: None,
+        statuses: None,
+        ids: None,
     };
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
@@ -340,7 +344,11 @@ async fn check_moves(
         // Every folder, so that the recycle bin is listed too (D-0004).
         folders: Some(FOLDERS.to_vec()),
         count: u32::try_from(ids.len()).map_err(|_| ApiError::InvalidRequestParameter)?,
-        ..EnvelopeFilter::default()
+        kind: EnvelopeKind::Envelope,
+        from: None,
+        to: None,
+        statuses: None,
+        start: 0,
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let (rows, _) = tx
@@ -367,9 +375,14 @@ async fn check_moves(
         // The core decides a move on the envelope's status and folder, and an
         // open one goes to the bin only while someone can still act.
         let recipients = if to == Folder::RecycleBin && row.status.is_open() {
-            tx.recipients(caller.account.id, &caller.viewer, row.id)
-                .await
-                .map_err(store_error)?
+            tx.recipients(
+                caller.account.id,
+                &caller.viewer,
+                row.id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?
         } else {
             Vec::new()
         };

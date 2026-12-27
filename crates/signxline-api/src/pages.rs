@@ -388,7 +388,12 @@ async fn read_document(
     let account = target.account().id;
     let viewer = target.viewer();
     let current = tx
-        .document_preps(account, &viewer, target.envelope_id)
+        .document_preps(
+            account,
+            &viewer,
+            target.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .iter()
@@ -401,7 +406,13 @@ async fn read_document(
         .map_err(store_error)?
         .ok_or_else(|| ApiError::internal("pages", &"a document has no blob row"))?;
     let pages = tx
-        .pages(account, &viewer, target.envelope_id, document_id)
+        .pages(
+            account,
+            &viewer,
+            target.envelope_id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     Ok(DocumentState {
@@ -459,6 +470,7 @@ async fn store_pages(
             document_id,
             opened_blob,
             &rows,
+            signxline_store::EnvelopeKind::Envelope,
         )
         .await
         .map_err(store_error)?;
@@ -469,7 +481,13 @@ async fn store_pages(
         }
         InsertPages::ListExists => {
             let stored = tx
-                .pages(account, &viewer, target.envelope_id, document_id)
+                .pages(
+                    account,
+                    &viewer,
+                    target.envelope_id,
+                    document_id,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .map_err(store_error)?;
             tx.rollback().await.map_err(store_error)?;
@@ -655,7 +673,13 @@ async fn insert_image(target: &Target<'_>, meta: &BlobMeta, row: &PageImageRow) 
         return CacheEnd::BeforeCommit;
     }
     match tx
-        .insert_page_image_if_current(account, &viewer, target.envelope_id, row)
+        .insert_page_image_if_current(
+            account,
+            &viewer,
+            target.envelope_id,
+            row,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
     {
         Ok(true) => {}
@@ -810,6 +834,7 @@ async fn page_image_once(
                     doc.blob.id,
                     page,
                     planned.width,
+                    signxline_store::EnvelopeKind::Envelope,
                 )
                 .await
                 .map_err(store_error)?;

@@ -630,7 +630,12 @@ async fn submit(
                 .await
                 .map_err(store_error)?;
             if !tx
-                .lock_envelope(owner.account, &caller.viewer, envelope)
+                .lock_envelope(
+                    owner.account,
+                    &caller.viewer,
+                    envelope,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .map_err(store_error)?
             {
@@ -783,10 +788,14 @@ pub(crate) async fn get_batch_envelopes(
     }
     let page = crate::list::common_filter(None, None, None, count.as_deref(), start.as_deref())?;
     let filter = signxline_store::EnvelopeFilter {
+        kind: signxline_store::EnvelopeKind::Envelope,
+        from: None,
+        to: None,
+        statuses: None,
         ids: Some(copies.iter().map(|c| c.child).collect()),
         folders: Some(crate::folders::FOLDERS.to_vec()),
+        start: 0,
         count: MAX_COPIES as u32,
-        ..Default::default()
     };
     let (rows, total) = tx
         .list_envelopes(caller.account.id, &caller.viewer, &filter)

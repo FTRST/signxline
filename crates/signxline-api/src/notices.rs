@@ -219,7 +219,12 @@ pub(crate) async fn advance_notice(
     row: &DueRow,
 ) -> Result<(), ApiError> {
     let rows = tx
-        .recipients(w.account_id, &t.viewer(), w.envelope_id)
+        .recipients(
+            w.account_id,
+            &t.viewer(),
+            w.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     let Some(r) = rows
@@ -573,7 +578,12 @@ pub(crate) async fn get_notification(
     let id = path_envelope_id(&params)?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let row = tx
-        .get_envelope(caller.account.id, id, &caller.viewer)
+        .get_envelope(
+            caller.account.id,
+            id,
+            &caller.viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;

@@ -169,8 +169,14 @@ pub(crate) async fn after_edit(
     let a = target.account().id;
     let id = target.envelope_id;
     let v = target.viewer();
-    let docs = tx.documents(a, &v, id).await.map_err(store_error)?;
-    let people = tx.recipients(a, &v, id).await.map_err(store_error)?;
+    let docs = tx
+        .documents(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .map_err(store_error)?;
+    let people = tx
+        .recipients(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .map_err(store_error)?;
     let tabs = tx
         .tabs(a, &v, id, &Default::default())
         .await

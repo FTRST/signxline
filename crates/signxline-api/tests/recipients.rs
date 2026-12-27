@@ -96,9 +96,15 @@ async fn recipient_ids(e: &Env, id: EnvelopeId) -> Vec<u32> {
 async fn set_recipient(e: &Env, id: EnvelopeId, row: &RecipientRow) {
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.update_recipient(e.a.id, &e.admin_viewer(), id, row)
-            .await
-            .unwrap()
+        tx.update_recipient(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }

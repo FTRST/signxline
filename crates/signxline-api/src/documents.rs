@@ -203,7 +203,13 @@ pub(crate) async fn read_pages(
     let mut pages = BTreeMap::new();
     for doc in documents {
         let rows = tx
-            .pages(account, viewer, envelope_id, doc.document_id)
+            .pages(
+                account,
+                viewer,
+                envelope_id,
+                doc.document_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         if !rows.is_empty() {

@@ -146,6 +146,7 @@ impl Env {
     async fn envelope(&self) -> EnvelopeId {
         let id = EnvelopeId::new();
         let row = EnvelopeRow {
+            kind: signxline_store::EnvelopeKind::Envelope,
             id,
             account_id: self.account.id,
             sender_user_id: self.sender,
@@ -188,7 +189,15 @@ impl Env {
         let mut tx = self.store.begin().await.unwrap();
         tx.insert_envelope(account, &row).await.unwrap();
         tx.insert_blob_meta(&meta).await.unwrap();
-        let written = tx.insert_document(account, &viewer, id, &document).await;
+        let written = tx
+            .insert_document(
+                account,
+                &viewer,
+                id,
+                &document,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await;
         assert!(written.unwrap());
         tx.commit().await.unwrap();
         id

@@ -64,6 +64,30 @@ pub fn caller_id(s: &str) -> Result<u32, CallerIdError> {
     u32::try_from(value).map_err(|_| CallerIdError::OutOfRange)
 }
 
+/// Whether a row of `envelope` is an envelope or a template (Plan 2.1, D-0210).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnvelopeKind {
+    Envelope,
+    Template,
+}
+
+impl EnvelopeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Envelope => "envelope",
+            Self::Template => "template",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "envelope" => Self::Envelope,
+            "template" => Self::Template,
+            _ => return None,
+        })
+    }
+}
+
 /// An envelope's status (design §6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EnvelopeStatus {

@@ -2000,7 +2000,12 @@ async fn signer_tabs(e: &Env, envelope: &str) -> Value {
     for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
         let viewer = Viewer { user, admin: true };
         if tx
-            .get_envelope(account, id, &viewer)
+            .get_envelope(
+                account,
+                id,
+                &viewer,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .is_none()
@@ -2431,11 +2436,22 @@ async fn cached_image_not_served_across_accounts() {
         admin: true,
     };
     let mut tx = e._app.store.begin().await.unwrap();
-    let documents = tx.documents(e.a, &viewer, id).await.unwrap();
+    let documents = tx
+        .documents(e.a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     assert_eq!(documents.len(), 1, "ea's documents");
     let blob = documents[0].blob_id;
     let cached = tx
-        .page_image(e.a, &viewer, id, blob, 1, DEFAULT_IMAGE_WIDTH)
+        .page_image(
+            e.a,
+            &viewer,
+            id,
+            blob,
+            1,
+            DEFAULT_IMAGE_WIDTH,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
