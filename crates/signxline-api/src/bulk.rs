@@ -611,6 +611,9 @@ async fn submit(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::BulkSendListNotFound)?;
+    crate::account_settings::rules(&mut *tx, state, owner.account)
+        .await?
+        .require_bulk()?;
 
     let copies = read_copies(&list)?;
     let mut errors = Vec::new();

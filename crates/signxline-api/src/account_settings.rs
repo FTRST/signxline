@@ -269,8 +269,8 @@ const ROWS: &[Property] = &[
     switch("accessCodeFormat.letterRequired", "false"),
     switch("accessCodeFormat.numberRequired", "false"),
     switch("accessCodeFormat.specialCharacterRequired", "false"),
-    on("allowBulkSend"),
-    on("inSessionEnabled"),
+    switch("allowBulkSend", "true"),
+    switch("inSessionEnabled", "true"),
     on("tabAccountSettings.textTabsEnabled"),
     on("tabAccountSettings.checkboxTabsEnabled"),
     on("tabAccountSettings.radioTabsEnabled"),
@@ -346,6 +346,8 @@ pub(crate) struct Rules {
     pub(crate) stamping: bool,
     /// None: any code is good.
     code_format: Option<CodeFormat>,
+    bulk: bool,
+    embedded: bool,
 }
 
 impl Rules {
@@ -357,6 +359,23 @@ impl Rules {
             _ => Ok(()),
         }
     }
+
+    /// Whether a list may be tested and sent. What was accepted goes out
+    /// anyway.
+    pub(crate) fn require_bulk(&self) -> Result<(), ApiError> {
+        require(self.bulk, "allowBulkSend")
+    }
+
+    /// Whether a recipient may be given a `clientUserId`, and a draft that
+    /// has one be sent. What is out goes on.
+    pub(crate) fn require_embedded(&self) -> Result<(), ApiError> {
+        require(self.embedded, "inSessionEnabled")
+    }
+}
+
+fn require(on: bool, setting: &'static str) -> Result<(), ApiError> {
+    on.then_some(())
+        .ok_or(ApiError::AccountLacksPermissions { setting })
 }
 
 /// The account's default expiry and reminders.
@@ -587,6 +606,8 @@ impl<'r> Current<'r> {
             notification: self.notification(),
             stamping: self.flag("envelopeStampingDefaultValue"),
             code_format: self.code_format(),
+            bulk: self.flag("allowBulkSend"),
+            embedded: self.flag("inSessionEnabled"),
         }
     }
 

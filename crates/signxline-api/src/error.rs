@@ -47,6 +47,7 @@ pub const ALL_CODES: &[&str] = &[
     "PDF_VALIDATION_FAILED",
     "USER_AUTHENTICATION_FAILED",
     "USER_LACKS_PERMISSIONS",
+    "ACCOUNT_LACKS_PERMISSIONS",
     "RESOURCE_NOT_FOUND",
     "ANCHOR_TAG_PROCESSING_FAILURE",
     "PAGE_IMAGE_NOT_FOUND",
@@ -161,6 +162,10 @@ pub enum ApiError {
     /// `USER_LACKS_PERMISSIONS`, `403`: a member without the role the
     /// operation needs.
     UserLacksPermissions,
+    /// `ACCOUNT_LACKS_PERMISSIONS`: an admin turned `setting` off.
+    AccountLacksPermissions {
+        setting: &'static str,
+    },
     /// `RESOURCE_NOT_FOUND`, `404`: no operation under `/restapi` matches.
     ResourceNotFound,
     /// `INVALID_REQUEST_BODY`, `400`: the body is not valid JSON or
@@ -268,6 +273,7 @@ impl ApiError {
             }
             ApiError::UserAuthenticationFailed => "USER_AUTHENTICATION_FAILED",
             ApiError::UserLacksPermissions => "USER_LACKS_PERMISSIONS",
+            ApiError::AccountLacksPermissions { .. } => "ACCOUNT_LACKS_PERMISSIONS",
             ApiError::ResourceNotFound => "RESOURCE_NOT_FOUND",
             ApiError::InvalidRequestBody { .. } | ApiError::UnsupportedMediaType => {
                 "INVALID_REQUEST_BODY"
@@ -363,6 +369,7 @@ impl ApiError {
             | ApiError::BulkSendRecipientIdsMustBeUnique
             | ApiError::BulkSendMaxCopiesExceeded
             | ApiError::WorkflowUpdateNotAllowed
+            | ApiError::AccountLacksPermissions { .. }
             | ApiError::AnchorTagProcessingFailure { .. }
             | ApiError::PageImageNotFound
             | ApiError::AnchorTabStringNotFound { .. }
@@ -465,6 +472,9 @@ impl ApiError {
             }
             ApiError::UserLacksPermissions => {
                 "The user lacks the permission this operation needs.".to_owned()
+            }
+            ApiError::AccountLacksPermissions { setting } => {
+                format!("The account's settings do not allow this: {setting}")
             }
             ApiError::ResourceNotFound => "No resource exists at this address.".to_owned(),
             ApiError::InvalidRequestBody { path: Some(path) } => {

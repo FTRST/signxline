@@ -1013,12 +1013,12 @@ impl CallItem for AddItem {
 
     fn apply(
         &self,
-        _fresh: &Fresh,
+        fresh: &Fresh,
         change: &mut Change<()>,
         tabs: Option<Result<PlacedTabs, ApiError>>,
         now: OffsetDateTime,
     ) -> Result<bool, ApiError> {
-        Ok(add_one(change, self, tabs, now)?.is_ok())
+        Ok(add_one(change, self, fresh, tabs, now)?.is_ok())
     }
 }
 
@@ -1121,7 +1121,8 @@ async fn place_items<I: CallItem>(
     let state = target.state;
     let viewer = target.viewer();
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let fresh = Fresh::read(&mut *tx, target).await?;
+    let mut fresh = Fresh::read(&mut *tx, target).await?;
+    fresh.rules = Some(rules(&mut *tx, state, target.account().id).await?);
     let held = Held::read(&mut *tx, target, &fresh).await?;
     let mut sent = SentEnvelope::read(
         &mut *tx,
@@ -1752,6 +1753,7 @@ fn tabs_missing() -> ApiError {
 fn add_one<'a>(
     change: &mut Change<()>,
     item: &'a AddItem,
+    fresh: &Fresh,
     tabs: Option<Result<PlacedTabs, ApiError>>,
     now: OffsetDateTime,
 ) -> Result<Result<&'a RecipientRow, ApiError>, ApiError> {
@@ -1759,6 +1761,9 @@ fn add_one<'a>(
         Ok(row) => row,
         Err(e) => return Ok(Err(e.clone())),
     };
+    if let Err(e) = check_embedded(fresh, None, row) {
+        return Ok(Err(own_error(e)?));
+    }
     let placed = match tabs.ok_or_else(tabs_missing)? {
         Ok(placed) => placed,
         Err(e) => return Ok(Err(e)),
@@ -1788,7 +1793,7 @@ fn add(
             Some((holder, takes)) => Some(tabs_of(i, &change, holder, takes)?),
             None => None,
         };
-        outcomes.push(add_one(&mut change, item, tabs, now)?);
+        outcomes.push(add_one(&mut change, item, fresh, tabs, now)?);
     }
 
     // As stored: a later recipient of the request may have moved the order.
@@ -1896,7 +1901,18 @@ fn update_one(
     tabs: Option<Result<PlacedTabs, ApiError>>,
     now: OffsetDateTime,
 ) -> Result<Option<ApiError>, ApiError> {
-    Ok(match decide(item, fresh) {
+    let decided = decide(item, fresh);
+    // Not in `decide`: the holder of the tabs must not depend on a setting
+    // that may change between the first read and the write.
+    let embedded = match &decided {
+        Ok(Decided::Add(row)) => check_embedded(fresh, None, row),
+        Ok(Decided::Change(row, own)) => check_embedded(fresh, Some(row), &own.applied_to(row)),
+        Err(_) => Ok(()),
+    };
+    if let Err(e) = embedded {
+        return Ok(Some(own_error(e)?));
+    }
+    Ok(match decided {
         Ok(Decided::Add(row)) => match tabs.ok_or_else(tabs_missing)? {
             Ok(placed) => match add_row(change, row, now)? {
                 Ok(()) => {
@@ -1940,6 +1956,20 @@ fn update_one(
         }
         Err(e) => Some(e),
     })
+}
+
+/// Whether the account lets a recipient, `old` until now, be `new`: a
+/// `clientUserId` it didn't have needs embedded signing.
+fn check_embedded(
+    fresh: &Fresh,
+    old: Option<&RecipientRow>,
+    new: &RecipientRow,
+) -> Result<(), ApiError> {
+    let had = old.and_then(|row| row.client_user_id.as_ref());
+    if new.client_user_id.is_none() || new.client_user_id.as_ref() == had {
+        return Ok(());
+    }
+    fresh.rules()?.require_embedded()
 }
 
 /// What becomes of an item of an update, or why nothing does: its ID, then of

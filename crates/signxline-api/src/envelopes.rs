@@ -1193,6 +1193,9 @@ async fn write_rows(
         }
     };
     let rules = crate::account_settings::rules(&mut *tx, target.state, account).await?;
+    if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
+        rules.require_embedded()?;
+    }
     tx.insert_envelope(account, &rows.envelope)
         .await
         .map_err(store_error)?;
@@ -1693,6 +1696,13 @@ impl Update {
         if !fields.is_empty() && (!draft || row.folder == Folder::RecycleBin) {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
+        // They get no email: without the sender's app they would be stuck.
+        if draft
+            && self.action == Some(Action::Send)
+            && fresh.recipients.iter().any(|r| r.client_user_id.is_some())
+        {
+            fresh.rules()?.require_embedded()?;
+        }
         let summary = EnvelopeUpdateSummary {
             envelope_id: row.id.to_string(),
         };
@@ -1813,7 +1823,8 @@ impl Gathered {
         let viewer = target.viewer();
         let envelope_id = target.envelope_id;
 
-        let fresh = Fresh::read(tx, target).await?;
+        let mut fresh = Fresh::read(tx, target).await?;
+        fresh.rules = Some(crate::account_settings::rules(tx, target.state, account).await?);
         let mut metas = Vec::with_capacity(fresh.documents.len());
         for doc in &fresh.documents {
             metas.push(

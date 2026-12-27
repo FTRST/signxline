@@ -204,13 +204,13 @@ called before each `hash_access_code`. `check_definition` keeps "not sent" for
 `stamping_follows_the_default` (an explicit `false` wins), `access_code_format` (create, add,
 change; `[omitted]` passes; bounds; no code in an error or a log), core `code_format_rules`.
 
-### Task 6: Bulk sending and embedded signing
+### Task 6: Bulk sending and embedded signing (done)
 
 **Files:** modify `crates/signxline-api/src/{account_settings,error,bulk,envelopes,recipients}.rs`,
 `tests/{http,bulk_send,views}.rs`.
 
 **Interfaces:** `ApiError::AccountLacksPermissions { setting: &'static str }` (`400`
-`ACCOUNT_LACKS_PERMISSIONS`); `require_bulk(&Current)`, `require_embedded(&Current)`, both
+`ACCOUNT_LACKS_PERMISSIONS`); `Rules::require_bulk(&self)`, `Rules::require_embedded(&self)`, both
 `-> Result<(), ApiError>`.
 
 **Tests:** `bulk_switched_off` (test and send refused; lists still change; accepted copies go

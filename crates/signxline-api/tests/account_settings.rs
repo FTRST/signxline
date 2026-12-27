@@ -402,6 +402,8 @@ fn enforced() -> Value {
             "numberRequired": "true",
             "specialCharacterRequired": "true",
         },
+        "allowBulkSend": "false",
+        "inSessionEnabled": "false",
     })
 }
 

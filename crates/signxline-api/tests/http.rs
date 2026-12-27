@@ -372,6 +372,7 @@ fn listed(e: &ApiError) {
         | ApiError::FieldDoesNotFit { .. }
         | ApiError::UserAuthenticationFailed
         | ApiError::UserLacksPermissions
+        | ApiError::AccountLacksPermissions { .. }
         | ApiError::ResourceNotFound
         | ApiError::InvalidRequestBody { .. }
         | ApiError::UnsupportedMediaType
@@ -506,6 +507,13 @@ async fn error_codes_listed() {
             ApiError::UserAuthenticationFailed,
             "USER_AUTHENTICATION_FAILED",
             StatusCode::UNAUTHORIZED,
+        ),
+        (
+            ApiError::AccountLacksPermissions {
+                setting: "allowBulkSend",
+            },
+            "ACCOUNT_LACKS_PERMISSIONS",
+            StatusCode::BAD_REQUEST,
         ),
         (
             ApiError::UserLacksPermissions,
@@ -657,8 +665,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 43);
-    assert_eq!(distinct.len(), 43);
+    assert_eq!(ALL_CODES.len(), 44);
+    assert_eq!(distinct.len(), 44);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);
