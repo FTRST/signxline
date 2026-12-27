@@ -805,6 +805,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// [`InsertPages::BlobNotCurrent`]. Some rows but not all (a list mixed
     /// with one committed meanwhile) is a `Db` error: the caller rolls
     /// back, and no list is stored in part.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_pages_if_none(
         &mut self,
         account: AccountId,
@@ -837,6 +838,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// The recipient's radio group on `document_id` named `group_name`,
     /// compared byte for byte (SQL `=` under the default collation, never a
     /// case fold).
+    #[allow(clippy::too_many_arguments)]
     async fn find_radio_group(
         &mut self,
         account: AccountId,
@@ -975,6 +977,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError>;
     /// The cached image of `page` of `rendered_blob` at `width` pixels.
+    #[allow(clippy::too_many_arguments)]
     async fn page_image(
         &mut self,
         account: AccountId,

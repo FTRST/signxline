@@ -47,9 +47,6 @@ async fn stored_audit_event(store: &dyn Store, url: &str) -> (AccountId, Viewer,
     (account, viewer, event)
 }
 
-/// Stores an account, its sender and an envelope. Returns the envelope's
-/// first audit event too, by the `actor` made from the sender, not stored.
-
 /// Writes a document the way a server before the templates migration did:
 /// the document insert's visibility check reads the envelope's `kind` column.
 async fn insert_old_document(raw: &mut SqliteConnection, d: &DocumentRow) {
@@ -106,6 +103,8 @@ async fn insert_old_envelope(raw: &mut SqliteConnection, e: &EnvelopeRow) {
     .unwrap();
 }
 
+/// Stores an account, its sender and an envelope. Returns the envelope's
+/// first audit event too, by the `actor` made from the sender, not stored.
 async fn stored_envelope(
     store: &dyn Store,
     url: &str,
