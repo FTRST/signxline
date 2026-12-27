@@ -6,6 +6,8 @@ use crate::write::Fresh;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct WorkflowInfo {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ruled: bool,
     phase: String,
     /// What a sent envelope still waits for before anybody is invited:
     /// `schedule`, `pause` or both.
@@ -71,16 +73,26 @@ struct Pause {
 #[derive(Clone, Serialize)]
 pub(super) struct Due {
     pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     at: String,
 }
 
-pub(super) fn due(fresh: &Fresh) -> Result<Vec<Due>, ApiError> {
+pub(super) async fn due(
+    tx: &mut dyn Tx,
+    fresh: &Fresh,
+    now: time::OffsetDateTime,
+) -> Result<Vec<Due>, ApiError> {
     let policy = fresh.workflow.as_ref();
     let mut all = Vec::new();
     let mut known = |kind, at: Option<i64>| -> Result<(), ApiError> {
         if let Some(at) = at {
             let at = instant(at)?;
-            all.push(Due { kind, at });
+            all.push(Due {
+                kind,
+                at,
+                person: None,
+            });
         }
         Ok(())
     };
@@ -90,6 +102,19 @@ pub(super) fn due(fresh: &Fresh) -> Result<Vec<Due>, ApiError> {
         known("resume", step.resume_at.filter(|_| waits))?;
     }
     known("expire", policy.and_then(|p| p.expires_at))?;
+    if let Some(w) = policy {
+        for r in &fresh.recipients {
+            if let Some((kind, at)) =
+                crate::notices::upcoming(tx, w, r, crate::write::millis(now)).await?
+            {
+                all.push(Due {
+                    kind,
+                    at: instant(at)?,
+                    person: Some(r.name.clone()),
+                });
+            }
+        }
+    }
     Ok(all)
 }
 
@@ -150,6 +175,7 @@ pub(super) async fn workflow_info(
         })
     };
     Ok(WorkflowInfo {
+        ruled: people::ruled(fresh),
         phase: policy.map_or("draft", |p| p.phase.as_str()).to_owned(),
         waits,
         visits: fresh.recipients.iter().filter_map(visit).collect(),
@@ -158,6 +184,6 @@ pub(super) async fn workflow_info(
         schedule: policy.and_then(schedule).map(Clock::of),
         bulk: ctx.tx.bulk_origin(account, id).await.map_err(store_error)?,
         branches: branches.map_err(|_| ApiError::Internal)?,
-        due: due(fresh)?,
+        due: due(ctx.tx, fresh, ctx.now).await?,
     })
 }

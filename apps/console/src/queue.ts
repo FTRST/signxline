@@ -1,5 +1,5 @@
 import { markRaw, reactive, ref } from "vue";
-import { LostSession, Refused, connected, createDraft, receipt, save, snapshot, upload,
+import { LostSession, Refused, affected, connected, createDraft, receipt, save, snapshot, upload,
   type ActionRequest, type CreateRequest, type Edit, type FieldInfo, type Notice, type PlaceEdit, type PropertiesEdit, type PersonEdit, type Receipt, type RequestKey, type Saved, type SaveRequest,
   type Snapshot, type TextOp } from "./api";
 import { changed as withProperties, current, same as sameProperties } from "./properties";
@@ -8,8 +8,8 @@ import { changed as withProperties, current, same as sameProperties } from "./pr
 // hidden tab, and are dropped with the session that made them.
 interface Attempt<T extends RequestKey> { request: T; at: number; uncertain: boolean; confirmed?: Receipt }
 interface Staging extends RequestKey { file: File; revision?: string; replaces?: Replaced; failed?: boolean }
-export interface PersonForm { id?: string; kind: PersonEdit["kind"]; name: string; email: string; order: string; code: string; clear: boolean }
-export interface Replaced { id: string; deleteIds: string[] }
+export interface PersonForm { before?: string; warning?: string; id?: string; kind: PersonEdit["kind"]; name: string; email: string; order: string; code: string; clear: boolean }
+export interface Replaced { revision: string; id: string; deleteIds: string[] }
 export interface Work {
   id: string;
   base?: Snapshot;
@@ -19,9 +19,11 @@ export interface Work {
   attempt?: Attempt<SaveRequest>;
   // A file on its way to the server. The edit that uses it comes after.
   upload?: Staging;
+  fileChanged?: boolean;
   // A person being typed, not applied yet.
   form?: PersonForm;
   // Settings of fields being typed, by the field's ID, not applied yet.
+  originals?: Record<string, PropertiesEdit>;
   settings?: Record<string, PropertiesEdit>;
   // An action whose outcome isn't known yet. Nothing repeats it by itself.
   action?: Attempt<ActionRequest>;
@@ -70,7 +72,11 @@ export function track(fresh: Snapshot) {
 }
 
 function start(fresh: Snapshot, old?: Work): Work {
-  return { action: old?.action, upload: old?.upload, form: old?.form, settings: old?.settings, id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved" };
+  const work: Work = { id: fresh.id, base: fresh, revision: fresh.revision, pending: [], state: "saved",
+    action: old?.action, upload: old?.upload, fileChanged: old?.fileChanged, form: old?.form,
+    settings: old?.settings, originals: old?.originals };
+  checkFile(work);
+  return work;
 }
 
 export function work(id: string) { return works.get(id); }
@@ -167,14 +173,14 @@ function apply(all: FieldInfo[], edit: FieldEdit): FieldInfo[] {
   if (edit.op === "place") {
     const { op: _, id, ...spot } = edit;
     if (!id) return [...all, { id: "", label: "", source: "ordinary", props: {}, ...spot }];
-    return all.map(f => f.id === id ? { ...f, ...spot } : f);
+    return all.map(f => f.id === id ? { ...f, shown: undefined, ...spot } : f);
   }
   const field = all.find(f => f.id === edit.id);
   if (!field) return all;
   const mine = (f: FieldInfo) => f === field || (!!field.groupId && f.groupId === field.groupId);
   if (edit.op === "delete") return all.filter(f => !mine(f));
   const [dx, dy] = [edit.box.x - field.box.x, edit.box.y - field.box.y];
-  return [...all, ...all.filter(mine).map(f => ({ ...f, id: "", groupId: undefined, box: { ...f.box, x: f.box.x + dx, y: f.box.y + dy } }))];
+  return [...all, ...all.filter(mine).map(f => ({ ...f, shown: undefined, id: "", groupId: undefined, box: { ...f.box, x: f.box.x + dx, y: f.box.y + dy } }))];
 }
 
 export function notice(work: Work) {
@@ -192,7 +198,20 @@ export function valid(edit: Edit) {
 
 function merge(older: Edit[], newer: Edit[]) {
   const all = [...older, ...newer];
-  return all.filter((e, i) => !rule(e).replaces || !all.slice(i + 1).some(n => key(n) === key(e)));
+  return all.filter((e, i) => {
+    if (!rule(e).replaces || (e.op === "place" && !e.id)) return true;
+    for (const next of all.slice(i + 1)) {
+      // A copy sees all settings and positions up to this point, including other options.
+      if (ofField(e) && next.op === "duplicate") break;
+      if (key(next) === key(e)) return false;
+    }
+    return true;
+  });
+}
+
+function needed(work: Work, e: Edit, i: number, edits: Edit[]) {
+  return work.attempt || !work.base || (ofField(e) && edits.slice(0, i).some(p => key(p) === key(e)))
+    || !rule(e).matches(work.base, e);
 }
 
 export function enqueue(id: string, edits: Edit[]): void {
@@ -200,7 +219,7 @@ export function enqueue(id: string, edits: Edit[]): void {
   if (!work) return;
   work.refused = false;
   work.pending = merge(work.pending, edits)
-    .filter(e => work.attempt || !work.base || !rule(e).matches(work.base, e));
+    .filter((e, i, all) => needed(work, e, i, all));
   if (work.state === "saving" || work.halted) return;
   work.state = edited(work) ? "unsaved" : "saved";
 }
@@ -257,7 +276,7 @@ async function drain(work: Work): Promise<Saved | undefined> {
 function acknowledge(work: Work, saved: Saved) {
   work.attempt = undefined;
   work.base = saved.snapshot;
-  work.pending = work.pending.filter(e => !work.base || !rule(e).matches(work.base, e));
+  work.pending = work.pending.filter((e, i, all) => needed(work, e, i, all));
   // Edits typed since then were made on our own save, not on what others did after it.
   work.revision = work.pending.length ? saved.ref.revision ?? saved.snapshot.revision : saved.snapshot.revision;
   work.state = work.pending.length ? "unsaved" : "saved";
@@ -300,6 +319,8 @@ export function choose(file?: File) {
   creation.value = file && { file: markRaw(file), requestId: crypto.randomUUID() };
 }
 
+export class CreationExpired extends Error {}
+
 /** The new draft's ID. After an error that isn't final, calling it again settles the same draft. */
 export async function create(): Promise<string | undefined> {
   const item = creation.value;
@@ -312,7 +333,10 @@ export async function create(): Promise<string | undefined> {
       item.attempt = { at: Date.now(), uncertain: false, request: { handle, requestId: crypto.randomUUID() } };
     }
     const answer = await settle(item.attempt, createDraft, live);
-    if (answer === "expired") throw new Error(answer);
+    if (answer === "expired") {
+      if (live()) choose();
+      throw new CreationExpired();
+    }
     if (!answer || !live()) return;
     creation.value = undefined;
     return "ref" in answer ? answer.ref.id : answer.id;
@@ -326,8 +350,24 @@ export async function create(): Promise<string | undefined> {
 export function attach(id: string, file: File, replaces?: Replaced): Promise<void> {
   const work = works.get(id);
   if (!work || work.upload) return Promise.resolve();
+  work.fileChanged = false;
   work.upload = { file: markRaw(file), requestId: crypto.randomUUID(), replaces };
   return send(id);
+}
+
+function agrees(fresh: Snapshot, old: Replaced) {
+  const doc = fresh.documents.find(d => d.id === old.id);
+  const ids = affected(old.id, fresh.dependencies).sort();
+  return doc && (doc.source ?? doc.revision) === old.revision &&
+    JSON.stringify(ids) === JSON.stringify([...old.deleteIds].sort());
+}
+
+function checkFile(work: Work) {
+  const old = work.upload?.replaces;
+  if (!old || (work.base && agrees(work.base, old))) return true;
+  work.upload = undefined;
+  work.fileChanged = true;
+  return false;
 }
 
 /** Uploads the attached file and saves the edit that uses it. After a failure it can be called again. */
@@ -337,7 +377,9 @@ export async function send(id: string): Promise<void> {
   // Loading a newer version replaces the work, but not its upload.
   const current = () => {
     const work = works.get(id);
-    return work?.upload === item ? work : undefined;
+    if (!work || work.upload !== item) return;
+    if (!checkFile(work)) return;
+    return work;
   };
   item.failed = false;
   try {
@@ -354,7 +396,7 @@ export async function send(id: string): Promise<void> {
     const now = current();
     if (!now) return;
     now.upload = undefined;
-    enqueue(id, [item.replaces ? { op: "replaceFile", ...item.replaces, handle } : { op: "addFile", handle }]);
+    enqueue(id, [item.replaces ? { op: "replaceFile", id: item.replaces.id, deleteIds: item.replaces.deleteIds, handle } : { op: "addFile", handle }]);
     await flush(id);
   } catch (error) {
     if (error instanceof LostSession) throw error;
@@ -388,23 +430,34 @@ async function refused(work: Work, error: unknown) {
   else if (work.attempt?.confirmed) return;
   else if (error.status === 412 || error.code === "ENVELOPE_INVALID_STATUS") await halt(work, "changed");
   else {
-    release(work);
     refuse(work);
   }
 }
 
 /** One refused edit of a field doesn't stop the others. Typed settings stay to be corrected. */
 function refuse(work: Work) {
-  const mine = work.pending.filter(ofField);
-  if (!mine.length) return;
-  for (const edit of mine) if (edit.op === "properties") type(work, edit);
-  work.pending = work.pending.filter(e => !ofField(e));
+  const attempted = work.attempt?.request.batch.edits ?? [];
+  const mine = attempted.filter(ofField);
+  if (!mine.length) return release(work);
+  for (const edit of mine) {
+    if (edit.op === "properties" && !work.settings?.[edit.id] &&
+        !work.pending.some(e => key(e) === key(edit))) type(work, edit);
+  }
+  work.attempt = undefined;
+  const later = work.pending.filter(e => !ofField(e) || !e.id || work.base?.fields.some(f => f.id === e.id));
+  work.pending = merge(attempted.filter(e => !ofField(e)), later);
   work.refused = true;
   work.state = work.pending.length ? "failed" : "saved";
 }
 
 /** Keeps the settings of a field that aren't applied, or forgets them. */
-export function type(work: Work, edit: PropertiesEdit | string) {
+export function type(work: Work, edit: PropertiesEdit | string, before?: PropertiesEdit) {
+  if (typeof edit === "string") {
+    if (work.originals) delete work.originals[edit];
+  } else {
+    const field = work.base?.fields.find(f => f.id === edit.id);
+    if (field) (work.originals ??= {})[edit.id] ??= before ?? current(field, work.base!.fields);
+  }
   const { [typeof edit === "string" ? edit : edit.id]: _, ...others } = work.settings ?? {};
   work.settings = typeof edit === "string" ? others : { ...others, [edit.id]: edit };
 }
@@ -423,6 +476,14 @@ async function halt(work: Work, why: NonNullable<Work["halted"]>) {
     const fresh = await snapshot(work);
     if (!alive(work)) return;
     work.fresh = fresh;
+    // The upload may have succeeded just before a conflicting save.
+    work.pending = work.pending.filter(e => {
+      if (e.op !== "replaceFile") return true;
+      const doc = work.base?.documents.find(d => d.id === e.id);
+      if (doc && agrees(fresh, { ...e, revision: doc.source ?? doc.revision })) return true;
+      work.fileChanged = true;
+      return false;
+    });
     if (work.pending.every(e => rule(e).matches(fresh, e))) works.set(work.id, start(fresh, work));
   } catch (error) {
     if (error instanceof LostSession) throw error;
@@ -450,7 +511,7 @@ export function gone(id: string) {
   const item = work(id);
   if (!item) return;
   release(item);
-  item.base = item.fresh = item.upload = item.form = item.settings = undefined;
+  item.base = item.fresh = item.upload = item.form = item.settings = item.originals = undefined;
   item.revision = "";
   if (!item.pending.length) return abandon(id);
   item.state = "conflict";

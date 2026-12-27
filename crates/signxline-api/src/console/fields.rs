@@ -48,6 +48,8 @@ pub(super) struct FieldInfo {
     document_id: String,
     page: u32,
     r#box: Box,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shown: Option<Shown>,
     /// `ordinary`, `anchor` or `imported`. Only the first can change here.
     source: &'static str,
     /// The text that an `anchor` one was placed at.
@@ -58,6 +60,31 @@ pub(super) struct FieldInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     group_id: Option<String>,
     props: Properties,
+}
+
+#[derive(Clone, Copy, Serialize, PartialEq)]
+struct Shown {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl From<Box> for Shown {
+    fn from(b: Box) -> Self {
+        Self {
+            x: b.x as f32,
+            y: b.y as f32,
+            width: b.width as f32,
+            height: b.height as f32,
+        }
+    }
+}
+
+impl FieldInfo {
+    fn displayed(&self) -> Shown {
+        self.shown.unwrap_or_else(|| self.r#box.into())
+    }
 }
 
 /// What else can be set, as far as the type has it. An edit gives all of it:
@@ -265,21 +292,21 @@ pub(super) fn field_types() -> Vec<FieldType> {
 /// The IDs of those that cover a part of another one, or are covered. As
 /// `overlaps` on the page.
 pub(super) fn overlapping(all: &[FieldInfo]) -> impl Iterator<Item = &str> {
-    let bottom = |f: &FieldInfo| f.r#box.y + i64::from(f.r#box.height);
-    let right = |f: &FieldInfo| f.r#box.x + i64::from(f.r#box.width);
+    let bottom = |f: &FieldInfo| f.displayed().y + f.displayed().height;
+    let right = |f: &FieldInfo| f.displayed().x + f.displayed().width;
     let mut found = vec![false; all.len()];
     let mut order: Vec<usize> = (0..all.len()).collect();
-    order.sort_by_key(|&i| all[i].r#box.y);
+    order.sort_by(|&i, &j| all[i].displayed().y.total_cmp(&all[j].displayed().y));
     for (n, &i) in order.iter().enumerate() {
         let a = &all[i];
         for &j in &order[n + 1..] {
             let b = &all[j];
-            if b.r#box.y >= bottom(a) {
+            if b.displayed().y >= bottom(a) {
                 break;
             }
             if (&a.document_id, a.page) == (&b.document_id, b.page)
-                && a.r#box.x < right(b)
-                && b.r#box.x < right(a)
+                && a.displayed().x < right(b)
+                && b.displayed().x < right(a)
             {
                 (found[i], found[j]) = (true, true);
             }
@@ -291,6 +318,11 @@ pub(super) fn overlapping(all: &[FieldInfo]) -> impl Iterator<Item = &str> {
 
 /// The placed fields in reading order.
 pub(super) fn fields(gathered: &Gathered) -> Vec<FieldInfo> {
+    let areas: crate::complete::Areas = gathered
+        .pages
+        .values()
+        .flat_map(|pages| crate::complete::areas(&gathered.tabs, pages))
+        .collect();
     let order = |document: u32| {
         let mut all = gathered.fresh.documents.iter();
         all.position(|d| d.document_id == document)
@@ -314,6 +346,25 @@ pub(super) fn fields(gathered: &Gathered) -> Vec<FieldInfo> {
             .tabs
             .iter()
             .find(|t| Some(t.tab_id) == tab.parent_tab_id);
+        let stored = Box {
+            x: at.x,
+            y: at.y,
+            width: at.width,
+            height: at.height,
+        };
+        let shown = areas
+            .get(&tab.tab_id.0)
+            .map(|area| Shown {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: if area.one_line {
+                    at.height as f32
+                } else {
+                    area.height
+                },
+            })
+            .filter(|b| *b != stored.into());
         let info = FieldInfo {
             id: tab.tab_id.to_string(),
             r#type: kind(tab.tab_type),
@@ -321,12 +372,8 @@ pub(super) fn fields(gathered: &Gathered) -> Vec<FieldInfo> {
             label: group.map_or(&tab.label, |g| &g.props.group_name).clone(),
             document_id: document.to_string(),
             page: at.page,
-            r#box: Box {
-                x: at.x,
-                y: at.y,
-                width: at.width,
-                height: at.height,
-            },
+            r#box: stored,
+            shown,
             source,
             query,
             group_id: tab.parent_tab_id.and_then(text),
@@ -785,8 +832,16 @@ impl Fields<'_> {
         let page = one.position.ok_or(ApiError::Internal)?.page;
         let choices = edit.props.options.unwrap_or_default();
         let mut values: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
-        let before: Vec<&str> = old.iter().map(|t| t.value.as_str()).collect();
-        if self.decided && (values != before || edit.label != group.props.group_name) {
+        if self.decided
+            && (choices.len() != old.len()
+                || edit.label != group.props.group_name
+                || old.iter().any(|t| {
+                    let id = t.tab_id.to_string();
+                    !choices
+                        .iter()
+                        .any(|c| c.id.as_ref() == Some(&id) && c.value == t.value)
+                }))
+        {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
         values.sort_unstable();

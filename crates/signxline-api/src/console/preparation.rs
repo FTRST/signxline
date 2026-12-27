@@ -8,6 +8,9 @@ pub(super) struct DocumentInfo {
     pub id: String,
     name: String,
     pub revision: String,
+    source: String,
+    #[serde(skip)]
+    pub importing: bool,
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -63,6 +66,8 @@ pub(super) fn preparation(
             DocumentInfo {
                 id: id.to_string(),
                 name: doc.name.clone(),
+                source: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(doc.sha256),
+                importing: plan.transform && status == "waiting",
                 revision: base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .encode(revision.finalize()),
                 state: status,

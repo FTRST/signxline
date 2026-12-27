@@ -193,6 +193,7 @@ async fn dispatch(
     let mut staged = None;
     let mut hashes = None;
     let mut image: Option<Response> = None;
+    let mut losses = 0;
     let mut reviewed: Option<review::Review> = None;
     let mut tried: Option<ApiError> = None;
     loop {
@@ -305,6 +306,9 @@ async fn dispatch(
                 }
                 Operation::Review(key) => {
                     let checked = review::check(&mut ctx, key).await?;
+                    if losses >= 3 {
+                        return Err(ApiError::Busy);
+                    }
                     if let Some(made) = reviewed.take() {
                         Json(made).into_response()
                     } else {
@@ -320,7 +324,7 @@ async fn dispatch(
                     }
                 }
                 Operation::Act(key) => {
-                    match actions::confirm(&mut ctx, key, &bytes, tried.take()).await? {
+                    match actions::confirm(&mut ctx, key, &bytes, tried.take(), losses).await? {
                         actions::Confirmed::Saved(saved) => {
                             // The action itself is on record.
                             record = false;
@@ -433,7 +437,10 @@ async fn dispatch(
                 }
                 if let Some(trial) = trial {
                     tx.rollback().await.map_err(store_error)?;
-                    reviewed = Some(trial.run(&state).await?);
+                    reviewed = trial.run(&state).await?;
+                    if reviewed.is_none() {
+                        losses += 1;
+                    }
                     continue;
                 }
                 if let Some(guarded) = confirmed {
@@ -441,7 +448,10 @@ async fn dispatch(
                     // Even after an unclear commit the receipt knows.
                     tried = Some(match guarded.run(&state).await {
                         Ok(()) => ApiError::Internal,
-                        Err(crate::write::WriteError::Lost) => ApiError::RevisionChanged,
+                        Err(crate::write::WriteError::Lost) => {
+                            losses += 1;
+                            continue;
+                        }
                         Err(error) => error.into(),
                     });
                     continue;

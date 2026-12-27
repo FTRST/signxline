@@ -1,3 +1,5 @@
+import New from "./New.vue";
+import { choose, creation, retention } from "./queue";
 import { createApp } from "vue";
 import { expect, it, vi } from "vitest";
 import App from "./App.vue";
@@ -83,4 +85,20 @@ it("firstFile protects a choice through hiding and back", async () => {
     expect(root.textContent).toContain("a.pdf");
   } finally { next.$.appContext.app.unmount(); keep(); vi.unstubAllGlobals(); }
   expect(dirty()).toBe(false);
+});
+
+it("allows choosing a file after the creation receipt expires", async () => {
+  vi.useFakeTimers();
+  choose(new File(["a"], "a.pdf"));
+  creation.value!.attempt = { at: Date.now() - retention, uncertain: true, request: { handle: "h", requestId: "r" } };
+  const root = document.createElement("div");
+  const app = createApp(New);
+  try {
+    app.mount(root);
+    root.querySelectorAll("button")[1].click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("Check your drafts first");
+    expect(root.querySelector("input")!.disabled).toBe(false);
+    expect(creation.value).toBeUndefined();
+  } finally { app.unmount(); choose(); vi.useRealTimers(); }
 });

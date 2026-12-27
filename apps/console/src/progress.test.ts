@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { accept, clearSession, type Session } from "./api";
 import App from "./App.vue";
 import Progress from "./Progress.vue";
-import { enqueue, keep, work } from "./queue";
+import { enqueue, flush, keep, work } from "./queue";
 
 it.each(["session", "download", "snapshot", "history"])("progress clears revoked access on %s", async via => {
   const status = via === "session" ? 403 : 400;
@@ -138,4 +138,56 @@ it("progress tells a scheduled, paused and invited envelope apart", async () => 
     await shows("have been invited");
     expect(root.textContent).not.toContain("scheduled");
   } finally { app.unmount(); clearSession(); vi.unstubAllGlobals(); }
+});
+
+it.each(["save", "review", "pages"])("handles a response during preparation from %s", async via => {
+  vi.useFakeTimers();
+  const notice = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
+  const initial = { completion: "none", id: "a", subject: "Lease", owner: "Pat", message: "", version: "1", revision: "1", status: "created",
+    rights: ["save"], turns: [], files: [], people: [], fields: [], missing: [], locks: [], held: [], dependencies: [], fieldTypes: [],
+    workflow: { phase: "draft", pauses: [], visits: [], branches: [], waits: [], due: [] }, notice, defaults: notice,
+    documents: [{ id: "1", name: "Lease.pdf", state: via === "save" ? "waiting" : "ready", revision: "1", pages: 1 }] };
+  let current = initial;
+  let finish!: (value: Response) => void;
+  const delayed = new Promise<Response>(resolve => { finish = resolve; });
+  let reads = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string, options: RequestInit) => {
+    if (url.includes("/history")) return Response.json({ version: current.version, events: [{ kind: "create", actor: "Ann", at: "2027-01-01T00:00:00Z" }] });
+    if (url.includes("/review") || (url.includes("/pages") && via === "pages")) return delayed;
+    if (url.includes("/pages")) return Response.json({ pages: [] });
+    if (options.method === "PATCH") {
+      current = { ...initial, revision: "2", version: "2", subject: "New" };
+      return Response.json({ ref: { id: "a", revision: "2" }, snapshot: current });
+    }
+    return ++reads === 2 ? delayed : Response.json(current);
+  }));
+  accept({ account: "42", scope: "one", csrf: "t", rights: ["list"] } as unknown as Session);
+  keep("one", 600000);
+  const root = document.body.appendChild(document.createElement("div"));
+  const app = createApp(Progress, { id: "a" });
+  try {
+    app.mount(root);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("Ann");
+    if (via === "save") {
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(reads).toBe(2);
+      enqueue("a", [{ op: "setSubject", value: "New" }]);
+      await flush("a");
+      finish(Response.json(initial));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reads).toBe(3);
+      expect(work("a")!.base?.subject).toBe("New");
+    } else {
+      if (via === "review") [...root.querySelectorAll("button")].find(b => b.textContent === "Review before sending")!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      finish(Response.json({ errorCode: "ENVELOPE_DOES_NOT_EXIST" }, { status: 400 }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(root.textContent).toContain("no longer available");
+      expect(root.textContent).not.toMatch(/Lease|Ann|Pat/);
+      expect(work("a")).toBeUndefined();
+    }
+  } finally {
+    app.unmount(); root.remove(); keep(); clearSession(); vi.unstubAllGlobals(); vi.useRealTimers();
+  }
 });

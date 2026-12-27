@@ -45,7 +45,7 @@ export function changed(all: FieldInfo[], edit: PropertiesEdit): FieldInfo[] {
   const kept = new Map(props.options?.filter(o => o.id).map(o => [o.id, o]));
   return [...all.flatMap(f => f.groupId !== field.groupId ? [f]
     : kept.has(f.id) ? [{ ...f, ownerId, label, props: own(kept.get(f.id)!) }] : []),
-  ...(props.options ?? []).filter(o => o.box).map(o => ({ ...field, id: "", ownerId, label, box: o.box!, props: own(o) }))];
+  ...(props.options ?? []).filter(o => o.box).map(o => ({ ...field, shown: undefined, id: "", ownerId, label, box: o.box!, props: own(o) }))];
 }
 
 /** In an order that doesn't depend on how it was put together. */
@@ -113,11 +113,12 @@ export function overlaps(fields: FieldInfo[]): Map<FieldInfo, FieldInfo[]> {
   const found = new Map<FieldInfo, FieldInfo[]>();
   const note = (a: FieldInfo, b: FieldInfo) => { found.set(a, [...found.get(a) ?? [], b]); };
   const place = (f: FieldInfo) => f.documentId + "/" + f.page;
-  const all = [...fields].sort((a, b) => a.box.y - b.box.y);
+  const box = (f: FieldInfo) => f.shown ?? f.box;
+  const all = [...fields].sort((a, b) => box(a).y - box(b).y);
   all.forEach((a, i) => {
     for (const b of all.slice(i + 1)) {
-      if (b.box.y >= a.box.y + a.box.height) break;
-      if (place(a) !== place(b) || a.box.x >= b.box.x + b.box.width || b.box.x >= a.box.x + a.box.width) continue;
+      if (box(b).y >= box(a).y + box(a).height) break;
+      if (place(a) !== place(b) || box(a).x >= box(b).x + box(b).width || box(b).x >= box(a).x + box(a).width) continue;
       note(a, b);
       note(b, a);
     }

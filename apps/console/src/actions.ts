@@ -39,7 +39,7 @@ export async function act(target: Work, request?: Omit<ActionRequest, "requestId
     const found = await outcome(attempt.request);
     if (found) return forget(), found;
   } catch (error) {
-    if (error instanceof LostSession) throw error;
+    if (error instanceof LostSession || (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST")) throw error;
   }
   return "unknown";
 }
@@ -48,7 +48,7 @@ async function outcome(request: ActionRequest): Promise<Snapshot | undefined> {
   try {
     await receipt(request);
   } catch (error) {
-    if (error instanceof Refused && error.status === 404) return;
+    if (error instanceof Refused && error.status === 404 && error.code !== "ENVELOPE_DOES_NOT_EXIST") return;
     throw error;
   }
   return snapshot(request);

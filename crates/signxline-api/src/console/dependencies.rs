@@ -18,7 +18,10 @@ pub(super) struct Dependency {
     pub protected: bool,
 }
 
-pub(super) fn dependencies(gathered: &Gathered) -> Result<Vec<Dependency>, ApiError> {
+pub(super) fn dependencies(
+    gathered: &Gathered,
+    documents: &[preparation::DocumentInfo],
+) -> Result<Vec<Dependency>, ApiError> {
     let fresh = &gathered.fresh;
     // A rule names the fields whose answers it reads.
     let decided = crate::workflow::conditional(&fresh.steps)?.is_some();
@@ -42,6 +45,14 @@ pub(super) fn dependencies(gathered: &Gathered) -> Result<Vec<Dependency>, ApiEr
             id: tab.tab_id.to_string(),
             source,
             protected: source != "ordinary" || decided,
+        });
+    }
+    for doc in documents.iter().filter(|d| d.importing) {
+        all.push(Dependency {
+            parent: doc.id.clone(),
+            id: "form".into(),
+            source: "imported",
+            protected: true,
         });
     }
     // Which documents have the text isn't known before the preparation.
@@ -79,7 +90,8 @@ pub(super) struct Destroyed {
 /// Refuses the whole batch unless each destroyed document's fields are named
 /// exactly, and none of them is protected. Deletes those of a replaced one;
 /// a removed document takes its own along.
-pub(super) fn validate_dependencies<T>(
+pub(super) async fn validate_dependencies<T>(
+    ctx: &mut Context<'_>,
     gathered: &Gathered,
     destroyed: &[Destroyed],
     change: &mut Change<T>,
@@ -87,7 +99,9 @@ pub(super) fn validate_dependencies<T>(
     if destroyed.is_empty() {
         return Ok(());
     }
-    let all = dependencies(gathered)?;
+    let job = preparation::job(ctx.tx, &gathered.fresh.envelope).await?;
+    let documents = preparation::preparation(ctx.state, gathered, job.as_deref());
+    let all = dependencies(gathered, &documents)?;
     let mut seen = BTreeSet::new();
     for one in destroyed {
         if !seen.insert(one.document) {

@@ -64,7 +64,7 @@ onMounted(() => heading.value?.focus());
       {{ words.unloaded }} <button type="button" @click="emit('retry')">{{ words.retry }}</button>
     </p>
     <form @submit.prevent="apply">
-      <section v-for="edit in work.pending" :key="key(edit)">
+      <section v-for="(edit, i) in work.pending" :key="i">
         <h4>{{ labels[edit.op] }}</h4>
         <p v-if="!isText(edit)">{{ describe(edit) }}</p>
         <div v-else class="versions">

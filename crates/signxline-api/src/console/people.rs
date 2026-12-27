@@ -59,7 +59,7 @@ pub(super) struct Person {
 }
 
 /// Whether rules rest on who is in the envelope and in which order.
-fn ruled(fresh: &Fresh) -> bool {
+pub(super) fn ruled(fresh: &Fresh) -> bool {
     !fresh.steps.is_empty()
         || fresh
             .workflow
@@ -186,6 +186,7 @@ pub(super) fn reassign(
 ) -> Result<(), ApiError> {
     let invalid = || ApiError::InvalidRequestParameter;
     let all = held(gathered);
+    let mut incoming = std::collections::BTreeSet::new();
     for one in leaving {
         let parent = one.person.to_string();
         let mut plan: BTreeMap<&str, Option<u32>> = BTreeMap::new();
@@ -195,7 +196,13 @@ pub(super) fn reassign(
         for a in &one.assign {
             let owner = crate::recipients::checked_id(&a.owner_id)?;
             let mut stay = change.state.recipients.iter();
-            if !stay.any(|r| r.recipient_id == owner && r.kind == RecipientKind::Signer) {
+            if !gathered
+                .fresh
+                .recipients
+                .iter()
+                .any(|r| r.recipient_id == owner)
+                || !stay.any(|r| r.recipient_id == owner && r.kind == RecipientKind::Signer)
+            {
                 return Err(invalid());
             }
             plan.insert(&a.field_id, Some(owner));
@@ -236,7 +243,10 @@ pub(super) fn reassign(
                             && t.props.group_name == tab.props.group_name
                     };
                     let group = TabKind::Tab(signxline_core::tabs::TabType::RadioGroup);
-                    if tab.tab_type == group && gathered.tabs.iter().any(|t| same(&t)) {
+                    if tab.tab_type == group
+                        && (gathered.tabs.iter().any(|t| same(&t))
+                            || !incoming.insert((owner, tab.document_id, &tab.props.group_name)))
+                    {
                         return Err(invalid());
                     }
                     moves.moved.push((tab.tab_id, owner));

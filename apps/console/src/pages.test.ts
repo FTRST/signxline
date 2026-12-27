@@ -145,7 +145,7 @@ it("pages waits as long as a busy server says, without neighbours", async () => 
 
 it("pages shows fields, refuses what can't be shown and follows changes", async () => {
   await open(snap("1", { missing: [{ id: "m", personId: "1", kind: "signHere", query: "Sign here", required: true }] }));
-  expect(root.textContent).toContain("The text “Sign here” may be missing");
+  expect(root.textContent).toContain("Preparation failed because a required text was missing. It may be “Sign here”");
   root.querySelector<HTMLElement>("li button")!.click();
   await settle();
   expect(root.querySelector<HTMLInputElement>("[name=page]")!.value).toBe("7");

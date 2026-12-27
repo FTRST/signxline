@@ -778,6 +778,7 @@ pub(crate) fn edit_files<T>(
     for edit in edits {
         let (at, file) = match edit {
             FileEdit::Remove(id) => {
+                place(&fresh.documents, id)?;
                 rows.remove(place(&rows, id)?);
                 change.audit_item("delete_document", DOCUMENT_ID_DETAIL, id);
                 change.documents.push(DocumentWrite::Delete(id));
@@ -799,7 +800,10 @@ pub(crate) fn edit_files<T>(
                 }
                 continue;
             }
-            FileEdit::Replace(id, file) => (Some(place(&rows, id)?), file),
+            FileEdit::Replace(id, file) => {
+                place(&fresh.documents, id)?;
+                (Some(place(&rows, id)?), file)
+            }
             FileEdit::Add(file) => (None, file),
         };
         if at.is_none() && rows.len() >= MAX_ITEMS {

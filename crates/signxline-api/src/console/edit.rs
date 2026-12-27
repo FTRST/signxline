@@ -209,7 +209,12 @@ pub(super) async fn apply_batch(
         }
     }
     // Those delete or reassign fields, so they come one at a time.
-    if !placed.is_empty() && (!destroyed.is_empty() || !leaving.is_empty()) {
+    if [placed.len(), destroyed.len(), leaving.len()]
+        .into_iter()
+        .filter(|&n| n > 0)
+        .count()
+        > 1
+    {
         return Err(invalid());
     }
     let target = Target::new(ctx.state, &writer, id, None);
@@ -222,7 +227,7 @@ pub(super) async fn apply_batch(
     }
     let mut change = crate::envelopes::draft_text(fresh, subject, message, target.now)?;
     crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
-    dependencies::validate_dependencies(&gathered, &destroyed, &mut change)?;
+    dependencies::validate_dependencies(ctx, &gathered, &destroyed, &mut change).await?;
     if let Some(notice) = notice {
         let default = ctx.state.config.default_expiry_days;
         crate::notices::edit_notices(fresh, notice, default, &mut change)?;

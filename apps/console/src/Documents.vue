@@ -71,7 +71,7 @@ async function choose(event: Event) {
   if (!file) return;
   input.value = "";
   if (old) await close();
-  await guard(attach(props.work.id, file, old && { id: old.file.id, deleteIds: old.ids }));
+  await guard(attach(props.work.id, file, old && { id: old.file.id, revision: old.file.source ?? old.file.revision, deleteIds: old.ids }));
 }
 async function again() {
   starting.value = true;
@@ -117,6 +117,7 @@ async function again() {
     </div>
     <button v-if="retryable" type="button" :disabled="starting" @click="again">{{ words.again }}</button>
     <p v-if="unprepared" role="alert">{{ words.unprepared }}</p>
+    <p v-if="work.fileChanged" role="alert">The file has changed. Check it and replace it again.</p>
     <p v-if="work.upload" :role="work.upload.failed ? 'alert' : 'status'">
       {{ work.upload.failed ? words.failed : words.sending }} <bdi>{{ visible(work.upload.file.name) }}</bdi>
     </p>

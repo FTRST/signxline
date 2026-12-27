@@ -1781,7 +1781,7 @@ pub(crate) struct Gathered {
 pub(crate) struct DocumentPlan {
     document_id: u32,
     file_extension: String,
-    transform: bool,
+    pub(crate) transform: bool,
     assign_to: Option<u32>,
     pub(crate) prepared: bool,
     pages: Option<Vec<PageBox>>,
@@ -2356,7 +2356,9 @@ pub(crate) async fn create_staged(
     let audit = audit_events(target, &new, &received, None, vec![])?;
     // Staging already inserted the blob metadata.
     write_rows(tx, target, &new, &rows, &[], &audit).await?;
-    commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[]).await
+    commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[])
+        .await
+        .map(|_| ())
 }
 
 pub(crate) fn draft_text(

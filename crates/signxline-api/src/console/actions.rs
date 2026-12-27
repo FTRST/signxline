@@ -33,6 +33,7 @@ pub(super) async fn confirm(
     input: ActionKey,
     bytes: &[u8],
     tried: Option<ApiError>,
+    losses: usize,
 ) -> Result<Confirmed, ApiError> {
     let writer = read::open(ctx, Operation::Act(input), input.id).await?;
     let invalid = || ApiError::InvalidRequestParameter;
@@ -57,6 +58,9 @@ pub(super) async fn confirm(
     }
     let revision = revision::current(ctx, &writer, input.id).await?;
     revision::compare(expected, &revision)?;
+    if losses >= 3 {
+        return Err(ApiError::Busy);
+    }
     let given: Confirmation = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     if given.proposal.action != input.action {
         return Err(invalid());

@@ -24,7 +24,7 @@ const words = {
   branches: "Who signs depends on earlier answers",
   branch: (signer: string, slot: string) => `${signer} signs as ${slot}, if:`,
   premise: (person: string, field: string, operator: string, value: string) => `${person} · ${field} · ${operator} ${value}`,
-  due: { send: "Will be sent", resume: "Pause ends", expire: "Expires" },
+  due: { reminder: "Reminder", warning: "Expiry warning", send: "Will be sent", resume: "Pause ends", expire: "Expires" },
 };
 const info = computed(() => props.snapshot.workflow);
 const locks = computed(() => props.snapshot.locks.map(lock => label(words.locks, lock.reason)));
@@ -51,7 +51,7 @@ const wait = (clock: Clock, as: { delay: (span: string) => string; at: (at: stri
     <h3>{{ labels.notices }}</h3>
     <p>{{ effect(snapshot.notice, snapshot.defaults).join(" ") }}</p>
   </template>
-  <p v-for="due in info.due" :key="due.kind">{{ label(words.due, due.kind) }}: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
+  <p v-for="(due, i) in info.due" :key="i">{{ label(words.due, due.kind) }}<template v-if="due.person"> · <bdi>{{ visible(due.person) }}</bdi></template>: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
   <section v-if="ruled">
     <h3>{{ words.title }}</h3>
     <p>{{ words.fixed }}</p>

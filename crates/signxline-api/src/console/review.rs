@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     envelopes::Gathered,
-    write::{Before, Guard, Target, WriteError, Writer, caused_mails},
+    write::{Before, Guard, Target, WriteError, Writer},
 };
 use aws_lc_rs::hmac;
 use base64::Engine;
@@ -64,10 +64,12 @@ struct Delivery {
 
 #[derive(Clone, Serialize)]
 struct MailInfo {
+    #[serde(skip_serializing_if = "String::is_empty")]
     name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     email: String,
     kind: &'static str,
-    /// `now`, `later` with their turn, or at the `end`.
+    /// A host waits briefly. A rule may still choose somebody else.
     when: &'static str,
 }
 
@@ -250,7 +252,7 @@ impl Trial {
         }
     }
 
-    pub async fn run(self, state: &ApiState) -> Result<Review, ApiError> {
+    pub async fn run(self, state: &ApiState) -> Result<Option<Review>, ApiError> {
         let rehearsal = Arc::new(Rehearsal {
             seal: self.seal,
             seen: OnceLock::new(),
@@ -264,7 +266,7 @@ impl Trial {
         };
         match trial.run(state).await {
             Err(WriteError::Stopped) => rehearsal.seen.get().cloned().ok_or(ApiError::Internal),
-            Err(WriteError::Lost) => Err(ApiError::RevisionChanged),
+            Err(WriteError::Lost) => return Ok(None),
             Err(WriteError::Refused(error)) => Ok(Review {
                 errors: vec![refused(error)?],
                 ..Review::default()
@@ -272,6 +274,7 @@ impl Trial {
             Err(error) => Err(error.into()),
             Ok(()) => Err(ApiError::internal("review", &"a review was committed")),
         }
+        .map(Some)
     }
 }
 
@@ -295,7 +298,12 @@ impl Seal {
             .into_iter()
             .map(|d| (d.id, d.revision))
             .collect();
-        let due: Vec<_> = review.deadlines.iter().map(|d| d.kind).collect();
+        let due: Vec<_> = review
+            .deadlines
+            .iter()
+            .filter(|d| d.person.is_none())
+            .map(|d| d.kind)
+            .collect();
         let parts = (
             &self.about,
             (&review.delivery, &review.mail, &review.warnings, due),
@@ -348,7 +356,6 @@ pub(super) async fn effects(
     before: Before<'_>,
     seal: &Seal,
 ) -> Result<Review, ApiError> {
-    let caused = caused_mails(tx, target, Some(before.fresh), before.after, before.resend).await?;
     let rows = Gathered::read_in(tx, target).await?.ok_or(ApiError::Busy)?;
     let fresh = &rows.fresh;
     let sender = tx
@@ -368,6 +375,13 @@ pub(super) async fn effects(
             (_, Some(h)) if kind != MailKind::Completed => (&h.name, &h.email),
             (Some(r), _) => (&r.name, &r.email),
         };
+        let when = if to.is_some_and(|r| slot == Some(r.recipient_id)) {
+            "maybe"
+        } else if host.is_some() && kind == MailKind::Invitation && when == "now" {
+            "soon"
+        } else {
+            when
+        };
         MailInfo {
             name: name.clone(),
             email: email.clone(),
@@ -376,7 +390,7 @@ pub(super) async fn effects(
         }
     };
     let mut mails = Vec::new();
-    for m in &caused.mails {
+    for m in &before.mails {
         let to = match m.to {
             MailTo::Sender => None,
             MailTo::Recipient(id) => Some(
@@ -396,7 +410,10 @@ pub(super) async fn effects(
             }
         }
         mails.push(mail(None, MailKind::Completed, "end"));
-        for r in people.iter().filter(|r| crate::complete::gets_copy(r)) {
+        for r in people
+            .iter()
+            .filter(|r| slot == Some(r.recipient_id) || crate::complete::gets_copy(r))
+        {
             mails.push(mail(Some(r), MailKind::Completed, "end"));
         }
     }
@@ -423,7 +440,7 @@ pub(super) async fn effects(
             .map(|id| format!("overlap:{id}"))
             .collect(),
         errors: Vec::new(),
-        deadlines: workflow::due(fresh)?,
+        deadlines: workflow::due(tx, fresh, target.now).await?,
     };
     review.token = Some(seal.token(&review, &rows, target.state)?);
     Ok(review)

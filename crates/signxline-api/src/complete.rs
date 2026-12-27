@@ -1694,14 +1694,16 @@ fn own_value(kind: TabType, r: &RecipientRow, printed: &str) -> String {
     }
 }
 
-/// The list with each of its items chosen in turn.
+/// Layout reads only the selected item. Copy the other properties once.
 fn choices(tab: &TabRow) -> impl Iterator<Item = TabRow> + '_ {
-    tab.props.list_items.iter().map(|item| {
-        let mut sample = tab.clone();
+    let mut base = tab.clone();
+    base.props.list_items.clear();
+    tab.props.list_items.iter().map(move |item| {
+        let mut sample = base.clone();
         sample.value = item.value.clone();
-        for i in &mut sample.props.list_items {
-            i.selected = i.value == item.value;
-        }
+        let mut selected = item.clone();
+        selected.selected = true;
+        sample.props.list_items.push(selected);
         sample
     })
 }

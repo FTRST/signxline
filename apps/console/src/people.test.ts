@@ -124,3 +124,27 @@ it("people leaves those alone whom a rule names", async () => {
   expect(button("Change Mina")).toBeUndefined();
   expect(button("Remove Mina")).toBeUndefined();
 });
+
+it("asks again when the open person changed", async () => {
+  await click("Change Mina");
+  await type("name", "Mine");
+  track(snap("2", { people: [person("1", "Other", 4)] }));
+  await nextTick();
+  await click("Apply");
+  expect(sent()).toEqual([]);
+  expect(root.querySelector("[role=alert]")?.textContent).toContain("other@example.test · Turn 4");
+  await click("Apply");
+  await saved(1);
+});
+
+it("stops a form for a removed person and hides Add under a rule", async () => {
+  await click("Change Mina");
+  track(snap("2", { people: [], workflow: { ruled: true } }));
+  await nextTick();
+  await click("Apply");
+  expect(root.textContent).toContain("no longer on the draft");
+  expect(sent()).toEqual([]);
+  await click("Cancel");
+  expect(button("Add a person")).toBeUndefined();
+  expect(root.textContent).toContain("Set by the rules");
+});

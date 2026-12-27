@@ -56,7 +56,7 @@ function open(person?: Person) {
   const work = props.work;
   leaving.value = undefined;
   tried.value = false;
-  work.form = { id: person?.id, kind: person?.kind ?? "signer", name: person?.name ?? "", email: person?.email ?? "",
+  work.form = { before: JSON.stringify(person), id: person?.id, kind: person?.kind ?? "signer", name: person?.name ?? "", email: person?.email ?? "",
     order: String(person?.order ?? Math.max(0, ...people.value.map(p => p.order)) + 1), code: "", clear: false };
   return show();
 }
@@ -68,13 +68,25 @@ function close() {
 async function apply() {
   const typed = form.value!;
   tried.value = true;
+  if (typed.id) {
+    const now = people.value.find(p => p.id === typed.id);
+    if (!now) {
+      typed.warning = "This person is no longer on the draft.";
+      return;
+    }
+    if (typed.before !== JSON.stringify(now)) {
+      typed.before = JSON.stringify(now);
+      typed.warning = `Now ${called(now)} · ${visible(now.email)} · ${words.turn(now.order)}. Apply again to replace these details.`;
+      return;
+    }
+  }
   if (!complete.value) return;
   const edit: PersonEdit = { op: "person", kind: typed.kind, name: typed.name.trim(),
     email: typed.email.trim(), order: Number(typed.order) };
   if (typed.id) edit.id = typed.id;
   if (typed.clear) edit.accessCode = "";
   else if (typed.code) edit.accessCode = typed.code;
-  await close();
+  void close();
   await save(edit);
 }
 function ask(person: Person) {
@@ -135,6 +147,7 @@ async function remove() {
           <label><input v-model="form.clear" name="clear" type="checkbox" /> {{ words.clear }}</label>
         </template>
         <p v-if="tried && !complete" role="alert">{{ words.invalid }}</p>
+        <p v-if="form.warning" role="alert">{{ form.warning }}</p>
         <button>{{ words.apply }}</button>
         <button type="button" @click="close">{{ words.cancel }}</button>
       </fieldset>
@@ -155,6 +168,7 @@ async function remove() {
       </template>
       <button type="button" @click="close">{{ words.cancel }}</button>
     </div>
+    <p v-else-if="work.base?.workflow?.ruled">{{ words.locked }}</p>
     <button v-else type="button" :disabled="locked" @click="open()">{{ words.add }}</button>
   </section>
 </template>

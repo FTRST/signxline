@@ -106,6 +106,26 @@ fn next_notice(c: &NoticeCursor, p: &Policy, now: i64) -> Option<(NoticeKind, i6
     reminder.map(|at| (NoticeKind::Reminder, at, c.next_index))
 }
 
+pub(crate) async fn upcoming(
+    tx: &mut dyn Tx,
+    w: &WorkflowRow,
+    r: &RecipientRow,
+    now: i64,
+) -> Result<Option<(&'static str, i64)>, ApiError> {
+    if !active(r) || w.notification.is_none() {
+        return Ok(None);
+    }
+    let Some(cursor) = tx
+        .notice_cursor(w.account_id, w.envelope_id, r.recipient_id_guid)
+        .await
+        .map_err(store_error)?
+    else {
+        return Ok(None);
+    };
+    let policy = Policy::read(w).map_err(store_error)?;
+    Ok(next_notice(&cursor, &policy, now).map(|(kind, at, _)| (kind.name(), at)))
+}
+
 fn active(r: &RecipientRow) -> bool {
     r.client_user_id.is_none()
         && r.kind.can_act()

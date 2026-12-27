@@ -2,9 +2,9 @@ import { createApp, h, nextTick } from "vue";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { accept, affected, clearSession, type Session, type Snapshot } from "./api";
 import Documents from "./Documents.vue";
-import { dirty, keep, track, work } from "./queue";
+import { attach, dirty, keep, track, work } from "./queue";
 
-const documents = ["lease.pdf", "terms.pdf"].map((name, i) => ({ id: String(i + 1), name, revision: "1", state: "ready" as const, pages: 1 }));
+const documents = ["lease.pdf", "terms.pdf"].map((name, i) => ({ id: String(i + 1), name, source: "original", revision: "1", state: "ready" as const, pages: 1 }));
 const field = (id: string, parent: string, source = "ordinary") => ({ id, parent, source, protected: source !== "ordinary" });
 const snap = (revision: string, more: object = {}) => ({ id: "a", version: revision, revision, subject: "", message: "",
   owner: "Pat", status: "created", rights: ["save"], locks: [], turns: [], files: [], completion: "none", notice: { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 },
@@ -84,7 +84,7 @@ it("documents repeats a lost upload and then replaces the file", async () => {
   expect(dirty()).toBe(true);
   expect(button("Remove terms.pdf")!.disabled).toBe(true);
   // Someone else's save, loaded meanwhile, keeps the file.
-  track(snap("5"));
+  track(snap("5", { documents: documents.map(d => ({ ...d, revision: "prepared" })) }));
   await nextTick();
   expect(root.textContent).toContain("new.pdf");
   fetch.mockResolvedValueOnce(ok({ handle: "opaque" })).mockResolvedValueOnce(saved("6", { dependencies: [], missing: [], fields: [], fieldTypes: [] }));
@@ -95,4 +95,39 @@ it("documents repeats a lost upload and then replaces the file", async () => {
   expect(second.body.get("envelopeId")).toBe("a");
   expect(second.body.get("file").name).toBe("new.pdf");
   expect(edits()).toEqual([['"5"', [{ op: "replaceFile", id: "1", handle: "opaque", deleteIds: ["x", "y"] }]]]);
+});
+
+it.each([{ documents: [] }, { documents: [{ ...documents[0], source: "other" }] }, { dependencies: [] }])(
+  "drops a replacement when its file or fields changed", async more => {
+    const old = { id: "1", revision: "original", deleteIds: ["x", "y"] };
+    const file = new File(["a"], "new.pdf");
+    track(snap("2", more));
+    await attach("a", file, old);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(root.textContent).toContain("file has changed");
+    track(snap("3"));
+    let finish!: (value: unknown) => void;
+    const uploaded = new Promise(resolve => { finish = resolve; });
+    let started!: () => void;
+    const start = new Promise<void>(resolve => { started = resolve; });
+    fetch.mockImplementationOnce(() => { started(); return uploaded; });
+    const saving = attach("a", file, old);
+    await start;
+    track(snap("4", more));
+    finish(ok({ handle: "opaque" }));
+    await saving;
+    expect(edits()).toEqual([]);
+    expect(work("a")!.upload).toBeUndefined();
+    expect(root.textContent).toContain("file has changed");
+  });
+
+it.each(["upload", "save"])("drops a stale replacement after a 412 during %s", async phase => {
+  if (phase === "save") fetch.mockResolvedValueOnce(ok({ handle: "stored" }));
+  fetch.mockResolvedValueOnce(Response.json({ errorCode: "REVISION_CHANGED" }, { status: 412 }))
+    .mockResolvedValueOnce(ok(snap("2", { documents: [{ ...documents[0], source: "changed" }] })));
+  await attach("a", new File(["a"], "new.pdf"), { id: "1", revision: "original", deleteIds: ["x", "y"] });
+  expect(work("a")!.pending).toEqual([]);
+  expect(work("a")!.upload).toBeUndefined();
+  expect(root.textContent).toContain("file has changed");
+  expect(button("Try again")).toBeUndefined();
 });

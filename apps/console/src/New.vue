@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { LostSession, Refused } from "./api";
-import { choose, create, creation } from "./queue";
+import { choose, create, creation, CreationExpired } from "./queue";
 import { mayLeave, visible } from "./switch";
 
 const emit = defineEmits<{ back: []; open: [id: string]; lost: [] }>();
@@ -9,6 +9,7 @@ const words = {
   title: "New envelope", file: "First file", create: "Create draft", busy: "Saving",
   saved: "Saved", open: "Open draft", back: "Back to envelopes",
   failed: "Could not save the file. Check the file and try again.",
+  expired: "We can no longer tell if the draft was created. Check your drafts first. Choosing the file again starts a new draft.",
   uncertain: "The save could not be confirmed. Try again: no second draft is made.",
   abandon: "Discard the chosen file?",
 };
@@ -19,7 +20,9 @@ const saved = ref("");
 
 function select(event: Event) {
   error.value = "";
-  choose((event.target as HTMLInputElement).files?.[0]);
+  const input = event.target as HTMLInputElement;
+  choose(input.files?.[0]);
+  input.value = "";
 }
 function leave() {
   if (!mayLeave(!!creation.value, !!creation.value && window.confirm(words.abandon))) return;
@@ -34,6 +37,7 @@ async function start() {
     saved.value = await create() ?? "";
   } catch (failure) {
     if (failure instanceof LostSession) emit("lost");
+    else if (failure instanceof CreationExpired) error.value = words.expired;
     else error.value = failure instanceof Refused && failure.final ? words.failed : words.uncertain;
   } finally { busy.value = false; }
 }

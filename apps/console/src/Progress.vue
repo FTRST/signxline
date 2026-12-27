@@ -119,9 +119,11 @@ async function load(keep = false) {
         if (active && error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") clearEnvelope();
         throw error;
       };
+      const before = draft.value;
+      const revision = before?.revision;
       const [data, events] = await Promise.all([snapshot(props).catch(guard), history(props).catch(guard)]);
       if (!active || unavailable.value) return;
-      if (data.version !== events.version) continue;
+      if (before !== draft.value || revision !== draft.value?.revision || data.version !== events.version) continue;
       log.value = events;
       detail.value = data;
       track(data);
@@ -179,7 +181,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
-  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @stale="load(true)" @resolved="heading?.focus()" @sent="sent" />
+  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="heading?.focus()" @sent="sent" />
   <template v-if="detail">
     <p v-for="text in stage" :key="text" role="status">{{ text }}</p>
     <dl>
@@ -187,7 +189,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
       <dt>{{ en.status }}</dt><dd>{{ label(en.statuses, detail.status) }}</dd>
       <template v-if="!draft"><dt>{{ words.message }}</dt><dd><bdi>{{ visible(detail.message) }}</bdi></dd></template>
     </dl>
-    <Pages v-if="!draft && detail.documents.length" :snapshot="detail" @lost="emit('lost')" @stale="load(true)" />
+    <Pages v-if="!draft && detail.documents.length" :snapshot="detail" @lost="emit('lost')" @unavailable="clearEnvelope" @stale="load(true)" />
     <h3>{{ words.turns }}</h3>
     <section v-for="[order, people] in groups" :key="order">
       <h4>{{ words.order(order) }}</h4>

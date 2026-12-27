@@ -188,7 +188,7 @@ pub(crate) trait Guard: Send + Sync {
         Ok(())
     }
 
-    /// Once all is written but the mails, right before the commit.
+    /// After the mails and their notice cursors are written, before commit.
     async fn last(
         &self,
         tx: &mut dyn Tx,
@@ -200,8 +200,7 @@ pub(crate) trait Guard: Send + Sync {
 /// What the rows don't show once they are written.
 pub(crate) struct Before<'a> {
     pub(crate) fresh: &'a Fresh,
-    pub(crate) after: &'a EnvelopeState,
-    pub(crate) resend: bool,
+    pub(crate) mails: Vec<mail::Mail>,
 }
 
 /// What keeps a signer whose session holds from the envelope (Plan 1.5 spec
@@ -2326,15 +2325,7 @@ where
     if decision.is_some_and(|d| d.chosen.is_none()) {
         tell_sender(&mut *tx, target, mail::MailKind::NoMatch).await?;
     }
-    if let Some(guard) = &target.writer.guard {
-        let before = Before {
-            fresh: &fresh,
-            after: &change.state,
-            resend: change.resend,
-        };
-        guard.last(&mut *tx, target, before).await?;
-    }
-    commit_route(
+    let mails = commit_route(
         &mut *tx,
         target,
         Some(&fresh),
@@ -2344,6 +2335,13 @@ where
         &connect_events,
     )
     .await?;
+    if let Some(guard) = &target.writer.guard {
+        let before = Before {
+            fresh: &fresh,
+            mails,
+        };
+        guard.last(&mut *tx, target, before).await?;
+    }
     if reset && policy.as_ref().and_then(|p| p.expires_at).is_some() {
         crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?;
     }
@@ -2683,6 +2681,7 @@ async fn apply_locked(
         &events,
     )
     .await
+    .map(|_| ())
 }
 
 /// The planned time of a send has come: `tx` holds the envelope's lock and has
@@ -2785,9 +2784,9 @@ pub(crate) async fn commit_route(
     after: &EnvelopeState,
     resend: bool,
     events: &[(signxline_core::connect::ConnectEvent, Option<u32>)],
-) -> Result<(), ApiError> {
+) -> Result<Vec<mail::Mail>, ApiError> {
     if before.is_some_and(|f| f.failed() && f.envelope.status == after.status) {
-        return Ok(());
+        return Ok(vec![]);
     }
     if after.all_acted() {
         let version = before.map_or(envelope.version, |f| f.envelope.version + 1);
@@ -2795,8 +2794,9 @@ pub(crate) async fn commit_route(
             .await
             .map_err(store_error)?;
     }
-    queue_mails(tx, target, before, after, resend).await?;
-    connect::enqueue(tx, target, envelope.sender_user_id, events).await
+    let mails = queue_mails(tx, target, before, after, resend).await?;
+    connect::enqueue(tx, target, envelope.sender_user_id, events).await?;
+    Ok(mails)
 }
 
 /// The session of `grant`, if it still holds and is one of this envelope. The
@@ -3016,7 +3016,7 @@ pub(crate) async fn queue_mails(
     before: Option<&Fresh>,
     after: &EnvelopeState,
     resend: bool,
-) -> Result<(), ApiError> {
+) -> Result<Vec<mail::Mail>, ApiError> {
     let Caused { mails, rows } = caused_mails(tx, target, before, after, resend).await?;
     let account = target.account().id;
     let envelope_id = target.envelope_id;
@@ -3033,7 +3033,7 @@ pub(crate) async fn queue_mails(
         None => false,
     };
     let mut warned = Vec::new();
-    for mail in mails {
+    for mail in &mails {
         if late
             && mail.kind == mail::MailKind::Invitation
             && let MailTo::Recipient(id) = mail.to
@@ -3077,7 +3077,7 @@ pub(crate) async fn queue_mails(
         )
         .await?;
     }
-    Ok(())
+    Ok(mails)
 }
 pub(crate) async fn enqueue_mail(tx: &mut dyn Tx, row: &MailRow) -> Result<(), ApiError> {
     enqueue_mail_at(tx, row, None).await

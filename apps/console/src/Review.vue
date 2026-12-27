@@ -3,12 +3,12 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { act } from "./actions";
 import { LostSession, Refused, review, type Delivery, type MailInfo, type Problem, type Review, type Snapshot } from "./api";
 import { label, localInstant, zone } from "./display";
-import { changed, flush, gone, work as current, type Work } from "./queue";
+import { changed, flush, work as current, type Work } from "./queue";
 import { effect, kinds, labels, place } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
-const emit = defineEmits<{ lost: []; stale: []; close: []; show: [problem: Problem]; sent: [snapshot: Snapshot] }>();
+const emit = defineEmits<{ unavailable: []; lost: []; stale: []; close: []; show: [problem: Problem]; sent: [snapshot: Snapshot] }>();
 const count = new Intl.NumberFormat();
 const words = {
   title: "Review before sending", back: "Back to editing", again: "Review again", nothing: "Nothing has been sent.",
@@ -36,7 +36,7 @@ const words = {
     PDF_VALIDATION_FAILED: "can't be completed: a text in it or in its fields can't be drawn." },
   person: { role: "has a role without a name or an email address." },
   field: { clipped: "The text doesn't fit into the field, not even in the smallest size. Make the field larger or the text shorter." },
-  text: { missing: "is required and is in none of the files." },
+  text: { missing: "may be the missing text that caused preparation to fail." },
   other: (code: string) => `The server refused it: ${code}`,
   warnings: "Please check", overlap: "This field overlaps another one.",
   files: "Files", pages: (n: number) => n === 1 ? "1 page" : `${count.format(n)} pages`,
@@ -51,10 +51,10 @@ const words = {
   fields: "Fields", noFields: "No fields.",
   copied: "Gets the completed files by email.", uncopied: "Doesn't get the completed files by email.",
   subject: "Subject", body: "Message",
-  mails: "Emails", when: { now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
+  mails: "Emails", when: { soon: "Within a few minutes, unless the application opens the page itself", maybe: "Only if the rule selects this person", now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
   nobody: "None.", someone: "Not known yet",
   mail: { invitation: "Invitation", completed: "Completed files" },
-  deadlines: "Deadlines", due: { send: "Will be sent", resume: "Pause ends", expire: "Expires" },
+  deadlines: "Deadlines", due: { reminder: "Reminder", warning: "Expiry warning", send: "Will be sent", resume: "Pause ends", expire: "Expires" },
   counted: "The time until it expires is counted from now here, but starts when the envelope is sent.",
 };
 type Phase = keyof typeof words.phases;
@@ -83,8 +83,10 @@ async function run() {
     if (!now || changed(now)) return void (phase.value = "unsaved");
     if (preparing.value) return void (phase.value = "preparing");
     phase.value = "asking";
-    const answer = await review({ id: now.id, revision: now.revision, proposal: { action: "send" } });
+    const revision = now.revision;
+    const answer = await review({ id: now.id, revision, proposal: { action: "send" } });
     if (stopped()) return;
+    if (current(now.id)?.revision !== revision) return void (phase.value = "changed");
     made.value = answer;
     phase.value = "done";
   } catch (error) {
@@ -92,7 +94,7 @@ async function run() {
     if (error instanceof LostSession) return emit("lost");
     phase.value = "failed";
     if (!(error instanceof Refused)) return;
-    if (error.code === "ENVELOPE_DOES_NOT_EXIST") return gone(props.work.id);
+    if (error.code === "ENVELOPE_DOES_NOT_EXIST") return emit("unavailable");
     if (error.status === 503) phase.value = "busy";
     else if (error.final) {
       phase.value = "changed";
@@ -117,7 +119,7 @@ async function confirm(again = false) {
   } catch (error) {
     if (!active) return;
     if (error instanceof LostSession) return emit("lost");
-    if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") return gone(item.id);
+    if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") return emit("unavailable");
     // It was refused for good. A new review says why, or shows what is different.
     differs.value = true;
     if (error instanceof Refused && error.code !== "REVIEW_CHANGED") emit("stale");
@@ -166,8 +168,9 @@ const groups = computed(() => {
   for (const one of made.value?.delivery ?? []) all.set(one.order, [...all.get(one.order) ?? [], one]);
   return [...all];
 });
-const mails = computed(() => (["now", "later", "end"] as const).map(when =>
-  ({ when, rows: made.value?.mail.filter(m => m.when === when) ?? [] as MailInfo[] })));
+const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const).map(when =>
+  ({ when, rows: made.value?.mail.filter(m => m.when === when) ?? [] as MailInfo[] }))
+  .filter(({ when, rows }) => rows.length || (when !== "maybe" && when !== "soon")));
 </script>
 
 <template>
@@ -215,8 +218,8 @@ const mails = computed(() => (["now", "later", "end"] as const).map(when =>
                 <template v-if="person(one.id)?.role"> · <bdi>{{ visible(person(one.id)!.role!) }}</bdi></template>
               </p>
               <p>{{ label(words.methods, one.method) }} <template v-if="person(one.id)?.hasCode">{{ words.code }}</template>
-                {{ one.completionCopy ? words.copied : words.uncopied }}</p>
-              <dl v-if="one.method !== 'copy'">
+                <template v-if="one.method !== 'decided'">{{ one.completionCopy ? words.copied : words.uncopied }}</template></p>
+              <dl>
                 <dt>{{ words.subject }}</dt><dd><bdi>{{ visible(one.subject) }}</bdi></dd>
                 <template v-if="one.body"><dt>{{ words.body }}</dt><dd class="body"><bdi>{{ one.body }}</bdi></dd></template>
               </dl>
@@ -234,12 +237,12 @@ const mails = computed(() => (["now", "later", "end"] as const).map(when =>
           <p v-if="!rows.length">{{ words.nobody }}</p>
           <ul v-else>
             <li v-for="(row, i) in rows" :key="i">
-              {{ label(words.mail, row.kind) }}: <bdi>{{ visible(row.name) || words.someone }}</bdi> <bdi>{{ visible(row.email) }}</bdi>
+              {{ label(words.mail, row.kind) }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
             </li>
           </ul>
         </template>
         <h4>{{ words.deadlines }}</h4>
-        <p v-for="due in made.deadlines" :key="due.kind + due.at">{{ label(words.due, due.kind) }}: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
+        <p v-for="(due, i) in made.deadlines" :key="i">{{ label(words.due, due.kind) }}<template v-if="due.person"> · <bdi>{{ visible(due.person) }}</bdi></template>: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
         <p v-if="made.deadlines.some(d => d.kind === 'expire')">{{ words.counted }}</p>
         <p>{{ labels.notices }}: {{ effect(base.notice, base.defaults).join(" ") }}</p>
         <p v-if="plan">{{ words.planned(localInstant(plan.at, zone)) }} <template v-if="pause">{{ words.both }}</template></p>

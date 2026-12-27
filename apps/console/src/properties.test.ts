@@ -211,3 +211,40 @@ it("properties wait together with moves", async () => {
   await flush("a");
   expect(batches[0].map(e => e.op)).toEqual(["place", "duplicate", "duplicate", "properties", "delete"]);
 });
+
+it("asks before applying typed settings over newer settings", async () => {
+  await mount();
+  await choose(0);
+  await enter("text", "Mine");
+  await choose(1);
+  now = [{ ...text, label: "New" }, ...group];
+  track(snap("2"));
+  await settle();
+  await choose(0);
+  await press("Apply the settings");
+  expect(batches).toEqual([]);
+  expect(root.textContent).toContain("“New” changed");
+  await press("Apply the settings");
+  expect(batches).toHaveLength(1);
+});
+
+it("forgets typed settings on every deleted radio", async () => {
+  await mount();
+  await choose(2);
+  await enter("label", "Typed");
+  await choose(1);
+  await press("Delete");
+  expect(changed(work("a")!)).toBe(false);
+});
+
+it("uses the shown position until a move", async () => {
+  now = [{ ...text, shown: mark }, ...group];
+  await mount();
+  const first = fields(work("a")!);
+  expect(overlaps(first).get(first[0])).toEqual([first[1]]);
+  const boxes = root.querySelectorAll<HTMLElement>(".field.covered");
+  expect(boxes).toHaveLength(2);
+  expect(boxes[0].style.cssText).toBe(boxes[1].style.cssText);
+  enqueue("a", [{ op: "place", ...at, id: "t", type: "text", box: { ...box, x: 5 } }]);
+  expect(overlaps(fields(work("a")!)).size).toBe(0);
+});

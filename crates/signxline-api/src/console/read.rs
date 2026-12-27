@@ -106,7 +106,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         .ok_or(ApiError::Busy)?;
     let job = preparation::job(ctx.tx, &gathered.fresh.envelope).await?;
     let documents = preparation::preparation(ctx.state, &gathered, job.as_deref());
-    let dependencies = dependencies::dependencies(&gathered)?;
+    let dependencies = dependencies::dependencies(&gathered, &documents)?;
     let people = people::people(&gathered.fresh);
     let held = people::held(&gathered);
     let fields = fields::fields(&gathered);

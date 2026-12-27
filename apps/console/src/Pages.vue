@@ -13,7 +13,7 @@ import { kinds, place as where } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ snapshot: Snapshot; work?: Work }>();
-const emit = defineEmits<{ lost: []; stale: [] }>();
+const emit = defineEmits<{ unavailable: []; lost: []; stale: [] }>();
 const count = new Intl.NumberFormat();
 const words = {
   title: "Pages", file: "File", page: "Page", zoom: "Zoom", fit: "Fit the width",
@@ -30,7 +30,7 @@ const words = {
   placed: (kind: string, at: string) => `${kind}: ${at}`, cancelled: "Cancelled. Nothing was changed.",
   move: "Move this field", resize: "Change the size of this field",
   missing: "Fields without a place",
-  required: (text: string) => `The text “${text}” may be missing in the files. It is required.`,
+  required: (text: string) => `Preparation failed because a required text was missing. It may be “${text}”.`,
   absent: (text: string) => `The text “${text}” is in none of the files. The field is left out.`,
 };
 const zooms = [50, 75, 100, 150, 200];
@@ -67,7 +67,7 @@ const here = computed(() => fields.value.filter(f => f.page === number.value));
 
 function refused(error: unknown) {
   if (error instanceof LostSession) emit("lost");
-  // The file may have changed, or the envelope may be gone.
+  else if (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST") emit("unavailable");
   else if (error instanceof Refused && error.final) emit("stale");
 }
 
@@ -196,7 +196,7 @@ function duplicate() {
 }
 function remove() {
   const { id } = current.value!;
-  keep(props.work!, id);
+  for (const f of groupOf(current.value!, fields.value)) keep(props.work!, f.id);
   save({ op: "delete", id });
   marked.value = undefined;
   said.value = words.deleted;
@@ -282,7 +282,7 @@ watch(() => here.value.map(f => f.id).join(), async () => {
   await nextTick();
   if (mine && held!.isConnected && document.activeElement !== held) held!.focus({ preventScroll: true });
 });
-const boxOf = (field: FieldInfo) => drag.value?.field?.id === field.id && drag.value.box ? drag.value.box : field.box;
+const boxOf = (field: FieldInfo) => drag.value?.field?.id === field.id && drag.value.box ? drag.value.box : field.shown ?? field.box;
 const described = (field: FieldInfo) => `${kind(field.type)}, ${person(field.ownerId)}, ${where.at(field.box.x, field.box.y)}`;
 
 function measure() {
@@ -380,7 +380,7 @@ onBeforeUnmount(() => {
     <template v-if="snapshot.missing.length">
       <h4>{{ words.missing }}</h4>
       <ul>
-        <li v-for="source in snapshot.missing" :key="source.id">
+        <li v-for="source in snapshot.missing" :key="source.id" :id="`text-${source.id}`" tabindex="-1">
           {{ kind(source.kind) }} · <bdi>{{ person(source.personId) }}</bdi> ·
           <bdi>{{ (source.required ? words.required : words.absent)(visible(source.query)) }}</bdi>
         </li>

@@ -183,6 +183,7 @@ export async function download(input: FileKey): Promise<Blob> {
 /** A page as it is displayed, in 1/72 inch. The server has turned it already. */
 export interface PageInfo { number: number; width: number; height: number; widths: number[] }
 export interface FieldInfo extends Id, Spot {
+  shown?: Box;
   label: string; source: "ordinary" | "anchor" | "imported"; query?: string;
   /** The options with the same one belong together. Their label is the name of their group. */
   groupId?: string;
@@ -263,6 +264,7 @@ export interface Notice { defaults: boolean; remind: boolean; delay: number; rep
 export interface Clock { delay?: string; at?: string }
 /** The rules of an envelope, for display only. */
 export interface WorkflowInfo {
+  ruled?: boolean;
   phase: string;
   /** What a sent envelope waits for before anybody is invited. */
   waits: ("schedule" | "pause")[];
@@ -272,7 +274,7 @@ export interface WorkflowInfo {
   schedule?: Clock;
   bulk?: string;
   branches: { slot: string; signer: string; when: { person: string; field: string; operator: string; value?: string }[] }[];
-  due: { kind: string; at: string }[];
+  due: { kind: string; at: string; person?: string }[];
 }
 export interface Batch { edits: Edit[] }
 export interface RequestKey { requestId: string }
@@ -341,12 +343,12 @@ export interface Proposal { action: "send" }
 export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
 export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
 /** Sent `now`, `later` with their turn, or at the `end`. */
-export interface MailInfo { name: string; email: string; kind: string; when: "now" | "later" | "end" }
+export interface MailInfo { name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
 export interface Problem { target: "envelope" | "file" | "person" | "field" | "text"; path: string; message: string }
 /** What an action would do. Without a token it can't be confirmed. */
 export interface Review {
   token?: string; delivery: Delivery[]; mail: MailInfo[]; warnings: string[]; errors: Problem[];
-  deadlines: { kind: string; at: string }[];
+  deadlines: { kind: string; at: string; person?: string }[];
 }
 
 /** Changes nothing on the server. */
@@ -370,6 +372,7 @@ export function affected(id: string, rows: Dependency[]): string[] {
 }
 
 export interface DocumentInfo {
+  source?: string;
   id: string;
   name: string;
   revision: string;

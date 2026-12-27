@@ -7,11 +7,11 @@ import Notices from "./Notices.vue";
 import Pages from "./Pages.vue";
 import People from "./People.vue";
 import Review from "./Review.vue";
-import { discard, enqueue, flush, local, valid, type Work } from "./queue";
+import { discard, enqueue, flush, local, valid, type as forget, type Work } from "./queue";
 import { labels } from "./strings";
 
 const props = defineProps<{ work: Work }>();
-const emit = defineEmits<{ lost: []; discarded: []; resolved: []; stale: []; sent: [snapshot: Snapshot] }>();
+const emit = defineEmits<{ unavailable: []; lost: []; discarded: []; resolved: []; stale: []; sent: [snapshot: Snapshot] }>();
 const words = {
   title: "Email", save: "Save", retry: "Try again", discard: "Discard my changes", review: "Review before sending",
   long: "The message can have at most 10,000 characters.",
@@ -19,6 +19,8 @@ const words = {
   states: { saved: "Saved", unsaved: "Unsaved changes", saving: "Saving…", failed: "Not saved",
     conflict: "Not saved. Your decision is needed." },
 };
+const removed = computed(() => Object.values(props.work.settings ?? {})
+  .filter(edit => !props.work.base?.fields.some(f => f.id === edit.id)));
 const tooLong = computed(() => !valid({ op: "setMessage", value: local(props.work, "setMessage") }));
 
 // An action with an unknown outcome is settled first.
@@ -32,7 +34,7 @@ async function close() {
 }
 async function show({ target, path }: Problem) {
   await close();
-  if (target === "file" || target === "person") document.getElementById(`${target}-${path}`)?.focus();
+  if (target === "file" || target === "person" || target === "text") document.getElementById(`${target}-${path}`)?.focus();
   else await pages.value?.show(path);
 }
 watch(() => props.work.halted, (now, before) => { if (before && !now) emit("resolved"); });
@@ -52,11 +54,15 @@ function store() {
 <template>
   <Conflict v-if="work.halted" :work="work" @lost="emit('lost')" @discarded="emit('discarded')" @retry="store" />
   <template v-else>
-  <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @stale="emit('stale')" @sent="emit('sent', $event)" />
+  <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" @sent="emit('sent', $event)" />
   <div v-show="!reviewing">
   <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
   <People v-if="work.base" :work="work" @lost="emit('lost')" />
-  <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @stale="emit('stale')" />
+  <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
+  <p v-for="edit in removed" :key="edit.id" role="alert">
+    The field “<bdi>{{ edit.label }}</bdi>” is gone. Its settings can't be applied.
+    <button type="button" @click="forget(work, edit.id)">Discard these settings</button>
+  </p>
   <Notices v-if="work.base" :work="work" @store="store" />
   <form @submit.prevent="store">
     <h3>{{ words.title }}</h3>
@@ -70,7 +76,7 @@ function store() {
         @input="edit('setMessage', $event)" @blur="store" />
     </label>
     <p v-if="tooLong" id="message-error" role="alert">{{ words.long }}</p>
-    <p role="status">{{ words.states[work.state] }}</p>
+    <p role="status">{{ words.states[work.refused && work.state === "saved" ? "failed" : work.state] }}</p>
     <p v-if="work.state === 'failed'" role="alert">{{ words.failure }}</p>
     <button :disabled="work.state === 'saving' || work.state === 'saved'">
       {{ work.state === "failed" ? words.retry : words.save }}

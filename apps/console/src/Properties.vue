@@ -34,9 +34,16 @@ const stored = computed(() => current(props.field, props.fields));
 const copy = (edit: PropertiesEdit): PropertiesEdit => JSON.parse(JSON.stringify(edit));
 const form = ref(copy(props.work.settings?.[props.field.id] ?? stored.value));
 const touched = computed(() => !same(form.value, stored.value));
-watch(stored, (now, before) => { if (same(form.value, before)) form.value = copy(props.work.settings?.[now.id] ?? now); });
+watch(stored, (now, before) => {
+  if (same(form.value, before)) form.value = copy(props.work.settings?.[now.id] ?? now);
+  if (same(form.value, now)) keep(props.work, now.id);
+});
 // Kept while another field is looked at, and counted as not saved.
-watch(form, now => keep(props.work, touched.value ? copy(now) : now.id), { deep: true });
+const warning = ref(false);
+watch(form, now => {
+  warning.value = false;
+  keep(props.work, touched.value ? copy(now) : now.id, stored.value);
+}, { deep: true });
 
 const has = (name: string) => applicable(props.field.type).includes(name);
 const list = computed(() => props.field.type === "list");
@@ -63,6 +70,14 @@ function choose(chosen: number) {
 }
 function apply() {
   if (wrong.value) return;
+  const originals = props.work.originals;
+  const now = stored.value;
+  if (originals?.[now.id] && !same(originals[now.id], now)) {
+    originals[now.id] = copy(now);
+    warning.value = true;
+    return;
+  }
+  warning.value = false;
   const { props: p, ...edit } = copy(form.value);
   // An empty input is the default. A text may be empty on purpose.
   const given = Object.entries(p).filter(([, v]) => v !== "" && v !== null);
@@ -127,6 +142,7 @@ function apply() {
       </fieldset>
       <p v-if="wrong" role="alert">{{ words.problems[wrong] }}</p>
       <div class="wide">
+        <p v-if="warning" role="alert">The settings for “{{ stored.label }}” changed. Apply again to replace them.</p>
         <button :disabled="!touched || !!wrong">{{ words.apply }}</button>
         <button type="button" :disabled="!touched" @click="form = copy(stored)">{{ words.reset }}</button>
         <button type="button" :disabled="locked || !page" @click="emit('duplicate')">{{ words.duplicate }}</button>

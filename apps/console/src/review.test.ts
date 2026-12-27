@@ -18,12 +18,13 @@ const base = {
 } as unknown as api.Snapshot;
 const ready = { ...base, documents: [{ ...base.documents[0], state: "ready" as const, pages: 1 }] };
 const full: api.Review = {
-  token: "secret", errors: [], warnings: ["overlap:f"], deadlines: [{ kind: "expire", at: "2027-05-01T10:00:00Z" }],
+  token: "secret", errors: [], warnings: ["overlap:f"], deadlines: [{ kind: "expire", at: "2027-05-01T10:00:00Z" }, { kind: "reminder", person: "Jo", at: "2027-04-01T10:00:00Z" }],
   delivery: [
     { id: "1", order: 1, method: "application", subject: "Lease", body: "", completionCopy: false },
+    { id: "3", order: 2, method: "copy", subject: "Copy subject", body: "Copy message", completionCopy: true },
     { id: "2", order: 1, method: "mail", subject: "Private", body: "Two\nlines", completionCopy: true },
   ],
-  mail: [{ name: "Jo", email: "jo@example.test", kind: "invitation", when: "now" },
+  mail: [{ kind: "invitation", when: "maybe" }, { kind: "invitation", when: "soon", name: "Host" }, { name: "Jo", email: "jo@example.test", kind: "invitation", when: "now" },
     { name: "Pat", email: "pat@example.test", kind: "completed", when: "end" }],
 };
 
@@ -32,7 +33,7 @@ async function open(start: api.Snapshot, answers: (Response | object)[]) {
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     if (url.includes("/pages")) return Response.json({ pages: [] });
     asked.push([url, init]);
-    const next = answers.shift();
+    const next = await answers.shift();
     if (!next) throw new Error("Unexpected request " + url);
     return next instanceof Response ? next : Response.json(next);
   }));
@@ -41,16 +42,17 @@ async function open(start: api.Snapshot, answers: (Response | object)[]) {
   track(start);
   const root = document.createElement("div");
   document.body.append(root);
+  const unavailable = vi.fn();
   const stale = vi.fn();
   const sent = vi.fn();
-  const app = createApp({ render: () => work("a") && h(Draft, { work: work("a")!, onStale: stale, onSent: sent }) });
+  const app = createApp({ render: () => work("a") && h(Draft, { work: work("a")!, onStale: stale, onSent: sent, onUnavailable: unavailable }) });
   app.mount(root);
   const press = async (text: string) => {
     [...root.querySelectorAll("button")].find(b => b.textContent!.trim() === text)!.click();
     await nextTick();
   };
   const close = () => { app.unmount(); root.remove(); keep(); api.clearSession(); vi.unstubAllGlobals(); };
-  return { root, asked, press, stale, sent, close };
+  return { root, asked, press, stale, sent, unavailable, close };
 }
 const shown = (root: HTMLElement) => (root.querySelector("section") as HTMLElement).textContent!;
 
@@ -66,8 +68,8 @@ it("review waits for the files, then shows who is told what and when", async () 
     expect([url, request.method, request.body, new Headers(request.headers).get("If-Match")])
       .toEqual(["/console/api/envelopes/a/review", "POST", '{"action":"send"}', '"1"']);
     const text = shown(root);
-    for (const part of ["Your own application has to open", "Has to enter an access code", "Private", "Two\nlines", "lease.pdf · 1 page",
-      "Text · Jo · Page 1: This field overlaps", "Invitation: Jo", "Completed files: Pat", "Expires:", "1 field"]) expect(text).toContain(part);
+    for (const part of ["Your own application has to open", "Has to enter an access code", "Private", "Two\nlines", "Copy subject", "Copy message", "Within a few minutes", "Only if the rule", "lease.pdf · 1 page",
+      "Text · Jo · Page 1: This field overlaps", "Invitation: Jo", "Completed files: Pat", "Expires:", "Reminder · Jo", "1 field"]) expect(text).toContain(part);
     expect(text).not.toContain("secret");
     // The editor can't change what is under review.
     expect((root.querySelector("form")!.closest("div[style]") as HTMLElement).style.display).toBe("none");
@@ -88,7 +90,7 @@ it("review names each error, leads to it and offers no confirmation", async () =
     await press("Review before sending");
     await vi.waitFor(() => expect(shown(root)).toContain("put right first"));
     const text = shown(root);
-    for (const part of ["Jo has a role without a name", "“Sign” is required", "Text · Jo · Page 1 The text doesn't fit", "refused it: NEW_CODE"]) {
+    for (const part of ["Jo has a role without a name", "“Sign” may be the missing text", "Text · Jo · Page 1 The text doesn't fit", "refused it: NEW_CODE"]) {
       expect(text).toContain(part);
     }
     expect(text).not.toContain("can be sent");
@@ -178,4 +180,57 @@ it("send shows the new review when the effects differ", async () => {
     expect(page.sent).not.toHaveBeenCalled();
     expect(work("a")!.action).toBeUndefined();
   } finally { page.close(); }
+});
+
+it("ignores a review that arrived after a newer revision", async () => {
+  vi.useFakeTimers();
+  let finish!: (value: unknown) => void;
+  const page = await open(ready, [new Promise(resolve => { finish = resolve; })]);
+  try {
+    await page.press("Review before sending");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.asked).toHaveLength(1);
+    track({ ...ready, revision: "2" });
+    finish(full);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(shown(page.root)).toContain("has changed since");
+    expect(shown(page.root)).not.toContain("can be sent");
+  } finally { page.close(); vi.useRealTimers(); }
+});
+
+it("shows the text that might be missing", async () => {
+  vi.useFakeTimers();
+  const page = await open(ready, [{ ...full, errors: [{ target: "text", path: "t", message: "missing" }] }]);
+  try {
+    await page.press("Review before sending");
+    await vi.advanceTimersByTimeAsync(0);
+    await page.press("Show");
+    await nextTick();
+    expect(document.activeElement?.id).toBe("text-t");
+  } finally { page.close(); vi.useRealTimers(); }
+});
+
+it("lets the sender discard settings of a field that went away", async () => {
+  const page = await open(ready, []);
+  try {
+    work("a")!.settings = { f: { id: "f", op: "properties", label: "Rent", ownerId: "2", props: {} } };
+    track({ ...ready, fields: [], revision: "2" });
+    await nextTick();
+    expect(page.root.textContent).toContain("“Rent” is gone");
+    await page.press("Discard these settings");
+    expect(work("a")!.settings).toEqual({});
+  } finally { page.close(); }
+});
+
+it("reports lost access while checking whether a send arrived", async () => {
+  vi.useFakeTimers();
+  const denied = Response.json({ errorCode: "ENVELOPE_DOES_NOT_EXIST" }, { status: 400 });
+  const page = await open(ready, [{ ...full, warnings: [] }, new Response(null, { status: 502 }), denied]);
+  try {
+    await page.press("Review before sending");
+    await vi.advanceTimersByTimeAsync(0);
+    await page.press("Send now");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(page.unavailable).toHaveBeenCalledOnce();
+  } finally { page.close(); vi.useRealTimers(); }
 });

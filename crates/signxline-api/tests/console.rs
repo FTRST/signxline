@@ -2543,6 +2543,19 @@ async fn file_dependencies() {
     let snap = snapshot(id).await;
     assert_eq!(ids(&snap), ["1"]);
     let add = json!([{"op":"addFile","handle":handle}]);
+    let other = stage(id, &common::pdf::letter_hello()).await;
+    for bad in [
+        json!({"op":"removeFile","id":"2","deleteIds":[]}),
+        json!({"op":"replaceFile","id":"2","handle":other,"deleteIds":[]}),
+    ] {
+        let answer = edit(id, &snap["revision"], json!([add[0], bad])).await;
+        assert_eq!(answer.status(), 400);
+        let bytes = to_bytes(answer.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["errorCode"],
+            "DOCUMENT_DOES_NOT_EXIST"
+        );
+    }
     assert_eq!(edit(id, &snap["revision"], add).await.status(), 200);
     assert_eq!(ids(&snapshot(id).await), ["1", "2"]);
 
@@ -2587,6 +2600,15 @@ async fn file_dependencies() {
             "documents":[document, common::inline_doc(2,&common::pdf::two_pages())],
             "recipients":{"signers":[person]}});
         let id = e.create_envelope(&token, &definition).await.to_string();
+        let pending = snapshot(&id).await;
+        if source == "imported" {
+            assert_eq!(
+                pending["dependencies"],
+                json!([{"parent":"1","id":"form","source":"imported","protected":true}])
+            );
+            let edits = json!([{"op":"removeFile","id":"1","deleteIds":[]}]);
+            assert_eq!(edit(&id, &pending["revision"], edits).await.status(), 400);
+        }
         if source == "anchor" {
             // Before the preparation the text can be in any document.
             let snap = snapshot(&id).await;
@@ -2596,6 +2618,9 @@ async fn file_dependencies() {
         }
         prepare().await;
         let snap = snapshot(&id).await;
+        let source_id = &pending["documents"][0]["source"];
+        assert!(source_id.is_string());
+        assert_eq!(source_id, &snap["documents"][0]["source"]);
         let rows = snap["dependencies"].as_array().unwrap();
         assert!(!rows.is_empty(), "{snap}");
         for row in rows {
@@ -2788,6 +2813,8 @@ async fn people_rules() {
         json!([{"op":"removePerson","id":"1","deleteIds":delete,"assign":assign}])
     };
     for bad in [
+        json!([person(None, "signer", "New", 4), remove(&[], &held, "4")[0]]),
+        json!([{"op":"removeFile","id":"1","deleteIds":held},remove(&held,&[],"2")[0]]),
         remove(&[], &[], "2"),
         remove(&held[1..], &[], "2"),
         remove(&held, &held[..1], "2"),
@@ -2796,6 +2823,30 @@ async fn people_rules() {
     ] {
         assert_eq!(edit(fields, bad.clone()).await.status(), 400, "{bad}");
     }
+    let mut two = definition.clone();
+    let mut other = common::person(4, 1);
+    other["tabs"] = holder["tabs"].clone();
+    two["recipients"]["signers"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
+    let another = e.create_envelope(&token, &two).await.to_string();
+    let both = snapshot(&another).await;
+    let moves: Vec<_> = ["1", "4"]
+        .map(|id| {
+            let ids: Vec<_> = both["held"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| f["parent"] == id)
+                .map(|f| f["id"].clone())
+                .collect();
+            let mut request = remove(&[], &ids, "2")[0].clone();
+            request["id"] = json!(id);
+            request
+        })
+        .into();
+    assert_eq!(edit(&another, json!(moves)).await.status(), 400);
     // A radio can't leave its group.
     let rows = before["held"].as_array().unwrap();
     assert_eq!(
@@ -3064,6 +3115,9 @@ async fn workflow_kept() {
     first["excludedDocuments"] = json!([1]);
     let mut asked = common::person(1, 1);
     asked["tabs"] = json!({"checkboxTabs":[{"tabId":"ok","tabLabel":"Approval","documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    asked["tabs"]["radioGroupTabs"] = json!([{"documentId":"1","groupName":"Answer","radios":[
+        {"pageNumber":"1","xPosition":"30","yPosition":"60","value":"b"},
+        {"pageNumber":"1","xPosition":"30","yPosition":"40","value":"a"}]}]);
     let choice = |n: u32| json!({"recipientLabel":format!("c{n}"),"name":format!("Option {n}"),"email":format!("o{n}@example.test"),"roleName":"r"});
     let when = |n: u32, value: &str| json!({"order":n,"recipientLabel":format!("c{n}"),"filters":[{"scope":"tabs","recipientId":"1","tabId":"ok","tabLabel":"Approval","tabType":"checkbox","operator":"equals","value":value}]});
     let routing = json!({"recipientRouting":{"rules":{"conditionalRecipients":[{"recipientId":"2","order":"0",
@@ -3106,6 +3160,9 @@ async fn workflow_kept() {
         for (key, value) in shown.as_object().unwrap() {
             expected[key] = value.clone();
         }
+        if shown.get("visits").is_none() {
+            expected["ruled"] = json!(true);
+        }
         assert_eq!(snap["workflow"], expected);
         let before = stored(id).await;
         let edits = json!([{"op":"setSubject","value":"After"}]);
@@ -3133,6 +3190,50 @@ async fn workflow_kept() {
             console_snapshot(&app, &c, &s, id).await["revision"],
             after["revision"]
         );
+        if shown.get("branches").is_some() || shown.get("visits").is_some() {
+            assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+            let now = console_snapshot(&app, &c, &s, id).await;
+            if shown.get("branches").is_some() {
+                let radios: Vec<_> = now["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|f| f["type"] == "radio")
+                    .collect();
+                let options:Vec<_> = radios.iter().map(|f|json!({"id":f["id"],"value":f["props"]["options"][0]["value"],"selected":false})).collect();
+                let change = json!([{"op":"properties","id":radios[0]["id"],"ownerId":"1","label":"Answer","props":{"required":true,"options":options}}]);
+                assert_eq!(edit(id, change).await, 200);
+            }
+            let now = console_snapshot(&app, &c, &s, id).await;
+            let path = format!("envelopes/{id}/review");
+            let answer = write(
+                &app,
+                &c,
+                &s,
+                "POST",
+                &path,
+                now["revision"].as_str(),
+                &json!({"action":"send"}),
+            )
+            .await;
+            let review: Value = serde_json::from_str(&body(answer).await).unwrap();
+            let mail = review["mail"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{review}"));
+            if shown.get("visits").is_some() {
+                assert!(
+                    mail.iter()
+                        .any(|m| m["when"] == "soon" && m["email"] == "hedda@example.test"),
+                    "{review}"
+                );
+            } else {
+                assert_eq!(
+                    mail.iter().filter(|m| m["when"] == "maybe").count(),
+                    2,
+                    "{review}"
+                );
+            }
+        }
     }
     // A rule of a later release, which nobody here can judge.
     let id = e
@@ -3390,6 +3491,11 @@ async fn field_box() {
     let snap = console_snapshot(&app, &c, &s, id).await;
     let types = snap["fieldTypes"].as_array().unwrap();
     assert_eq!(types.len(), 18);
+    let raw = find(&snap, &|f| f["label"] == "raw");
+    assert_eq!(raw["box"]["x"], 600);
+    let display = &raw["shown"];
+    assert!(display["x"].as_f64().unwrap() + display["width"].as_f64().unwrap() <= 612.);
+    assert_eq!(display["height"].as_f64(), raw["box"]["height"].as_f64());
     let revision = snap["documents"][0]["revision"].clone();
     let mut last = snap.clone();
     for one in types {
@@ -3728,14 +3834,31 @@ async fn field_types() {
             (json!({"x":611,"y":1,"width":want.0,"height":want.1}), 400),
             (at.clone(), 200),
         ] {
-            let edit = json!([{"op":"duplicate","id":set["id"],"box":at}]);
+            let mut edit = json!([{"op":"duplicate","id":set["id"],"box":at}]);
+            if t == "text" && status == 200 {
+                edit = json!([
+                    field(&set["id"], "Before", good.clone())[0],
+                    edit[0],
+                    field(&set["id"], "Mine", good.clone())[0]
+                ]);
+            }
             assert_eq!(save(edit).await.0, status, "{t}");
         }
         let both = of(&save(json!([])).await.1, t);
         assert_eq!(both.len(), 2, "{t}");
         let copy = both.iter().find(|f| f["id"] != set["id"]).unwrap();
         assert_eq!(copy["box"], at, "{t}");
+        if t == "text" {
+            assert_eq!(copy["label"], "Before");
+            assert_eq!(
+                both.iter().find(|f| f["id"] == set["id"]).unwrap()["label"],
+                "Mine"
+            );
+        }
         for key in ["props", "label", "ownerId", "source"] {
+            if t == "text" && key == "label" {
+                continue;
+            }
             assert_eq!(copy[key], set[key], "{t}");
         }
         // Everything goes back to the default that isn't given.
@@ -3925,7 +4048,7 @@ async fn review_mail() {
         one
     };
     let base = |signers: Value| {
-        json!({"status":"created","emailSubject":"Lease","emailBlurb":"All",
+        json!({"status":"created","emailSubject":"Lease","emailBlurb":"All","notification":{"reminders":{"reminderEnabled":true,"reminderDelay":1}},
             "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
             "recipients":{"signers":signers,"carbonCopies":[named(4,3,"Cora",json!({}))]}})
     };
@@ -3974,6 +4097,14 @@ async fn review_mail() {
     let review = look(id).await;
     assert_eq!(review["errors"], json!([]));
     assert_eq!(review["warnings"], json!([]));
+    assert!(
+        review["deadlines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["kind"] == "reminder" && d["person"] == "Jo"),
+        "{review}"
+    );
     let turn = |id: &str, order: u32, method: &str, subject: &str, copy: bool| json!({"id":id,"order":order,"method":method,"subject":subject,"body":"All","completionCopy":copy});
     assert_eq!(
         review["delivery"],
@@ -4097,8 +4228,10 @@ async fn one_send() {
     assert!(status.is_success());
     let field = |x: u32| json!({"documentId":"1","pageNumber":"1","xPosition":x.to_string(),"yPosition":"300"});
     let mut jo = common::person(1, 1);
-    jo["tabs"] = json!({"signHereTabs":[field(100), field(120)]});
+    // Only the finished positions overlap: the right signature moves left.
+    jo["tabs"] = json!({"signHereTabs":[field(350), field(600)]});
     let definition = json!({"status":"created","emailSubject":"Lease",
+        "notification":{"expirations":{"expireEnabled":true,"expireAfter":10,"expireWarn":2}},
         "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
         "recipients":{"signers":[jo, common::person(2, 2)]}});
     let draft = async |definition: &Value| {
@@ -4140,7 +4273,19 @@ async fn one_send() {
         .await
     };
     let id = draft(&definition).await;
+    // Losing the version without an edit repeats the same review or confirmation.
+    let lose = |n| {
+        e.faults
+            .lose_updates
+            .store(n, std::sync::atomic::Ordering::SeqCst)
+    };
+    lose(1);
     let (revision, given) = ask(id).await;
+    for (what, input) in [("review", &proposal), ("actions/send", &given)] {
+        lose(3);
+        assert_eq!(post(id, what, &revision, input).await.status(), 503);
+    }
+    lose(1);
     assert_eq!(given["acknowledged"].as_array().unwrap().len(), 2);
 
     // Every warning has to be seen, and only what was reviewed goes out.
@@ -4213,6 +4358,14 @@ async fn one_send() {
     let sent = read(post(id, "actions/send", &revision, &given).await).await;
     e.faults.set_commit(common::CommitMode::Pass);
     assert_eq!(sent["snapshot"]["status"], "sent");
+    let snap = &sent["snapshot"];
+    assert!(
+        snap["workflow"]["due"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["kind"] == "warning" && d["person"] == snap["people"][0]["name"])
+    );
     assert_eq!(effects().await, (1, 1, 1));
     let again = read(post(id, "actions/send", &revision, &given).await).await;
     assert_eq!(again["ref"], sent["ref"]);

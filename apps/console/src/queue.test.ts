@@ -2,7 +2,7 @@ import { createApp } from "vue";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App.vue";
 import { accept, clearSession, type Session, type Snapshot } from "./api";
-import { changed, discard, enqueue, flush, keep, local, reapply, track, work } from "./queue";
+import { changed, discard, enqueue, fields, flush, keep, local, reapply, track, work } from "./queue";
 
 const snap = (revision: string, subject = "", more: object = {}) => ({
   id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
@@ -388,4 +388,34 @@ it("keeps edits of two files apart", async () => {
   // One that another person removed already needs no save, the other still does.
   enqueue("a", [remove("9", [])]);
   expect(work("a")!.pending).toHaveLength(3);
+});
+
+const place = { op: "place", type: "text", ownerId: "1", documentId: "1", page: 1,
+  box: { x: 10, y: 20, width: 120, height: 17 } } as const;
+
+it("keeps two placements at the same position", () => {
+  enqueue("a", [place, place]);
+  expect(work("a")!.pending).toEqual([place, place]);
+});
+
+it("copies the intermediate settings even when the original goes back to its saved value", () => {
+  const original = { ...place, id: "t", props: {}, label: "Original", source: "ordinary" };
+  track(snap("1", "", { fields: [original] }));
+  const edit = { op: "properties", id: "t", label: "Copy", ownerId: "1", props: {} } as const;
+  enqueue("a", [edit, { op: "duplicate", id: "t", box: place.box }, { ...edit, label: "Original" }]);
+  expect(fields(work("a")!).map(f => f.label)).toEqual(["Original", "Copy"]);
+  expect(work("a")!.pending).toHaveLength(3);
+});
+
+it("keeps later placements and drops moves of a field the refused attempt would have added", async () => {
+  fetch.mockResolvedValueOnce(no(400, "INVALID_REQUEST_PARAMETER")).mockResolvedValueOnce(ok(saved("2", "")));
+  enqueue("a", [place]);
+  const saving = flush("a");
+  const later = { ...place, box: { ...place.box, x: 80 } };
+  enqueue("a", [later, { ...place, id: "missing" }]);
+  await saving;
+  expect(work("a")).toMatchObject({ refused: true, pending: [later] });
+  expect(fields(work("a")!).map(f => f.box.x)).toEqual([80]);
+  await flush("a");
+  expect(JSON.parse(writes()[1].body).edits).toEqual([later]);
 });
