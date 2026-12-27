@@ -1,0 +1,209 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { LostSession, Refused, review, type Delivery, type MailInfo, type Problem, type Review } from "./api";
+import { label, localInstant, zone } from "./display";
+import { changed, flush, gone, work as current, type Work } from "./queue";
+import { effect, kinds, labels, place } from "./strings";
+import { visible } from "./switch";
+
+const props = defineProps<{ work: Work }>();
+const emit = defineEmits<{ lost: []; stale: []; close: []; show: [problem: Problem] }>();
+const count = new Intl.NumberFormat();
+const words = {
+  title: "Review before sending", back: "Back to editing", again: "Review again", nothing: "Nothing has been sent.",
+  phases: {
+    saving: "Saving your changes…", preparing: "The files are being prepared. The review starts by itself.",
+    asking: "Checking the envelope…", done: "",
+    unsaved: "Some changes are not saved yet. Go back and apply or discard them.",
+    changed: "The envelope has changed since this review.",
+    failed: "The review could not be made.", busy: "The server is busy. Try again in a moment.",
+  },
+  ready: "The envelope can be sent as shown here.",
+  errors: "This has to be put right first", show: "Show",
+  envelope: { noFiles: "There is no file.", noPeople: "There is nobody who has to act.",
+    ENVELOPE_IS_INCOMPLETE: "Something is missing in the envelope.",
+    ENVELOPE_INVALID_STATUS: "The envelope can't be sent in its present state." },
+  file: { waiting: "is not prepared yet.", failed: "could not be prepared.",
+    PDF_VALIDATION_FAILED: "can't be completed: a text in it or in its fields can't be drawn." },
+  person: { role: "has a role without a name or an email address." },
+  field: { clipped: "The text doesn't fit into the field, not even in the smallest size. Make the field larger or the text shorter." },
+  text: { missing: "is required and is in none of the files." },
+  other: (code: string) => `The server refused it: ${code}`,
+  warnings: "Please check", overlap: "This field overlaps another one.",
+  files: "Files", pages: (n: number) => n === 1 ? "1 page" : `${count.format(n)} pages`,
+  turns: "Who acts, and what they are told", turn: (n: number) => `Turn ${count.format(n)}`,
+  kinds: { signer: "Signs", carbonCopy: "Gets a copy", certifiedDelivery: "Has to view it" },
+  methods: {
+    mail: "Invited by email.", host: "Their host is invited by email and hands over the device.",
+    application: "Gets no invitation. Your own application has to open the signing page for them.",
+    copy: "Gets no invitation.", decided: "Invited once the answers decide who it is.",
+  },
+  code: "Has to enter an access code.", held: (n: number) => n === 1 ? "1 field" : `${count.format(n)} fields`,
+  fields: "Fields", noFields: "No fields.",
+  copied: "Gets the completed files by email.", uncopied: "Doesn't get the completed files by email.",
+  subject: "Subject", body: "Message",
+  mails: "Emails", when: { now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
+  nobody: "None.", someone: "Not known yet",
+  mail: { invitation: "Invitation", completed: "Completed files" },
+  deadlines: "Deadlines", due: { send: "Will be sent", resume: "Pause ends", expire: "Expires" },
+  counted: "The time until it expires is counted from now here, but starts when the envelope is sent.",
+};
+type Phase = keyof typeof words.phases;
+const phase = ref<Phase>("saving");
+const made = ref<Review>();
+const heading = ref<HTMLElement>();
+const base = computed(() => props.work.base);
+const preparing = computed(() => !!base.value?.documents.some(d => d.state === "waiting" && !d.remedy));
+
+let active = true;
+let runs = 0;
+async function run() {
+  const mine = ++runs;
+  const stopped = () => !active || mine !== runs;
+  made.value = undefined;
+  phase.value = "saving";
+  try {
+    await flush(props.work.id);
+    if (stopped()) return;
+    const now = current(props.work.id);
+    if (!now || changed(now)) return void (phase.value = "unsaved");
+    if (preparing.value) return void (phase.value = "preparing");
+    phase.value = "asking";
+    const answer = await review({ id: now.id, revision: now.revision, proposal: { action: "send" } });
+    if (stopped()) return;
+    made.value = answer;
+    phase.value = "done";
+  } catch (error) {
+    if (stopped()) return;
+    if (error instanceof LostSession) return emit("lost");
+    phase.value = "failed";
+    if (!(error instanceof Refused)) return;
+    if (error.code === "ENVELOPE_DOES_NOT_EXIST") return gone(props.work.id);
+    if (error.status === 503) phase.value = "busy";
+    else if (error.final) {
+      phase.value = "changed";
+      emit("stale");
+    }
+  }
+}
+watch(preparing, now => { if (!now && phase.value === "preparing") void run(); });
+// What somebody else saved isn't what was reviewed.
+watch(() => props.work.revision, () => {
+  if (phase.value !== "done") return;
+  made.value = undefined;
+  phase.value = "changed";
+});
+onMounted(() => { heading.value?.focus(); void run(); });
+onUnmounted(() => { active = false; });
+
+const person = (id: string) => base.value?.people.find(p => p.id === id);
+const called = (id: string) => visible(person(id)?.name || person(id)?.role || id);
+const fieldsOf = (id: string) => base.value?.fields.filter(f => f.ownerId === id) ?? [];
+function field(id: string) {
+  const found = base.value?.fields.find(f => f.id === id);
+  return found ? `${label(kinds, found.type)} · ${called(found.ownerId)} · ${place.page(found.page)}` : visible(id);
+}
+function about({ target, path }: Problem) {
+  if (target === "file") return visible(base.value?.documents.find(d => d.id === path)?.name ?? path);
+  if (target === "person") return called(path);
+  if (target === "field") return field(path);
+  if (target === "text") return `“${visible(base.value?.missing.find(m => m.id === path)?.query ?? path)}”`;
+  return "";
+}
+function said({ target, message }: Problem) {
+  const known: Record<string, string> = words[target];
+  return Object.hasOwn(known, message) ? known[message] : words.other(visible(message));
+}
+/** The server's warnings are `kind:id`. */
+const warnings = computed(() => (made.value?.warnings ?? []).map(key => {
+  const [kind, id] = key.split(":");
+  return { key, text: kind === "overlap" ? words.overlap : visible(kind), problem: { target: "field", path: id, message: kind } as Problem };
+}));
+const groups = computed(() => {
+  const all = new Map<number, Delivery[]>();
+  for (const one of made.value?.delivery ?? []) all.set(one.order, [...all.get(one.order) ?? [], one]);
+  return [...all];
+});
+const mails = computed(() => (["now", "later", "end"] as const).map(when =>
+  ({ when, rows: made.value?.mail.filter(m => m.when === when) ?? [] as MailInfo[] })));
+</script>
+
+<template>
+  <section>
+    <h3 ref="heading" tabindex="-1">{{ words.title }}</h3>
+    <p>{{ words.nothing }}</p>
+    <button type="button" @click="emit('close')">{{ words.back }}</button>
+    <p :role="['failed', 'busy', 'unsaved', 'changed'].includes(phase) ? 'alert' : 'status'">
+      {{ words.phases[phase] }}<template v-if="made?.token">{{ words.ready }}</template>
+    </p>
+    <button v-if="['failed', 'busy', 'unsaved', 'changed'].includes(phase)" type="button" @click="run">{{ words.again }}</button>
+    <template v-if="made && base">
+      <section v-if="made.errors.length" role="alert">
+        <h4>{{ words.errors }}</h4>
+        <ul>
+          <li v-for="(problem, i) in made.errors" :key="i">
+            <bdi v-if="about(problem)">{{ about(problem) }}</bdi> {{ said(problem) }}
+            <button v-if="problem.target !== 'envelope'" type="button" :aria-label="`${words.show}: ${about(problem)}`" @click="emit('show', problem)">{{ words.show }}</button>
+          </li>
+        </ul>
+      </section>
+      <template v-else>
+        <section v-if="warnings.length">
+          <h4>{{ words.warnings }}</h4>
+          <ul>
+            <li v-for="warning in warnings" :key="warning.key">
+              <bdi>{{ about(warning.problem) }}</bdi>: {{ warning.text }}
+              <button type="button" :aria-label="`${words.show}: ${about(warning.problem)}`" @click="emit('show', warning.problem)">{{ words.show }}</button>
+            </li>
+          </ul>
+        </section>
+        <h4>{{ words.files }}</h4>
+        <ol><li v-for="file in base.documents" :key="file.id"><bdi>{{ visible(file.name) }}</bdi> · {{ words.pages(file.pages) }}</li></ol>
+        <h4>{{ words.turns }}</h4>
+        <section v-for="[order, people] in groups" :key="order">
+          <h5>{{ words.turn(order) }}</h5>
+          <ul>
+            <li v-for="one in people" :key="one.id">
+              <p>
+                <strong><bdi>{{ called(one.id) }}</bdi></strong>
+                <template v-if="person(one.id)"> · {{ words.kinds[person(one.id)!.kind] }}</template>
+                <template v-if="person(one.id)?.role"> · <bdi>{{ visible(person(one.id)!.role!) }}</bdi></template>
+              </p>
+              <p>{{ label(words.methods, one.method) }} <template v-if="person(one.id)?.hasCode">{{ words.code }}</template>
+                {{ one.completionCopy ? words.copied : words.uncopied }}</p>
+              <dl v-if="one.method !== 'copy'">
+                <dt>{{ words.subject }}</dt><dd><bdi>{{ visible(one.subject) }}</bdi></dd>
+                <template v-if="one.body"><dt>{{ words.body }}</dt><dd class="body"><bdi>{{ one.body }}</bdi></dd></template>
+              </dl>
+              <details v-if="fieldsOf(one.id).length">
+                <summary>{{ words.held(fieldsOf(one.id).length) }}</summary>
+                <ul><li v-for="f in fieldsOf(one.id)" :key="f.id">{{ label(kinds, f.type) }} · {{ place.page(f.page) }}</li></ul>
+              </details>
+              <p v-else-if="person(one.id)?.eligible">{{ words.noFields }}</p>
+            </li>
+          </ul>
+        </section>
+        <h4>{{ words.mails }}</h4>
+        <template v-for="{ when, rows } in mails" :key="when">
+          <h5>{{ words.when[when] }}</h5>
+          <p v-if="!rows.length">{{ words.nobody }}</p>
+          <ul v-else>
+            <li v-for="(row, i) in rows" :key="i">
+              {{ label(words.mail, row.kind) }}: <bdi>{{ visible(row.name) || words.someone }}</bdi> <bdi>{{ visible(row.email) }}</bdi>
+            </li>
+          </ul>
+        </template>
+        <h4>{{ words.deadlines }}</h4>
+        <p v-for="due in made.deadlines" :key="due.kind + due.at">{{ label(words.due, due.kind) }}: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
+        <p v-if="made.deadlines.some(d => d.kind === 'expire')">{{ words.counted }}</p>
+        <p>{{ labels.notices }}: {{ effect(base.notice, base.defaults).join(" ") }}</p>
+      </template>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.body { white-space: pre-wrap; }
+dd { overflow-wrap: anywhere; }
+li button { min-height: 2.75rem; }
+</style>

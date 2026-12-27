@@ -9,6 +9,7 @@ pub(super) enum Operation {
     Create,
     Save(super::read::Id),
     Prepare(super::read::Id),
+    Review(super::read::Id),
     Receipt,
     Snapshot(super::read::Id),
     History(super::read::Id),
@@ -29,6 +30,7 @@ impl Operation {
             | Self::Create
             | Self::Save(_)
             | Self::Prepare(_)
+            | Self::Review(_)
             | Self::Logout
             | Self::Switch(_) => true,
             Self::Receipt
@@ -44,7 +46,8 @@ impl Operation {
     }
 
     pub fn records_success(self) -> bool {
-        self.writes() || matches!(self, Self::Download(_))
+        // A review needs the same proof of origin as a write, but writes nothing.
+        self.writes() && !matches!(self, Self::Review(_)) || matches!(self, Self::Download(_))
     }
 
     pub fn name(self) -> &'static str {
@@ -53,6 +56,7 @@ impl Operation {
             Self::Create => "create",
             Self::Save(_) => "save",
             Self::Prepare(_) => "prepare",
+            Self::Review(_) => "review",
             Self::Receipt => "receipt",
             Self::Snapshot(_) => "snapshot",
             Self::History(_) => "history",
@@ -143,6 +147,7 @@ pub(super) async fn authorize_console(
             Operation::Upload(Some(_))
                 | Operation::Save(_)
                 | Operation::Prepare(_)
+                | Operation::Review(_)
                 | Operation::Snapshot(_)
                 | Operation::History(_)
                 | Operation::Download(_)

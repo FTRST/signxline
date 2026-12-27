@@ -92,7 +92,7 @@ async function again() {
     <h3 ref="list" tabindex="-1">{{ words.title }}</h3>
     <p v-if="!documents.length">{{ words.none }}</p>
     <ol>
-      <li v-for="(file, index) in documents" :key="file.id">
+      <li v-for="(file, index) in documents" :id="`file-${file.id}`" :key="file.id" tabindex="-1">
         <p>
           <bdi>{{ visible(file.name) }}</bdi> · {{ words.states[file.state] }}
           <span v-if="file.error">{{ visible(file.error) }}</span>

@@ -1,18 +1,19 @@
 <script setup lang="ts">
-import { computed, watch } from "vue";
-import { LostSession, type TextOp } from "./api";
+import { computed, nextTick, ref, watch } from "vue";
+import { LostSession, type Problem, type TextOp } from "./api";
 import Conflict from "./Conflict.vue";
 import Documents from "./Documents.vue";
 import Notices from "./Notices.vue";
 import Pages from "./Pages.vue";
 import People from "./People.vue";
+import Review from "./Review.vue";
 import { discard, enqueue, flush, local, valid, type Work } from "./queue";
 import { labels } from "./strings";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ lost: []; discarded: []; resolved: []; stale: [] }>();
 const words = {
-  title: "Email", save: "Save", retry: "Try again", discard: "Discard my changes",
+  title: "Email", save: "Save", retry: "Try again", discard: "Discard my changes", review: "Review before sending",
   long: "The message can have at most 10,000 characters.",
   failure: "Your changes are not saved. They are kept on this page only.",
   states: { saved: "Saved", unsaved: "Unsaved changes", saving: "Saving…", failed: "Not saved",
@@ -20,6 +21,19 @@ const words = {
 };
 const tooLong = computed(() => !valid({ op: "setMessage", value: local(props.work, "setMessage") }));
 
+const reviewing = ref(false);
+const opener = ref<HTMLElement>();
+const pages = ref<InstanceType<typeof Pages>>();
+async function close() {
+  reviewing.value = false;
+  await nextTick();
+  opener.value?.focus();
+}
+async function show({ target, path }: Problem) {
+  await close();
+  if (target === "file" || target === "person") document.getElementById(`${target}-${path}`)?.focus();
+  else await pages.value?.show(path);
+}
 watch(() => props.work.halted, (now, before) => { if (before && !now) emit("resolved"); });
 
 function edit(op: TextOp, event: Event) {
@@ -37,9 +51,11 @@ function store() {
 <template>
   <Conflict v-if="work.halted" :work="work" @lost="emit('lost')" @discarded="emit('discarded')" @retry="store" />
   <template v-else>
+  <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @stale="emit('stale')" />
+  <div v-show="!reviewing">
   <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
   <People v-if="work.base" :work="work" @lost="emit('lost')" />
-  <Pages v-if="work.base?.documents.length" :snapshot="work.base" :work="work" @lost="emit('lost')" @stale="emit('stale')" />
+  <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @stale="emit('stale')" />
   <Notices v-if="work.base" :work="work" @store="store" />
   <form @submit.prevent="store">
     <h3>{{ words.title }}</h3>
@@ -60,6 +76,8 @@ function store() {
     </button>
     <button v-if="work.state === 'failed'" type="button" @click="drop">{{ words.discard }}</button>
   </form>
+  <button v-if="work.base" ref="opener" type="button" @click="reviewing = true">{{ words.review }}</button>
+  </div>
   </template>
 </template>
 

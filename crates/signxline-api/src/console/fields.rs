@@ -262,6 +262,33 @@ pub(super) fn field_types() -> Vec<FieldType> {
     TabType::ALL.into_iter().map(one).collect()
 }
 
+/// The IDs of those that cover a part of another one, or are covered. As
+/// `overlaps` on the page.
+pub(super) fn overlapping(all: &[FieldInfo]) -> impl Iterator<Item = &str> {
+    let bottom = |f: &FieldInfo| f.r#box.y + i64::from(f.r#box.height);
+    let right = |f: &FieldInfo| f.r#box.x + i64::from(f.r#box.width);
+    let mut found = vec![false; all.len()];
+    let mut order: Vec<usize> = (0..all.len()).collect();
+    order.sort_by_key(|&i| all[i].r#box.y);
+    for (n, &i) in order.iter().enumerate() {
+        let a = &all[i];
+        for &j in &order[n + 1..] {
+            let b = &all[j];
+            if b.r#box.y >= bottom(a) {
+                break;
+            }
+            if (&a.document_id, a.page) == (&b.document_id, b.page)
+                && a.r#box.x < right(b)
+                && b.r#box.x < right(a)
+            {
+                (found[i], found[j]) = (true, true);
+            }
+        }
+    }
+    let marked = all.iter().zip(found).filter(|(_, found)| *found);
+    marked.map(|(f, _)| f.id.as_str())
+}
+
 /// The placed fields in reading order.
 pub(super) fn fields(gathered: &Gathered) -> Vec<FieldInfo> {
     let order = |document: u32| {

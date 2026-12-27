@@ -65,10 +65,29 @@ struct Pause {
 }
 
 /// An instant that is known already.
-#[derive(Serialize)]
-struct Due {
-    kind: &'static str,
+#[derive(Clone, Serialize)]
+pub(super) struct Due {
+    pub kind: &'static str,
     at: String,
+}
+
+pub(super) fn due(fresh: &Fresh) -> Result<Vec<Due>, ApiError> {
+    let policy = fresh.workflow.as_ref();
+    let mut all = Vec::new();
+    let mut known = |kind, at: Option<i64>| -> Result<(), ApiError> {
+        if let Some(at) = at {
+            let at = instant(at)?;
+            all.push(Due { kind, at });
+        }
+        Ok(())
+    };
+    known("send", policy.and_then(|p| p.send_due))?;
+    for step in &fresh.steps {
+        let waits = step.completed_at.is_none();
+        known("resume", step.resume_at.filter(|_| waits))?;
+    }
+    known("expire", policy.and_then(|p| p.expires_at))?;
+    Ok(all)
 }
 
 pub(super) async fn workflow_info(
@@ -100,27 +119,13 @@ pub(super) async fn workflow_info(
             decided: false,
         });
     }
-    let mut due = Vec::new();
-    let mut known = |kind, at: Option<i64>| -> Result<(), ApiError> {
-        if let Some(at) = at {
-            let at = instant(at)?;
-            due.push(Due { kind, at });
-        }
-        Ok(())
-    };
-    known("send", policy.and_then(|p| p.send_due))?;
     for step in &fresh.steps {
         pauses.push(Pause {
             order: Some(step.routing_order),
             clock: delay(step).map(Clock::of),
             decided: Routing::of(step)?.is_some(),
         });
-        known(
-            "resume",
-            step.resume_at.filter(|_| step.completed_at.is_none()),
-        )?;
     }
-    known("expire", policy.and_then(|p| p.expires_at))?;
     let branches = match conditional(&fresh.steps)? {
         Some((_, routing)) => serde_json::to_value(routing.branches()),
         None => Ok(serde_json::json!([])),
@@ -140,6 +145,6 @@ pub(super) async fn workflow_info(
         schedule: policy.and_then(schedule).map(Clock::of),
         bulk: ctx.tx.bulk_origin(account, id).await.map_err(store_error)?,
         branches: branches.map_err(|_| ApiError::Internal)?,
-        due,
+        due: due(fresh)?,
     })
 }

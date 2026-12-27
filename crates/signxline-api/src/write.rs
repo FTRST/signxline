@@ -107,6 +107,7 @@
 //! `prepare_envelope` job at the envelope's new version.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -174,6 +175,27 @@ pub enum WriteError {
     Refused(ApiError),
     /// `commit` was called and failed: the change may have been applied.
     AtCommit(ApiError),
+    /// The [`Last`] of the change only wanted to see it.
+    Stopped,
+}
+
+/// Looks at a change that is written but not committed. An error rolls it
+/// back.
+#[async_trait::async_trait]
+pub(crate) trait Last: Send + Sync {
+    async fn check(
+        &self,
+        tx: &mut dyn Tx,
+        target: &Target<'_>,
+        before: Before<'_>,
+    ) -> Result<(), WriteError>;
+}
+
+/// What the rows don't show once they are written.
+pub(crate) struct Before<'a> {
+    pub(crate) fresh: &'a Fresh,
+    pub(crate) after: &'a EnvelopeState,
+    pub(crate) resend: bool,
 }
 
 /// What keeps a signer whose session holds from the envelope (Plan 1.5 spec
@@ -201,6 +223,7 @@ impl From<WriteError> for ApiError {
             WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) => {
                 ApiError::EnvelopeInvalidStatus
             }
+            WriteError::Stopped => ApiError::Internal,
             WriteError::Refused(e) | WriteError::AtCommit(e) => e,
         }
     }
@@ -1060,6 +1083,8 @@ pub struct Change<T> {
     pub(crate) resend: bool,
     /// Whether the sender ends the hold the envelope is in.
     pub(crate) resume: bool,
+    /// Asked right before the commit.
+    pub(crate) last: Option<Arc<dyn Last>>,
     /// What [`write_envelope`] returns once the change is committed.
     pub value: T,
 }
@@ -1162,6 +1187,7 @@ impl<T> Change<T> {
             notice: None,
             resend: false,
             resume: false,
+            last: None,
             value,
         }
     }
@@ -1193,6 +1219,7 @@ impl<T> Change<T> {
             signing: self.signing,
             resend: self.resend,
             resume: self.resume,
+            last: self.last,
             value,
         }
     }
@@ -2289,6 +2316,14 @@ where
     if decision.is_some_and(|d| d.chosen.is_none()) {
         tell_sender(&mut *tx, target, mail::MailKind::NoMatch).await?;
     }
+    if let Some(last) = &change.last {
+        let before = Before {
+            fresh: &fresh,
+            after: &change.state,
+            resend: change.resend,
+        };
+        last.check(&mut *tx, target, before).await?;
+    }
     commit_route(
         &mut *tx,
         target,
@@ -2910,16 +2945,22 @@ async fn write_signing(
     Ok(())
 }
 
-/// Queues in `tx` the mails that a change of the envelope causes, each with
-/// its job. `before` is `None` for a create. The recipients' rows are read
-/// again, so they must be written already.
-pub(crate) async fn queue_mails(
+/// The mails of a change, and the recipients' rows after it.
+pub(crate) struct Caused {
+    pub(crate) mails: Vec<mail::Mail>,
+    rows: Vec<RecipientRow>,
+}
+
+/// The mails that a change of the envelope causes. `before` is `None` for a
+/// create. The recipients' rows are read again, so they must be written
+/// already.
+pub(crate) async fn caused_mails(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     before: Option<&Fresh>,
     after: &EnvelopeState,
     resend: bool,
-) -> Result<(), ApiError> {
+) -> Result<Caused, ApiError> {
     let account = target.account().id;
     let envelope_id = target.envelope_id;
     let rows = tx
@@ -2954,6 +2995,21 @@ pub(crate) async fn queue_mails(
         state: after,
         recipients: &now,
     };
+    let mails = mail::mails(old, new, resend);
+    Ok(Caused { mails, rows })
+}
+
+/// Queues in `tx` the [`caused_mails`], each with its job.
+pub(crate) async fn queue_mails(
+    tx: &mut (dyn Tx + '_),
+    target: &Target<'_>,
+    before: Option<&Fresh>,
+    after: &EnvelopeState,
+    resend: bool,
+) -> Result<(), ApiError> {
+    let Caused { mails, rows } = caused_mails(tx, target, before, after, resend).await?;
+    let account = target.account().id;
+    let envelope_id = target.envelope_id;
     let policy = tx
         .workflow(account, envelope_id)
         .await
@@ -2967,7 +3023,7 @@ pub(crate) async fn queue_mails(
         None => false,
     };
     let mut warned = Vec::new();
-    for mail in mail::mails(old, new, resend) {
+    for mail in mails {
         if late
             && mail.kind == mail::MailKind::Invitation
             && let MailTo::Recipient(id) = mail.to

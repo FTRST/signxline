@@ -335,6 +335,23 @@ export function prepare(input: Id): Promise<Snapshot> {
   return postDraft("envelopes" + envelope(input) + "/preparation", crypto.randomUUID(), "{}");
 }
 
+export interface Proposal { action: "send" }
+export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
+export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
+/** Sent `now`, `later` with their turn, or at the `end`. */
+export interface MailInfo { name: string; email: string; kind: string; when: "now" | "later" | "end" }
+export interface Problem { target: "envelope" | "file" | "person" | "field" | "text"; path: string; message: string }
+/** What an action would do. Without a token it can't be confirmed. */
+export interface Review {
+  token?: string; delivery: Delivery[]; mail: MailInfo[]; warnings: string[]; errors: Problem[];
+  deadlines: { kind: string; at: string }[];
+}
+
+/** Changes nothing on the server. */
+export function review({ id, revision, proposal }: ReviewRequest): Promise<Review> {
+  return postDraft("envelopes" + envelope({ id }) + "/review", crypto.randomUUID(), JSON.stringify(proposal), revision);
+}
+
 /** A field that goes with its document or its holder, the parent. */
 export interface Dependency extends Id { parent: string; source: string; protected: boolean }
 export function affected(id: string, rows: Dependency[]): string[] {

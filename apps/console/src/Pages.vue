@@ -117,6 +117,16 @@ async function select(id: string) {
   await nextTick();
   frame.value?.querySelector(".marked")?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
+/** Goes to a field in any of the files. */
+async function show(id: string) {
+  const target = (props.work ? edited(props.work) : props.snapshot.fields).find(f => f.id === id);
+  heading.value?.focus();
+  if (!target) return;
+  if (file.value?.id !== target.documentId) open(target.documentId);
+  await nextTick();
+  await select(id);
+}
+defineExpose({ show });
 function again() {
   if (failed.value) void fetchWindow();
   else if (wanted.value.length) pictures.retry(wanted.value[0]);

@@ -1,0 +1,386 @@
+//! What an action would do, worked out by doing it: the action runs as it
+//! would, and its transaction is rolled back at the end.
+use super::*;
+use crate::{
+    envelopes::Gathered,
+    write::{Before, Last, Target, WriteError, Writer, caused_mails},
+};
+use aws_lc_rs::hmac;
+use base64::Engine;
+use serde::Deserialize;
+use signxline_core::{
+    envelope::{EnvelopeStatus, RecipientKind, RecipientStatus},
+    mail::{MailKind, MailTo, own_or},
+};
+use signxline_store::RecipientRow;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Action {
+    Send,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Proposal {
+    action: Action,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(super) struct Review {
+    /// Stands for all of this and for what it is about. Absent: it can't be
+    /// confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<String>,
+    delivery: Vec<Delivery>,
+    mail: Vec<MailInfo>,
+    /// Each is `kind:id` and has to be acknowledged.
+    warnings: Vec<String>,
+    errors: Vec<Problem>,
+    deadlines: Vec<workflow::Due>,
+}
+
+/// How a person learns of their turn.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Delivery {
+    id: String,
+    order: u32,
+    method: &'static str,
+    subject: String,
+    body: String,
+    /// Whether they get the completed files by mail.
+    completion_copy: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct MailInfo {
+    name: String,
+    email: String,
+    kind: &'static str,
+    /// `now`, `later` with their turn, or at the `end`.
+    when: &'static str,
+}
+
+/// `target` is `envelope`, `file`, `person`, `field` or `text`, `path` the ID
+/// of that one and `message` a key for the page's own words.
+#[derive(Clone, Serialize)]
+struct Problem {
+    target: &'static str,
+    path: String,
+    message: &'static str,
+}
+
+/// An action whose request was checked, to be tried while no transaction is
+/// open.
+pub(super) struct Trial {
+    writer: Writer,
+    id: EnvelopeId,
+    version: u64,
+    seal: Seal,
+}
+
+pub(super) enum Begun {
+    Refused(Review),
+    Trial(Box<Trial>),
+}
+
+/// Whether the caller may ask, and asks about the envelope as it is.
+pub(super) async fn check(
+    ctx: &mut Context<'_>,
+    input: read::Id,
+) -> Result<(Writer, String), ApiError> {
+    let writer = read::open(ctx, Operation::Review(input), input.id).await?;
+    let revision = revision::current(ctx, &writer, input.id).await?;
+    revision::compare(policy::single(ctx.headers, "if-match"), &revision)?;
+    Ok((writer, revision))
+}
+
+pub(super) async fn begin(
+    ctx: &mut Context<'_>,
+    input: read::Id,
+    (writer, revision): (Writer, String),
+    bytes: &[u8],
+) -> Result<Begun, ApiError> {
+    let proposal: Proposal =
+        serde_json::from_slice(bytes).map_err(|_| ApiError::InvalidRequestParameter)?;
+    let target = Target::new(ctx.state, &writer, input.id, None);
+    let gathered = Gathered::read_in(ctx.tx, &target)
+        .await?
+        .ok_or(ApiError::Busy)?;
+    if gathered.fresh.envelope.status != EnvelopeStatus::Created {
+        return Err(ApiError::EnvelopeInvalidStatus);
+    }
+    let dates = ctx.tx.account_dates(writer.account.id).await;
+    let errors = problems(ctx.state, &gathered, &dates.map_err(store_error)?, ctx.now)?;
+    if !errors.is_empty() {
+        return Ok(Begun::Refused(Review {
+            errors,
+            ..Review::default()
+        }));
+    }
+    let seal = Seal {
+        key: hmac::Key::new(hmac::HMAC_SHA256, ctx.secret.expose().as_bytes()),
+        about: serde_json::to_string(&(&ctx.grant.scope, input.id, revision, &proposal))
+            .map_err(|_| ApiError::Internal)?,
+    };
+    let version = gathered.fresh.envelope.version;
+    Ok(Begun::Trial(Box::new(Trial {
+        writer,
+        id: input.id,
+        version,
+        seal,
+    })))
+}
+
+/// What the sender has to put right first. The send itself would name only
+/// the first of these, and seldom what it is about.
+fn problems(
+    state: &ApiState,
+    gathered: &Gathered,
+    dates: &signxline_store::DateSettings,
+    now: OffsetDateTime,
+) -> Result<Vec<Problem>, ApiError> {
+    let fresh = &gathered.fresh;
+    let mut all = Vec::new();
+    let mut add = |target, path: String, message| {
+        all.push(Problem {
+            target,
+            path,
+            message,
+        });
+    };
+    if fresh.documents.is_empty() {
+        add("envelope", String::new(), "noFiles");
+    }
+    if !fresh.recipients.iter().any(|r| r.kind.can_act()) {
+        add("envelope", String::new(), "noPeople");
+    }
+    for document in preparation::preparation(state, gathered, None) {
+        if document.state != "ready" {
+            add("file", document.id, document.state);
+        }
+    }
+    for text in pages::missing(gathered) {
+        if text.required {
+            add("text", text.id, "missing");
+        }
+    }
+    let slot = crate::workflow::open_slot(&fresh.steps)?;
+    for r in &fresh.recipients {
+        let optional = r.host.is_some() || slot == Some(r.recipient_id);
+        if crate::envelopes::incomplete_role(&r.role_name, &r.name, &r.email, optional) {
+            add("person", r.recipient_id.to_string(), "role");
+        }
+    }
+    let unfit = crate::complete::unfit(
+        &state.fonts,
+        &gathered.tabs,
+        &gathered.pages,
+        &fresh.recipients,
+        dates,
+        now,
+    )?;
+    for tab in unfit {
+        add("field", tab.to_string(), "clipped");
+    }
+    Ok(all)
+}
+
+/// What a refusal by the send itself is about.
+fn refused(error: ApiError) -> Result<Problem, ApiError> {
+    use ApiError::*;
+    let path = match &error {
+        Internal
+        | Busy
+        | EnvelopeDoesNotExist
+        | UserLacksPermissions
+        | UserAuthenticationFailed => return Err(error),
+        PdfValidationFailed { document_id }
+        | FieldDoesNotFit { document_id, .. }
+        | AnchorTagProcessingFailure { document_id }
+        | AnchorTabStringNotFound { document_id }
+        | UnableToLoadDocument { document_id } => document_id.to_string(),
+        _ => String::new(),
+    };
+    Ok(Problem {
+        target: if path.is_empty() { "envelope" } else { "file" },
+        path,
+        message: error.code(),
+    })
+}
+
+impl Trial {
+    pub async fn run(self, state: &ApiState) -> Result<Review, ApiError> {
+        let target = Target::new(state, &self.writer, self.id, None);
+        let last = Arc::new(Rehearsal {
+            seal: self.seal,
+            seen: OnceLock::new(),
+        });
+        let done = crate::envelopes::send_checked(&target, self.version, last.clone()).await;
+        match done {
+            Err(WriteError::Stopped) => last.seen.get().cloned().ok_or(ApiError::Internal),
+            Err(WriteError::Lost) => Err(ApiError::RevisionChanged),
+            Err(WriteError::Refused(error)) => Ok(Review {
+                errors: vec![refused(error)?],
+                ..Review::default()
+            }),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(ApiError::internal("review", &"a review was committed")),
+        }
+    }
+}
+
+/// Makes the token. Only the caller's own session gives the key.
+struct Seal {
+    key: hmac::Key,
+    /// The scope, envelope, revision and proposal.
+    about: String,
+}
+
+impl Seal {
+    /// Instants stay out: most count from the moment of the action.
+    fn token(
+        &self,
+        review: &Review,
+        rows: &Gathered,
+        state: &ApiState,
+    ) -> Result<String, ApiError> {
+        let files: Vec<_> = preparation::preparation(state, rows, None)
+            .into_iter()
+            .map(|d| (d.id, d.revision))
+            .collect();
+        let due: Vec<_> = review.deadlines.iter().map(|d| d.kind).collect();
+        let parts = (
+            &self.about,
+            (&review.delivery, &review.mail, &review.warnings, due),
+            files,
+            fields::fields(rows),
+        );
+        let bytes = serde_json::to_vec(&parts).map_err(|_| ApiError::Internal)?;
+        let tag = hmac::sign(&self.key, &bytes);
+        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag))
+    }
+}
+
+/// Notes what the write did, then stops it.
+struct Rehearsal {
+    seal: Seal,
+    seen: OnceLock<Review>,
+}
+
+#[async_trait::async_trait]
+impl Last for Rehearsal {
+    async fn check(
+        &self,
+        tx: &mut dyn Tx,
+        target: &Target<'_>,
+        before: Before<'_>,
+    ) -> Result<(), WriteError> {
+        let review = effects(tx, target, before, &self.seal).await?;
+        let _ = self.seen.set(review);
+        Err(WriteError::Stopped)
+    }
+}
+
+fn named(kind: MailKind) -> &'static str {
+    match kind {
+        MailKind::Invitation => "invitation",
+        MailKind::Reminder => "reminder",
+        MailKind::Warning => "warning",
+        MailKind::Declined => "declined",
+        MailKind::Voided => "voided",
+        MailKind::Completed => "completed",
+        MailKind::NotSent => "notSent",
+        MailKind::NoMatch => "noMatch",
+    }
+}
+
+/// Reads what the transaction has written.
+async fn effects(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    before: Before<'_>,
+    seal: &Seal,
+) -> Result<Review, ApiError> {
+    let caused = caused_mails(tx, target, Some(before.fresh), before.after, before.resend).await?;
+    let rows = Gathered::read_in(tx, target).await?.ok_or(ApiError::Busy)?;
+    let fresh = &rows.fresh;
+    let sender = tx
+        .get_user(fresh.envelope.sender_user_id)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::Internal)?;
+    let slot = crate::workflow::open_slot(&fresh.steps)?;
+    let mut people: Vec<&RecipientRow> = fresh.recipients.iter().collect();
+    people.sort_by_key(|r| (r.routing_order, r.recipient_id));
+
+    let mail = |to: Option<&RecipientRow>, kind: MailKind, when| {
+        let host = to.and_then(|r| r.host.as_ref());
+        let (name, email) = match (to, host) {
+            (None, _) => (&sender.name, &sender.email),
+            // The host is told of the guest's turn, the guest gets the files.
+            (_, Some(h)) if kind != MailKind::Completed => (&h.name, &h.email),
+            (Some(r), _) => (&r.name, &r.email),
+        };
+        MailInfo {
+            name: name.clone(),
+            email: email.clone(),
+            kind: named(kind),
+            when,
+        }
+    };
+    let mut mails = Vec::new();
+    for m in &caused.mails {
+        let to = match m.to {
+            MailTo::Sender => None,
+            MailTo::Recipient(id) => Some(
+                *people
+                    .iter()
+                    .find(|r| r.recipient_id == id)
+                    .ok_or(ApiError::Internal)?,
+            ),
+        };
+        mails.push(mail(to, m.kind, "now"));
+    }
+    if fresh.envelope.status.is_open() {
+        for r in &people {
+            let waits = r.kind.can_act() && r.status == RecipientStatus::Created;
+            if waits && r.client_user_id.is_none() {
+                mails.push(mail(Some(r), MailKind::Invitation, "later"));
+            }
+        }
+        mails.push(mail(None, MailKind::Completed, "end"));
+        for r in people.iter().filter(|r| crate::complete::gets_copy(r)) {
+            mails.push(mail(Some(r), MailKind::Completed, "end"));
+        }
+    }
+
+    let delivery = people.iter().map(|r| Delivery {
+        id: r.recipient_id.to_string(),
+        order: r.routing_order,
+        method: match r.kind {
+            _ if slot == Some(r.recipient_id) => "decided",
+            RecipientKind::CarbonCopy => "copy",
+            _ if r.client_user_id.is_some() => "application",
+            _ if r.host.is_some() => "host",
+            _ => "mail",
+        },
+        subject: own_or(&r.email_subject, &fresh.envelope.email_subject),
+        body: own_or(&r.email_body, &fresh.envelope.email_blurb),
+        completion_copy: crate::complete::gets_copy(r),
+    });
+    let mut review = Review {
+        token: None,
+        delivery: delivery.collect(),
+        mail: mails,
+        warnings: fields::overlapping(&fields::fields(&rows))
+            .map(|id| format!("overlap:{id}"))
+            .collect(),
+        errors: Vec::new(),
+        deadlines: workflow::due(fresh)?,
+    };
+    review.token = Some(seal.token(&review, &rows, target.state)?);
+    Ok(review)
+}

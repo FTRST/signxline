@@ -35,12 +35,12 @@ struct PageInfo {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Missing {
-    id: String,
+    pub id: String,
     person_id: String,
     query: String,
     kind: &'static str,
     /// The preparation failed for want of a text. This may be the one.
-    required: bool,
+    pub required: bool,
 }
 
 pub(super) fn missing(gathered: &Gathered) -> Vec<Missing> {

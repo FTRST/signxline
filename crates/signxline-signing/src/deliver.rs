@@ -40,8 +40,8 @@ use time::{Duration, OffsetDateTime};
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::session::own_or;
 use crate::state::SigningState;
+use signxline_core::mail::own_or;
 
 /// How long it may take to record an answer of the mail server.
 const RECORD_MAX: StdDuration = StdDuration::from_secs(5 * 60);

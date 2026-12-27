@@ -2048,8 +2048,8 @@ impl Gathered {
     }
 }
 
-pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> {
-    let update = check_update(
+fn sending(target: &Target<'_>) -> Result<Update, ApiError> {
+    check_update(
         &UpdateQuery::default(),
         EnvelopeUpdate {
             status: Some("sent".into()),
@@ -2057,8 +2057,11 @@ pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> 
         },
         target.state.config.default_expiry_days,
         target.now,
-    )?;
-    send_draft(target, &update).await.map(|_| ())
+    )
+}
+
+pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> {
+    send_draft(target, &sending(target)?).await.map(|_| ())
 }
 
 /// Sends a draft: at most [`SEND_ATTEMPTS`] runs of [`send_once`], each on
@@ -2070,12 +2073,22 @@ async fn send_draft(
 ) -> Result<EnvelopeUpdateSummary, ApiError> {
     let start = Instant::now();
     for _ in 0..SEND_ATTEMPTS {
-        match send_once(target, update, start).await {
+        match send_once(target, update, start, None).await {
             Err(WriteError::Lost) => {}
             done => return done.map_err(ApiError::from),
         }
     }
     Err(ApiError::EnvelopeInvalidStatus)
+}
+
+/// Sends a draft that still has this version, if `last` agrees.
+pub(crate) async fn send_checked(
+    target: &Target<'_>,
+    version: u64,
+    last: Arc<dyn crate::write::Last>,
+) -> Result<EnvelopeUpdateSummary, WriteError> {
+    let update = sending(target)?;
+    send_once(target, &update, Instant::now(), Some((version, last))).await
 }
 
 async fn prepare_send(
@@ -2185,6 +2198,7 @@ async fn send_once(
     target: &Target<'_>,
     update: &Update,
     start: Instant,
+    last: Option<(u64, Arc<dyn crate::write::Last>)>,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let state = target.state;
     let account = target.account();
@@ -2195,6 +2209,9 @@ async fn send_once(
     }
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
+    if last.as_ref().is_some_and(|(v, _)| *v != version) {
+        return Err(WriteError::Lost);
+    }
     let slot = crate::workflow::open_slot(&fresh.steps)?;
     require_ordinary_send(
         fresh.custom_fields.iter().map(|f| f.name.as_str()),
@@ -2258,12 +2275,17 @@ async fn send_once(
             }
         }
         change.deadline = Some(deadline);
+        change.last = last.as_ref().map(|(_, last)| last.clone());
         change.add_preparation(preparation.clone(), fresh.envelope.status);
         Ok(change)
     })
     .await;
     if let Err(
-        WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) | WriteError::Refused(_),
+        WriteError::Lost
+        | WriteError::SessionOver
+        | WriteError::Barred(_)
+        | WriteError::Refused(_)
+        | WriteError::Stopped,
     ) = &written
     {
         discard_working(state, &copies).await;

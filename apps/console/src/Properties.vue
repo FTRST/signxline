@@ -141,7 +141,9 @@ function apply() {
 fieldset { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: end; min-width: 0; }
 fieldset > p, .wide { flex-basis: 100%; margin: 0; }
 textarea { display: block; font: inherit; width: 100%; box-sizing: border-box; }
+ol { padding-inline-start: 1.5rem; }
 li { margin-block: 0.5rem; }
-li input:not([type="radio"]) { max-width: 40%; }
+li input:not([type="radio"]) { max-width: 40%; box-sizing: border-box; }
+li > * { vertical-align: middle; }
 button { min-width: 2.75rem; min-height: 2.75rem; }
 </style>

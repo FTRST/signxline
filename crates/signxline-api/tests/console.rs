@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -3890,4 +3890,187 @@ async fn field_types() {
     ] {
         assert_eq!(save(json!([edit])).await.0, 400);
     }
+}
+
+fn files_in(folder: &std::path::Path) -> usize {
+    let entries = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path());
+    entries
+        .map(|p| if p.is_dir() { files_in(&p) } else { 1 })
+        .sum()
+}
+
+async fn review_mail() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let field = |x: u32, more: Value| {
+        let mut one =
+            json!({"documentId":"1","pageNumber":"1","xPosition":x.to_string(),"yPosition":"300"});
+        one.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        one
+    };
+    let named = |id: u32, order: u32, name: &str, more: Value| {
+        let mut one = common::person(id, order);
+        one["name"] = json!(name);
+        one["email"] = json!(format!("{}@example.test", name.to_lowercase()));
+        one.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        one
+    };
+    let base = |signers: Value| {
+        json!({"status":"created","emailSubject":"Lease","emailBlurb":"All",
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":signers,"carbonCopies":[named(4,3,"Cora",json!({}))]}})
+    };
+    let jo = json!({"emailNotification":{"emailSubject":"Private"},
+        "tabs":{"signHereTabs":[field(100,json!({}))]}});
+    let definition = base(json!([
+        named(
+            1,
+            1,
+            "Mina",
+            json!({"clientUserId":"7","tabs":{"signHereTabs":[field(300,json!({}))]}})
+        ),
+        named(2, 1, "Jo", jo),
+        named(3, 2, "Sam", json!({})),
+    ]));
+    let id = e.create_envelope(&token, &definition).await;
+    let path = format!("envelopes/{id}/review");
+    let ask = json!({"action":"send"});
+    let look = async |id: signxline_core::EnvelopeId| {
+        let now = console_snapshot(&app, &c, &s, id).await;
+        let path = format!("envelopes/{id}/review");
+        let answer = write(&app, &c, &s, "POST", &path, now["revision"].as_str(), &ask).await;
+        serde_json::from_str::<Value>(&body(answer).await).unwrap()
+    };
+    // Not before the file is prepared.
+    let early = look(id).await;
+    assert_eq!(
+        early["errors"],
+        json!([{"target":"file","path":"1","message":"waiting"}])
+    );
+    assert!(early["token"].is_null());
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+
+    let totals = async || {
+        query_counts(
+            &e,
+            "SELECT (SELECT count(*) FROM email_outbox)+(SELECT count(*) FROM job),
+            (SELECT count(*) FROM audit_event),(SELECT count(*) FROM console_access)",
+        )
+        .await
+    };
+    let before = totals().await;
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    let files = || files_in(&e.blob_dir);
+    let stored = files();
+    let review = look(id).await;
+    assert_eq!(review["errors"], json!([]));
+    assert_eq!(review["warnings"], json!([]));
+    let turn = |id: &str, order: u32, method: &str, subject: &str, copy: bool| json!({"id":id,"order":order,"method":method,"subject":subject,"body":"All","completionCopy":copy});
+    assert_eq!(
+        review["delivery"],
+        json!([
+            turn("1", 1, "application", "Lease", false),
+            turn("2", 1, "mail", "Private", true),
+            turn("3", 2, "mail", "Lease", true),
+            turn("4", 3, "copy", "Lease", true),
+        ])
+    );
+    let mail: Vec<_> = review["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            ["email", "kind", "when"]
+                .map(|k| m[k].as_str().unwrap())
+                .join(" ")
+        })
+        .collect();
+    let sender = format!("{} completed end", e.sender_a.email);
+    assert_eq!(
+        mail,
+        [
+            "jo@example.test invitation now",
+            "sam@example.test invitation later",
+            &sender,
+            "jo@example.test completed end",
+            "sam@example.test completed end",
+            "cora@example.test completed end",
+        ]
+    );
+    // Nothing is written, and the same question has the same answer.
+    assert_eq!(totals().await, before);
+    assert_eq!(files(), stored);
+    assert_eq!(console_snapshot(&app, &c, &s, id).await, snap);
+    assert!(!review["token"].as_str().unwrap().is_empty());
+    e.clock.advance(Duration::minutes(1));
+    assert_eq!(look(id).await["token"], review["token"]);
+
+    // It is about one state of the envelope, and only for the send.
+    let current = snap["revision"].as_str();
+    for (revision, input, status) in [
+        (None, &ask, 428),
+        (Some("0"), &ask, 412),
+        (current, &json!({"action":"burn"}), 400),
+        (current, &json!({"action":"send","more":1}), 400),
+    ] {
+        let answer = write(&app, &c, &s, "POST", &path, revision, input).await;
+        assert_eq!(answer.status(), status);
+    }
+    let edits = json!({"edits":[{"op":"place","type":"text","ownerId":"3","documentId":"1","page":1,
+        "box":{"x":110,"y":310,"width":100,"height":20}}]});
+    let saved = write(
+        &app,
+        &c,
+        &s,
+        "PATCH",
+        &format!("envelopes/{id}"),
+        current,
+        &edits,
+    )
+    .await;
+    assert_eq!(saved.status(), 200);
+    let moved = look(id).await;
+    assert_ne!(moved["token"], review["token"]);
+    assert_eq!(moved["warnings"].as_array().unwrap().len(), 2, "{moved}");
+
+    // What the sender has to put right, all at once.
+    let role = json!({"recipientId":"3","roleName":"Witness","routingOrder":"2"});
+    let lost = json!({"signHereTabs":[{"anchorString":"Nowhere"}]});
+    let long = json!({"textTabs":[field(100,json!({"width":"12","height":"8","value":"Far too long for this"}))],
+        "fullNameTabs":[field(200,json!({}))]});
+    for (tabs, expected) in [
+        (lost, vec!["file failed", "person role", "text missing"]),
+        (long, vec!["field clipped", "person role"]),
+    ] {
+        let broken = base(json!([named(1, 1, "Mina", json!({ "tabs": tabs })), role]));
+        let broken = e.create_envelope(&token, &broken).await;
+        e.run_jobs().await;
+        let found = look(broken).await;
+        assert!(found["token"].is_null());
+        let problems = found["errors"].as_array().unwrap().iter();
+        let mut kinds: Vec<_> = problems
+            .map(|p| format!("{} {}", p["target"], p["message"]).replace('"', ""))
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, expected, "{found}");
+    }
+
+    // On hold nobody is invited yet.
+    let mut held = definition.clone();
+    held["workflow"] = json!({"workflowSteps":[{"action":"pause_before","triggerOnItem":"routing_order","itemId":"1"}]});
+    let held = e.create_envelope(&token, &held).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let found = look(held).await;
+    assert_eq!(found["errors"], json!([]));
+    let mail = found["mail"].as_array().unwrap();
+    assert!(mail.iter().all(|m| m["when"] != "now"), "{found}");
+    assert_eq!(mail.iter().filter(|m| m["when"] == "later").count(), 2);
 }

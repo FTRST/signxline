@@ -102,7 +102,7 @@ async function remove() {
       <h4>{{ words.turn(group[0].order) }}</h4>
       <p v-if="group.length > 1">{{ words.together }}</p>
       <ul>
-        <li v-for="person in group" :key="person.id">
+        <li v-for="person in group" :id="`person-${person.id}`" :key="person.id" tabindex="-1">
           <p>
             <bdi>{{ called(person) }}</bdi> <bdi>{{ visible(person.email) }}</bdi> · {{ words.kinds[person.kind] }}
             <span v-if="person.role"> · <bdi>{{ words.role(visible(person.role)) }}</bdi></span>

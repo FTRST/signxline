@@ -399,7 +399,12 @@ pub async fn prepare_job_within(
             discard_copies(state, &copies).await;
             store_failed(&target, version, &err, document_id).await
         }
-        Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
+        Err(
+            WriteError::Refused(_)
+            | WriteError::SessionOver
+            | WriteError::Barred(_)
+            | WriteError::Stopped,
+        ) => {
             discard_copies(state, &copies).await;
             Err(prepare_retry(envelope_id, "could not be written"))
         }

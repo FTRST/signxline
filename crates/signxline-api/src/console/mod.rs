@@ -9,6 +9,7 @@ mod policy;
 mod preparation;
 mod read;
 mod receipt;
+mod review;
 mod revision;
 mod session;
 mod upload;
@@ -74,6 +75,14 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .route(
             "/console/api/envelopes/{id}/preparation",
             post(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Prepare(key))),
+        )
+        .route(
+            "/console/api/envelopes/{id}/review",
+            post(
+                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Review(key), bytes, None)
+                },
+            ),
         )
         .route(
             "/console/api/receipts/{requestId}",
@@ -175,6 +184,7 @@ async fn dispatch(
     let mut staged = None;
     let mut hashes = None;
     let mut image: Option<Response> = None;
+    let mut reviewed: Option<review::Review> = None;
     loop {
         let mut store_file = None;
         let mut record = op.records_success();
@@ -182,6 +192,7 @@ async fn dispatch(
         let mut removed = Vec::new();
         let mut codes = None;
         let mut render = None;
+        let mut trial = None;
         let mut reserve = None;
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
@@ -281,6 +292,20 @@ async fn dispatch(
                 Operation::Prepare(key) => {
                     Json(preparation::again(&mut ctx, key).await?).into_response()
                 }
+                Operation::Review(key) => {
+                    let checked = review::check(&mut ctx, key).await?;
+                    if let Some(made) = reviewed.take() {
+                        Json(made).into_response()
+                    } else {
+                        match review::begin(&mut ctx, key, checked, &bytes).await? {
+                            review::Begun::Refused(made) => Json(made).into_response(),
+                            review::Begun::Trial(begun) => {
+                                trial = Some(begun);
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
                 Operation::Receipt => Json(receipt::receipt(&mut ctx).await?).into_response(),
                 Operation::Snapshot(key) => {
                     Json(read::snapshot(&mut ctx, key).await?).into_response()
@@ -378,6 +403,11 @@ async fn dispatch(
                 if let Some(request) = render {
                     tx.rollback().await.map_err(store_error)?;
                     image = Some(request.render(&state).await?);
+                    continue;
+                }
+                if let Some(trial) = trial {
+                    tx.rollback().await.map_err(store_error)?;
+                    reviewed = Some(trial.run(&state).await?);
                     continue;
                 }
                 if let Some(codes) = codes {
