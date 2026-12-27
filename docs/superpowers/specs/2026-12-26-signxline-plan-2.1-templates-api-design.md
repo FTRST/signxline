@@ -334,10 +334,16 @@ The result is one definition. From here on it is an ordinary create, with
 
 ## 7. Storage and upgrade
 
-One migration:
+One migration, both drivers:
 
-- `envelope.kind`, `envelope` or `template`, with `envelope` as the default
-- `recipient.role_name` and `recipient.template_required`, both may be empty
+- `envelope.kind`, `envelope` or `template`, with `envelope` as the default,
+  and `CHECK (kind IN ('envelope', 'template'))`
+- `CHECK (kind <> 'template' OR status = 'created')`, which works on both
+  databases and keeps a template from ever having a sent, delivered,
+  completed, declined or voided status
+- `recipient.template_required`, which may be empty; `recipient.role_name`
+  already exists since `0018_bulk.sql` (added for bulk send), so no column for
+  it is added here
 - a table `template` with one row per template: `name`, `description`, who
   changed it last and when, and when it was last used. Using a template
   writes only `last_used_at` there, so two creates at once don't collide.
@@ -410,10 +416,21 @@ migration number at merge time.
 - The migration in both drivers: `envelope.kind` with a `CHECK` on the status
   of a template (§2.1), `recipient.role_name` and `recipient.template_required`,
   the `template` table; `-- oldest-server: this`; the changelog "Upgrade" note.
-- Every query that reads `envelope` without `VISIBLE`, with the kind it means:
-  signing, completion, Connect, the workflow and notice jobs, bulk send, lists
-  and purging. Each store method takes the kind as a required argument, and a
-  test shows that each query leaves a template alone.
+- Every query that reads `envelope` without `VISIBLE`, with the kind it means.
+  Each store method takes the kind (`EnvelopeKind`) as a required argument, and
+  a test shows that each query leaves a template alone. The queries, from the
+  code of `main` at `db89909` (same functions in `sqlite/` and `postgres/`):
+
+  | Area | File | Functions |
+  |---|---|---|
+  | Signing | `signing.rs` | `hold_session` (three statements), `may_fill_in`, `open_signing_link`, `open_recipient_view`, `hand_over`, `session_for_redirect`, `recipients_with_lost_codes`, `insert_adopted_signature`, `mail_place`, `invited_recipients` |
+  | Completion | `completion.rs` | `envelope_account`, `completion_candidates` |
+  | Connect | `connect.rs` | the sender subquery of `config_row`, `insert_event_notification`, `get_event_notification`, `insert_connect_snapshot`, `get_connect_snapshot`, `append_delivery` |
+  | Workflow and notice jobs | `workflow.rs` | `notice_cursor`, `save_notice` (two statements), `lock_due`, `allocate_due`, `save_due`, `take_due`, `scan_due`, `load_steps`, `save_steps`, `workflow_at`, `put_workflow`, `read_access` |
+  | Lists | `mod.rs` | `push_list_where` (used by `list_envelopes`, its count and search): templates are left out of envelope lists and lists of templates filter by kind |
+  | Purging | `mod.rs` | `purge_draft` (four statements) and the status, folder and deleted time it reads |
+  | Envelope writes | `mod.rs` | `insert_envelope` writes the kind; `versioned_envelope` takes the kind beside the account and viewer check; `update_with_policy` refuses a status change on a template |
+  | Bulk send | `bulk.rs` | writes envelopes through the envelope methods above; its calls pass the kind |
 - Each operation: fields read, refused and ignored, compared with the
   definitions of `api/esignature.yaml`; its errors.
 - The order of work, and the tests: every store method with the wrong kind, the
