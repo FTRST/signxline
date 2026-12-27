@@ -44,9 +44,13 @@ pub(crate) async fn logout(
     headers: HeaderMap,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
-    let delete = CookieKind::Session.delete(state.dev_http);
+    let [delete, console] = crate::console::deleted_cookies(state.dev_http);
     let answer = answer(&state, &headers, query).await;
-    (AppendHeaders([(header::SET_COOKIE, delete)]), answer).into_response()
+    let mut response = (AppendHeaders([(header::SET_COOKIE, delete)]), answer).into_response();
+    if crate::console::credential(&headers).is_some() {
+        response.headers_mut().append(header::SET_COOKIE, console);
+    }
+    response
 }
 
 /// The answer before the cookie's deletion is added.
@@ -55,9 +59,7 @@ async fn answer(
     headers: &HeaderMap,
     query: Result<Query<Vec<(String, String)>>, QueryRejection>,
 ) -> Response {
-    if let Some(session) = CookieKind::Session.read(headers, state.dev_http)
-        && let Err(e) = end_session(&*state.store, random::hash(session.expose())).await
-    {
+    if let Err(e) = end_session(state, headers).await {
         return server_error("store", &e).into_response();
     }
     let target = match query {
@@ -78,11 +80,23 @@ async fn answer(
     }
 }
 
-/// Deletes the login session `session_hash`, if there is one, in one
-/// transaction.
-async fn end_session(store: &dyn Store, session_hash: [u8; 32]) -> Result<(), StoreError> {
-    let mut tx = store.begin().await?;
-    tx.delete_login_session(session_hash).await?;
+/// A browser can lose the login cookie while retaining its console grant.
+async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<(), StoreError> {
+    let session = CookieKind::Session.read(headers, state.dev_http);
+    let console = crate::console::credential(headers);
+    if session.is_none() && console.is_none() {
+        return Ok(());
+    }
+    let mut tx = state.store.begin().await?;
+    if let Some(session) = session {
+        tx.delete_login_session(random::hash(session.expose()))
+            .await?;
+    } else if let Some(secret) = console
+        && let Some(grant) =
+            crate::console::checked_grant(&mut *tx, &secret, state.clock.now()).await?
+    {
+        tx.delete_login_session(grant.session_hash).await?;
+    }
     tx.commit().await
 }
 

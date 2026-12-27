@@ -11,11 +11,17 @@ use axum::{
 use common::{OAUTH_HOST, env, on_postgres};
 use serde_json::{Value, json};
 use signxline_core::Secret;
+use signxline_oauth::{Clock, random};
 use signxline_store::Role;
+use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
     first_list,
+    factor_gate,
+    issue_deadlines,
+    added_factor,
+    no_membership,
     shell_assets,
     console_upgrade,
     console_totp,
@@ -101,11 +107,7 @@ async fn first_list() {
             lease = Some(id);
         }
     }
-    let app = e
-        .app
-        .clone()
-        .merge(signxline_api::console_router(e.api.clone()))
-        .merge(signxline_oauth::router(e.oauth.clone()));
+    let app = routes(&e);
     let page = send(&app, "/console/login", "", None, None).await;
     assert_eq!(page.status(), 200);
     let pre = cookie(&page, "signxline_pre=");
@@ -116,10 +118,33 @@ async fn first_list() {
         hidden(&html, "request_id"),
         hidden(&html, "csrf")
     );
-    for (i, binding) in ["signxline_pre=wrong", pre, pre].into_iter().enumerate() {
-        let r = send(&app, "/oauth/login", binding, Some(&form), None).await;
-        if i != 1 {
-            assert_eq!(counts(&e).await, if i == 0 { (1, 0, 0) } else { (0, 1, 0) });
+    let second = send(&app, "/console/login", "", None, None).await;
+    let other = cookie(&second, "signxline_pre=");
+    let other = other.split(';').next().unwrap();
+    let second = body(second).await;
+    assert_ne!(other, pre);
+    let crossed = form.replace(hidden(&html, "csrf"), hidden(&second, "csrf"));
+    let refused = send(&app, "/oauth/login", other, Some(&crossed), None).await;
+    assert!(refused.status().is_client_error());
+    assert!(!refused.headers().contains_key("set-cookie"));
+    assert_eq!(counts(&e).await, (2, 0, 0));
+    let mut tx = e.store.begin().await.unwrap();
+    for (page, binding) in [(&html, pre), (&second, other)] {
+        assert!(
+            tx.console_pending(
+                random::hash(hidden(page, "request_id")),
+                random::hash(binding.split_once('=').unwrap().1),
+                e.clock.now()
+            )
+            .await
+            .unwrap()
+        );
+    }
+    tx.rollback().await.unwrap();
+    for replay in [false, true] {
+        let r = send(&app, "/oauth/login", pre, Some(&form), None).await;
+        assert_eq!(counts(&e).await, (1, 1, 0));
+        if replay {
             assert!(r.status().is_client_error());
             assert!(!r.headers().contains_key("set-cookie"));
             continue;
@@ -130,7 +155,6 @@ async fn first_list() {
         for attr in ["Secure", "HttpOnly", "Path=/", "SameSite=Lax"] {
             assert!(grant.contains(attr));
         }
-        assert_eq!(counts(&e).await, (0, 1, 0));
         let shell = send(&app, "/console/", "", None, None).await;
         if std::path::Path::new("../../apps/console/dist/index.html").exists() {
             assert!(body(shell).await.contains("/console/assets/"));
@@ -167,9 +191,19 @@ async fn counts(e: &common::Env) -> (i64, i64, i64) {
  (SELECT count(*) FROM integration_key)+(SELECT count(*) FROM consent)
  +(SELECT count(*) FROM auth_request)+(SELECT count(*) FROM auth_code)
  +(SELECT count(*) FROM refresh_token)";
+    query_counts(e, SQL).await
+}
+
+async fn access_counts(e: &common::Env) -> (i64, i64, i64) {
+    query_counts(e,"SELECT (SELECT count(*) FROM console_access WHERE outcome='denied' AND kind='logout' AND actor_id IS NOT NULL AND account_id IS NOT NULL),
+    (SELECT count(*) FROM console_access WHERE outcome='success' AND kind='logout'),
+    (SELECT count(*) FROM console_access WHERE request_id IS NOT NULL)").await
+}
+
+async fn query_counts(e: &common::Env, sql: &'static str) -> (i64, i64, i64) {
     if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        let result = sqlx::query_as(SQL).fetch_one(&pool).await.unwrap();
+        let result = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
         pool.close().await;
         result
     } else {
@@ -178,7 +212,7 @@ async fn counts(e: &common::Env) -> (i64, i64, i64) {
             e.blob_dir.parent().unwrap().join("db.sqlite").display()
         );
         let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-        let result = sqlx::query_as(SQL).fetch_one(&pool).await.unwrap();
+        let result = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
         pool.close().await;
         result
     }
@@ -213,6 +247,7 @@ async fn console_upgrade() {
         tx.take_console_pending([1; 32], [2; 32], now)
             .await
             .unwrap()
+            .is_some()
     );
     let grant = signxline_store::ConsoleGrant {
         scope: "scope".into(),
@@ -238,14 +273,8 @@ async fn console_totp() {
         SecretPurpose,
         totp::{totp_code, totp_step},
     };
-    use signxline_oauth::{Clock, random};
-    use time::Duration;
     let e = env().await;
-    let app = e
-        .app
-        .clone()
-        .merge(signxline_api::console_router(e.api.clone()))
-        .merge(signxline_oauth::router(e.oauth.clone()));
+    let app = routes(&e);
     let user = e.sender_a.id;
     let secret = random::bytes::<20>();
     let sealed = e
@@ -269,6 +298,25 @@ async fn console_totp() {
     let old = format!("signxline_session={}", session.expose());
     let page = body(send(&app, "/console/login", &old, None, None).await).await;
     assert_eq!(counts(&e).await, (1, 0, 0));
+    // Reach the client check with a valid session token and no factor gate.
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.set_totp_secret(user, None).await.unwrap());
+    tx.commit().await.unwrap();
+    let consent = format!(
+        "request_id={}&csrf={}&decision=allow",
+        hidden(&page, "request_id"),
+        hidden(&page, "csrf")
+    );
+    assert!(
+        send(&app, "/oauth/consent", &old, Some(&consent), None)
+            .await
+            .status()
+            .is_client_error()
+    );
+    assert_eq!(counts(&e).await, (1, 0, 0));
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.set_totp_secret(user, Some(&sealed)).await.unwrap());
+    tx.commit().await.unwrap();
     e.clock.advance(Duration::minutes(2));
     let form = format!(
         "request_id={}&csrf={}&code={:06}",
@@ -290,11 +338,7 @@ async fn console_totp() {
 async fn shell_assets() {
     use std::io::Read;
     let e = env().await;
-    let app = e
-        .app
-        .clone()
-        .merge(signxline_api::console_router(e.api.clone()))
-        .merge(signxline_oauth::router(e.oauth.clone()));
+    let app = routes(&e);
     assert_eq!(
         send(&app, "/oauth/userinfo", "", None, None).await.status(),
         401
@@ -366,4 +410,256 @@ async fn shell_assets() {
         assert_eq!(r.headers()["x-content-type-options"], "nosniff");
         assert!(r.headers().contains_key("content-security-policy"));
     }
+}
+
+fn routes(e: &common::Env) -> Router {
+    e.app
+        .clone()
+        .merge(signxline_api::console_router(e.api.clone()))
+        .merge(signxline_oauth::router(e.oauth.clone()))
+}
+
+async fn login_cookie(e: &common::Env, remaining: Duration) -> String {
+    let secret = random::token();
+    let expires_at = e.clock.now() + remaining;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_login_session(&signxline_store::LoginSession {
+        session_hash: random::hash(secret.expose()),
+        user_id: e.sender_a.id,
+        created_at: expires_at - Duration::hours(8),
+        expires_at,
+        totp_passed: false,
+        totp_failures: 0,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    format!("signxline_session={}", secret.expose())
+}
+
+fn hooked_login(e: &common::Env) -> Router {
+    use signxline_oauth::{OAuthState, TokenKeys};
+    let store = e.api.store.clone();
+    signxline_oauth::console::login_router(std::sync::Arc::new(OAuthState {
+        token_keys: TokenKeys::new(store.clone(), e.ring.clone(), e.clock.clone()),
+        store,
+        keyring: e.ring.clone(),
+        clock: e.clock.clone(),
+        hosts: e.oauth.hosts.clone(),
+        limits: e.oauth.limits,
+        dev_http: true,
+        scope_log: Default::default(),
+        limiter: Default::default(),
+    }))
+}
+
+async fn issue_deadlines() {
+    let e = env().await;
+    let app = hooked_login(&e);
+    for minutes in [10, 1] {
+        let c = login_cookie(&e, Duration::minutes(if minutes == 10 { 480 } else { 1 })).await;
+        *e.faults.advance_on_login.lock().unwrap() =
+            Some((e.clock.clone(), Duration::minutes(minutes)));
+        let r = send(&app, "/console/login", &c, None, None).await;
+        assert!(r.status().is_client_error());
+        assert_eq!(counts(&e).await, (1, 0, 0));
+        e.clock.advance(Duration::minutes(10));
+        signxline_oauth::cleanup::run(&*e.store, e.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(counts(&e).await, (0, 0, 0));
+    }
+}
+
+async fn added_factor() {
+    let e = env().await;
+    let c = login_cookie(&e, Duration::hours(8)).await;
+    let id = e.sender_a.id;
+    let sealed = e.ring.seal_secret(
+        signxline_core::SecretPurpose::Totp,
+        &id.to_string(),
+        &random::bytes::<20>(),
+    );
+    let store = e.store.clone();
+    e.faults.set_after_rollback(0, async move {
+        let mut tx = store.begin().await.unwrap();
+        assert!(tx.set_totp_secret(id, Some(&sealed)).await.unwrap());
+        tx.commit().await.unwrap();
+    });
+    let r = send(&hooked_login(&e), "/console/login", &c, None, None).await;
+    assert!(r.status().is_client_error());
+    assert_eq!(counts(&e).await, (1, 0, 0));
+}
+
+async fn signed_in(e: &common::Env, app: &Router) -> (String, Value) {
+    let login = login_cookie(e, Duration::hours(8)).await;
+    let r = send(app, "/console/login", &login, None, None).await;
+    let grant = cookie(&r, "__Host-signxline_console=");
+    let cookies = format!("{login}; {}", grant.split(';').next().unwrap());
+    let s = serde_json::from_str(
+        &body(send(app, "/console/api/session", &cookies, None, None).await).await,
+    )
+    .unwrap();
+    (cookies, s)
+}
+
+async fn post_logout(
+    app: &Router,
+    c: &str,
+    s: &Value,
+    host: &str,
+    origin: Option<&str>,
+    csrf: &str,
+) -> Response {
+    let mut r = Request::post("/console/api/logout")
+        .header("host", host)
+        .header("cookie", c)
+        .header("content-type", "application/json")
+        .header("x-console-scope", s["scope"].as_str().unwrap())
+        .header("x-request-id", "logout-test")
+        .header("x-console-csrf", csrf);
+    if let Some(a) = s["account"].as_str() {
+        r = r.header("x-console-account", a);
+    }
+    if let Some(o) = origin {
+        r = r.header("origin", o);
+    }
+    app.clone()
+        .oneshot(r.body(Body::from("{}")).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn factor_gate() {
+    let e = env().await;
+    let app = routes(&e);
+    let origin = Some("http://auth.example");
+    for path in ["/console/api/logout", "/logout", "/oauth/logout"] {
+        let (c, s) = signed_in(&e, &app).await;
+        let csrf = s["csrf"].as_str().unwrap();
+        let r = if path.starts_with("/console") {
+            for (host, o, t, status) in [
+                (common::REST_HOST, origin, csrf, 404),
+                (OAUTH_HOST, None, csrf, 403),
+                (OAUTH_HOST, Some("http://auth.example:81"), csrf, 403),
+                (OAUTH_HOST, origin, "bad", 403),
+            ] {
+                assert_eq!(post_logout(&app, &c, &s, host, o, t).await.status(), status);
+                assert_eq!(counts(&e).await, (0, 1, 0));
+            }
+            e.faults.set_commit(common::CommitMode::Fail);
+            assert!(
+                post_logout(&app, &c, &s, OAUTH_HOST, origin, csrf)
+                    .await
+                    .status()
+                    .is_server_error()
+            );
+            e.faults.set_commit(common::CommitMode::Pass);
+            assert_eq!(counts(&e).await, (0, 1, 0));
+            assert_eq!(access_counts(&e).await, (3, 0, 3));
+            assert_eq!(s["accounts"][0]["id"], json!(e.a.id));
+            assert_eq!(s["accounts"][0]["role"], "sender");
+            assert_eq!(s["maxBytes"], e.api.config.envelope_max_bytes);
+            assert_eq!(s["maxFiles"], 1000);
+            assert!(s["expiresAt"].is_string());
+            post_logout(&app, &c, &s, OAUTH_HOST, origin, csrf).await
+        } else {
+            let cookies = if path == "/logout" {
+                c.split_once("; ").unwrap().1
+            } else {
+                &c
+            };
+            send(&app, path, cookies, None, None).await
+        };
+        assert!(r.status().is_success());
+        assert_eq!(access_counts(&e).await, (3, 1, 4));
+        for name in ["signxline_session=", "__Host-signxline_console="] {
+            assert!(cookie(&r, name).contains("Max-Age=0"));
+        }
+        assert_eq!(
+            send(&app, "/console/api/session", &c, None, None)
+                .await
+                .status(),
+            401
+        );
+        assert_eq!(
+            send(&app, "/console/login", &c, None, None).await.status(),
+            200
+        );
+        assert_eq!(counts(&e).await.1, 0);
+        e.clock.advance(Duration::minutes(10));
+        signxline_oauth::cleanup::run(&*e.store, e.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(counts(&e).await, (0, 0, 0));
+    }
+}
+
+async fn no_membership() {
+    let e = env().await;
+    let mut tx = e.store.begin().await.unwrap();
+    for m in tx.memberships_for_user(e.sender_a.id).await.unwrap() {
+        tx.delete_membership(m.user_id, m.account_id).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    assert_eq!(s["accounts"], json!([]));
+    assert_eq!(s["rights"], json!(["logout"]));
+    assert_eq!(
+        send(&app, "/console/api/envelopes", &c, None, None)
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        post_logout(
+            &app,
+            &c,
+            &s,
+            OAUTH_HOST,
+            Some("http://auth.example"),
+            s["csrf"].as_str().unwrap()
+        )
+        .await
+        .status(),
+        204
+    );
+}
+
+#[tokio::test]
+async fn postgres_logout_during_read() {
+    on_postgres(async {
+        let e = env().await;
+        let app = routes(&e);
+        let (c, _) = signed_in(&e, &app).await;
+        let pool = sqlx::PgPool::connect(&common::POSTGRES.with(Clone::clone))
+            .await
+            .unwrap();
+        let mut logout = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM login_session FOR UPDATE")
+            .fetch_one(&mut *logout)
+            .await
+            .unwrap();
+        let read = send(&app, "/console/api/session", &c, None, None);
+        let delete = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            {}
+            sqlx::query("DELETE FROM login_session")
+                .execute(&mut *logout)
+                .await
+                .unwrap();
+            logout.commit().await.unwrap();
+        };
+        let (r, ()) = tokio::join!(read, delete);
+        assert_eq!(r.status(), 401);
+        pool.close().await;
+    })
+    .await;
 }

@@ -149,6 +149,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_login",
         sql: include_str!("../../migrations/postgres/0019_console_login.sql"),
     },
+    Migration {
+        version: 20,
+        name: "console_access",
+        sql: include_str!("../../migrations/postgres/0020_console_access.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -1857,16 +1862,16 @@ impl Tx for PgTx {
         request: [u8; 32],
         binding: [u8; 32],
         now: OffsetDateTime,
-    ) -> Result<bool, StoreError> {
-        let q = sqlx::query(
+    ) -> Result<Option<OffsetDateTime>, StoreError> {
+        let q = sqlx::query_scalar(
             "DELETE FROM console_pending
              WHERE id_hash = $1 AND session_hash = $2
-             AND expires_at > $3 AND destination = 'console'",
+             AND expires_at > $3 AND destination = 'console' RETURNING expires_at",
         )
         .bind(request.to_vec())
         .bind(binding.to_vec())
         .bind(now);
-        Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
+        Ok(q.fetch_optional(&mut *self.tx).await?)
     }
 
     async fn hold_console_login(
@@ -1876,7 +1881,7 @@ impl Tx for PgTx {
     ) -> Result<Option<LoginSession>, StoreError> {
         let q = sqlx::query(
             "SELECT l.* FROM login_session l JOIN app_user u ON u.id = l.user_id
-             WHERE l.session_hash = $1 AND l.expires_at > $2 FOR SHARE OF l, u",
+             WHERE l.session_hash = $1 AND l.expires_at > $2 FOR UPDATE OF l FOR SHARE OF u",
         )
         .bind(binding.to_vec())
         .bind(now);
@@ -1903,6 +1908,36 @@ impl Tx for PgTx {
         .bind(grant.account_id.map(|id|id.to_string()))
         .bind(grant.expires_at);
         q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError> {
+        sqlx::query_scalar("SELECT session_hash FROM console_grant WHERE secret_hash = $1")
+            .bind(secret.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(hash32)
+            .transpose()
+    }
+
+    async fn append_console_access(
+        &mut self,
+        event: &crate::ConsoleAccess,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO console_access
+             (event_id, at, kind, outcome, actor_id, account_id, request_id, visit_kind, affected_ids)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,'normal','[]')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(event.at)
+        .bind(event.kind)
+        .bind(event.outcome)
+        .bind(event.actor.map(|id| id.to_string()))
+        .bind(event.account.map(|id| id.to_string()))
+        .bind(&event.request_id)
+        .execute(&mut *self.tx)
+        .await?;
         Ok(())
     }
 
@@ -2254,6 +2289,11 @@ impl Tx for PgTx {
         .await?
         .rows_affected();
         deleted += sqlx::query("DELETE FROM login_session WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_pending WHERE expires_at <= $1")
             .bind(now)
             .execute(&mut *self.tx)
             .await?

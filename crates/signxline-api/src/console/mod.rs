@@ -1,6 +1,8 @@
-//! Same-origin reads with browser credentials.
+//! Same-origin operations with browser credentials.
 mod assets;
+mod policy;
 mod session;
+use policy::{Operation, Resource};
 
 use crate::{ApiError, ApiState, envelopes::store_error};
 use axum::{
@@ -9,11 +11,11 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Serialize;
 use signxline_core::{AccountId, EnvelopeId, UserId, envelope::Folder};
-use signxline_oauth::{console, host::require_oauth_host, random};
+use signxline_oauth::{console, host::require_oauth_host};
 use signxline_store::{ConsoleGrant, EnvelopeFilter, Tx, Viewer};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -28,11 +30,15 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         )
         .route(
             "/console/api/session",
-            get(|s, h, u| read(s, h, u, Read::Session)),
+            get(|s, h, u| run(s, h, u, Operation::Session)),
         )
         .route(
             "/console/api/envelopes",
-            get(|s, h, u| read(s, h, u, Read::List)),
+            get(|s, h, u| run(s, h, u, Operation::List)),
+        )
+        .route(
+            "/console/api/logout",
+            post(|s, h, u, Json(Empty {}): Json<Empty>| run(s, h, u, Operation::Logout)),
         )
         .with_state(state.clone())
         .merge(console::login_router(state.oauth.clone()))
@@ -65,84 +71,93 @@ struct Context<'a> {
     tx: &'a mut dyn Tx,
     now: OffsetDateTime,
     grant: ConsoleGrant,
-    viewer: Viewer,
+    headers: &'a HeaderMap,
+    uri: &'a Uri,
     secret: signxline_core::Secret,
 }
 
-enum Read {
-    Session,
-    List,
-}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
-async fn read(
+async fn run(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
     uri: Uri,
-    op: Read,
-) -> Result<Response, Response> {
+    op: Operation,
+) -> Result<Response, ApiError> {
     if uri.query().is_some() {
-        return Err(StatusCode::BAD_REQUEST.into_response());
+        return Err(ApiError::InvalidRequestParameter);
     }
-    let denied = || StatusCode::UNAUTHORIZED.into_response();
-    let fault = |e| store_error(e).into_response();
-    let secret = console::credential(&headers).ok_or_else(denied)?;
-    let mut tx = state.store.begin().await.map_err(fault)?;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
     let now = state.oauth.clock.now();
-    let grant = tx
-        .console_grant(random::hash(secret.expose()), now)
-        .await
-        .map_err(fault)?
-        .ok_or_else(denied)?;
-    let user = grant.user_id;
-    console::checked_login(&mut *tx, grant.session_hash, user, now)
-        .await
-        .map_err(fault)?
-        .ok_or_else(denied)?;
-    let mut viewer = Viewer { user, admin: false };
-    if let Some(id) = grant.account_id {
-        if !tx.hold_member(id, user).await.map_err(fault)? {
-            return Err(denied());
-        }
-        let memberships = tx.memberships_for_user(user).await.map_err(fault)?;
-        viewer = crate::guard::viewer(user, id, &memberships);
-    }
-    let mut ctx = Context {
-        state: &state,
-        tx: &mut *tx,
-        now,
-        grant,
-        viewer,
-        secret,
+    let mut event = signxline_store::ConsoleAccess {
+        at: now,
+        kind: op.name(),
+        request_id: headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+        outcome: "denied",
+        actor: None,
+        account: None,
     };
-    let response = match op {
-        Read::Session => session::session(&mut ctx, ())
-            .await
-            .map(Json)
-            .into_response(),
-        Read::List => {
-            let matches = |name: &str, value: &str| {
-                headers
-                    .get_all(name)
-                    .iter()
-                    .map(|v| v.as_bytes())
-                    .eq([value.as_bytes()])
-            };
-            if !ctx
-                .grant
-                .account_id
-                .is_some_and(|a| matches("x-console-account", &a.to_string()))
-                || !matches("x-console-scope", &ctx.grant.scope)
-            {
-                return Err(StatusCode::FORBIDDEN.into_response());
+    let result = async {
+        let (secret, grant) = policy::authenticate(&mut *tx, &headers, now).await?;
+        event.actor = Some(grant.user_id);
+        event.account = grant.account_id;
+        let mut ctx = Context {
+            state: &state,
+            tx: &mut *tx,
+            now,
+            grant,
+            headers: &headers,
+            uri: &uri,
+            secret,
+        };
+        let response = match op {
+            Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
+            Operation::List => Json(browse(&mut ctx, ()).await?).into_response(),
+            Operation::Logout => {
+                session::logout(&mut ctx, ()).await?;
+                let mut response = StatusCode::NO_CONTENT.into_response();
+                for value in console::deleted_cookies(state.oauth.dev_http) {
+                    response.headers_mut().append("set-cookie", value);
+                }
+                response
             }
-            browse(&mut ctx, ()).await.map(Json).into_response()
+        };
+        if op == Operation::Logout {
+            event.at = state.oauth.clock.now();
+            event.outcome = "success";
+            ctx.tx
+                .append_console_access(&event)
+                .await
+                .map_err(store_error)?;
         }
-    };
-    if ctx.grant.expires_at <= ctx.state.oauth.clock.now().max(ctx.now) {
-        return Err(denied());
+        if ctx.grant.expires_at <= state.oauth.clock.now() {
+            return Err(ApiError::UserAuthenticationFailed);
+        }
+        Ok(response)
     }
-    tx.rollback().await.map_err(fault)?;
-    Ok(response)
+    .await;
+    match result {
+        Ok(_) if op == Operation::Logout => {
+            tx.commit().await.map_err(store_error)?;
+        }
+        Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions) => {
+            tx.rollback().await.map_err(store_error)?;
+            event.at = state.oauth.clock.now();
+            event.outcome = "denied";
+            let mut log = state.store.begin().await.map_err(store_error)?;
+            log.append_console_access(&event)
+                .await
+                .map_err(store_error)?;
+            log.commit().await.map_err(store_error)?;
+        }
+        _ => tx.rollback().await.map_err(store_error)?,
+    }
+    result
 }
 
 #[derive(Serialize)]
@@ -159,10 +174,15 @@ struct Listing {
 }
 
 async fn browse(ctx: &mut Context<'_>, (): ()) -> Result<Listing, ApiError> {
-    let account = ctx
-        .grant
-        .account_id
-        .ok_or(ApiError::UserAuthenticationFailed)?;
+    let auth = policy::authorize_console(
+        ctx,
+        Resource {
+            operation: Operation::List,
+            envelope_id: None,
+        },
+    )
+    .await?;
+    let account = auth.account.ok_or(ApiError::UserLacksPermissions)?.id;
     let filter = EnvelopeFilter {
         count: 50,
         folders: Some(vec![Folder::Draft, Folder::Inbox, Folder::SentItems]),
@@ -170,7 +190,7 @@ async fn browse(ctx: &mut Context<'_>, (): ()) -> Result<Listing, ApiError> {
     };
     let (rows, _) = ctx
         .tx
-        .list_envelopes(account, &ctx.viewer, &filter)
+        .list_envelopes(account, &auth.viewer, &filter)
         .await
         .map_err(store_error)?;
     Ok(Listing {

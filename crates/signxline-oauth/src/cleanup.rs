@@ -1,4 +1,4 @@
-//! The clean-up of expired OAuth rows: pending authorization requests,
+//! The clean-up of expired OAuth rows: pending console and authorization requests,
 //! login sessions, codes and refresh tokens past their time (see
 //! `Tx::delete_expired_oauth` for what each table keeps). The job queue
 //! runs it once an hour (`apps/signxline`, kind `oauth.cleanup`).

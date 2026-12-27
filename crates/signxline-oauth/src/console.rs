@@ -14,7 +14,7 @@ use axum::{
     response::{AppendHeaders, IntoResponse, Redirect, Response},
     routing::get,
 };
-use signxline_core::{Secret, UserId};
+use signxline_core::Secret;
 use signxline_store::{ConsoleGrant, LoginSession, StoreError, Tx, UserStatus};
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -83,20 +83,56 @@ pub fn csrf_token(state: &OAuthState, secret: &Secret) -> Secret {
     csrf::token(&state.keyring, &format!("console:{}", secret.expose()))
 }
 
-pub async fn checked_login(
+pub fn verify_csrf(state: &OAuthState, secret: &Secret, given: &str) -> bool {
+    csrf::verify(
+        &state.keyring,
+        &format!("console:{}", secret.expose()),
+        given,
+    )
+}
+
+pub fn deleted_cookies(dev_http: bool) -> [HeaderValue; 2] {
+    [
+        CookieKind::Session.delete(dev_http),
+        HeaderValue::from_static(
+            "__Host-signxline_console=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax",
+        ),
+    ]
+}
+
+pub async fn checked_grant(
+    tx: &mut dyn Tx,
+    secret: &Secret,
+    now: OffsetDateTime,
+) -> Result<Option<ConsoleGrant>, StoreError> {
+    let hash = random::hash(secret.expose());
+    // Logout deletes the login first and cascades to the grant.
+    let Some(binding) = tx.console_binding(hash).await? else {
+        return Ok(None);
+    };
+    let Some(login) = checked_login(tx, binding, now).await? else {
+        return Ok(None);
+    };
+    Ok(tx.console_grant(hash, now).await?.filter(|grant| {
+        grant.session_hash == binding
+            && grant.user_id == login.user_id
+            && grant.expires_at == login.expires_at
+    }))
+}
+
+async fn checked_login(
     tx: &mut dyn Tx,
     binding: [u8; 32],
-    user: UserId,
     now: OffsetDateTime,
 ) -> Result<Option<LoginSession>, StoreError> {
     let Some(login) = tx.hold_console_login(binding, now).await? else {
         return Ok(None);
     };
-    if login.user_id != user
-        || !tx
-            .get_user(user)
-            .await?
-            .is_some_and(|u| u.status == UserStatus::Active)
+    let user = login.user_id;
+    if !tx
+        .get_user(user)
+        .await?
+        .is_some_and(|u| u.status == UserStatus::Active)
         || (!login.totp_passed && tx.get_totp(user).await?.is_some())
     {
         return Ok(None);
@@ -138,12 +174,15 @@ async fn grant(
     let now = state.clock.now();
     let user = session.user_id;
     let binding = session.session_hash;
-    let Some(login) = checked_login(&mut *tx, binding, user, now).await? else {
+    let Some(login) = checked_login(&mut *tx, binding, now).await? else {
         return Ok(false);
     };
-    if !tx.take_console_pending(request, binding, now).await? {
+    if login.user_id != user {
         return Ok(false);
     }
+    let Some(deadline) = tx.take_console_pending(request, binding, now).await? else {
+        return Ok(false);
+    };
     let account_id = tx
         .memberships_for_user(user)
         .await?
@@ -166,6 +205,12 @@ async fn grant(
         },
     )
     .await?;
+    // Lock waits count against both deadlines.
+    let now = state.clock.now();
+    if deadline <= now || login.expires_at <= now {
+        tx.rollback().await?;
+        return Ok(false);
+    }
     tx.commit().await?;
     Ok(true)
 }

@@ -3,7 +3,11 @@ import { expect, it, vi } from "vitest";
 import App from "./App.vue";
 
 it("first_list discovers the account before requesting its envelopes", async () => {
-  const account = { account: "42", scope: "tab", name: "Pat", csrf: "secret" };
+  vi.useFakeTimers();
+  const account = {
+    account: "42", scope: "tab", name: "Pat", csrf: "secret", rights: ["list", "logout"],
+    expiresAt: new Date(Date.now() + 3600000).toISOString(),
+  };
   const row = { id: "1", subject: "<Lease>\u202e", status: "created", owner: "Pat" };
   const fetch = vi.fn()
     .mockResolvedValueOnce({ ok: true, json: () => account })
@@ -14,7 +18,7 @@ it("first_list discovers the account before requesting its envelopes", async () 
   try {
     app.mount(root);
     // Drain the mocked fetch promises before Vue updates the DOM.
-    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    await vi.advanceTimersByTimeAsync(0);
     await nextTick();
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
       "/console/api/session", "/console/api/envelopes",
@@ -27,5 +31,6 @@ it("first_list discovers the account before requesting its envelopes", async () 
   } finally {
     app.unmount();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   }
 });

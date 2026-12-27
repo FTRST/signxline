@@ -1034,6 +1034,7 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    pub advance_on_login: Mutex<Option<(Arc<FixedClock>, Duration)>>,
     /// Simulate commits between the first and last reads of a draft.
     pub changing_versions: AtomicUsize,
     pub changing_policy: AtomicUsize,
@@ -1108,6 +1109,7 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            advance_on_login: Mutex::new(None),
             changing_versions: AtomicUsize::new(0),
             changing_policy: AtomicUsize::new(0),
             fail_write: AtomicUsize::new(0),
@@ -1267,6 +1269,18 @@ macro_rules! fault_tx {
                     self.inner.$name($($arg),*).await
                 }
             )*
+
+            async fn hold_console_login(
+                &mut self,
+                binding: [u8; 32],
+                now: OffsetDateTime,
+            ) -> Result<Option<LoginSession>, StoreError> {
+                let login = self.inner.hold_console_login(binding, now).await?;
+                if let Some((clock, delta)) = self.faults.advance_on_login.lock().unwrap().take() {
+                    clock.advance(delta);
+                }
+                Ok(login)
+            }
 
             async fn versioned_envelope(
                 &mut self,
@@ -1655,8 +1669,9 @@ fault_tx! {
     insert_console_pending(request:[u8;32], binding:[u8;32], expiry:OffsetDateTime)->Result<(),StoreError>;
     console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
     rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32])->Result<bool,StoreError>;
-    take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
-    hold_console_login(binding:[u8;32], now:OffsetDateTime)->Result<Option<LoginSession>,StoreError>;
+    take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<Option<OffsetDateTime>,StoreError>;
+    console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
+    append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
     insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
     console_grant(secret:[u8;32], now:OffsetDateTime)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
 

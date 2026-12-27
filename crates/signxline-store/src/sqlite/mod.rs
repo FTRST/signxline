@@ -150,6 +150,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_login",
         sql: include_str!("../../migrations/sqlite/0019_console_login.sql"),
     },
+    Migration {
+        version: 20,
+        name: "console_access",
+        sql: include_str!("../../migrations/sqlite/0020_console_access.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -1906,16 +1911,19 @@ impl Tx for SqliteTx {
         request: [u8; 32],
         binding: [u8; 32],
         now: OffsetDateTime,
-    ) -> Result<bool, StoreError> {
-        let q = sqlx::query(
+    ) -> Result<Option<OffsetDateTime>, StoreError> {
+        let q = sqlx::query_scalar(
             "DELETE FROM console_pending
              WHERE id_hash = ? AND session_hash = ?
-             AND expires_at > ? AND destination = 'console'",
+             AND expires_at > ? AND destination = 'console' RETURNING expires_at",
         )
         .bind(request.to_vec())
         .bind(binding.to_vec())
         .bind(millis(now));
-        Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
+        q.fetch_optional(&mut *self.tx)
+            .await?
+            .map(from_millis)
+            .transpose()
     }
 
     async fn hold_console_login(
@@ -1952,6 +1960,36 @@ impl Tx for SqliteTx {
         .bind(grant.account_id.map(|id|id.to_string()))
         .bind(millis(grant.expires_at));
         q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError> {
+        sqlx::query_scalar("SELECT session_hash FROM console_grant WHERE secret_hash = ?")
+            .bind(secret.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(hash32)
+            .transpose()
+    }
+
+    async fn append_console_access(
+        &mut self,
+        event: &crate::ConsoleAccess,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO console_access
+             (event_id, at, kind, outcome, actor_id, account_id, request_id, visit_kind, affected_ids)
+             VALUES (?,?,?,?,?,?,?,'normal','[]')",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(millis(event.at))
+        .bind(event.kind)
+        .bind(event.outcome)
+        .bind(event.actor.map(|id| id.to_string()))
+        .bind(event.account.map(|id| id.to_string()))
+        .bind(&event.request_id)
+        .execute(&mut *self.tx)
+        .await?;
         Ok(())
     }
 
@@ -2299,6 +2337,11 @@ impl Tx for SqliteTx {
         .await?
         .rows_affected();
         deleted += sqlx::query("DELETE FROM login_session WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_pending WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *self.tx)
             .await?

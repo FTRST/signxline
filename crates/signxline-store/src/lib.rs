@@ -350,7 +350,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         request: [u8; 32],
         binding: [u8; 32],
         now: OffsetDateTime,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<Option<OffsetDateTime>, StoreError>;
     /// Hold the login and its user's status and factor settings until commit.
     async fn hold_console_login(
         &mut self,
@@ -362,6 +362,9 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         secret: [u8; 32],
         grant: &ConsoleGrant,
     ) -> Result<(), StoreError>;
+    async fn append_console_access(&mut self, event: &ConsoleAccess) -> Result<(), StoreError>;
+    /// Read without locking the child so logout can cascade from the login.
+    async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError>;
     async fn console_grant(
         &mut self,
         secret: [u8; 32],
@@ -1059,4 +1062,13 @@ pub struct ConsoleGrant {
     pub user_id: UserId,
     pub account_id: Option<AccountId>,
     pub expires_at: OffsetDateTime,
+}
+
+pub struct ConsoleAccess {
+    pub request_id: Option<String>,
+    pub at: OffsetDateTime,
+    pub kind: &'static str,
+    pub outcome: &'static str,
+    pub actor: Option<UserId>,
+    pub account: Option<AccountId>,
 }

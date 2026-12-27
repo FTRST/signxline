@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
-import { browse, session, type Session, type Summary } from "./api";
+import { onMounted, onUnmounted, ref } from "vue";
+import { browse, clearSession, logout, session, type Session, type Summary } from "./api";
+import SessionBar from "./Session.vue";
 
 const en = {
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",
   empty: "No envelopes yet.", noAccount: "You have no account memberships.",
-  failed: "Unable to load your envelopes.", login: "Sign in",
+  signedOut: "Signed out.", failed: "Unable to load your envelopes.", login: "Sign in",
   owner: "Owner", status: "Status", untitled: "Untitled envelope",
 };
 const identity = ref<Session>();
@@ -17,27 +18,89 @@ function visible(text: string) {
     "U+" + c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0"));
 }
 
-onMounted(async () => {
+let generation = 0;
+let expiry: number | undefined;
+let scope: string | undefined;
+const signedOut = ref(false);
+let signingOut = false;
+
+function clear() {
+  generation++;
+  clearTimeout(expiry);
+  clearSession();
+  identity.value = undefined;
+  rows.value = undefined;
+}
+
+function lost() {
+  clear();
+  failed.value = true;
+}
+
+async function check() {
+  clear();
+  if (document.hidden || signingOut || signedOut.value) return;
+  failed.value = false;
+  const request = generation;
   try {
-    identity.value = await session();
-    if (identity.value.account) rows.value = (await browse()).rows;
+    const user = await session();
+    if (request !== generation) return;
+    const remaining = Date.parse(user.expiresAt) - Date.now();
+    if (!(remaining > 0) || (scope && user.scope !== scope)) return lost();
+    scope = user.scope;
+    expiry = window.setTimeout(lost, remaining);
+    identity.value = user;
+    if (user.account) {
+      const listing = await browse();
+      if (request === generation) rows.value = listing.rows;
+    }
   } catch {
-    identity.value = undefined;
-    failed.value = true;
+    if (request === generation) lost();
   }
+}
+
+async function signOut() {
+  const done = logout();
+  clear();
+  signingOut = true;
+  try {
+    await done;
+    signedOut.value = true;
+  } catch {
+    lost();
+  } finally {
+    signingOut = false;
+  }
+}
+
+function restore(event: PageTransitionEvent) {
+  if (event.persisted) void check();
+}
+
+onMounted(() => {
+  document.addEventListener("visibilitychange", check);
+  window.addEventListener("pagehide", clear);
+  window.addEventListener("pageshow", restore);
+  void check();
+});
+onUnmounted(() => {
+  document.removeEventListener("visibilitychange", check);
+  window.removeEventListener("pagehide", clear);
+  window.removeEventListener("pageshow", restore);
+  clear();
 });
 </script>
 
 <template>
   <a href="#main">{{ en.skip }}</a>
-  <header v-if="identity?.account">
+  <SessionBar v-if="identity" :identity="identity" @logout="signOut">
     <strong><bdi>{{ visible(identity.name ?? "") }}</bdi></strong>
     <bdi>{{ identity.account }}</bdi>
-  </header>
+  </SessionBar>
   <main id="main" tabindex="-1">
     <h1>{{ en.title }}</h1>
     <div role="status">
-      <p v-if="failed">{{ en.failed }} <a href="/console/login">{{ en.login }}</a></p>
+      <p v-if="failed || signedOut">{{ signedOut ? en.signedOut : en.failed }} <a href="/console/login">{{ en.login }}</a></p>
       <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
       <p v-else-if="!rows">{{ en.loading }}</p>
       <p v-else-if="!rows.length">{{ en.empty }}</p>
