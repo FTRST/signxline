@@ -61,11 +61,29 @@ export async function browse(): Promise<Listing> {
   return read<Listing>("envelopes", binding(current));
 }
 
-export async function logout(): Promise<void> {
+async function post(name: "logout" | "account", body: object) {
   if (!current) throw new Error("Missing session");
-  const response = await fetch("/console/api/logout", {
-    ...options, method: "POST", body: "{}",
+  const response = await fetch(`/console/api/${name}`, {
+    ...options, method: "POST", body: JSON.stringify(body),
     headers: { ...binding(current), "Content-Type": "application/json", "X-Console-CSRF": current.csrf },
   });
   if (!response.ok) throw new Error(String(response.status));
+  return response;
+}
+
+export async function logout(): Promise<void> {
+  await post("logout", {});
+}
+
+export interface AccountChoice { accountId: string }
+
+export async function switchAccount(input: AccountChoice): Promise<Session> {
+  const pending = post("account", input);
+  clearSession();
+  const { signal } = requests;
+  const identity: Session = await (await pending).json();
+  signal.throwIfAborted();
+  if (identity.account !== input.accountId) throw new Error("Unexpected account");
+  current = identity;
+  return identity;
 }

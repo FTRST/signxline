@@ -1,18 +1,36 @@
 <script setup lang="ts">
 import type { Session } from "./api";
 
-defineProps<{ identity: Session }>();
-defineEmits<{ logout: [] }>();
-const en = { logout: "Sign out" };
+import { mayLeave, visible } from "./switch";
+
+const props = defineProps<{ identity: Session; dirty?: boolean }>();
+const emit = defineEmits<{ logout: []; switch: [id: string] }>();
+const en = { logout: "Sign out", account: "Switch account", abandon: "Discard unsaved changes and switch accounts?" };
+
+function choose(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const dirty = !!props.dirty;
+  if (mayLeave(dirty, dirty && window.confirm(en.abandon))) emit("switch", select.value);
+  else select.value = props.identity.account!;
+}
 </script>
 
 <template>
   <header>
     <slot v-if="identity.account" />
+    <label v-if="identity.rights.includes('switch')">
+      {{ en.account }}
+      <select :value="identity.account" @change="choose">
+        <option v-for="a in identity.accounts" :key="a.id" :value="a.id" dir="auto">
+          {{ visible(a.name) }} ({{ a.id }})
+        </option>
+      </select>
+    </label>
     <button type="button" @click="$emit('logout')">{{ en.logout }}</button>
   </header>
 </template>
 
 <style scoped>
-button { min-height: 44px; justify-self: start; font: inherit; }
+label { min-width: 0; }
+select, button { max-width: 100%; min-height: 44px; justify-self: start; font: inherit; }
 </style>

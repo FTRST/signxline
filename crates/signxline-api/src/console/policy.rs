@@ -8,13 +8,19 @@ pub(super) enum Operation {
     Session,
     List,
     Logout,
+    Switch(super::session::AccountChoice),
 }
 
 impl Operation {
+    pub fn writes(self) -> bool {
+        matches!(self, Self::Logout | Self::Switch(_))
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Session => "session",
             Self::List => "list",
+            Self::Switch(_) => "switch",
             Self::Logout => "logout",
         }
     }
@@ -62,7 +68,7 @@ fn check_binding(ctx: &Context<'_>, op: Operation) -> Result<(), ApiError> {
         None if op == Operation::Logout && !h.contains_key("x-console-account") => {}
         _ => return Err(denied),
     }
-    if op == Operation::Logout {
+    if op.writes() {
         let oauth = &ctx.state.oauth;
         let scheme = if oauth.dev_http { "http" } else { "https" };
         let host = ctx

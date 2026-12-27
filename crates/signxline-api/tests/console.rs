@@ -18,6 +18,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     first_list,
+    old_tab, anonymous,
     factor_gate,
     issue_deadlines,
     added_factor,
@@ -83,6 +84,17 @@ fn hidden<'a>(html: &'a str, key: &str) -> &'a str {
         .split('"')
         .next()
         .unwrap()
+}
+
+fn shell_available(page: &Response) -> bool {
+    if page.status() != 503 {
+        return true;
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "run make console before building the server"
+    );
+    false
 }
 
 async fn first_list() {
@@ -156,10 +168,8 @@ async fn first_list() {
             assert!(grant.contains(attr));
         }
         let shell = send(&app, "/console/", "", None, None).await;
-        if std::path::Path::new("../../apps/console/dist/index.html").exists() {
+        if shell_available(&shell) {
             assert!(body(shell).await.contains("/console/assets/"));
-        } else {
-            assert_eq!(shell.status(), 503);
         }
         let c = grant.split(';').next().unwrap();
         let s: Value = serde_json::from_str(
@@ -367,6 +377,9 @@ async fn shell_assets() {
             .unwrap()
             .contains("frame-ancestors 'none'")
     );
+    if !shell_available(&page) {
+        return;
+    }
     let html = body(page).await;
     let mut count = 0;
     for path in html
@@ -643,14 +656,7 @@ async fn postgres_logout_during_read() {
             .unwrap();
         let read = send(&app, "/console/api/session", &c, None, None);
         let delete = async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(pid)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            {}
+            wait_for_blocked_request(&pool, pid).await;
             sqlx::query("DELETE FROM login_session")
                 .execute(&mut *logout)
                 .await
@@ -662,4 +668,113 @@ async fn postgres_logout_during_read() {
         pool.close().await;
     })
     .await;
+}
+
+async fn anonymous() {
+    let e = env().await;
+    let app = routes(&e);
+    for c in ["", "__Host-signxline_console=unknown"] {
+        assert_eq!(
+            send(&app, "/console/api/session", c, None, None)
+                .await
+                .status(),
+            401
+        );
+    }
+    assert_eq!(
+        query_counts(
+            &e,
+            "SELECT count(*), count(actor_id), count(account_id) FROM console_access"
+        )
+        .await,
+        (0, 0, 0)
+    );
+}
+
+async fn old_tab() {
+    let e = env().await;
+    let app = routes(&e);
+    let (old, s) = signed_in(&e, &app).await;
+    e.clock.advance(Duration::hours(7));
+    let switch = || {
+        app.clone().oneshot(
+            Request::post("/console/api/account")
+                .header("host", OAUTH_HOST)
+                .header("origin", "http://auth.example")
+                .header("cookie", &old)
+                .header("content-type", "application/json")
+                .header("x-console-account", e.a.id.to_string())
+                .header("x-console-scope", s["scope"].as_str().unwrap())
+                .header("x-console-csrf", s["csrf"].as_str().unwrap())
+                .body(Body::from(json!({"accountId":e.b.id}).to_string()))
+                .unwrap(),
+        )
+    };
+    e.add_member(e.sender_a.id, e.b.id, Role::Admin).await;
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "DELETE FROM membership WHERE user_id=$1 AND account_id=$2 RETURNING pg_backend_pid()",
+        )
+        .bind(e.sender_a.id.to_string())
+        .bind(e.b.id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let remove = async {
+            wait_for_blocked_request(&pool, pid).await;
+            tx.commit().await.unwrap();
+        };
+        let (r, ()) = tokio::join!(switch(), remove);
+        assert_eq!(r.unwrap().status(), 403);
+        pool.close().await;
+    } else {
+        let mut tx = e.store.begin().await.unwrap();
+        tx.delete_membership(e.sender_a.id, e.b.id).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(switch().await.unwrap().status(), 403);
+    }
+    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.faults.set_commit(common::CommitMode::Fail);
+    assert!(switch().await.unwrap().status().is_server_error());
+    e.faults.set_commit(common::CommitMode::Pass);
+    let r = switch().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let new = cookie(&r, "__Host-signxline_console=");
+    let new = new.split(';').next().unwrap();
+    let next: Value = serde_json::from_str(&body(r).await).unwrap();
+    assert_eq!(next["account"], json!(e.b.id));
+    assert_eq!(next["expiresAt"], s["expiresAt"]);
+    for key in ["scope", "csrf"] {
+        assert_ne!(s[key], next[key]);
+    }
+    assert_eq!(
+        send(&app, "/console/api/session", &old, None, None)
+            .await
+            .status(),
+        401
+    );
+    let path = "/console/api/envelopes";
+    let mut stale = next.clone();
+    stale["scope"] = s["scope"].clone();
+    assert_eq!(
+        send(&app, path, new, None, Some(&stale)).await.status(),
+        403
+    );
+    assert_eq!(send(&app, path, new, None, Some(&next)).await.status(), 200);
+    assert_eq!(query_counts(&e,"SELECT count(*),count(actor_id),count(account_id) FROM console_access WHERE kind='switch' AND outcome='success'").await,(1,1,1));
+    e.clock.advance(Duration::hours(1));
+    assert_eq!(send(&app, path, new, None, Some(&next)).await.status(), 401);
+}
+
+async fn wait_for_blocked_request(pool: &sqlx::PgPool, pid: i32) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+    )
+    .bind(pid)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+    {}
 }

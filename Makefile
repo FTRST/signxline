@@ -109,7 +109,7 @@ test-convert:
 
 # Fetch the PDFs of the corpus, check them and run them. Needs the network once.
 # The files that are made in code run in `make test`.
-test-corpus:
+test-corpus: console
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-pdf --test corpus -- --ignored
 	cargo test --release -p signxline-api --test complete fetched_corpus_completes -- --ignored

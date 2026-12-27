@@ -62,6 +62,9 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     let mut rights = vec![Operation::Logout.name()];
     if auth.account.is_some() {
         rights.push(Operation::List.name());
+        if accounts.len() > 1 {
+            rights.push("switch");
+        }
     }
     Ok(Session {
         scope: auth.scope,
@@ -96,4 +99,50 @@ pub(super) async fn logout(ctx: &mut Context<'_>, (): ()) -> Result<(), ApiError
         return Err(ApiError::UserAuthenticationFailed);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct AccountChoice {
+    account_id: AccountId,
+}
+
+pub(super) async fn switch_account(
+    ctx: &mut Context<'_>,
+    choice: AccountChoice,
+) -> Result<Session, ApiError> {
+    use signxline_oauth::random;
+    authorize_console(
+        ctx,
+        Resource {
+            operation: Operation::Switch(choice),
+            envelope_id: None,
+        },
+    )
+    .await?;
+    if ctx.grant.account_id == Some(choice.account_id)
+        || !ctx
+            .tx
+            .hold_member(choice.account_id, ctx.grant.user_id)
+            .await
+            .map_err(store_error)?
+    {
+        return Err(ApiError::UserLacksPermissions);
+    }
+    if !ctx
+        .tx
+        .delete_console_grant(random::hash(ctx.secret.expose()))
+        .await
+        .map_err(store_error)?
+    {
+        return Err(ApiError::UserAuthenticationFailed);
+    }
+    ctx.secret = random::token();
+    ctx.grant.scope = random::token().expose().to_owned();
+    ctx.grant.account_id = Some(choice.account_id);
+    ctx.tx
+        .insert_console_grant(random::hash(ctx.secret.expose()), &ctx.grant)
+        .await
+        .map_err(store_error)?;
+    session(ctx, ()).await
 }

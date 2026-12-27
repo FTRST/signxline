@@ -357,6 +357,7 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         binding: [u8; 32],
         now: OffsetDateTime,
     ) -> Result<Option<LoginSession>, StoreError>;
+    async fn delete_console_grant(&mut self, secret: [u8; 32]) -> Result<bool, StoreError>;
     async fn insert_console_grant(
         &mut self,
         secret: [u8; 32],

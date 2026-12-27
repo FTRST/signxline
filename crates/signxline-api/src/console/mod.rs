@@ -37,6 +37,10 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             get(|s, h, u| run(s, h, u, Operation::List)),
         )
         .route(
+            "/console/api/account",
+            post(|s, h, u, Json(choice)| run(s, h, u, Operation::Switch(choice))),
+        )
+        .route(
             "/console/api/logout",
             post(|s, h, u, Json(Empty {}): Json<Empty>| run(s, h, u, Operation::Logout)),
         )
@@ -118,6 +122,16 @@ async fn run(
         let response = match op {
             Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
             Operation::List => Json(browse(&mut ctx, ()).await?).into_response(),
+            Operation::Switch(choice) => {
+                let mut response =
+                    Json(session::switch_account(&mut ctx, choice).await?).into_response();
+                event.account = ctx.grant.account_id;
+                response.headers_mut().insert(
+                    "set-cookie",
+                    console::grant_cookie(&ctx.secret).ok_or(ApiError::Internal)?,
+                );
+                response
+            }
             Operation::Logout => {
                 session::logout(&mut ctx, ()).await?;
                 let mut response = StatusCode::NO_CONTENT.into_response();
@@ -127,7 +141,7 @@ async fn run(
                 response
             }
         };
-        if op == Operation::Logout {
+        if op.writes() {
             event.at = state.oauth.clock.now();
             event.outcome = "success";
             ctx.tx
@@ -142,10 +156,12 @@ async fn run(
     }
     .await;
     match result {
-        Ok(_) if op == Operation::Logout => {
+        Ok(_) if op.writes() => {
             tx.commit().await.map_err(store_error)?;
         }
-        Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions) => {
+        Err(ApiError::UserAuthenticationFailed | ApiError::UserLacksPermissions)
+            if event.actor.is_some() =>
+        {
             tx.rollback().await.map_err(store_error)?;
             event.at = state.oauth.clock.now();
             event.outcome = "denied";

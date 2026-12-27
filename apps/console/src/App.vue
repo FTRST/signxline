@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { browse, clearSession, logout, session, type Session, type Summary } from "./api";
+import { browse, clearSession, logout, session, switchAccount, type Session, type Summary } from "./api";
+import { visible } from "./switch";
 import SessionBar from "./Session.vue";
 
+defineProps<{ dirty?: boolean }>();
 const en = {
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",
   empty: "No envelopes yet.", noAccount: "You have no account memberships.",
@@ -13,23 +15,22 @@ const identity = ref<Session>();
 const rows = ref<Summary[]>();
 const failed = ref(false);
 
-function visible(text: string) {
-  return text.replace(/[\p{Cc}\p{Cf}]/gu, c =>
-    "U+" + c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0"));
-}
-
 let generation = 0;
 let expiry: number | undefined;
 let scope: string | undefined;
 const signedOut = ref(false);
 let signingOut = false;
 
-function clear() {
+function clearView() {
   generation++;
   clearTimeout(expiry);
-  clearSession();
   identity.value = undefined;
   rows.value = undefined;
+}
+
+function clear() {
+  clearView();
+  clearSession();
 }
 
 function lost() {
@@ -37,16 +38,20 @@ function lost() {
   failed.value = true;
 }
 
-async function check() {
-  clear();
-  if (document.hidden || signingOut || signedOut.value) return;
+function check() {
+  return load();
+}
+
+async function load(accountId?: string) {
+  clearView();
+  if (document.hidden || signingOut || signedOut.value) return clearSession();
   failed.value = false;
   const request = generation;
   try {
-    const user = await session();
+    const user = accountId ? await switchAccount({ accountId }) : await session();
     if (request !== generation) return;
     const remaining = Date.parse(user.expiresAt) - Date.now();
-    if (!(remaining > 0) || (scope && user.scope !== scope)) return lost();
+    if (!(remaining > 0) || (!accountId && scope && user.scope !== scope)) return lost();
     scope = user.scope;
     expiry = window.setTimeout(lost, remaining);
     identity.value = user;
@@ -93,7 +98,7 @@ onUnmounted(() => {
 
 <template>
   <a href="#main">{{ en.skip }}</a>
-  <SessionBar v-if="identity" :identity="identity" @logout="signOut">
+  <SessionBar v-if="identity" :identity="identity" :dirty="dirty" @switch="load" @logout="signOut">
     <strong><bdi>{{ visible(identity.name ?? "") }}</bdi></strong>
     <bdi>{{ identity.account }}</bdi>
   </SessionBar>

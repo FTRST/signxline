@@ -140,19 +140,25 @@ async fn checked_login(
     Ok(Some(login))
 }
 
+pub fn grant_cookie(secret: &Secret) -> Option<HeaderValue> {
+    let mut cookie = HeaderValue::from_str(&format!(
+        "{COOKIE}={}; Secure; HttpOnly; SameSite=Lax; Path=/",
+        secret.expose()
+    ))
+    .ok()?;
+    cookie.set_sensitive(true);
+    Some(cookie)
+}
+
 pub(crate) async fn issue(
     state: &OAuthState,
     request: [u8; 32],
     session: &LoginSession,
 ) -> Response {
     let secret = random::token();
-    let Ok(mut cookie) = HeaderValue::from_str(&format!(
-        "{COOKIE}={}; Secure; HttpOnly; SameSite=Lax; Path=/",
-        secret.expose()
-    )) else {
+    let Some(cookie) = grant_cookie(&secret) else {
         return PageError::ServerError.into_response();
     };
-    cookie.set_sensitive(true);
     match grant(state, request, session, &secret).await {
         Ok(true) => (
             AppendHeaders([(header::SET_COOKIE, cookie)]),

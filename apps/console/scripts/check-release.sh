@@ -30,8 +30,16 @@ reject() {
     grep 'Missing or stale console' "$fixture/log"
 }
 check
+cp "$app/vite.config.ts" "$fixture/config"
 echo '// changed' >> "$app/vite.config.ts"
 reject 'stale output'
+mv "$fixture/config" "$app/vite.config.ts"
+check
+touch "$app/dist/assets/no-hash.js" "$app/dist/assets/no-hash.js.gz"
+reject "unhashed asset"
+grep "unexpected console asset" "$fixture/log"
+rm "$app/dist/assets/no-hash.js"*
+check
 mv "$app/dist" "$fixture/saved"
 reject 'missing output'
 cargo check --offline

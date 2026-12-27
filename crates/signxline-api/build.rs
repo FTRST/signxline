@@ -25,7 +25,7 @@ fn main() -> io::Result<()> {
             files.push(name.to_owned());
         }
     }
-    let table = match manifest(&root, &mut files) {
+    let table = match manifest(&root, &mut files, out.parent().unwrap()) {
         Ok(table) => table,
         Err(err) => {
             // cargo-fuzz builds for release too, but serves no page.
@@ -52,7 +52,8 @@ fn sources(root: &Path, dir: &str, files: &mut Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
-fn manifest(root: &Path, files: &mut Vec<String>) -> io::Result<String> {
+fn manifest(root: &Path, files: &mut Vec<String>, out: &Path) -> io::Result<String> {
+    fs::create_dir_all(out.join("dist/assets"))?;
     let expected = fs::read(root.join("dist/fingerprint"))?;
     sources(root, "src", files)?;
     files.push("dist/index.html".into());
@@ -64,10 +65,20 @@ fn manifest(root: &Path, files: &mut Vec<String>) -> io::Result<String> {
         if name.ends_with(".gz") {
             continue;
         }
-        if !name.contains('-') || !(name.ends_with(".css") || name.ends_with(".js")) {
+        let stem = name
+            .strip_suffix(".css")
+            .or_else(|| name.strip_suffix(".js"))
+            .unwrap_or_default()
+            .as_bytes();
+        if stem.len() < 10
+            || stem[stem.len() - 9] != b'-'
+            || !stem[stem.len() - 8..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
             return Err(io::Error::other("unexpected console asset"));
         }
-        let path = entry.path();
+        let path = out.join("dist/assets").join(&name);
         let packed = path.with_file_name(format!("{name}.gz"));
         files.push(format!("dist/assets/{name}"));
         files.push(format!("dist/assets/{name}.gz"));
@@ -79,12 +90,16 @@ fn manifest(root: &Path, files: &mut Vec<String>) -> io::Result<String> {
     for path in files {
         hash.update(path.as_bytes());
         hash.update([0]);
-        hash.update(Sha256::digest(fs::read(root.join(path))?));
+        let bytes = fs::read(root.join(&*path))?;
+        hash.update(Sha256::digest(&bytes));
+        if path.starts_with("dist/") {
+            fs::write(out.join(path), bytes)?;
+        }
     }
     if entries.is_empty() || hash.finalize()[..] != expected {
         return Err(io::Error::other("console fingerprint mismatch"));
     }
-    let page = root.join("dist/index.html");
+    let page = out.join("dist/index.html");
     Ok(format!(
         "Some(App {{page: include_str!({page:?}), files:&[{entries}]}})"
     ))

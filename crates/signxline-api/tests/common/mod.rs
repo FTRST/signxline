@@ -1672,6 +1672,7 @@ fault_tx! {
     take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<Option<OffsetDateTime>,StoreError>;
     console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
     append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
+    delete_console_grant(secret:[u8;32])->Result<bool,StoreError>;
     insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
     console_grant(secret:[u8;32], now:OffsetDateTime)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
 

@@ -1892,6 +1892,17 @@ impl Tx for PgTx {
             .transpose()
     }
 
+    async fn delete_console_grant(&mut self, secret: [u8; 32]) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query("DELETE FROM console_grant WHERE secret_hash = $1")
+                .bind(secret.to_vec())
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected()
+                == 1,
+        )
+    }
+
     async fn insert_console_grant(
         &mut self,
         secret: [u8; 32],
