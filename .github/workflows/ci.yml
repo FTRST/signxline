@@ -80,7 +80,15 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.part == 'api'
+        with:
+          node-version: 24
+      - run: make console
+        if: matrix.part == 'api'
       - run: cargo test ${{ matrix.crates }}
+      - run: bash apps/console/scripts/check-release.sh
+        if: matrix.part == 'api'
       # Only from main, which all other branches can read.
       - if: github.ref == 'refs/heads/main' && matrix.part == 'server'
         run: scripts/prune-target.sh target
@@ -114,6 +122,10 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: make console
       - run: make test-corpus
 
   postgres:
@@ -157,6 +169,12 @@ jobs:
             target
           key: test-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: test-
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: matrix.part == 'api'
+        with:
+          node-version: 24
+      - run: make console
+        if: matrix.part == 'api'
       - run: cargo test ${{ matrix.crates }}
 
   # The name that the rules of main require. It passes only if every part has.

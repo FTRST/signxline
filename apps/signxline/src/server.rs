@@ -211,7 +211,9 @@ fn request_id(given: Option<&HeaderValue>) -> String {
 /// The path as the log shows it. A link's or a view's token opens an envelope,
 /// so those show their route only.
 fn logged_path(path: &str) -> &str {
-    if path.starts_with("/s/") {
+    if path.starts_with("/console/open/") {
+        "/console/open/{ticket}"
+    } else if path.starts_with("/s/") {
         "/s/{token}"
     } else if path.starts_with("/signing/d/") {
         "/signing/d/{token}"
@@ -531,5 +533,9 @@ async fn cancel_on_signal(shutdown: CancellationToken) {
 
 #[test]
 fn redact_download() {
+    assert_eq!(
+        logged_path("/console/open/private"),
+        "/console/open/{ticket}"
+    );
     assert_eq!(logged_path("/signing/d/private"), "/signing/d/{token}");
 }

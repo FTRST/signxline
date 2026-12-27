@@ -7,7 +7,7 @@
 // Rust's standard library. It uses the functions of the desktop app's list
 // (apps/desktop/release/notices.mjs).
 //
-// Needs `make signing-ui`, cargo-about and the downloaded crates (`cargo fetch --locked`). Exit code
+// Needs `make signing-ui console`, cargo-about and the downloaded crates (`cargo fetch --locked`). Exit code
 // 0, or 1 with one line per problem, and then there is neither file.
 
 import { readFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -47,7 +47,7 @@ once.
 The source code of each package is public, at this address with the
 name and the version from below:
 https://crates.io/crates/<name>/<version>
-For the signing page’s npm packages:
+For the signing page and console npm packages:
 https://www.npmjs.com/package/<name>/v/<version>
 
 The program also contains the standard library of Rust ${rustVersion}.
@@ -110,7 +110,11 @@ function main(args) {
   rmSync(standard, { force: true });
   const problems = [];
   const npm = attempt(problems, "signing page", () => signingPackages(problems));
+  const consolePackages = attempt(problems, "console", () => signingPackages(problems, join(REPOSITORY, "apps/console")));
   if (problems.length) return report(problems);
+  for (const pkg of consolePackages) {
+    if (!npm.some(other => other.name === pkg.name && other.version === pkg.version)) npm.push(pkg);
+  }
   const rustc = (...how) => run(process.env.RUSTC || "rustc", how, REPOSITORY);
   const packages = attempt(problems, "cargo about", () => {
     const table = { table: COPIED_TEXTS, folder: COPIED, leftOut: LEFT_OUT };

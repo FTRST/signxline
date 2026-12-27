@@ -361,3 +361,10 @@ signing-ui-deny:
 .PHONY: test-completion-limits
 test-completion-limits:
 	cargo test --release --offline --locked -p signxline --test render_pool completion_at_every_limit -- --ignored --exact --nocapture
+
+.PHONY: console
+apps/console/node_modules/.package-lock.json: apps/console/package.json apps/console/package-lock.json
+	cd apps/console && npm ci --ignore-scripts --no-audit --no-fund
+
+console: apps/console/node_modules/.package-lock.json
+	cd apps/console && npm run build && node scripts/licenses.mjs

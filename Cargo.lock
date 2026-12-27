@@ -3852,6 +3852,7 @@ dependencies = [
  "cms",
  "const-oid",
  "der",
+ "flate2",
  "jiff",
  "lopdf",
  "memchr",

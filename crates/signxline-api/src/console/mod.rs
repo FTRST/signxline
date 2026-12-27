@@ -1,4 +1,5 @@
 //! Same-origin reads with browser credentials.
+mod assets;
 mod session;
 
 use crate::{ApiError, ApiState, envelopes::store_error};
@@ -18,7 +19,13 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 
 pub fn console_router(state: Arc<ApiState>) -> Router {
-    fixture()
+    Router::new()
+        .route("/console/", get(assets::page))
+        .route("/console/assets/{name}", get(assets::file))
+        .route(
+            "/console/{*path}",
+            axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+        )
         .route(
             "/console/api/session",
             get(|s, h, u| read(s, h, u, Read::Session)),
@@ -36,57 +43,13 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .layer(middleware::from_fn(private))
 }
 
-// Only the integration harness mounts this router.
-fn fixture() -> Router<Arc<ApiState>> {
-    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/console/dist");
-    let Ok(index) = std::fs::read_to_string(dist.join("index.html")) else {
-        return Router::new().route(
-            "/console/",
-            get(|| async {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Run npm run build in apps/console.",
-                )
-            }),
-        );
-    };
-    let mut routes = Router::new();
-    for path in index
-        .split('"')
-        .filter(|s| s.starts_with("/console/assets/"))
-    {
-        let name = &path["/console/assets/".len()..];
-        if !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            continue;
-        }
-        let mime = if name.ends_with(".js") {
-            "text/javascript"
-        } else if name.ends_with(".css") {
-            "text/css"
-        } else {
-            continue;
-        };
-        if let Ok(data) = std::fs::read(dist.join("assets").join(name)) {
-            let bytes = axum::body::Bytes::from(data);
-            routes = routes.route(
-                path,
-                get(move || async move { ([("content-type", mime)], bytes) }),
-            );
-        }
-    }
-    routes.route(
-        "/console/",
-        get(move || async move { axum::response::Html(index) }),
-    )
-}
-
 async fn private(req: Request, next: Next) -> Response {
     let mut r = next.run(req).await;
+    let is_private = r.extensions().get::<assets::Public>().is_none();
     let h = r.headers_mut();
-    h.insert("cache-control", "no-store".parse().unwrap());
+    if is_private {
+        h.insert("cache-control", "no-store".parse().unwrap());
+    }
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \

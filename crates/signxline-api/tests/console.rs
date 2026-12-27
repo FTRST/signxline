@@ -16,6 +16,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     first_list,
+    shell_assets,
     console_upgrade,
     console_totp,
 }
@@ -284,4 +285,85 @@ async fn console_totp() {
     assert_eq!(send(&app, path, grant, None, None).await.status(), 200);
     e.clock.set(start + Duration::hours(8));
     assert_eq!(send(&app, path, grant, None, None).await.status(), 401);
+}
+
+async fn shell_assets() {
+    use std::io::Read;
+    let e = env().await;
+    let app = e
+        .app
+        .clone()
+        .merge(signxline_api::console_router(e.api.clone()))
+        .merge(signxline_oauth::router(e.oauth.clone()));
+    assert_eq!(
+        send(&app, "/oauth/userinfo", "", None, None).await.status(),
+        401
+    );
+    let account = format!("/restapi/v2.1/accounts/{}", e.a.id);
+    for (path, expected) in [("/console/", 404), (account.as_str(), 401)] {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("host", common::REST_HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), expected);
+        if expected == 404 {
+            assert_eq!(r.headers()["cache-control"], "no-store");
+        }
+    }
+    let page = send(&app, "/console/", "", None, None).await;
+    assert!(
+        page.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'")
+    );
+    let html = body(page).await;
+    let mut count = 0;
+    for path in html
+        .split('"')
+        .filter(|p| p.starts_with("/console/assets/"))
+    {
+        count += 1;
+        assert!(path.contains('-'));
+        let plain = send(&app, path, "", None, None).await;
+        assert_eq!(
+            plain.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(plain.headers()["vary"], "accept-encoding");
+        let packed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("host", OAUTH_HOST)
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(packed.headers()["content-encoding"], "gzip");
+        let bytes = to_bytes(packed.into_body(), 1 << 24).await.unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, to_bytes(plain.into_body(), 1 << 24).await.unwrap());
+    }
+    assert!(count > 0, "run `make console` first");
+    for path in ["/console/fake", "/console/assets/missing.js"] {
+        let r = send(&app, path, "", None, None).await;
+        assert_eq!(r.status(), 404);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        assert_eq!(r.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert!(r.headers().contains_key("content-security-policy"));
+    }
 }
