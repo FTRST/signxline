@@ -1066,6 +1066,9 @@ pub struct Faults {
     mails: Mutex<Vec<MailRow>>,
     /// `finish_mail` fails for this mail.
     pub fail_finish_mail: Mutex<Option<Uuid>>,
+    /// How many `set_envelope_prep` calls there were in transactions that
+    /// committed (`CommitMode::Pass` only).
+    pub committed_prep_writes: AtomicUsize,
 }
 
 impl Faults {
@@ -1097,6 +1100,7 @@ impl Faults {
             enqueued: Mutex::new(Vec::new()),
             mails: Mutex::new(Vec::new()),
             fail_finish_mail: Mutex::new(None),
+            committed_prep_writes: AtomicUsize::new(0),
         }
     }
 
@@ -1165,6 +1169,8 @@ pub struct FaultStore {
 pub struct FaultTx<'a> {
     inner: Box<dyn Tx + 'a>,
     faults: Arc<Faults>,
+    /// The `set_envelope_prep` calls of this transaction.
+    prep_writes: usize,
 }
 
 /// Writes the `Store` impl of [`FaultStore`]: the listed async methods
@@ -1186,6 +1192,7 @@ macro_rules! fault_store {
                 Ok(Box::new(FaultTx {
                     inner,
                     faults: self.faults.clone(),
+                    prep_writes: 0,
                 }))
             }
 
@@ -1216,7 +1223,8 @@ fault_store! {
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
 /// inner transaction; `insert_envelope`, `update_envelope_if_version`,
-/// `enqueue_job`, `commit` and `rollback` are written out with their hooks.
+/// `enqueue_job`, `set_envelope_prep`, `commit` and `rollback` are written
+/// out with their hooks.
 macro_rules! fault_tx {
     ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
         #[async_trait]
@@ -1285,14 +1293,38 @@ macro_rules! fault_tx {
                 Ok(id)
             }
 
+            /// Counted only in a transaction that commits.
+            async fn set_envelope_prep(
+                &mut self,
+                account: AccountId,
+                viewer: &Viewer,
+                envelope: EnvelopeId,
+                prep: &EnvelopePrepRow,
+            ) -> Result<bool, StoreError> {
+                self.prep_writes += 1;
+                self.inner
+                    .set_envelope_prep(account, viewer, envelope, prep)
+                    .await
+            }
+
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
-                let FaultTx { inner, faults } = *self;
+                let FaultTx {
+                    inner,
+                    faults,
+                    prep_writes,
+                } = *self;
                 match faults.commit_mode() {
                     CommitMode::Unclear => {
                         inner.commit().await?;
                         Err(StoreError::Db("commit reply lost".into()))
                     }
-                    CommitMode::Pass => inner.commit().await,
+                    CommitMode::Pass => {
+                        inner.commit().await?;
+                        faults
+                            .committed_prep_writes
+                            .fetch_add(prep_writes, Ordering::SeqCst);
+                        Ok(())
+                    }
                     CommitMode::Fail => {
                         drop(inner);
                         Err(StoreError::Db("commit refused by the test".to_owned()))
@@ -1307,7 +1339,7 @@ macro_rules! fault_tx {
             }
 
             async fn rollback(self: Box<Self>) -> Result<(), StoreError> {
-                let FaultTx { inner, faults } = *self;
+                let FaultTx { inner, faults, .. } = *self;
                 inner.rollback().await?;
                 if let Some(run) = faults.take_after_rollback() {
                     run.await;
@@ -1624,12 +1656,6 @@ fault_tx! {
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
     envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Option<EnvelopePrepRow>, StoreError>;
-    set_envelope_prep(
-        account: AccountId,
-        viewer: &Viewer,
-        envelope: EnvelopeId,
-        prep: &EnvelopePrepRow,
-    ) -> Result<bool, StoreError>;
     document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Vec<DocumentPrepRow>, StoreError>;
     set_document_prep(

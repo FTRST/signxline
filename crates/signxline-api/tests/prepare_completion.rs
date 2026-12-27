@@ -4,7 +4,49 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together,}
+on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together, replay_writes_preparation_state_once,}
+
+/// The send of a draft that also changes its `envelopeIdStamping` is
+/// replayed after its completion trial: the transaction that commits writes
+/// the preparation state once, with the new stamping and the trial's budget
+/// (#73, spec §4). The trial's own pass is rolled back, so not counted.
+async fn replay_writes_preparation_state_once() {
+    use std::sync::atomic::Ordering;
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"created","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let draft = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(!draft.envelope_id_stamping);
+    assert_eq!(draft.completion_budget, None);
+    let before = e.faults.committed_prep_writes.load(Ordering::SeqCst);
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let send = json!({"status":"sent","envelopeIdStamping":true});
+    let got = e.on_envelope(op, id, "", &token, Some(&send)).await;
+    assert!(got.0.is_success(), "{got:?}");
+    assert_eq!(
+        e.faults.committed_prep_writes.load(Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(e.read_envelope(id).await.status.as_str(), "sent");
+    let mut tx = e.store.begin().await.unwrap();
+    let stored = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(stored.envelope_id_stamping);
+    assert_eq!(stored.preparation_error, None);
+    assert!(!stored.preparation_blocked);
+    assert!(stored.completion_budget.is_some_and(|left| left > 0));
+}
 
 async fn missing_glyph() {
     let e = env_pdf().await;

@@ -699,12 +699,14 @@ async fn commit_new(
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     if new.sent.is_some() && state.preparer.trial() {
         let prep = crate::complete::trial(tx, &target, new.deadline).await?;
+        // The rows are written again with the trial's budget, so that the
+        // preparation state is written once (spec §4 of #73).
+        rows.prep.completion_budget = prep.completion_budget;
         tx = state.store.begin().await.map_err(store_error)?;
         taken = write_rows(&mut *tx, caller, &rows, &blobs, &audit).await?;
         if let Some(settings) = &new.notification {
             connect::store_notification(&mut *tx, &target, settings).await?;
         }
-        crate::complete::save_budget(&mut *tx, &target, &prep).await?;
     }
     if after.all_acted() {
         crate::jobs::schedule_completion(&mut *tx, envelope_id, rows.envelope.version)
