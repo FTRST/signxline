@@ -210,6 +210,7 @@ pub struct DisclosureRow {
 /// total is still counted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EnvelopeFilter {
+    pub newest_first: bool,
     pub from: Option<OffsetDateTime>,
     pub to: Option<OffsetDateTime>,
     pub statuses: Option<Vec<EnvelopeStatus>>,

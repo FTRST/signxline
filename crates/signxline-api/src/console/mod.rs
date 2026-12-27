@@ -16,7 +16,7 @@ use axum::{
 use serde::Serialize;
 use signxline_core::{AccountId, EnvelopeId, UserId, envelope::Folder};
 use signxline_oauth::{console, host::require_oauth_host};
-use signxline_store::{ConsoleGrant, EnvelopeFilter, Tx, Viewer};
+use signxline_store::{ConsoleGrant, Tx, Viewer};
 use std::sync::Arc;
 use time::OffsetDateTime;
 
@@ -31,6 +31,10 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .route(
             "/console/api/session",
             get(|s, h, u| run(s, h, u, Operation::Session)),
+        )
+        .route(
+            "/console/api/folders",
+            get(|s, h, u| run(s, h, u, Operation::Folders)),
         )
         .route(
             "/console/api/envelopes",
@@ -90,7 +94,7 @@ async fn run(
     uri: Uri,
     op: Operation,
 ) -> Result<Response, ApiError> {
-    if uri.query().is_some() {
+    if op != Operation::List && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
     }
     let mut tx = state.store.begin().await.map_err(store_error)?;
@@ -104,6 +108,12 @@ async fn run(
             .map(str::to_owned),
         outcome: "denied",
         actor: None,
+        owner: None,
+        client: None,
+        visit_kind: Some("normal"),
+        envelope: None,
+        affected_ids: Vec::new(),
+        version: None,
         account: None,
     };
     let result = async {
@@ -121,7 +131,12 @@ async fn run(
         };
         let response = match op {
             Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
-            Operation::List => Json(browse(&mut ctx, ()).await?).into_response(),
+            Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
+            Operation::List => {
+                let axum::extract::Query(query) = axum::extract::Query::try_from_uri(&uri)
+                    .map_err(|_| ApiError::InvalidRequestParameter)?;
+                Json(browse(&mut ctx, query).await?).into_response()
+            }
             Operation::Switch(choice) => {
                 let mut response =
                     Json(session::switch_account(&mut ctx, choice).await?).into_response();
@@ -141,7 +156,7 @@ async fn run(
                 response
             }
         };
-        if op.writes() {
+        if op.records_success() {
             event.at = state.oauth.clock.now();
             event.outcome = "success";
             ctx.tx
@@ -177,19 +192,58 @@ async fn run(
 }
 
 #[derive(Serialize)]
+struct Folders {
+    names: Vec<&'static str>,
+}
+
+async fn folders(ctx: &mut Context<'_>, (): ()) -> Result<Folders, ApiError> {
+    policy::authorize_console(
+        ctx,
+        Resource {
+            operation: Operation::Folders,
+            envelope_id: None,
+        },
+    )
+    .await?
+    .account
+    .ok_or(ApiError::UserLacksPermissions)?;
+    Ok(Folders {
+        names: crate::folders::FOLDERS
+            .into_iter()
+            .map(Folder::as_str)
+            .collect(),
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    folder: Option<String>,
+    status: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    #[serde(default)]
+    offset: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Summary {
     id: EnvelopeId,
     subject: String,
     owner: UserId,
     status: &'static str,
+    next_people: Vec<String>,
+    changed_at: String,
 }
 
 #[derive(Serialize)]
 struct Listing {
     rows: Vec<Summary>,
+    total: u64,
 }
 
-async fn browse(ctx: &mut Context<'_>, (): ()) -> Result<Listing, ApiError> {
+async fn browse(ctx: &mut Context<'_>, input: ListQuery) -> Result<Listing, ApiError> {
     let auth = policy::authorize_console(
         ctx,
         Resource {
@@ -199,25 +253,51 @@ async fn browse(ctx: &mut Context<'_>, (): ()) -> Result<Listing, ApiError> {
     )
     .await?;
     let account = auth.account.ok_or(ApiError::UserLacksPermissions)?.id;
-    let filter = EnvelopeFilter {
-        count: 50,
-        folders: Some(vec![Folder::Draft, Folder::Inbox, Folder::SentItems]),
-        ..Default::default()
-    };
-    let (rows, _) = ctx
+    let mut filter =
+        crate::list::common_filter(input.from.as_deref(), input.to.as_deref(), None, None, None)?;
+    if let Some(status) = input.status {
+        filter.statuses = Some(vec![
+            signxline_core::envelope::EnvelopeStatus::parse(&status)
+                .ok_or(ApiError::InvalidRequestParameter)?,
+        ]);
+    }
+    if let Some(folder) = input.folder {
+        filter.folders = Some(vec![
+            Folder::parse(&folder).ok_or(ApiError::InvalidRequestParameter)?,
+        ]);
+    }
+    filter.start = input.offset;
+    filter.count = 50;
+    filter.newest_first = true;
+    let (rows, total) = ctx
         .tx
         .list_envelopes(account, &auth.viewer, &filter)
         .await
         .map_err(store_error)?;
-    Ok(Listing {
-        rows: rows
-            .into_iter()
-            .map(|r| Summary {
+    let ids: Vec<_> = rows.iter().map(|r| r.id).collect();
+    let mut people = std::collections::HashMap::<_, Vec<String>>::new();
+    if !ids.is_empty() {
+        for (id, name) in ctx
+            .tx
+            .next_people(account, &auth.viewer, &ids)
+            .await
+            .map_err(store_error)?
+        {
+            people.entry(id).or_default().push(name);
+        }
+    }
+    let rows = rows
+        .into_iter()
+        .map(|r| {
+            Ok(Summary {
                 id: r.id,
                 subject: r.email_subject,
                 owner: r.sender_user_id,
                 status: r.status.as_str(),
+                next_people: people.remove(&r.id).unwrap_or_default(),
+                changed_at: crate::model::date_time(r.last_status_at)?,
             })
-            .collect(),
-    })
+        })
+        .collect::<Result<_, ApiError>>()?;
+    Ok(Listing { rows, total })
 }

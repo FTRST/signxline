@@ -7,19 +7,31 @@ use time::OffsetDateTime;
 pub(super) enum Operation {
     Session,
     List,
+    Folders,
     Logout,
     Switch(super::session::AccountChoice),
 }
 
 impl Operation {
     pub fn writes(self) -> bool {
-        matches!(self, Self::Logout | Self::Switch(_))
+        match self {
+            Self::Logout | Self::Switch(_) => true,
+            Self::Session | Self::List | Self::Folders => false,
+        }
+    }
+
+    pub fn records_success(self) -> bool {
+        match self {
+            Self::Logout | Self::Switch(_) => true,
+            Self::Session | Self::List | Self::Folders => false,
+        }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Session => "session",
             Self::List => "list",
+            Self::Folders => "folders",
             Self::Switch(_) => "switch",
             Self::Logout => "logout",
         }
@@ -65,7 +77,7 @@ fn check_binding(ctx: &Context<'_>, op: Operation) -> Result<(), ApiError> {
     }
     match ctx.grant.account_id {
         Some(a) if single(h, "x-console-account") == Some(&a.to_string()) => {}
-        None if op == Operation::Logout && !h.contains_key("x-console-account") => {}
+        _ if op == Operation::Logout && !h.contains_key("x-console-account") => {}
         _ => return Err(denied),
     }
     if op.writes() {
@@ -99,9 +111,19 @@ pub(super) async fn authorize_console(
         return Err(ApiError::UserLacksPermissions);
     }
     let user = ctx.grant.user_id;
+    // Discovery omits the account header's value after membership removal.
+    if input.operation == Operation::Logout
+        && !ctx.headers.contains_key("x-console-account")
+        && let Some(id) = ctx.grant.account_id
+        && ctx.tx.hold_member(id, user).await.map_err(store_error)?
+    {
+        return Err(ApiError::UserLacksPermissions);
+    }
     let mut viewer = Viewer { user, admin: false };
     let mut account = None;
-    if let Some(id) = ctx.grant.account_id {
+    if !matches!(input.operation, Operation::Session | Operation::Logout)
+        && let Some(id) = ctx.grant.account_id
+    {
         if !ctx.tx.hold_member(id, user).await.map_err(store_error)? {
             return Err(ApiError::UserAuthenticationFailed);
         }
@@ -128,4 +150,18 @@ pub(super) async fn authorize_console(
         account,
         scope: ctx.grant.scope.clone(),
     })
+}
+
+#[test]
+fn operation_effects() {
+    for op in [Operation::Session, Operation::List, Operation::Folders] {
+        assert!(!op.writes() && !op.records_success());
+    }
+    let switch = Operation::Switch(
+        serde_json::from_value(serde_json::json!({"accountId":signxline_core::AccountId::new()}))
+            .unwrap(),
+    );
+    for op in [Operation::Logout, switch] {
+        assert!(op.writes() && op.records_success());
+    }
 }

@@ -191,7 +191,19 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// A default membership clears the user's other default.
     async fn upsert_membership(&mut self, membership: &Membership) -> Result<(), StoreError>;
     /// The default first, then by account name.
-    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError>;
+    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError> {
+        Ok(self
+            .named_memberships(user)
+            .await?
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect())
+    }
+    /// Read each membership and its account name in one statement.
+    async fn named_memberships(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<(Membership, String)>, StoreError>;
     /// Whether `user` is active and a member of `account`. If so, neither can
     /// end before this transaction does.
     async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
@@ -709,6 +721,14 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         envelope: EnvelopeId,
     ) -> Result<Vec<AuditEventRow>, StoreError>;
 
+    /// People still expected to act at the current routing order.
+    async fn next_people(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        ids: &[EnvelopeId],
+    ) -> Result<Vec<(EnvelopeId, String)>, StoreError>;
+
     /// The account's envelopes visible to `viewer` that match `filter`
     /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from
     /// `filter.start`, at most `filter.count` of them; and how many match in
@@ -1066,10 +1086,23 @@ pub struct ConsoleGrant {
 }
 
 pub struct ConsoleAccess {
+    pub owner: Option<UserId>,
+    pub client: Option<IntegrationKeyId>,
+    pub visit_kind: Option<&'static str>,
+    pub envelope: Option<EnvelopeId>,
+    pub affected_ids: Vec<String>,
+    pub version: Option<u64>,
     pub request_id: Option<String>,
     pub at: OffsetDateTime,
     pub kind: &'static str,
     pub outcome: &'static str,
     pub actor: Option<UserId>,
     pub account: Option<AccountId>,
+}
+
+impl ConsoleAccess {
+    fn affected_json(&self) -> Result<String, StoreError> {
+        serde_json::to_string(&self.affected_ids)
+            .map_err(|_| StoreError::Db("invalid affected IDs".into()))
+    }
 }

@@ -176,6 +176,7 @@ pub(crate) fn common_filter(
     start: Option<&str>,
 ) -> Result<EnvelopeFilter, ApiError> {
     Ok(EnvelopeFilter {
+        newest_first: false,
         from: from.map(parse_date).transpose()?,
         to: to.map(parse_date).transpose()?,
         statuses: match status {

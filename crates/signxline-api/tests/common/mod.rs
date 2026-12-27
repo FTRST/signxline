@@ -1043,6 +1043,7 @@ pub struct Faults {
     /// Change one event on read, leaving its stored hash alone.
     pub change_event: AtomicBool,
     pub revoke_download_on_read: AtomicUsize,
+    pub forbid_account_lookup: AtomicBool,
     pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
     blob_dir: PathBuf,
@@ -1115,6 +1116,7 @@ impl Faults {
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
             revoke_download_on_read: AtomicUsize::new(0),
+            forbid_account_lookup: AtomicBool::new(false),
             forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
             blob_dir,
@@ -1264,6 +1266,7 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
                     if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     self.inner.$name($($arg),*).await
@@ -1637,6 +1640,7 @@ fault_tx! {
     get_user(id: UserId) -> Result<Option<User>, StoreError>;
     find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
+    named_memberships(user: UserId) -> Result<Vec<(Membership,String)>, StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
     hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
@@ -1757,6 +1761,7 @@ fault_tx! {
     last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Option<AuditEventRow>, StoreError>;
 
+    next_people(account:AccountId,viewer:&Viewer,ids:&[EnvelopeId])->Result<Vec<(EnvelopeId,String)>,StoreError>;
     list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;

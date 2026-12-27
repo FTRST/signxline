@@ -18,6 +18,12 @@ use tower::ServiceExt;
 
 on_both_databases! {
     first_list,
+    list_page,
+    access_fields,
+    mixed_logout,
+    removed_membership,
+    logout_binding,
+    session_names,
     old_tab, anonymous,
     factor_gate,
     issue_deadlines,
@@ -190,7 +196,11 @@ async fn first_list() {
             serde_json::from_str(&body(send(&app, path, c, None, Some(&s)).await).await).unwrap();
         assert_eq!(
             list,
-            json!({"rows":[{"id":lease.unwrap(),"subject":"Lease","owner":pat.id,"status":"created"}]})
+            json!({"total":1,"rows":[{
+                "nextPeople":[],
+                "changedAt": common::t0().format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "id":lease.unwrap(),"subject":"Lease","owner":pat.id,"status":"created"
+            }]})
         );
     }
 }
@@ -777,4 +787,265 @@ async fn wait_for_blocked_request(pool: &sqlx::PgPool, pid: i32) {
     .await
     .unwrap()
     {}
+}
+
+async fn mixed_logout() {
+    let e = env().await;
+    let app = routes(&e);
+    for stale in [false, true] {
+        let (a, _) = signed_in(&e, &app).await;
+        let (b, _) = signed_in(&e, &app).await;
+        if stale {
+            send(&app, "/logout", &a, None, None).await;
+        }
+        let pair = format!(
+            "{}; {}",
+            a.split_once("; ").unwrap().0,
+            b.split_once("; ").unwrap().1
+        );
+        assert_eq!(
+            send(&app, "/oauth/logout", &pair, None, None)
+                .await
+                .status(),
+            200
+        );
+        for c in [a, b] {
+            assert_eq!(
+                send(&app, "/console/api/session", &c, None, None)
+                    .await
+                    .status(),
+                401
+            );
+        }
+    }
+}
+
+async fn session_names() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, _) = signed_in(&e, &app).await;
+    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.faults
+        .forbid_account_lookup
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let s: Value =
+        serde_json::from_str(&body(send(&app, "/console/api/session", &c, None, None).await).await)
+            .unwrap();
+    assert!(
+        s["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == json!(e.b.id) && m["name"] == e.b.name)
+    );
+}
+
+async fn removed_membership() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, old) = signed_in(&e, &app).await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
+    tx.commit().await.unwrap();
+    let r = send(&app, "/console/api/session", &c, None, None).await;
+    assert_eq!(r.status(), 200);
+    let s: Value = serde_json::from_str(&body(r).await).unwrap();
+    assert_eq!(s["rights"], json!(["logout"]));
+    assert!(s.get("account").is_none() && s.get("name").is_none());
+    assert_eq!(s["accounts"], json!([]));
+    assert_eq!(
+        send(&app, "/console/api/envelopes", &c, None, Some(&old))
+            .await
+            .status(),
+        401
+    );
+    for binding in [&s, &old] {
+        assert_eq!(
+            post_logout(
+                &app,
+                &c,
+                binding,
+                OAUTH_HOST,
+                Some("http://auth.example"),
+                "bad"
+            )
+            .await
+            .status(),
+            403
+        );
+    }
+    assert_eq!(
+        post_logout(
+            &app,
+            &c,
+            &s,
+            OAUTH_HOST,
+            Some("http://auth.example"),
+            s["csrf"].as_str().unwrap()
+        )
+        .await
+        .status(),
+        204
+    );
+}
+
+async fn access_fields() {
+    let e = env().await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.append_console_access(&signxline_store::ConsoleAccess {
+        at: e.clock.now(),
+        kind: "download",
+        outcome: "success",
+        request_id: Some("request".into()),
+        actor: Some(e.sender_a.id),
+        account: Some(e.a.id),
+        owner: Some("00000000-0000-4000-8000-000000000001".parse().unwrap()),
+        client: Some("00000000-0000-4000-8000-000000000002".parse().unwrap()),
+        envelope: Some("00000000-0000-4000-8000-000000000003".parse().unwrap()),
+        visit_kind: Some("embedded"),
+        affected_ids: vec!["a".into(), "b".into()],
+        version: Some(42),
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        query_counts(
+            &e,
+            r#"SELECT count(*), count(actor_id), count(account_id) FROM console_access
+ WHERE owner_id='00000000-0000-4000-8000-000000000001'
+ AND client_id='00000000-0000-4000-8000-000000000002'
+ AND envelope_id='00000000-0000-4000-8000-000000000003'
+ AND visit_kind='embedded' AND affected_ids='["a","b"]' AND version=42"#
+        )
+        .await,
+        (1, 1, 1)
+    );
+}
+
+async fn list_page() {
+    use common::{account_path, inline_doc, pdf, person};
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let draft = json!({"emailSubject":"Draft","status":"created"});
+    let foreign = e.token_a(&e.admin_a).await;
+    e.create_envelope(&foreign, &draft).await;
+    let recycled = e.create_envelope(&token, &draft).await;
+    let (status, _, _) = e
+        .call(
+            "Folders_PutFolderById",
+            axum::http::Method::PUT,
+            &account_path(e.a.id, "/folders/recyclebin"),
+            Some(&token),
+            Some(&json!({"envelopeIds":[recycled]})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        ids.push(e.create_envelope(&token, &draft).await.to_string());
+    }
+    ids.sort();
+    e.clock.advance(Duration::seconds(1));
+    let newest = e.create_envelope(&token, &draft).await;
+    ids.insert(0, newest.to_string());
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let get = async |path: &str| {
+        let r = send(&app, path, &c, None, Some(&s)).await;
+        assert_eq!(r.status(), 200, "{path}");
+        serde_json::from_str::<Value>(&body(r).await).unwrap()
+    };
+    let first = get("/console/api/envelopes?offset=0").await;
+    let last = get("/console/api/envelopes?offset=50").await;
+    assert_eq!(first["total"], 51);
+    assert_eq!(first["rows"].as_array().unwrap().len(), 50);
+    assert_eq!(last["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        [first, last]
+            .iter()
+            .flat_map(|p| p["rows"].as_array().unwrap())
+            .map(|r| r["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(
+        get("/console/api/folders").await,
+        json!({"names":["draft","inbox","sentitems","recyclebin"]})
+    );
+    assert_eq!(
+        get("/console/api/envelopes?folder=recyclebin&offset=0").await["rows"][0]["id"],
+        json!(recycled)
+    );
+    let sent = json!({
+        "emailSubject":"Sent","status":"sent",
+        "documents":[inline_doc(1,&pdf(100))],
+        "recipients":{"signers":[person(1,1),person(2,1),person(3,2)]}
+    });
+    e.create_envelope(&token, &sent).await;
+    e.clock.advance(Duration::seconds(1));
+    e.create_envelope(&token, &draft).await;
+    let range = "/console/api/envelopes?offset=0&from=2027-01-15T08:00:01Z&to=2027-01-15T08:00:02Z";
+    let filtered = get(&format!("{range}&status=created")).await;
+    assert_eq!(filtered["total"], 1);
+    assert_eq!(filtered["rows"][0]["id"], json!(newest));
+    assert_eq!(filtered["rows"][0]["changedAt"], "2027-01-15T08:00:01Z");
+    let waiting = get(&format!("{range}&status=sent&folder=sentitems")).await;
+    assert_eq!(
+        waiting["rows"][0]["nextPeople"],
+        json!(["Person 1", "Person 2"])
+    );
+    for bad in [
+        "offset=-1",
+        "unknown=a",
+        "folder=x",
+        "status=x",
+        "from=no",
+        "offset=1&offset=2",
+    ] {
+        assert!(
+            send(
+                &app,
+                &format!("/console/api/envelopes?{bad}"),
+                &c,
+                None,
+                Some(&s)
+            )
+            .await
+            .status()
+            .is_client_error()
+        );
+    }
+}
+
+async fn logout_binding() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, mut s) = signed_in(&e, &app).await;
+    let csrf = s["csrf"].as_str().unwrap().to_owned();
+    let origin = Some("http://auth.example");
+    s["account"] = Value::Null;
+    assert_eq!(
+        post_logout(&app, &c, &s, OAUTH_HOST, origin, &csrf)
+            .await
+            .status(),
+        403
+    );
+    s["account"] = json!(e.b.id);
+    assert_eq!(
+        post_logout(&app, &c, &s, OAUTH_HOST, origin, &csrf)
+            .await
+            .status(),
+        403
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
+    tx.commit().await.unwrap();
+    s["account"] = json!(e.a.id);
+    assert_eq!(
+        post_logout(&app, &c, &s, OAUTH_HOST, origin, &csrf)
+            .await
+            .status(),
+        204
+    );
 }

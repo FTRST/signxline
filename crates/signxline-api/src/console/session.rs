@@ -38,21 +38,15 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     )
     .await?;
     let mut accounts = Vec::new();
-    for m in ctx
+    for (m, name) in ctx
         .tx
-        .memberships_for_user(auth.viewer.user)
+        .named_memberships(auth.viewer.user)
         .await
         .map_err(store_error)?
     {
-        let a = ctx
-            .tx
-            .get_account(m.account_id)
-            .await
-            .map_err(store_error)?
-            .ok_or(ApiError::UserAuthenticationFailed)?;
         accounts.push(MembershipInfo {
-            id: a.id,
-            name: a.name,
+            id: m.account_id,
+            name,
             role: match m.role {
                 Role::Sender => "sender",
                 Role::Admin => "admin",
@@ -60,7 +54,8 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         });
     }
     let mut rights = vec![Operation::Logout.name()];
-    if auth.account.is_some() {
+    let selected = accounts.iter().find(|a| Some(a.id) == ctx.grant.account_id);
+    if selected.is_some() {
         rights.push(Operation::List.name());
         if accounts.len() > 1 {
             rights.push("switch");
@@ -68,8 +63,8 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     }
     Ok(Session {
         scope: auth.scope,
-        account: ctx.grant.account_id,
-        name: auth.account.map(|a| a.name),
+        account: selected.map(|a| a.id),
+        name: selected.map(|a| a.name.clone()),
         csrf: console::csrf_token(&ctx.state.oauth, &ctx.secret)
             .expose()
             .to_owned(),

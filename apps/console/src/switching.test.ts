@@ -9,7 +9,7 @@ it.each([false, true])("switching replaces the list with dirty=%s", async dirty 
     accounts: ["42","43"].map(id => ({ id, name: id })),
     expiresAt: new Date(Date.now()+60000).toISOString(),
   });
-  const list = (subject: string) => ({ rows: [{ id: "1", subject, owner: "Pat", status: "created" }] });
+  const list = (subject: string) => ({ total: 1, rows: [{ id: "1", subject, nextPeople: [], changedAt: "2027-01-15T08:00:00Z", owner: "Pat", status: "created" }] });
   const fetch = vi.fn();
   for (const value of [identity("42"), list("Old"), identity("43"), list("New")])
     fetch.mockResolvedValueOnce({ ok: true, json: () => value });
@@ -36,6 +36,7 @@ it.each([false, true])("switching replaces the list with dirty=%s", async dirty 
     if (!dirty) expect(window.confirm).not.toHaveBeenCalled();
     expect(fetch.mock.calls[1][1].signal.aborted).toBe(true);
     expect(fetch.mock.calls[2][0]).toBe("/console/api/account");
+    expect(fetch.mock.calls[2][1].referrerPolicy).toBe("same-origin");
     expect(fetch.mock.calls[2][1].body).toBe('{"accountId":"43"}');
     expect(fetch.mock.calls[3][1].headers["X-Console-Account"]).toBe("43");
     expect(root.textContent).not.toContain("Old");

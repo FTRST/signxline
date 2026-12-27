@@ -88,14 +88,20 @@ async fn end_session(state: &OAuthState, headers: &HeaderMap) -> Result<(), Stor
         return Ok(());
     }
     let mut tx = state.store.begin().await?;
+    let mut bindings = Vec::new();
     if let Some(session) = session {
-        tx.delete_login_session(random::hash(session.expose()))
-            .await?;
-    } else if let Some(secret) = console
-        && let Some(grant) =
-            crate::console::checked_grant(&mut *tx, &secret, state.clock.now()).await?
+        bindings.push(random::hash(session.expose()));
+    }
+    if let Some(secret) = console
+        && let Some(binding) = tx.console_binding(random::hash(secret.expose())).await?
     {
-        tx.delete_login_session(grant.session_hash).await?;
+        bindings.push(binding);
+    }
+    // Crossed cookie pairs must lock the login rows in the same order.
+    bindings.sort_unstable();
+    bindings.dedup();
+    for binding in bindings {
+        tx.delete_login_session(binding).await?;
     }
     tx.commit().await
 }

@@ -17,10 +17,23 @@ export interface Summary {
   subject: string;
   owner: string;
   status: string;
+  nextPeople: string[];
+  changedAt: string;
+}
+
+export interface Folders { names: string[] }
+
+export interface ListQuery {
+  folder?: string;
+  status?: string;
+  from?: string;
+  to?: string;
+  offset: number;
 }
 
 export interface Listing {
   rows: Summary[];
+  total: number;
 }
 
 let current: Session | undefined;
@@ -29,12 +42,16 @@ const options = { cache: "no-store", mode: "same-origin", redirect: "error" } as
 
 export function clearSession() {
   current = undefined;
+  cancelReads();
+}
+
+function cancelReads() {
   requests.abort();
   requests = new AbortController();
 }
 
-async function read<T>(name: "session" | "envelopes", headers?: HeadersInit): Promise<T> {
-  const response = await fetch(`/console/api/${name}`, {
+async function read<T>(name: "session" | "folders" | "envelopes", headers?: HeadersInit, query = ""): Promise<T> {
+  const response = await fetch(`/console/api/${name}${query}`, {
     ...options, headers, signal: requests.signal,
   });
   if (!response.ok) throw new Error(String(response.status));
@@ -56,15 +73,27 @@ function binding(identity: Session) {
   return headers;
 }
 
-export async function browse(): Promise<Listing> {
+function listHeaders() {
   if (!current?.account || !current.rights.includes("list")) throw new Error("Missing account");
-  return read<Listing>("envelopes", binding(current));
+  return binding(current);
+}
+
+export async function browse(input: ListQuery): Promise<Listing> {
+  const query = new URLSearchParams({ offset: String(input.offset) });
+  for (const key of ["folder", "status", "from", "to"] as const) {
+    if (input[key]) query.set(key, input[key]);
+  }
+  return read<Listing>("envelopes", listHeaders(), "?" + query);
+}
+
+export async function folders(): Promise<Folders> {
+  return read<Folders>("folders", listHeaders());
 }
 
 async function post(name: "logout" | "account", body: object) {
   if (!current) throw new Error("Missing session");
   const response = await fetch(`/console/api/${name}`, {
-    ...options, method: "POST", body: JSON.stringify(body),
+    ...options, referrerPolicy: "same-origin", method: "POST", body: JSON.stringify(body),
     headers: { ...binding(current), "Content-Type": "application/json", "X-Console-CSRF": current.csrf },
   });
   if (!response.ok) throw new Error(String(response.status));
@@ -72,6 +101,7 @@ async function post(name: "logout" | "account", body: object) {
 }
 
 export async function logout(): Promise<void> {
+  cancelReads();
   await post("logout", {});
 }
 

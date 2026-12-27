@@ -8,10 +8,10 @@ it("first_list discovers the account before requesting its envelopes", async () 
     account: "42", scope: "tab", name: "Pat", csrf: "secret", rights: ["list", "logout"],
     expiresAt: new Date(Date.now() + 3600000).toISOString(),
   };
-  const row = { id: "1", subject: "<Lease>\u202e", status: "created", owner: "Pat" };
+  const row = { id: "1", subject: "<Lease>\u202e", status: "created", nextPeople: [], changedAt: "2027-01-15T08:00:00Z", owner: "Pat" };
   const fetch = vi.fn()
     .mockResolvedValueOnce({ ok: true, json: () => account })
-    .mockResolvedValueOnce({ ok: true, json: () => ({ rows: [row] }) });
+    .mockResolvedValueOnce({ ok: true, json: () => ({ total: 1, rows: [row] }) });
   vi.stubGlobal("fetch", fetch);
   const root = document.createElement("div");
   const app = createApp(App);
@@ -21,7 +21,7 @@ it("first_list discovers the account before requesting its envelopes", async () 
     await vi.advanceTimersByTimeAsync(0);
     await nextTick();
     expect(fetch.mock.calls.map(([url]) => url)).toEqual([
-      "/console/api/session", "/console/api/envelopes",
+      "/console/api/session", "/console/api/envelopes?offset=0",
     ]);
     expect(fetch.mock.calls[1]![1].headers).toEqual({
       "X-Console-Account": "42", "X-Console-Scope": "tab",

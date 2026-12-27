@@ -1484,9 +1484,12 @@ impl Tx for SqliteTx {
         Ok(())
     }
 
-    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError> {
+    async fn named_memberships(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<(Membership, String)>, StoreError> {
         sqlx::query(
-            "SELECT m.user_id, m.account_id, m.is_default, m.role
+            "SELECT m.user_id, m.account_id, m.is_default, m.role, a.name
              FROM membership m JOIN account a ON a.id = m.account_id
              WHERE m.user_id = ?
              ORDER BY m.is_default DESC, a.name, a.id",
@@ -1495,7 +1498,7 @@ impl Tx for SqliteTx {
         .fetch_all(&mut *self.tx)
         .await?
         .iter()
-        .map(membership_row)
+        .map(|r| Ok((membership_row(r)?, r.try_get("name")?)))
         .collect()
     }
 
@@ -1968,7 +1971,7 @@ impl Tx for SqliteTx {
         .bind(&grant.scope)
         .bind(grant.session_hash.to_vec())
         .bind(grant.user_id.to_string())
-        .bind(grant.account_id.map(|id|id.to_string()))
+        .bind(grant.account_id.map(|id| id.to_string()))
         .bind(millis(grant.expires_at));
         q.execute(&mut *self.tx).await?;
         Ok(())
@@ -1989,8 +1992,9 @@ impl Tx for SqliteTx {
     ) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO console_access
-             (event_id, at, kind, outcome, actor_id, account_id, request_id, visit_kind, affected_ids)
-             VALUES (?,?,?,?,?,?,?,'normal','[]')",
+             (event_id, at, kind, outcome, actor_id, account_id, request_id,
+              visit_kind, affected_ids, owner_id, client_id, envelope_id, version)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(Uuid::new_v4().to_string())
         .bind(millis(event.at))
@@ -1999,6 +2003,12 @@ impl Tx for SqliteTx {
         .bind(event.actor.map(|id| id.to_string()))
         .bind(event.account.map(|id| id.to_string()))
         .bind(&event.request_id)
+        .bind(event.visit_kind)
+        .bind(event.affected_json()?)
+        .bind(event.owner.map(|id| id.to_string()))
+        .bind(event.client.map(|id| id.to_string()))
+        .bind(event.envelope.map(|id| id.to_string()))
+        .bind(event.version.map(u64_to_db).transpose()?)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -2997,6 +3007,34 @@ impl Tx for SqliteTx {
         .collect()
     }
 
+    async fn next_people(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        ids: &[EnvelopeId],
+    ) -> Result<Vec<(EnvelopeId, String)>, StoreError> {
+        let mut q = QueryBuilder::<Sqlite>::new(
+            "SELECT e.id, r.name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
+             WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
+             AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
+             AND e.account_id = ",
+        );
+        q.push_bind(account.to_string())
+            .push(" AND (")
+            .push_bind(viewer.admin)
+            .push(" OR e.sender_user_id = ")
+            .push_bind(viewer.user.to_string())
+            .push(")");
+        push_in(&mut q, "e.id", ids.iter().map(ToString::to_string));
+        q.push(" ORDER BY e.id, r.recipient_id");
+        q.build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(|r| Ok((id(&r.try_get::<String, _>("id")?)?, r.try_get("name")?)))
+            .collect()
+    }
+
     async fn list_envelopes(
         &mut self,
         account: AccountId,
@@ -3005,7 +3043,11 @@ impl Tx for SqliteTx {
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError> {
         let mut q = QueryBuilder::<Sqlite>::new(format!("SELECT {ENVELOPE_COLUMNS} FROM envelope"));
         push_list_where(&mut q, account, viewer, filter);
-        q.push(" ORDER BY last_status_at, id LIMIT ")
+        q.push(" ORDER BY last_status_at");
+        if filter.newest_first {
+            q.push(" DESC");
+        }
+        q.push(", id LIMIT ")
             .push_bind(i64::from(filter.count))
             .push(" OFFSET ")
             .push_bind(i64::from(filter.start));

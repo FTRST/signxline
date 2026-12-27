@@ -1,0 +1,110 @@
+<script setup lang="ts">
+import { onMounted, ref } from "vue";
+import { browse, folders, type Listing, type ListQuery } from "./api";
+import { en } from "./strings";
+import { visible } from "./switch";
+
+const emit = defineEmits<{ lost: [] }>();
+const size = 50;
+const listing = ref<Listing>();
+const query = ref<ListQuery>({ offset: 0 });
+const filters = ref<Omit<ListQuery, "offset">>({});
+const names = ref<string[]>();
+const expanded = ref(false);
+const dates = new Intl.DateTimeFormat(undefined, {
+  year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "numeric",
+  timeZoneName: "shortOffset",
+});
+const zone = dates.resolvedOptions().timeZone;
+
+function label(labels: Record<string, string>, key: string) {
+  return Object.hasOwn(labels, key) ? labels[key] : visible(key);
+}
+
+async function toggle() {
+  expanded.value = !expanded.value;
+  if (expanded.value && !names.value) {
+    try {
+      names.value = (await folders()).names;
+    } catch {
+      emit("lost");
+    }
+  }
+}
+
+async function load(offset: number, selection = query.value) {
+  listing.value = undefined;
+  query.value = { ...selection, offset };
+  try {
+    listing.value = await browse(query.value);
+  } catch {
+    emit("lost");
+  }
+}
+
+function apply(clear = false) {
+  if (clear) filters.value = {};
+  void load(0, { ...filters.value, offset: 0 });
+}
+
+onMounted(() => load(0));
+</script>
+
+<template>
+  <div class="controls">
+    <button :aria-expanded="expanded" :disabled="expanded && !names" @click="toggle">{{ en.filters }}</button>
+    <button :disabled="!listing" @click="load(query.offset)">{{ en.refresh }}</button>
+  </div>
+  <form v-if="expanded && names" class="controls" @submit.prevent="apply()">
+    <label>{{ en.folder }}
+      <select v-model="filters.folder" name="folder">
+        <option :value="undefined">{{ en.all }}</option>
+        <option v-for="name in names" :key="name" :value="name">{{ label(en.folders, name) }}</option>
+      </select>
+    </label>
+    <label>{{ en.status }}
+      <select v-model="filters.status" name="status">
+        <option :value="undefined">{{ en.all }}</option>
+        <option v-for="(text, key) in en.statuses" :key="key" :value="key">{{ text }}</option>
+      </select>
+    </label>
+    <label>{{ en.from }}<input v-model="filters.from" name="from" type="date" /></label>
+    <label>{{ en.to }}<input v-model="filters.to" name="to" type="date" /></label>
+    <button :disabled="!listing">{{ en.apply }}</button>
+    <button type="button" :disabled="!listing" @click="apply(true)">{{ en.clear }}</button>
+  </form>
+  <div role="status">
+    <p v-if="!listing">{{ en.loading }}</p>
+    <p v-else-if="!listing.rows.length">{{ en.empty }}</p>
+    <p v-else>{{ en.count(query.offset / size + 1, listing.total) }}</p>
+  </div>
+  <ul v-if="listing?.rows.length">
+    <li v-for="row in listing.rows" :key="row.id">
+      <h2><bdi>{{ visible(row.subject) || en.untitled }}</bdi></h2>
+      <dl>
+        <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(row.owner) }}</bdi></dd>
+        <dt>{{ en.status }}</dt><dd><bdi>{{ label(en.statuses, row.status) }}</bdi></dd>
+        <dt>{{ en.nextPeople }}</dt>
+        <dd>
+          <div v-for="(person, index) in row.nextPeople" :key="index"><bdi>{{ visible(person) }}</bdi></div>
+          <span v-if="!row.nextPeople.length">{{ en.none }}</span>
+        </dd>
+        <dt>{{ en.changed }}</dt>
+        <dd>
+          <time :datetime="row.changedAt">{{ dates.format(new Date(row.changedAt)) }} ({{ zone }})</time>
+          <small>{{ row.changedAt }}</small>
+        </dd>
+      </dl>
+    </li>
+  </ul>
+  <div class="controls">
+    <button :disabled="!listing || !query.offset" @click="load(query.offset - size)">{{ en.previous }}</button>
+    <button :disabled="!listing || query.offset + size >= listing.total" @click="load(query.offset + size)">{{ en.next }}</button>
+  </div>
+</template>
+
+<style scoped>
+.controls { display: flex; gap: .75rem; flex-wrap: wrap; align-items: end; margin-block: 1rem; }
+label { display: grid; min-width: 0; }
+small { display: block; }
+</style>
