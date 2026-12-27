@@ -5,10 +5,10 @@ use sha2::{Digest, Sha256};
 
 #[derive(Serialize)]
 pub(super) struct DocumentInfo {
-    id: String,
+    pub id: String,
     name: String,
-    revision: String,
-    state: &'static str,
+    pub revision: String,
+    pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     /// What helps, as a key for the page's own words.

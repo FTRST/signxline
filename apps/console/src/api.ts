@@ -1,3 +1,5 @@
+import type { Box } from "../../page-layout/index.ts";
+
 export interface MembershipInfo { id: string; name: string; role: string }
 
 export interface Session {
@@ -54,7 +56,7 @@ function cancelReads() {
 
 export class LostSession extends Error {}
 export class Refused extends Error {
-  constructor(readonly status: number, readonly code?: string) { super(String(status)); }
+  constructor(readonly status: number, readonly code?: string, readonly wait?: number) { super(String(status)); }
   /** The server decided and changed nothing. After any other answer the outcome is unknown. */
   get final() { return this.status >= 400 && this.status < 500 && ![408, 425, 429].includes(this.status); }
 }
@@ -75,7 +77,8 @@ async function check(response: Response) {
     code = (await response.json()).errorCode;
   } catch { /* An error without a body, such as a 500. */ }
   if (response.status === 403 && code === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
-  throw new Refused(response.status, code);
+  const wait = Number(response.headers?.get("retry-after") ?? NaN);
+  throw new Refused(response.status, code, wait >= 0 ? wait : undefined);
 }
 
 export function accept(identity: Session) { current = identity; }
@@ -144,7 +147,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
-  documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[];
+  documents: DocumentInfo[]; dependencies: Dependency[]; people: Person[]; held: Dependency[]; missing: Missing[];
   notice: Notice; defaults: Notice; workflow: WorkflowInfo;
   version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
@@ -175,6 +178,37 @@ export async function download(input: FileKey): Promise<Blob> {
   signal.throwIfAborted();
   return bytes;
 }
+
+/** A page as it is displayed, in 1/72 inch. The server has turned it already. */
+export interface PageInfo { number: number; width: number; height: number; widths: number[]; placements: PlacementInfo[] }
+export interface PlacementInfo extends Id {
+  source: "ordinary" | "anchor" | "imported"; query?: string; personId: string; kind: string; label: string; box: Box;
+}
+/** A text that fields should be placed at and that no file has. */
+export interface Missing extends Id { personId: string; query: string; kind: string; required: boolean }
+export interface WindowInfo { pages: PageInfo[] }
+export interface PageQuery extends Id { documentId: string; start: number }
+export interface ImageQuery extends Id { documentId: string; page: number; width: number; revision: string }
+
+async function part(id: Id, name: "pages" | "image", query: object, signal: AbortSignal): Promise<Response> {
+  const text = new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]));
+  const both = AbortSignal.any([signal, requests.signal]);
+  const response = await fetch("/console/api/envelopes" + envelope(id) + "/" + name + "?" + text, {
+    ...options, headers: listHeaders(), signal: both,
+  });
+  await check(response);
+  return response;
+}
+
+export async function pages({ id, ...query }: PageQuery, signal: AbortSignal): Promise<WindowInfo> {
+  return (await part({ id }, "pages", query, signal)).json();
+}
+
+export async function image({ id, ...query }: ImageQuery, signal: AbortSignal): Promise<Blob> {
+  return (await part({ id }, "image", query, signal)).blob();
+}
+
+export function account() { return current?.account; }
 
 export type TextOp = "setSubject" | "setMessage";
 export type Edit = { op: TextOp; value: string }

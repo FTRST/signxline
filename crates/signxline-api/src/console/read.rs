@@ -40,6 +40,7 @@ pub(super) struct Snapshot {
     dependencies: Vec<dependencies::Dependency>,
     people: Vec<people::Person>,
     held: Vec<dependencies::Dependency>,
+    missing: Vec<pages::Missing>,
     notice: Notice,
     defaults: Notice,
     workflow: workflow::WorkflowInfo,
@@ -105,6 +106,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let dependencies = dependencies::dependencies(&gathered)?;
     let people = people::people(&gathered.fresh);
     let held = people::held(&gathered);
+    let missing = pages::missing(&gathered);
     let mut fresh = gathered.fresh;
     let lifetime = ctx.state.config.default_expiry_days;
     let sent = fresh.envelope.sent_at.is_some();
@@ -227,6 +229,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         dependencies,
         people,
         held,
+        missing,
         notice,
         defaults: Notice::installation(lifetime),
         workflow,

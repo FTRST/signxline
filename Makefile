@@ -311,7 +311,7 @@ SIGNING_UI_NPM := $(SIGNING_UI)/node_modules/.package-lock.json
 SIGNING_UI_PAGE := $(SIGNING_UI)/dist/index.html
 SIGNING_UI_SAMPLE := $(SIGNING_UI)/dist-sample/index.html
 # The folders are in the list too: their time changes when a file in them is deleted.
-SIGNING_UI_SOURCES := $(shell find $(SIGNING_UI)/src ! -name '*.test.ts') \
+SIGNING_UI_SOURCES := $(shell find $(SIGNING_UI)/src ! -name '*.test.ts') apps/page-layout/index.ts \
 	$(addprefix $(SIGNING_UI)/,index.html package.json tsconfig.json vite.config.ts)
 
 $(SIGNING_UI_NPM): $(SIGNING_UI)/package-lock.json $(SIGNING_UI)/package.json

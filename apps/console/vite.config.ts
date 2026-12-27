@@ -19,7 +19,7 @@ export default defineConfig({
     },
     writeBundle() {
       const files = ["index.html", "package.json", "package-lock.json", "tsconfig.json",
-        "vite.config.ts", "dist/index.html"];
+        "vite.config.ts", "../page-layout/index.ts", "dist/index.html"];
       for (const path of readdirSync("src", { recursive: true })) {
         const file = "src/" + path.toString().split(sep).join("/");
         if (statSync(file).isFile()) files.push(file);

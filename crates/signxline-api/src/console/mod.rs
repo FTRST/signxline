@@ -2,6 +2,7 @@
 mod assets;
 mod dependencies;
 mod edit;
+mod pages;
 mod people;
 mod policy;
 mod preparation;
@@ -78,6 +79,14 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             get(|s, h, u| run(s, h, u, Operation::Receipt)),
         )
         .route(
+            "/console/api/envelopes/{id}/pages",
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Pages(key))),
+        )
+        .route(
+            "/console/api/envelopes/{id}/image",
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Image(key))),
+        )
+        .route(
             "/console/api/envelopes/{id}/history",
             get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::History(key))),
         )
@@ -150,7 +159,11 @@ async fn dispatch(
     bytes: axum::body::Bytes,
     file: Option<crate::intake::Received>,
 ) -> Result<Response, ApiError> {
-    if op != Operation::List && uri.query().is_some() {
+    let queried = matches!(
+        op,
+        Operation::List | Operation::Pages(_) | Operation::Image(_)
+    );
+    if !queried && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
     }
     let mut slot = None;
@@ -160,12 +173,14 @@ async fn dispatch(
     let mut retry_list = op == Operation::List;
     let mut staged = None;
     let mut hashes = None;
+    let mut image: Option<Response> = None;
     loop {
         let mut store_file = None;
         let mut record = op.records_success();
         let mut pending = None;
         let mut removed = Vec::new();
         let mut codes = None;
+        let mut render = None;
         let mut reserve = None;
         let mut tx = match state.store.begin().await {
             Ok(tx) => tx,
@@ -292,6 +307,19 @@ async fn dispatch(
                     crate::download::record_download(ctx.tx, &target, &fresh).await?;
                     response
                 }
+                Operation::Pages(key) => {
+                    Json(pages::page_window(&mut ctx, key).await?).into_response()
+                }
+                Operation::Image(key) => {
+                    let request = pages::image(&mut ctx, key).await?;
+                    match image.take() {
+                        Some(made) => made,
+                        None => {
+                            render = Some(request);
+                            return Ok(None);
+                        }
+                    }
+                }
                 Operation::Session => Json(session::session(&mut ctx, ()).await?).into_response(),
                 Operation::Folders => Json(folders(&mut ctx, ()).await?).into_response(),
                 Operation::List => {
@@ -344,6 +372,11 @@ async fn dispatch(
                         .await;
                     let meta = stored.map_err(|e| ApiError::internal("blob put", &e))?;
                     staged = Some((place, meta));
+                    continue;
+                }
+                if let Some(request) = render {
+                    tx.rollback().await.map_err(store_error)?;
+                    image = Some(request.render(&state).await?);
                     continue;
                 }
                 if let Some(codes) = codes {

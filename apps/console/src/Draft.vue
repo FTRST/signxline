@@ -4,12 +4,13 @@ import { LostSession, type TextOp } from "./api";
 import Conflict from "./Conflict.vue";
 import Documents from "./Documents.vue";
 import Notices from "./Notices.vue";
+import Pages from "./Pages.vue";
 import People from "./People.vue";
 import { discard, enqueue, flush, local, valid, type Work } from "./queue";
 import { labels } from "./strings";
 
 const props = defineProps<{ work: Work }>();
-const emit = defineEmits<{ lost: []; discarded: []; resolved: [] }>();
+const emit = defineEmits<{ lost: []; discarded: []; resolved: []; stale: [] }>();
 const words = {
   title: "Email", save: "Save", retry: "Try again", discard: "Discard my changes",
   long: "The message can have at most 10,000 characters.",
@@ -38,6 +39,7 @@ function store() {
   <template v-else>
   <Documents v-if="work.base" :work="work" @lost="emit('lost')" />
   <People v-if="work.base" :work="work" @lost="emit('lost')" />
+  <Pages v-if="work.base?.documents.length" :snapshot="work.base" @lost="emit('lost')" @stale="emit('stale')" />
   <Notices v-if="work.base" :work="work" @store="store" />
   <form @submit.prevent="store">
     <h3>{{ words.title }}</h3>

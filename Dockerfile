@@ -19,6 +19,8 @@ COPY apps/signing-ui/package.json apps/signing-ui/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY apps/signing-ui/index.html apps/signing-ui/tsconfig.json apps/signing-ui/vite.config.ts ./
 COPY apps/signing-ui/src ./src
+# Both pages import it as a neighbour of their own folder.
+COPY apps/page-layout /page-layout
 RUN npm run build
 
 FROM page AS console

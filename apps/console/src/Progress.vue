@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { LostSession, Refused, download, history, snapshot, type FileInfo, type History, type Snapshot, type Turn } from "./api";
 import { dates, zone, label } from "./display";
 import Draft from "./Draft.vue";
+import Pages from "./Pages.vue";
 import { abandon, gone, changed, flush, track, work } from "./queue";
 import { en } from "./strings";
 import { mayLeave, visible } from "./switch";
@@ -145,13 +146,14 @@ onUnmounted(() => { active = false; });
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
-  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @resolved="heading?.focus()" />
+  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @stale="load(true)" @resolved="heading?.focus()" />
   <template v-if="detail">
     <dl>
       <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>
       <dt>{{ en.status }}</dt><dd>{{ label(en.statuses, detail.status) }}</dd>
       <template v-if="!draft"><dt>{{ words.message }}</dt><dd><bdi>{{ visible(detail.message) }}</bdi></dd></template>
     </dl>
+    <Pages v-if="!draft && detail.documents.length" :snapshot="detail" @lost="emit('lost')" @stale="load(true)" />
     <h3>{{ words.turns }}</h3>
     <section v-for="[order, people] in groups" :key="order">
       <h4>{{ words.order(order) }}</h4>

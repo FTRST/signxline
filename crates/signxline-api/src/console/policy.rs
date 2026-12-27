@@ -13,6 +13,8 @@ pub(super) enum Operation {
     Snapshot(super::read::Id),
     History(super::read::Id),
     Download(super::read::FileKey),
+    Pages(super::read::Id),
+    Image(super::read::Id),
     Session,
     List,
     Folders,
@@ -33,6 +35,8 @@ impl Operation {
             | Self::Snapshot(_)
             | Self::History(_)
             | Self::Download(_)
+            | Self::Pages(_)
+            | Self::Image(_)
             | Self::Session
             | Self::List
             | Self::Folders => false,
@@ -53,6 +57,8 @@ impl Operation {
             Self::Snapshot(_) => "snapshot",
             Self::History(_) => "history",
             Self::Download(_) => "download",
+            Self::Pages(_) => "pages",
+            Self::Image(_) => "image",
             Self::Session => "session",
             Self::List => "list",
             Self::Folders => "folders",
@@ -140,6 +146,8 @@ pub(super) async fn authorize_console(
                 | Operation::Snapshot(_)
                 | Operation::History(_)
                 | Operation::Download(_)
+                | Operation::Pages(_)
+                | Operation::Image(_)
         )
     {
         return Err(ApiError::UserLacksPermissions);

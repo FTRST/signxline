@@ -82,6 +82,9 @@ export function checkContractNotice(notice, contract) {
   }
 }
 
+// Our own module that both pages share, as they name it.
+const SHARED = "../page-layout/index.ts";
+
 export function signingPackages(problems, root = join(REPOSITORY, "apps/signing-ui")) {
   let modules;
   try {
@@ -96,7 +99,7 @@ export function signingPackages(problems, root = join(REPOSITORY, "apps/signing-
     ["\0plugin-vue:export-helper", "node_modules/@vitejs/plugin-vue/package.json"],
     ["\0vite/preload-helper.js", "node_modules/vite/package.json"],
   ]);
-  const files = Array.isArray(modules) ? modules.map(id => helpers.get(id) ?? id) : modules;
+  const files = Array.isArray(modules) ? modules.filter(id => id !== SHARED).map(id => helpers.get(id) ?? id) : modules;
   return npmPackages(problems, files, root);
 }
 

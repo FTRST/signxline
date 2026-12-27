@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, "plan-*"]
     paths: &paths
+      - apps/page-layout/**
       - apps/signing-ui/**
       - apps/signxline/**
       - crates/**

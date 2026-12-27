@@ -19,7 +19,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+    stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -3154,4 +3154,168 @@ async fn workflow_kept() {
         edit(id, json!([{"op":"setSubject","value":"After"}])).await,
         400
     );
+}
+
+/// The sizes and places are those of the pages as they are displayed, also
+/// for turned pages whose visible part starts elsewhere.
+async fn page_window() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let get = async |path: &str| send(&app, path, &c, None, Some(&s)).await;
+    let vectors = include_str!("../../../apps/page-layout/vectors.json");
+    let vectors: Vec<Value> = serde_json::from_str(vectors).unwrap();
+    let mut pages = Vec::new();
+    let mut fixed = Vec::new();
+    for (i, v) in vectors.iter().enumerate() {
+        let crop = [0, 1, 2, 3].map(|i| v["crop"][i].as_f64().unwrap());
+        let turned = v["rotate"].as_i64().unwrap() as i32;
+        pages.push(common::pdf::Page::with_text("").crop(crop).rotate(turned));
+        let at = |name: &str| v["box"][name].to_string();
+        fixed.push(
+            json!({"documentId":"1","pageNumber":(i + 1).to_string(),"tabLabel":format!("t{i}"),
+            "xPosition":at("x"),"yPosition":at("y"),"width":at("width"),"height":at("height")}),
+        );
+    }
+    // The same text twice, and more pages than one window has.
+    let twice = common::pdf::Page::with_text("Sign").text(72.0, 500.0, 12.0, "Sign");
+    pages.push(twice);
+    pages.resize(130, common::pdf::Page::with_text(""));
+    // Too long for any image.
+    pages.push(common::pdf::Page::empty([0.0, 0.0, 10.0, 14_000.0]));
+    let mut signer = common::person(1, 1);
+    signer["tabs"] = json!({"textTabs": fixed, "signHereTabs":[
+        {"anchorString":"Sign"},
+        {"anchorString":"Nowhere","anchorIgnoreIfNotPresent":"true"}]});
+    let definition = json!({"status":"created","emailSubject":"Pages",
+        "documents":[common::inline_doc(1,&common::pdf::pdf(&pages))],
+        "recipients":{"signers":[signer]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let base = format!("/console/api/envelopes/{id}");
+    // Never a guess at a size before the file is prepared.
+    let window = format!("{base}/pages?documentId=1&start=1");
+    assert_eq!(get(&window).await.status(), 404);
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(
+        (
+            &snap["documents"][0]["state"],
+            &snap["documents"][0]["pages"]
+        ),
+        (&json!("ready"), &json!(131))
+    );
+    let missing = snap["missing"].as_array().unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(
+        (
+            &missing[0]["query"],
+            &missing[0]["personId"],
+            &missing[0]["required"]
+        ),
+        (&json!("Nowhere"), &json!("1"), &json!(false))
+    );
+
+    let text = body(get(&window).await).await;
+    assert!(!text.contains("iVBOR"));
+    let first: Value = serde_json::from_str(&text).unwrap();
+    let first = first["pages"].as_array().unwrap();
+    assert_eq!(first.len(), 100);
+    for (i, v) in vectors.iter().enumerate() {
+        let page = &first[i];
+        assert_eq!(page["number"], i + 1);
+        for side in ["width", "height"] {
+            assert_eq!(page[side].as_f64(), v[side].as_f64(), "{page}");
+        }
+        assert_eq!(page["widths"], json!([480, 960, 1600]));
+        let placed = &page["placements"][0];
+        assert_eq!(
+            (&placed["box"], &placed["source"], &placed["personId"]),
+            (&v["box"], &json!("ordinary"), &json!("1"))
+        );
+        assert_eq!(
+            (&placed["kind"], &placed["label"]),
+            (&json!("text"), &json!(format!("t{i}")))
+        );
+    }
+    let anchored = first[4]["placements"].as_array().unwrap();
+    assert_eq!(anchored.len(), 2);
+    for one in anchored {
+        assert_eq!(
+            (&one["source"], &one["query"], &one["kind"]),
+            (&json!("anchor"), &json!("Sign"), &json!("signHere"))
+        );
+    }
+    let rest = body(get(&format!("{base}/pages?documentId=1&start=101")).await).await;
+    let rest: Value = serde_json::from_str(&rest).unwrap();
+    assert_eq!(rest["pages"].as_array().unwrap().len(), 31);
+    assert_eq!(
+        (&rest["pages"][30]["number"], &rest["pages"][30]["widths"]),
+        (&json!(131), &json!([]))
+    );
+    for (query, status) in [
+        ("documentId=1&start=0", 400),
+        ("documentId=2&start=1", 404),
+        ("documentId=1", 400),
+        ("documentId=1&start=1&x=1", 400),
+    ] {
+        assert_eq!(
+            get(&format!("{base}/pages?{query}")).await.status(),
+            status,
+            "{query}"
+        );
+    }
+
+    let revision = snap["documents"][0]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let image = |page: u32, width: u32, revision: &str| {
+        format!("{base}/image?documentId=1&page={page}&width={width}&revision={revision}")
+    };
+    let made = get(&image(2, 480, &revision)).await;
+    assert_eq!(made.status(), 200);
+    assert_eq!(made.headers()["content-type"], "image/png");
+    assert_eq!(made.headers()["cache-control"], "no-store");
+    let png = to_bytes(made.into_body(), 1 << 22).await.unwrap();
+    let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    // Turned once, by the server: 400 to 300.
+    assert_eq!((side(16), side(20)), (480, 360));
+    for (path, status) in [
+        (image(2, 480, "old"), 412),
+        (image(2, 500, &revision), 400),
+        (image(131, 480, &revision), 400),
+        (image(132, 480, &revision), 404),
+        (image(0, 480, &revision), 404),
+    ] {
+        assert_eq!(get(&path).await.status(), status, "{path}");
+    }
+    // Somebody else of the account sees neither.
+    let foreign = e.token_a(&e.admin_a).await;
+    let hidden = e.create_envelope(&foreign, &definition).await;
+    for path in [
+        "pages?documentId=1&start=1".to_owned(),
+        format!("image?documentId=1&page=1&width=480&revision={revision}"),
+    ] {
+        let answer = get(&format!("/console/api/envelopes/{hidden}/{path}")).await;
+        assert!(!answer.status().is_success());
+        let text = to_bytes(answer.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&text).contains("ENVELOPE_DOES_NOT_EXIST"));
+    }
+    // An edit of something else keeps the pages.
+    let path = format!("envelopes/{id}");
+    let edits = json!({"edits":[{"op":"setSubject","value":"Same pages"}]});
+    let answer = write(
+        &app,
+        &c,
+        &s,
+        "PATCH",
+        &path,
+        snap["revision"].as_str(),
+        &edits,
+    )
+    .await;
+    assert_eq!(answer.status(), 200);
+    assert_eq!(get(&image(2, 480, &revision)).await.status(), 200);
 }

@@ -25,3 +25,6 @@ signxline-core.workspace = true
 signxline-fonts.workspace = true
 thiserror.workspace = true
 weezl.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

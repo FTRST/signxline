@@ -18,6 +18,7 @@ fn main() -> io::Result<()> {
         "package-lock.json",
         "tsconfig.json",
         "vite.config.ts",
+        "../page-layout/index.ts",
         "dist",
     ] {
         println!("cargo::rerun-if-changed={}", root.join(name).display());

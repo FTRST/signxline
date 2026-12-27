@@ -4056,6 +4056,7 @@ dependencies = [
  "png",
  "quick-xml",
  "serde",
+ "serde_json",
  "sha2",
  "signxline-core",
  "signxline-fonts",

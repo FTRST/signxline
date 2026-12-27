@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type O
 
 import { ApiError, finish, imageLoaded, pageImage, type Content, type Field } from "../api.ts";
 import FieldControl from "../fields/FieldControl.vue";
-import { imageWidth, layout, sheets } from "../fields/layout.ts";
+import { imageWidth } from "../../../page-layout/index.ts";
+import { layout, sheets } from "../fields/layout.ts";
 import { label, pageName } from "../fields/order.ts";
 import { useFields } from "../fields/store.ts";
 import ModeSwitch from "../parts/ModeSwitch.vue";

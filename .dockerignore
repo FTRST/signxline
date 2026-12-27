@@ -9,6 +9,7 @@
 !licences
 !apps/signxline
 !apps/signing-ui
+!apps/page-layout
 !crates
 crates/*/fuzz
 crates/*/corpus
