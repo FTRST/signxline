@@ -120,7 +120,7 @@ async fn submit(e: &Env, token: &str, n: usize) -> serde_json::Value {
         .await;
     assert_eq!(status, 201, "{v}");
     let path = account_path(e.a.id, &format!("/bulk_send_lists/{id}/send"));
-    let (_, _, v) = e
+    let (_, _, mut v) = e
         .call(
             "BulkSendV2Send_PostBulkSendRequest",
             Method::POST,
@@ -129,6 +129,7 @@ async fn submit(e: &Env, token: &str, n: usize) -> serde_json::Value {
             Some(&json!({"envelopeOrTemplateId":source.to_string()})),
         )
         .await;
+    v["testListId"] = json!(id);
     v
 }
 
@@ -146,7 +147,7 @@ async fn independent_children() {
     let op = "BulkSendV2Batch_GetBulkSendBatchStatus";
     let (_, _, v) = e.call(op, Method::GET, &path, Some(&token), None).await;
     assert_eq!(v["queued"], "2", "{v}");
-    assert_eq!(v["mailingListId"].as_str().map(str::len), Some(36));
+    assert_eq!(v["mailingListId"], batch["testListId"]);
     let admin = e.token_a(&e.admin_a).await;
     let (status, _, _) = e.call(op, Method::GET, &path, Some(&admin), None).await;
     assert_eq!(status, 404);
@@ -272,7 +273,11 @@ async fn lost_ack() {
             .unwrap(),
         0
     );
-    for (_, job) in &jobs {
+    let path = account_path(
+        e.a.id,
+        &format!("/bulk_send_batch/{}", batch["batchId"].as_str().unwrap()),
+    );
+    for (i, (_, job)) in jobs.iter().enumerate() {
         let payload = &job.payload;
         let id = payload["childId"].as_str().unwrap().parse().unwrap();
         for status in ["created", "sent"] {
@@ -290,6 +295,12 @@ async fn lost_ack() {
                     .starts_with(b"%PDF")
             );
         }
+        // The count belongs to the send itself, not to the retry after it.
+        let op = "BulkSendV2Batch_GetBulkSendBatchStatus";
+        let (_, _, v) = e.call(op, Method::GET, &path, Some(&token), None).await;
+        assert_eq!(v["sent"], (i + 1).to_string(), "{v}");
+        assert_eq!(v["queued"], (1 - i).to_string());
+        assert_eq!(v["failed"], "0");
         signxline_api::jobs::bulk_job(&e.api, payload, false)
             .await
             .unwrap();
@@ -314,21 +325,6 @@ async fn lost_ack() {
         );
     }
     assert_eq!(e.envelope_count().await, 3);
-    let path = account_path(
-        e.a.id,
-        &format!("/bulk_send_batch/{}", batch["batchId"].as_str().unwrap()),
-    );
-    let (_, _, v) = e
-        .call(
-            "BulkSendV2Batch_GetBulkSendBatchStatus",
-            Method::GET,
-            &path,
-            Some(&token),
-            None,
-        )
-        .await;
-    assert_eq!(v["sent"], "2", "{v}");
-    assert_eq!(v["failed"], "0");
 }
 
 async fn mixed_results() {
@@ -663,4 +659,9 @@ async fn reprepare() {
             .unwrap();
         assert_eq!(count(), before + i);
     }
+    // The first job may still be running on what it read while the draft was
+    // frozen, so the new one must not be taken for the same.
+    let (_, again) = e.faults.enqueued("prepare_envelope").pop().unwrap();
+    assert_eq!(again.payload["envelopeId"], *source);
+    assert_eq!(again.dedupe_key, None);
 }
