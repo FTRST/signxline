@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 13>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <1 to 21>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -30,12 +30,12 @@ import { addSettings } from "./lib/added.mjs";
 import { connect } from "./lib/api.mjs";
 import { listsOf, readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
-import { driverOf } from "./lib/driver.mjs";
+import { driverOf, HOST } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
-import { kindOf, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
+import { isSettled, kindOf, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
 import { checkSeal, orderOf, prepareValidators, runParts, suiteTests } from "./lib/sealed.mjs";
-import { RETURN, runScenario } from "./lib/scenarios.mjs";
+import { FaultyExample, RETURN, runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
@@ -309,16 +309,18 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
   });
   keep(...keySecrets(app.privateKey));
   const [account, user, key] = [randomUUID(), randomUUID(), randomUUID()];
+  const observer = randomUUID();
   const scopes = ["signature", "impersonation"];
   // JSON is YAML too.
   const seed = {
     accounts: [{ id: account, name: "Conformance" }],
-    users: [{ id: user, email: "sender@example.test", name: "Conformance Sender" }],
-    memberships: [{ user, account, default: true, role: "admin" }],
+    users: [{ id: user, ...HOST },
+      { id: observer, email: "observer@example.test", name: "Other Admin" }],
+    memberships: [{ user, account, default: true, role: "admin" }, { user: observer, account, default: true, role: "admin" }],
     integration_keys: [
       { id: key, account, name: "Conformance", scopes, rsa_keys: [{ kid: randomUUID(), pem: app.publicKey }] },
     ],
-    consents: [{ user, key, scopes }],
+    consents: [{ user, key, scopes }, { user: observer, key, scopes }],
   };
   await writeFile(join(server, "seed.json"), JSON.stringify(seed));
   let config = await readFile(join(here, "server.yaml"), "utf8");
@@ -330,7 +332,7 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
   }
   await writeFile(join(server, "config.yaml"), config);
   await writeFile(join(trust, "app.key"), app.privateKey);
-  await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, integrationKey: key }));
+  await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, observer, integrationKey: key }));
   // The containers' users are others than the one who runs this. The folder
   // above is closed to everybody else on this machine.
   for (const folder of [server, trust]) {
@@ -474,7 +476,7 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
         throw new Error("suite didn't run exactly the pinned tests");
       }
     } else {
-      const made = await runScenario(scenario, call, api, envelopes.get(USES[scenario]), browser, returnUrl);
+      const made = await runScenario(scenario, call, api, envelopes.get(USES[scenario]), browser, returnUrl, language);
       if (level) Object.assign(entry, await checkSeal(project, dir, api, made.envelopeId, level, log, browser));
       if (made) envelopes.set(scenario, made);
     }
@@ -485,9 +487,9 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
       throw error;
     }
     if (error.verapdf) entry.verapdf = error.verapdf;
-    result = "fail";
+    result = error instanceof FaultyExample ? "faulty" : "fail";
     reason = error.message;
-    log(`FAILED  ${reason}`);
+    log(`${result === "fail" ? "FAILED" : "FAULTY EXAMPLE"}  ${reason}`);
   }
   Object.assign(entry, { result, seconds: (Date.now() - start) / 1000 });
   return { entry, reason, text: lines.join("\n") + "\n" };
@@ -510,7 +512,7 @@ async function keepReport(found, cells) {
 
 // Tells each result, and gives the exit status.
 function tell(found, languages, program) {
-  const shown = { pass: "pass", fail: "FAILED", not_run: "not run" };
+  const shown = { pass: "pass", fail: "FAILED", not_run: "not run", faulty: "faulty example" };
   const all = verdicts(found, found.pins);
   for (const [i, { scenario, language, result, reason }] of all.entries()) {
     const more = result === "pass" ? "" : `: ${found.cells[i].reason || reason}`;
@@ -520,8 +522,8 @@ function tell(found, languages, program) {
   if (all.some(({ result }) => result === "fail")) {
     return 1;
   }
-  if (all.every(cell => cell.result === "pass")) {
-    console.log(`${all.length} of ${all.length} cells passed (${found.kind}, ${found.mode}).`);
+  if (all.every(isSettled)) {
+    console.log(`${all.filter(cell => cell.result === "pass").length} of ${all.length} cells passed (${found.kind}, ${found.mode}).`);
     return 0;
   }
   console.error(`Incomplete run for ${languages.join(", ")}. signxline: ${program}`);
@@ -734,8 +736,8 @@ function parse(args) {
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-3])$/.test(values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 13`);
+  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[01])$/.test(values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 21`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");

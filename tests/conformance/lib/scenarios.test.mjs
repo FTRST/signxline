@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { answerOf, runScenario } from "./scenarios.mjs";
+import { FaultyExample, answerOf, runScenario } from "./scenarios.mjs";
 
 const ID = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
 const OTHER = "11111111-8b86-4011-b42d-00c04fc964ff";
@@ -252,4 +252,175 @@ test("binary documents and completed downloads have the expected pages and archi
   await assert.rejects(download(), /combined pages/);
   pages[1] = pages[3];
   await assert.rejects(binary(), /document 1 text/);
+});
+
+test("unpause uses the paused envelope and refuses a different ID", async () => {
+  const browser = async action => ({ snapshot: [], invitation: "https://sign.example.test/s/" + "a".repeat(43), sign: { finished: true } })[action];
+  const api = { get: async () => ({ status: "completed" }) };
+  const call = async input => ({ envelopeId: input.envelopeId ?? ID });
+  const made = { envelopeId: ID, second: { email: "b@example.test", name: "B" }, since: [] };
+  await assert.rejects(runScenario(16, async () => ({ envelopeId: OTHER }), api, made, browser), /resumed envelope/);
+  await runScenario(16, call, api, made, browser);
+});
+
+test("scheduled sending needs a future date and no mail before void", async () => {
+  let resumeDate = "2000-01-01";
+  let count = 0;
+  let voided = false;
+  const api = {
+    get: async () => ({ status: "sent", scheduledSending: { resumeDate } }),
+    put: async (_, body) => { voided = body.status === "voided"; },
+  };
+  const check = () => runScenario(18, async () => ({ envelopeId: ID }), api, null,
+    async action => action === "snapshot" ? [] : count);
+  await assert.rejects(check(), /resumeDate/);
+  resumeDate = "2999-01-01";
+  count = 1;
+  await assert.rejects(check(), /mail/);
+  count = 0;
+  await check();
+  assert.ok(voided);
+});
+
+test("both conditional choices require the selected address and silence for the other", async () => {
+  for (const language of ["node", "python", "java", "csharp"]) {
+    const checked = language === "node" || language === "java";
+    let page;
+    let leaked = false;
+    const call = async input => {
+      page = input;
+      return { envelopeId: ID };
+    };
+    const chosen = () => checked ? page.alternate : page.second;
+    const api = { get: async () => ({ signers: [{ recipientId: 2, email: chosen().email }] }) };
+    const browser = async (action, input) => {
+      if (action === "snapshot") return [];
+      if (action === "sign") {
+        assert.equal(input.expect.checked, checked);
+        return { finished: true };
+      }
+      if (action === "count") {
+        assert.equal(input.to, (checked ? page.second : page.alternate).email);
+        return Number(leaked);
+      }
+      assert.ok([page.signer.email, chosen().email].includes(input.to));
+      return "https://sign.example.test/s/" + "a".repeat(43);
+    };
+    const run = () => runScenario(17, call, api, undefined, browser, undefined, language);
+    await run();
+    leaked = true;
+    await assert.rejects(run(), /unexpected mail/);
+  }
+});
+
+test("bulk checks ownership, counts, mappings, draft and private fields", async () => {
+  let input;
+  const call = async page => {
+    input = page;
+    return { data: { batchId: "b" } };
+  };
+  const batch = { failed: "0", queued: 0, sent: "2", mailingListId: "l", envelopeIdOrTemplateId: ID };
+  const fields = { textCustomFields: [] };
+  const answers = {
+    "/bulk_send_batch/b": batch,
+    "/bulk_send_batch/b/envelopes": { envelopes: [{ envelopeId: "a" }, { envelopeId: "b" }] },
+
+    ["/envelopes/" + ID]: { status: "created" },
+    "/envelopes/a/custom_fields": fields, "/envelopes/b/custom_fields": fields,
+  };
+  const api = {
+    observer: async () => ({ get: async path => {
+      if (path === "/bulk_send_lists") return { bulkListSummaries: [] };
+      throw new Error("GET: 400 BULK_SEND_LIST_NOT_FOUND");
+    } }),
+    get: async path => ({
+      ...answers,
+      "/bulk_send_lists/l": { bulkCopies: [
+        { recipients: [input.signer, input.copy] }, { recipients: [input.second, input.copy2] },
+      ] },
+      "/envelopes/a/recipients": { signers: [input.signer], carbonCopies: [input.copy] },
+      "/envelopes/b/recipients": { signers: [input.second], carbonCopies: [input.copy2] },
+    })[path],
+  };
+  const run = () => runScenario(14, call, api, null, async action =>
+    action === "snapshot" ? [] : "https://sign.example.test/s/" + "b".repeat(43));
+  await run();
+  fields.textCustomFields.push({ name: "mailingListId" });
+  await assert.rejects(run(), /private field/);
+  batch.failed = 1;
+  await assert.rejects(run(), /failed copies/);
+});
+
+test("visibility requires matching API and browser documents", async () => {
+  let second = [2, 3];
+  let shown = ["1"];
+  const api = { get: async path => {
+    if (path.endsWith("/recipients")) return { signers: ["first", "second"].map((name, i) =>
+      ({ email: name + "21@example.test", recipientId: i + 1 })) };
+    const visible = path.endsWith("/1/document_visibility") ? [1] : second;
+    return { documentVisibility: [1, 2, 3].map(documentId => ({ documentId, visible: String(visible.includes(documentId)) })) };
+  } };
+  const run = () => runScenario(21, async () => ({ envelopeId: ID }), api, null, async action =>
+    action === "sign" ? { finished: true, seen: { documents: shown } } : "https://sign.example.test/s/" + "x".repeat(43));
+  await run();
+  shown = ["1", "2"];
+  await assert.rejects(run(), /browser/);
+  second = [1, 2, 3];
+  await assert.rejects(run(), /visible documents/);
+});
+
+test("pause and delay hold the second invitation after the first signature", async () => {
+  for (const number of [15, 19]) {
+    let signed = false;
+    let voided = false;
+    let count = 0;
+    const api = {
+      get: async () => ({
+        status: "sent", workflowStatus: signed ? "paused" : "in_progress",
+        workflowSteps: [{ delayedRouting: { status: signed ? "started" : "pending", resumeDate: "2999-01-01" } }],
+      }),
+      put: async (_, body) => { voided = body.status === "voided"; },
+    };
+    const browser = async (action, input) => {
+      if (action === "snapshot") return [];
+      if (action === "invitation") return "https://sign.example.test/s/" + "a".repeat(43);
+      if (action === "sign") {
+        signed = true;
+        return { finished: true };
+      }
+      assert.equal(input.to, "second" + number + "@example.test");
+      return count;
+    };
+    const run = () => runScenario(number, async () => ({ envelopeId: ID }), api, null, browser);
+    const made = await run();
+    assert.ok(signed);
+    assert.equal(voided, number === 19);
+    if (number === 15) assert.equal(made.envelopeId, ID);
+    count = 1;
+    await assert.rejects(run(), /unexpected mail/);
+  }
+});
+
+test("a Node example without a body is told apart from a server that can't resume", async () => {
+  let status = "paused";
+  let resumes = true;
+  const api = {
+    get: async path => path.endsWith("/workflow") ? { workflowStatus: status } : { status: "completed" },
+    put: async (path, body) => {
+      assert.match(path, /\?resend_envelope=true$/);
+      assert.deepEqual(body, { workflow: { workflowStatus: "in_progress" } });
+      if (!resumes) throw new Error("not resumed");
+    },
+  };
+  const browser = async action => ({ count: 0, invitation: "https://sign.example.test/s/" + "a".repeat(43), sign: { finished: true } })[action];
+  const made = { envelopeId: ID, second: { email: "b@example.test", name: "B" }, since: [] };
+  const run = (language, message = "400 ENVELOPE_INVALID_STATUS") =>
+    runScenario(16, async () => { throw new Error(message); }, api, made, browser, undefined, language);
+  await assert.rejects(run("node"), FaultyExample);
+  await assert.rejects(run("python"), /INVALID_STATUS/);
+  await assert.rejects(run("node", "500"), /^Error: 500$/);
+  resumes = false;
+  await assert.rejects(run("node"), /not resumed/);
+  status = "in_progress";
+  await assert.rejects(run("node"), /workflow after the example/);
 });

@@ -97,7 +97,7 @@ table above. For fields checked by value, null, false, blank text, the text
 
 ## DocuSign's example programs
 
-The 13 scenarios in Node, Python, Java and C#, with DocuSign's example code
+The 21 scenarios in Node, Python, Java and C#, with DocuSign's example code
 unchanged (`tests/conformance`, pass rules in D-0184). Only `make conformance-matrix` writes the block
 below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
@@ -121,6 +121,16 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 11 | Access code | pass | pass | pass | pass |
 | 12 | Custom field data | pass | pass | pass | pass |
 | 13 | Delete and restore | pass | pass | pass | pass |
+| 14 | Bulk send | not run | not run | not run | not run |
+| 15 | Pause signature workflow | not run | not run | not run | not run |
+| 16 | Unpause signature workflow | not run | not run | not run | not run |
+| 17 | Conditional recipients | not run | not run | not run | not run |
+| 18 | Scheduled sending | not run | not run | not run | not run |
+| 19 | Delayed routing | not run | not run | not run | not run |
+| 20 | Signing in person | not run | not run | not run | not run |
+| 21 | Document visibility | not run | not run | not run | not run |
+
+Scenarios 14–21 were added after the recorded run.
 <!-- conformance:end -->
 
 ## Workflow inputs and client evidence

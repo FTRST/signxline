@@ -72,3 +72,21 @@ test("the combined pages must contain this envelope's documents and certificate"
     assert.throws(() => checkPages({ ...pages, combined }, ["1"], "ab-cd"), /wrong sealed envelope/);
   }
 });
+
+test("unpause runs after pause even when requested alone", () => {
+  assert.deepEqual(orderOf("16"), [15, 16]);
+  assert.deepEqual(orderOf().slice(-8), [14, 15, 16, 17, 18, 19, 20, 21]);
+});
+
+test("a faulty example is kept as such, and nothing else is", async () => {
+  for (const result of ["faulty", "fail"]) {
+    const item = { cell: { scenario: 16, language: "node", result: "pass", reason: "", runs: [] }, logs: [] };
+    const paused = { cell: { scenario: 15, language: "node", result: "pass", reason: "", runs: [] }, logs: [] };
+    await runParts([paused, item], null, async (number, _, envelopes) => {
+      envelopes.set(number, {});
+      return { entry: { result: number === 16 ? result : "pass" }, reason: "why", text: "" };
+    }, () => {});
+    assert.equal(item.cell.result, result);
+    assert.equal(item.cell.reason, "why");
+  }
+});

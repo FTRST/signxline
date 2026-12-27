@@ -149,24 +149,14 @@ async function signed(number, call, api, browser, returnUrl) {
   if (!envelopeId) throw new Error("missing envelope ID");
   const path = `/envelopes/${envelopeId}`;
   const url = embedded ? answer.url : await browser("invitation", { since, to: signer.email });
-  const prefix = embedded ? "signing/view" : "s";
-  const origin = "https://sign.example.test/";
-  if (typeof url !== "string" || !url.startsWith(origin + prefix + "/") ||
-      !/^[A-Za-z0-9_-]{43}$/.test(url.slice((origin + prefix + "/").length))) {
-    throw new Error("missing or unexpected signing address");
-  }
-  keepLink(url);
+  checkLink(url, embedded);
   const expect = { name: signer.name, returnUrl: embedded ? returnUrl : undefined, salary: number === 10 };
   const { finished, seen } = await browser("sign", { url, ...codes, expect });
   same("finished", finished, true);
   if (!embedded) same("the invitation", (await browser("invitation", { since, to: signer.email })) === url, true);
   const { signers } = await api.get(path + "/recipients");
   same("finished signer", signers.map(pick(["email", "status"])), [{ email: signer.email, status: "completed" }]);
-  const end = Date.now() + 300_000;
-  while ((await api.get(path)).status !== "completed") {
-    if (Date.now() >= end) throw new Error("envelope not completed after five minutes");
-    await sleep(500);
-  }
+  await completed(api, path);
   const made = { envelopeId };
   if (number === 10) {
     same("salary shown", isSalary(seen.salary) ? SALARY.value : seen.salary, SALARY.value);
@@ -223,7 +213,8 @@ async function download(call, api, { envelopeId, documents }, inspect) {
   documents.forEach(({ documentId }, i) => same("archive file", pages.archive[i].base64 === files[documentId], true));
 }
 
-export async function runScenario(number, call, api, made, browser, returnUrl = RETURN) {
+export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if (number >= 14 && number <= 21) return workflow(number, call, api, made, browser, returnUrl, language);
   if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser, returnUrl);
   if (number === 3) {
     // An unsigned envelope may still be sending mail during the next example.
@@ -255,7 +246,7 @@ export async function runScenario(number, call, api, made, browser, returnUrl = 
 }
 
 // What a driver answered: the last line it printed. `status` is how it ended.
-export function answerOf(stdout, status) {
+export function answerOf(stdout, status, scenario) {
   const line = stdout.trim().split("\n").at(-1);
   let answer;
   try {
@@ -266,7 +257,7 @@ export function answerOf(stdout, status) {
   if (typeof answer?.error === "string") {
     throw new Error(`the example failed: ${answer.error}`);
   }
-  if (!answer || typeof answer !== "object" || !(answer.data || answer.envelopeId)) {
+  if (!answer || typeof answer !== "object" || !(answer.data || answer.envelopeId || (scenario === 20 && answer.url))) {
     throw new Error(`the driver gave no answer: ${JSON.stringify(line)}`);
   }
   if (status !== 0) {
@@ -285,4 +276,185 @@ export function linksOf(stdout) {
       return [];
     }
   });
+}
+
+function checkLink(url, embedded) {
+  const prefix = embedded ? "signing/view" : "s";
+  const origin = "https://sign.example.test/";
+  if (typeof url !== "string" || !url.startsWith(origin + prefix + "/") ||
+      !/^[A-Za-z0-9_-]{43}$/.test(url.slice((origin + prefix + "/").length))) {
+    throw new Error("missing or unexpected signing address");
+  }
+  keepLink(url);
+}
+
+async function completed(api, path) {
+  const end = Date.now() + 300_000;
+  while ((await api.get(path)).status !== "completed") {
+    if (Date.now() >= end) throw new Error("envelope not completed after five minutes");
+    await sleep(500);
+  }
+}
+
+async function bulk(api, data, people, invitation) {
+  if (!data?.batchId) throw new Error("missing batch ID");
+  const path = "/bulk_send_batch/" + data.batchId;
+  const end = Date.now() + 180_000;
+  let batch;
+  for (;;) {
+    batch = await api.get(path);
+    same("failed copies", Number(batch.failed), 0);
+    if (Number(batch.sent) > 2) throw new Error("too many sent copies");
+    if (Number(batch.sent) === 2) break;
+    if (Date.now() >= end) throw new Error("batch did not send two copies");
+    await sleep(500);
+  }
+  same("queued copies", Number(batch.queued), 0);
+  const listId = batch.mailingListId;
+  if (!listId || !batch.envelopeIdOrTemplateId) throw new Error("missing list or draft ID");
+  const list = "/bulk_send_lists/" + listId;
+  const copies = (await api.get(list)).bulkCopies;
+  same("copies", copies?.length, 2);
+  for (const [i, { signer, cc }] of people.entries()) {
+    same("copy addresses", copies[i].recipients?.map(p => p.email).sort(), [signer.email, cc.email].sort());
+  }
+  const other = await api.observer();
+  same("private list", (await other.get("/bulk_send_lists")).bulkListSummaries, []);
+  try {
+    await other.get(list);
+    throw new Error("another user read the list");
+  } catch (error) {
+    if (!/: 400 .*BULK_SEND_LIST_NOT_FOUND/.test(error.message)) throw error;
+  }
+  const draft = batch.envelopeIdOrTemplateId;
+  same("draft", (await api.get("/envelopes/" + draft)).status, "created");
+  const children = ids((await api.get(path + "/envelopes")).envelopes);
+  same("children", children.length, 2);
+  same("distinct envelopes", new Set([draft, ...children]).size, 3);
+  for (const [i, id] of children.entries()) {
+    const child = "/envelopes/" + id;
+    const { signers, carbonCopies } = await api.get(child + "/recipients");
+    const identity = pick(["name", "email"]);
+    same("signer", signers?.map(identity), [people[i].signer]);
+    same("copy", carbonCopies?.map(identity), [people[i].cc]);
+    const fields = await api.get(child + "/custom_fields");
+    same("private field", [...(fields.textCustomFields ?? []), ...(fields.listCustomFields ?? [])]
+      .some(f => f.name === "mailingListId"), false);
+    await invitation(people[i].signer);
+  }
+}
+
+// The example can't work, and the run showed why.
+export class FaultyExample extends Error {}
+
+async function workflow(number, call, api, made, browser, returnUrl, language) {
+  // Mail from another envelope may still be arriving.
+  const person = name => ({ name: "Test " + name, email: name.toLowerCase() + number + "@example.test" });
+  const first = person("First");
+  const second = made?.second ?? person("Second");
+  const alternate = person("Alternate");
+  const copy = person("Copy");
+  const copy2 = person("Other");
+  const since = made?.since ?? await browser("snapshot");
+  const invitation = async who => {
+    const url = await browser("invitation", { since, to: who.email });
+    checkLink(url, false);
+    return url;
+  };
+  const quiet = async who => same("unexpected mail for " + who.name, await browser("count", { since, to: who.email }), 0);
+  const date = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+  const prior = number === 20 && language === "csharp" ? ids((await api.get(lastDay())).envelopes) : [];
+  const sign = async (who, options = {}) => {
+    const url = options.url ?? await invitation(who);
+    if (options.url) checkLink(url, true);
+    const { finished, seen } = await browser("sign", { url, expect: { name: who.name, ...options } });
+    same("finished", finished, true);
+    if (!options.hosted) same("same invitation", await invitation(who) === url, true);
+    return seen;
+  };
+  let answer;
+  try {
+    answer = await call({ signer: first, second, alternate, copy, copy2, date, envelopeId: made?.envelopeId });
+  } catch (error) {
+    // Node's example gives the workflow as `envelopeDefinition`, but its SDK
+    // reads `envelope`. A resend without a body arrives, which can't resume
+    // anything. The same request with its body has to work.
+    if (number !== 16 || language !== "node" || !/ENVELOPE_INVALID_STATUS/.test(error.message)) throw error;
+    const path = "/envelopes/" + made.envelopeId;
+    same("workflow after the example", (await api.get(path + "/workflow")).workflowStatus, "paused");
+    await quiet(second);
+    await api.put(path + "?resend_envelope=true", { workflow: { workflowStatus: "in_progress" } });
+    await sign(second);
+    await completed(api, path);
+    throw new FaultyExample("the example sent no body");
+  }
+  if (number === 14) return bulk(api, answer.data, [{ signer: first, cc: copy }, { signer: second, cc: copy2 }], invitation);
+  const { envelopeId } = answer;
+  const path = "/envelopes/" + envelopeId;
+  const state = () => api.get(path + "/workflow");
+  const future = date => same("future resumeDate", Date.parse(date) > Date.now(), true);
+  if (number === 20) {
+    await sign(first, { hosted: true, returnUrl, url: answer.url });
+    // The C# example returns only the view URL.
+    if (!envelopeId && language === "csharp") {
+      const matches = (await api.get(lastDay())).envelopes ?? [];
+      for (const item of matches) {
+        if (prior.includes(item.envelopeId)) continue;
+        const people = await api.get("/envelopes/" + item.envelopeId + "/recipients");
+        if (people.inPersonSigners?.some(p => p.signerName === first.name)) {
+          return completed(api, "/envelopes/" + item.envelopeId);
+        }
+      }
+      throw new Error("missing guest");
+    }
+    if (!envelopeId) throw new Error("missing hosted envelope ID");
+    return completed(api, path);
+  }
+  if (!envelopeId) throw new Error("missing envelope ID");
+  if (number === 16) {
+    same("resumed envelope", envelopeId, made.envelopeId);
+    await sign(second);
+    return completed(api, path);
+  }
+  if (number === 15) {
+    same("workflow before signing", ["paused", "in_progress"].includes((await state()).workflowStatus), true);
+    await sign(first);
+    same("workflow after signing", (await state()).workflowStatus, "paused");
+    await quiet(second);
+    return { envelopeId, second, since };
+  }
+  if (number === 17) {
+    const checked = ["node", "java"].includes(language);
+    await sign(first, { checked });
+    const chosen = checked ? alternate : second;
+    await invitation(chosen);
+    const { signers } = await api.get(path + "/recipients");
+    same("approver", (signers ?? []).filter(p => String(p.recipientId) === "2").map(p => p.email), [chosen.email]);
+    return quiet(checked ? second : alternate);
+  }
+  if (number === 21) {
+    const { signers } = await api.get(path + "/recipients");
+    for (const [who, expected] of [[first, ["1"]], [second, ["2", "3"]]]) {
+      const recipientId = signers?.find(p => p.email === who.email)?.recipientId;
+      if (!recipientId) throw new Error("missing visibility recipient " + who.name);
+      const { documentVisibility } = await api.get(path + "/recipients/" + recipientId + "/document_visibility");
+      same("visible documents", documentVisibility?.filter(d => String(d.visible) === "true")
+        .map(d => String(d.documentId)).sort(), expected);
+    }
+    const seen = await sign(first, { documents: true });
+    return same("documents in the browser", seen?.documents, ["1"]);
+  }
+  same("sent", (await api.get(path)).status, "sent");
+  if (number === 18) {
+    const scheduled = (await state()).scheduledSending;
+    future(scheduled?.resumeDate);
+    await quiet(first);
+  } else {
+    await sign(first);
+    const delay = (await state()).workflowSteps?.[0]?.delayedRouting;
+    same("delay", delay?.status, "started");
+    future(delay.resumeDate);
+    await quiet(second);
+  }
+  await api.put(path, { status: "voided", voidedReason: "Conformance check finished" });
 }

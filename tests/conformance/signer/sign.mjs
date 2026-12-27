@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, existsSync } from "node:fs";
 import { chromium } from "playwright-core";
-import { snapshot, waitForInvitation } from "./mail.mjs";
+import { mailCount, snapshot, waitForInvitation } from "./mail.mjs";
 
 function trust() {
   for (const path of [".pki", ".local/share/pki"]) {
@@ -24,7 +24,12 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
     if (expect.returnUrl) {
       await page.route(new URL(expect.returnUrl).origin + "/**", route => route.fulfill({ contentType: "text/html", body: "Returned" }));
     }
+    const content = expect.documents && page.waitForResponse(r => r.url().endsWith("/content") && r.ok());
     await page.goto(url);
+    if (expect.hosted) {
+      await button(`${expect.name} is here`).click();
+      await button(`Yes, I’m ${expect.name}`).click();
+    }
     if (accessCode) {
       const submit = async value => {
         await page.getByLabel("Access code", { exact: true }).fill(value);
@@ -35,10 +40,17 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
       await submit(accessCode);
     }
     await button("I agree").click();
+    if (expect.documents) {
+      await button("Continue").waitFor();
+      const docs = page.locator("h2 + ul > li");
+      if (await docs.count() !== 1) throw new Error("wrong document count");
+    }
     await button("Continue").click();
     const empty = page.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
     await empty.first().waitFor();
     const seen = {};
+    if (content) seen.documents = (await (await content).json()).documents.map(d => String(d.id));
+    if (expect.checked !== undefined) await page.getByRole("checkbox").setChecked(expect.checked);
     if (expect.salary) {
       // The examples call the field "Salary", and Java's "salary".
       const fields = await page.getByLabel(/^salary, /i).evaluateAll(found => found.map(f => f.value ?? f.textContent));
@@ -105,6 +117,7 @@ async function inspect({ files }) {
 // Neither browser diagnostics nor the input (links and codes) go to a log.
 const mail = "/data/mail";
 const actions = {
+  count: ({ since, to }) => mailCount(mail, since, to),
   snapshot: () => snapshot(mail),
   invitation: ({ since, to }) => waitForInvitation(mail, since, to),
   sign, inspect,
@@ -115,7 +128,7 @@ try {
   const request = JSON.parse(input);
   console.log(JSON.stringify(await actions[request.action](request)));
 } catch (error) {
-  const safe = ["two invitations for the signer", "no invitation for the signer", "salary not shown"];
+  const safe = ["two invitations for the signer", "no invitation for the signer", "salary not shown", "wrong document count"];
   console.log(JSON.stringify({ error: safe.includes(error.message) ? error.message : "signer operation failed" }));
   process.exitCode = 1;
 }

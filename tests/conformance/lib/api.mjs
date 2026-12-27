@@ -56,6 +56,8 @@ export async function connect(container, app, key) {
     });
   return {
     token,
+    observer: () => connect(container, { ...app, user: app.observer }, key),
+    put: (path, body) => call("PUT", path, body),
     file: (path) => call("GET", path, undefined, true),
     get: (path) => call("GET", path),
     post: (path, body) => call("POST", path, body),

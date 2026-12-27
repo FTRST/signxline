@@ -33,7 +33,44 @@ function argsOf({ token, basePath, account, envelopeId, signer, copy, returnUrl 
   };
 }
 
+function pair({ signer, second }) {
+  return {
+    signer1Name: signer.name, signer1Email: signer.email, signer2Name: second.name, signer2Email: second.email,
+    docFile: demo("Welcome.txt"), status: "sent",
+  };
+}
+
 const SCENARIOS = {
+  14: ({ session }, { signer, copy, second, copy2 }) =>
+    read(example('bulkSendEnvelope').bulkSendEnvelopes({
+      ...session, docFile: PDF, list1: { signer, cc: copy }, list2: { signer: second, cc: copy2 },
+    })),
+  15: ({ session }, input) => example('pauseSignatureWorkflow').pauseSignatureWorkflow({
+    ...session, envelopeArgs: pair(input),
+  }),
+  16: ({ session }) => example('unpauseSignatureWorkflow').unpauseSignatureWorkflow(session),
+  17: ({ session }, input) => example('useConditionalRecipients').useConditionalRecipients({
+    ...session, envelopeArgs: {
+      ...pair(input), signer2aEmail: input.second.email, signer2aName: input.second.name,
+      signer2bEmail: input.alternate.email, signer2bName: input.alternate.name,
+    },
+  }),
+  18: ({ session, signer }, { date }) => example('scheduledSending').scheduleEnvelope({
+    ...session, envelopeArgs: { ...signer, docPdf: PDF, resumeDate: date },
+  }),
+  19: ({ session }, input) => example('delayedRouting').SendEnvelopeWithDelayedRouting({
+    ...session, envelopeArgs: { ...pair(input), docPdf: PDF, delay: '12' },
+  }),
+  20: async ({ session, embedded, pingUrl }, { signer, host }) =>
+    made(await example('signingInPerson').sendEnvelopeForInPersonSigning({
+      ...session, envelopeArgs: {
+        ...embedded, dsPingUrl: pingUrl, docFile: PDF, signerName: signer.name,
+        hostEmail: host.email, hostName: host.name,
+      },
+    })),
+  21: ({ session, copy }, input) => example('setDocumentVisibility').sendEnvelope({
+    ...session, envelopeArgs: { ...pair(input), ...copy, doc2File: DOCX, doc3File: PDF },
+  }),
   1: async ({ session, signer, embedded, pingUrl }) =>
     made(await require('/source/embeddedSigning').sendEnvelopeForEmbeddedSigning({
       ...session, envelopeArgs: { ...signer, ...embedded, dsPingUrl: pingUrl, docFile: PDF },

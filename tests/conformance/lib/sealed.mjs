@@ -7,7 +7,7 @@ import { required, USES, validSeal } from "./results.mjs";
 export function orderOf(scenario, prod) {
   if (scenario) return [USES[scenario], Number(scenario)].filter(Boolean);
   const first = [1, 2, 3, 4, 5, 6, 7, 8];
-  return prod ? first : [...first, 10, 9, 11, 12, 13];
+  return prod ? first : [...first, 10, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
 }
 
 // Each server has its own envelopes. A dependent needs every part of its
@@ -31,7 +31,7 @@ export async function runParts(cells, level, perform, progress) {
       logs.push(done);
       cell.runs.push(done.entry);
       if (done.entry.result !== "pass") {
-        cell.result = "fail";
+        cell.result = done.entry.result === "faulty" ? "faulty" : "fail";
         cell.reason ||= done.reason;
       }
       progress(name + ": " + done.entry.result);

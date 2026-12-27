@@ -5,6 +5,8 @@ import { run } from "./command.mjs";
 import { answerOf, linksOf, PEOPLE, RETURN } from "./scenarios.mjs";
 import { keep, keepLink } from "./secrets.mjs";
 
+export const HOST = { name: "Conformance Sender", email: "sender@example.test" };
+
 // Gives the function that runs the driver of `container` for one scenario. `log`
 // omits downloads, and `writeLog` removes the secrets from it. Those that
 // only turn up here are kept for that.
@@ -12,6 +14,7 @@ export function driverOf(container, scenario, { account, token, log, returnUrl =
   return async (input) => {
     const page = { account, basePath: BASE_PATH, returnUrl };
     const all = { ...page, ...PEOPLE, ...input };
+    if (scenario === 20) all.host = HOST;
     log(`driver ${scenario}`);
     if (input.accessCode) {
       keep(input.accessCode);
@@ -35,6 +38,6 @@ export function driverOf(container, scenario, { account, token, log, returnUrl =
       throw error;
     }
     hear(ended);
-    return answerOf(ended.stdout.toString(), ended.status);
+    return answerOf(ended.stdout.toString(), ended.status, scenario);
   };
 }

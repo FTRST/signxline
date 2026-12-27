@@ -245,7 +245,7 @@ jobs:
         run: |
           mode=pinned
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then mode=weekly; fi
-          node tests/conformance/lib/ci.mjs "$mode"
+          node tests/conformance/lib/ci.mjs "$mode" "$TASK"
           # A name for each: a download of one artifact alone gets no folder.
           mv report.json "report-$TASK.json"
           if [[ "$mode" == weekly ]]; then mv cells.json "cells-$TASK.json"; fi

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { writeFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { folder } from "./fixture.mjs";
-import { snapshot, waitForInvitation } from "./mail.mjs";
+import { mailCount, snapshot, waitForInvitation } from "./mail.mjs";
 
 const to = "signer@example.test";
 const url = "https://sign.example.test/s/abcdefghijk";
@@ -27,5 +27,6 @@ test("only the finished new invitation for this address counts", async (t) => {
   assert.equal(result, url);
   assert.ok(waited);
   put("extra.eml", mail(url));
+  assert.equal(await mailCount(dir, since, to), 3);
   await assert.rejects(waitForInvitation(dir, since, to), /two invitations/);
 });
