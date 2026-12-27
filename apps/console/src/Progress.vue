@@ -68,7 +68,7 @@ let leaving = false;
 async function settled() {
   const dirty = () => !!draft.value && changed(draft.value);
   // The first click saves what is left. A second one, or a failure, asks.
-  if (dirty() && !leaving) {
+  if (detail.value && dirty() && !leaving) {
     leaving = true;
     try {
       await flush(props.id);
@@ -103,6 +103,7 @@ async function load(keep = false) {
       log.value = events;
       detail.value = data;
       track(data);
+      store();
       return;
     }
     retry.value = () => load(keep);
@@ -132,7 +133,6 @@ async function save(file: FileInfo) {
 onMounted(() => {
   heading.value?.focus();
   void load();
-  store();
 });
 onUnmounted(() => { active = false; });
 </script>
@@ -144,7 +144,7 @@ onUnmounted(() => { active = false; });
   <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
-  <Draft v-if="draft" :work="draft" @lost="emit('lost')" @discarded="load()" @resolved="heading?.focus()" />
+  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @resolved="heading?.focus()" />
   <template v-if="detail">
     <dl>
       <dt>{{ en.owner }}</dt><dd><bdi>{{ visible(detail.owner) }}</bdi></dd>

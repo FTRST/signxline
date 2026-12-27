@@ -6,7 +6,7 @@ import { changed, discard, enqueue, flush, keep, local, reapply, track, work } f
 
 const snap = (revision: string, subject = "", more: object = {}) => ({
   id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
-  rights: ["save"], locks: [], turns: [], files: [], completion: "none", ...more,
+  rights: ["save"], locks: [], turns: [], documents: [], files: [], completion: "none", ...more,
 }) as Snapshot;
 const saved = (revision: string, subject: string, message = "") => ({
   ref: { kind: "envelope", id: "a", revision }, snapshot: snap(revision, subject, { message }),
@@ -253,4 +253,127 @@ it("shows both versions and applies only what is chosen", async () => {
     app.unmount();
     root.remove();
   }
+});
+
+it("coalesces replacements within a batch in last edit order", () => {
+  enqueue("a", [{op:"setSubject",value:"A"},{op:"setMessage",value:"B"},{op:"setSubject",value:"C"}]);
+  expect(work("a")!.pending.map(e => e.value)).toEqual(["B","C"]);
+});
+
+it("only reloads after a confirmed receipt", async () => {
+  fetch.mockRejectedValueOnce(Error()).mockResolvedValueOnce(ok(saved("2","X").ref))
+    .mockResolvedValueOnce(no(404)).mockResolvedValueOnce(ok(snap("2","X")));
+  typed("X");
+  await flush("a");
+  expect(writes()).toHaveLength(1);
+  await flush("a");
+  expect(fetch.mock.calls[3][0]).toMatch(/envelopes\/a$/);
+  expect(work("a")!.state).toBe("saved");
+});
+
+it("checks retention after lookup", async () => {
+  fetch.mockRejectedValueOnce(Error()).mockImplementationOnce(async () => {
+    vi.setSystemTime(Date.now()+86400000);
+    return no(404);
+  }).mockResolvedValueOnce(ok(snap("2")));
+  typed("X");
+  await flush("a");
+  expect(writes()).toHaveLength(1);
+  expect(work("a")!.halted).toBe("expired");
+});
+
+it("withholds success with invalid queued work and allows conflict correction", async () => {
+  fetch.mockResolvedValueOnce(ok(saved("2","X")));
+  typed("X");
+  const result = flush("a");
+  enqueue("a", [{op:"setMessage",value:"x".repeat(10001)}]);
+  expect.soft(await result).toBeUndefined();
+  const item = work("a")!;
+  item.halted = "changed";
+  item.fresh = snap("3");
+  const app = createApp((await import("./Draft.vue")).default,{work:item});
+  const root = document.createElement("div");
+  app.mount(root);
+  try {
+    expect(root.textContent).toContain("10,000");
+    const field = root.querySelector("textarea")!;
+    field.value = "short";
+    field.dispatchEvent(new Event("input"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).not.toContain("10,000");
+  } finally { app.unmount(); }
+});
+
+it.each(["locked","gone","leave"])("rechecks a reopened draft before showing or saving it (%s)", async mode => {
+  track(snap("1","Private"));
+  enqueue("a", [{op:"setMessage",value:"Mine"}]);
+  fetch.mockRejectedValueOnce(Error()).mockResolvedValueOnce(ok({version:"2",events:[]}));
+  const root = document.createElement("div");
+  const app = createApp((await import("./Progress.vue")).default,{id:"a"});
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+  app.mount(root);
+  try {
+    await settle();
+    expect(root.querySelector("textarea")).toBeNull();
+    expect(writes()).toHaveLength(0);
+    let reply!: (v:unknown)=>void;
+    fetch.mockResolvedValueOnce(ok(snap("1","New",{version:"2",rights:mode==="locked"?[]:["save"]})))
+      .mockResolvedValueOnce(ok({version:"2",events:[]}))
+      .mockReturnValueOnce(new Promise(resolve=>{reply=resolve;}));
+    root.querySelector<HTMLButtonElement>("[role=alert] button")!.click();
+    await settle();
+    if (mode==="locked") {
+      expect(root.textContent).toContain("no longer be edited");
+      expect(writes()).toHaveLength(0);
+      return;
+    }
+    expect(writes()).toHaveLength(1);
+    if (mode==="leave") {
+      vi.stubGlobal("confirm",()=>true);
+      root.querySelector("button")!.click();
+      root.querySelector("button")!.click();
+      await settle();
+      expect(work("a")).toBeUndefined();
+      reply(ok(saved("3","Late")));
+    } else reply(no(404,"ENVELOPE_DOES_NOT_EXIST"));
+    await settle();
+    expect(root.textContent).not.toContain("Late");
+    expect(writes()).toHaveLength(1);
+    if(mode==="gone"){
+      expect(root.textContent).toContain("Mine");
+      expect(root.textContent).not.toMatch(/Private|New|History/);
+    }
+  } finally { app.unmount(); }
+});
+
+it.each([400, 412])("withholds the first success after a later %i", async status => {
+  fetch.mockResolvedValueOnce(ok(saved("2", "One")))
+    .mockResolvedValueOnce(no(status)).mockResolvedValueOnce(ok(snap("3", "Other")));
+  typed("One");
+  const result = flush("a");
+  typed("Two");
+  expect(await result).toBeUndefined();
+  expect(writes()).toHaveLength(2);
+  expect(work("a")!.state).toBe(status === 412 ? "conflict" : "failed");
+});
+
+it("clears the loaded history and server values on a denied save", async () => {
+  fetch.mockResolvedValueOnce(ok(snap("1", "Private", {message:"Secret"})))
+    .mockResolvedValueOnce(ok({version:"1", events:[{at:"2027-01-15T08:00:00Z",actor:"Pat",kind:"Opened"}]}))
+    .mockResolvedValueOnce(no(400, "ENVELOPE_DOES_NOT_EXIST"));
+  const root = document.createElement("div");
+  const app = createApp((await import("./Progress.vue")).default, {id:"a"});
+  app.mount(root);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("Opened");
+    typed("Mine");
+    await flush("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("Mine");
+    expect(root.textContent).not.toMatch(/Pat|Opened|Private|Secret/);
+    expect(work("a")!.base).toBeUndefined();
+    expect(work("a")!.fresh).toBeUndefined();
+    expect(writes()).toHaveLength(1);
+  } finally { app.unmount(); }
 });

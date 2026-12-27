@@ -18,7 +18,7 @@ use tower::ServiceExt;
 
 on_both_databases! {
     lost_save,
-    stage_once,
+    stage_once, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
     edit_counter, revoked_download, remaining_account, evidence, first_list,
@@ -1887,6 +1887,12 @@ async fn execute(e: &common::Env, sql: &'static str) {
 }
 
 async fn stage_once() {
+    staging(false).await;
+}
+async fn revoked_stage() {
+    staging(true).await;
+}
+async fn staging(revoke: bool) {
     let e = common::env_with(signxline_api::ApiConfig {
         document_max_bytes: 32,
         ..Default::default()
@@ -1922,6 +1928,19 @@ async fn stage_once() {
             .unwrap_or_default();
         post(key,"uploads","multipart/form-data; boundary=part",format!("{extra}--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"lease.pdf\"\r\n\r\n{data}\r\n--part--\r\n"),rev).await
     };
+    if revoke {
+        let store = e.store.clone();
+        let hash = random::hash(c.rsplit_once('=').unwrap().1);
+        e.api.blobs.before_next_put(async move {
+            let mut tx = store.begin().await.unwrap();
+            assert!(tx.delete_console_grant(hash).await.unwrap());
+            tx.commit().await.unwrap();
+        });
+        assert_eq!(stage("cancel", "%PDF-1.4", None, None).await.status(), 401);
+        assert_eq!(e.blob_count(), 0);
+        assert_eq!(query_counts(&e,"SELECT count(*),(SELECT count(*) FROM console_receipt),(SELECT count(*) FROM blob) FROM console_upload").await,(0,0,0));
+        return;
+    }
     let denied = Request::post("/console/api/uploads")
         .header("host", OAUTH_HOST)
         .header("cookie", &c)
@@ -2051,4 +2070,181 @@ async fn stage_once() {
         e.read_documents(id.unwrap().parse().unwrap()).await.len(),
         1
     );
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    e.api.blobs.before_next_put(async move {
+        entered.send(()).unwrap();
+        wait.await.unwrap();
+    });
+    let before = e.blob_count();
+    let (late, early) = tokio::join!(upload("race"), async {
+        started.await.unwrap();
+        let answer = upload("race").await;
+        resume.send(()).unwrap();
+        answer
+    });
+    assert_eq!(late, early);
+    assert_eq!(e.blob_count(), before + 1);
+}
+#[derive(Default)]
+struct Html {
+    conversions: std::sync::atomic::AtomicUsize,
+    version: std::sync::atomic::AtomicUsize,
+    pause: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    broken: bool,
+}
+#[async_trait::async_trait]
+impl signxline_convert::Converter for Html {
+    fn identity(&self) -> String {
+        self.version.load(Ordering::SeqCst).to_string()
+    }
+    fn accepts(&self, ext: &str) -> bool {
+        ext == "html"
+    }
+    async fn convert(
+        &self,
+        _: &signxline_convert::ConvertInput,
+        _: u64,
+    ) -> Result<axum::body::Bytes, signxline_convert::ConvertError> {
+        self.conversions.fetch_add(1, Ordering::SeqCst);
+        if self.broken {
+            return Err(signxline_convert::ConvertError::Status(400));
+        }
+        if self.pause.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(common::pdf::two_pages().into())
+    }
+}
+use std::sync::atomic::Ordering;
+async fn mixed_prepare() {
+    mixed(false, false).await;
+}
+async fn mixed_race() {
+    mixed(true, false).await;
+}
+async fn mixed_failure() {
+    mixed(false, true).await;
+}
+async fn mixed(race: bool, broken: bool) {
+    let converter = std::sync::Arc::new(Html {
+        broken,
+        ..Default::default()
+    });
+    let e = common::env_pdf_with(|state| state.converter = converter.clone()).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut html = common::inline_doc(2, b"<p>Hello</p>");
+    html["name"] = json!("lease.html");
+    let definition = json!({
+        "status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello()),html],
+        "recipients":{"signers":[common::person(1,1)]}
+    });
+    let id = e.create_envelope(&token, &definition).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let snapshot = async || {
+        serde_json::from_str::<Value>(
+            &body(
+                send(
+                    &app,
+                    &format!("/console/api/envelopes/{id}"),
+                    &c,
+                    None,
+                    Some(&s),
+                )
+                .await,
+            )
+            .await,
+        )
+        .unwrap()
+    };
+
+    let job = json!({"accountId":e.a.id,"senderUserId":e.sender_a.id,"envelopeId":id,"version":1});
+    let send_now = async || {
+        let (status, _, result) = e
+            .call(
+                "Envelopes_PutEnvelope",
+                axum::http::Method::PUT,
+                &common::account_path(e.a.id, &format!("/envelopes/{id}")),
+                Some(&token),
+                Some(&json!({"status":"sent"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{result}");
+    };
+    if race {
+        converter.pause.store(true, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(signxline_api::jobs::prepare_job(&e.api, &job), async {
+            converter.entered.notified().await;
+            send_now().await;
+            converter.resume.notify_one();
+        });
+        result.unwrap();
+        assert_eq!(query_counts(&e,"SELECT count(*),(SELECT count(*) FROM blob),(SELECT count(*) FROM document) FROM document_page").await,(3,5,2));
+        assert_eq!(e.blob_count(), 5);
+        return;
+    }
+    signxline_api::jobs::prepare_job(&e.api, &job)
+        .await
+        .unwrap();
+    assert_eq!(converter.conversions.load(Ordering::SeqCst), 1);
+    let snap = snapshot().await;
+    if broken {
+        let file = &snap["documents"][1];
+        assert_eq!(file["name"], "lease.html");
+        assert_eq!(file["state"], "failed", "{snap}");
+        assert!(file["remedy"].is_string());
+        assert_eq!(e.blob_count(), 2);
+        return;
+    }
+    for i in 0..2 {
+        assert_eq!(snap["documents"][i]["state"], "ready", "{snap}");
+    }
+    assert_eq!(e.blob_count(), 4);
+    let revision = snap["documents"][1]["revision"].clone();
+    execute(
+        &e,
+        "UPDATE document_page SET width=width+1 WHERE document_id=2 AND page=2",
+    )
+    .await;
+    assert_ne!(snapshot().await["documents"][1]["revision"], revision);
+    converter.version.store(1, Ordering::SeqCst);
+    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
+    converter.version.store(0, Ordering::SeqCst);
+    execute(
+        &e,
+        "UPDATE document SET transform_pdf_fields=TRUE WHERE document_id=2",
+    )
+    .await;
+    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
+    execute(
+        &e,
+        "UPDATE document SET transform_pdf_fields=FALSE WHERE document_id=2",
+    )
+    .await;
+    execute(&e,"UPDATE document SET sha256=(SELECT sha256 FROM document WHERE document_id=1) WHERE document_id=2").await;
+    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
+    execute(&e,"UPDATE document SET sha256=(SELECT sha256 FROM blob WHERE blob.id=document.blob_id) WHERE document_id=2").await;
+    assert_eq!(snapshot().await["documents"][1]["state"], "ready");
+    execute(
+        &e,
+        "DELETE FROM document_page WHERE document_id=2 AND page=2",
+    )
+    .await;
+    assert_eq!(snapshot().await["documents"][1]["state"], "waiting");
+    let mut again = job.clone();
+    again["version"] = json!(e.read_envelope(id).await.version);
+    signxline_api::jobs::prepare_job(&e.api, &again)
+        .await
+        .unwrap();
+    let fresh = snapshot().await;
+    assert_ne!(fresh["documents"][1]["revision"], revision);
+    assert_eq!(fresh["documents"][1]["pages"], 2);
+    assert_eq!(converter.conversions.load(Ordering::SeqCst), 2);
+    send_now().await;
+    assert_eq!(converter.conversions.load(Ordering::SeqCst), 2);
 }

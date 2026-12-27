@@ -54,6 +54,10 @@ impl Gotenberg {
 
 #[async_trait]
 impl Converter for Gotenberg {
+    fn identity(&self) -> String {
+        format!("gotenberg-v1:{}:{}", self.base_url, self.max_output_bytes)
+    }
+
     fn accepts(&self, file_extension: &str) -> bool {
         HTML.contains(&file_extension) || OFFICE.contains(&file_extension)
     }

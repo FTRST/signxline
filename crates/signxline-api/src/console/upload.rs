@@ -118,12 +118,17 @@ pub(super) async fn recover(
     ))
 }
 
+pub(super) enum Upload {
+    Store(signxline_store::Account),
+    Answer(Stage, bool),
+}
+
 pub(super) async fn stage(
     ctx: &mut Context<'_>,
     id: Option<EnvelopeId>,
     doc: &Received,
-    staged: &mut Option<signxline_store::BlobMeta>,
-) -> Result<(Stage, bool), ApiError> {
+    staged: Option<&signxline_store::BlobMeta>,
+) -> Result<Upload, ApiError> {
     let auth = policy::authorize_console(
         ctx,
         Resource {
@@ -147,7 +152,7 @@ pub(super) async fn stage(
         if bound != id {
             return Err(ApiError::ResourceNotFound);
         }
-        return Ok((result, true));
+        return Ok(Upload::Answer(result, true));
     }
     if let Some(id) = id {
         let snap = read::snapshot(ctx, read::Id { id }).await?;
@@ -161,11 +166,12 @@ pub(super) async fn stage(
         .expose()
         .to_owned();
     let expires = ctx.now + Duration::hours(1);
-    let meta = intake::put_all(&ctx.state.blobs, &account, std::slice::from_ref(doc))
-        .await?
-        .pop()
-        .ok_or(ApiError::Internal)?;
-    *staged = Some(meta.clone());
+    let Some(meta) = staged.cloned() else {
+        return Ok(Upload::Store(account));
+    };
+    if meta.account_id != account.id {
+        return Err(ApiError::UserLacksPermissions);
+    }
     let blob = meta.id;
     let file = ConsoleUpload {
         envelope: id,
@@ -199,7 +205,7 @@ pub(super) async fn stage(
         .await
         .map_err(store_error)?;
     ctx.access.affected_ids.push(blob.to_string());
-    Ok((
+    Ok(Upload::Answer(
         Stage {
             handle,
             name: file.name,

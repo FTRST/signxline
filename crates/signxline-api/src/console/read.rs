@@ -35,6 +35,7 @@ pub(super) struct Snapshot {
     turns: Vec<Turn>,
     completion: &'static str,
     files: Vec<FileInfo>,
+    documents: Vec<preparation::DocumentInfo>,
 }
 #[derive(Serialize)]
 struct Turn {
@@ -89,7 +90,11 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let id = input.id;
     let writer = open(ctx, Operation::Snapshot(input), id).await?;
     let target = Target::new(ctx.state, &writer, id, None);
-    let mut fresh = Fresh::read(ctx.tx, &target).await?;
+    let gathered = crate::envelopes::Gathered::read_in(ctx.tx, &target)
+        .await?
+        .ok_or(ApiError::Busy)?;
+    let documents = preparation::preparation(ctx.state, &gathered);
+    let mut fresh = gathered.fresh;
     let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
     let completion = crate::complete::progress(ctx.tx, &fresh).await?;
     if !signed {
@@ -195,6 +200,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         turns,
         completion,
         files,
+        documents,
     })
 }
 

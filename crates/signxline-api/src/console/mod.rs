@@ -2,6 +2,7 @@
 mod assets;
 mod edit;
 mod policy;
+mod preparation;
 mod read;
 mod receipt;
 mod revision;
@@ -150,12 +151,21 @@ async fn dispatch(
     let mut previous = None;
     let mut refreshed = false;
     let mut retry_list = op == Operation::List;
+    let mut staged = None;
     loop {
-        let mut staged = None;
+        let mut store_file = None;
         let mut record = op.records_success();
         let mut pending = None;
         let mut reserve = None;
-        let mut tx = state.store.begin().await.map_err(store_error)?;
+        let mut tx = match state.store.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                if let Some(meta) = staged {
+                    crate::intake::discard(&state.blobs, &[meta]).await;
+                }
+                return Err(store_error(error));
+            }
+        };
         if op == Operation::List {
             tx.consistent_list().await.map_err(store_error)?;
         }
@@ -205,15 +215,23 @@ async fn dispatch(
                     StatusCode::NO_CONTENT.into_response()
                 }
                 Operation::Upload(id) => {
-                    let (answer, replayed) = upload::stage(
+                    match upload::stage(
                         &mut ctx,
                         id,
                         file.as_ref().ok_or(ApiError::Internal)?,
-                        &mut staged,
+                        staged.as_ref(),
                     )
-                    .await?;
-                    record = !replayed;
-                    Json(answer).into_response()
+                    .await?
+                    {
+                        upload::Upload::Store(account) => {
+                            store_file = Some(account);
+                            return Ok(None);
+                        }
+                        upload::Upload::Answer(answer, replayed) => {
+                            record = !replayed;
+                            Json(answer).into_response()
+                        }
+                    }
                 }
                 Operation::Create => {
                     let answer = upload::create_draft(&mut ctx, &bytes).await?;
@@ -292,13 +310,19 @@ async fn dispatch(
             Ok(Some(response))
         }
         .await;
-        if result.is_err()
-            && let Some(meta) = staged.take()
-        {
-            crate::intake::discard(&state.blobs, &[meta]).await;
-        }
         let result = match result {
             Ok(None) => {
+                if let Some(account) = store_file {
+                    tx.rollback().await.map_err(store_error)?;
+                    let doc = file.as_ref().ok_or(ApiError::Internal)?;
+                    staged = Some(
+                        crate::intake::put_all(&state.blobs, &account, std::slice::from_ref(doc))
+                            .await?
+                            .pop()
+                            .ok_or(ApiError::Internal)?,
+                    );
+                    continue;
+                }
                 if let Some(account) = reserve {
                     tx.rollback().await.map_err(store_error)?;
                     slot = Some(crate::download::slot(account).await?);
@@ -342,21 +366,29 @@ async fn dispatch(
                     return Err(store_error(error));
                 }
             }
-            Err(
-                ApiError::EnvelopeDoesNotExist
-                | ApiError::UserAuthenticationFailed
-                | ApiError::UserLacksPermissions,
-            ) if event.actor.is_some() => {
-                tx.rollback().await.map_err(store_error)?;
-                event.at = state.oauth.clock.now();
-                event.outcome = "denied";
-                let mut log = state.store.begin().await.map_err(store_error)?;
-                log.append_console_access(&event)
-                    .await
-                    .map_err(store_error)?;
-                log.commit().await.map_err(store_error)?;
+            _ => {
+                let rollback = tx.rollback().await;
+                if let Some(meta) = staged {
+                    crate::intake::discard(&state.blobs, &[meta]).await;
+                }
+                rollback.map_err(store_error)?;
+                if event.actor.is_some()
+                    && matches!(
+                        result,
+                        Err(ApiError::EnvelopeDoesNotExist
+                            | ApiError::UserAuthenticationFailed
+                            | ApiError::UserLacksPermissions)
+                    )
+                {
+                    event.at = state.oauth.clock.now();
+                    event.outcome = "denied";
+                    let mut log = state.store.begin().await.map_err(store_error)?;
+                    log.append_console_access(&event)
+                        .await
+                        .map_err(store_error)?;
+                    log.commit().await.map_err(store_error)?;
+                }
             }
-            _ => tx.rollback().await.map_err(store_error)?,
         }
         return result;
     }

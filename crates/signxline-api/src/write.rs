@@ -3148,7 +3148,10 @@ pub(crate) async fn enqueue_if_unprepared(
     }
     let account = envelope.account_id;
     let envelope_id = envelope.id;
-    let build = state.build.as_str();
+    let documents = tx
+        .documents(account, &viewer, envelope_id)
+        .await
+        .map_err(store_error)?;
     let preps = tx
         .document_preps(account, &viewer, envelope_id)
         .await
@@ -3157,10 +3160,15 @@ pub(crate) async fn enqueue_if_unprepared(
         .anchor_sources(account, &viewer, envelope_id)
         .await
         .map_err(store_error)?;
-    let unprepared = preps
-        .iter()
-        .any(|p| p.prepared_build.as_deref() != Some(build))
-        || sources.iter().any(|s| s.state == SourceState::Pending);
+    let unprepared = preps.iter().any(|p| {
+        documents
+            .iter()
+            .find(|d| d.document_id == p.document_id)
+            .is_none_or(|d| {
+                p.prepared_build.as_deref()
+                    != Some(crate::envelopes::preparation_build(state, d, p).as_str())
+            })
+    }) || sources.iter().any(|s| s.state == SourceState::Pending);
     if !unprepared {
         return Ok(());
     }

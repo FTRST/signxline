@@ -36,8 +36,7 @@
 //! reading the envelope as its sender (a `Viewer` that is no admin): it
 //! ends at once, writing nothing, when the envelope is gone, no longer a
 //! draft, in the recycle bin, of another version than the payload's,
-//! blocked, holding a stored error, or holding a document that is not a
-//! PDF; otherwise it runs the preparer on the `Job` slot within
+//! blocked or holding a stored error. It converts inputs and prepares them within
 //! [`PREPARE_BUDGET`], and writes the result at the payload's
 //! version with a compare-and-set, audited as `Actor::System`. An error that
 //! is the document's is stored instead, by a write at that version with
@@ -271,15 +270,8 @@ pub async fn prepare_job_within(
     {
         return Ok(());
     }
-    // READING: a document that is not a PDF (Plan 1.7) is converted only
-    // by the send, which then prepares every document itself. The job never
-    // opens one with the worker, and stores no error and no block for it.
-    if fresh.documents.iter().any(|d| d.file_extension != PDF) {
-        return Ok(());
-    }
-
     let mut documents = Vec::with_capacity(fresh.documents.len());
-    for plan in gathered.documents(state.build.as_str()) {
+    for plan in gathered.documents(state) {
         let Some(source) = &plan.source else {
             return Err(prepare_retry(
                 envelope_id,
@@ -295,6 +287,31 @@ pub async fn prepare_job_within(
         };
         documents.push(plan.work(Bytes::from(bytes)));
     }
+    let start = Instant::now();
+    let deadline = start + budget;
+    let inputs = documents.iter_mut().map(|doc| &mut doc.input).collect();
+    let conversion = crate::envelopes::convert(state, inputs, start);
+    match tokio::time::timeout_at(deadline, conversion).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(failure)) if failure.temporary => {
+            return Err(prepare_retry(envelope_id, "could not reach the converter"));
+        }
+        Ok(Err(crate::envelopes::Unconverted { err, .. })) => {
+            let id = match &err {
+                ApiError::UnableToLoadDocument { document_id } => *document_id,
+                _ => fresh
+                    .documents
+                    .iter()
+                    .find(|d| {
+                        d.file_extension != PDF && !state.converter.accepts(&d.file_extension)
+                    })
+                    .map_or(0, |d| d.document_id),
+            };
+            target.stamp();
+            return store_failed(&target, version, &err, id).await;
+        }
+        Err(_) => return Err(prepare_retry(envelope_id, "conversion timed out")),
+    }
     let work = build_work(
         PrepareMode::Job,
         documents,
@@ -303,7 +320,6 @@ pub async fn prepare_job_within(
         gathered.recipients(),
         None,
     );
-    let deadline = Instant::now() + budget;
     let prepared = match run_until(deadline, state.preparer.prepare(&work)).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, document_id))) => {
@@ -332,7 +348,7 @@ pub async fn prepare_job_within(
         sources: &gathered.sources,
         working: &copies,
     };
-    let write = match plan_write(&input, &work, &prepared) {
+    let mut write = match plan_write(&input, &work, &prepared) {
         Ok(write) => write,
         Err((err, document_id)) => {
             discard_copies(state, &copies).await;
@@ -340,6 +356,20 @@ pub async fn prepare_job_within(
             return store_failed(&target, version, &err, document_id).await;
         }
     };
+    for change in &mut write.documents {
+        if change.pages.is_some()
+            && let Some(doc) = fresh
+                .documents
+                .iter()
+                .find(|d| d.document_id == change.prep.document_id)
+        {
+            change.prep.prepared_build = Some(crate::envelopes::preparation_build(
+                state,
+                doc,
+                &change.prep,
+            ));
+        }
+    }
     if write.is_empty() {
         discard_copies(state, &copies).await;
         return Ok(());

@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { LostSession, type Edit } from "./api";
-import { discard, reapply, stored, type Work } from "./queue";
+import { LostSession } from "./api";
+import { discard, key, valid, reapply, stored, type Work } from "./queue";
 import { labels } from "./strings";
 import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ lost: []; discarded: []; retry: [] }>();
 const words = {
+  long: "The message can have at most 10,000 characters.",
   title: "Your changes are not saved",
   changed: "This envelope was changed elsewhere since you opened it.",
   expired: "It is no longer possible to tell whether your last save arrived.",
@@ -19,14 +20,15 @@ const words = {
   apply: "Apply the selected changes", discard: "Discard my changes",
 };
 const heading = ref<HTMLElement>();
-const chosen = ref<Edit["op"][]>([]);
+const chosen = ref<string[]>([]);
+const selected = computed(() => props.work.pending.filter(e => chosen.value.includes(key(e))));
 const open = computed(() => props.work.halted !== "gone" && !!props.work.fresh?.rights.includes("save"));
 
 async function apply() {
   const fresh = props.work.fresh;
   if (!fresh) return;
   try {
-    await reapply(fresh, props.work.pending.filter(e => chosen.value.includes(e.op)));
+    await reapply(fresh, selected.value);
   } catch (error) {
     if (error instanceof LostSession) emit("lost");
   }
@@ -47,7 +49,7 @@ onMounted(() => heading.value?.focus());
       {{ words.unloaded }} <button type="button" @click="emit('retry')">{{ words.retry }}</button>
     </p>
     <form @submit.prevent="apply">
-      <section v-for="edit in work.pending" :key="edit.op">
+      <section v-for="edit in work.pending" :key="key(edit)">
         <h4>{{ labels[edit.op] }}</h4>
         <div class="versions">
           <div v-if="work.fresh"><strong>{{ words.current }}</strong>
@@ -55,9 +57,13 @@ onMounted(() => heading.value?.focus());
           <div><strong>{{ words.yours }}</strong>
             <p><bdi>{{ visible(edit.value) || words.empty }}</bdi></p></div>
         </div>
-        <label v-if="open"><input v-model="chosen" type="checkbox" :value="edit.op" /> {{ words.use(labels[edit.op]) }}</label>
+        <label v-if="open && edit.op === 'setMessage'">{{ labels.setMessage }}
+          <textarea v-model="edit.value" :aria-invalid="!valid(edit)" />
+          <span v-if="!valid(edit)" role="alert">{{ words.long }}</span>
+        </label>
+        <label v-if="open"><input v-model="chosen" type="checkbox" :value="key(edit)" /> {{ words.use(labels[edit.op]) }}</label>
       </section>
-      <button v-if="open" :disabled="!chosen.length">{{ words.apply }}</button>
+      <button v-if="open" :disabled="!selected.length || !selected.every(valid)">{{ words.apply }}</button>
       <button type="button" @click="drop">{{ words.discard }}</button>
     </form>
   </section>

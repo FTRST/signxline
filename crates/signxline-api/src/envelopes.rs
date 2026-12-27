@@ -829,13 +829,20 @@ fn is_pdf(doc: &PreparedInput) -> bool {
 /// converted ones included: a few bytes of HTML can make a PDF of many
 /// megabytes. The document that goes over fails like one that can't be
 /// converted.
-async fn convert(
+/// A send answers with `err` either way. A job tries a temporary one again
+/// and doesn't blame the document.
+pub(crate) async fn convert(
     state: &ApiState,
     mut inputs: Vec<&mut PreparedInput>,
     start: Instant,
-) -> Result<(Vec<Option<Bytes>>, Instant), ApiError> {
+) -> Result<(Vec<Option<Bytes>>, Instant), Unconverted> {
     for doc in &inputs {
-        intake::check_extension(&*state.converter, &doc.file_extension)?;
+        intake::check_extension(&*state.converter, &doc.file_extension).map_err(|err| {
+            Unconverted {
+                err,
+                temporary: false,
+            }
+        })?;
     }
     let to_convert = inputs.iter().filter(|doc| !is_pdf(doc)).count();
     let deadline = start + send_budget(&state.config, to_convert);
@@ -870,11 +877,25 @@ async fn convert(
             Err(e) => {
                 let file_extension = input.file_extension;
                 tracing::warn!(document_id, file_extension, error = %e, "a document was not converted");
-                return Err(ApiError::UnableToLoadDocument { document_id });
+                return Err(Unconverted {
+                    err: ApiError::UnableToLoadDocument { document_id },
+                    temporary: e.is_temporary(),
+                });
             }
         }
     }
     Ok((pdfs, deadline))
+}
+
+pub(crate) struct Unconverted {
+    pub(crate) err: ApiError,
+    pub(crate) temporary: bool,
+}
+
+impl From<Unconverted> for ApiError {
+    fn from(e: Unconverted) -> ApiError {
+        e.err
+    }
 }
 
 /// Runs the preparer on the work by `deadline`, the end of the send's
@@ -1762,7 +1783,7 @@ pub(crate) struct DocumentPlan {
     file_extension: String,
     transform: bool,
     assign_to: Option<u32>,
-    prepared: bool,
+    pub(crate) prepared: bool,
     pages: Option<Vec<PageBox>>,
     /// The blob the work reads: the working copy, else the original.
     /// `None` when its `blob` row is missing.
@@ -1784,6 +1805,37 @@ impl DocumentPlan {
             pages: self.pages,
         }
     }
+}
+
+/// A converted working copy depends on the original and conversion options.
+pub(crate) fn preparation_build(
+    state: &ApiState,
+    doc: &DocumentRow,
+    prep: &DocumentPrepRow,
+) -> String {
+    use sha2::{Digest, Sha256};
+    if doc.file_extension == PDF {
+        return state.build.as_str().to_owned();
+    }
+    let mut hash = Sha256::new();
+    hash.update(doc.sha256);
+    hash.update(doc.blob_id.to_string());
+    hash.update(format!(
+        "{:?}",
+        (
+            doc.file_extension.as_str(),
+            prep.transform_pdf_fields,
+            prep.assign_tabs_to_recipient_id,
+            state.converter.identity(),
+            state.config.envelope_max_bytes
+        )
+    ));
+    use base64::Engine;
+    format!(
+        "{}:{}",
+        state.build.as_str(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finalize())
+    )
 }
 
 impl Gathered {
@@ -1879,9 +1931,8 @@ impl Gathered {
         }))
     }
 
-    /// Each document, in order, as a preparation by the build `build`
-    /// takes it.
-    pub(crate) fn documents(&self, build: &str) -> Vec<DocumentPlan> {
+    /// Use the same working copies for display, preparation and send.
+    pub(crate) fn documents(&self, state: &ApiState) -> Vec<DocumentPlan> {
         let fresh = &self.fresh;
         let mut plans = Vec::with_capacity(fresh.documents.len());
         for (doc, meta) in fresh.documents.iter().zip(&self.metas) {
@@ -1899,17 +1950,18 @@ impl Gathered {
                 .map_or(&[][..], Vec::as_slice);
             // A document counts as prepared on a draft only by this build,
             // and only with its whole page list stored (fail closed).
-            // READING: a document that is not a PDF is converted by the
-            // send, so nothing stored of it counts (fail closed).
-            let pdf = doc.file_extension == PDF;
-            let prepared = pdf
-                && prep.is_some_and(|p| {
-                    p.prepared_build.as_deref() == Some(build)
-                        && p.omitted_files.is_some()
-                        && p.working_blob_id.is_some()
-                        && !stored.is_empty()
-                        && p.page_count == u32::try_from(stored.len()).ok()
-                });
+            let prepared = prep.is_some_and(|p| {
+                p.prepared_build.as_deref() == Some(preparation_build(state, doc, p).as_str())
+                    && self
+                        .working
+                        .get(&doc.document_id)
+                        .is_some_and(Option::is_some)
+                    && stored.iter().zip(1..).all(|(row, n)| row.page == n)
+                    && p.omitted_files.is_some()
+                    && p.working_blob_id.is_some()
+                    && !stored.is_empty()
+                    && p.page_count == u32::try_from(stored.len()).ok()
+            });
             let source = match self.working.get(&doc.document_id) {
                 None => meta.clone(),
                 Some(_) if !prepared => meta.clone(),
@@ -1918,7 +1970,11 @@ impl Gathered {
             };
             plans.push(DocumentPlan {
                 document_id: doc.document_id,
-                file_extension: doc.file_extension.clone(),
+                file_extension: if prepared {
+                    PDF.to_owned()
+                } else {
+                    doc.file_extension.clone()
+                },
                 transform,
                 assign_to: prep.and_then(|p| p.assign_tabs_to_recipient_id),
                 prepared,
@@ -1992,7 +2048,7 @@ async fn prepare_send(
     let account = target.account();
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
-    let plans = gathered.documents(state.build.as_str());
+    let plans = gathered.documents(state);
     let mut documents = Vec::with_capacity(plans.len());
     for plan in plans {
         let Some(source) = &plan.source else {
@@ -2017,7 +2073,15 @@ async fn prepare_send(
         return Err(err.clone().into());
     }
     let inputs = documents.iter_mut().map(|doc| &mut doc.input).collect();
-    let (pdfs, deadline) = convert(state, inputs, start).await?;
+    let (mut pdfs, deadline) = convert(state, inputs, start)
+        .await
+        .map_err(ApiError::from)?;
+    // A sent document keeps its original beside the PDF even on a cache hit.
+    for ((pdf, doc), row) in pdfs.iter_mut().zip(&documents).zip(&fresh.documents) {
+        if doc.prepared && row.file_extension != PDF {
+            *pdf = Some(doc.input.bytes.clone());
+        }
+    }
     let work = build_work(
         PrepareMode::Send,
         documents,

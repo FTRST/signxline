@@ -4,10 +4,12 @@ import { LostSession, type Edit } from "./api";
 import Conflict from "./Conflict.vue";
 import { enqueue, flush, local, valid, type Work } from "./queue";
 import { labels } from "./strings";
+import { visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ lost: []; discarded: []; resolved: [] }>();
 const words = {
+  preparation: { waiting: "Waiting", ready: "Ready", failed: "Failed" },
   title: "Email", save: "Save", retry: "Try again",
   long: "The message can have at most 10,000 characters.",
   failure: "Your changes are not saved. They are kept on this page only.",
@@ -29,6 +31,10 @@ function store() {
 <template>
   <Conflict v-if="work.halted" :work="work" @lost="emit('lost')" @discarded="emit('discarded')" @retry="store" />
   <form v-else @submit.prevent="store">
+    <p v-for="file in work.base?.documents" :key="file.id">
+      <bdi>{{ visible(file.name) }}</bdi> · {{ words.preparation[file.state] }}
+      <span v-if="file.error">{{ visible(file.error) }} {{ visible(file.remedy ?? "") }}</span>
+    </p>
     <h3>{{ words.title }}</h3>
     <label>{{ labels.setSubject }}
       <input name="subject" autocomplete="off" :value="local(work, 'setSubject')"

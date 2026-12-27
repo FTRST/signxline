@@ -59,10 +59,15 @@ impl From<object_store::Error> for BlobError {
     }
 }
 
+#[cfg(feature = "storetest")]
+type PutHook = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
 #[derive(Clone)]
 pub struct Blobs {
     store: Arc<dyn ObjectStore>,
     keys: KeyRing,
+    #[cfg(feature = "storetest")]
+    before_put: Arc<std::sync::Mutex<Option<PutHook>>>,
 }
 
 impl std::fmt::Debug for Blobs {
@@ -163,7 +168,17 @@ impl Blobs {
                 Arc::new(b.build()?)
             }
         };
-        Ok(Blobs { store, keys })
+        Ok(Blobs {
+            store,
+            keys,
+            #[cfg(feature = "storetest")]
+            before_put: Default::default(),
+        })
+    }
+
+    #[cfg(feature = "storetest")]
+    pub fn before_next_put(&self, work: impl Future<Output = ()> + Send + 'static) {
+        *self.before_put.lock().unwrap() = Some(Box::pin(work));
     }
 
     /// Encrypts and stores `bytes`. The caller records the returned meta in
@@ -180,6 +195,13 @@ impl Blobs {
         let sealed = crypto::seal(&data_key, aad(account.id, id).as_bytes(), bytes);
         let wrapped_dek = crypto::wrap_key(&account_key, &kek_id(account.id), &data_key);
         let storage_key = format!("{}/{}", account.id, id);
+        #[cfg(feature = "storetest")]
+        {
+            let hook = self.before_put.lock().unwrap().take();
+            if let Some(work) = hook {
+                work.await;
+            }
+        }
         self.store
             .put(&Path::from(storage_key.as_str()), PutPayload::from(sealed))
             .await?;

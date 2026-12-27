@@ -144,6 +144,7 @@ export interface FileInfo extends Id { name: string; kind: string; signed: boole
 export interface Turn { order: number; name: string; state: string }
 export interface Lock { kind: string; id: string; reason: string }
 export interface Snapshot extends Id {
+  documents: DocumentInfo[];
   version: string; revision: string; locks: Lock[];
   owner: string; status: string; subject: string; message: string;
   rights: string[]; turns: Turn[]; completion: string; files: FileInfo[];
@@ -231,4 +232,18 @@ export function upload({ file, envelopeId, revision, requestId }: UploadRequest)
 
 export function createDraft({ handle, requestId }: CreateRequest): Promise<Saved> {
   return postDraft("envelopes", requestId, JSON.stringify({ handle }));
+}
+
+export interface DocumentInfo {
+  id: string;
+  name: string;
+  revision: string;
+  state: "waiting" | "ready" | "failed";
+  pages: number;
+  error?: string;
+  remedy?: string;
+}
+
+export function canReview(documents: DocumentInfo[]): boolean {
+  return documents.length > 0 && documents.every(d => d.state === "ready" && d.pages > 0);
 }
