@@ -3550,13 +3550,17 @@ impl Put<'_> {
             shown.value.to_owned()
         };
         // READING: a value sent as it is stored changes nothing (an echo of
-        // a read), so one that a form field gave stays the field's. Two
-        // items of a list may share a value: the same one must be selected.
-        let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
+        // a read), so one that a form field gave stays the field's. For a
+        // list the whole list of items (text, value and selection of each,
+        // in order) must be unchanged too: items may share a value, so a
+        // swap of two of them, or an earlier item given the selected value,
+        // is a sender's choice that a later replacement of the PDF must not
+        // undo. A `PUT` without `listItems` keeps the stored list
+        // (`overlay`), so it compares equal.
         let props = TabProps {
             from_field: shown.props.from_field
                 && value == shown.value
-                && item(&tab.props) == item(shown.props),
+                && tab.props.list_items == shown.props.list_items,
             ..tab.props
         };
         let mut staged = Staged::default();

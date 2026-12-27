@@ -15,8 +15,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode};
 use common::pdf::{
-    Doc, Page, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group, signed_form,
-    text_field, two_pages,
+    Doc, Page, choice_field, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group,
+    signed_form, text_field, two_pages,
 };
 use common::renderer::{ScriptedRenderer, empty_output};
 use common::{
@@ -1506,6 +1506,209 @@ async fn put_documents_replace_takes_its_flag() {
     );
     assert!(!made.is_empty());
     assert!(prep_of(&e, id, 1).await.working_blob_id.is_some());
+}
+
+// ------------------------------------------ a list given a field's value
+
+/// Every job of the run succeeded.
+fn all_ok(results: &[Result<(), signxline_api::jobs::JobFailure>]) {
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+/// Document 1 with `transformPdfFields`: one page with the list box
+/// `colour`, whose options `First` and `Second` share the export value `A`
+/// beside `Third` (`B`), and `value` chosen.
+fn colour_form(value: &str) -> Value {
+    let options = [("A", "First"), ("A", "Second"), ("B", "Third")];
+    let rect = [72.0, 600.0, 272.0, 620.0];
+    let field = choice_field("colour", 1, rect, &options, Some(value), false);
+    transformed(1, &Doc::new(vec![Page::default()]).field(field).build())
+}
+
+/// The one `list` tab of the envelope, as stored.
+async fn list_row(e: &Env, id: EnvelopeId) -> TabRow {
+    let mut lists: Vec<TabRow> = tabs_of(e, id)
+        .await
+        .into_iter()
+        .filter(|t| t.tab_type == TabKind::Tab(TabType::List))
+        .collect();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    lists.remove(0)
+}
+
+/// Text and selection of each stored item, in order.
+fn items_of(row: &TabRow) -> Vec<(String, bool)> {
+    row.props
+        .list_items
+        .iter()
+        .map(|i| (i.text.clone(), i.selected))
+        .collect()
+}
+
+/// A draft whose signer 1 holds a fixed `list` tab labelled `colour` with
+/// `items`, none selected, on [`colour_form`] with `A` chosen: once
+/// prepared, the field's value is in the tab (`from_field`).
+async fn list_from_field(e: &Env, token: &str, items: Value) -> (EnvelopeId, TabRow) {
+    let mut list = fixed("10", "20");
+    list["tabLabel"] = json!("colour");
+    list["listItems"] = items;
+    let tabs = json!({"listTabs": [list]});
+    let got = create(
+        e,
+        token,
+        &definition("created", vec![colour_form("A")], tabs),
+    )
+    .await;
+    let id = created_id(&got);
+    all_ok(&e.run_jobs().await);
+    let row = list_row(e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "A");
+    (id, row)
+}
+
+/// `…/recipients/1/tabs` with `method`, which must answer `200`.
+async fn signer_tabs(
+    e: &Env,
+    token: &str,
+    id: EnvelopeId,
+    method: Method,
+    body: Option<&Value>,
+) -> Value {
+    let op = if method == Method::GET {
+        "Recipients_GetRecipientTabs"
+    } else {
+        "Recipients_PutRecipientTabs"
+    };
+    let (status, got) = e
+        .on_envelope((op, method), id, "/recipients/1/tabs", token, body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    got
+}
+
+/// `PUT …/recipients/1/tabs` of `body`, whose one list item must succeed.
+async fn put_list(e: &Env, token: &str, id: EnvelopeId, body: &Value) {
+    let got = signer_tabs(e, token, id, Method::PUT, Some(body)).await;
+    assert_eq!(item_code(&got["listTabs"][0]), "", "{got}");
+}
+
+/// `PUT …/documents` replacing document 1 with [`colour_form`] of `value`,
+/// and the preparation it enqueues.
+async fn replace_form(e: &Env, token: &str, id: EnvelopeId, value: &str) {
+    let body = json!({"documents": [colour_form(value)]});
+    let (status, got) = e
+        .on_envelope(
+            ("Documents_PutDocuments", Method::PUT),
+            id,
+            "/documents",
+            token,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    all_ok(&e.run_jobs().await);
+}
+
+/// #73, spec §3: two items of the field's value swapped, so that the other
+/// one is selected at the same position, is the sender's choice: the tab
+/// no longer holds the field's value, and a replaced PDF leaves the
+/// sender's item selected.
+#[tokio::test]
+async fn list_swap_of_equal_values_clears_from_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = json!([
+        {"text": "First", "value": "A"},
+        {"text": "Second", "value": "A"},
+    ]);
+    let (id, row) = list_from_field(&e, &token, items).await;
+    let sent = |s: &str| (s.to_owned(), true);
+    let not = |s: &str| (s.to_owned(), false);
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    let swapped = json!({"tabId": row.tab_id.to_string(), "listItems": [
+        {"text": "Second", "value": "A", "selected": "true"},
+        {"text": "First", "value": "A", "selected": "false"},
+    ]});
+    put_list(&e, &token, id, &json!({"listTabs": [swapped]})).await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [sent("Second"), not("First")]);
+
+    replace_form(&e, &token, id, "A").await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "A");
+    assert_eq!(items_of(&row), [sent("Second"), not("First")]);
+}
+
+/// #73, spec §3: an earlier, unselected item given the selected value, the
+/// selection's position and text unchanged, is the sender's choice: the
+/// tab no longer holds the field's value, and a replaced PDF does not move
+/// the selection to that earlier item.
+#[tokio::test]
+async fn list_earlier_item_given_selected_value_clears_from_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = json!([
+        {"text": "First", "value": "B"},
+        {"text": "Second", "value": "A"},
+    ]);
+    let (id, row) = list_from_field(&e, &token, items).await;
+    let sent = |s: &str| (s.to_owned(), true);
+    let not = |s: &str| (s.to_owned(), false);
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+
+    let changed = json!({"tabId": row.tab_id.to_string(), "listItems": [
+        {"text": "First", "value": "A", "selected": "false"},
+        {"text": "Second", "value": "A", "selected": "true"},
+    ]});
+    put_list(&e, &token, id, &json!({"listTabs": [changed]})).await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+
+    replace_form(&e, &token, id, "A").await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "A");
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+}
+
+/// #73, spec §3: the echo of a read, and a `PUT` without `listItems`, keep
+/// the field's value in the tab, so a replaced PDF fills the list again
+/// from the field.
+#[tokio::test]
+async fn list_echo_keeps_from_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = json!([
+        {"text": "First", "value": "A"},
+        {"text": "Second", "value": "B"},
+    ]);
+    let (id, row) = list_from_field(&e, &token, items).await;
+    let sent = |s: &str| (s.to_owned(), true);
+    let not = |s: &str| (s.to_owned(), false);
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    let read = signer_tabs(&e, &token, id, Method::GET, None).await;
+    put_list(&e, &token, id, &read).await;
+    let row = list_row(&e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    let without = json!({"tabId": row.tab_id.to_string()});
+    put_list(&e, &token, id, &json!({"listTabs": [without]})).await;
+    let row = list_row(&e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    replace_form(&e, &token, id, "B").await;
+    let row = list_row(&e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "B");
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
 }
 
 /// Spec §7.1: a create transforms only the documents that ask.
