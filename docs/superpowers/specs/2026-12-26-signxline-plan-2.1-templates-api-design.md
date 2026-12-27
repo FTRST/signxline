@@ -1,18 +1,18 @@
 # signxline — Plan 2.1 Design: Templates API
 
-- **Status:** Draft of 2026-12-26. The decisions in §9 are the builder's. The
-  maintainer hasn't seen them, and the claim on #11 isn't confirmed yet. §10
-  lists what the maintainer should look at first. §4 to §7 give the rules; the
-  tables, the SQL and each operation's errors are written down in the next pass,
-  once D-0210 is agreed.
+- **Status:** Agreed. The maintainer answered §10 on #11 on 2026-12-27: D-0210
+  to D-0219 stand, with the conditions recorded in §2.1, §4, §5 and §7. §4 to
+  §7 give the rules; §11 is the next pass: the migration, every query that
+  reads `envelope`, each operation's fields and errors, the order of work and
+  the tests.
 - **Item:** [Plan 2.1](../../paths/plan-2.1-templates-api.md), issue
   [#11](https://github.com/occupysaas/signxline/issues/11)
 - **Parent:** [roadmap](2026-11-06-signxline-roadmap-design.md) §3.6 and §7.2;
   [breakdown](2026-11-06-signxline-breakdown-estimates.md) §3
 - **Beside it:** [Plan 2.2](2026-12-26-signxline-plan-2.2-template-format-design.md)
   (merged) and [Plan 2.5](2026-12-26-signxline-plan-2.5-workflow-features-design.md)
-  (design merged; its branch `plan-2.5-workflow-features` exists)
-- **Sources:** the code of `main` at `6ff8eed`; DocuSign's MIT-licensed
+  (merged, #101)
+- **Sources:** the code of `main` at `db89909`; DocuSign's MIT-licensed
   `esignature.rest.swagger-v2.1.json` at commit
   `858a3ae59b0edbc8beea4fa3a6d7fe803833dd68` (the file of `api/README.md`); the
   public pages below, read 2026-12-26; the MIT-licensed example programs at
@@ -94,6 +94,17 @@ takes the kind in the same statement as the account and the viewer: an
 envelope operation given a template's ID finds nothing
 (`ENVELOPE_DOES_NOT_EXIST`), and the reverse (`TEMPLATE_DOES_NOT_EXIST`,
 D-0217).
+
+Agreed with three conditions:
+
+- The kind is a required argument of the store's checks, without a default, so
+  that a check that forgets it doesn't compile.
+- §11 lists every query that reads `envelope` without `VISIBLE` (signing,
+  completion, Connect, the workflow and notice jobs, bulk send, lists and
+  purging), and a test shows that each leaves a template alone.
+- The core refuses to send a template, and a `CHECK` that works on both
+  databases keeps a template from ever having a sent status if one can be
+  written.
 
 ### 2.2 How an envelope is made from templates
 
@@ -189,16 +200,19 @@ template, as the sender and the admins do with an envelope (D-0130). `shared`
 is `false`; `true` is refused until Plan 3.2 (D-0216).
 
 **Deleting (D-0212).** The reference speaks of deleted templates and of a bin
-they stay in, but names no operation that deletes one. `PUT
+they stay in, and says that a saved template can be purged with the update
+method, without explaining how. No operation deletes one. `PUT
 /folders/recyclebin` with the template's ID in `envelopeIds` deletes it, and a
 move out of the bin brings it back. In the bin a template follows the rules of
 a draft (D-0004): it can't be changed or used, lists leave it out, and it is
-purged after `api.draft_retention_days`.
+purged after `api.draft_retention_days`. `purgeState` on `Templates_PutTemplate`
+is refused by name, so that nobody believes a template was purged.
 
 **Changing.** `Templates_PutTemplate` changes `name`, `description`,
-`emailSubject`, `emailBlurb` and `envelopeIdStamping`. Documents, recipients,
-tabs and custom fields change through their own operations. A change of a
-template never changes an envelope that was made from it.
+`emailSubject`, `emailBlurb` and `envelopeIdStamping`; `purgeState` is refused
+by name (D-0212). Documents, recipients, tabs and custom fields change through
+their own operations. A change of a template never changes an envelope that was
+made from it.
 
 ## 5. An envelope from one template
 
@@ -233,7 +247,9 @@ that. `templateRoles` without `templateId` is refused the same way.
 
   The second row is what the troubleshooting page says: a role without a name
   and an address "will be dropped if it is not set as required". The audit
-  event of the create names the roles left out.
+  event of the create names the roles left out, the role that is required
+  answers `INVALID_USERNAME_FOR_RECIPIENT`, and what remains still passes the
+  ordinary checks for sending.
 - The same holds for a draft. The query parameter `merge_roles_on_draft` is
   ignored: recipients without a name are never kept.
 
@@ -326,11 +342,12 @@ One migration:
   changed it last and when, and when it was last used. Using a template
   writes only `last_used_at` there, so two creates at once don't collide.
 
-Its first line is `-- oldest-server: this`. A server without this plan reads
-no kind: it would list a template as a draft and could send it. CONTRIBUTING
-allows `this` before 1.0, and the changelog must then say that all servers stop
-for the upgrade. The other way takes two releases: the first adds the column
-and reads it, the second adds templates. §10 asks which one.
+Its first line is `-- oldest-server: this`, as agreed. Migrations 0011 to 0018
+on main already say `this` and came after v0.1.0-rc.2, so that upgrade stops all
+servers anyway; templates in the same release cost no extra stop. A server
+without this plan reads no kind: it would list a template as a draft and could
+send it. The changelog's "Upgrade" section says that all servers stop for the
+upgrade.
 
 Limits of our own (D-0218): a request may name 1000 composite templates and
 100 different stored templates. The envelope that comes out has the limits of
@@ -350,36 +367,55 @@ template is filled and rendered before it is uploaded, as
 
 | | Decision | Basis |
 |---|---|---|
-| D-0210 | A template is an envelope of another kind that can't be sent. Its parts are rows of the same tables, written through `write.rs`. | Ours (§2.1) |
+| D-0210 | A template is an envelope of another kind that can't be sent. Its parts are rows of the same tables, written through `write.rs`. | Ours (§2.1); agreed: the kind is a required argument of the store's checks, §11 lists every query without `VISIBLE`, a `CHECK` keeps a template from a sent status |
 | D-0211 | 25 template operations (§3.1). Each behaves as its twin does on a draft. The list ignores filters it doesn't read. | The contract; the rule is ours |
-| D-0212 | A template is deleted and restored through `PUT /folders/{folderId}`, and follows a draft's rules in the bin. | Ours: the reference names deleted templates and no operation |
-| D-0213 | Roles: matched by `roleName` with its case; a role without name and address is left out unless required; a mismatch is `INVALID_USERNAME_FOR_RECIPIENT`. | Documented (troubleshooting page). Ours: unknown and repeated roles are refused; one `roleName` once per template |
-| D-0214 | Tabs of a role: matched by list, label and document, five types by place; unmatched ones with a place are added. | Documented (composite page, how-to). Ours: a label without a match and without a place is an error; no label and no place is ignored |
+| D-0212 | A template is deleted and restored through `PUT /folders/{folderId}`, and follows a draft's rules in the bin; `purgeState` on `Templates_PutTemplate` is refused by name. | Ours: the reference says a saved template can be purged with the update method and names no operation |
+| D-0213 | Roles: matched by `roleName` with its case; a role without name and address is left out unless required; a mismatch is `INVALID_USERNAME_FOR_RECIPIENT`. | Documented (troubleshooting page); agreed as documented. Ours: unknown and repeated roles are refused; one `roleName` once per template |
+| D-0214 | Tabs of a role: matched by list, label and document, five types by place; unmatched ones with a place are added. | Documented (composite page, how-to); agreed. Ours: a label without a match and without a place is an error; no label and no place is ignored and logged |
 | D-0215 | Composite templates: sequence, one `document` per item, new IDs, equal recipients become one. | Documented (composite page). Ours: the order of equal sequences, one document per server template under `document`, conflicts when recipients are joined, which subject wins |
 | D-0216 | Refused by name: `shared` true, `templateLocked` true on a recipient, `defaultRecipient` true, `pdfMetaDataTemplateSequence`, `allowRecipientRecursion` true. Ignored: `merge_roles_on_draft`, and `templateLocked` and `templateRequired` on tabs, as today. Labels with `*` aren't patterns. A zip of several templates isn't taken: a create reads JSON or multipart only. | Ours (D-0005) |
 | D-0217 | `TEMPLATE_DOES_NOT_EXIST`, `404`, for a template that doesn't exist or that the caller may not see. In a create it names `templateId`. | Ours: the public pages list no code. Our own codes: D-0006 |
 | D-0218 | A template isn't prepared. An envelope gets copies of its documents. Limits of §7. | Ours |
 | D-0219 | No native templates in this plan. | Ours (§8) |
 
-## 10. For the maintainer first
+## 10. Answers from the maintainer (2026-12-27, #11)
 
-1. **D-0210.** Templates as rows of `envelope`. It changes the visibility
-   check of both store drivers and gives `write.rs` a kind, in files that Plan
-   2.5 is changing now. Is that wanted, or tables of their own (approach A)?
-2. **The upgrade.** `-- oldest-server: this` once, or two releases?
-3. **D-0212.** Deleting through the folders operation is our reading of pages
-   that name no operation.
-4. **D-0213.** A role nobody filled is left out, as documented. That drops a
-   signer without an error. Should signxline refuse instead and differ?
-5. **D-0214.** The item without label and place is ignored for the Node
-   example's sake.
+1. **D-0210:** approach B as written, with three conditions: the kind is a
+   required argument of the store's checks, without a default; §11 covers the
+   queries that don't go through `VISIBLE` and a test shows each leaves a
+   template alone; the core refuses to send a template, and a `CHECK` that
+   works on both databases keeps a template from a sent status if one can be
+   written.
+2. **The upgrade:** `-- oldest-server: this` in one release, with a note in the
+   changelog's "Upgrade" section.
+3. **D-0212:** yes, with a correction: the Templates reference says a saved
+   template can be purged with the update method (without explaining how), so
+   cite that sentence in the decision and refuse `purgeState` on
+   `Templates_PutTemplate` by name.
+4. **D-0213:** leave the unfilled role out, as documented; keep the audit event
+   naming the roles left out and the error when the role is required; what
+   remains passes the ordinary checks for sending.
+5. **D-0214:** ignore and log the item without label and place; the published
+   Node example has to work; a label that matches nothing and has no place
+   stays an error.
+
+Two notes with the answers: Plan 2.5 has merged (#101), so `write.rs` and the
+store have settled there, and the branch was rebased onto `main` at `db89909`;
+Plan 2.3 (the console) is being built and adds an edit revision to `envelope`,
+counted in the same update path, so expect a small conflict there and take the
+migration number at merge time.
 
 ## 11. Next pass
 
-- The migration in both drivers, and each store query that reads `envelope`
-  without the visibility check, with the kind it means
+- The migration in both drivers: `envelope.kind` with a `CHECK` on the status
+  of a template (§2.1), `recipient.role_name` and `recipient.template_required`,
+  the `template` table; `-- oldest-server: this`; the changelog "Upgrade" note.
+- Every query that reads `envelope` without `VISIBLE`, with the kind it means:
+  signing, completion, Connect, the workflow and notice jobs, bulk send, lists
+  and purging. Each store method takes the kind as a required argument, and a
+  test shows that each query leaves a template alone.
 - Each operation: fields read, refused and ignored, compared with the
-  definitions of `api/esignature.yaml`; its errors
-- The order of work, and the tests: every store method with the wrong kind,
-  the four examples' requests, each row of §5.1 and each rule of §5.2 and §6
-- `docs/compat/decisions.md` entries with their sources, and the matrix
+  definitions of `api/esignature.yaml`; its errors.
+- The order of work, and the tests: every store method with the wrong kind, the
+  four examples' requests, each row of §5.1 and each rule of §5.2 and §6.
+- `docs/compat/decisions.md` entries with their sources, and the matrix.
