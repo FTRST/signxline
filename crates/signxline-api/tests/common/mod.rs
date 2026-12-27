@@ -963,7 +963,7 @@ impl Env {
     /// each job's result, in that order.
     pub async fn run_jobs(&self) -> Vec<Result<(), signxline_api::jobs::JobFailure>> {
         use signxline_api::jobs::{JobFailure, PREPARE_KIND, prepare_job};
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let mut jobs = self
             .store
             .claim_jobs("test-worker", &[PREPARE_KIND], 1000, lease)
@@ -1003,7 +1003,7 @@ impl Env {
     /// none, or last.
     pub async fn due_prepare_jobs(&self) -> usize {
         use signxline_api::jobs::PREPARE_KIND;
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         self.store
             .claim_jobs("test-count", &[PREPARE_KIND], 1000, lease)
             .await
