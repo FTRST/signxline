@@ -103,7 +103,7 @@ below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:a173e73b56307602257f38753abc707985864092878d432e5300374b0361049c`, in dev mode.
+From a full run of the image `sha256:a904e71513a4977200db6fdd388fffb24ac343c41016605d92aed3086be051a5`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
@@ -121,16 +121,16 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 11 | Access code | pass | pass | pass | pass |
 | 12 | Custom field data | pass | pass | pass | pass |
 | 13 | Delete and restore | pass | pass | pass | pass |
-| 14 | Bulk send | not run | not run | not run | not run |
-| 15 | Pause signature workflow | not run | not run | not run | not run |
-| 16 | Unpause signature workflow | not run | not run | not run | not run |
-| 17 | Conditional recipients | not run | not run | not run | not run |
-| 18 | Scheduled sending | not run | not run | not run | not run |
-| 19 | Delayed routing | not run | not run | not run | not run |
-| 20 | Signing in person | not run | not run | not run | not run |
-| 21 | Document visibility | not run | not run | not run | not run |
+| 14 | Bulk send | pass | pass | pass | pass |
+| 15 | Pause signature workflow | pass | pass | pass | pass |
+| 16 | Unpause signature workflow | faulty example | pass | pass | pass |
+| 17 | Conditional recipients | pass | pass | pass | pass |
+| 18 | Scheduled sending | pass | pass | pass | pass |
+| 19 | Delayed routing | pass | pass | pass | pass |
+| 20 | Signing in person | pass | pass | pass | pass |
+| 21 | Document visibility | pass | pass | pass | pass |
 
-Scenarios 14–21 were added after the recorded run.
+- 16, Node: faulty example: the example gives the workflow under a name that its SDK ignores, so the request has no body
 <!-- conformance:end -->
 
 ## Workflow inputs and client evidence
