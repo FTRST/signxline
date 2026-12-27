@@ -364,9 +364,9 @@ async function workflow(number, call, api, made, browser, returnUrl, language) {
   const quiet = async who => same("unexpected mail for " + who.name, await browser("count", { since, to: who.email }), 0);
   const date = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
   const prior = number === 20 && language === "csharp" ? ids((await api.get(lastDay())).envelopes) : [];
-  const sign = async (who, options = {}) => {
-    const url = options.url ?? await invitation(who);
-    if (options.url) checkLink(url, true);
+  const sign = async (who, { url: view, ...options } = {}) => {
+    const url = view ?? await invitation(who);
+    if (view) checkLink(url, true);
     const { finished, seen } = await browser("sign", { url, expect: { name: who.name, ...options } });
     same("finished", finished, true);
     if (!options.hosted) same("same invitation", await invitation(who) === url, true);

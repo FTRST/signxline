@@ -319,7 +319,8 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
 
 test("CI compares all 21 Node cells with the repository matrix", () => {
   assert.deepEqual(check(report(["node"]), { languages: ["node"], matrix: matrixText, pins }), {
-    problems: SCENARIOS.filter(n => matrixText.includes(`| ${n} | ${labels[n - 1]} | not run |`)).map(n => `${n}, node: the matrix says not run, this run says pass`),
+    // The report here passes everywhere, but one example of Node's is faulty.
+    problems: ["16, node: the matrix says faulty example, this run says pass"],
     compared: 21,
   });
 });
