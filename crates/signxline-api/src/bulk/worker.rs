@@ -1,7 +1,7 @@
 //! Each retry resumes at the first unfinished step for the same child ID.
 use super::*;
 use crate::jobs::JobFailure;
-use crate::write::{Target, Writer, audit_effect, audit_rows, write_audit_rows};
+use crate::write::{Target, WriteError, Writer, audit_effect, audit_rows, write_audit_rows};
 use signxline_core::{BlobId, PageId, RecipientIdGuid, TabId};
 use signxline_store::{BlobMeta, TabOrigin, Viewer};
 use std::collections::{BTreeMap, HashMap};
@@ -12,7 +12,7 @@ pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| JobFailure::Permanent("Invalid bulk copy".into()))?;
     let error = match dispatch(state, child).await {
-        Ok(()) => None,
+        Ok(()) => return Ok(()),
         Err(ApiError::Busy | ApiError::Internal) if !last => {
             return Err(JobFailure::Retry("Bulk copy unavailable".into()));
         }
@@ -23,38 +23,54 @@ pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(
         .map_err(|_| JobFailure::Retry("Cannot settle bulk copy".into()))
 }
 
-async fn settle(
-    state: &ApiState,
-    child: EnvelopeId,
-    mut error: Option<&str>,
-) -> Result<(), ApiError> {
+async fn settle(state: &ApiState, child: EnvelopeId, error: Option<&str>) -> Result<(), ApiError> {
     let mut tx = begin(state).await?;
     let Some((batch, _)) = tx.hold_copy(child).await.map_err(store_error)? else {
         return Ok(());
     };
+    finish_copy(&mut *tx, state, &batch, child, error).await?;
+    tx.commit().await.map_err(store_error)
+}
+
+pub(crate) async fn finish_copy(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    batch: &BulkBatch,
+    child: EnvelopeId,
+    error: Option<&str>,
+) -> Result<(), ApiError> {
     let owner = batch.owner;
     let viewer = Viewer {
         user: owner.user,
         admin: false,
     };
-    // A second worker may have won the send while we were preparing.
-    if error.is_some()
-        && tx
-            .lock_envelope(owner.account, &viewer, child)
-            .await
-            .map_err(store_error)?
-        && tx
-            .get_envelope(owner.account, child, &viewer)
-            .await
-            .map_err(store_error)?
-            .is_some_and(|row| row.status != EnvelopeStatus::Created)
+    let account = owner.account;
+    let source = batch.source;
+    // Serialize the last-copy check with other settlements and new batches.
+    if !tx
+        .lock_envelope(account, &viewer, source)
+        .await
+        .map_err(store_error)?
     {
-        error = None;
+        return Err(ApiError::EnvelopeDoesNotExist);
     }
     tx.settle_copy(child, error, millis(now_millis(&*state.oauth.clock)))
         .await
         .map_err(store_error)?;
-    tx.commit().await.map_err(store_error)
+    if !tx.bulk_frozen(account, source).await.map_err(store_error)? {
+        let row = tx
+            .get_envelope(account, source, &viewer)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::EnvelopeDoesNotExist)?;
+        let prep = tx
+            .envelope_prep(account, &viewer, source)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::EnvelopeDoesNotExist)?;
+        crate::write::enqueue_if_unprepared(tx, state, viewer, &row, &prep, false).await?;
+    }
+    Ok(())
 }
 
 async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
@@ -75,7 +91,8 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         .as_ref()
         .is_some_and(|r| r.status != EnvelopeStatus::Created)
     {
-        return Ok(());
+        finish_copy(&mut *tx, state, &batch, child, None).await?;
+        return tx.commit().await.map_err(store_error);
     }
     let account = tx
         .get_account(owner.account)
@@ -124,15 +141,9 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         let target = Target::new(state, &writer, child, None);
         let mut staged = HashMap::new();
         let result = stage_and_insert(&target, &batch, rows, originals, &mut staged).await;
-        if !matches!(result, Ok(true)) {
-            // A failed commit can still have reached the database.
+        if !matches!(result, Ok(true) | Err(WriteError::AtCommit(_))) {
             for meta in staged.values() {
-                if let Ok(mut tx) = begin(state).await
-                    && matches!(tx.get_blob_meta(owner.account, meta.id).await, Ok(None))
-                {
-                    drop(tx);
-                    let _ = state.blobs.delete(meta).await;
-                }
+                let _ = state.blobs.delete(meta).await;
             }
         }
         result?;
@@ -173,6 +184,12 @@ fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<()
             }
         }
         row.recipient_id_guid = guid;
+        if copy.email_subject.is_some() {
+            row.email_subject = None;
+        }
+        if copy.email_blurb.is_some() {
+            row.email_body = None;
+        }
         row.name = person.name.clone();
         row.email = person.email.clone();
         for value in &person.tabs {
@@ -213,7 +230,7 @@ async fn stage_and_insert(
     mut rows: Gathered,
     originals: Vec<BlobMeta>,
     staged: &mut HashMap<BlobId, BlobMeta>,
-) -> Result<bool, ApiError> {
+) -> Result<bool, WriteError> {
     let state = target.state;
     let a = target.account().id;
     let v = target.viewer();
@@ -245,7 +262,7 @@ async fn stage_and_insert(
         return Ok(false);
     }
     if !tx.hold_member(a, v.user).await.map_err(store_error)? {
-        return Err(ApiError::UserLacksPermissions);
+        return Err(ApiError::UserLacksPermissions.into());
     }
     let f = &mut rows.fresh;
     f.envelope.id = id;
@@ -358,6 +375,8 @@ async fn stage_and_insert(
     );
     let audit = audit_rows(target, None, vec![(event, EnvelopeStatus::Created)])?;
     write_audit_rows(&mut *tx, target, &audit).await?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit()
+        .await
+        .map_err(|e| WriteError::AtCommit(store_error(e)))?;
     Ok(true)
 }

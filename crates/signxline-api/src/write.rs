@@ -1866,15 +1866,13 @@ where
         tx = crate::timers::require_live(tx, target.state, &grant.at).await?;
     }
     // Settlement and dispatch take the copy lock before the child lock.
-    if target.writer.bulk {
-        if tx
+    let bulk_batch = if target.writer.bulk {
+        let batch = tx
             .hold_copy(envelope_id)
             .await
             .map_err(store_error)?
-            .is_none()
-        {
-            return Err(ApiError::EnvelopeInvalidStatus.into());
-        }
+            .ok_or(ApiError::EnvelopeInvalidStatus)?
+            .0;
         if !tx
             .hold_member(account, viewer.user)
             .await
@@ -1882,7 +1880,10 @@ where
         {
             return Err(ApiError::UserLacksPermissions.into());
         }
-    }
+        Some(batch)
+    } else {
+        None
+    };
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
@@ -1895,10 +1896,11 @@ where
         {
             return Err(WriteError::Lost);
         }
-        if tx
-            .bulk_frozen(account, envelope_id)
-            .await
-            .map_err(store_error)?
+        if bulk_batch.is_none()
+            && tx
+                .bulk_frozen(account, envelope_id)
+                .await
+                .map_err(store_error)?
         {
             return Err(ApiError::EnvelopeInvalidStatus.into());
         }
@@ -1963,12 +1965,20 @@ where
     let decision = decide(&mut *tx, target, &fresh, &mut change).await?;
     let envelope = change.envelope(&fresh.envelope, target.now);
     let mut recipients = change.recipients(&fresh.recipients)?;
+    let slot = crate::workflow::open_slot(&fresh.steps)?;
     if envelope.status != EnvelopeStatus::Created
         && recipients
             .inserted
             .iter()
             .chain(&recipients.updated)
-            .any(|r| r.role_name.is_some() && (r.email.is_empty() || r.name.trim().is_empty()))
+            .any(|r| {
+                crate::envelopes::incomplete_role(
+                    &r.role_name,
+                    &r.name,
+                    &r.email,
+                    r.host.is_some() || slot == Some(r.recipient_id),
+                )
+            })
     {
         return Err(ApiError::EnvelopeIsIncomplete.into());
     }
@@ -2253,7 +2263,15 @@ where
     }
     if clearing {
         let stored = prep.as_ref().unwrap_or(&fresh.prep);
-        enqueue_if_unprepared(&mut *tx, target, &envelope, stored).await?;
+        enqueue_if_unprepared(
+            &mut *tx,
+            target.state,
+            target.viewer(),
+            &envelope,
+            stored,
+            true,
+        )
+        .await?;
     }
     // A move of a draft to the recycle bin enqueues its purge in this
     // transaction (spec §8.5), so a committed deletion always has its job.
@@ -2343,6 +2361,9 @@ where
     .await?;
     if reset && policy.as_ref().and_then(|p| p.expires_at).is_some() {
         crate::timers::expire_if_due(&mut *tx, target.state, account, envelope_id).await?;
+    }
+    if let Some(batch) = bulk_batch {
+        crate::bulk::finish_copy(&mut *tx, target.state, &batch, envelope_id, None).await?;
     }
     tx.commit()
         .await
@@ -3109,11 +3130,13 @@ async fn take_back_field_values(
 /// preparation state `prep` holds no error and no block, and work is left
 /// unprepared: a document not marked by this build, or a `pending` source.
 /// Read after every other write of the change.
-async fn enqueue_if_unprepared(
+pub(crate) async fn enqueue_if_unprepared(
     tx: &mut (dyn Tx + '_),
-    target: &Target<'_>,
+    state: &ApiState,
+    viewer: Viewer,
     envelope: &EnvelopeRow,
     prep: &EnvelopePrepRow,
+    advancing: bool,
 ) -> Result<(), ApiError> {
     if envelope.status != EnvelopeStatus::Created
         || envelope.folder == Folder::RecycleBin
@@ -3122,10 +3145,9 @@ async fn enqueue_if_unprepared(
     {
         return Ok(());
     }
-    let account = target.account().id;
-    let viewer = target.viewer();
-    let envelope_id = target.envelope_id;
-    let build = target.state.build.as_str();
+    let account = envelope.account_id;
+    let envelope_id = envelope.id;
+    let build = state.build.as_str();
     let preps = tx
         .document_preps(account, &viewer, envelope_id)
         .await
@@ -3146,7 +3168,9 @@ async fn enqueue_if_unprepared(
         account,
         envelope_id,
         envelope.sender_user_id,
-        envelope.version + 1,
+        envelope.version + u64::from(advancing),
+        // A job for the same version may still be finishing its frozen read.
+        advancing,
     )
     .await
     .map_err(store_error)

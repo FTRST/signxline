@@ -2951,16 +2951,27 @@ that sender's draft and reserves nothing. Send accepts up to 1,000 copies
 per list and 2,000 queued copies per account. Each copy names every
 recipient once by role or by ID. A role can stand in for a missing name or
 address on a draft. Ordinary send refuses incomplete roles and drafts with
-a mailingListId.
+a mailingListId. A role does not make an email address mandatory for an
+in-person guest or a conditional signer awaiting selection.
 
 We keep each copy's inputs and freeze the draft until the last copy settles.
-The sender can still read it and can change or delete the list. Each child
+A queued child is frozen too, including for preparation. The sender can
+still read the draft and can change or delete the list. Each child
 gets its own files, recipients and tabs, with the copy's text and field
-values. We keep visibility, pauses, delays, reminders, expiry and event
+values. A copy's subject and blurb each override the corresponding
+recipient message. Otherwise we keep what the sender wrote for the role.
+We always keep its note. A text value fills every text field with that
+label for that recipient, including locked fields, since the sender is
+filling in their own draft. Certified deliveries can go out too.
+
+We keep visibility, pauses, delays, reminders, expiry and event
 notifications. We drop mailingListId. Access codes, embedded recipients,
 in-person signing, conditional signers and scheduled sending are refused.
 
-Each child goes through ordinary send. A retry uses the same envelope ID.
+Each child goes through ordinary send. The send and the copy's sent count
+commit together. A retry uses the same envelope ID. After an uncertain
+insert we leave file cleanup to the sweep. The last copy to settle puts
+any outstanding draft preparation back on the queue.
 A failed send leaves its draft with the sender and does not stop the other
 copies. The batch reports dispatch counts and failure codes. A later void
 or decline does not change a sent count.

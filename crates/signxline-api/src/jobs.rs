@@ -177,6 +177,7 @@ pub(crate) async fn schedule_prepare(
     envelope: EnvelopeId,
     sender: UserId,
     version: u64,
+    dedupe: bool,
 ) -> Result<(), StoreError> {
     tx.enqueue_job(NewJob {
         kind: PREPARE_KIND.to_owned(),
@@ -186,7 +187,7 @@ pub(crate) async fn schedule_prepare(
             "senderUserId": sender.to_string(),
             "version": version,
         }),
-        dedupe_key: Some(format!("prepare:{envelope}:{version}")),
+        dedupe_key: dedupe.then(|| format!("prepare:{envelope}:{version}")),
         lane: Some(format!("prepare:{account}")),
         ..NewJob::default()
     })

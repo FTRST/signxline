@@ -167,8 +167,10 @@ impl BulkTx for PgTx {
         source: EnvelopeId,
     ) -> Result<bool, StoreError> {
         Ok(sqlx::query(
-            "SELECT 1 FROM bulk_batch b JOIN bulk_copy c ON b.id=c.batch_id
-             WHERE b.account_id=$1 AND b.source_id=$2 AND c.state='queued' LIMIT 1",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM bulk_copy
+             WHERE account_id=$1 AND child_id=$2 AND state='queued')
+             OR EXISTS (SELECT 1 FROM bulk_batch b JOIN bulk_copy c ON b.id=c.batch_id
+             WHERE b.account_id=$1 AND b.source_id=$2 AND c.state='queued')",
         )
         .bind(account.to_string())
         .bind(source.to_string())

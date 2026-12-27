@@ -345,7 +345,15 @@ fn check_definition(
     if send {
         require_ordinary_send(
             custom_fields.iter().map(|f| f.name.as_str()),
-            recipients.iter().map(|r| (&r.role_name, &r.name, &r.email)),
+            recipients.iter().any(|r| {
+                incomplete_role(
+                    &r.role_name,
+                    &r.name,
+                    &r.email,
+                    !matches!(r.host, crate::recipients::HostOf::None)
+                        || slot == Some(r.recipient_id),
+                )
+            }),
         )?;
     }
     let transform_pdf_fields = documents.iter().any(|doc| doc.transform_pdf_fields);
@@ -1237,6 +1245,7 @@ async fn write_rows(
             envelope_id,
             rows.envelope.sender_user_id,
             rows.envelope.version,
+            true,
         )
         .await
         .map_err(store_error)?;
@@ -2026,27 +2035,34 @@ pub(crate) async fn preview(
     plan_write(&input, &work, &prepared).map_err(|(error, _)| error)
 }
 
-/// One run of a send: reads the envelope and its documents, refuses what
-/// cannot be sent before anything is prepared, prepares the documents with no
-/// transaction open, then writes if the envelope has not changed since. The
-/// write has the time after the preparation.
+pub(crate) fn incomplete_role(
+    role: &Option<String>,
+    name: &str,
+    email: &str,
+    email_optional: bool,
+) -> bool {
+    role.is_some() && (name.trim().is_empty() || (!email_optional && email.is_empty()))
+}
+
 fn require_ordinary_send<'a>(
     mut fields: impl Iterator<Item = &'a str>,
-    mut people: impl Iterator<Item = (&'a Option<String>, &'a String, &'a String)>,
+    incomplete: bool,
 ) -> Result<(), ApiError> {
     if fields.any(|n| n.eq_ignore_ascii_case("mailingListId")) {
         return Err(ApiError::NotImplementedInThisRelease {
             field: "mailingListId",
         });
     }
-    if people
-        .any(|(role, name, email)| role.is_some() && (name.trim().is_empty() || email.is_empty()))
-    {
+    if incomplete {
         return Err(ApiError::EnvelopeIsIncomplete);
     }
     Ok(())
 }
 
+/// One run of a send: reads the envelope and its documents, refuses what
+/// cannot be sent before anything is prepared, prepares the documents with no
+/// transaction open, then writes if the envelope has not changed since. The
+/// write has the time after the preparation.
 async fn send_once(
     target: &Target<'_>,
     update: &Update,
@@ -2056,17 +2072,22 @@ async fn send_once(
     let account = target.account();
     let envelope_id = target.envelope_id;
     let gathered = Gathered::read(target).await?;
-    if gathered.frozen {
+    if gathered.frozen && !target.writer.bulk {
         return Err(ApiError::EnvelopeInvalidStatus.into());
     }
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
+    let slot = crate::workflow::open_slot(&fresh.steps)?;
     require_ordinary_send(
         fresh.custom_fields.iter().map(|f| f.name.as_str()),
-        fresh
-            .recipients
-            .iter()
-            .map(|r| (&r.role_name, &r.name, &r.email)),
+        fresh.recipients.iter().any(|r| {
+            incomplete_role(
+                &r.role_name,
+                &r.name,
+                &r.email,
+                r.host.is_some() || slot == Some(r.recipient_id),
+            )
+        }),
     )?;
     update.change(fresh, target.now)?;
 

@@ -221,6 +221,7 @@ async fn parallel_answer() {
     // As a draft first, whose conditions are tied to its fields at the send.
     let mut draft = definition(&[1, 1, 2], json!({"recipientRouting":routing(3, &BOTH)}));
     draft["status"] = json!("created");
+    draft["recipients"]["signers"][2]["roleName"] = json!("approver");
     let made = s.rest(Method::POST, "/envelopes", &draft).await;
     let id: EnvelopeId = made["envelopeId"].as_str().unwrap().parse().unwrap();
     let path = format!("/envelopes/{id}");

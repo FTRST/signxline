@@ -34,6 +34,7 @@ use crate::write::millis;
 
 mod worker;
 pub use worker::bulk_job;
+pub(crate) use worker::finish_copy;
 
 /// The most copies in a list.
 pub const MAX_COPIES: usize = 1000;
@@ -755,7 +756,7 @@ pub(crate) async fn get_batch(
     "queued":count("queued"),"sent":count("sent"),"failed":count("failed"),
     "ownerUserId":batch.owner.user.to_string(),"senderUserId":batch.owner.user.to_string(),
     "submittedDate":time_text(batch.submitted_at)?,"bulkErrors":errors,
-    "envelopeIdOrTemplateId":batch.source.to_string(),"envelopesUri":format!("/bulk_send_batch/{}/envelopes",batch.id)
+    "mailingListId":batch.list.to_string(),"envelopeIdOrTemplateId":batch.source.to_string(),"envelopesUri":format!("/bulk_send_batch/{}/envelopes",batch.id)
     })))
 }
 
