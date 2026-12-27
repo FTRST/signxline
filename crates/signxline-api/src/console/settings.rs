@@ -3,12 +3,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
-pub(super) enum VisitKind {
+#[serde(rename_all = "lowercase")]
+pub enum VisitKind {
     Sender,
     Edit,
     Correct,
     Console,
 }
+
+impl VisitKind {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Sender => "sender",
+            Self::Edit => "edit",
+            Self::Correct => "correct",
+            Self::Console => "console",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) enum Step {
     Prepare,
@@ -28,8 +41,6 @@ pub(super) struct Settings {
     pub redirect_back: bool,
 }
 
-// Ticket issuance is the only caller outside tests.
-#[allow(dead_code)]
 pub(super) fn parse_settings(input: &Value, kind: VisitKind) -> Result<Settings, ApiError> {
     use ApiError::{InvalidSetting, UnsupportedOption};
     let mut s = Settings {

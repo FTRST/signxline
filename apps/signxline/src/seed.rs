@@ -516,6 +516,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                     redirect_uris: k.redirect_uris.clone(),
                     allowed_scopes: k.allowed_scopes.clone(),
                     created_at: now,
+                    disabled: false,
                 })
                 .await?;
                 Outcome::Created

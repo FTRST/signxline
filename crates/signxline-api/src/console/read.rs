@@ -9,13 +9,11 @@ use serde::Deserialize;
 use signxline_core::audit::Actor;
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Id {
     pub(super) id: EnvelopeId,
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct FileKey {
     pub(super) id: EnvelopeId,
     pub(super) file: files::ConsoleFile,

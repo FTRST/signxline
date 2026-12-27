@@ -15,6 +15,7 @@ fn denied_cells() {
  "recipientSettings":{"showEditRecipients":r.to_string()},"documentSettings":{"showEditDocuments":d.to_string()}
  }),kind).unwrap();
                 let entry = Entry::Visit {
+                    client: signxline_core::IntegrationKeyId::new(),
                     kind,
                     step,
                     settings,

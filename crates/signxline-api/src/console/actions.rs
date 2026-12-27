@@ -6,7 +6,6 @@ use serde::Deserialize;
 use signxline_store::{ConsoleReceipt, ReceiptKey};
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ActionKey {
     pub id: EnvelopeId,
     pub action: Action,
@@ -69,12 +68,14 @@ pub(super) async fn confirm(
     let review::Begun::Trial(trial) = begun else {
         return Err(ApiError::ReviewChanged);
     };
+    let door = policy::door(ctx.uri)?;
     let headers = ctx.headers.clone();
     let expires = ctx.grant.expires_at;
     let guard = |seal| Confirm {
         seal,
         token: given.token,
         acknowledged: given.acknowledged,
+        door,
         headers,
         expires,
         key,
@@ -89,6 +90,7 @@ struct Confirm {
     seal: Seal,
     token: String,
     acknowledged: Vec<String>,
+    door: policy::Door,
     headers: HeaderMap,
     expires: OffsetDateTime,
     key: ReceiptKey,
@@ -104,7 +106,8 @@ impl Confirm {
         writer: &Writer,
     ) -> Result<(), ApiError> {
         let now = state.oauth.clock.now();
-        let (_, grant, entry) = policy::authenticate(tx, &self.headers, now).await?;
+        let policy::Entered { grant, entry, .. } =
+            policy::authenticate(tx, &self.headers, self.door, now).await?;
         if entry != self.seal.entry {
             return Err(ApiError::UserLacksPermissions);
         }
@@ -136,6 +139,9 @@ impl Guard for Confirm {
         if done.map_err(store_error)?.is_some() {
             // The same request got here first.
             return Err(WriteError::Lost);
+        }
+        if let policy::Door::Visit(id) = self.door {
+            tx.touch_console_visit(id, now).await.map_err(store_error)?;
         }
         Ok(())
     }
@@ -195,8 +201,8 @@ impl Guard for Confirm {
             outcome: "success",
             actor: Some(self.key.actor),
             owner: Some(owner),
-            client: None,
-            visit_kind: Some("normal"),
+            client: self.seal.entry.client(),
+            visit_kind: Some(self.seal.entry.kind()),
             envelope: Some(target.envelope_id),
             affected_ids: vec![target.envelope_id.to_string()],
             version: Some(version),

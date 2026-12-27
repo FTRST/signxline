@@ -23,9 +23,7 @@ pub mod config;
 pub mod connect;
 mod console;
 pub use console::console_router;
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub use console::test_visit;
+pub use console::{TicketInput, VisitKind, issue_visit};
 #[rustfmt::skip] // generated
 pub mod contract_names;
 pub mod custom_fields;

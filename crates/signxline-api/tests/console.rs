@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    #[cfg(debug_assertions)] denied_cells,
+    denied_cells, one_open, visit_ends,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
@@ -2359,6 +2359,11 @@ async fn mixed(race: bool, broken: bool) {
 }
 
 /// A protected write as the page sends it. Its request ID follows its body.
+/// Where the API of a login or of a visit is.
+fn base(session: &Value) -> &str {
+    session["base"].as_str().unwrap_or("/console/api")
+}
+
 async fn write(
     app: &axum::Router,
     cookie: &str,
@@ -2373,7 +2378,7 @@ async fn write(
     let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let mut request = Request::builder()
         .method(method)
-        .uri(format!("/console/api/{path}"))
+        .uri(format!("{}/{path}", base(session)))
         .header("host", OAUTH_HOST)
         .header("origin", "http://auth.example")
         .header("cookie", cookie)
@@ -2940,7 +2945,7 @@ async fn console_snapshot(
     s: &Value,
     id: signxline_core::EnvelopeId,
 ) -> Value {
-    let path = format!("/console/api/envelopes/{id}");
+    let path = format!("{}/envelopes/{id}", base(s));
     let answer = send(app, &path, c, None, Some(s)).await;
     serde_json::from_str(&body(answer).await).unwrap()
 }
@@ -4954,13 +4959,21 @@ async fn bin_race() {
     assert_eq!(query_counts(&e, access).await, (7, 6, 13));
 }
 
-#[cfg(debug_assertions)]
 async fn denied_cells() {
-    use signxline_api::test_visit;
+    use signxline_api::VisitKind::{Correct, Edit, Sender};
     let e = common::env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let app = routes(&e);
     let (c, s) = signed_in(&e, &app).await;
+    let login = (c.clone(), s.clone());
+    let client = visit_client(&e).await;
+    let come =
+        async |kind, id, settings: &Value| visit(&e, &app, client, kind, Some(id), settings).await;
+    let tagger = |settings: &Value| {
+        let mut settings = settings.clone();
+        settings["startingScreen"] = json!("Tagger");
+        settings
+    };
     let pdf = common::pdf::letter_hello();
     let definition = json!({"status":"created","emailSubject":"Original",
  "documents":[common::inline_doc(1,&pdf),common::inline_doc(2,&pdf)],
@@ -4970,11 +4983,11 @@ async fn denied_cells() {
     assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
     let snapshot = async || console_snapshot(&app, &c, &s, id).await;
     let start = snapshot().await;
-    let patch = async |snap: &Value, edits: Value| {
+    let patch = async |(c, s): &(String, Value), snap: &Value, edits: Value| {
         write(
             &app,
-            &c,
-            &s,
+            c,
+            s,
             "PATCH",
             &path,
             snap["revision"].as_str(),
@@ -4984,12 +4997,10 @@ async fn denied_cells() {
     };
     let restricted = json!({"recipientSettings":{"showEditRecipients":"false"}});
     let mut place = json!({"op":"place","type":"text","documentId":"1","ownerId":"1","page":1,"box":{"x":10,"y":10,"width":120,"height":17}});
-    let result = test_visit(
-        "Sender",
-        "Tagger",
-        id,
-        restricted.clone(),
-        patch(&start, json!([place])),
+    let result = patch(
+        &come(Sender, id, &tagger(&restricted)).await,
+        &start,
+        json!([place]),
     )
     .await;
     assert_eq!(result.status(), 200, "{}", body(result).await);
@@ -4999,28 +5010,16 @@ async fn denied_cells() {
     place["box"]["x"] = json!(20);
     let file: String = pdf.iter().copied().map(char::from).collect();
     let upload = json!({"file":file,"envelope":id});
-    let stage = test_visit(
-        "Edit",
-        "Prepare",
-        id,
-        json!({}),
-        write(
-            &app,
-            &c,
-            &s,
-            "POST",
-            "uploads",
-            now["revision"].as_str(),
-            &upload,
-        ),
-    )
-    .await;
-    assert_eq!(stage.status(), 200);
-    let handle = serde_json::from_str::<Value>(&body(stage).await).unwrap()["handle"].clone();
+    let stage = async |(c, s): &(String, Value)| {
+        let revision = now["revision"].as_str();
+        let r = write(&app, c, s, "POST", "uploads", revision, &upload).await;
+        serde_json::from_str::<Value>(&body(r).await).unwrap()["handle"].clone()
+    };
+    let handle = stage(&come(Edit, id, &json!({})).await).await;
     let counts = async || {
         query_counts(&e,"SELECT count(*),(SELECT count(*) FROM console_receipt),(SELECT count(*) FROM blob) FROM console_upload").await
     };
-    let before = counts().await;
+    let mut before = counts().await;
     let mut owner = place.clone();
     owner["ownerId"] = json!("2");
     let mut doc = place.clone();
@@ -5055,85 +5054,60 @@ async fn denied_cells() {
             json!([{"op":"setSubject","value":"Changed"},{"op":"delete","id":field}]),
         ),
     ] {
-        let result = test_visit("Sender", step, id, settings, patch(&now, edits.clone())).await;
-        assert_eq!(result.status(), 403, "{edits} {}", body(result).await);
+        let settings = if step == "Tagger" {
+            tagger(&settings)
+        } else {
+            settings
+        };
+        let who = come(Sender, id, &settings).await;
+        let mut edits = edits;
+        if edits[0]["op"] == "replaceFile" {
+            // What another visit has uploaded isn't there for this one.
+            assert_eq!(patch(&who, &now, edits.clone()).await.status(), 404);
+            edits[0]["handle"] = stage(&who).await;
+            before = counts().await;
+        }
+        let result = patch(&who, &now, edits.clone()).await;
+        assert_eq!(result.status(), 403, "{edits} {}", said_by(result).await);
         assert_eq!(snapshot().await["revision"], now["revision"]);
         assert_eq!(counts().await, before);
     }
-    let result = test_visit(
-        "Edit",
-        "Tagger",
-        id,
-        restricted,
-        patch(&now, json!([place])),
-    )
-    .await;
+    let who = come(Edit, id, &tagger(&restricted)).await;
+    let result = patch(&who, &now, json!([place])).await;
     assert_eq!(result.status(), 200, "{}", body(result).await);
 
     // Actions: refused at the review and at the confirmation alike.
     let read = async |r: Response| -> Value { serde_json::from_str(&body(r).await).unwrap() };
-    let at = async |id, what: &str, data: &Value| {
-        let snap = console_snapshot(&app, &c, &s, id).await;
+    let at = async |(c, s): &(String, Value), id, what: &str, data: &Value| {
+        let snap = console_snapshot(&app, c, s, id).await;
         let path = format!("envelopes/{id}/{what}");
-        write(&app, &c, &s, "POST", &path, snap["revision"].as_str(), data).await
+        write(&app, c, s, "POST", &path, snap["revision"].as_str(), data).await
     };
-    let get = async |path: String| send(&app, &path, &c, None, Some(&s)).await.status();
+    let get = async |(c, s): &(String, Value), path: String| {
+        let path = format!("{}/{path}", base(s));
+        send(&app, &path, c, None, Some(s)).await.status()
+    };
     let other = e.create_envelope(&token, &definition).await;
+    let sender = come(Sender, id, &json!({})).await;
     for path in [
-        "/console/api/envelopes".to_owned(),
-        "/console/api/folders".to_owned(),
-        format!("/console/api/envelopes/{other}"),
-        format!("/console/api/envelopes/{id}/history"),
-        format!("/console/api/envelopes/{id}/files/combined"),
+        "envelopes".to_owned(),
+        "folders".to_owned(),
+        format!("envelopes/{other}"),
+        format!("envelopes/{other}/pages?documentId=1&start=1"),
+        format!("envelopes/{other}/image?documentId=1&page=1&width=600&revision=1"),
+        format!("envelopes/{other}/history"),
+        format!("envelopes/{other}/files/combined"),
+        format!("envelopes/{id}/history"),
+        format!("envelopes/{id}/files/combined"),
     ] {
-        let status = test_visit("Sender", "Prepare", id, json!({}), get(path.clone())).await;
-        assert_eq!(status, 403, "{path}");
+        assert_eq!(get(&sender, path.clone()).await, 403, "{path}");
     }
-    let shown = format!("/console/api/envelopes/{id}");
-    let status = test_visit("Sender", "Prepare", id, json!({}), get(shown)).await;
-    assert_eq!(status, 200);
+    assert_eq!(get(&sender, format!("envelopes/{id}")).await, 200);
     let continues =
         json!({"startingScreen":"Tagger","showBackButton":"false","sendButtonAction":"redirect"});
     let kept = json!({"showDiscardAction":"false"});
     let bin = json!({"action":"move","folder":"recyclebin"});
     let sends = json!({"action":"send"});
-    // The token of the login's own review doesn't help a visit.
-    let made = read(at(id, "review", &sends).await).await;
-    let confirmed = |made: &Value, proposal: &Value| json!({"proposal":proposal,"token":made["token"],"acknowledged":made["warnings"]});
-    let before = snapshot().await["revision"].clone();
-    for (kind, settings, proposal) in [
-        ("Sender", &continues, &sends),
-        ("Edit", &kept, &bin),
-        ("Correct", &json!({}), &bin),
-        ("Correct", &json!({}), &sends),
-    ] {
-        for (what, data) in [
-            ("review".to_owned(), proposal.clone()),
-            (
-                format!("actions/{}", proposal["action"].as_str().unwrap()),
-                confirmed(&made, proposal),
-            ),
-        ] {
-            let r = test_visit(kind, "Tagger", id, settings.clone(), at(id, &what, &data)).await;
-            assert_eq!(r.status(), 403, "{kind} {what} {proposal}");
-        }
-    }
-    assert_eq!(snapshot().await["revision"], before);
-    let act = async |kind: &str, id, proposal: &Value| {
-        let run = async {
-            let made = read(at(id, "review", proposal).await).await;
-            assert!(made["token"].is_string(), "{made}");
-            let what = format!("actions/{}", proposal["action"].as_str().unwrap());
-            at(id, &what, &confirmed(&made, proposal)).await
-        };
-        let r = test_visit(kind, "Prepare", id, json!({}), run).await;
-        assert_eq!(r.status(), 200, "{kind} {proposal} {}", body(r).await);
-    };
-    act("Sender", other, &bin).await;
-    assert_eq!(
-        e.read_envelope(other).await.folder,
-        signxline_core::envelope::Folder::RecycleBin
-    );
     let third = e
         .create_envelope(
             &token,
@@ -5142,25 +5116,358 @@ async fn denied_cells() {
         )
         .await;
     assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
-    act("Edit", third, &sends).await;
+    // The token of the login's own review doesn't help a visit.
+    let made = read(at(&login, id, "review", &sends).await).await;
+    let confirmed = |made: &Value, proposal: &Value| json!({"proposal":proposal,"token":made["token"],"acknowledged":made["warnings"]});
+    let refused = async |kind, id, settings: &Value, proposal: &Value| {
+        let who = come(kind, id, settings).await;
+        let act = format!("actions/{}", proposal["action"].as_str().unwrap());
+        for (what, data) in [("review", proposal), (&act, &confirmed(&made, proposal))] {
+            let r = at(&who, id, what, data).await;
+            assert_eq!(r.status(), 403, "{kind:?} {what} {proposal}");
+        }
+    };
+    let before = snapshot().await["revision"].clone();
+    refused(Sender, id, &continues, &sends).await;
+    refused(Edit, id, &kept, &bin).await;
+    assert_eq!(snapshot().await["revision"], before);
+    let act = async |kind, id, proposal: &Value| {
+        let who = come(kind, id, &json!({})).await;
+        let made = read(at(&who, id, "review", proposal).await).await;
+        assert!(made["token"].is_string(), "{made}");
+        let what = format!("actions/{}", proposal["action"].as_str().unwrap());
+        let r = at(&who, id, &what, &confirmed(&made, proposal)).await;
+        assert_eq!(r.status(), 200, "{kind:?} {proposal} {}", body(r).await);
+    };
+    act(Sender, other, &bin).await;
+    let folder = e.read_envelope(other).await.folder;
+    assert_eq!(folder, signxline_core::envelope::Folder::RecycleBin);
+    act(Edit, third, &sends).await;
     assert_eq!(e.read_envelope(third).await.status.as_str(), "sent");
-    for (kind, proposal) in [
-        ("Correct", json!({"action":"void","reason":"No"})),
-        ("Correct", json!({"action":"resend"})),
-        ("Correct", bin.clone()),
-        ("Sender", bin.clone()),
+    for proposal in [
+        json!({"action":"void","reason":"No"}),
+        json!({"action":"resend"}),
+        bin,
+        sends,
     ] {
-        let r = test_visit(
-            kind,
-            "Prepare",
-            third,
-            json!({}),
-            at(third, "review", &proposal),
-        )
-        .await;
-        assert_eq!(r.status(), 403, "{kind} {proposal}");
+        refused(Correct, third, &json!({}), &proposal).await;
     }
+    // A sender's visit from before outlives the sending, but not its rights.
     let fix = json!({"action":"correct","resend":true,"changes":[{"id":"1","name":"New","email":"new@example.test","order":1}]});
-    act("Correct", third, &fix).await;
+    act(Correct, third, &fix).await;
     assert_eq!(e.read_recipients(third).await[0].email, "new@example.test");
+    let log = "SELECT count(*), count(client_id), count(CASE WHEN visit_kind IN ('sender','edit','correct') THEN 1 END)
+        FROM console_access WHERE client_id IS NOT NULL OR visit_kind <> 'normal'";
+    let (all, clients, kinds) = query_counts(&e, log).await;
+    assert!(all > 20 && all == clients && all == kinds);
+}
+
+/// An application that opens the console.
+async fn visit_client(e: &common::Env) -> signxline_core::IntegrationKeyId {
+    let id = signxline_core::IntegrationKeyId::new();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_integration_key(&signxline_store::IntegrationKey {
+        id,
+        account_id: e.a.id,
+        name: "App".into(),
+        redirect_uris: vec![],
+        allowed_scopes: vec!["signature".into()],
+        created_at: e.clock.now(),
+        disabled: false,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn ticket(
+    e: &common::Env,
+    client: signxline_core::IntegrationKeyId,
+    kind: signxline_api::VisitKind,
+    target: Option<signxline_core::EnvelopeId>,
+    settings: &Value,
+) -> Result<String, signxline_api::ApiError> {
+    let input = signxline_api::TicketInput {
+        client,
+        account: e.a.id,
+        kind,
+        target,
+        settings,
+        return_url: Some("https://app.example/finish"),
+    };
+    let url = signxline_api::issue_visit(&e.api, e.sender_a.id, input).await?;
+    let path = url.strip_prefix("https://auth.example").unwrap().to_owned();
+    assert!(path.starts_with("/console/open/") && path.len() > 50);
+    Ok(path)
+}
+
+/// The visit's cookie and session.
+async fn visit(
+    e: &common::Env,
+    app: &Router,
+    client: signxline_core::IntegrationKeyId,
+    kind: signxline_api::VisitKind,
+    target: Option<signxline_core::EnvelopeId>,
+    settings: &Value,
+) -> (String, Value) {
+    let path = ticket(e, client, kind, target, settings).await.unwrap();
+    let r = send(app, &path, "", None, None).await;
+    assert_eq!(r.status(), 303, "{}", body(r).await);
+    let to = r.headers()["location"].to_str().unwrap().to_owned();
+    let set = r.headers()["set-cookie"].to_str().unwrap();
+    assert!(
+        set.contains(&format!("; Path={to}; ")) && set.contains("; Secure; HttpOnly; SameSite=Lax")
+    );
+    let c = set.split(';').next().unwrap().to_owned();
+    let r = send(app, &format!("{to}api/session"), &c, None, None).await;
+    let mut s: Value = serde_json::from_str(&body(r).await).unwrap();
+    assert_eq!(s["accounts"].as_array().unwrap().len(), 1, "{s}");
+    s["base"] = json!(format!("{to}api"));
+    (c, s)
+}
+
+/// The text of any answer.
+async fn said_by(r: Response) -> String {
+    let bytes = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+async fn one_open() {
+    use signxline_api::VisitKind::{Console, Correct, Sender};
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let client = visit_client(&e).await;
+    let definition = json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let issue = async |kind, target| ticket(&e, client, kind, target, &json!({})).await;
+    let open = async |path: &str| send(&app, path, "", None, None).await;
+
+    // Two at once: one gets in. The other learns no more than with a ticket
+    // that never was.
+    let path = issue(Sender, Some(id)).await.unwrap();
+    let head = Request::head(&path).header("host", OAUTH_HOST);
+    let head = app.clone().oneshot(head.body(Body::empty()).unwrap()).await;
+    assert_eq!(head.unwrap().status(), 405);
+    let (a, b) = tokio::join!(open(&path), open(&path));
+    let (won, late) = if a.status() == 303 { (a, b) } else { (b, a) };
+    assert_eq!((won.status().as_u16(), late.status().as_u16()), (303, 410));
+    for name in ["cache-control", "referrer-policy"] {
+        let want = if name == "cache-control" {
+            "no-store"
+        } else {
+            "no-referrer"
+        };
+        assert_eq!(
+            (&won.headers()[name], &late.headers()[name]),
+            (&want.parse().unwrap(), &want.parse().unwrap())
+        );
+    }
+    assert!(late.headers().get("set-cookie").is_none());
+    let said = said_by(late).await;
+    assert_eq!(said_by(open("/console/open/unknown").await).await, said);
+
+    // Ten minutes, whatever becomes of the bearer that asked for it.
+    let (soon, over) = (
+        issue(Console, None).await.unwrap(),
+        issue(Console, None).await.unwrap(),
+    );
+    e.clock.advance(Duration::seconds(599));
+    assert_eq!(open(&soon).await.status(), 303);
+    e.clock.advance(Duration::seconds(1));
+    let r = open(&over).await;
+    assert_eq!((r.status().as_u16(), said_by(r).await), (410, said.clone()));
+
+    // What isn't fit isn't issued, and what has become unfit isn't opened.
+    let code = |r: Result<String, signxline_api::ApiError>| r.unwrap_err().code();
+    assert_eq!(
+        code(issue(Correct, Some(id)).await),
+        "ENVELOPE_INVALID_STATUS"
+    );
+    let unknown = signxline_core::EnvelopeId::new();
+    assert_eq!(
+        code(issue(Sender, Some(unknown)).await),
+        "ENVELOPE_DOES_NOT_EXIST"
+    );
+    assert_eq!(code(issue(Sender, None).await), "INVALID_REQUEST_PARAMETER");
+    let nobody = signxline_core::IntegrationKeyId::new();
+    assert!(ticket(&e, nobody, Console, None, &json!({})).await.is_err());
+    let account = e.a.id;
+    let user = e.sender_a.id;
+    for (spoil, repair) in [
+        (
+            format!("UPDATE envelope SET folder='recyclebin' WHERE id='{id}'"),
+            format!("UPDATE envelope SET folder='draft' WHERE id='{id}'"),
+        ),
+        (
+            format!("UPDATE integration_key SET disabled=TRUE WHERE id='{client}'"),
+            format!("UPDATE integration_key SET disabled=FALSE WHERE id='{client}'"),
+        ),
+        (
+            format!("UPDATE app_user SET status='closed' WHERE id='{user}'"),
+            format!("UPDATE app_user SET status='active' WHERE id='{user}'"),
+        ),
+    ] {
+        let path = issue(Sender, Some(id)).await.unwrap();
+        execute(&e, spoil.leak()).await;
+        let r = open(&path).await;
+        assert_eq!((r.status().as_u16(), said_by(r).await), (410, said.clone()));
+        execute(&e, repair.leak()).await;
+        // It is spent all the same.
+        assert_eq!(open(&path).await.status(), 410);
+    }
+    let path = issue(Sender, Some(id)).await.unwrap();
+    execute(
+        &e,
+        format!("DELETE FROM membership WHERE user_id='{user}' AND account_id='{account}'").leak(),
+    )
+    .await;
+    assert_eq!(open(&path).await.status(), 410);
+    let rows = "SELECT count(*), (SELECT count(*) FROM console_ticket),
+        (SELECT count(*) FROM console_access WHERE kind='open' AND outcome='denied') FROM console_visit";
+    assert_eq!(query_counts(&e, rows).await, (2, 0, 5));
+}
+
+/// Nothing but the visit's own cookie opens it, and it ends with the right to
+/// it.
+async fn visit_ends() {
+    use signxline_api::VisitKind::{Console, Sender};
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let client = visit_client(&e).await;
+    let definition = json!({"status":"created","emailSubject":"Lease",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let come = async |kind, target| visit(&e, &app, client, kind, target, &json!({})).await;
+    let get = async |c: &str, s: &Value, path: &str| {
+        let path = format!("{}/{path}", base(s));
+        send(&app, &path, c, None, Some(s)).await.status().as_u16()
+    };
+    let file = format!("envelopes/{id}");
+    let edit = async |c: &str, s: &Value, text: &str| {
+        let snap = console_snapshot(&app, c, s, id).await;
+        let data = json!({"edits":[{"op":"setSubject","value":text}]});
+        write(&app, c, s, "PATCH", &file, snap["revision"].as_str(), &data)
+            .await
+            .status()
+            .as_u16()
+    };
+    // The login's cookie and the visits' don't stand in for each other.
+    let (login, session) = signed_in(&e, &app).await;
+    let (c, s) = come(Sender, Some(id)).await;
+    let (c2, s2) = come(Console, None).await;
+    assert_eq!(get(&login, &s, &file).await, 401);
+    assert_eq!(get(&c, &session, &file).await, 401);
+    assert_eq!(get(&c2, &s, &file).await, 401);
+    assert_eq!(get(&format!("{c}; {c}"), &s, &file).await, 401);
+    assert_eq!(get(&format!("{login}; {c}"), &s, &file).await, 200);
+    let mut foreign = s.clone();
+    foreign["base"] = json!("/console/visit/x/api");
+    assert_eq!(get(&c, &foreign, &file).await, 401);
+    // The synchronizer secret is the visit's own as well.
+    let mut mixed = s.clone();
+    mixed["csrf"] = session["csrf"].clone();
+    assert_eq!(edit(&c, &mixed, "No").await, 403);
+    assert_eq!(edit(&c, &s, "Yes").await, 200);
+    // Neither does a receipt of one help another.
+    let request = random::hash("receipt");
+    let request: String = request.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(get(&c, &s, &format!("receipts/{request}")).await, 404);
+    assert_eq!(get(&c2, &s2, "envelopes").await, 200);
+    for path in ["account", "logout"] {
+        let data = if path == "account" {
+            json!({"accountId":e.a.id})
+        } else {
+            json!({})
+        };
+        assert_eq!(
+            write(&app, &c2, &s2, "POST", path, None, &data)
+                .await
+                .status(),
+            403
+        );
+    }
+
+    // Reading alone doesn't keep it open, a change does.
+    e.clock.advance(Duration::minutes(29));
+    assert_eq!(get(&c, &s, &file).await, 200);
+    assert_eq!(edit(&c, &s, "Again").await, 200);
+    e.clock.advance(Duration::minutes(1));
+    assert_eq!(get(&c2, &s2, "envelopes").await, 401);
+    assert_eq!(get(&c, &s, &file).await, 200);
+    // Nor does any change after two hours.
+    for turn in 1..=3 {
+        assert_eq!(edit(&c, &s, &format!("After {turn}")).await, 200);
+        e.clock.advance(Duration::minutes(29));
+    }
+    assert_eq!(edit(&c, &s, "Near the end").await, 200);
+    e.clock.advance(Duration::minutes(2));
+    assert_eq!(edit(&c, &s, "Last").await, 200);
+    e.clock.advance(Duration::minutes(1));
+    assert_eq!(get(&c, &s, &file).await, 401);
+    let visits = "SELECT count(*), count(*), count(*) FROM console_visit";
+    assert_eq!(query_counts(&e, visits).await.0, 0);
+
+    // Lost rights end it, and it doesn't come back with them.
+    let (account, user) = (e.a.id, e.sender_a.id);
+    for (spoil, repair) in [
+        (
+            format!("UPDATE integration_key SET disabled=TRUE WHERE id='{client}'"),
+            format!("UPDATE integration_key SET disabled=FALSE WHERE id='{client}'"),
+        ),
+        (
+            format!("UPDATE app_user SET status='closed' WHERE id='{user}'"),
+            format!("UPDATE app_user SET status='active' WHERE id='{user}'"),
+        ),
+        (
+            format!(
+                "UPDATE membership SET account_id='{}' WHERE user_id='{user}' AND account_id='{account}'",
+                e.b.id
+            ),
+            format!(
+                "UPDATE membership SET account_id='{account}' WHERE user_id='{user}' AND account_id='{}'",
+                e.b.id
+            ),
+        ),
+    ] {
+        for write_first in [false, true] {
+            let (c, s) = come(Sender, Some(id)).await;
+            let snap = console_snapshot(&app, &c, &s, id).await;
+            execute(&e, spoil.clone().leak()).await;
+            let status = if write_first {
+                let data = json!({"edits":[{"op":"setSubject","value":"Lost"}]});
+                write(
+                    &app,
+                    &c,
+                    &s,
+                    "PATCH",
+                    &file,
+                    snap["revision"].as_str(),
+                    &data,
+                )
+                .await
+                .status()
+                .as_u16()
+            } else {
+                get(&c, &s, &file).await
+            };
+            assert_eq!(status, 401, "{spoil}");
+            execute(&e, repair.clone().leak()).await;
+            assert_eq!(get(&c, &s, &file).await, 401);
+        }
+    }
+    assert_eq!(e.read_envelope(id).await.email_subject, "Last");
+    // Whoever only knows the ID can't end it.
+    let (c, s) = come(Sender, Some(id)).await;
+    assert_eq!(get("__Secure-signxline_visit=wrong", &s, &file).await, 401);
+    assert_eq!(get(&c, &s, &file).await, 200);
+    let denied = "SELECT count(*), count(actor_id), count(client_id) FROM console_access
+        WHERE outcome='denied' AND visit_kind='sender' AND kind IN ('snapshot','save') AND envelope_id IS NULL";
+    assert_eq!(query_counts(&e, denied).await, (5, 5, 5));
 }

@@ -170,6 +170,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_upload",
         sql: include_str!("../../migrations/sqlite/0023_console_upload.sql"),
     },
+    Migration {
+        version: 24,
+        name: "console_visit",
+        sql: include_str!("../../migrations/sqlite/0024_console_visit.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -688,7 +693,7 @@ fn blob_row(r: &SqliteRow) -> Result<BlobMeta, StoreError> {
 const USER_COLUMNS: &str = "id, email, name, password_hash, status, created_at";
 
 const INTEGRATION_KEY_COLUMNS: &str =
-    "id, account_id, name, redirect_uris, allowed_scopes, created_at";
+    "id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled";
 
 const SIGNING_KEY_COLUMNS: &str =
     "kid, purpose, alg, private_key, public_key, created_at, retired_at";
@@ -703,6 +708,33 @@ fn totp_row(r: &SqliteRow) -> Result<Option<(SealedSecret, Option<u64>)>, StoreE
     }
 }
 
+const VISIT_MILLIS: i64 = crate::VISIT_LIMIT.whole_seconds() * 1000;
+
+const VISIT_COLUMNS: &str =
+    "id, secret_hash, issuer_id, client_id, account_id, kind, target_id, settings, return_url,
+     start_step, current_step, started_at, last_active_at";
+
+fn console_visit_row(r: &SqliteRow) -> Result<crate::ConsoleVisit, StoreError> {
+    Ok(crate::ConsoleVisit {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        secret_hash: hash32(r.try_get("secret_hash")?)?,
+        issuer: id(&r.try_get::<String, _>("issuer_id")?)?,
+        client: id(&r.try_get::<String, _>("client_id")?)?,
+        account: id(&r.try_get::<String, _>("account_id")?)?,
+        kind: r.try_get("kind")?,
+        target: r
+            .try_get::<Option<String>, _>("target_id")?
+            .map(|s| id(&s))
+            .transpose()?,
+        settings: r.try_get("settings")?,
+        return_url: r.try_get("return_url")?,
+        start_step: r.try_get("start_step")?,
+        current_step: r.try_get("current_step")?,
+        started_at: from_millis(r.try_get("started_at")?)?,
+        last_active_at: from_millis(r.try_get("last_active_at")?)?,
+    })
+}
+
 fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
     Ok(IntegrationKey {
         id: id(&r.try_get::<String, _>("id")?)?,
@@ -711,6 +743,7 @@ fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
         redirect_uris: json(&r.try_get::<String, _>("redirect_uris")?)?,
         allowed_scopes: json(&r.try_get::<String, _>("allowed_scopes")?)?,
         created_at: from_millis(r.try_get("created_at")?)?,
+        disabled: r.try_get("disabled")?,
     })
 }
 
@@ -1633,8 +1666,8 @@ impl Tx for SqliteTx {
 
     async fn insert_integration_key(&mut self, k: &IntegrationKey) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(k.id.to_string())
         .bind(k.account_id.to_string())
@@ -1642,6 +1675,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&k.redirect_uris))
         .bind(to_json(&k.allowed_scopes))
         .bind(millis(k.created_at))
+        .bind(k.disabled)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1660,6 +1694,29 @@ impl Tx for SqliteTx {
         .as_ref()
         .map(integration_key_row)
         .transpose()
+    }
+
+    async fn set_integration_key_disabled(
+        &mut self,
+        key: IntegrationKeyId,
+        disabled: bool,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query("UPDATE integration_key SET disabled = ? WHERE id = ?")
+            .bind(disabled)
+            .bind(key.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        if disabled {
+            for table in ["console_ticket", "console_visit"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE client_id = ?"
+                )))
+                .bind(key.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+            }
+        }
+        Ok(done.rows_affected() == 1)
     }
 
     async fn delete_integration_key(&mut self, key: IntegrationKeyId) -> Result<bool, StoreError> {
@@ -2137,6 +2194,121 @@ impl Tx for SqliteTx {
         .bind(key.actor.to_string()).bind(key.account.to_string()).bind(&key.scope).bind(&key.request).bind(&row.digest).bind(&row.kind).bind(&row.id).bind(&row.revision).bind(millis(expires)).execute(&mut *self.tx).await?;
         Ok(())
     }
+    async fn insert_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+        t: &crate::ConsoleTicket,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_ticket (ticket_hash, issuer_id, client_id, account_id, kind, target_id, settings, return_url, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(hash.to_vec())
+        .bind(t.issuer.to_string())
+        .bind(t.client.to_string())
+        .bind(t.account.to_string())
+        .bind(&t.kind)
+        .bind(t.target.map(|id| id.to_string()))
+        .bind(&t.settings)
+        .bind(&t.return_url)
+        .bind(millis(t.expires_at));
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn take_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+    ) -> Result<Option<crate::ConsoleTicket>, StoreError> {
+        let row = sqlx::query("DELETE FROM console_ticket WHERE ticket_hash = ? RETURNING *")
+            .bind(hash.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+        row.map(|r| {
+            Ok(crate::ConsoleTicket {
+                issuer: id(&r.try_get::<String, _>("issuer_id")?)?,
+                client: id(&r.try_get::<String, _>("client_id")?)?,
+                account: id(&r.try_get::<String, _>("account_id")?)?,
+                kind: r.try_get("kind")?,
+                target: r
+                    .try_get::<Option<String>, _>("target_id")?
+                    .map(|s| id(&s))
+                    .transpose()?,
+                settings: r.try_get("settings")?,
+                return_url: r.try_get("return_url")?,
+                expires_at: from_millis(r.try_get("expires_at")?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn insert_console_visit(&mut self, v: &crate::ConsoleVisit) -> Result<(), StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO console_visit ({VISIT_COLUMNS})
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )))
+        .bind(v.id.to_string())
+        .bind(v.secret_hash.to_vec())
+        .bind(v.issuer.to_string())
+        .bind(v.client.to_string())
+        .bind(v.account.to_string())
+        .bind(&v.kind)
+        .bind(v.target.map(|id| id.to_string()))
+        .bind(&v.settings)
+        .bind(&v.return_url)
+        .bind(&v.start_step)
+        .bind(&v.current_step)
+        .bind(millis(v.started_at))
+        .bind(millis(v.last_active_at));
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn hold_console_visit(
+        &mut self,
+        id: Uuid,
+    ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
+        sqlx::query(
+            "SELECT v.* FROM console_visit v
+             JOIN app_user u ON u.id = v.issuer_id JOIN integration_key k ON k.id = v.client_id
+             WHERE v.id = ? AND u.status = 'active' AND NOT k.disabled",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(console_visit_row)
+        .transpose()
+    }
+
+    async fn touch_console_visit(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE console_visit SET last_active_at = ? WHERE id = ?")
+            .bind(millis(now))
+            .bind(id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn end_console_visit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+    ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
+        sqlx::query("DELETE FROM console_visit WHERE id = ? AND secret_hash = ? RETURNING *")
+            .bind(id.to_string())
+            .bind(secret.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(console_visit_row)
+            .transpose()
+    }
+
     async fn append_console_access(
         &mut self,
         event: &crate::ConsoleAccess,
@@ -2515,6 +2687,16 @@ impl Tx for SqliteTx {
             .rows_affected();
         deleted += sqlx::query("DELETE FROM console_pending WHERE expires_at <= ?")
             .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_ticket WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_visit WHERE started_at <= ?")
+            .bind(now - VISIT_MILLIS)
             .execute(&mut *self.tx)
             .await?
             .rows_affected();

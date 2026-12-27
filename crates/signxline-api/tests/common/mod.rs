@@ -1657,6 +1657,13 @@ fault_tx! {
     insert_integration_key(key: &IntegrationKey) -> Result<(), StoreError>;
     get_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
     delete_integration_key(id: IntegrationKeyId) -> Result<bool, StoreError>;
+    set_integration_key_disabled(id: IntegrationKeyId, disabled: bool) -> Result<bool, StoreError>;
+    insert_console_ticket(hash:[u8;32],ticket:&signxline_store::ConsoleTicket)->Result<(),StoreError>;
+    take_console_ticket(hash:[u8;32])->Result<Option<signxline_store::ConsoleTicket>,StoreError>;
+    insert_console_visit(visit:&signxline_store::ConsoleVisit)->Result<(),StoreError>;
+    hold_console_visit(id:uuid::Uuid)->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
+    touch_console_visit(id:uuid::Uuid,now:OffsetDateTime)->Result<(),StoreError>;
+    end_console_visit(id:uuid::Uuid,secret:[u8;32])->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
     add_client_secret(key: IntegrationKeyId, id: Uuid, hash: [u8; 32], now: OffsetDateTime)
         -> Result<(), StoreError>;
     remove_client_secret(key: IntegrationKeyId, id: Uuid) -> Result<bool, StoreError>;

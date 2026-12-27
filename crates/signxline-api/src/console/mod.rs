@@ -19,6 +19,9 @@ pub(crate) use review::Seal;
 mod revision;
 mod session;
 mod upload;
+mod visit;
+pub use settings::VisitKind;
+pub use visit::{TicketInput, issue_visit};
 mod workflow;
 use policy::{Operation, Resource};
 
@@ -46,86 +49,9 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             "/console/{*path}",
             axum::routing::any(|| async { StatusCode::NOT_FOUND }),
         )
-        .route(
-            "/console/api/session",
-            get(|s, h, u| run(s, h, u, Operation::Session)),
-        )
-        .route(
-            "/console/api/folders",
-            get(|s, h, u| run(s, h, u, Operation::Folders)),
-        )
-        .route(
-            "/console/api/envelopes",
-            get(|s, h, u| run(s, h, u, Operation::List)).post(
-                |s, h, u, bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Create, bytes, None)
-                },
-            ),
-        )
-        .route(
-            "/console/api/uploads",
-            post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(
-                usize::try_from(state.config.document_max_bytes)
-                    .unwrap_or(usize::MAX)
-                    .saturating_add(16384),
-            )),
-        )
-        .route(
-            "/console/api/envelopes/{id}",
-            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))).patch(
-                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Save(key), bytes, None)
-                },
-            ),
-        )
-        .route(
-            "/console/api/envelopes/{id}/preparation",
-            post(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Prepare(key))),
-        )
-        .route(
-            "/console/api/envelopes/{id}/review",
-            post(
-                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Review(key), bytes, None)
-                },
-            ),
-        )
-        .route(
-            "/console/api/envelopes/{id}/actions/{action}",
-            post(
-                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Act(key), bytes, None)
-                },
-            ),
-        )
-        .route(
-            "/console/api/receipts/{requestId}",
-            get(|s, h, u| run(s, h, u, Operation::Receipt)),
-        )
-        .route(
-            "/console/api/envelopes/{id}/pages",
-            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Pages(key))),
-        )
-        .route(
-            "/console/api/envelopes/{id}/image",
-            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Image(key))),
-        )
-        .route(
-            "/console/api/envelopes/{id}/history",
-            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::History(key))),
-        )
-        .route(
-            "/console/api/envelopes/{id}/files/{file}",
-            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Download(key))),
-        )
-        .route(
-            "/console/api/account",
-            post(|s, h, u, Json(choice)| run(s, h, u, Operation::Switch(choice))),
-        )
-        .route(
-            "/console/api/logout",
-            post(|s, h, u, Json(Empty {}): Json<Empty>| run(s, h, u, Operation::Logout)),
-        )
+        .route("/console/open/{ticket}", get(visit::open))
+        .merge(operations("/console/api", &state))
+        .merge(operations("/console/visit/{visit}/api", &state))
         .with_state(state.clone())
         .merge(console::login_router(state.oauth.clone()))
         .layer(middleware::from_fn_with_state(
@@ -133,6 +59,93 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             require_oauth_host,
         ))
         .layer(middleware::from_fn(private))
+}
+
+/// The same for a login and for a visit. `policy::door` tells them apart by
+/// the path.
+fn operations(base: &str, state: &ApiState) -> Router<Arc<ApiState>> {
+    let at = |path: &str| format!("{base}{path}");
+    Router::new()
+        .route(
+            &at("/session"),
+            get(|s, h, u| run(s, h, u, Operation::Session)),
+        )
+        .route(
+            &at("/folders"),
+            get(|s, h, u| run(s, h, u, Operation::Folders)),
+        )
+        .route(
+            &at("/envelopes"),
+            get(|s, h, u| run(s, h, u, Operation::List)).post(
+                |s, h, u, bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Create, bytes, None)
+                },
+            ),
+        )
+        .route(
+            &at("/uploads"),
+            post(upload::receive).layer(axum::extract::DefaultBodyLimit::max(
+                usize::try_from(state.config.document_max_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(16384),
+            )),
+        )
+        .route(
+            &at("/envelopes/{id}"),
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))).patch(
+                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Save(key), bytes, None)
+                },
+            ),
+        )
+        .route(
+            &at("/envelopes/{id}/preparation"),
+            post(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Prepare(key))),
+        )
+        .route(
+            &at("/envelopes/{id}/review"),
+            post(
+                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Review(key), bytes, None)
+                },
+            ),
+        )
+        .route(
+            &at("/envelopes/{id}/actions/{action}"),
+            post(
+                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
+                    dispatch(s, h, u, Operation::Act(key), bytes, None)
+                },
+            ),
+        )
+        .route(
+            &at("/receipts/{requestId}"),
+            get(|s, h, u| run(s, h, u, Operation::Receipt)),
+        )
+        .route(
+            &at("/envelopes/{id}/pages"),
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Pages(key))),
+        )
+        .route(
+            &at("/envelopes/{id}/image"),
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Image(key))),
+        )
+        .route(
+            &at("/envelopes/{id}/history"),
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::History(key))),
+        )
+        .route(
+            &at("/envelopes/{id}/files/{file}"),
+            get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Download(key))),
+        )
+        .route(
+            &at("/account"),
+            post(|s, h, u, Json(choice)| run(s, h, u, Operation::Switch(choice))),
+        )
+        .route(
+            &at("/logout"),
+            post(|s, h, u, Json(Empty {}): Json<Empty>| run(s, h, u, Operation::Logout)),
+        )
 }
 
 async fn private(req: Request, next: Next) -> Response {
@@ -191,6 +204,7 @@ async fn dispatch(
     if !queried && uri.query().is_some() {
         return Err(ApiError::InvalidRequestParameter);
     }
+    let door = policy::door(&uri)?;
     let mut slot = None;
     let mut prepared = None;
     let mut previous = None;
@@ -243,7 +257,13 @@ async fn dispatch(
             account: None,
         };
         let result = async {
-            let (secret, grant, entry) = policy::authenticate(&mut *tx, &headers, now).await?;
+            let policy::Entered {
+                secret,
+                grant,
+                entry,
+            } = policy::authenticate(&mut *tx, &headers, door, now).await?;
+            event.visit_kind = Some(entry.kind());
+            event.client = entry.client();
             event.actor = Some(grant.user_id);
             event.account = grant.account_id;
             let mut ctx = Context {
@@ -416,6 +436,11 @@ async fn dispatch(
                     .append_console_access(ctx.access)
                     .await
                     .map_err(store_error)?;
+                // Reads don't count: the page also asks by itself.
+                if let policy::Door::Visit(id) = door {
+                    let touched = ctx.tx.touch_console_visit(id, ctx.access.at).await;
+                    touched.map_err(store_error)?;
+                }
             }
             if ctx.grant.expires_at <= state.oauth.clock.now() {
                 return Err(ApiError::UserAuthenticationFailed);
@@ -502,9 +527,14 @@ async fn dispatch(
                     // login lock and check the blob before removing the object.
                     if let Some((_, meta)) = staged
                         && let Ok(mut check) = state.store.begin().await
-                        && policy::authenticate(&mut *check, &headers, state.oauth.clock.now())
-                            .await
-                            .is_ok()
+                        && policy::authenticate(
+                            &mut *check,
+                            &headers,
+                            door,
+                            state.oauth.clock.now(),
+                        )
+                        .await
+                        .is_ok()
                         && matches!(
                             check.get_blob_meta(meta.account_id, meta.id).await,
                             Ok(None)
@@ -522,6 +552,11 @@ async fn dispatch(
                     crate::intake::discard(&state.blobs, &[meta]).await;
                 }
                 rollback.map_err(store_error)?;
+                if let policy::Door::Visit(id) = door
+                    && matches!(result, Err(ApiError::UserAuthenticationFailed))
+                {
+                    visit::end(&state, id, &headers, &mut event).await?;
+                }
                 if event.actor.is_some()
                     && matches!(
                         result,
@@ -656,31 +691,4 @@ async fn browse(ctx: &mut Context<'_>, input: ListQuery) -> Result<Listing, ApiE
         })
         .collect::<Result<_, ApiError>>()?;
     Ok(Listing { rows, total })
-}
-
-#[cfg(debug_assertions)]
-tokio::task_local! { static TEST_ENTRY:policy::Entry; }
-
-#[cfg(debug_assertions)]
-pub async fn test_visit<F: Future>(
-    kind: &str,
-    step: &str,
-    target: EnvelopeId,
-    input: serde_json::Value,
-    request: F,
-) -> F::Output {
-    let kind = serde_json::from_value(kind.into()).unwrap();
-    let step = serde_json::from_value(step.into()).unwrap();
-    let settings = settings::parse_settings(&input, kind).unwrap();
-    TEST_ENTRY
-        .scope(
-            policy::Entry::Visit {
-                kind,
-                settings,
-                step,
-                target: Some(target),
-            },
-            request,
-        )
-        .await
 }

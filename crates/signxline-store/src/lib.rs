@@ -262,6 +262,13 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
     /// authorization codes and refresh tokens (the schema cascades them).
     /// False if there was none.
     async fn delete_integration_key(&mut self, id: IntegrationKeyId) -> Result<bool, StoreError>;
+    /// Disabling also ends what was opened through the key. Returns whether
+    /// there is such a key.
+    async fn set_integration_key_disabled(
+        &mut self,
+        id: IntegrationKeyId,
+        disabled: bool,
+    ) -> Result<bool, StoreError>;
 
     /// Stores the SHA-256 `hash` of a client secret of `key`. Fails with
     /// `Conflict` if any key already has a secret with that hash.
@@ -406,6 +413,31 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         expires: OffsetDateTime,
     ) -> Result<(), StoreError>;
     async fn append_console_access(&mut self, event: &ConsoleAccess) -> Result<(), StoreError>;
+    async fn insert_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+        ticket: &ConsoleTicket,
+    ) -> Result<(), StoreError>;
+    /// Spends the ticket. Only one caller gets it, however late it is.
+    async fn take_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+    ) -> Result<Option<ConsoleTicket>, StoreError>;
+    async fn insert_console_visit(&mut self, visit: &ConsoleVisit) -> Result<(), StoreError>;
+    /// Holds the visit, its issuer and its client until commit. `None` also if
+    /// the issuer isn't active or the client is disabled.
+    async fn hold_console_visit(&mut self, id: Uuid) -> Result<Option<ConsoleVisit>, StoreError>;
+    async fn touch_console_visit(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    /// Ends the visit for whoever knows its secret.
+    async fn end_console_visit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+    ) -> Result<Option<ConsoleVisit>, StoreError>;
     /// Read without locking the child so logout can cascade from the login.
     async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError>;
     async fn console_grant(
@@ -1165,6 +1197,40 @@ pub struct ConsoleGrant {
     pub account_id: Option<AccountId>,
     pub expires_at: OffsetDateTime,
 }
+
+/// What an application may open the console for, once.
+pub struct ConsoleTicket {
+    pub issuer: UserId,
+    pub client: IntegrationKeyId,
+    pub account: AccountId,
+    pub kind: String,
+    pub target: Option<EnvelopeId>,
+    /// JSON.
+    pub settings: String,
+    pub return_url: Option<String>,
+    pub expires_at: OffsetDateTime,
+}
+
+/// A browser that came in with a ticket.
+pub struct ConsoleVisit {
+    pub id: Uuid,
+    pub secret_hash: [u8; 32],
+    pub issuer: UserId,
+    pub client: IntegrationKeyId,
+    pub account: AccountId,
+    pub kind: String,
+    pub target: Option<EnvelopeId>,
+    /// JSON.
+    pub settings: String,
+    pub return_url: Option<String>,
+    pub start_step: String,
+    pub current_step: String,
+    pub started_at: OffsetDateTime,
+    pub last_active_at: OffsetDateTime,
+}
+
+/// No visit lasts longer, whatever happens in it.
+pub const VISIT_LIMIT: time::Duration = time::Duration::hours(2);
 
 pub struct ReceiptKey {
     pub actor: UserId,

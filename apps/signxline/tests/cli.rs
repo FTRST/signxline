@@ -456,6 +456,12 @@ fn integration_key_commands_roundtrip() {
     let err = fails(&s.cfg, &remove_secret);
     assert!(err.contains("has no secret with id"), "{err}");
 
+    for command in ["disable", "enable"] {
+        ok(&s.cfg, &["integration-key", command, "--key", &key]);
+    }
+    let unknown = IntegrationKeyId::new().to_string();
+    fails(&s.cfg, &["integration-key", "disable", "--key", &unknown]);
+
     // An RSA public key from a PEM file, added and removed.
     let (spki, pem) = public_key(0xa7);
     let pem_path = s.dir.path().join("app.pub");

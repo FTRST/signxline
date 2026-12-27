@@ -18,6 +18,7 @@ use signxline_core::Secret;
 use signxline_store::{ConsoleGrant, LoginSession, StoreError, Tx, UserStatus};
 use std::sync::Arc;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 pub(crate) const HOME: &str = "/console/";
 const COOKIE: &str = "__Host-signxline_console";
@@ -77,6 +78,24 @@ async fn login(
 
 pub fn credential(headers: &HeaderMap) -> Option<Secret> {
     read_cookie(headers, COOKIE)
+}
+
+const VISIT_COOKIE: &str = "__Secure-signxline_visit";
+
+pub fn visit_credential(headers: &HeaderMap) -> Option<Secret> {
+    read_cookie(headers, VISIT_COOKIE)
+}
+
+/// Its path is the visit's own, so that two visits and the login don't meet.
+/// It outlasts the visit by the time in which the way back can be asked for.
+pub fn visit_cookie(visit: Uuid, secret: &Secret) -> Option<HeaderValue> {
+    let mut cookie = HeaderValue::from_str(&format!(
+        "{VISIT_COOKIE}={}; Path=/console/visit/{visit}/; Max-Age=7500; Secure; HttpOnly; SameSite=Lax",
+        secret.expose()
+    ))
+    .ok()?;
+    cookie.set_sensitive(true);
+    Some(cookie)
 }
 
 pub fn csrf_token(state: &OAuthState, secret: &Secret) -> Secret {

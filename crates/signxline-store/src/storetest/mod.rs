@@ -83,6 +83,7 @@ const CASES: &[(&str, Case)] = cases![
     concurrent_claims_are_disjoint,
     integration_key_roundtrip,
     integration_key_delete_cascades,
+    integration_key_disable_ends_visits,
     client_secret_hash_unique,
     rsa_keys_scoped_to_integration_key,
     consent_widens_never_narrows,
@@ -1037,6 +1038,7 @@ fn integration_key(account: AccountId) -> IntegrationKey {
         ],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now(),
+        disabled: false,
     }
 }
 
@@ -1093,6 +1095,58 @@ async fn integration_key_roundtrip(store: Arc<dyn Store>) {
     );
     let again = tx.insert_integration_key(&k).await;
     assert!(matches!(again, Err(StoreError::Conflict(_))), "{again:?}");
+}
+
+async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
+    let (a, u, k) = oauth_setup(&store).await;
+    let visit = |id| crate::ConsoleVisit {
+        id,
+        secret_hash: [7; 32],
+        issuer: u.id,
+        client: k.id,
+        account: a.id,
+        kind: "console".into(),
+        target: None,
+        settings: "{}".into(),
+        return_url: None,
+        start_step: "Prepare".into(),
+        current_step: "Prepare".into(),
+        started_at: now(),
+        last_active_at: now(),
+    };
+    let ticket = |expires_at| crate::ConsoleTicket {
+        issuer: u.id,
+        client: k.id,
+        account: a.id,
+        kind: "console".into(),
+        target: None,
+        settings: "{}".into(),
+        return_url: None,
+        expires_at,
+    };
+    let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_console_visit(&visit(one)).await.unwrap();
+    tx.insert_console_ticket([1; 32], &ticket(plus(now(), 600)))
+        .await
+        .unwrap();
+    assert!(tx.end_console_visit(one, [8; 32]).await.unwrap().is_none());
+    tx.touch_console_visit(one, plus(now(), 5)).await.unwrap();
+    let held = tx.hold_console_visit(one).await.unwrap().unwrap();
+    assert_eq!(held.last_active_at, plus(now(), 5));
+    assert!(tx.set_integration_key_disabled(k.id, true).await.unwrap());
+    let stored = tx.get_integration_key(k.id).await.unwrap().unwrap();
+    assert!(stored.disabled);
+    // One that comes later isn't let in either.
+    tx.insert_console_visit(&visit(two)).await.unwrap();
+    assert!(tx.hold_console_visit(two).await.unwrap().is_none());
+    assert!(tx.set_integration_key_disabled(k.id, false).await.unwrap());
+    assert!(tx.hold_console_visit(one).await.unwrap().is_none());
+    assert!(tx.take_console_ticket([1; 32]).await.unwrap().is_none());
+    assert!(tx.hold_console_visit(two).await.unwrap().is_some());
+    let nobody = IntegrationKeyId::new();
+    assert!(!tx.set_integration_key_disabled(nobody, true).await.unwrap());
+    tx.commit().await.unwrap();
 }
 
 async fn integration_key_delete_cascades(store: Arc<dyn Store>) {

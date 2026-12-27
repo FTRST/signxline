@@ -338,6 +338,7 @@ async fn full_flow_logs_no_secret() {
         redirect_uris: vec![REDIRECT.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now,
+        disabled: false,
     })
     .await
     .unwrap();

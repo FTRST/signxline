@@ -1,20 +1,39 @@
 use super::settings::{Settings, Step, VisitKind};
 use super::{ApiError, Context, EnvelopeId, HeaderMap, Viewer, console, store_error};
-use signxline_core::Secret;
-use signxline_store::{Account, ConsoleGrant, Tx};
-use time::OffsetDateTime;
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use signxline_core::{IntegrationKeyId, Secret};
+use signxline_oauth::random;
+use signxline_store::{Account, ConsoleGrant, Tx, VISIT_LIMIT};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
 
 /// What a request came in by. It limits the rights of the person.
 #[derive(Clone, Copy, PartialEq)]
-#[allow(dead_code)]
 pub(super) enum Entry {
     Normal,
     Visit {
+        client: IntegrationKeyId,
         kind: VisitKind,
         settings: Settings,
         step: Step,
         target: Option<EnvelopeId>,
     },
+}
+
+impl Entry {
+    /// For the record of what was done.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Visit { kind, .. } => kind.name(),
+        }
+    }
+    pub fn client(self) -> Option<IntegrationKeyId> {
+        match self {
+            Self::Normal => None,
+            Self::Visit { client, .. } => Some(client),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -100,21 +119,72 @@ pub(super) struct Authority {
     pub scope: String,
 }
 
+/// Without a change that long, a visit is over.
+const VISIT_IDLE: Duration = Duration::minutes(30);
+
+/// Whose credential a request has to bring. Only its path says so.
+#[derive(Clone, Copy)]
+pub(super) enum Door {
+    Login,
+    Visit(Uuid),
+}
+
+pub(super) fn door(uri: &axum::http::Uri) -> Result<Door, ApiError> {
+    let Some(rest) = uri.path().strip_prefix("/console/visit/") else {
+        return Ok(Door::Login);
+    };
+    let id = rest.split('/').next().and_then(|id| id.parse().ok());
+    id.map(Door::Visit)
+        .ok_or(ApiError::UserAuthenticationFailed)
+}
+
+pub(super) struct Entered {
+    pub secret: Secret,
+    pub grant: ConsoleGrant,
+    pub entry: Entry,
+}
+
 pub(super) async fn authenticate(
     tx: &mut dyn Tx,
     headers: &HeaderMap,
+    door: Door,
     now: OffsetDateTime,
-) -> Result<(Secret, ConsoleGrant, Entry), ApiError> {
+) -> Result<Entered, ApiError> {
     use ApiError::UserAuthenticationFailed as Denied;
+    if let Door::Visit(id) = door {
+        let secret = console::visit_credential(headers).ok_or(Denied)?;
+        let hash = random::hash(secret.expose());
+        let visit = tx.hold_console_visit(id).await.map_err(store_error)?;
+        let visit = visit
+            .filter(|v| verify_slices_are_equal(&v.secret_hash, &hash).is_ok())
+            .ok_or(Denied)?;
+        let expires_at = (visit.last_active_at + VISIT_IDLE).min(visit.started_at + VISIT_LIMIT);
+        if now >= expires_at {
+            return Err(Denied);
+        }
+        return Ok(Entered {
+            entry: super::visit::entry(&visit)?,
+            grant: ConsoleGrant {
+                // A login's scope has no colon.
+                scope: format!("visit:{id}"),
+                session_hash: hash,
+                user_id: visit.issuer,
+                account_id: Some(visit.account),
+                expires_at,
+            },
+            secret,
+        });
+    }
     let secret = console::credential(headers).ok_or(Denied)?;
     let grant = console::checked_grant(tx, &secret, now)
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;
-    let entry = Entry::Normal;
-    #[cfg(debug_assertions)]
-    let entry = super::TEST_ENTRY.try_with(|e| *e).unwrap_or(entry);
-    Ok((secret, grant, entry))
+    Ok(Entered {
+        secret,
+        grant,
+        entry: Entry::Normal,
+    })
 }
 
 pub(super) fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {

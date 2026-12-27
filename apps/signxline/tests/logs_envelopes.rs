@@ -312,6 +312,7 @@ async fn create_logs_no_document_or_code() {
         redirect_uris: vec![REDIRECT.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now,
+        disabled: false,
     })
     .await
     .unwrap();
@@ -530,6 +531,7 @@ async fn api() -> Api {
         redirect_uris: vec![REDIRECT.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: now,
+        disabled: false,
     })
     .await
     .unwrap();

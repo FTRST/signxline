@@ -161,6 +161,7 @@ async fn add_client(app: &App, account: AccountId, redirect: &'static str) -> Cl
         redirect_uris: vec![redirect.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();

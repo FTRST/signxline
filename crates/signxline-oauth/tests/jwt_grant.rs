@@ -150,6 +150,7 @@ async fn add_client(e: &Env, allowed: &[&str], n_keys: usize) -> Client {
         redirect_uris: Vec::new(),
         allowed_scopes: allowed.iter().map(|s| (*s).to_owned()).collect(),
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -1125,4 +1126,16 @@ async fn jwt_error_never_echoes_input() {
     assert_eq!(error.code(), "consent_required");
     assert_eq!(error.status(), StatusCode::BAD_REQUEST);
     assert!(!error.description().contains(MARKER));
+}
+
+#[tokio::test]
+async fn jwt_disabled_key_refused() {
+    let r = ready().await;
+    let a = sign(&rs256(Some(r.client.kid(0))), &r.claims(), r.client.pair(0));
+    granted(&r.e, &a, "before").await;
+    let mut tx = r.e.store.begin().await.unwrap();
+    let done = tx.set_integration_key_disabled(r.client.id, true).await;
+    assert!(done.unwrap());
+    tx.commit().await.unwrap();
+    refused(&r.e, &a, OAuthError::InvalidGrant, "disabled").await;
 }

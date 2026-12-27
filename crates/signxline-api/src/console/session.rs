@@ -46,6 +46,10 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         .await
         .map_err(store_error)?
     {
+        // A visit is told of no other account.
+        if ctx.entry != super::policy::Entry::Normal && Some(m.account_id) != ctx.grant.account_id {
+            continue;
+        }
         accounts.push(MembershipInfo {
             id: m.account_id,
             name,

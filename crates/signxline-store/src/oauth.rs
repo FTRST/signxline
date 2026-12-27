@@ -23,6 +23,8 @@ pub struct IntegrationKey {
     pub redirect_uris: Vec<String>,
     pub allowed_scopes: Vec<String>,
     pub created_at: OffsetDateTime,
+    /// Refused everywhere, as if it did not exist.
+    pub disabled: bool,
 }
 
 /// An RSA public key an integration key signs JWT grant assertions with.

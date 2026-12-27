@@ -360,7 +360,7 @@ impl Use {
 
 /// Whether the browser may go to `url` at the end. What a URL parser would
 /// repair or drop is refused, since the text is used as it was given.
-fn is_return_url(url: &str, dev: bool) -> bool {
+pub(crate) fn is_return_url(url: &str, dev: bool) -> bool {
     let odd = |c: char| c.is_whitespace() || c.is_control() || c == '\\';
     let Some((_, rest)) = url.split_once("://") else {
         return false;

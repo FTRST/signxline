@@ -142,6 +142,7 @@ async fn add_key(e: &Env, secrets: &[&str], allowed: &[&str]) -> IntegrationKeyI
         redirect_uris: vec![REDIRECT.to_owned(), OTHER_REDIRECT.to_owned()],
         allowed_scopes: allowed.iter().map(|s| (*s).to_owned()).collect(),
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -1267,4 +1268,32 @@ async fn parameters_once() {
     .await;
     let next = tokens(&e, &res, "an empty scope").await;
     assert_eq!(next.scope, "signature");
+}
+
+#[tokio::test]
+async fn disabled_key_refused() {
+    let (e, key, user) = ready().await;
+    let auth = Auth::Basic(key, SECRET);
+    let first = issue(&e, key, user.id, &["signature"]).await;
+    let code = store_code(&e, key, user.id, &["signature"], None).await;
+    let set = async |disabled| {
+        let mut tx = e.store.begin().await.unwrap();
+        assert!(
+            tx.set_integration_key_disabled(key, disabled)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+    };
+    set(true).await;
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    assert_error(&res, OAuthError::InvalidClient, "a code");
+    let res = refresh(&e, auth, &first.refresh, None).await;
+    assert_error(&res, OAuthError::InvalidClient, "a refresh token");
+    // Nothing was used up.
+    set(false).await;
+    let res = exchange(&e, auth, &code, REDIRECT, None).await;
+    tokens(&e, &res, "the code, the key enabled").await;
+    let res = refresh(&e, auth, &first.refresh, None).await;
+    tokens(&e, &res, "the token, the key enabled").await;
 }

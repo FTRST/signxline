@@ -156,6 +156,7 @@ async fn redeem(
             .await?
             .is_some_and(|u| u.status == UserStatus::Active);
         let key = tx.get_integration_key(client).await?;
+        let key = key.filter(|k| !k.disabled);
         failure = if !active {
             Some("user not active")
         } else if key.is_none() {
