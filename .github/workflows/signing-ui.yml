@@ -43,6 +43,8 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chromium, webkit, firefox]
+        # Each browser's tests in two halves, side by side.
+        shard: [1/2, 2/2]
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -56,4 +58,4 @@ jobs:
       - run: make signing-ui
       - run: node_modules/.bin/playwright install --with-deps ${{ matrix.browser }}
         working-directory: apps/signing-ui
-      - run: make signing-ui-e2e BROWSER=${{ matrix.browser }}
+      - run: make signing-ui-e2e BROWSER=${{ matrix.browser }} SHARD=${{ matrix.shard }}

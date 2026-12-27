@@ -455,6 +455,7 @@ rule("rights_and_environments_are_those_of_the_spec", ({ DESKTOP, RELEASE, PUBLI
     jobs: {
       checks: [null, null],
       deny: [null, null],
+      unit: [null, null],
       package: [null, null],
       update: [null, null],
     },
@@ -479,10 +480,11 @@ rule("jobs_run_only_on_these_computers", ({ DESKTOP, RELEASE, PUBLISH }) => {
   assert.deepEqual(runners(DESKTOP), {
     checks: "ubuntu-22.04",
     deny: "ubuntu-22.04",
+    unit: "${{ matrix.os }}",
     package: "${{ matrix.os }}",
     update: "${{ matrix.os }}",
   });
-  for (const name of ["package", "update"]) {
+  for (const name of ["unit", "package", "update"]) {
     const os = ["ubuntu-22.04", "macos-latest", "windows-latest"];
     assert.deepEqual(DESKTOP.jobs[name].strategy, { "fail-fast": "false", matrix: { os } });
   }
@@ -677,7 +679,7 @@ rule("variables_are_only_the_known_ones", (workflows) => {
   const ofJobs = (workflow) => mapJobs(workflow, ({ env = null }) => env);
   const target = "apps/desktop/src-tauri/target";
   const BUNDLE = `${target}/release/bundle`;
-  assert.deepEqual(ofJobs(DESKTOP), { checks: null, deny: null, package: null, update: null });
+  assert.deepEqual(ofJobs(DESKTOP), { checks: null, deny: null, unit: null, package: null, update: null });
   assert.deepEqual(ofJobs(RELEASE), {
     check: null,
     "build-linux": { VERSION, BUNDLE },
@@ -697,7 +699,7 @@ rule("variables_are_only_the_known_ones", (workflows) => {
     ...Object.entries(SECRETS[job]),
   ];
   const [check, sign] = withSecrets("sign-updates");
-  assert.deepEqual(ofSteps(DESKTOP), { checks: [], deny: [], package: [], update: [] });
+  assert.deepEqual(ofSteps(DESKTOP), { checks: [], deny: [], unit: [], package: [], update: [] });
   assert.deepEqual(ofSteps(RELEASE), {
     check: [],
     "build-linux": [],
@@ -766,6 +768,7 @@ rule("checkout_leaves_no_token_behind", ({ DESKTOP, RELEASE, PUBLISH }) => {
   assert.deepEqual(options(DESKTOP), {
     checks: plain,
     deny: plain,
+    unit: plain,
     package: plain,
     update: plain,
   });
