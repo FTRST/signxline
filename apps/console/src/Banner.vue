@@ -23,5 +23,10 @@ const words = {
 </template>
 
 <style scoped>
-dl { border: 2px solid #005198; padding: .5rem; gap: 0 .75rem; }
+dl { display: block; border: 2px solid #005198; padding: .5rem; background: white; font-size: .875rem; }
+dt, dd { display: inline; }
+dt::after { content: ": "; }
+dd::after { content: " "; padding-right: .5rem; }
+/* Always in sight, unless that leaves too little for the rest. */
+@media (min-height: 30rem) { dl { position: sticky; top: 0; z-index: 1; max-height: 25vh; overflow: auto; } }
 </style>

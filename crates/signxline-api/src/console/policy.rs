@@ -261,6 +261,14 @@ pub(super) async fn authorize_console(
     {
         return Err(ApiError::UserLacksPermissions);
     }
+    // Requests that name the envelope check that by themselves.
+    if input.envelope_id.is_none()
+        && ctx.entry != Entry::Normal
+        && let Some(id) = ctx.grant.account_id
+        && !super::visit::reaches(&mut *ctx.tx, id, user, ctx.entry).await?
+    {
+        return Err(ApiError::UserAuthenticationFailed);
+    }
     let mut viewer = Viewer { user, admin: false };
     let mut account = None;
     if !matches!(

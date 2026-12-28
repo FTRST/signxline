@@ -5,7 +5,7 @@ import { accept, clearSession, finish, logout, LostSession, probe, session, step
 import { dirty, flushAll, keep } from "./queue";
 import { localInstant, zone } from "./display";
 import { leaveGuard, mayLeave, visible } from "./switch";
-import { base, done, ended, first, leave, longest, openVisit, shown, visiting } from "./visit";
+import { base, done, ended, first, leave, longest, openVisit, shown, visiting, waiting } from "./visit";
 import Banner from "./Banner.vue";
 import Progress from "./Progress.vue";
 import SessionBar from "./Session.vue";
@@ -22,11 +22,15 @@ const over = ref<keyof typeof en.ends>();
 const ending = ref<string>();
 const exitFailed = ref(false);
 const busy = ref(false);
+// Nothing can be typed that would be lost on the way out.
+const moving = ref(false);
+const unsaved = ref(false);
 // A visit doesn't depend on the login.
 const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(visit ? base() : "console") : undefined;
 let switching: Promise<Session> | undefined;
 let generation = 0;
 let expiry: number | undefined;
+let until = 0;
 let scope: string | undefined;
 const signedOut = ref(false);
 const signingOut = ref(false);
@@ -50,11 +54,16 @@ function lost() {
 }
 
 function end() {
+  // Whoever left by themselves was asked. This was another tab, or time.
+  if (visit && !done() && dirty()) unsaved.value = true;
   keep();
   // Its other tabs lead back too.
   if (visit && done()) channel?.postMessage(null);
   clear();
-  if (visit) void leave().then(how => { if (how !== "left") over.value = how; });
+  if (visit) void leave(unsaved.value).then(how => {
+    if (how === "offline") unavailable.value = true;
+    else if (how !== "left") over.value = how;
+  });
   else failed.value = true;
 }
 
@@ -89,6 +98,7 @@ function adopt(user: Session) {
   const remaining = Date.parse(user.expiresAt) - Date.now();
   keep(user.scope, visit ? longest : remaining);
   scope = user.scope;
+  until = Date.parse(user.expiresAt);
   if (visit) openVisit(user);
   identity.value = user;
   clearTimeout(expiry);
@@ -112,8 +122,8 @@ async function look() {
   } catch (error) {
     if (request !== generation) return;
     if (error instanceof LostSession) end();
-    else if (ending.value && Date.parse(ending.value) <= Date.now()) offline();
-    else expiry = window.setTimeout(look, 30_000);
+    else if (until <= Date.now()) offline();
+    else expiry = window.setTimeout(look, Math.min(30_000, until - Date.now()));
   }
 }
 
@@ -126,6 +136,7 @@ async function settled(save = true) {
 async function go(how: "forward" | "back" | "activity" | "save" | "cancel") {
   if (busy.value) return;
   busy.value = true;
+  moving.value = how !== "activity";
   exitFailed.value = false;
   const request = generation;
   try {
@@ -145,7 +156,7 @@ async function go(how: "forward" | "back" | "activity" | "save" | "cancel") {
     if (error instanceof LostSession) lost();
     else exitFailed.value = true;
   } finally {
-    busy.value = false;
+    busy.value = moving.value = false;
   }
 }
 
@@ -245,7 +256,7 @@ onUnmounted(() => {
 
 <template>
   <a href="#main">{{ en.skip }}</a>
-  <header v-if="identity && shown"><Banner :visit="shown" /></header>
+  <header v-if="identity && shown" class="visit"><Banner :visit="shown" /></header>
   <SessionBar v-else-if="identity" :identity="identity" :dirty="dirty()" @switch="load" @logout="signOut">
     <strong><bdi>{{ visible(identity.name ?? "") }}</bdi></strong>
     <bdi>{{ identity.account }}</bdi>
@@ -255,7 +266,7 @@ onUnmounted(() => {
     <div role="status">
       <p v-if="logoutFailed">{{ en.logoutFailed }} <button @click="signOut">{{ en.retry }}</button></p>
       <p v-else-if="unavailable">{{ en.unavailable }} <button @click="check">{{ en.retryLoad }}</button></p>
-      <p v-else-if="over">{{ en.ends[over] }}</p>
+      <p v-else-if="over"><template v-if="unsaved">{{ en.unsaved }} </template><a v-if="waiting" :href="waiting">{{ en.exits.return }}</a><template v-else>{{ en.ends[over] }}</template></p>
       <p v-else-if="failed || signedOut">{{ signedOut ? en.signedOut : en.failed }} <a href="/console/login">{{ en.login }}</a></p>
       <p v-else-if="identity && !identity.account">{{ en.noAccount }}</p>
       <p v-else-if="!identity">{{ signingOut ? en.signingOut : en.loading }}</p>
@@ -273,9 +284,11 @@ onUnmounted(() => {
         </template>
       </template>
     </div>
+    <div :inert="moving">
     <List v-if="identity?.account && allowed(identity.rights, 'list')" :can-create="allowed(identity.rights, 'create')" :key="identity.scope"
       :start="first" :returns="returns()" @left="left" @lost="lost" />
     <Progress v-else-if="identity && shown?.targetId" :id="shown.targetId" :key="identity.step" @lost="lost" />
+    </div>
   </main>
 </template>
 
@@ -285,6 +298,8 @@ a { display: inline-block; padding-block: .75rem; color: #005198; }
 :focus-visible { outline: 3px solid #005198; outline-offset: 3px; }
 button, select, input { font: inherit; max-width: 100%; min-height: 44px; box-sizing: border-box; }
 header, dl { display: grid; gap: .5rem; }
+html:has(header.visit) { scroll-padding-top: 9rem; }
+@media (min-height: 30rem) { header.visit { position: sticky; top: 0; z-index: 1; } }
 .exits { display: flex; flex-wrap: wrap; gap: .75rem; }
 .exits p { flex-basis: 100%; }
 ul { padding: 0; list-style: none; }

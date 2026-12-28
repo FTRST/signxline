@@ -46,6 +46,7 @@ export const en = {
   },
   abandon: "Discard your unsaved changes?",
   exits: { continue: "Continue", back: "Back", save: "Save and leave", cancel: "Cancel", return: "Return to application" },
+  unsaved: "Your last changes couldn't be saved.",
   exitFailed: "That didn't work. Nothing was lost. Try again.",
   ending: (at: string) => `Without a change this visit ends at ${at}.`, stay: "Stay",
   move: "Move to the recycle bin", restore: "Restore", purge: "Eligible for permanent deletion from",

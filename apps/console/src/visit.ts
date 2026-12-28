@@ -28,18 +28,22 @@ export function ended(by: Exit) { way = by; }
 /** Whether the server has just ended the visit because of what was done here. */
 export function done() { return way !== undefined; }
 
+/** The way back, for a visitor who is to read something first. */
+export const waiting = shallowRef<string>();
+
 /** Goes back to the application, or says why the visitor stays: it is `done`,
-    it is `over`, or this page never got to show it. */
-export async function leave(): Promise<"left" | "done" | "over" | "unknown"> {
+    it is `over`, this page never got to show it, or the server gives no answer. */
+export async function leave(hold = false): Promise<"left" | "done" | "over" | "unknown" | "offline"> {
   // The server answers alike for a visit that is over and one that it can't tie to this browser.
   const stay = way ? "done" : shown.value ? "over" : "unknown";
   try {
     const { redirect } = way ?? await exit();
     if (redirect === undefined) return stay;
-    location.replace(redirect);
-    return "left";
+    if (hold) waiting.value = redirect;
+    else location.replace(redirect);
+    return hold ? stay : "left";
   } catch {
-    return stay;
+    return "offline";
   } finally {
     way = undefined;
   }

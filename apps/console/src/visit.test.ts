@@ -4,8 +4,8 @@ import { act } from "./actions";
 import { first, openVisit, shown } from "./visit";
 import { accept, finish, LostSession, snapshot, step, type Session, type VisitInfo } from "./api";
 import App from "./App.vue";
-import type { Work } from "./queue";
-import { base, leave } from "./visit";
+import { dirty, enqueue, keep, type Work } from "./queue";
+import { base, leave, waiting } from "./visit";
 
 const home = location.href;
 const session = { account: "42", scope: "visit:7", name: "Pat", csrf: "secret", rights: ["send"], step: "Prepare",
@@ -28,7 +28,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
   fetch.mockReset();
   replace.mockReset();
-  shown.value = first.value = undefined;
+  shown.value = first.value = waiting.value = undefined;
+  vi.useRealTimers();
+  keep();
 });
 
 const asked = () => fetch.mock.calls.map(([url]) => url);
@@ -232,5 +234,61 @@ it("no way on: what the visit no longer allows ends it as an error", async () =>
   click("Continue");
   await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
   expect(calls.at(-1)).toBe('finish {"outcome":"error"}');
+  close();
+});
+
+const editable = { ...page, rights: ["save"] };
+it("unsaved: what another tab's end costs is said before the way back", async () => {
+  let live = true;
+  serve({ ...session, visit: info }, { session: () => live ? reply({ ...session, visit: info }) : over,
+    exit: () => reply({ redirect: back }), "envelopes/a": () => reply(editable) });
+  const { root, has, close } = open();
+  await has("Lease Ltd");
+  await vi.waitFor(() => { enqueue("a", [{ op: "setSubject", value: "New" }]); expect(dirty()).toBe(true); });
+  live = false;
+  const other = new BroadcastChannel("/console/visit/7/api/");
+  other.postMessage(null);
+  await has("Your last changes couldn't be saved.");
+  expect(root.querySelector("[role=status] a")!.getAttribute("href")).toBe(back);
+  expect(replace).not.toHaveBeenCalled();
+  other.close();
+  close();
+});
+
+it("leaving: nothing can be typed until it is decided", async () => {
+  let answer = (_: unknown) => {};
+  serve({ ...session, visit: info }, { finish: () => new Promise(done => { answer = done; }) });
+  const { root, click, has, close } = open();
+  await has("Lease");
+  expect(root.querySelector("[inert]")).toBeNull();
+  click("Save and leave");
+  await vi.waitFor(() => expect(root.querySelector("[inert]")).not.toBeNull());
+  await vi.waitFor(() => expect(asked().at(-1)).toContain("finish"));
+  answer({ ok: false, status: 503, json: () => ({}) });
+  await has("That didn't work");
+  expect(root.querySelector("[inert]")).toBeNull();
+  close();
+});
+
+it("no answer: at the end nothing private stays, and the way back can still be found", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  serve({ ...session, expiresAt: late(30), visit: info });
+  const { root, click, close } = open();
+  await vi.waitFor(() => expect(root.textContent).toContain("Lease Ltd"));
+  fetch.mockRejectedValue(new TypeError());
+  await vi.advanceTimersByTimeAsync(29 * 60_000);
+  expect(root.textContent).toContain("Lease Ltd");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(root.textContent).not.toContain("Lease Ltd");
+  expect(root.textContent).toContain("The server could not be reached.");
+
+  // The visit is known to be over, but not where to go.
+  serve(session, { session: () => over, exit: () => { throw new TypeError(); } });
+  click("Retry");
+  await vi.waitFor(() => expect(asked().at(-1)).toContain("exit"));
+  await vi.waitFor(() => expect(root.textContent).toContain("The server could not be reached."));
+  serve(session, { session: () => over, exit: () => reply({ redirect: back }) });
+  click("Retry");
+  await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
   close();
 });

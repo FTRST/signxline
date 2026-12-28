@@ -243,6 +243,34 @@ pub(super) fn entry(visit: &ConsoleVisit) -> Result<Entry, ApiError> {
     })
 }
 
+/// Whether the one in whose name it is still belongs to the account and, if
+/// it is for one envelope, still sees that.
+pub(super) async fn reaches(
+    tx: &mut dyn Tx,
+    account: AccountId,
+    user: UserId,
+    entry: Entry,
+) -> Result<bool, ApiError> {
+    if !tx.hold_member(account, user).await.map_err(store_error)? {
+        return Ok(false);
+    }
+    let Entry::Visit {
+        kind,
+        target: Some(target),
+        ..
+    } = entry
+    else {
+        return Ok(true);
+    };
+    if kind == VisitKind::Console {
+        return Ok(true);
+    }
+    let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
+    let viewer = crate::guard::viewer(user, account, &memberships);
+    let row = tx.get_envelope(account, target, &viewer).await;
+    Ok(row.map_err(store_error)?.is_some())
+}
+
 /// Ends the visit of somebody who isn't let in any more, if it is theirs, and
 /// returns it. Only one that ran out of time leaves a way back.
 pub(super) async fn settle(
@@ -260,9 +288,8 @@ pub(super) async fn settle(
         None => tx.end_console_visit(id, hash).await.map_err(store_error)?,
         Some(visit) if verify_slices_are_equal(&visit.secret_hash, &hash).is_err() => None,
         Some(visit) => {
-            let member = tx.hold_member(visit.account, visit.issuer).await;
             let end = visit.ends_at();
-            if !member.map_err(store_error)? {
+            if !reaches(&mut *tx, visit.account, visit.issuer, entry(&visit)?).await? {
                 tx.end_console_visit(id, hash).await.map_err(store_error)?
             } else if state.oauth.clock.now() < end {
                 None

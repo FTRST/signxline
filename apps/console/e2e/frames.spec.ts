@@ -19,6 +19,8 @@ for (const frame of [false, true]) {
     const send = button(app, "Send now");
     await expect(send).toBeVisible();
     await expect(banner(app)).toHaveCount(2);
+    await send.scrollIntoViewIfNeeded();
+    await expect(banner(app).last()).toBeInViewport();
     for (const box of await app.getByLabel("I have checked this").all()) await box.check();
     await send.click();
     await expect(app.locator("body")).toHaveText("Returned");
@@ -48,13 +50,18 @@ for (const [name, event] of [["Save and leave", "save"], ["Cancel", "cancel"]]) 
 }
 
 test("frames: without the cookie the page explains itself and asks once", async ({ page, server }) => {
-  const app = await framed(page, server.parent, await server.visit("edit", await server.draft()));
-  await shows(app, "Changing one draft");
-  await page.context().clearCookies();
+  // The browser drops the cookie that comes with the link.
+  await page.route("**/console/open/*", async route => {
+    const answer = await route.fetch({ maxRedirects: 0 });
+    const { "set-cookie": cookie, location } = answer.headers();
+    expect(cookie).toContain("SameSite=None");
+    await page.context().clearCookies();
+    // A made-up answer can't redirect.
+    await route.fulfill({ contentType: "text/html", body: `<script>location.replace(${JSON.stringify(location)})</script>` });
+  });
   let asked = 0;
   page.on("request", request => { if (request.url().endsWith("/api/session")) asked++; });
-  const child = page.frames().find(f => f.parentFrame())!;
-  await child.goto(child.url());
+  const app = await framed(page, server.parent, await server.visit("edit", await server.draft()));
   await expect(app.getByText("ask for a fresh link")).toContainText("in a tab of its own");
   await expect(banner(app)).toHaveCount(0);
   expect(asked).toBe(1);

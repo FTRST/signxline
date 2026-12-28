@@ -5170,6 +5170,17 @@ async fn ticket(
     target: Option<signxline_core::EnvelopeId>,
     settings: &Value,
 ) -> Result<String, signxline_api::ApiError> {
+    ticket_by(e, e.sender_a.id, client, kind, target, settings).await
+}
+
+async fn ticket_by(
+    e: &common::Env,
+    issuer: signxline_core::UserId,
+    client: signxline_core::IntegrationKeyId,
+    kind: signxline_api::VisitKind,
+    target: Option<signxline_core::EnvelopeId>,
+    settings: &Value,
+) -> Result<String, signxline_api::ApiError> {
     let input = signxline_api::TicketInput {
         client,
         account: e.a.id,
@@ -5178,7 +5189,7 @@ async fn ticket(
         settings,
         return_url: Some("https://app.example/finish"),
     };
-    let url = signxline_api::issue_visit(&e.api, e.sender_a.id, input).await?;
+    let url = signxline_api::issue_visit(&e.api, issuer, input).await?;
     let path = url.strip_prefix("https://auth.example").unwrap().to_owned();
     assert!(path.starts_with("/console/open/") && path.len() > 50);
     Ok(path)
@@ -5194,7 +5205,11 @@ async fn visit(
     settings: &Value,
 ) -> (String, Value) {
     let path = ticket(e, client, kind, target, settings).await.unwrap();
-    let r = send(app, &path, "", None, None).await;
+    enter(app, &path).await
+}
+
+async fn enter(app: &Router, path: &str) -> (String, Value) {
+    let r = send(app, path, "", None, None).await;
     assert_eq!(r.status(), 303, "{}", body(r).await);
     let to = r.headers()["location"].to_str().unwrap().to_owned();
     let set = r.headers()["set-cookie"].to_str().unwrap();
@@ -6089,6 +6104,24 @@ async fn visit_ends() {
         }
     }
     assert_eq!(e.read_envelope(id).await.email_subject, "Last");
+    // So does an admin's visit to somebody else's draft with that role. There is
+    // no way back then.
+    let admin = e.admin_a.id;
+    for path in ["session", "exit"] {
+        let link = ticket_by(&e, admin, client, Sender, Some(id), &json!({})).await;
+        let (c, s) = enter(&app, &link.unwrap()).await;
+        let role =
+            |role| format!("UPDATE membership SET role='{role}' WHERE user_id='{admin}'").leak();
+        execute(&e, role("sender")).await;
+        let r = send(&app, &format!("{}/{path}", base(&s)), &c, None, Some(&s)).await;
+        if path == "exit" {
+            assert_eq!(body(r).await, "{}");
+        } else {
+            assert_eq!(r.status(), 401);
+        }
+        execute(&e, role("admin")).await;
+        assert_eq!(get(&c, &s, "session").await, 401);
+    }
     // Whoever only knows the ID can't end it.
     let (c, s) = come(Sender, Some(id)).await;
     assert_eq!(get("__Secure-signxline_visit=wrong", &s, &file).await, 401);
