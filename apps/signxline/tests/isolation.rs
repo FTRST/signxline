@@ -2099,12 +2099,12 @@ fn case(op: Operation) -> Case {
         Operation::PagesGetTemplatePageImages => Case::new(
             Method::GET,
             "/templates/{templateId}/documents/{documentId}/pages",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::PagesGetTemplatePageImage => Case::new(
             Method::GET,
             "/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image",
-            Kind::Refused,
+            Kind::Template,
         ),
     }
 }

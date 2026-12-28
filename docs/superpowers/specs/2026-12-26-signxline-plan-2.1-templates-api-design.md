@@ -317,6 +317,15 @@ what either does, and the parameter is ignored. A template in the recycle bin
 takes no document changes (`ENVELOPE_INVALID_STATUS`). The ID rules are those
 of the recipients above.
 
+**Page images (as built, Task 4).** `Pages_GetTemplatePageImages` and
+`Pages_GetTemplatePageImage` run the envelope page code on a template, with
+the same parameters, limits, errors and image cache. A template is never
+prepared, so a page read opens its document when first asked and keeps the
+page list, as for a draft before its preparation; the list belongs to the
+template's document blob, and `Documents_GetTemplateDocuments` still gives no
+`pages` (D-0218). The `nextUri` and `previousUri` of a window are under
+`/templates/{templateId}`. The ID rules are those of the recipients above.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's
@@ -488,7 +497,7 @@ template is filled and rendered before it is uploaded, as
 | D-0215 | Composite templates: sequence, one `document` per item, new IDs, equal recipients become one. | Documented (composite page). Ours: the order of equal sequences, one document per server template under `document`, conflicts when recipients are joined, which subject wins |
 | D-0216 | Refused by name: `shared` true, `templateLocked` true on a recipient, `defaultRecipient` true, `pdfMetaDataTemplateSequence`, `allowRecipientRecursion` true. Ignored: `merge_roles_on_draft`, and `templateLocked` and `templateRequired` on tabs, as today. Labels with `*` aren't patterns. A zip of several templates isn't taken: a create reads JSON or multipart only. | Ours (D-0005) |
 | D-0217 | `TEMPLATE_DOES_NOT_EXIST`, `404`, for a template that doesn't exist or that the caller may not see. In a create it names `templateId`. | Ours: the public pages list no code. Our own codes: D-0006 |
-| D-0218 | A template isn't prepared. An envelope gets copies of its documents. Limits of §7. Its documents are read one by one as stored: `combined`, `archive` and `certificate` are refused by name. | Ours |
+| D-0218 | A template isn't prepared. An envelope gets copies of its documents. Limits of §7. Its documents are read one by one as stored: `combined`, `archive` and `certificate` are refused by name. Its page images are rendered when asked, as a draft's before preparation. | Ours |
 | D-0219 | No native templates in this plan. | Ours (§8) |
 
 ## 10. Answers from the maintainer (2026-12-27, #11)

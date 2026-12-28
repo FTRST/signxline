@@ -955,3 +955,31 @@ pub async fn put_template_document(
         .unwrap_or_else(|| Err(ApiError::internal("documents", &"no outcome")))
         .map(Json)
 }
+
+// ----------------------------------------------------------------- pages
+
+/// `Pages_GetTemplatePageImages`: a window of a template document's pages
+/// with their images, as `Pages_GetPageImages` gives a draft's. A template
+/// is never prepared, so its pages are opened when first asked and their
+/// list is kept, as a draft's before its preparation (D-0218).
+pub async fn get_template_page_images(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<crate::pages::PagesQuery>, QueryRejection>,
+) -> Result<axum::response::Response, ApiError> {
+    let subject = template_subject(&params)?;
+    Ok(crate::pages::get_page_images_in(&state, &caller, subject, &params, query).await)
+}
+
+/// `Pages_GetTemplatePageImage`: one page of a template document as a PNG,
+/// as `Pages_GetPageImage` gives a draft's.
+pub async fn get_template_page_image(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<crate::pages::PageImageQuery>, QueryRejection>,
+) -> Result<axum::response::Response, ApiError> {
+    let subject = template_subject(&params)?;
+    Ok(crate::pages::get_page_image_in(&state, &caller, subject, &params, query).await)
+}

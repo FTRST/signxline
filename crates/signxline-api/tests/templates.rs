@@ -7,7 +7,8 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::{
-    Env, REST_HOST, account_path, env, error_code, inline_doc, on_both_databases, on_postgres, pdf,
+    Env, REST_HOST, account_path, env, env_pdf, error_code, inline_doc, on_both_databases,
+    on_postgres, pdf,
 };
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
@@ -35,6 +36,8 @@ on_both_databases! {
     custom_fields_need_a_template,
     documents_changed,
     documents_need_a_template,
+    pages_rendered,
+    pages_need_a_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -1337,4 +1340,152 @@ async fn documents_need_a_template() {
     assert_ne!(status.as_u16() / 100, 2, "{got}");
     assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
     assert_eq!(document_ids(&e, &token, &id).await, vec!["1"]);
+}
+
+// ----------------------------------------------------------------- pages
+
+const GET_PAGES: (&str, Method) = ("Pages_GetTemplatePageImages", Method::GET);
+const GET_PAGE: (&str, Method) = ("Pages_GetTemplatePageImage", Method::GET);
+
+/// A template whose document 1 is a real PDF of two pages.
+async fn two_page_template(e: &Env, token: &str) -> EnvelopeId {
+    let mut body = definition();
+    body["documents"] = json!([inline_doc(1, &pdf::two_pages())]);
+    create(e, token, &body).await
+}
+
+/// The stored page list of the template's document 1, read as `kind`.
+async fn stored_pages(e: &Env, id: EnvelopeId, kind: EnvelopeKind) -> usize {
+    let mut tx = e.store.begin().await.unwrap();
+    let pages = tx
+        .pages(e.a.id, &e.admin_viewer(), id, 1, kind)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    pages.len()
+}
+
+async fn pages_rendered() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = two_page_template(&e, &token).await;
+    let id = template_id.to_string();
+    assert_eq!(
+        stored_pages(&e, template_id, EnvelopeKind::Template).await,
+        0
+    );
+
+    // A page as a PNG: the template is never prepared, so it is opened now.
+    for page in ["1", "2"] {
+        let rest = format!("/templates/{id}/documents/1/pages/{page}/page_image");
+        let (status, headers, png) = e
+            .send_bytes(
+                REST_HOST,
+                Method::GET,
+                &account_path(e.a.id, &rest),
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "page {page}");
+        assert_eq!(headers["content-type"], "image/png", "page {page}");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "page {page}");
+    }
+    // Its page list is kept, as a template's, not an envelope's.
+    assert_eq!(
+        stored_pages(&e, template_id, EnvelopeKind::Template).await,
+        2
+    );
+    assert_eq!(
+        stored_pages(&e, template_id, EnvelopeKind::Envelope).await,
+        0
+    );
+    let (status, got) = recipients_call(
+        &e,
+        &token,
+        GET_PAGE,
+        &id,
+        "/documents/1/pages/3/page_image",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{got}");
+    assert_eq!(error_code(&got), "PAGE_IMAGE_NOT_FOUND", "{got}");
+    let (_, got) = recipients_call(
+        &e,
+        &token,
+        GET_PAGE,
+        &id,
+        "/documents/9/pages/1/page_image",
+        None,
+    )
+    .await;
+    assert_eq!(error_code(&got), "DOCUMENT_DOES_NOT_EXIST", "{got}");
+
+    // A window of pages, whose links stay under the template.
+    let (status, got) = recipients_call(
+        &e,
+        &token,
+        GET_PAGES,
+        &id,
+        "/documents/1/pages?count=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pages"].as_array().map(Vec::len), Some(1), "{got}");
+    assert_eq!(got["totalSetSize"], "2", "{got}");
+    assert_eq!(
+        got["nextUri"],
+        format!("/templates/{id}/documents/1/pages?start_position=1&count=1"),
+        "{got}"
+    );
+    assert!(got["previousUri"].is_null(), "{got}");
+    let rest = "/documents/1/pages?start_position=1&count=1";
+    let (status, got) = recipients_call(&e, &token, GET_PAGES, &id, rest, None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pages"][0]["sequence"], "2", "{got}");
+    assert_eq!(
+        got["previousUri"],
+        format!("/templates/{id}/documents/1/pages?start_position=0&count=1"),
+        "{got}"
+    );
+    assert!(got["nextUri"].is_null(), "{got}");
+}
+
+async fn pages_need_a_template() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = two_page_template(&e, &token).await;
+    let id = template_id.to_string();
+
+    // An envelope's ID, a value that is no GUID, and another member's template.
+    let envelope = e
+        .create_envelope(&token, &json!({"emailSubject": "x"}))
+        .await;
+    let other = e.other_sender().await;
+    for (who, target) in [
+        (&token, envelope.to_string()),
+        (&token, "not-a-guid".to_owned()),
+        (&other, id.clone()),
+    ] {
+        let image = "/documents/1/pages/1/page_image";
+        assert_missing(
+            &recipients_call(&e, who, GET_PAGES, &target, "/documents/1/pages", None).await,
+        );
+        assert_missing(&recipients_call(&e, who, GET_PAGE, &target, image, None).await);
+    }
+    // A template's ID names no envelope.
+    for (op, rest) in [
+        ("Pages_GetPageImages", "/documents/1/pages"),
+        ("Pages_GetPageImage", "/documents/1/pages/1/page_image"),
+    ] {
+        let path = account_path(e.a.id, &format!("/envelopes/{id}{rest}"));
+        let (_, _, body) = e.call(op, Method::GET, &path, Some(&token), None).await;
+        assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{op}: {body}");
+    }
+    assert_eq!(
+        stored_pages(&e, template_id, EnvelopeKind::Template).await,
+        0
+    );
 }

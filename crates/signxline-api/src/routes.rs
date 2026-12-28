@@ -1108,8 +1108,8 @@ fn handler_for(
         Operation::CustomFieldsDeleteTemplateCustomFields => {
             delete(crate::templates::remove_template_custom_fields).layer(small)
         }
-        Operation::PagesGetTemplatePageImages => get(unsupported).layer(axum::Extension(op)),
-        Operation::PagesGetTemplatePageImage => get(unsupported).layer(axum::Extension(op)),
+        Operation::PagesGetTemplatePageImages => get(crate::templates::get_template_page_images),
+        Operation::PagesGetTemplatePageImage => get(crate::templates::get_template_page_image),
     }
 }
 
