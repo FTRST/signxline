@@ -13,7 +13,7 @@ use std::fmt;
 
 use super::{
     Len, ListItemInput, MAX_SIZE, MIN_SIZE, OptLen, RadioInput, Tab, TabContext, TabError,
-    TabInput, TabType, check_tab, present, value_check,
+    TabInput, TabSwitches, TabType, check_tab, present, value_check,
 };
 use crate::geometry::{Rect, round_px};
 
@@ -299,6 +299,9 @@ pub enum TransformError {
     /// `NOT_IMPLEMENTED_IN_THIS_RELEASE`, naming the tab type.
     #[error("{tab_type} tabs are not implemented")]
     Refused { tab_type: &'static str },
+    /// `ACCOUNT_LACKS_PERMISSIONS`: the account has turned the type off.
+    #[error("{tab_type:?} tabs are turned off")]
+    SwitchedOff { tab_type: TabType },
     /// `INVALID_REQUEST_PARAMETER`; the path is `fields[i]` or below it.
     #[error("{path} is not valid")]
     Invalid { path: String },
@@ -327,6 +330,10 @@ enum Item {
 /// size rounds to zero makes none if its field has no fragment and is not
 /// required.
 ///
+/// A field that would make a tab of a type that `switches` turns off is
+/// [`TransformError::SwitchedOff`]: without it the signer would be asked less
+/// than the form asks.
+///
 /// Errors are found in two passes, labels and fragments first, then the
 /// tab checks: with several failing fields, the error answered need not be
 /// the one of the lowest index.
@@ -335,6 +342,7 @@ pub fn map_fields(
     fields: &[FieldRecord],
     sender_labels: &BTreeMap<String, SenderLabel>,
     recipient: u32,
+    switches: &TabSwitches,
 ) -> Result<Transformed, TransformError> {
     let mut out = Transformed::default();
     let mut items = Vec::new();
@@ -395,6 +403,9 @@ pub fn map_fields(
             Fragment::Ignore => continue,
             Fragment::Refused(tab_type) => return Err(TransformError::Refused { tab_type }),
         };
+        if !switches.allows(tab_type) {
+            return Err(TransformError::SwitchedOff { tab_type });
+        }
         if tab_type == TabType::RadioGroup {
             if let Some(&g) = group_of.get(field.name.as_str()) {
                 groups[g].push(i);

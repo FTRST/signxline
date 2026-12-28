@@ -86,18 +86,21 @@ use signxline_core::envelope::{
     Transition, TransitionError, apply, caller_id,
 };
 use signxline_core::geometry::PageBox;
+use signxline_core::tabs::TabSwitches;
 use signxline_core::tabs::transform::RecipientRef;
 use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
-    Account, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, DocumentPrepRow,
-    DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, RecipientRow, SourceDocument, SourceState,
-    StoreError, TabFilter, TabRow, Tx,
+    Account, AccountFields, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow,
+    DocumentPrepRow, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, RecipientRow,
+    SourceDocument, SourceState, StoreError, TabFilter, TabRow, Tx,
 };
 use time::{OffsetDateTime, UtcOffset};
 use tokio::time::{Instant, timeout_at};
 
+use crate::account_fields::{copy_fields, require_filled};
+use crate::account_settings::{Rules, rules_and_fields};
 use crate::config::ApiConfig;
 use crate::connect;
 use crate::custom_fields::NewCustomField;
@@ -165,7 +168,7 @@ pub async fn create_envelope(
     let notice = definition
         .notification
         .take()
-        .map(|v| crate::notices::resolve_notification(v, state.config.default_expiry_days))
+        .map(crate::notices::resolve_notification)
         .transpose()?;
     let visibility = crate::visibility::definition(&definition)?;
     let slot = definition.workflow.as_ref().and_then(|w| w.slot());
@@ -175,8 +178,16 @@ pub async fn create_envelope(
     };
     let mut checked = check_definition(definition, slot, &*state.converter)?;
     crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
+    let (rules, account_fields) = account_rules(&state, caller.account.id).await?;
+    let codes = checked.recipients.iter();
+    let mut codes = codes.filter_map(|r| r.access_code.as_ref());
+    codes.try_for_each(|code| rules.check_access_code(code))?;
     let envelope_id = EnvelopeId::new();
-    let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
+    let fields = copy_fields(envelope_id, &account_fields, &checked.custom_fields)?;
+    if checked.send {
+        require_filled(&account_fields, &fields)?;
+    }
+    let tabs = definition_tabs(envelope_id, &checked, &signer_tabs, rules.tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
     let now = now_millis(&*state.oauth.clock);
 
@@ -226,6 +237,7 @@ pub async fn create_envelope(
         custom_fields,
         document_preps,
         tabs,
+        switches: rules.tabs,
         notification,
         preparation: None,
         draft,
@@ -317,13 +329,13 @@ struct CheckedDefinition {
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
     transform_pdf_fields: bool,
-    envelope_id_stamping: bool,
+    /// None: as the account says.
+    envelope_id_stamping: Option<bool>,
 }
 
 /// `status` (`created` when absent, or `sent`, in any case, D-0181; anything
 /// else is `INVALID_REQUEST_PARAMETER`), `allowReassign` (only `false`), the
-/// documents, recipients and custom fields. An absent `envelopeIdStamping`
-/// is `false`.
+/// documents, recipients and custom fields.
 fn check_definition(
     d: EnvelopeDefinition,
     slot: Option<u32>,
@@ -344,7 +356,7 @@ fn check_definition(
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
     if send {
         require_ordinary_send(
-            custom_fields.iter().map(|f| f.name.as_str()),
+            custom_fields.iter().filter_map(|f| f.name.as_deref()),
             recipients.iter().any(|r| {
                 incomplete_role(
                     &r.role_name,
@@ -365,7 +377,7 @@ fn check_definition(
         recipients,
         custom_fields,
         transform_pdf_fields,
-        envelope_id_stamping: d.envelope_id_stamping.unwrap_or(false),
+        envelope_id_stamping: d.envelope_id_stamping,
     })
 }
 
@@ -430,6 +442,7 @@ fn definition_tabs(
     envelope_id: EnvelopeId,
     checked: &CheckedDefinition,
     signer_tabs: &[ParsedTabs],
+    switches: TabSwitches,
 ) -> Result<TabWrites, ApiError> {
     let signers: Vec<u32> = checked
         .recipients
@@ -455,6 +468,7 @@ fn definition_tabs(
         pages: &pages,
         tabs: &[],
         sources: &[],
+        switches,
     };
     let mut all = TabWrites::default();
     for (holder, parsed) in signers.into_iter().zip(signer_tabs) {
@@ -534,13 +548,16 @@ struct NewEnvelope {
     email_subject: String,
     email_blurb: String,
     transform_pdf_fields: bool,
-    envelope_id_stamping: bool,
+    /// None: as the account says.
+    envelope_id_stamping: Option<bool>,
     recipients: Vec<NewRecipient>,
     custom_fields: Vec<NewCustomField>,
     /// The preparation state of each document.
     document_preps: Vec<DocumentPrepRow>,
     /// The signers' fixed tabs and `pending` anchor sources.
     tabs: TabWrites,
+    /// The types that a form\'s fields can become.
+    switches: TabSwitches,
     /// The envelope's `eventNotification`.
     notification: Option<Settings>,
     /// The rows of a send's preparation, written after the tabs.
@@ -673,6 +690,7 @@ fn create_work(new: &NewEnvelope, inputs: Vec<PreparedInput>) -> PrepareWork {
         &new.tabs.tabs,
         &new.tabs.sources,
         recipients,
+        new.switches,
         None,
     )
 }
@@ -723,7 +741,7 @@ async fn commit_new(
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
-    let mut taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
+    let (mut taken, _) = write_rows(&mut *tx, &target, &new, &rows, None, &blobs, &audit).await?;
     let events: Vec<_> = new
         .sent
         .iter()
@@ -738,24 +756,26 @@ async fn commit_new(
         .collect();
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     if new.sent.is_some() && state.preparer.trial() {
-        let before = rows.prep.completion_budget;
         for run in 1..=crate::write::ATTEMPTS {
             let prep = crate::complete::trial(tx, &target, new.deadline).await?;
             // The rows are written again with the trial's budget, so that the
             // preparation state is written once (spec §4 of #73).
-            rows.prep.completion_budget = prep.row().completion_budget;
+            let budget = prep.row().completion_budget;
             tx = state.store.begin().await.map_err(store_error)?;
-            taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
-            if crate::complete::accept_trial(&mut *tx, &target, &prep, before).await? {
+            let mut written;
+            (taken, written) =
+                write_rows(&mut *tx, &target, &new, &rows, budget, &blobs, &audit).await?;
+            // Not if the account's settings or fields have changed what is written.
+            if crate::complete::accept_trial(&mut *tx, &target, &prep, None).await? {
                 break;
             }
             if run == crate::write::ATTEMPTS {
                 return Err(ApiError::Busy.into());
             }
-            // The next trial runs on the budget that was read, not on this
-            // trial's (rolled back with the trial's transaction).
-            rows.prep.completion_budget = before;
-            crate::complete::save_budget(&mut *tx, &target, &rows.prep).await?;
+            // The next trial runs without a budget, not on this trial's
+            // (rolled back with the trial's transaction).
+            written.completion_budget = None;
+            crate::complete::save_budget(&mut *tx, &target, &written).await?;
         }
     }
     commit_route(
@@ -773,6 +793,18 @@ async fn commit_new(
         .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&state.blobs, &taken).await;
     Ok(summary)
+}
+
+/// The account's settings and custom fields before a create, in a transaction of
+/// their own. Its write reads them again.
+async fn account_rules(
+    state: &ApiState,
+    account: AccountId,
+) -> Result<(Rules, AccountFields), ApiError> {
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let read = rules_and_fields(&mut *tx, state, account).await?;
+    tx.rollback().await.map_err(store_error)?;
+    Ok(read)
 }
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
@@ -956,13 +988,10 @@ fn converted_row(row: DocumentRow, pdf: &BlobMeta) -> DocumentRow {
 /// The rows of a new envelope.
 struct Rows {
     envelope: EnvelopeRow,
-    /// Its preparation state: `envelopeIdStamping`, nothing else yet.
-    prep: EnvelopePrepRow,
     documents: Vec<DocumentRow>,
     /// The preparation state of each document, written after the documents.
     document_preps: Vec<DocumentPrepRow>,
     recipients: Vec<RecipientRow>,
-    custom_fields: Vec<CustomFieldRow>,
     /// Written after the recipients they belong to.
     tabs: TabWrites,
     /// The rows of a send's preparation, written after the tabs.
@@ -1070,24 +1099,6 @@ impl Rows {
                 host: r.host()?,
             });
         }
-        let custom_fields = new
-            .custom_fields
-            .iter()
-            .map(|f| CustomFieldRow {
-                envelope_id,
-                field_id: f.field_id,
-                kind: f.kind.to_owned(),
-                name: f.name.clone(),
-                value: f.value.clone(),
-                show: f.show,
-                required: f.required,
-                list_items: f.list_items.clone(),
-            })
-            .collect();
-        let prep = EnvelopePrepRow {
-            envelope_id_stamping: new.envelope_id_stamping,
-            ..EnvelopePrepRow::default()
-        };
         // Every tab row names this envelope and one of its signers (point 6
         // of the Task 9b review: what the store does not check).
         let signer = |id: u32| {
@@ -1113,11 +1124,9 @@ impl Rows {
         }
         Ok(Rows {
             envelope,
-            prep,
             documents,
             document_preps: new.document_preps.clone(),
             recipients,
-            custom_fields,
             tabs: new.tabs.clone(),
             preparation: None,
             enqueue: false,
@@ -1170,15 +1179,17 @@ fn audit_events(
 /// Writes every row of a new envelope in `tx`: a send's preparation after
 /// its tabs and sources, a draft's prepare job before the audit events. A
 /// row the store did not write (`false`) is a server fault. Returns the
-/// metas the preparation took, for deletion after the commit.
+/// metas the preparation took, for deletion after the commit, and the
+/// preparation state, with the account's stamping and `completion_budget`.
 async fn write_rows(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     new: &NewEnvelope,
     rows: &Rows,
+    completion_budget: Option<i64>,
     metas: &[&BlobMeta],
     audit: &[AuditEventRow],
-) -> Result<Vec<BlobMeta>, ApiError> {
+) -> Result<(Vec<BlobMeta>, EnvelopePrepRow), ApiError> {
     let account = target.account().id;
     let viewer = target.viewer();
     let envelope_id = rows.envelope.id;
@@ -1192,11 +1203,29 @@ async fn write_rows(
             ))
         }
     };
+    let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
+    if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
+        rules.require_embedded()?;
+    }
+    let custom_fields = copy_fields(envelope_id, &account_fields, &new.custom_fields)?;
+    if new.sent.is_some() {
+        require_filled(&account_fields, &custom_fields)?;
+    }
+    // They may have been turned off since the fields were made.
+    let sent = rows.tabs.tabs.iter().map(|t| t.tab_type);
+    let sources = rows.tabs.sources.iter().map(|s| s.tab_type);
+    rules.require_tabs(sent.chain(sources))?;
+    rules.require_tabs(rows.preparation.iter().flat_map(|p| p.made()))?;
     tx.insert_envelope(account, &rows.envelope)
         .await
         .map_err(store_error)?;
+    let prep = EnvelopePrepRow {
+        envelope_id_stamping: new.envelope_id_stamping.unwrap_or(rules.stamping),
+        completion_budget,
+        ..EnvelopePrepRow::default()
+    };
     written(
-        tx.set_envelope_prep(account, &viewer, envelope_id, &rows.prep)
+        tx.set_envelope_prep(account, &viewer, envelope_id, &prep)
             .await
             .map_err(store_error)?,
     )?;
@@ -1243,7 +1272,7 @@ async fn write_rows(
     if let Some(preparation) = &rows.preparation {
         taken = write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?;
     }
-    for field in &rows.custom_fields {
+    for field in &custom_fields {
         written(
             tx.insert_custom_field(account, &viewer, envelope_id, field)
                 .await
@@ -1271,7 +1300,8 @@ async fn write_rows(
         let held = new.workflow.as_ref().is_some_and(|edit| edit.held());
         let released = rows.envelope.sent_at.filter(|_| !held);
         let released = released.map(crate::write::millis);
-        crate::notices::start_clocks(target, &mut policy, new.notice, released)?;
+        let defaults = &rules.notification;
+        crate::notices::start_clocks(target, &mut policy, new.notice, defaults, false, released)?;
     }
     let steps = new.workflow.as_ref().map_or(&[][..], |edit| &edit.steps);
     if let Some(edit) = &new.workflow {
@@ -1322,7 +1352,7 @@ async fn write_rows(
             crate::timers::set_expiry(tx, &w, w.expires_at).await?;
         }
     }
-    Ok(taken)
+    Ok((taken, prep))
 }
 
 // --------------------------------------------------------------------- get
@@ -1536,8 +1566,7 @@ pub async fn put_envelope(
     let ignored = crate::fields::check_update_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
     let now = now_millis(&*state.oauth.clock);
-    let default = state.config.default_expiry_days;
-    let update = check_update(&query, body.parse()?, default, now)?;
+    let update = check_update(&query, body.parse()?, now)?;
     drop(body);
 
     let writer = caller.writer();
@@ -1600,7 +1629,6 @@ struct Update {
 fn check_update(
     query: &UpdateQuery,
     body: EnvelopeUpdate,
-    default: u16,
     now: OffsetDateTime,
 ) -> Result<Update, ApiError> {
     if body.allow_reassign == Some(true) {
@@ -1636,7 +1664,7 @@ fn check_update(
     Ok(Update {
         notice: body
             .notification
-            .map(|v| crate::notices::resolve_notification(v, default))
+            .map(crate::notices::resolve_notification)
             .transpose()?,
         workflow,
         action,
@@ -1688,6 +1716,13 @@ impl Update {
         }
         if !fields.is_empty() && (!draft || row.folder == Folder::RecycleBin) {
             return Err(ApiError::EnvelopeInvalidStatus);
+        }
+        // They get no email: without the sender's app they would be stuck.
+        if draft
+            && self.action == Some(Action::Send)
+            && fresh.recipients.iter().any(|r| r.client_user_id.is_some())
+        {
+            fresh.rules()?.require_embedded()?;
         }
         let summary = EnvelopeUpdateSummary {
             envelope_id: row.id.to_string(),
@@ -1957,7 +1992,6 @@ pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> 
             status: Some("sent".into()),
             ..Default::default()
         },
-        target.state.config.default_expiry_days,
         target.now,
     )?;
     send_draft(target, &update).await.map(|_| ())
@@ -1972,7 +2006,7 @@ async fn send_draft(
 ) -> Result<EnvelopeUpdateSummary, ApiError> {
     let start = Instant::now();
     for _ in 0..SEND_ATTEMPTS {
-        match send_once(target, update, start).await {
+        match Box::pin(send_once(target, update, start)).await {
             Err(WriteError::Lost) => {}
             done => return done.map_err(ApiError::from),
         }
@@ -2021,6 +2055,7 @@ async fn prepare_send(
         &gathered.tabs,
         &gathered.sources,
         recipients,
+        fresh.rules()?.tabs,
         blocked,
     );
     let prepared = prepare(state, account.id, &work, deadline).await?;
@@ -2101,9 +2136,10 @@ async fn send_once(
             )
         }),
     )?;
+    require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
     update.change(fresh, target.now)?;
 
-    let (work, prepared, pdfs, deadline) = prepare_send(target, &gathered, start).await?;
+    let (work, prepared, pdfs, deadline) = Box::pin(prepare_send(target, &gathered, start)).await?;
     let pdfs = put_pdfs(state, account, pdfs).await?;
     let copies = match crate::prepare::put_working_copies(state, account, &prepared).await {
         Ok(copies) => copies,
@@ -2142,6 +2178,8 @@ async fn send_once(
     };
     // The version is that of `fresh`, so its documents are the ones converted.
     let written = write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
+        fresh.rules()?.require_tabs(preparation.made())?;
+        require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
         let mut change = update.change(fresh, write.now)?;
         for (doc, pdf) in fresh.documents.iter().zip(&pdfs) {
             if let Some(pdf) = pdf {

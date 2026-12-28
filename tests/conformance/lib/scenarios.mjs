@@ -213,7 +213,21 @@ async function download(call, api, { envelopeId, documents }, inspect) {
   documents.forEach(({ documentId }, i) => same("archive file", pages.archive[i].base64 === files[documentId], true));
 }
 
+// Our own check: the SDK reads the account's settings, sends them all back,
+// changes one and reads them again.
+async function settings(call, api) {
+  const before = await api.get("/settings");
+  const [first, second] = ["yyyy-MM-dd", "dd.MM.yyyy"];
+  const signDateFormat = before.signDateFormat === first ? second : first;
+  const { data } = await call({ signDateFormat });
+  same("a plain request, after it", await api.get("/settings"), { ...before, signDateFormat });
+  const shown = pick(["signDateFormat", "inPersonSigningEnabled", "envelopeIntegrationEnabled"]);
+  same("the SDK, before", shown(data.before), shown(before));
+  same("the SDK, after", shown(data.after), { ...shown(before), signDateFormat });
+}
+
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if (number === "settings") return settings(call, api);
   if (number >= 14 && number <= 21) return workflow(number, call, api, made, browser, returnUrl, language);
   if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser, returnUrl);
   if (number === 3) {

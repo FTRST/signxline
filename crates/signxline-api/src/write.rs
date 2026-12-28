@@ -121,7 +121,7 @@ use signxline_core::geometry::{PageBox, on_page};
 use signxline_core::mail::{self, MailRecipient, MailSide, MailTo};
 use signxline_core::{AccountId, BlobId, EnvelopeId, TabId, UserId};
 use signxline_store::{
-    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
+    Account, AccountFields, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
     CustomFieldRow, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, Derived, Detach, DocumentPrepRow,
     DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, MailRow, MailStatus, MailTarget,
     NewJob, PageRow, Placed, RecipientAt, RecipientRow, SessionGrant, SigningSessionRow,
@@ -130,6 +130,7 @@ use signxline_store::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::account_settings::{Rules, rules, rules_and_fields};
 use crate::connect;
 use crate::entry;
 use crate::envelopes::{now_millis, store_error};
@@ -380,6 +381,10 @@ pub struct Fresh {
     /// The envelope's preparation state (`envelopeIdStamping`, Plan 1.4b spec
     /// §4).
     pub(crate) prep: EnvelopePrepRow,
+    /// Set in a sender's write only ([`Fresh::rules`]).
+    pub(crate) rules: Option<Rules>,
+    /// Read with them.
+    pub(crate) account_fields: Option<AccountFields>,
     /// The signer's session as this transaction found it. None for a user.
     pub session: Option<SigningSessionRow>,
     /// The signer's own tabs, by `seq`: a radio group and each of its radios
@@ -525,6 +530,28 @@ impl Fresh {
             .is_some_and(|p| p.failure_code.is_some())
     }
 
+    /// The account's settings, read in the transaction of the write.
+    pub(crate) fn rules(&self) -> Result<&Rules, ApiError> {
+        let missing = || ApiError::internal("write", &"the account's settings were not read");
+        self.rules.as_ref().ok_or_else(missing)
+    }
+
+    /// The account's custom fields, read with [`Fresh::rules`].
+    pub(crate) fn account_fields(&self) -> Result<&AccountFields, ApiError> {
+        let missing = || ApiError::internal("write", &"the account's fields were not read");
+        self.account_fields.as_ref().ok_or_else(missing)
+    }
+
+    /// For a write that rests on what `first`, the rules of an earlier read,
+    /// allowed: with others now it loses, as when the envelope has changed.
+    pub(crate) fn check_rules(&self, first: &Rules) -> Result<(), ApiError> {
+        if self.rules()? == first {
+            Ok(())
+        } else {
+            Err(ApiError::EnvelopeInvalidStatus)
+        }
+    }
+
     pub fn policy(&self) -> Result<Option<signxline_store::WorkflowRow>, ApiError> {
         if let Some(row) = &self.workflow {
             if row.account_id != self.envelope.account_id || row.envelope_id != self.envelope.id {
@@ -630,7 +657,15 @@ impl Fresh {
                 &"a signer's session is not checked",
             ));
         }
-        Fresh::read_held(tx, target).await
+        let mut fresh = Fresh::read_held(&mut *tx, target).await?;
+        // The rest does nothing that the settings are about.
+        if target.is_caller() || target.writer.bulk || target.writer.job.is_some() {
+            let account = target.account().id;
+            let (rules, fields) = rules_and_fields(tx, target.state, account).await?;
+            fresh.rules = Some(rules);
+            fresh.account_fields = Some(fields);
+        }
+        Ok(fresh)
     }
 
     /// [`Fresh::read`] for a signer too, without checking anything: only for a
@@ -794,6 +829,8 @@ impl Fresh {
                 documents,
                 custom_fields,
                 prep,
+                rules: None,
+                account_fields: None,
                 session: None,
                 tabs,
                 signing_values,
@@ -1613,14 +1650,16 @@ where
     T: Send,
     F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
 {
+    // On the heap, as every write goes through it: in a debug build it takes much
+    // of a thread's stack.
     match retry {
-        Retry::Never { version } => attempt(target, Some(version), read_held, &f).await,
+        Retry::Never { version } => Box::pin(attempt(target, Some(version), read_held, &f)).await,
         Retry::Fresh => {
             for run in 0..ATTEMPTS {
                 if run > 0 {
                     tokio::time::sleep(RETRY_WAIT * run).await;
                 }
-                match attempt(target, None, read_held, &f).await {
+                match Box::pin(attempt(target, None, read_held, &f)).await {
                     Err(WriteError::Lost) => {}
                     done => return done,
                 }
@@ -2106,7 +2145,9 @@ where
         } else {
             released.or(envelope.sent_at.map(millis))
         };
-        crate::notices::start_clocks(target, &mut policy, change.notice, base)?;
+        let defaults = &fresh.rules()?.notification;
+        let was_sent = fresh.envelope.sent_at.is_some();
+        crate::notices::start_clocks(target, &mut policy, change.notice, defaults, was_sent, base)?;
     }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
@@ -2573,7 +2614,8 @@ async fn apply_locked(
     let mut policy = Some(policy);
     if dispatched {
         let now = Some(millis(target.now));
-        crate::notices::start_clocks(target, &mut policy, None, now)?;
+        let defaults = rules(&mut *tx, target.state, account).await?.notification;
+        crate::notices::start_clocks(target, &mut policy, None, &defaults, true, now)?;
     }
     let mut policy = policy.ok_or(ApiError::Internal)?;
     if envelope.sent_at.is_none() {
@@ -3617,6 +3659,13 @@ pub(crate) struct PreparationWrite {
 }
 
 impl PreparationWrite {
+    /// The fields that forms make with this write.
+    pub(crate) fn made(&self) -> impl Iterator<Item = signxline_store::TabKind> {
+        self.documents
+            .iter()
+            .flat_map(|d| d.tabs.iter().map(|t| t.tab_type))
+    }
+
     fn job_details(&self) -> BTreeMap<String, String> {
         self.audit_details().unwrap_or_else(|| {
             let ids = self

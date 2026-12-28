@@ -154,6 +154,16 @@ sealed class Driver
                 return new { envelopeId = SetDocumentVisibility.SendEnvelopeWithEnvelopeVisibility(
                     email, name, secondEmail, secondName, ccEmail, ccName,
                     token, basePath, account, Pdf, Plan, Source + "doc_1.html") };
+            // Not an example: signxline's own check of the SDK.
+            case "settings":
+                var client = new DocuSign.eSign.Client.DocuSignClient(basePath);
+                client.Configuration.DefaultHeader.Add("Authorization", "Bearer " + token);
+                var accounts = new DocuSign.eSign.Api.AccountsApi(client);
+                var before = accounts.ListSettings(account);
+                accounts.UpdateSettings(account, before);
+                accounts.UpdateSettings(account, new DocuSign.eSign.Model.AccountSettingsInformation
+                    { SignDateFormat = (string)page["signDateFormat"] });
+                return new { data = new { before, after = accounts.ListSettings(account) } };
             default:
                 throw new Exception($"no driver for scenario {scenario}");
         }

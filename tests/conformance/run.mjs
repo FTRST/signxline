@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 21>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <1 to 21, or settings>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -15,7 +15,8 @@
 // what `prepare` fetches (.cache here).
 //
 // A run leaves its report, with a log for each cell that ran, in `report` in the
-// cache. Only a full run of the pins can populate the release matrix.
+// cache. `settings` is a check of our own with the SDKs, which the report keeps
+// apart from the examples. Only a full run of the pins can populate the release matrix.
 // Exit status: 0 for success, 1 for failure, 2 if unable to start, 3 if incomplete.
 
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
@@ -33,8 +34,8 @@ import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "
 import { driverOf, HOST } from "./lib/driver.mjs";
 import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
-import { isSettled, kindOf, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
-import { checkSeal, orderOf, prepareValidators, runParts, suiteTests } from "./lib/sealed.mjs";
+import { isSettled, kindOf, OWN, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
+import { checkSeal, orderOf, ownOf, prepareValidators, runOwn, runParts, suiteTests } from "./lib/sealed.mjs";
 import { FaultyExample, RETURN, runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
@@ -518,11 +519,14 @@ function tell(found, languages, program) {
     const more = result === "pass" ? "" : `: ${found.cells[i].reason || reason}`;
     console.log(hide(`${language} ${scenario} (${SCENARIOS[scenario - 1]}): ${shown[result]}${more}`));
   }
+  for (const { check, language, result, reason } of found.own) {
+    console.log(hide(`${language}, ${OWN[check]}: ${shown[result]}${result === "pass" ? "" : `: ${reason}`}`));
+  }
   console.log(`report: ${join(report, "report.json")}`);
-  if (all.some(({ result }) => result === "fail")) {
+  if ([...all, ...found.own].some(({ result }) => result === "fail")) {
     return 1;
   }
-  if (all.every(isSettled)) {
+  if (all.every(isSettled) && found.own.every(({ result }) => result === "pass")) {
     console.log(`${all.filter(cell => cell.result === "pass").length} of ${all.length} cells passed (${found.kind}, ${found.mode}).`);
     return 0;
   }
@@ -544,9 +548,12 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
   const cells = languages.flatMap(language => order.map(number => ({
     cell: { language, scenario: number, result: "pass", reason: "", runs: [] }, logs: [],
   })));
+  const ownChecks = languages.flatMap(language => ownOf(scenario, prod).map(check => ({
+    cell: { check, language, result: "pass", reason: "", runs: [] }, logs: [],
+  })));
   const sources = [];
   const queue = [...languages];
-  const total = cells.reduce((sum, { cell }) => sum + required(cell.scenario).length, 0);
+  const total = cells.reduce((sum, { cell }) => sum + required(cell.scenario).length, ownChecks.length);
   let finished = 0;
   function progress(name) {
     console.log(`[${++finished}/${total}] ${name}`);
@@ -558,9 +565,10 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
       const signed = own.filter(({ cell }) => required(cell.scenario).some(run => run.level));
       // Separate projects give each language and level its own DNS aliases,
       // account, mail folder and keys. Keep only one level in memory at once.
-      if (signed.length) await serverRun(language, images, pins, signed, prod, "B-B", progress);
+      if (signed.length) await serverRun(language, images, pins, signed, [], prod, "B-B", progress);
       if (signalled || crashed) throw new Error("stopped");
-      sources.push(await serverRun(language, images, pins, own, prod, signed.length ? "B-T" : null, progress));
+      const checks = ownChecks.filter(item => item.cell.language === language);
+      sources.push(await serverRun(language, images, pins, own, checks, prod, signed.length ? "B-T" : null, progress));
     }
   }
   const ended = await Promise.allSettled(Array.from({ length: Math.min(jobs, languages.length) }, worker));
@@ -573,15 +581,16 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
     pins, sources, image: images.server, mode: prod ? "prod" : "dev",
     kind, content, namedImage: process.env.SIGNXLINE_IMAGE || undefined,
     cells: cells.map(({ cell }) => cell),
+    own: ownChecks.map(({ cell }) => cell),
   };
   if (content && (await readCheckout(root, true)).content !== content) {
     throw new Error("The checkout changed during this run. Run full conformance again.");
   }
-  await keepReport(found, cells);
+  await keepReport(found, [...cells, ...ownChecks]);
   return tell(found, languages, images.program);
 }
 
-async function serverRun(language, images, pins, cells, prod, level, progress) {
+async function serverRun(language, images, pins, cells, checks, prod, level, progress) {
   const timestamp = level === "B-T";
   const pin = pins.sources[language];
   const project = `signxline-conformance-${randomBytes(6).toString("hex")}`;
@@ -636,7 +645,9 @@ async function serverRun(language, images, pins, cells, prod, level, progress) {
     const app = JSON.parse(await readFile(join(dir, "trust/app.json"), "utf8"));
     const api = await connect(`${project}-client-1`, app, await readFile(join(dir, "trust/app.key"), "utf8"));
     const context = { project, dir, language, app, api, prod, pin };
-    await runParts(cells, level, runners.length ? runPart.bind(null, context) : null, progress);
+    const perform = runners.length ? runPart.bind(null, context) : null;
+    await runParts(cells, level, perform, progress);
+    await runOwn(checks, perform, progress);
 
     // Once more, before any result is told: a container could have been given
     // another network in the meantime.
@@ -736,8 +747,8 @@ function parse(args) {
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[01])$/.test(values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 21`);
+  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[01])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 21, and there is ${Object.keys(OWN).join(", ")}`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");

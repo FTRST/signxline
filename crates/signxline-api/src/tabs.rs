@@ -92,7 +92,7 @@ use signxline_core::tabs::numerical::{
 use signxline_core::tabs::{
     Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_ITEMS_IN_TAB, MAX_TABS_PER_ENVELOPE,
     MAX_TABS_PER_REQUEST, Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule,
-    Tab, TabContext, TabError, TabInput, TabProps, TabType, Units, check_tab,
+    Tab, TabContext, TabError, TabInput, TabProps, TabSwitches, TabType, Units, check_tab,
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
@@ -100,6 +100,7 @@ use signxline_store::{
     SourceState, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, Tx, Viewer,
 };
 
+use crate::account_settings::{Rules, require_tab};
 use crate::envelopes::{
     PathParams, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
 };
@@ -855,6 +856,8 @@ pub struct EnvelopeTabs<'a> {
     pub pages: &'a BTreeMap<u32, Vec<PageBox>>,
     pub tabs: &'a [TabRow],
     pub sources: &'a [AnchorSourceRow],
+    /// The types that can be added.
+    pub switches: TabSwitches,
 }
 
 /// A core refusal as the API's error: the path of the field, or the
@@ -970,6 +973,7 @@ pub fn plan(
         if !env.draft {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
+        require_tab(&env.switches, item.tab_type)?;
         if item.bad_long_currency {
             return Err(ApiError::InvalidParameterAt {
                 path: format!("{}.localePolicy.useLongCurrencyFormat", item.path()),
@@ -1424,6 +1428,7 @@ pub(crate) async fn place_after_send(
             // No `tabLabel` matching after the send: no transform runs.
             senders: Vec::new(),
             recipients: Vec::new(),
+            switches: TabSwitches::ON,
             stored_tab_count: others,
             blocked: None,
         };
@@ -2656,6 +2661,7 @@ fn post_on_draft(
         pages: &held.pages,
         tabs: &held.tabs,
         sources: &held.sources,
+        switches: fresh.rules()?.tabs,
     };
     let mut added = TabWrites::default();
     let mut answers = Vec::with_capacity(call.parsed.items.len());
@@ -2682,6 +2688,7 @@ fn post_on_draft(
 /// one result per item; and the documents that read opened.
 struct Posted {
     version: u64,
+    rules: Rules,
     items: Vec<Result<PlacedTabs, ApiError>>,
     sent: SentEnvelope,
 }
@@ -2713,6 +2720,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
         return Err(ApiError::EnvelopeInvalidStatus);
     }
     let holder = signer_of(&fresh, &call.recipient)?.recipient_id;
+    let rules = fresh.rules()?.clone();
     let takes = takes_tabs(&fresh.state(), holder);
     // Only a caller's request places tabs after the send (fail closed).
     if !target.is_caller() {
@@ -2737,6 +2745,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             pages: &pages,
             tabs: &held.tabs,
             sources: &held.sources,
+            switches: rules.tabs,
         };
         let planned = plan(&env, &added, holder, &one_item(item), false);
         let placed = match planned {
@@ -2772,6 +2781,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
     }
     Ok(Posted {
         version: fresh.envelope.version,
+        rules,
         items,
         sent,
     })
@@ -2787,6 +2797,7 @@ fn post_after_send(
     call: &TabCall,
     posted: &Posted,
 ) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_rules(&posted.rules)?;
     fresh.check_open()?;
     let row = signer_of(fresh, &call.recipient)?;
     let guid = row.recipient_id_guid.to_string();
@@ -4164,6 +4175,7 @@ mod tests {
             pages,
             tabs,
             sources,
+            switches: TabSwitches::ON,
         }
     }
 
