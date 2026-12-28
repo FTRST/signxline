@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { attempt, isMain, oneLine, report } from "./lib/cli.mjs";
@@ -33,6 +33,7 @@ import { isAllowed } from "./npm-licences.mjs";
 const APP = fileURLToPath(new URL("../", import.meta.url));
 const REPOSITORY = fileURLToPath(new URL("../../../", import.meta.url));
 const COPIED = fileURLToPath(new URL("licence-texts/", import.meta.url));
+const ENGINE_TEXTS = fileURLToPath(new URL("engine-texts/", import.meta.url));
 const SRC_TAURI = join(APP, "src-tauri");
 const GEN = join(SRC_TAURI, "gen");
 
@@ -46,6 +47,14 @@ const INSTALL = `cargo install --locked cargo-about --version ${ABOUT_VERSION} -
 
 const OWN_CRATE = "signxline-desktop";
 const CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index";
+
+// The crates of this repository that the app uses by path. They are signxline itself, so
+// their texts are the repository's LICENSE and NOTICE. No other crate may come from
+// anywhere but crates.io.
+export const OWN_ENGINE = ["signxline-core", "signxline-fonts", "signxline-pdf", "signxline-seal"];
+// The files in `engine-texts` that a crate of the engine needs beside those two. The
+// fonts of signxline-fonts are under the SIL Open Font License.
+export const ENGINE_ADDITIONS = new Map([["signxline-fonts", ["OFL-1.1.txt"]]]);
 
 // The texts in `licence-texts`, for crates that come without one. `source` is where
 // the text was copied from. The page of objc2 only names the licence, and the file
@@ -230,16 +239,42 @@ function nameOf({ name, version }) {
   return `${name} ${version}`;
 }
 
+// Whether the folder has the file, also in a subfolder, but isn't the file itself.
+function isInside(folder, file) {
+  const path = relative(resolve(folder), resolve(file));
+  return path !== "" && !path.startsWith("..") && !isAbsolute(path);
+}
+
+// Whether the crate is one of the engine: a listed name, by path, with its manifest in
+// the repository but not in the app's own folder, and under signxline's licence. Only
+// when `engine` says where the repository is.
+function isEngine(crate, engine) {
+  if (engine === undefined || !OWN_ENGINE.includes(crate.name) || crate.source !== null) {
+    return false;
+  }
+  if (crate.license !== "Apache-2.0" || typeof crate.manifest_path !== "string") {
+    return false;
+  }
+  const manifest = crate.manifest_path;
+  return (
+    isAbsolute(manifest) &&
+    isInside(engine.repository, manifest) &&
+    !isInside(join(engine.repository, "apps", "desktop"), manifest)
+  );
+}
+
 // The crates in the JSON of cargo-about, each with its folder and the texts that were
 // found. `missing` has the licences for which cargo-about found no file and filled in
 // the standard text. For Apache-2.0 that is the licence itself. Any other one is a
 // template without the copyright line.
-function readCrates(problems, about) {
+function readCrates(problems, about, engine) {
   const crates = new Map();
   for (const { package: crate, license: licence } of about.crates) {
     if (crate.name !== OWN_CRATE) {
-      // The notices say that the source is there.
-      if (crate.source !== CRATES_IO) {
+      // The notices say that the source is there. That of the engine is in this
+      // repository.
+      const isOwn = isEngine(crate, engine);
+      if (crate.source !== CRATES_IO && !isOwn) {
         problems.push(`${nameOf(crate)}: it isn't from crates.io`);
       }
       const folder = dirname(crate.manifest_path);
@@ -251,6 +286,7 @@ function readCrates(problems, about) {
         folder,
         texts: new Set(),
         missing: new Set(),
+        isEngine: isOwn,
       });
     }
   }
@@ -283,15 +319,28 @@ function hasLicence(texts, id, expression) {
   });
 }
 
+// The names of the files in a folder. One that isn't there has none.
+function readFolder(folder) {
+  try {
+    return readdirSync(folder);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+}
+
 // Takes the JSON of cargo-about, a table like `COPIED_TEXTS` and the folder with its
 // files, and a list like `LEFT_OUT`. Returns the crates with their texts, without our own
-// one.
-export function rustPackages(problems, about, { table, folder, leftOut = [] }) {
+// one. With `engine`, the folder of the repository and that of the files of
+// `ENGINE_ADDITIONS`, the crates of `OWN_ENGINE` may come from there.
+export function rustPackages(problems, about, { table, folder, leftOut = [], engine }) {
   if (!isObject(about) || !Array.isArray(about.crates) || !Array.isArray(about.licenses)) {
     problems.push("cargo about: its output is not a list of crates and licences");
     return [];
   }
-  const crates = readCrates(problems, about);
+  const crates = readCrates(problems, about, engine);
   if (crates.length === 0) {
     problems.push("cargo about: there is no crate in its output");
     return [];
@@ -309,6 +358,15 @@ export function rustPackages(problems, about, { table, folder, leftOut = [] }) {
     const own = readTexts(crate.folder, LICENCE_FILE);
     return own.length > 0 ? own : copiedTexts(crate.name, false);
   };
+  // Those of signxline itself, beside what was found for the crate.
+  const engineTexts = (crate) =>
+    crate.isEngine
+      ? [
+          readText(engine.repository, "LICENSE"),
+          readText(engine.repository, "NOTICE"),
+          ...(ENGINE_ADDITIONS.get(crate.name) ?? []).map((file) => readText(engine.folder, file)),
+        ]
+      : [];
 
   const packages = [];
   for (const crate of crates) {
@@ -322,7 +380,7 @@ export function rustPackages(problems, about, { table, folder, leftOut = [] }) {
           throw new Error(`there is no text of ${id}`);
         }
       }
-      const added = copiedTexts(crate.name, true);
+      const added = [...copiedTexts(crate.name, true), ...engineTexts(crate)];
       const { files, comments } = readInnerTexts(crate);
       const isLeftOut = (text) => {
         const rows = leftOut.filter((row) => row.crate === crate.name);
@@ -353,6 +411,14 @@ export function rustPackages(problems, about, { table, folder, leftOut = [] }) {
   for (const name of readdirSync(folder).sort()) {
     if (!files.includes(name)) {
       problems.push(`licence-texts/${name}: the table doesn't name it`);
+    }
+  }
+  if (engine !== undefined) {
+    const named = [...ENGINE_ADDITIONS.values()].flat();
+    for (const name of readFolder(engine.folder).sort()) {
+      if (!named.includes(name)) {
+        problems.push(`engine-texts/${name}: the table doesn't name it`);
+      }
     }
   }
   return packages;
@@ -502,6 +568,8 @@ The source code of each package is public, at this address with the
 name and the version from below:
 - packages marked with npm:
   https://www.npmjs.com/package/<name>/v/<version>
+- ${OWN_ENGINE.slice(0, -1).join(", ")} and ${OWN_ENGINE.at(-1)}:
+  part of signxline, https://github.com/occupysaas/signxline
 - all others: https://crates.io/crates/<name>/<version>
 
 The app also contains the standard library of Rust ${rustVersion}.
@@ -579,7 +647,12 @@ export function runCargoAbout(folderOfCrate = SRC_TAURI) {
 // problem.
 function collect(problems) {
   const rustc = process.env.RUSTC || "rustc";
-  const table = { table: COPIED_TEXTS, folder: COPIED, leftOut: LEFT_OUT };
+  const table = {
+    table: COPIED_TEXTS,
+    folder: COPIED,
+    leftOut: LEFT_OUT,
+    engine: { repository: REPOSITORY, folder: ENGINE_TEXTS },
+  };
   const crates = attempt(problems, "cargo about", () =>
     rustPackages(problems, runCargoAbout(), table),
   );
