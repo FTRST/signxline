@@ -222,8 +222,6 @@ pub(crate) struct TemplateUpdate {
     workflow: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     notification: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    event_notification: Option<serde::de::IgnoredAny>,
 }
 
 impl RequestBody for TemplateUpdate {
@@ -249,8 +247,6 @@ impl TemplateUpdate {
             Some("workflow")
         } else if self.notification.is_some() {
             Some("notification")
-        } else if self.event_notification.is_some() {
-            Some("eventNotification")
         } else if self.enforce_signer_visibility == Some(true) {
             Some("enforceSignerVisibility")
         } else {

@@ -236,8 +236,9 @@ of the fields (never their values), as a draft's is. Refused by name with
 `NOT_IMPLEMENTED_IN_THIS_RELEASE`: `purgeState` (any non-empty value),
 `shared: true`, `recipients`, `documents` and `customFields` (they change
 through their own operations, and ignoring them would leave the sender
-believing they changed), `workflow`, `notification`, `eventNotification` and
-`enforceSignerVisibility: true`. A `status` other than `created` is
+believing they changed), `workflow`, `notification` and
+`enforceSignerVisibility: true` (`envelopeTemplate` has no
+`eventNotification`). A `status` other than `created` is
 `INVALID_REQUEST_PARAMETER`; other fields are ignored. A change of a template
 in the recycle bin is `ENVELOPE_INVALID_STATUS`, as a draft's. Every written
 change of a template, through any operation, writes its row's `changed_by`
