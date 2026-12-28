@@ -151,7 +151,8 @@ fn field(account_id: AccountId, name: &str) -> AccountFieldRow {
 }
 
 pub async fn account_field_ids_not_reused(store: Arc<dyn Store>) {
-    const FIRST: u32 = 1_000_000_000;
+    const FIRST: u32 = crate::FIRST_ACCOUNT_FIELD_ID;
+    assert_eq!(FIRST, 1_000_000_000, "as the migration has it");
     migrated(&store).await;
     let (a, b) = (account("A"), account("B"));
     put_account(&store, &a).await;
@@ -171,6 +172,13 @@ pub async fn account_field_ids_not_reused(store: Arc<dyn Store>) {
     // Each account counts for itself.
     let given = tx.insert_account_field(&field(b.id, "One")).await.unwrap();
     assert_eq!(given, FIRST);
+    // The deleted one stays among those given out.
+    let fields = tx.account_fields(a.id).await.unwrap();
+    let ids: Vec<_> = fields.rows.iter().map(|f| f.field_id).collect();
+    assert_eq!(ids, [FIRST, FIRST + 2]);
+    assert_eq!(fields.ids, FIRST..FIRST + 3);
+    let none = tx.account_fields(AccountId::new()).await;
+    assert!(matches!(none, Err(StoreError::NotFound)), "{none:?}");
 }
 
 pub async fn account_fields_scoped_to_account(store: Arc<dyn Store>) {
@@ -194,8 +202,11 @@ pub async fn account_fields_scoped_to_account(store: Arc<dyn Store>) {
     theirs.name = "Area".to_owned();
     theirs.required = false;
     assert!(tx.update_account_field(&theirs).await.unwrap());
-    assert_eq!(tx.account_fields(a.id).await.unwrap(), [ours.clone()]);
-    assert_eq!(tx.account_fields(b.id).await.unwrap(), [theirs.clone()]);
+    assert_eq!(tx.account_fields(a.id).await.unwrap().rows, [ours.clone()]);
+    assert_eq!(
+        tx.account_fields(b.id).await.unwrap().rows,
+        [theirs.clone()]
+    );
     let unknown = AccountFieldRow {
         field_id: ours.field_id + 1,
         ..ours.clone()
@@ -211,7 +222,7 @@ pub async fn account_fields_scoped_to_account(store: Arc<dyn Store>) {
             .await
             .unwrap()
     );
-    assert_eq!(tx.account_fields(a.id).await.unwrap(), [ours.clone()]);
+    assert_eq!(tx.account_fields(a.id).await.unwrap().rows, [ours.clone()]);
     tx.commit().await.unwrap();
 
     // A name is there once. PostgreSQL ends the transaction with the error.

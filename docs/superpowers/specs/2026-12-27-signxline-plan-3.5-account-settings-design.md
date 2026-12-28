@@ -250,8 +250,8 @@ both places. Plan 3.2 must call it wherever it lets anyone set a password.
   from the values in force. A contradiction, such as `basic` with length 12, is
   `INVALID_REQUEST_PARAMETER`.
 - The spec file notes at the two rules on special characters that a password can't
-  hold `<`, `>` or spaces. We apply this only while one of the two is on, so a long
-  phrase with spaces stays possible under `basic`.
+  hold `<`, `>` or spaces. We apply this only while one of the two is on, as it is with
+  `medium` and `strong`. So a long phrase with spaces stays possible under `basic`.
 - Length counts characters. The limit of 1024 bytes stays (`login.rs`).
 - GET answers the `…Metadata` objects with their documented bounds:
   `minimumPasswordLengthMetadata` 6 and 15, and the four types in
@@ -321,6 +321,8 @@ The sender sets a value by sending the field in `customFields`:
   another name is `INVALID_REQUEST_PARAMETER`.
 - Else an item with the same name and the same kind sets it, and keeps the `fieldId`
   the sender gave, if any.
+- An item without a `value` leaves the account's. Two items for one field are
+  `INVALID_REQUEST_PARAMETER`.
 - The same name with the other kind is `INVALID_REQUEST_PARAMETER`, as names are
   unique in an envelope.
 - For a field set in this way the account decides `show`, `required` and the items.
@@ -336,8 +338,8 @@ An account without fields behaves exactly as today.
 ### 5.3 Required fields
 
 The spec file says that senders must fill a required field before they can send. At the
-send, each account field that is `required` at that moment needs a field of its name in
-the envelope with a value that isn't blank, and for a list one of its items. Else the
+send, each account field that is `required` at that moment needs a field of its name and
+kind in the envelope with a value that isn't blank, and for a list one of its items. Else the
 send is `ENVELOPE_IS_INCOMPLETE`, and the message names the `fieldId`.
 
 - The check runs for a create with `sent`, for the send of a draft, for a scheduled

@@ -1,6 +1,8 @@
 //! What an admin sets for an account: its settings, its custom fields, and the
 //! record of each change (Plan 3.5 spec §8, §9).
 use crate::StoreError;
+use std::ops::Range;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use signxline_core::{AccountId, UserId};
@@ -34,6 +36,18 @@ pub struct AccountFieldRow {
     pub list_items: Vec<String>,
 }
 
+/// The first `field_id` that an account gives out.
+pub const FIRST_ACCOUNT_FIELD_ID: u32 = 1_000_000_000;
+
+/// The custom fields of an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountFields {
+    /// By ID, so the oldest first.
+    pub rows: Vec<AccountFieldRow>,
+    /// The IDs given out so far, those of deleted fields too.
+    pub ids: Range<u32>,
+}
+
 #[async_trait]
 pub trait AccountSettingsTx: Send {
     /// The account's settings. Until this transaction ends, no other one can
@@ -57,11 +71,8 @@ pub trait AccountSettingsTx: Send {
         account: AccountId,
     ) -> Result<Vec<(u64, AccountChange)>, StoreError>;
 
-    /// By ID, so the oldest first.
-    async fn account_fields(
-        &mut self,
-        account: AccountId,
-    ) -> Result<Vec<AccountFieldRow>, StoreError>;
+    /// `NotFound` without the account.
+    async fn account_fields(&mut self, account: AccountId) -> Result<AccountFields, StoreError>;
     /// Adds the field under a new ID, whatever `field_id` says, and returns that.
     /// An ID is never given out twice, also after a deletion. `Conflict` if the
     /// account has a field of this name.

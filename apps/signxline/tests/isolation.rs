@@ -1940,20 +1940,17 @@ fn case(op: Operation) -> Case {
             Case::new(Method::PUT, "/settings/password_rules", AdminOnly).body(|_| json!({}))
         }
         Operation::AccountCustomFieldsGetAccountCustomFields => {
-            Case::new(Method::GET, "/custom_fields", Kind::Refused)
+            Case::new(Method::GET, "/custom_fields", AccountRead)
         }
         Operation::AccountCustomFieldsPostAccountCustomFields => {
-            Case::new(Method::POST, "/custom_fields", Kind::Refused).body(|_| json!({}))
+            Case::new(Method::POST, "/custom_fields", AdminOnly).body(|_| json!({"name": "Dept"}))
         }
         Operation::AccountCustomFieldsPutAccountCustomFields => {
-            Case::new(Method::PUT, "/custom_fields/{customFieldId}", Kind::Refused)
-                .body(|_| json!({}))
+            Case::new(Method::PUT, "/custom_fields/{customFieldId}", AdminOnly).body(|_| json!({}))
         }
-        Operation::AccountCustomFieldsDeleteAccountCustomFields => Case::new(
-            Method::DELETE,
-            "/custom_fields/{customFieldId}",
-            Kind::Refused,
-        ),
+        Operation::AccountCustomFieldsDeleteAccountCustomFields => {
+            Case::new(Method::DELETE, "/custom_fields/{customFieldId}", AdminOnly)
+        }
     }
 }
 
@@ -1972,7 +1969,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{bulkSendListId}", envelope)
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
-        .replace("{customFieldId}", "1")
+        .replace("{customFieldId}", "1000000000")
         .replace("{folderId}", c.folder);
     format!("{path}{}", c.query)
 }
@@ -2170,6 +2167,22 @@ async fn connect_state(e: &Env, account: AccountId) -> String {
 
 /// The Connect configuration 1 and one HMAC key, which the Connect cases
 /// name. The delete is the last to use the configuration (`ROUTES` order).
+async fn seed_field(app: &App, account: AccountId) {
+    let mut tx = app.store.begin().await.unwrap();
+    let field = signxline_store::AccountFieldRow {
+        account_id: account,
+        field_id: 0,
+        kind: "text".to_owned(),
+        name: "Seeded".to_owned(),
+        value: String::new(),
+        show: false,
+        required: false,
+        list_items: Vec::new(),
+    };
+    tx.insert_account_field(&field).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
 async fn seed_connect(app: &App, account: AccountId) {
     let mut tx = app.store.begin().await.unwrap();
     let config = ConnectConfigRow {
@@ -2375,6 +2388,7 @@ async fn every_api_operation_isolated() {
     let t = api_tokens(&x).await;
     for account in [x.e.a, x.e.b] {
         seed_connect(&x.e._app, account).await;
+        seed_field(&x.e._app, account).await;
     }
     let mut seen = HashSet::new();
     for (method, template, op) in ROUTES {

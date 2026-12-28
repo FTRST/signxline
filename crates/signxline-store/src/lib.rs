@@ -36,7 +36,9 @@ use signxline_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-pub use account_settings::{AccountChange, AccountFieldRow, AccountSettingsTx};
+pub use account_settings::{
+    AccountChange, AccountFieldRow, AccountFields, AccountSettingsTx, FIRST_ACCOUNT_FIELD_ID,
+};
 pub use blobs::{BlobConfig, BlobError, Blobs, StaleObject};
 pub use completion::*;
 pub use connect::{

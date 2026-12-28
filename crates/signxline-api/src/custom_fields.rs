@@ -29,9 +29,10 @@ use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
-use signxline_core::envelope::{CALLER_ID_MAX, caller_id};
-use signxline_store::CustomFieldRow;
+use signxline_core::envelope::caller_id;
+use signxline_store::{AccountFields, CustomFieldRow};
 
+use crate::account_fields::{highest_own, keep_filled, next_own};
 use crate::envelopes::{client_ip, optional_json_body, path_envelope_id};
 use crate::error::{ApiError, ErrorDetails};
 use crate::guard::Caller;
@@ -118,14 +119,17 @@ pub struct CustomFieldInput {
     pub list_items: Option<Vec<String>>,
 }
 
-/// A custom field that passed the checks, with its field ID.
+/// A custom field that passed the checks. What it means beside the account's
+/// fields is for [`crate::account_fields::copy_fields`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewCustomField {
-    pub field_id: u32,
+    /// The caller's.
+    pub field_id: Option<u32>,
     /// [`TEXT`] or [`LIST`].
     pub kind: &'static str,
-    pub name: String,
-    pub value: String,
+    /// None is fine for a field of the account.
+    pub name: Option<String>,
+    pub value: Option<String>,
     pub show: bool,
     pub required: bool,
     pub list_items: Vec<String>,
@@ -133,7 +137,7 @@ pub struct NewCustomField {
 
 /// `INVALID_REQUEST_PARAMETER` for a name that is blank or longer than
 /// [`MAX_NAME_LEN`].
-fn check_name(name: &str) -> Result<(), ApiError> {
+pub(crate) fn check_name(name: &str) -> Result<(), ApiError> {
     if name.trim().is_empty() || name.len() > MAX_NAME_LEN {
         return Err(ApiError::InvalidRequestParameter);
     }
@@ -142,7 +146,7 @@ fn check_name(name: &str) -> Result<(), ApiError> {
 
 /// The custom fields of a new envelope, checked: at most [`MAX_ITEMS`], text
 /// fields first, then list fields, each in the order sent. `show` and
-/// `required` are `false` when absent, `value` empty.
+/// `required` are `false` when absent.
 pub fn check_new(input: Option<CustomFieldsInput>) -> Result<Vec<NewCustomField>, ApiError> {
     let Some(input) = input else {
         return Ok(Vec::new());
@@ -150,48 +154,32 @@ pub fn check_new(input: Option<CustomFieldsInput>) -> Result<Vec<NewCustomField>
     let items = input.by_kind();
     check_count(&items)?;
 
-    // The caller's IDs first, so that ours start above all of them.
     let mut used = HashSet::new();
-    let mut highest = 0u32;
-    let mut ids = Vec::with_capacity(items.len());
-    for (_, field) in &items {
-        match field.field_id.as_deref() {
-            None | Some("") => ids.push(None),
+    let mut names = HashSet::new();
+    let mut checked = Vec::with_capacity(items.len());
+    for (kind, field) in items {
+        let field_id = match field.field_id.as_deref() {
+            None | Some("") => None,
             Some(raw) => {
                 let id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
                 if !used.insert(id) {
                     return Err(ApiError::InvalidRequestParameter);
                 }
-                highest = highest.max(id);
-                ids.push(Some(id));
-            }
-        }
-    }
-
-    let mut names = HashSet::new();
-    let mut next = highest;
-    let mut checked = Vec::with_capacity(items.len());
-    for ((kind, field), id) in items.into_iter().zip(ids) {
-        let field_id = match id {
-            Some(id) => id,
-            None => {
-                next = next
-                    .checked_add(1)
-                    .filter(|n| *n <= CALLER_ID_MAX)
-                    .ok_or(ApiError::InvalidRequestParameter)?;
-                next
+                Some(id)
             }
         };
-        let name = field.name.unwrap_or_default();
-        check_name(&name)?;
-        if !names.insert(name.clone()) {
-            return Err(ApiError::InvalidRequestParameter);
+        let name = field.name.filter(|name| !name.trim().is_empty());
+        if let Some(name) = &name {
+            check_name(name)?;
+            if !names.insert(name.clone()) {
+                return Err(ApiError::InvalidRequestParameter);
+            }
         }
         checked.push(NewCustomField {
             field_id,
             kind,
             name,
-            value: field.value.unwrap_or_default(),
+            value: field.value,
             show: field.show.unwrap_or(false),
             required: field.required.unwrap_or(false),
             list_items: if kind == LIST {
@@ -266,7 +254,9 @@ fn field_response(row: &CustomFieldRow, list: &str) -> CustomFieldResponse {
 }
 
 /// `all` in the list each names ([`LIST`], or the text fields), in order.
-fn listed<F>(all: impl IntoIterator<Item = (&'static str, F)>) -> CustomFieldsResponse<F> {
+pub(crate) fn listed<F>(
+    all: impl IntoIterator<Item = (&'static str, F)>,
+) -> CustomFieldsResponse<F> {
     let mut out = CustomFieldsResponse {
         text_custom_fields: Vec::new(),
         list_custom_fields: Vec::new(),
@@ -451,23 +441,25 @@ fn check_edit(items: &[Named<CustomFieldInput>], fresh: &Fresh) -> Result<(), Ap
 }
 
 /// Adds the fields of `items` that can be added. Our own IDs start above
-/// every ID of the envelope and every valid one of the request.
+/// every ID of the envelope and every valid one of the request, except those
+/// that the account has given out.
 fn add(
     items: &[Named<CustomFieldInput>],
     fresh: &Fresh,
 ) -> Result<Change<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
     check_edit(items, fresh)?;
     let mut rows = fresh.custom_fields.clone();
-    let mut highest = rows.iter().map(|row| row.field_id).max().unwrap_or(0);
-    for item in items {
-        if let GivenId::Valid(id) = item.id {
-            highest = highest.max(id);
-        }
-    }
+    let account = fresh.account_fields()?;
+    let given = items.iter().filter_map(|item| match item.id {
+        GivenId::Valid(id) => Some(id),
+        _ => None,
+    });
+    let ids = rows.iter().map(|row| row.field_id).chain(given);
+    let mut highest = highest_own(account, ids);
     let mut change = fresh.unchanged();
     let mut all = Vec::with_capacity(items.len());
     for item in items {
-        let added = new_row(item, fresh.envelope.id, &rows, &mut highest);
+        let added = new_row(item, fresh.envelope.id, &rows, account, &mut highest);
         all.push(item.answered(added.as_ref().map_err(Clone::clone))?);
         if let Ok(row) = added {
             change.audit_item("add_custom_field", FIELD_ID_DETAIL, row.field_id);
@@ -484,6 +476,7 @@ fn new_row(
     item: &Named<CustomFieldInput>,
     envelope_id: EnvelopeId,
     rows: &[CustomFieldRow],
+    account: &AccountFields,
     highest: &mut u32,
 ) -> Result<CustomFieldRow, ApiError> {
     let given = match item.id {
@@ -502,13 +495,7 @@ fn new_row(
     }
     let field_id = match given {
         Some(id) => id,
-        None => {
-            *highest = highest
-                .checked_add(1)
-                .filter(|n| *n <= CALLER_ID_MAX)
-                .ok_or(ApiError::InvalidRequestParameter)?;
-            *highest
-        }
+        None => next_own(account, highest)?,
     };
     Ok(CustomFieldRow {
         envelope_id,
@@ -537,9 +524,13 @@ fn update(
     let mut change = fresh.unchanged();
     let mut all = Vec::with_capacity(items.len());
     for item in items {
-        let changed = item
-            .position(&rows)
-            .and_then(|at| changed_row(item, &rows, at).map(|row| (at, row)));
+        let changed = item.position(&rows).and_then(|at| {
+            let row = changed_row(item, &rows, at)?;
+            let mut after = rows.clone();
+            after[at] = row.clone();
+            still_filled(fresh, &rows, &after)?;
+            Ok((at, row))
+        });
         let outcome = changed.as_ref().map(|(_, row)| row).map_err(Clone::clone);
         all.push(item.answered(outcome)?);
         if let Ok((at, row)) = changed
@@ -551,6 +542,18 @@ fn update(
         }
     }
     Ok(change.with(listed(all)))
+}
+
+/// Once the envelope is out, the fields that the account requires keep a value.
+fn still_filled(
+    fresh: &Fresh,
+    before: &[CustomFieldRow],
+    after: &[CustomFieldRow],
+) -> Result<(), ApiError> {
+    if fresh.envelope.sent_at.is_none() {
+        return Ok(());
+    }
+    keep_filled(fresh.account_fields()?, before, after)
 }
 
 /// `rows[at]` with the fields `item` gives. Another kind than the stored
@@ -593,13 +596,19 @@ fn delete(
     fresh: &Fresh,
 ) -> Result<Change<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
     fresh.check_open()?;
-    let rows = &fresh.custom_fields;
+    let mut rows = fresh.custom_fields.clone();
     let mut change = fresh.unchanged();
     let mut all = Vec::with_capacity(items.len());
     for item in items {
-        // No field is named twice, so the envelope's own rows will do.
-        let outcome = item.position(rows).map(|at| &rows[at]);
-        if let Ok(row) = &outcome {
+        let gone = item.position(&rows).and_then(|at| {
+            let mut after = rows.clone();
+            let row = after.remove(at);
+            still_filled(fresh, &rows, &after)?;
+            rows = after;
+            Ok(row)
+        });
+        let outcome = gone.as_ref().map_err(Clone::clone);
+        if let Ok(row) = outcome.as_ref() {
             change.audit_item("delete_custom_field", FIELD_ID_DETAIL, row.field_id);
             change
                 .custom_fields
@@ -616,8 +625,15 @@ mod tests {
 
     use super::*;
 
-    fn fields(value: serde_json::Value) -> Result<Vec<NewCustomField>, ApiError> {
-        check_new(Some(serde_json::from_value(value).unwrap()))
+    /// The fields of a new envelope of an account without any.
+    fn fields(value: serde_json::Value) -> Result<Vec<CustomFieldRow>, ApiError> {
+        let first = signxline_store::FIRST_ACCOUNT_FIELD_ID;
+        let none = AccountFields {
+            rows: Vec::new(),
+            ids: first..first,
+        };
+        let sent = check_new(Some(serde_json::from_value(value).unwrap()))?;
+        crate::account_fields::copy_fields(EnvelopeId::new(), &none, &sent)
     }
 
     #[test]

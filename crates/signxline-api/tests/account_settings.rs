@@ -243,43 +243,6 @@ async fn members_read() {
     }
 }
 
-/// Until something enforces them, their answers would not be true.
-#[tokio::test]
-async fn later_operations_are_refused() {
-    let e = env().await;
-    let token = e.token_a(&e.admin_a).await;
-    for (operation, method, path) in [
-        (
-            "AccountCustomFields_GetAccountCustomFields",
-            Method::GET,
-            "/custom_fields",
-        ),
-        (
-            "AccountCustomFields_PostAccountCustomFields",
-            Method::POST,
-            "/custom_fields",
-        ),
-        (
-            "AccountCustomFields_PutAccountCustomFields",
-            Method::PUT,
-            "/custom_fields/1",
-        ),
-        (
-            "AccountCustomFields_DeleteAccountCustomFields",
-            Method::DELETE,
-            "/custom_fields/1",
-        ),
-    ] {
-        let path = account_path(e.a.id, path);
-        let body = json!({});
-        let body = [Method::POST, Method::PUT]
-            .contains(&method)
-            .then_some(&body);
-        let (status, _, answer) = e.call(operation, method, &path, Some(&token), body).await;
-        assert_code(&(status, answer), NOT_IMPLEMENTED);
-    }
-}
-
 // ------------------------------------------------------------------ writes
 
 /// `PUT /settings` with `body`: the status and the answer.

@@ -92,13 +92,14 @@ use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
-    Account, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow, DocumentPrepRow,
-    DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, RecipientRow, SourceDocument, SourceState,
-    StoreError, TabFilter, TabRow, Tx,
+    Account, AccountFields, AnchorSourceRow, AuditEventRow, BlobMeta, CustomFieldRow,
+    DocumentPrepRow, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, RecipientRow,
+    SourceDocument, SourceState, StoreError, TabFilter, TabRow, Tx,
 };
 use time::{OffsetDateTime, UtcOffset};
 use tokio::time::{Instant, timeout_at};
 
+use crate::account_fields::{copy_fields, require_filled};
 use crate::account_settings::Rules;
 use crate::config::ApiConfig;
 use crate::connect;
@@ -177,11 +178,15 @@ pub async fn create_envelope(
     };
     let mut checked = check_definition(definition, slot, &*state.converter)?;
     crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
-    let rules = account_rules(&state, caller.account.id).await?;
+    let (rules, account_fields) = account_rules(&state, caller.account.id).await?;
     let codes = checked.recipients.iter();
     let mut codes = codes.filter_map(|r| r.access_code.as_ref());
     codes.try_for_each(|code| rules.check_access_code(code))?;
     let envelope_id = EnvelopeId::new();
+    let fields = copy_fields(envelope_id, &account_fields, &checked.custom_fields)?;
+    if checked.send {
+        require_filled(&account_fields, &fields)?;
+    }
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs, rules.tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
     let now = now_millis(&*state.oauth.clock);
@@ -351,7 +356,7 @@ fn check_definition(
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
     if send {
         require_ordinary_send(
-            custom_fields.iter().map(|f| f.name.as_str()),
+            custom_fields.iter().filter_map(|f| f.name.as_deref()),
             recipients.iter().any(|r| {
                 incomplete_role(
                     &r.role_name,
@@ -780,13 +785,17 @@ async fn commit_new(
     Ok(summary)
 }
 
-/// The account's settings before a create, in a transaction of their own. Its
-/// write reads them again.
-async fn account_rules(state: &ApiState, account: AccountId) -> Result<Rules, ApiError> {
+/// The account's settings and custom fields before a create, in a transaction of
+/// their own. Its write reads them again.
+async fn account_rules(
+    state: &ApiState,
+    account: AccountId,
+) -> Result<(Rules, AccountFields), ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let rules = crate::account_settings::rules(&mut *tx, state, account).await?;
+    let fields = tx.account_fields(account).await.map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;
-    Ok(rules)
+    Ok((rules, fields))
 }
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
@@ -970,7 +979,6 @@ struct Rows {
     /// The preparation state of each document, written after the documents.
     document_preps: Vec<DocumentPrepRow>,
     recipients: Vec<RecipientRow>,
-    custom_fields: Vec<CustomFieldRow>,
     /// Written after the recipients they belong to.
     tabs: TabWrites,
     /// The rows of a send's preparation, written after the tabs.
@@ -1078,20 +1086,6 @@ impl Rows {
                 host: r.host()?,
             });
         }
-        let custom_fields = new
-            .custom_fields
-            .iter()
-            .map(|f| CustomFieldRow {
-                envelope_id,
-                field_id: f.field_id,
-                kind: f.kind.to_owned(),
-                name: f.name.clone(),
-                value: f.value.clone(),
-                show: f.show,
-                required: f.required,
-                list_items: f.list_items.clone(),
-            })
-            .collect();
         // Every tab row names this envelope and one of its signers (point 6
         // of the Task 9b review: what the store does not check).
         let signer = |id: u32| {
@@ -1120,7 +1114,6 @@ impl Rows {
             documents,
             document_preps: new.document_preps.clone(),
             recipients,
-            custom_fields,
             tabs: new.tabs.clone(),
             preparation: None,
             enqueue: false,
@@ -1199,6 +1192,11 @@ async fn write_rows(
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
         rules.require_embedded()?;
     }
+    let account_fields = tx.account_fields(account).await.map_err(store_error)?;
+    let custom_fields = copy_fields(envelope_id, &account_fields, &new.custom_fields)?;
+    if new.sent.is_some() {
+        require_filled(&account_fields, &custom_fields)?;
+    }
     // They may have been turned off since the fields were made.
     let sent = rows.tabs.tabs.iter().map(|t| t.tab_type);
     let sources = rows.tabs.sources.iter().map(|s| s.tab_type);
@@ -1259,7 +1257,7 @@ async fn write_rows(
     if let Some(preparation) = &rows.preparation {
         taken = write_preparation(&mut *tx, account, &viewer, envelope_id, preparation).await?;
     }
-    for field in &rows.custom_fields {
+    for field in &custom_fields {
         written(
             tx.insert_custom_field(account, &viewer, envelope_id, field)
                 .await
@@ -2123,6 +2121,7 @@ async fn send_once(
             )
         }),
     )?;
+    require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
     update.change(fresh, target.now)?;
 
     let (work, prepared, pdfs, deadline) = prepare_send(target, &gathered, start).await?;
@@ -2165,6 +2164,7 @@ async fn send_once(
     // The version is that of `fresh`, so its documents are the ones converted.
     let written = write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
         fresh.rules()?.require_tabs(preparation.made())?;
+        require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
         let mut change = update.change(fresh, write.now)?;
         for (doc, pdf) in fresh.documents.iter().zip(&pdfs) {
             if let Some(pdf) = pdf {

@@ -2,7 +2,10 @@
 use super::{SqliteTx, from_millis, millis};
 use crate::envelopes::{u32_from_db, u64_from_db, u64_to_db};
 use crate::time_text::{id, json, to_json};
-use crate::{AccountChange, AccountFieldRow, AccountSettingsTx, StoreError};
+use crate::{
+    AccountChange, AccountFieldRow, AccountFields, AccountSettingsTx, FIRST_ACCOUNT_FIELD_ID,
+    StoreError,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use signxline_core::AccountId;
@@ -110,20 +113,31 @@ impl AccountSettingsTx for SqliteTx {
         .collect()
     }
 
-    async fn account_fields(
-        &mut self,
-        account: AccountId,
-    ) -> Result<Vec<AccountFieldRow>, StoreError> {
-        sqlx::query(
-            "SELECT account_id, field_id, kind, name, value, show, required, list_items
-             FROM account_custom_field WHERE account_id = ? ORDER BY field_id",
+    async fn account_fields(&mut self, account: AccountId) -> Result<AccountFields, StoreError> {
+        // One row at least: the account's.
+        let found = sqlx::query(
+            "SELECT a.next_custom_field_id, f.account_id, f.field_id, f.kind, f.name, f.value,
+                    f.show, f.required, f.list_items
+             FROM account a LEFT JOIN account_custom_field f ON f.account_id = a.id
+             WHERE a.id = ? ORDER BY f.field_id",
         )
         .bind(account.to_string())
         .fetch_all(&mut *self.tx)
-        .await?
-        .iter()
-        .map(field_row)
-        .collect()
+        .await?;
+        let next: i64 = found
+            .first()
+            .ok_or(StoreError::NotFound)?
+            .try_get("next_custom_field_id")?;
+        let mut rows = Vec::new();
+        for row in &found {
+            if row.try_get::<Option<i64>, _>("field_id")?.is_some() {
+                rows.push(field_row(row)?);
+            }
+        }
+        Ok(AccountFields {
+            rows,
+            ids: FIRST_ACCOUNT_FIELD_ID..u32_from_db(next)?,
+        })
     }
 
     async fn insert_account_field(&mut self, f: &AccountFieldRow) -> Result<u32, StoreError> {

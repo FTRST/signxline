@@ -14,6 +14,7 @@ use axum::middleware;
 use axum::routing::{MethodRouter, any, delete, get, post, put};
 
 use crate::account;
+use crate::account_fields;
 use crate::account_settings;
 use crate::audit;
 use crate::connect;
@@ -958,20 +959,16 @@ fn handler_for(
             put(password_rules::put_password_rules).layer(small)
         }
         Operation::AccountCustomFieldsGetAccountCustomFields => {
-            get(unsupported).layer(axum::Extension(op))
+            get(account_fields::get_account_fields)
         }
         Operation::AccountCustomFieldsPostAccountCustomFields => {
-            post(unsupported_body::<crate::names::AccountCustomField>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            post(account_fields::add_account_field).layer(small)
         }
         Operation::AccountCustomFieldsPutAccountCustomFields => {
-            put(unsupported_body::<crate::names::AccountCustomField>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            put(account_fields::update_account_field).layer(small)
         }
         Operation::AccountCustomFieldsDeleteAccountCustomFields => {
-            delete(unsupported).layer(axum::Extension(op))
+            delete(account_fields::delete_account_field)
         }
     }
 }

@@ -960,8 +960,18 @@ impl Env {
     /// As [`Env::later_request`]: an admin of account A changes its settings.
     #[allow(dead_code)]
     pub async fn later_settings(&self, body: &Value) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.later_put("/settings", body).await
+    }
+
+    /// The same with any `path` below the account.
+    #[allow(dead_code)]
+    pub async fn later_put(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let token = self.token_a(&self.admin_a).await;
-        self.later_call(Method::PUT, "/settings", &token, Duration::ZERO, body)
+        self.later_call(Method::PUT, path, &token, Duration::ZERO, body)
     }
 
     fn later_call(
@@ -1611,7 +1621,7 @@ forward_tx! { AccountSettingsTx,
     set_account_settings(account: AccountId, settings: &Value) -> Result<(), StoreError>;
     append_account_change(change: &AccountChange) -> Result<u64, StoreError>;
     account_changes(account: AccountId) -> Result<Vec<(u64, AccountChange)>, StoreError>;
-    account_fields(account: AccountId) -> Result<Vec<AccountFieldRow>, StoreError>;
+    account_fields(account: AccountId) -> Result<signxline_store::AccountFields, StoreError>;
     insert_account_field(field: &AccountFieldRow) -> Result<u32, StoreError>;
     update_account_field(field: &AccountFieldRow) -> Result<bool, StoreError>;
     delete_account_field(account: AccountId, field_id: u32) -> Result<bool, StoreError>;

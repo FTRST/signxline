@@ -540,6 +540,22 @@ fn map_copy(source: &Gathered, copy: &ListCopy) -> Result<Vec<u32>, ApiError> {
     Ok(ids)
 }
 
+/// Whether `copy` has a value in every custom field that the account requires.
+fn can_be_sent(source: &Gathered, copy: &ListCopy) -> Result<(), ApiError> {
+    let mut fields = source.fresh.custom_fields.clone();
+    set_values(&mut fields, copy);
+    crate::account_fields::require_filled(source.fresh.account_fields()?, &fields)
+}
+
+/// Gives the fields the values of `copy`.
+fn set_values(fields: &mut [signxline_store::CustomFieldRow], copy: &ListCopy) {
+    for field in fields {
+        if let Some(v) = copy.custom_fields.iter().find(|v| v.name == field.name) {
+            field.value.clone_from(&v.value);
+        }
+    }
+}
+
 /// The most copies of an account that wait to be sent.
 pub(crate) const LIMIT: i64 = 2000;
 pub const KIND: &str = "bulk.copy";
@@ -653,7 +669,7 @@ async fn submit(
             return Err(ApiError::BulkSendEnvelopeNotInSendableState);
         }
         for (i, copy) in copies.iter().enumerate() {
-            if let Err(e) = map_copy(&source, copy) {
+            if let Err(e) = map_copy(&source, copy).and_then(|_| can_be_sent(&source, copy)) {
                 if send {
                     return Err(e);
                 }

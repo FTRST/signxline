@@ -149,8 +149,7 @@ pub(crate) struct PasswordRules(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for PasswordRules {
     const CONTRACT: ContractType = ContractType::AccountPasswordRules;
 }
-#[derive(serde::Deserialize)]
-pub(crate) struct AccountCustomField {}
+pub(crate) type AccountCustomField = crate::account_fields::FieldInput;
 impl RequestBody for AccountCustomField {
     const CONTRACT: ContractType = ContractType::CustomField;
 }

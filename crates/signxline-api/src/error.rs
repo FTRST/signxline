@@ -185,6 +185,11 @@ pub enum ApiError {
     },
     /// `ENVELOPE_IS_INCOMPLETE`.
     EnvelopeIsIncomplete,
+    /// `ENVELOPE_IS_INCOMPLETE`: a custom field that the account requires has no
+    /// value. With the account's `fieldId`.
+    RequiredFieldEmpty {
+        field_id: u32,
+    },
     /// `FOLDER_DOES_NOT_EXIST`.
     FolderDoesNotExist,
     /// `CUSTOM_FIELD_DOES_NOT_EXIST`, with the caller's `fieldId`.
@@ -280,7 +285,9 @@ impl ApiError {
             }
             ApiError::VoidedReasonRequired => "VOIDED_REASON_REQUIRED",
             ApiError::DuplicateDocumentId { .. } => "DUPLICATE_DOCUMENT_ID",
-            ApiError::EnvelopeIsIncomplete => "ENVELOPE_IS_INCOMPLETE",
+            ApiError::EnvelopeIsIncomplete | ApiError::RequiredFieldEmpty { .. } => {
+                "ENVELOPE_IS_INCOMPLETE"
+            }
             ApiError::FolderDoesNotExist => "FOLDER_DOES_NOT_EXIST",
             ApiError::CustomFieldDoesNotExist { .. } => "CUSTOM_FIELD_DOES_NOT_EXIST",
             ApiError::UnsupportedFileType => "UNSUPPORTED_FILE_TYPE",
@@ -353,6 +360,7 @@ impl ApiError {
             | ApiError::VoidedReasonRequired
             | ApiError::DuplicateDocumentId { .. }
             | ApiError::EnvelopeIsIncomplete
+            | ApiError::RequiredFieldEmpty { .. }
             | ApiError::FolderDoesNotExist
             | ApiError::CustomFieldDoesNotExist { .. }
             | ApiError::UnsupportedFileType
@@ -497,6 +505,9 @@ impl ApiError {
                     .to_owned()
             }
             ApiError::FolderDoesNotExist => "The folder does not exist.".to_owned(),
+            ApiError::RequiredFieldEmpty { field_id } => {
+                format!("The account requires a value in the custom field {field_id}.")
+            }
             ApiError::CustomFieldDoesNotExist { field_id } => {
                 format!("The custom field does not exist: {field_id}")
             }

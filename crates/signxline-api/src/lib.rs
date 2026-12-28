@@ -16,6 +16,7 @@
 //! in-process renderer, as dev-dependencies only).
 
 pub mod account;
+pub mod account_fields;
 pub mod account_settings;
 pub mod audit;
 mod bulk;

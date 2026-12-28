@@ -379,6 +379,7 @@ fn listed(e: &ApiError) {
         | ApiError::VoidedReasonRequired
         | ApiError::DuplicateDocumentId { .. }
         | ApiError::EnvelopeIsIncomplete
+        | ApiError::RequiredFieldEmpty { .. }
         | ApiError::FolderDoesNotExist
         | ApiError::CustomFieldDoesNotExist { .. }
         | ApiError::UnsupportedFileType
@@ -554,6 +555,11 @@ async fn error_codes_listed() {
         ),
         (
             ApiError::EnvelopeIsIncomplete,
+            "ENVELOPE_IS_INCOMPLETE",
+            bad,
+        ),
+        (
+            ApiError::RequiredFieldEmpty { field_id: 9 },
             "ENVELOPE_IS_INCOMPLETE",
             bad,
         ),

@@ -121,7 +121,7 @@ use signxline_core::geometry::{PageBox, on_page};
 use signxline_core::mail::{self, MailRecipient, MailSide, MailTo};
 use signxline_core::{AccountId, BlobId, EnvelopeId, TabId, UserId};
 use signxline_store::{
-    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
+    Account, AccountFields, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
     CustomFieldRow, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, Derived, Detach, DocumentPrepRow,
     DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, MailRow, MailStatus, MailTarget,
     NewJob, PageRow, Placed, RecipientAt, RecipientRow, SessionGrant, SigningSessionRow,
@@ -383,6 +383,8 @@ pub struct Fresh {
     pub(crate) prep: EnvelopePrepRow,
     /// Set in a sender's write only ([`Fresh::rules`]).
     pub(crate) rules: Option<Rules>,
+    /// Read with them.
+    pub(crate) account_fields: Option<AccountFields>,
     /// The signer's session as this transaction found it. None for a user.
     pub session: Option<SigningSessionRow>,
     /// The signer's own tabs, by `seq`: a radio group and each of its radios
@@ -534,6 +536,12 @@ impl Fresh {
         self.rules.as_ref().ok_or_else(missing)
     }
 
+    /// The account's custom fields, read with [`Fresh::rules`].
+    pub(crate) fn account_fields(&self) -> Result<&AccountFields, ApiError> {
+        let missing = || ApiError::internal("write", &"the account's fields were not read");
+        self.account_fields.as_ref().ok_or_else(missing)
+    }
+
     /// For a write that rests on what `first`, the rules of an earlier read,
     /// allowed: with others now it loses, as when the envelope has changed.
     pub(crate) fn check_rules(&self, first: &Rules) -> Result<(), ApiError> {
@@ -652,7 +660,10 @@ impl Fresh {
         let mut fresh = Fresh::read_held(&mut *tx, target).await?;
         // The rest does nothing that the settings are about.
         if target.is_caller() || target.writer.bulk || target.writer.job.is_some() {
-            fresh.rules = Some(rules(tx, target.state, target.account().id).await?);
+            let account = target.account().id;
+            fresh.rules = Some(rules(tx, target.state, account).await?);
+            let fields = tx.account_fields(account).await;
+            fresh.account_fields = Some(fields.map_err(store_error)?);
         }
         Ok(fresh)
     }
@@ -819,6 +830,7 @@ impl Fresh {
                 custom_fields,
                 prep,
                 rules: None,
+                account_fields: None,
                 session: None,
                 tabs,
                 signing_values,
