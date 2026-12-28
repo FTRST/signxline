@@ -44,7 +44,9 @@ use serde::Serialize;
 use signxline_convert::Converter;
 use signxline_core::envelope::{CALLER_ID_MAX, EnvelopeStatus, caller_id};
 use signxline_core::{AccountId, EnvelopeId};
-use signxline_store::{BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer};
+use signxline_store::{
+    BlobMeta, DocumentRow, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer,
+};
 
 use crate::envelopes::{
     assigned_recipients, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
@@ -109,7 +111,9 @@ pub(crate) async fn add_certificate(
 
 /// The stored documents as `envelopeDocuments`, in the store's order.
 pub fn response(rows: &[DocumentRow]) -> Vec<EnvelopeDocumentResponse> {
-    rows.iter().map(document_response).collect()
+    rows.iter()
+        .map(|row| document_response(row, EnvelopeKind::Envelope))
+        .collect()
 }
 
 /// [`response`], each document with its stored page list from `pages`
@@ -120,7 +124,7 @@ pub(crate) fn response_with_pages(
 ) -> Vec<EnvelopeDocumentResponse> {
     rows.iter()
         .map(|row| {
-            let mut document = document_response(row);
+            let mut document = document_response(row, EnvelopeKind::Envelope);
             document.pages = pages
                 .get(&row.document_id)
                 .filter(|list| !list.is_empty())
@@ -214,9 +218,13 @@ pub(crate) async fn read_pages(
     Ok(pages)
 }
 
-/// One stored document's metadata, never its content.
-fn document_response(row: &DocumentRow) -> EnvelopeDocumentResponse {
-    let uri = envelope_uri(row.envelope_id);
+/// One stored document's metadata, never its content. Its `uri` is under the
+/// envelope or the template it belongs to.
+fn document_response(row: &DocumentRow, kind: EnvelopeKind) -> EnvelopeDocumentResponse {
+    let uri = match kind {
+        EnvelopeKind::Envelope => envelope_uri(row.envelope_id),
+        EnvelopeKind::Template => crate::templates::template_uri(row.envelope_id),
+    };
     EnvelopeDocumentResponse {
         document_id: row.document_id.to_string(),
         name: row.name.clone(),
@@ -255,11 +263,34 @@ pub async fn get_documents(
 ) -> Result<Json<EnvelopeDocumentsResult<EnvelopeDocumentResponse>>, ApiError> {
     crate::fields::check_query(uri.query(), crate::routes::Operation::DocumentsGetDocuments)?;
     let envelope_id = path_envelope_id(&params)?;
+    let documents =
+        get_documents_of(&state, &caller, (envelope_id, EnvelopeKind::Envelope)).await?;
+    Ok(Json(EnvelopeDocumentsResult {
+        envelope_id: envelope_id.to_string(),
+        envelope_documents: documents,
+    }))
+}
+
+/// The metadata of the documents of the envelope or template `subject`. A
+/// template is never prepared (D-0218), so its documents carry no pages.
+pub(crate) async fn get_documents_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, kind): (EnvelopeId, EnvelopeKind),
+) -> Result<Vec<EnvelopeDocumentResponse>, ApiError> {
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     // One read transaction for the rows and their pages.
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
+    if kind == EnvelopeKind::Template {
+        tx.rollback().await.map_err(store_error)?;
+        return Ok(fresh
+            .documents
+            .iter()
+            .map(|row| document_response(row, kind))
+            .collect());
+    }
     let pages = read_pages(
         &mut *tx,
         caller.account.id,
@@ -273,10 +304,7 @@ pub async fn get_documents(
     let mut documents = response_with_error(&fresh.documents, &pages, error);
     add_certificate(&mut *tx, &fresh.envelope, &mut documents).await?;
     tx.rollback().await.map_err(store_error)?;
-    Ok(Json(EnvelopeDocumentsResult {
-        envelope_id: envelope_id.to_string(),
-        envelope_documents: documents,
-    }))
+    Ok(documents)
 }
 
 // ---------------------------------------------------------------- write
@@ -294,6 +322,34 @@ pub async fn put_documents(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    let outcomes = put_documents_of(&state, &caller, subject, client_ip, raw, None).await?;
+    let mut envelope_documents = Vec::with_capacity(outcomes.len());
+    for (shown, outcome) in outcomes {
+        envelope_documents.push(answered(shown, outcome)?);
+    }
+    Ok(Json(EnvelopeDocumentsResult {
+        envelope_id: envelope_id.to_string(),
+        envelope_documents,
+    }))
+}
+
+/// What became of each document of a request, beside the ID a failed one
+/// shows.
+pub(crate) type Shown = Vec<(Option<String>, Result<EnvelopeDocumentResponse, ApiError>)>;
+
+/// Adds or replaces the documents of the JSON definition `raw` on the
+/// envelope or template `subject`, as `Documents_PutDocuments` does. With
+/// `only`, the body must list exactly one document, with that ID: any error
+/// of it is then the call's (`Documents_PutTemplateDocument`).
+pub(crate) async fn put_documents_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, kind): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    raw: Bytes,
+    only: Option<u32>,
+) -> Result<Shown, ApiError> {
     let body = Body::new(&raw, DocumentsDefinition::CONTRACT)?;
     let ignored = check_documents_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
@@ -312,9 +368,19 @@ pub async fn put_documents(
         .map(|(document, assigned)| Listed::new(document, assigned, &mut seen, &*state.converter))
         .collect();
     check_count(&listed)?;
+    if let Some(path_id) = only {
+        match listed.as_slice() {
+            [item] => match &item.spec {
+                Ok(spec) if spec.document_id == path_id => {}
+                Ok(_) => return Err(ApiError::InvalidRequestParameter),
+                Err(e) => return Err(e.clone()),
+            },
+            _ => return Err(ApiError::InvalidRequestParameter),
+        }
+    }
 
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip);
+    let target = Target::of(kind, state, &writer, envelope_id, client_ip);
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
     // A document without content replaces none.
@@ -329,7 +395,7 @@ pub async fn put_documents(
         .filter_map(|item| item.base64.as_deref())
         .map(intake::decoded_len)
         .collect();
-    check_limits(&state, &fresh.documents, &replaced, &sizes)?;
+    check_limits(state, &fresh.documents, &replaced, &sizes)?;
 
     let mut shown = Vec::with_capacity(listed.len());
     let mut documents = Vec::with_capacity(listed.len());
@@ -352,16 +418,9 @@ pub async fn put_documents(
         .flatten()
         .map(|(spec, bytes)| (spec.document_id, bytes.len() as u64))
         .unzip();
-    check_limits(&state, &fresh.documents, &replaced, &sizes)?;
+    check_limits(state, &fresh.documents, &replaced, &sizes)?;
     let outcomes = store(target, documents).await?;
-    let mut envelope_documents = Vec::with_capacity(outcomes.len());
-    for (shown, outcome) in shown.into_iter().zip(outcomes) {
-        envelope_documents.push(answered(shown, outcome)?);
-    }
-    Ok(Json(EnvelopeDocumentsResult {
-        envelope_id: envelope_id.to_string(),
-        envelope_documents,
-    }))
+    Ok(shown.into_iter().zip(outcomes).collect())
 }
 
 /// `Documents_PutDocument`: adds or replaces the document of the path, with
@@ -376,6 +435,28 @@ pub async fn put_document(
 ) -> Result<Json<EnvelopeDocumentResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let raw_id = path_param(&params, DOCUMENT_ID_PARAM)?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    put_document_of(&state, &caller, subject, raw_id, req)
+        .await
+        .map(Json)
+}
+
+/// Whether `req` carries a document's content rather than JSON.
+pub(crate) fn is_binary(req: &Request) -> bool {
+    BINARY_CONTENT_TYPES
+        .iter()
+        .any(|essence| content_type_is(req.headers(), essence))
+}
+
+/// `Documents_PutDocument` on the envelope or template `subject`: the
+/// document `raw_id` with the binary body of `req` as its content.
+pub(crate) async fn put_document_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, kind): (EnvelopeId, EnvelopeKind),
+    raw_id: &str,
+    req: Request,
+) -> Result<EnvelopeDocumentResponse, ApiError> {
     if !BINARY_CONTENT_TYPES
         .iter()
         .any(|essence| content_type_is(req.headers(), essence))
@@ -383,7 +464,7 @@ pub async fn put_document(
         return Err(ApiError::UnsupportedMediaType);
     }
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip(&req));
+    let target = Target::of(kind, state, &writer, envelope_id, client_ip(&req));
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
     let document_id = caller_id(raw_id).map_err(|_| ApiError::InvalidRequestParameter)?;
@@ -402,13 +483,12 @@ pub async fn put_document(
     };
     let bytes = binary_body(req).await?;
     let replaced = HashSet::from([document_id]);
-    check_limits(&state, &fresh.documents, &replaced, &[bytes.len() as u64])?;
+    check_limits(state, &fresh.documents, &replaced, &[bytes.len() as u64])?;
     let document = with_content(spec, bytes)?;
     store(target, vec![Ok(document)])
         .await?
         .pop()
         .unwrap_or_else(|| Err(ApiError::internal("documents", &"no outcome")))
-        .map(Json)
 }
 
 /// `Documents_DeleteDocuments`: deletes the documents the body lists, by ID
@@ -421,7 +501,24 @@ pub async fn delete_documents(
 ) -> Result<Json<EnvelopeDocumentsResult<DocumentItem>>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let refs: DocumentRefs = parse_json(&optional_json_body(req).await?)?;
+    let raw = optional_json_body(req).await?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    let envelope_documents = delete_documents_of(&state, &caller, subject, client_ip, &raw).await?;
+    Ok(Json(EnvelopeDocumentsResult {
+        envelope_id: envelope_id.to_string(),
+        envelope_documents,
+    }))
+}
+
+/// `Documents_DeleteDocuments` on the envelope or template `subject`.
+pub(crate) async fn delete_documents_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, kind): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    raw: &[u8],
+) -> Result<Vec<DocumentItem>, ApiError> {
+    let refs: DocumentRefs = parse_json(raw)?;
     let mut seen = HashSet::new();
     let items: Vec<(Option<String>, Result<u32, ApiError>)> = refs
         .documents
@@ -434,13 +531,8 @@ pub async fn delete_documents(
         .collect();
     check_count(&items)?;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip);
-    let envelope_documents =
-        write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
-    Ok(Json(EnvelopeDocumentsResult {
-        envelope_id: envelope_id.to_string(),
-        envelope_documents,
-    }))
+    let target = Target::of(kind, state, &writer, envelope_id, client_ip);
+    Ok(write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?)
 }
 
 /// The content of `PUT …/documents/{documentId}`: `413` over the route's
@@ -691,7 +783,7 @@ fn put(
         };
         change.audit_item(action, DOCUMENT_ID_DETAIL, row.document_id);
         change.transform_pdf_fields |= spec.flags.is_some_and(|f| f.transform_pdf_fields);
-        outcomes.push(Ok(document_response(&row)));
+        outcomes.push(Ok(document_response(&row, fresh.envelope.kind)));
         change.documents.push(DocumentWrite::Put {
             row,
             meta: Box::new(meta.clone()),
@@ -770,7 +862,11 @@ fn delete(
                 .documents
                 .push(DocumentWrite::Delete(row.document_id));
         }
-        all.push(answered(shown.clone(), outcome.map(document_response))?);
+        let kind = fresh.envelope.kind;
+        all.push(answered(
+            shown.clone(),
+            outcome.map(|row| document_response(row, kind)),
+        )?);
     }
     Ok(change.with(all))
 }

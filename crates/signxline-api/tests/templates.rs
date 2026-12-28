@@ -6,7 +6,9 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{Env, account_path, env, error_code, inline_doc, on_both_databases, on_postgres, pdf};
+use common::{
+    Env, REST_HOST, account_path, env, error_code, inline_doc, on_both_databases, on_postgres, pdf,
+};
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_store::EnvelopeKind;
@@ -31,6 +33,8 @@ on_both_databases! {
     tabs_need_a_template,
     custom_fields_changed,
     custom_fields_need_a_template,
+    documents_changed,
+    documents_need_a_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -1139,4 +1143,198 @@ async fn custom_fields_need_a_template() {
     assert_ne!(status.as_u16() / 100, 2, "{got}");
     assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
     assert_eq!(text_fields(&e, &token, &id).await, vec![field("A", "a")]);
+}
+
+// -------------------------------------------------------------- documents
+
+const GET_DOCUMENTS: (&str, Method) = ("Documents_GetTemplateDocuments", Method::GET);
+const PUT_DOCUMENTS: (&str, Method) = ("Documents_PutTemplateDocuments", Method::PUT);
+const DELETE_DOCUMENTS: (&str, Method) = ("Documents_DeleteTemplateDocuments", Method::DELETE);
+const GET_DOCUMENT: (&str, Method) = ("Documents_GetTemplateDocument", Method::GET);
+const PUT_DOCUMENT: (&str, Method) = ("Documents_PutTemplateDocument", Method::PUT);
+
+/// The IDs of the template's documents, as `Documents_GetTemplateDocuments`
+/// lists them, after checking their `uri`s and that no pages are given.
+async fn document_ids(e: &Env, token: &str, id: &str) -> Vec<String> {
+    let (status, got) = recipients_call(e, token, GET_DOCUMENTS, id, "/documents", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["templateId"], id, "{got}");
+    let docs = got["templateDocuments"].as_array().expect("a list");
+    docs.iter()
+        .map(|doc| {
+            let n = doc["documentId"].as_str().expect("an ID").to_owned();
+            assert_eq!(
+                doc["uri"],
+                format!("/templates/{id}/documents/{n}"),
+                "{got}"
+            );
+            assert!(doc["pages"].is_null(), "a template has no pages: {got}");
+            n
+        })
+        .collect()
+}
+
+/// The content of the template's document `n`.
+async fn content(e: &Env, token: &str, id: &str, n: u32) -> (StatusCode, Vec<u8>) {
+    let path = account_path(e.a.id, &format!("/templates/{id}/documents/{n}"));
+    let (status, _, bytes) = e
+        .send_bytes(REST_HOST, Method::GET, &path, Some(token), None)
+        .await;
+    (status, bytes)
+}
+
+async fn documents_changed() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    assert_eq!(document_ids(&e, &token, &id).await, vec!["1"]);
+    assert_eq!(
+        content(&e, &token, &id, 1).await,
+        (StatusCode::OK, pdf(100))
+    );
+
+    // Only a document by itself: the others need a prepared envelope.
+    for name in ["combined", "archive", "certificate"] {
+        let rest = format!("/documents/{name}");
+        let (_, got) = recipients_call(&e, &token, GET_DOCUMENT, &id, &rest, None).await;
+        assert_eq!(error_code(&got), REFUSED, "{name}: {got}");
+    }
+
+    // Added as on a draft, each item on its own.
+    let add = json!({"documents": [inline_doc(2, &pdf(200)), {"name": "x.pdf"}]});
+    let (status, got) =
+        recipients_call(&e, &token, PUT_DOCUMENTS, &id, "/documents", Some(&add)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["templateId"], id.as_str(), "{got}");
+    assert_eq!(got["templateDocuments"][0]["documentId"], "2", "{got}");
+    assert_eq!(
+        got["templateDocuments"][0]["uri"],
+        format!("/templates/{id}/documents/2"),
+        "{got}"
+    );
+    assert!(
+        got["templateDocuments"][1]["errorDetails"].is_object(),
+        "{got}"
+    );
+
+    // One document of the path, as a definition: it must be that one alone.
+    let one = json!({"documents": [inline_doc(3, &pdf(150))]});
+    let (status, got) =
+        recipients_call(&e, &token, PUT_DOCUMENT, &id, "/documents/3", Some(&one)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["documentId"], "3", "{got}");
+    assert_eq!(got["uri"], format!("/templates/{id}/documents/3"), "{got}");
+    for wrong in [
+        json!({"documents": [inline_doc(4, &pdf(150))]}),
+        json!({"documents": [inline_doc(3, &pdf(150)), inline_doc(4, &pdf(150))]}),
+        json!({"documents": []}),
+    ] {
+        let (status, got) =
+            recipients_call(&e, &token, PUT_DOCUMENT, &id, "/documents/3", Some(&wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {got}");
+        assert_eq!(error_code(&got), BAD, "{wrong}: {got}");
+    }
+    assert_eq!(
+        content(&e, &token, &id, 3).await,
+        (StatusCode::OK, pdf(150))
+    );
+
+    // Or as the content itself.
+    let path = account_path(e.a.id, &format!("/templates/{id}/documents/4"));
+    let (status, _, got) = e
+        .call_bytes(
+            PUT_DOCUMENT.0,
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(("application/pdf".to_owned(), pdf(120))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        content(&e, &token, &id, 4).await,
+        (StatusCode::OK, pdf(120))
+    );
+
+    // Deleted by ID.
+    let gone = json!({"documents": [{"documentId": "2"}]});
+    let (status, got) =
+        recipients_call(&e, &token, DELETE_DOCUMENTS, &id, "/documents", Some(&gone)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["templateDocuments"][0]["documentId"], "2", "{got}");
+    assert_eq!(document_ids(&e, &token, &id).await, vec!["1", "3", "4"]);
+    assert_eq!(content(&e, &token, &id, 2).await.0, StatusCode::BAD_REQUEST);
+
+    let actions: Vec<String> = audited(&e, template_id)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect();
+    for action in ["add_document", "delete_document"] {
+        assert!(actions.iter().any(|a| a == action), "{action}: {actions:?}");
+    }
+}
+
+async fn documents_need_a_template() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    let add = json!({"documents": [inline_doc(2, &pdf(200))]});
+    let one = json!({"documents": [inline_doc(1, &pdf(200))]});
+    let gone = json!({"documents": [{"documentId": "1"}]});
+
+    // An envelope's ID, a value that is no GUID, and another member's template.
+    let envelope = e
+        .create_envelope(&token, &json!({"emailSubject": "x"}))
+        .await;
+    let other = e.other_sender().await;
+    for (who, target) in [
+        (&token, envelope.to_string()),
+        (&token, "not-a-guid".to_owned()),
+        (&other, id.clone()),
+    ] {
+        let docs = "/documents";
+        let doc = "/documents/1";
+        assert_missing(&recipients_call(&e, who, GET_DOCUMENTS, &target, docs, None).await);
+        assert_missing(&recipients_call(&e, who, PUT_DOCUMENTS, &target, docs, Some(&add)).await);
+        assert_missing(
+            &recipients_call(&e, who, DELETE_DOCUMENTS, &target, docs, Some(&gone)).await,
+        );
+        assert_missing(&recipients_call(&e, who, GET_DOCUMENT, &target, doc, None).await);
+        assert_missing(&recipients_call(&e, who, PUT_DOCUMENT, &target, doc, Some(&one)).await);
+    }
+    // A template's ID names no envelope.
+    for (op, method, rest) in [
+        ("Documents_GetDocuments", Method::GET, "/documents"),
+        ("Documents_GetDocument", Method::GET, "/documents/1"),
+    ] {
+        let path = account_path(e.a.id, &format!("/envelopes/{id}{rest}"));
+        let (_, _, body) = e.call(op, method, &path, Some(&token), None).await;
+        assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{op}: {body}");
+    }
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/documents"));
+    let (_, _, body) = e
+        .call(
+            "Documents_PutDocuments",
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(&add),
+        )
+        .await;
+    assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{body}");
+
+    // A template in the recycle bin keeps its documents.
+    to_bin(&e, template_id).await;
+    let (status, got) =
+        recipients_call(&e, &token, PUT_DOCUMENTS, &id, "/documents", Some(&add)).await;
+    assert_ne!(status.as_u16() / 100, 2, "{got}");
+    assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
+    let (status, got) =
+        recipients_call(&e, &token, DELETE_DOCUMENTS, &id, "/documents", Some(&gone)).await;
+    assert_ne!(status.as_u16() / 100, 2, "{got}");
+    assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
+    assert_eq!(document_ids(&e, &token, &id).await, vec!["1"]);
 }

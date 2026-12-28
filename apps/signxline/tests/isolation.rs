@@ -1965,28 +1965,31 @@ fn case(op: Operation) -> Case {
         Operation::DocumentsGetTemplateDocuments => Case::new(
             Method::GET,
             "/templates/{templateId}/documents",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::DocumentsPutTemplateDocuments => Case::new(
             Method::PUT,
             "/templates/{templateId}/documents",
-            Kind::Refused,
-        ),
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"documents": [inline_doc(2, &real_pdf())]})),
         Operation::DocumentsDeleteTemplateDocuments => Case::new(
             Method::DELETE,
             "/templates/{templateId}/documents",
-            Kind::Refused,
-        ),
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"documents": [{"documentId": "1"}]})),
         Operation::DocumentsGetTemplateDocument => Case::new(
             Method::GET,
             "/templates/{templateId}/documents/{documentId}",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::DocumentsPutTemplateDocument => Case::new(
             Method::PUT,
             "/templates/{templateId}/documents/{documentId}",
-            Kind::Refused,
-        ),
+            Kind::Template,
+        )
+        .pdf(),
         Operation::RecipientsGetTemplateRecipients => Case::new(
             Method::GET,
             "/templates/{templateId}/recipients",

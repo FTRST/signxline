@@ -101,7 +101,7 @@ fn path_template_id(params: &crate::envelopes::PathParams) -> Result<EnvelopeId,
 }
 
 /// The URI of a template, as the contract's `uri` names it.
-fn template_uri(id: EnvelopeId) -> String {
+pub(crate) fn template_uri(id: EnvelopeId) -> String {
     format!("/templates/{id}")
 }
 
@@ -833,4 +833,125 @@ pub async fn remove_template_custom_fields(
     let TemplateCustomFieldsInput::<CustomFieldRef>(input) =
         read_fields(&optional_json_body(req).await?)?;
     crate::custom_fields::delete_custom_fields_of(&state, &caller, subject, client_ip, input).await
+}
+
+// -------------------------------------------------------------- documents
+
+/// The contract's `templateDocumentsResult`: the template's documents, or
+/// with [`crate::documents::DocumentItem`] one entry per document of the
+/// request.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateDocumentsResult<D> {
+    pub template_id: String,
+    pub template_documents: Vec<D>,
+}
+
+/// `Documents_GetTemplateDocuments`: the metadata of the template's
+/// documents, as `Documents_GetDocuments` gives a draft's, without pages: a
+/// template isn't prepared (D-0218).
+pub async fn get_template_documents(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+) -> Result<Json<TemplateDocumentsResult<EnvelopeDocumentResponse>>, ApiError> {
+    let subject = template_subject(&params)?;
+    let template_documents = crate::documents::get_documents_of(&state, &caller, subject).await?;
+    Ok(Json(TemplateDocumentsResult {
+        template_id: subject.0.to_string(),
+        template_documents,
+    }))
+}
+
+/// `Documents_PutTemplateDocuments`: adds or replaces documents of the
+/// template, as `Documents_PutDocuments` does on a draft.
+pub async fn put_template_documents(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<TemplateDocumentsResult<crate::documents::DocumentItem>>, ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let raw = optional_json_body(req).await?;
+    let outcomes =
+        crate::documents::put_documents_of(&state, &caller, subject, client_ip, raw, None).await?;
+    let mut template_documents = Vec::with_capacity(outcomes.len());
+    for (shown, outcome) in outcomes {
+        template_documents.push(match outcome {
+            Ok(document) => crate::model::Item::Applied(document),
+            Err(e) => crate::model::Item::Failed(crate::model::FailedDocument {
+                document_id: shown,
+                error_details: crate::error::ErrorDetails::of_item(&e)?,
+            }),
+        });
+    }
+    Ok(Json(TemplateDocumentsResult {
+        template_id: subject.0.to_string(),
+        template_documents,
+    }))
+}
+
+/// `Documents_DeleteTemplateDocuments`: deletes the documents the body
+/// lists, by ID alone, as on a draft.
+pub async fn delete_template_documents(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<TemplateDocumentsResult<crate::documents::DocumentItem>>, ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let raw = optional_json_body(req).await?;
+    let template_documents =
+        crate::documents::delete_documents_of(&state, &caller, subject, client_ip, &raw).await?;
+    Ok(Json(TemplateDocumentsResult {
+        template_id: subject.0.to_string(),
+        template_documents,
+    }))
+}
+
+/// `Documents_GetTemplateDocument`: one document of the template as it was
+/// stored. `combined`, `archive` and `certificate` are refused by name: they
+/// need a prepared envelope (D-0218).
+pub async fn get_template_document(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<crate::model::DocumentQuery>, QueryRejection>,
+    req: Request,
+) -> Result<axum::response::Response, ApiError> {
+    let subject = template_subject(&params)?;
+    crate::download::get_document_of(&state, &caller, subject, &params, query, req).await
+}
+
+/// `Documents_PutTemplateDocument`: adds or replaces the document of the
+/// path. The contract's body is an `envelopeDefinition`, whose `documents`
+/// must then list that one document, with its `documentBase64`; a body of
+/// the content itself (`application/pdf` or `application/octet-stream`) is
+/// read as `Documents_PutDocument` reads it. Every error is the call's.
+pub async fn put_template_document(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<EnvelopeDocumentResponse>, ApiError> {
+    let subject = template_subject(&params)?;
+    let raw_id = path_param(&params, crate::tabs::DOCUMENT_ID_PARAM)?;
+    if crate::documents::is_binary(&req) {
+        return crate::documents::put_document_of(&state, &caller, subject, raw_id, req)
+            .await
+            .map(Json);
+    }
+    let document_id = signxline_core::envelope::caller_id(raw_id)
+        .map_err(|_| ApiError::InvalidRequestParameter)?;
+    let client_ip = client_ip(&req);
+    let raw = optional_json_body(req).await?;
+    let only = Some(document_id);
+    crate::documents::put_documents_of(&state, &caller, subject, client_ip, raw, only)
+        .await?
+        .pop()
+        .map(|(_, outcome)| outcome)
+        .unwrap_or_else(|| Err(ApiError::internal("documents", &"no outcome")))
+        .map(Json)
 }

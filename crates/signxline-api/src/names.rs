@@ -817,9 +817,9 @@ mod tests {
             of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
             of::<crate::templates::EnvelopeTemplateInput>("Templates_PostTemplates", &mut unknown),
             of::<crate::templates::TemplateUpdate>("Templates_PutTemplate", &mut unknown),
-            of::<EnvelopeDefinition>("Documents_PutTemplateDocuments", &mut unknown),
-            of::<EnvelopeDefinition>("Documents_DeleteTemplateDocuments", &mut unknown),
-            of::<EnvelopeDefinition>("Documents_PutTemplateDocument", &mut unknown),
+            of::<DocumentsDefinition>("Documents_PutTemplateDocuments", &mut unknown),
+            of::<DocumentRefs>("Documents_DeleteTemplateDocuments", &mut unknown),
+            of::<DocumentsDefinition>("Documents_PutTemplateDocument", &mut unknown),
             of::<crate::templates::TemplateRecipientsInput>(
                 "Recipients_PostTemplateRecipients",
                 &mut unknown,

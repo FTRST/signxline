@@ -297,6 +297,26 @@ events. A template in the recycle bin takes no changes
 fields are those of `envelopeCustomFields`. The ID rules are those of the
 recipients above.
 
+**Documents (as built, Task 4).** The five template document operations run
+the envelope document code on a template, as on a draft: the same checks of
+each document, the same item errors, limits and `add_document`,
+`replace_document` and `delete_document` audit events. The answers are
+`templateDocumentsResult` (`templateId`, `templateDocuments`), and each
+document's `uri` is under `/templates/{templateId}`. A template isn't prepared,
+so its documents carry no `pages`. `Documents_GetTemplateDocument` gives one
+document as it was stored; `combined`, `archive` and `certificate` are refused
+by name with `NOT_IMPLEMENTED_IN_THIS_RELEASE`, because each needs a prepared
+envelope (D-0218). `Documents_PutTemplateDocument` takes the contract's
+`envelopeDefinition`, whose `documents` must list exactly the document of the
+path, with its `documentBase64` (anything else is `INVALID_REQUEST_PARAMETER`,
+and every error is the call's); a body of the content itself, as
+`application/pdf` or `application/octet-stream`, is read as
+`Documents_PutDocument` reads it. Both forms are our choice: the reference
+gives the body type and an `is_envelope_definition` parameter without saying
+what either does, and the parameter is ignored. A template in the recycle bin
+takes no document changes (`ENVELOPE_INVALID_STATUS`). The ID rules are those
+of the recipients above.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's
@@ -468,7 +488,7 @@ template is filled and rendered before it is uploaded, as
 | D-0215 | Composite templates: sequence, one `document` per item, new IDs, equal recipients become one. | Documented (composite page). Ours: the order of equal sequences, one document per server template under `document`, conflicts when recipients are joined, which subject wins |
 | D-0216 | Refused by name: `shared` true, `templateLocked` true on a recipient, `defaultRecipient` true, `pdfMetaDataTemplateSequence`, `allowRecipientRecursion` true. Ignored: `merge_roles_on_draft`, and `templateLocked` and `templateRequired` on tabs, as today. Labels with `*` aren't patterns. A zip of several templates isn't taken: a create reads JSON or multipart only. | Ours (D-0005) |
 | D-0217 | `TEMPLATE_DOES_NOT_EXIST`, `404`, for a template that doesn't exist or that the caller may not see. In a create it names `templateId`. | Ours: the public pages list no code. Our own codes: D-0006 |
-| D-0218 | A template isn't prepared. An envelope gets copies of its documents. Limits of §7. | Ours |
+| D-0218 | A template isn't prepared. An envelope gets copies of its documents. Limits of §7. Its documents are read one by one as stored: `combined`, `archive` and `certificate` are refused by name. | Ours |
 | D-0219 | No native templates in this plan. | Ours (§8) |
 
 ## 10. Answers from the maintainer (2026-12-27, #11)

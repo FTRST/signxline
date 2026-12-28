@@ -1061,13 +1061,13 @@ fn handler_for(
         Operation::TemplatesGetTemplates => get(crate::templates::list_templates),
         Operation::TemplatesGetTemplate => get(crate::templates::get_template),
         Operation::TemplatesPutTemplate => put(crate::templates::put_template).route_layer(small),
-        Operation::DocumentsGetTemplateDocuments => get(unsupported).layer(axum::Extension(op)),
-        Operation::DocumentsPutTemplateDocuments => put(unsupported).layer(axum::Extension(op)),
+        Operation::DocumentsGetTemplateDocuments => get(crate::templates::get_template_documents),
+        Operation::DocumentsPutTemplateDocuments => put(crate::templates::put_template_documents),
         Operation::DocumentsDeleteTemplateDocuments => {
-            delete(unsupported).layer(axum::Extension(op))
+            delete(crate::templates::delete_template_documents).layer(small)
         }
-        Operation::DocumentsGetTemplateDocument => get(unsupported).layer(axum::Extension(op)),
-        Operation::DocumentsPutTemplateDocument => put(unsupported).layer(axum::Extension(op)),
+        Operation::DocumentsGetTemplateDocument => get(crate::templates::get_template_document),
+        Operation::DocumentsPutTemplateDocument => put(crate::templates::put_template_document),
         Operation::RecipientsGetTemplateRecipients => {
             get(crate::templates::get_template_recipients)
         }
