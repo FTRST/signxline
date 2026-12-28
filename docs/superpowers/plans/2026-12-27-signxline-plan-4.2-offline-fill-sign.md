@@ -1,0 +1,939 @@
+# Plan 4.2 — Offline Fill and Sign Implementation Plan
+
+> **For whoever implements this:** work task by task, in order. Each task is
+> one commit. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** the desktop app opens a PDF, lets the person fill in its fields or
+place their own, sign it, and save a flattened copy, sealed with a personal
+seal key if they have one. Nothing goes over the network (spec §1).
+
+**Architecture:** the page shows and asks; the app (Rust) holds the file, the
+values and the key; every PDF step runs in a fresh worker process, which is the
+app's own executable started with `--pdf-worker` (spec §2, §5). The engine is
+the server's library code by path: `signxline-pdf`, `signxline-fonts`,
+`signxline-core` and `signxline-seal` without its new `server` feature
+(spec §6.4).
+
+**Tech Stack:** as Plan 4.1 (Rust from the root's `rust-toolchain.toml`,
+`tauri` 2.13, Vue 3.5, Vite, `vitest`, `happy-dom`), plus
+`tauri-plugin-dialog` 2, `tauri-plugin-single-instance` 2, and these crates at
+the versions the root `Cargo.toml` already uses: `rustix`, `nix`, `png`,
+`p12-keystore`, `x509-cert` (`builder`), `p256`, `der`, `zeroize`, `rand`;
+`lopdf` as a dev-dependency.
+
+**Spec:** `docs/superpowers/specs/2026-12-27-signxline-plan-4.2-offline-fill-sign-design.md`.
+"Spec §n" below refers to it. The spec wins where this plan and it differ,
+except for the one correction listed under "Before starting", which this
+plan's commit makes in the spec too.
+
+## Before starting
+
+- **Open questions.** Spec §10 has eight. Work goes on with the assumed
+  answers. If the answer to question 1 is no, Task 1 is dropped and Task 2
+  depends on the whole `signxline-seal` (spec §6.4). If the answer to
+  question 2 is no, the work stops: the app can't draw text. The pull request
+  lists every question that is still open.
+- **Spec correction (made with this plan).** The page can't listen to Tauri
+  events: Plan 4.1 refuses `plugin:event|listen` (`tests/security.rs`,
+  `plugin_commands_are_refused`), and that stays. So the app tells the page
+  about a dropped file, a file from outside and a close of the window over a
+  channel. This adds one command to spec §7.1, `watch(channel)`, where the
+  page passes a `tauri::ipc::Channel<Notice>` once, after it mounts. A second
+  call replaces the first channel.
+- **Second spec correction (made with this plan).** Spec §3 step 2 says a
+  value already in the file that can't be drawn must be changed or cleared
+  before saving. A read-only field can be neither, so such a file is refused
+  at open (`CannotDraw`) when the field is read-only; spec §3 step 2 says so
+  now.
+- **On Linux:** as Plan 4.1 (WebKitGTK, GTK, `xvfb`, Node 22.12 or later).
+- **What only CI can show:** the macOS and Windows builds with `aws-lc-sys`,
+  and the worker's limits there. The platform job of `desktop.yml` runs
+  `cargo test --lib` on all three systems, so the worker's unit tests reach
+  them without a change to `desktop.yml` (spec §9). A task isn't finished on
+  those systems until CI has run it; the pushed `plan-*` branch runs it once
+  Actions are on in the fork. If they aren't, the pull request says that
+  macOS and Windows were first run in its own CI.
+- **pyHanko** (Task 13) builds the image of `tests/validators/pyhanko/`,
+  whose base is `docker.io/library/python:3.14.9-slim-trixie@sha256:35caba83af2fe6da9a5d922f9b0156f21d1246a48278c58a08bd253303ba42e8`,
+  and installs its pinned packages. If that image isn't on the machine,
+  pulling it and building the image are asked for first.
+
+## Global Constraints
+
+- `CLEAN_ROOM.md` applies to every Rust and npm package. A licence that isn't
+  in its list stops the task.
+- Nothing outside `apps/desktop` changes, except `crates/signxline-seal`
+  (Task 1), the root `Makefile` (Task 1: one test and one clippy run; Task 9:
+  `desktop-start-test`), `CHANGELOG.md`, `README.md` and `docs/` (Task 13). `signxline-pdf`, `signxline-fonts` and
+  `signxline-core` don't change. No change in `.github/`, `scripts/`, any
+  `deny.toml` or `rust-toolchain.toml`.
+- `make lint`, `make deny` and `make test` behave as before, plus the test
+  and the clippy run that Task 1 adds.
+- The app keeps `#![forbid(unsafe_code)]`.
+- `src-tauri/src` stays flat: no folders, no `#[path]`, no `include!`
+  (Plan 4.1's `window_is_built_in_one_place` checks it, and stays as it is).
+- No existing test or assertion is removed or relaxed. Where one would have
+  to change, the work stops and the Director is asked.
+- Every change to `src-tauri/Cargo.toml` or `Cargo.lock` is safety-critical
+  (`.userrules` 1.5): its task ends with a risk review of the staged diff.
+- Tests use generous deadlines; only a test of a hang uses a short one.
+- No real key, certificate or password is in the repository, a test, a log or
+  a command line. Tests make their own keys when they run.
+- No log line, error message or error report names a file, a path, or
+  anything of a document's content (spec §8.4). `Debug` of every type that
+  holds a document, a value, a PNG, a passphrase or a key shows sizes only.
+- The page never gets a path, a file's bytes, or a key. It gets a file's
+  name without folder, page images, field descriptions and values it set.
+- Text for users is in `src/strings.ts` only.
+- No test measures time or fails because something was slow (CONTRIBUTING,
+  "Tests that depend on speed"). Deadlines only end workers that hang.
+- Every commit is signed off. Before each one, `make lint`, `make deny`,
+  `make test`, `make desktop-lint`, `make desktop-test` and
+  `make desktop-deny` pass.
+
+## Review Focus
+
+1. **A worker that reaches more than its bytes:** a path, a descriptor, the
+   environment, the network, or a limit that isn't set (Tasks 3, 4).
+2. **The original overwritten**, or a copy written that failed a check
+   (Tasks 6, 8).
+3. **The key:** stored weaker than spec §6.2 says, the passphrase kept or
+   logged, an expired or mismatched key used (Tasks 7, 8).
+4. **The page reaching more than the listed commands**, or getting a path
+   (Tasks 5, 9).
+5. **Content in logs or reports** (Tasks 3 to 12).
+6. **`signxline-seal` with `server` behaving other than before** (Task 1).
+7. **Plan 4.1's command test weakened:** `every_listed_command_is_allowed`
+   still calls every listed command and expects it to succeed (Tasks 5 to 9).
+
+---
+
+### Task 1: `signxline-seal` without its server parts
+
+Spec §6.4. Safety-critical (`.userrules` 1.5): key and signature code, a
+`Cargo.toml`.
+
+**Files:**
+- Modify: `crates/signxline-seal/Cargo.toml`, `src/lib.rs`, `src/keys.rs`,
+  `src/operator.rs`, `src/tsa.rs`
+- Create: `crates/signxline-seal/src/identity.rs`, `src/algorithms.rs`
+- Modify: root `Makefile` (targets `test` and `lint`)
+- Modify: `crates/signxline-seal/tests/seal.rs`, `operator.rs`, `keys.rs`,
+  `timestamp.rs` get `#![cfg(feature = "server")]` as their first line; they
+  use `Sealer::new`, `Keys`, `Tsa` or the store. Nothing else in them
+  changes.
+
+**Interfaces:**
+- `[features] default = ["server"]`, `server = ["dep:signxline-store",
+  "dep:signxline-oauth", "dep:reqwest", "dep:url", "dep:metrics"]`. Those
+  five become `optional = true`. Every other dependency stays.
+- Always built: `cms.rs`, `operator.rs`, `identity.rs` (`SealIdentity`,
+  moved out of `keys.rs` with `chain`, its `Debug`, and the fields it has
+  today), `algorithms.rs` (the list of signature algorithms that
+  `operator.rs` takes from `tsa.rs` today; `tsa.rs` takes it from there),
+  `shown` (moved beside `SealIdentity`), `Space`, `SealError`, `Sealer`.
+- New, always built: `Sealer::without_timestamp(key: PrivateKey, chain:
+  Vec<Vec<u8>>) -> Result<Sealer, SealError>` and
+  `SealIdentity::sealer_without_timestamp(&self) -> Result<Sealer, SealError>`.
+  Both check what `Sealer::new` checks.
+- Only with `server`: `authority.rs`, `crl.rs`, `keys.rs`, `tsa.rs`,
+  `Sealer::new`, `SealIdentity::sealer`, `SealIdentity::trial`, the field
+  `tsa` of `Sealer` and `SealError::Timestamp`. Their code doesn't change.
+  `SealIdentity::id` (`Option<SealKeyId>`) stays: `SealKeyId` is in
+  `signxline-core`.
+- `SealError` gets `#[non_exhaustive]`.
+- Every `pub use` of `lib.rs` stays as it is with `server` on. Without it,
+  the crate exports `PrivateKey`, `OperatorError`, `SealIdentity`, `Sealer`,
+  `SealError` and `Space`.
+
+- [ ] **Step 1: Write failing tests.**
+  - In `src/lib.rs`, built in both configurations:
+    `sealer_without_timestamp_seals`: `rcgen` makes a P-256 key and
+    certificate; `from_pem` loads them; a small byte buffer built in the test,
+    `[0 a b c]` and `<` 2n zeros `>` at offsets it computes, is sealed; the CMS's
+    signature verifies with the certificate's public key, and the CMS has no
+    unsigned attribute (no timestamp).
+  - `sealer_without_timestamp_refuses_a_mismatched_key`: key of one
+    certificate, chain of another: `SealError::Key`.
+  - `Makefile`, target `test`, gains after the workspace run:
+    `cargo test --locked -p signxline-seal --no-default-features`, and
+    target `lint` gains `cargo clippy --locked -p signxline-seal
+    --no-default-features --all-targets -- -D warnings`. CI doesn't run
+    this configuration (`scripts/test-track.mjs` isn't changed); the pull
+    request says so.
+- [ ] **Step 2:** `cargo test -p signxline-seal --no-default-features`.
+  Expected: FAIL (does not build yet).
+- [ ] **Step 3:** Implement. Move code; change no logic. `cargo tree -p
+  signxline-seal --no-default-features -e normal` lists none of
+  `signxline-store`, `signxline-oauth`, `reqwest`, `sqlx`, `metrics`.
+- [ ] **Step 4:** Run `make lint`, `make deny`, `make test` (which now runs
+  both configurations) and `make test-pg` (the seal's keys are stored there).
+  Expected: PASS. `git diff` of `keys.rs`, `tsa.rs` and `authority.rs` shows
+  moves and `cfg` lines only.
+- [ ] **Step 5:** Risk review of the staged diff. **Commit**
+  `feat(seal): build without the server's parts (feature server)`
+
+### Task 2: The engine in the app, and its licence texts
+
+Safety-critical: a `Cargo.toml` and `Cargo.lock`.
+
+**Files:**
+- Modify: `apps/desktop/src-tauri/Cargo.toml`, `Cargo.lock`,
+  `apps/desktop/release/notices.mjs`, `notices.test.mjs`
+- Create: `apps/desktop/release/licence-texts/OFL-1.1.txt` (the licence text
+  and copyright lines of `crates/signxline-fonts/fonts/LICENSE`, and those of
+  Pacifico and Sacramento as the root `NOTICE` gives them; Yellowtail is
+  Apache-2.0, and its notice comes from `NOTICE` too). The script fonts are
+  copied in Task 11; their texts are added here so that one task owns them.
+
+**Interfaces:**
+- Dependencies by path: `signxline-pdf`, `signxline-fonts`, `signxline-core`,
+  and `signxline-seal` with `default-features = false`.
+- `notices.mjs`: a crate whose source isn't crates.io passes when its
+  manifest is inside this repository, outside `apps/desktop`, its licence is
+  Apache-2.0, and it is one of a fixed list `OWN_ENGINE = ["signxline-core",
+  "signxline-fonts", "signxline-pdf", "signxline-seal"]`. Its texts are the
+  repository's `LICENSE` and `NOTICE`. `signxline-fonts` also gets
+  `OFL-1.1.txt`. Any other crate not from crates.io is still a problem.
+
+- [ ] **Step 1: Write failing tests** in `notices.test.mjs`: a listed engine
+  crate by path passes and gets `LICENSE` and `NOTICE`; `signxline-fonts`
+  gets the OFL text too; an unlisted path crate, and a listed name whose
+  manifest is outside the repository, are each refused with their name.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement. Add the dependencies; build once so that the
+  lock file changes through the build only.
+- [ ] **Step 4:** `make desktop-lint`, `desktop-test`, `desktop-deny` and
+  `desktop-notices`. Expected: PASS, with `deny.toml` unchanged. The new
+  crates of the lock file are listed for the pull request with their
+  licences. A `tauri build --no-bundle` starts as before.
+- [ ] **Step 5:** Risk review. **Commit**
+  `build(desktop): use the PDF engine and the seal by path`
+
+### Task 3: The worker process
+
+Spec §5.
+
+**Files:**
+- Create: `src-tauri/src/worker.rs`, `worker_protocol.rs`,
+  `worker_limits.rs`, `workers.rs` (flat; see Global Constraints)
+- Modify: `src-tauri/src/main.rs`, `src-tauri/src/lib.rs`, `Cargo.toml`
+  (`rustix` and `nix` for `cfg(unix)`; `tokio` features `process`, `sync`,
+  `io-util`, `rt`)
+
+**Interfaces:**
+- `pub const WORKER_FLAG: &str = "--pdf-worker"`;
+  `pub const PROTOCOL_VERSION: u32 = 1`; `const CAP: u64 = 256 << 20`.
+- Frames: a tag byte (`J` for JSON, `B` for bytes), a `u64` length (big
+  endian), then the body. A request is one JSON frame
+  `{"version": u32, "request": Request}` followed by the byte frames its
+  request names. An answer is a JSON frame, then its byte frames.
+- `pub fn serve(input: &mut impl Read, output: &mut impl Write) -> ExitCode`:
+  reads one request, answers it, returns. Requests are added in Task 4; until
+  then the only one is `Echo { bytes }` for the tests, built only under
+  `#[cfg(test)]`.
+- `pub fn is_worker(args: &[OsString]) -> bool`: exactly one argument after
+  the program, equal to `WORKER_FLAG`. `main.rs` reads `args_os()`; if
+  `is_worker`, it ends with `std::process::exit(worker::main())`, before
+  anything else. `worker::main()` installs a panic hook that prints nothing,
+  sets the limits, then calls `serve` on locked stdin and stdout.
+- `Reason` (the closed list of refusals, Task 4 fills in its mapping) is
+  defined here in `worker_protocol.rs`, so that `WorkerFailure` can use it.
+- The frames carry `signxline_pdf::Space` (serde); the app converts it to
+  `signxline_seal::Space` for the seal, as `complete.rs` does.
+- `worker_limits.rs`, `#[cfg(target_os = "linux")]`: as `child.rs` of the server:
+  parent-death signal `KILL` and then the check that the parent is still the
+  one whose ID the app passed in the request header (`parent: u32`),
+  `no_new_privs`, stop signals blocked, every descriptor above 2 closed
+  (`/proc/self/fd` on Linux, as `child.rs` does; `/dev/fd` on macOS, which
+  is new code, since `child.rs` runs on Linux only),
+  `RLIMIT_AS` 2 GiB, `RLIMIT_CPU` 60 s soft and 61 s hard (as `child.rs`),
+  `RLIMIT_FSIZE`, `RLIMIT_NPROC` and
+  `RLIMIT_CORE` 0, `RLIMIT_NOFILE` 3. `#[cfg(target_os = "macos")]`: the same
+  without `RLIMIT_AS`, the parent-death signal and `no_new_privs` (spec §5).
+  Windows: none. The parent check runs after the header is read, since the
+  ID comes in it.
+- `workers.rs`: `pub struct Workers` with one `tokio::sync::Mutex` (one
+  worker at a time) and a `WorkerCommand { program: PathBuf, args:
+  Vec<OsString> }`. In the app: on Linux `/proc/self/exe` (as the server's
+  `pool.rs`, so a replaced `.deb` still starts the running version),
+  elsewhere `current_exe()`, with `[WORKER_FLAG]`. `configure()` takes it
+  as an argument, so tests pass their own.
+  `async fn call(&self, request, bytes, deadline) -> Result<Answer,
+  WorkerFailure>`. It starts the process with `env_clear()` (on Windows then
+  `SystemRoot` only), `current_dir(temp_dir())`, stdin and stdout piped,
+  stderr null, `kill_on_drop(true)`; writes, reads with
+  `tokio::time::timeout(deadline)`, and kills on a miss. `Workers::new`
+  takes the deadlines; tests give 10 minutes each, except the hang test.
+  Under `cfg(test)`, `Workers` counts the processes it starts.
+  `WorkerFailure::{Refused(Reason), Crashed}`. `Reason` is the closed enum
+  above (Task 4 maps `PdfError` to it); `Crashed` covers a missed deadline, an exit without an answer, a
+  malformed answer and a protocol mismatch.
+- Deadlines: `PREPARE = 60 s`, `RENDER = 20 s`, `BUILD = 120 s`,
+  `VERIFY = 120 s`.
+
+**Tests** (unit tests in `src/`, so that `cargo test --lib` runs them on all
+three systems; spec §9):
+- A hidden test `worker::tests::pdf_worker_entry` returns at once unless the
+  last argument is `--signxline-worker-test`. With it, it writes the start
+  marker `SXW1\n` to stdout, calls `worker::main_for_test()` (limits and
+  `serve` as `main` does) and ends with `std::process::exit`. The test
+  `WorkerCommand` is `current_exe()` with `["--exact",
+  "worker::tests::pdf_worker_entry", "--nocapture", "--test-threads=1",
+  "--", "--signxline-worker-test"]` (after `--`, libtest takes the marker as
+  a second filter instead of refusing an unknown option), and `Workers`
+  skips everything before the start marker when built for tests.
+- Integration tests in `tests/` use the built app as the worker:
+  `env!("CARGO_BIN_EXE_signxline-desktop")` with `[WORKER_FLAG]`.
+
+- [ ] **Step 1: Write failing tests.**
+  - `frames_round_trip`, `frame_over_cap_refused`, `wrong_version_ends_the_worker`
+    (the worker exits without an answer; the call is `Crashed`).
+  - `echo_answers` (a real process).
+  - `worker_has_no_environment`: `Echo` answers the names of
+    `env::vars_os()`; none of the parent's names is among them, except
+    `SystemRoot` on Windows and `__CF_USER_TEXT_ENCODING` on macOS, which
+    the system sets.
+  - `worker_has_only_three_descriptors` (Linux, macOS): the parent opens a
+    file and clears its close-on-exec flag (`rustix::io::fcntl_setfd(&file,
+    FdFlags::empty())`); `Echo` answers whether its number is still open,
+    probed with `nix::unistd::close` (expected `EBADF`). Expected: closed.
+  - `limits_are_set` (Linux and macOS): `Echo` answers `getrlimit` of each
+    resource; expected the numbers above.
+  - `a_killed_worker_is_crashed_and_the_next_works`: an `Echo` with
+    `hang: true` (test only, loops), deadline 1 s, is `Crashed`; the next
+    call answers. The deadline here only ends the hang.
+  - `a_panic_is_crashed`: `Echo` with `panic: true` (test only).
+  - `is_worker_only_with_the_flag_alone` (unit): the flag alone yes; the
+    flag with another argument, another flag, no argument: no.
+  - In `tests/worker.rs` (Linux): the built app started with `--pdf-worker`
+    exits without an answer on a version mismatch. (`Echo` exists only in
+    unit tests; Task 4 adds a `Render` case here.)
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): a worker process for PDFs`
+
+### Task 4: The worker's requests
+
+Spec §4.1, §4.3, §5 (table).
+
+**Files:**
+- Create: `src-tauri/src/worker_requests.rs`, `items.rs`, `test_pdfs.rs`
+  (`#[cfg(test)]`)
+- Modify: `worker_protocol.rs`, `worker.rs`, `tests/worker.rs`, `Cargo.toml`
+  (`png`; `lopdf` as a dev-dependency, the version of the root lock)
+- Test: in `worker_requests.rs`. `test_pdfs.rs` holds copies of the builder
+  functions it needs from `crates/signxline-pdf/tests/common/mod.rs`
+  (`document`, `add_field`, `add_widget`, `set_form`, `encrypt`,
+  `save_classic`, …), with a comment naming that file and its commit, but
+  not its header comment (that names `#[path]`, which the 4.1 source test
+  refuses anywhere in `src`). `lopdf` gets `default-features = false`, as
+  in the root. That
+  file isn't changed, and no `#[path]` is used (Global Constraints).
+  Risk review at the end (`Cargo.toml`).
+
+**Interfaces:**
+- `Request::Prepare` (bytes: original) → `Prepared { pages: Vec<PageSize
+  {width, height, rotation}>, fields: Vec<Field>, unusable: Vec<usize> }`
+  and the prepared file. `unusable` indexes `fields` as answered (after push
+  buttons and hidden fields are left out). Steps, in order: `Document::open`;
+  `has_signatures()` true → `Reason::Signed`; `form_fields()`;
+  `remove_form_fields()`; `Document::open` of that; `flatten()`; the
+  prepared file is `Flattened::bytes`. Then every existing value of a
+  visible text or choice field is laid out as in `build`; the indices of
+  those that fail are `unusable` (no text).
+- `Field` is a `FormField` without `tooltip` and `default_value`, with its
+  index, its group key (the name if not empty, else `#<index>`), and, for a
+  choice, its options. Push buttons and hidden fields are left out.
+  `Debug` shows kind and page only.
+- `Request::Render { page: u32, width: u32 }` (bytes: prepared) → PNG
+  bytes. `Document::render(page, RenderSize::Width(width))`, encoded with
+  `png`, RGBA 8-bit. `width` is limited to 1..=8192 before the call.
+- `Request::Build { items: Vec<Item>, space: usize }` (bytes: prepared, then
+  the signature and initials PNGs if any item uses them) → the copy, and
+  `Space` if `space > 0`. Steps: `Document::open(prepared)`; each item to
+  `Drawn`; `draw(items, Fonts::load(None), meta)`; with `space > 0`,
+  `Document::open(drawn).with_space(space, now)`, then `find_space()` on a
+  fresh open and compare, as `finished.rs` does. `now` and the ID come in
+  the request.
+- `Request::Verify { space: Space }` (bytes: the sealed copy with its
+  `/Contents` digits set to `0`) → `bool`: `find_space()` equals `space`.
+- `Item` (in `items.rs`, shared by the app and the worker):
+  `{ page: u32, rect: Rect, kind: ItemKind }`, where `Rect` is the app's own
+  serde type `{ x, y, width, height: f64 }` (`signxline_pdf::Rect` has no
+  serde), converted at the call, with
+  `ItemKind::{Text { value: String, multiline: bool }, Check { on: bool },
+  Radio { on: bool }, Signature, Initials}`. A text field, a choice field's
+  display text, a placed text and a placed date are `Text`; a placed check
+  mark is `Check { on: true }`.
+- To `Drawn`: `Text` → one call of `layout::lay_out(value,
+  &fonts.chain("", false), 10.0, area, &fonts)` with `area = Area { x, y,
+  width, height, one_line: !multiline }`. `lay_out` itself shrinks the text
+  down to 6 pt (`layout.rs`, `smaller`). Every `LayoutError` →
+  `Reason::Unusable { item: index }`.
+  `Signature` and `Initials` → `Drawn::Image` with that PNG, decoded first
+  with `signature_pixels` (refused if `None`).
+- `Meta { envelope_id: "offline-" + 32 lower-case hex digits, audit_hash:
+  None, stamp: false }`. The app makes the ID (`rand`), new per copy.
+- `Reason::{Password, Signed, Damaged, TooLarge, TooComplex, Layers,
+  CannotDraw, Unusable { item }}`, mapped from `PdfError`:
+  `PasswordRequired`, `UnsupportedEncryption` → `Password`; `Signed` →
+  `Signed`; `Malformed`, `NoPages`, `CannotRewrite`, `Internal` →
+  `Damaged`; `TooComplex`, `ImageTooLarge` → `TooComplex`;
+  `LayersNotSupported` → `Layers`; `AnnotationWithoutAppearance`,
+  `FieldWithoutAppearance` → `CannotDraw`; `UnusableValue` → `Unusable`;
+  anything else → `Damaged`.
+
+- [ ] **Step 1: Write failing tests** (unit, a real worker process each):
+  - `prepare_lists_fields`: a PDF with a one-line and a multi-line text
+    field, a check box, a radio group of two, a combo box, an unsigned
+    signature field, a push button and a hidden text field: the kinds,
+    pages and bounds as built; no push button, no hidden field; two widgets
+    of one name share a group key.
+  - `prepared_file_has_no_fields`: `form_fields()` of the prepared file is
+    empty.
+  - `signed_is_refused`, `password_is_refused` (`encrypt` of the builder),
+    `damaged_is_refused` (bytes that aren't a PDF), `layers_are_refused`
+    (a case that `crates/signxline-pdf/tests/flatten.rs` shows `flatten`
+    refusing with `LayersNotSupported`, such as an annotation on a layer
+    that is off).
+  - `empty_password_opens`.
+  - `existing_value_that_cannot_be_drawn` (a value in a script the bundled
+    fonts lack): its index is in `unusable`.
+  - `render_is_a_png`: decodes with `png`; width as asked; `width: 0` and
+    `width: 8193` are refused before the call.
+  - `build_draws_values`: `Document::text` of the copy holds each text
+    value; `form_fields()` of it is empty.
+  - `hidden_values_are_absent`.
+  - `long_text_shrinks_then_is_refused`: a value that fits only below 10 pt
+    is drawn; one that doesn't fit at 6 pt is `Unusable { item }` with its
+    index.
+  - `signature_png_is_drawn`: a PNG with transparency, built in the test;
+    the copy's page renders differently from the prepared page inside the
+    item's rectangle and the same outside it.
+  - `build_with_space`: `find_space()` of the copy equals the `Space`
+    answered; `verify` of that copy with zeros answers yes, and with one
+    byte changed outside `/Contents`, no.
+  - `meta_id_is_written`: the copy's metadata holds the ID passed.
+  - `tests/worker.rs`: the built app as worker renders page 1 of a one-page
+    test PDF (made in the test with `lopdf`).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): prepare, render, build and verify in the worker`
+
+### Task 5: The open document and its commands
+
+Spec §3 steps 1 to 4, §7.1, §8 point 3.
+
+**Files:**
+- Create: `src-tauri/src/document.rs`, `notice.rs`, `dialogs.rs`
+- Modify: `src-tauri/src/commands.rs`, `lib.rs`, `update.rs` (`may_close`),
+  `build.rs`, `capabilities/main.json`, `Cargo.toml`
+  (`tauri-plugin-dialog`), `src/api.ts`
+- Test: `src-tauri/tests/security.rs`, unit tests in `document.rs`. Risk
+  review at the end (`Cargo.toml`).
+
+**Interfaces:**
+- `DocumentState` (Tauri state, a `Mutex`): `None`, or `Open { name:
+  String, original: same_file::Handle, prepared: Vec<u8>, pages, fields, values:
+  Values, signature: Option<Vec<u8>>, initials: Option<Vec<u8>>, unsaved:
+  bool }`, and a flag `saving: bool`. `Debug` shows sizes only.
+- `name` is the file name without folder. The path is not kept after the
+  file is read.
+- `fn open_regular(path) -> io::Result<File>` (used for a PDF, a key file
+  to import and, before `same_file::Handle::from_path`, a save target that
+  exists): `std::fs::metadata(path)` must be a regular file (a stat doesn't
+  block), then the file is opened with `O_NONBLOCK` on Linux and macOS
+  (`OpenOptionsExt::custom_flags`), and the handle's `metadata()` must be a
+  regular file again; else `Damaged`. So a FIFO or a device can't block.
+  The PDF is then read with `take(256 MiB + 1)`; more than 256 MiB is
+  `Reason::TooLarge`. Then `prepare` in a worker.
+- `Values` start from the file: each visible field's existing value (text,
+  the selected choice, check and radio state), since `remove_form_fields`
+  deletes them. A save without edits keeps them.
+- A read-only field whose existing value can't be drawn refuses the file at
+  open (`CannotDraw`): it could neither be edited nor saved (spec §3 step 1
+  lists that reason).
+- `configure()` gets a `Hooks` argument beside `open_url`: the
+  `WorkerCommand`, the deadlines, and a `Dialogs` trait object (`pick_pdf`, `pick_key`,
+  `save_target`, each returning `Option<PathBuf>`). `run()` passes the real
+  dialogs (`tauri-plugin-dialog`, from Rust); tests pass stubs.
+- Commands: `open_document()`, `document()`, `page_image(page, width)`
+  (`tauri::ipc::Response` with the PNG), `set_values(values)`,
+  `set_signature(which: Which, png: Vec<u8>)` (at most 4 MiB; not decoded
+  here), `close_document(force: bool)`, `watch(channel)`.
+- `open_document` asks `Dialogs::pick_pdf` (the real one calls
+  `app.dialog().file().add_filter(..., &["pdf"]).blocking_pick_file()` in
+  `spawn_blocking`). A cancel answers `Ok(Cancelled)`. With unsaved work
+  open, it answers `Ok(Unsaved)` without a dialog; the page asks and calls
+  `close_document(true)` first. "Nothing to do" outcomes (cancelled, no
+  document, no key) are `Ok` values; errors are for real failures.
+- `Values { fields: BTreeMap<String, FieldValue>, placed: Vec<Placed> }`.
+  `set_values` checks every group key, page and rectangle against the
+  document and refuses a value for a read-only field that differs from the
+  file's. A text value longer than its field's `max_length` is refused.
+- `Notice` (sent over the channel): `Arrived { token }`, `CloseAsked`. Task 5
+  sends only `CloseAsked`; Task 9 adds `Arrived`. Notices sent before
+  `watch` is called (a file given at start, a drop during load) are kept, at
+  most 8, and sent in order when `watch` is called.
+- `may_close` becomes a closure in the updater's options (`Arc<dyn Fn() ->
+  bool + Send + Sync>`) that reads `DocumentState`: `false` while unsaved or
+  `saving`. The test in `update.rs` that sets it keeps its assertion.
+- The window's `CloseRequested`, and `RunEvent::ExitRequested` (macOS Cmd+Q,
+  in `run()`): while unsaved, `prevent_close()` or `prevent_exit()`, and send
+  `CloseAsked`. `close_document(true)` after a `CloseAsked` closes the
+  window (or exits) as well.
+- `build.rs` `COMMANDS`, `generate_handler!` and `main.json` list the new
+  commands. The capability grants none of the dialog plugin's permissions.
+
+- [ ] **Step 1: Write failing tests.**
+  - `capability_is_exactly_the_commands` (existing) now covers the new
+    commands; `plugin_commands_are_refused` (existing) gets
+    `plugin:dialog|open` and `plugin:dialog|save` added.
+  - `every_listed_command_is_allowed` (existing) keeps its assertion that
+    each listed command succeeds. Its `TestApp` passes stub `Hooks` (the
+    PDF picker returns a test PDF built in the test with `lopdf` and written
+    to a temporary folder, the other dialogs cancel; the worker is
+    `CARGO_BIN_EXE_signxline-desktop`; deadlines of 10 minutes), and
+    `args()` gets an entry for each new command, with values that succeed
+    in the loop's order. If a new command can't succeed there, the work
+    stops and the Director is asked; the assertion isn't changed. Before
+    Step 3, check that the test's `call()` helper turns the raw
+    `ipc::Response` of `page_image` into a `Value` without a panic; if it
+    can't, the helper (not an assertion) is changed, and the commit says so.
+  - With the mock runtime and a test `WorkerCommand`:
+    `document_is_none_at_start`; `open_reads_and_prepares` (an internal
+    `open_bytes(name, bytes)`, which `open_document` calls after the dialog);
+    `too_large_is_refused_before_reading` (a file of 256 MiB + 1 by
+    `set_len`, sparse); `a_fifo_is_refused` (Linux, macOS; made with `rustix::fs::mknodat`, which
+    needs no new feature; refused without blocking);
+    `values_start_from_the_file`; `set_values_marks_unsaved`;
+    `set_values_refuses_unknown_groups_pages_and_rectangles_off_the_page`;
+    `read_only_value_cannot_change`; `max_length_is_enforced`;
+    `page_image_is_png`; `close_refused_while_unsaved`; `close_forced`;
+    `may_close_follows_the_document`; `open_over_unsaved_is_refused`;
+    `notices_before_watch_are_kept`;
+    `read_only_value_that_cannot_be_drawn_is_refused_at_open`.
+  - `document_debug_shows_no_content`: `format!("{:?}")` of an open state
+    with the value `"secret-value-1"` doesn't contain it.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): open a PDF and keep its values`
+
+### Task 6: Saving the copy
+
+Spec §3 step 6, §4.1 step 2.
+
+**Files:**
+- Create: `src-tauri/src/save.rs`
+- Modify: `commands.rs`, `document.rs`, `build.rs`, `main.json`,
+  `src/api.ts`, `Cargo.toml` (`same-file`, already in the desktop lock;
+  `tempfile` to the normal dependencies). Risk review at the end.
+
+**Interfaces:**
+- `save_copy(seal: bool, passphrase: Option<String>)`. Task 6 handles
+  `seal: false`; `seal: true` is refused with `NoSealYet` until Task 8.
+- It builds the items from `Values` (fields by their widgets' bounds, then
+  placed items), asks for `build`, then shows the save dialog from Rust with
+  the default name `<stem>-signed.pdf`. A cancelled dialog writes nothing
+  and leaves the document unsaved.
+- The app keeps a `same_file::Handle` of the original, taken from the open
+  file when it is read, without keeping the path. A target that exists is
+  refused when `Handle::from_path(target)` equals it (device and inode, or
+  volume and file index on Windows; the standard library's Windows fields
+  are unstable). A link to the original is refused too, which errs on the
+  safe side.
+- `fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()>`: a
+  temporary file in the target's folder (`tempfile::NamedTempFile::new_in`;
+  `sync_all`, then `persist`. On failure the temporary file is removed.
+  It takes a `mode`: `Mode::Private` (`0600`, for the key files and the
+  exported key) or `Mode::Normal` (the copy: `tempfile::Builder` with
+  `permissions(0o666)`, so the kernel applies the umask as for any new
+  file). On Windows the mode is ignored.
+- The save target is checked with `open_regular` first where it exists.
+- After a write, `unsaved` is false. `saving` is true from the build to the
+  end of the write.
+
+- [ ] **Step 1: Write failing tests.**
+  - `same_file_by_link_and_by_name` (unit): the original by its own path, a
+    hard link and, on Linux and macOS, a symlink to it are the same file; a
+    copy isn't.
+  - `target_that_is_the_original_is_refused` (the stub `save_target`
+    returns the original's path): the
+    original's bytes are unchanged afterwards.
+  - `copy_is_written_and_document_saved`: the written file opens with no
+    form fields and holds the values.
+  - `failed_build_writes_nothing`: an item that can't be drawn leaves no
+    file and no temporary file in the folder, and the answer names the item.
+  - `default_name` (unit): `a.pdf` → `a-signed.pdf`, `a` → `a-signed.pdf`,
+    `a.PDF` → `a-signed.pdf`.
+  - `each_copy_gets_a_new_id`.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): save a flattened copy`
+
+### Task 7: The personal seal key
+
+Spec §6.1, §6.2. Safety-critical: keys.
+
+**Files:**
+- Create: `src-tauri/src/seal_key.rs`
+- Modify: `commands.rs`, `lib.rs`, `build.rs`, `main.json`, `src/api.ts`,
+  `Cargo.toml` (`p12-keystore`, `x509-cert` with `builder`, `p256`, `der`,
+  `p384`, `zeroize`, `rand`, `rustls-pki-types` (PEM); `rcgen` as a
+  dev-dependency; `[profile.dev.package]` `opt-level = 3` for `sha2`, `hmac`
+  `pbkdf2`, `pkcs5`, `pkcs12` and `p12-keystore`, as the root does for
+  `sha2`, so that 600,000 iterations don't make debug tests crawl; one write
+  and read is timed once by hand, not in a test)
+
+**Interfaces:**
+- Files in the app's data folder (`app.path().app_data_dir()`):
+  `seal-key.p12` and `seal-key.pem`. Both are written with
+  `write_atomically(.., Mode::Private)` (Task 6), so the temporary file has
+  mode `0600` from its creation. The `.p12` is written
+  first, then the `.pem`; deleting removes the `.p12` first.
+- `const MIN_PASSPHRASE: usize = 10` (characters, not bytes);
+  `const ITERATIONS: u32 = 600_000` (the crate reads at most 1,000,000).
+- Writing: `p12-keystore` 0.4 `KeyStore::writer(passphrase)` with
+  `.encryption_algorithm(PbeWithHmacSha256AndAes256)`,
+  `.encryption_iterations(ITERATIONS)`, `.mac_algorithm(HmacSha256)` and
+  `.mac_iterations(ITERATIONS)`; a test reads the counts back (Step 1).
+- `make_seal_key(name, email: Option<String>, passphrase)`: a P-256 key
+  (`p256::SecretKey::random`), a self-signed certificate with `x509-cert`'s
+  builder: subject and issuer built as a `Name` value, not from a string
+  (one RDN `CN` as UTF8String, and one `emailAddress` as IA5String if
+  given), so `,`, `+` or `=` in a name add no RDN;
+  a random positive 16-byte serial, valid from now for 3 years, key usage
+  `digitalSignature` and `nonRepudiation` (critical), basic constraints
+  `CA:false`. `name` 1 to 64 characters, no control characters.
+- `import_seal_key(file_password, passphrase)`: the open dialog from Rust,
+  `.p12`, `.pfx`, `.pem` (at most 1 MiB, opened with `open_regular`). A `.pem` holds the chain and a
+  PKCS#8 key. Loaded with `SealIdentity::from_pkcs12` or `from_pem`, then
+  `check_validity(now)`. `OperatorError::Rsa` → `RsaNotSupported`; others by
+  kind. `SealIdentity` doesn't expose its key, so the app reads the key from
+  the file itself (`p12-keystore` for PKCS#12; `rustls-pki-types` for PEM,
+  a SEC1 key converted to PKCS#8 with `p256` or `p384`) and checks it with
+  `PrivateKey::from_pkcs8_der(..)?.matches(&chain()[0])`. The key is then
+  written as above, encrypted with the new passphrase.
+- `seal_key()` → `None` or `{ subject, issuer, not_after, self_signed }`,
+  read from `seal-key.pem`, and `None` unless `seal-key.p12` exists too.
+- `export_seal_key()`: the save dialog from Rust; copies `seal-key.p12` with
+  `write_atomically(.., Mode::Private)`; refuses a target that is the same file.
+- `delete_seal_key()`: deletes both files.
+- `pub(crate) fn unlock(dir, passphrase) -> Result<SealIdentity, KeyError>`:
+  reads the `.p12`, `from_pkcs12`, `check_validity(now)`, compares
+  `seal-key.pem` with `chain()` and rewrites it if they differ (spec §6.2).
+- Passphrases and PKCS#8 bytes are `Zeroizing<String>` and
+  `Zeroizing<Vec<u8>>` from the command's arguments on; the archive is
+  dropped right after use. No passphrase is in a log or an error.
+- `KeyError::{NoKey, WrongPassphrase, TooShort, Expired, NotYetValid,
+  RsaNotSupported, Unusable, Io}`; `Debug` and `Display` name the kind only.
+
+- [ ] **Step 1: Write failing tests** (unit, in a temporary folder):
+  - One key is made once and shared by the tests that only read it.
+  - `made_key_unlocks`: `make` then `unlock` with the passphrase gives an
+    identity whose `sealer_without_timestamp()` works; the certificate's
+    subject, key usage, validity of 3 years and serial are as above.
+  - `made_key_loads_with_from_pkcs12` (spec §9).
+  - `wrong_passphrase_is_refused`, `short_passphrase_is_refused` (9
+    characters; 10 pass, counted in characters: `"ääääääääää"` passes).
+  - `iteration_counts_are_600000`: the `.p12` is parsed with `der`
+    (`MacData.iterations`, and the PBKDF2 parameters of each encrypted
+    bag) and each count is 600,000; the algorithms are PBES2,
+    HMAC-SHA256 and AES-256-CBC.
+  - `import_p12_p256`, `import_pem_p384` (`rcgen` makes both),
+    `import_rsa_is_refused`, `import_expired_is_refused`,
+    `import_not_yet_valid_is_refused`, `import_mismatched_key_is_refused`,
+    `name_with_comma_is_one_rdn` (`"Doe, Jane+x=y"`).
+  - `pem_without_p12_is_no_key`.
+  - `export_reads_back` with the same passphrase.
+  - `pem_is_rewritten_from_the_identity` when it was changed by hand.
+  - `files_are_0600` (Linux, macOS).
+  - `delete_removes_both`.
+  - `errors_show_no_passphrase`: the `Debug` and `Display` of each error,
+    and every log line during these tests (captured with the 4.1 log test
+    helper), lack the passphrase used.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): a personal seal key`
+
+### Task 8: Sealing the copy
+
+Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
+
+**Files:**
+- Modify: `save.rs`, `seal_key.rs`, `commands.rs`, `Cargo.toml` (`cms`,
+  the version already in the lock, as a dev-dependency)
+
+**Interfaces:**
+- `save_copy(true, Some(passphrase))`: `unlock` first (before any build), then
+  `build` with `space = 16 * 1024 + sum of the chain's lengths` (as
+  `complete.rs`; a size over `128 * 1024` is refused before any build), then
+  `sealer_without_timestamp()?.seal(&mut bytes,
+  &space)` on Tauri's runtime. `TooSmall { needed }` → `build` again with
+  `space = max(2 * space, needed)`, at most `128 * 1024` (the crate's
+  limit), then fail with `Unusable`.
+- `fn sealed_matches(built: &[u8], sealed: &[u8], space: &Space) -> bool`:
+  same length, equal outside `space.contents`, and inside it `<`, hex
+  digits, `>`.
+- Then `verify` in a fresh worker with a copy of `sealed` whose
+  `/Contents` digits are `0`. Only if both checks pass is the file written.
+- The identity and the sealer are dropped before the save dialog opens.
+
+- [ ] **Step 1: Write failing tests.**
+  - `sealed_copy_verifies`: the CMS in `/Contents` parses (`cms`:
+    `ContentInfo` → `SignedData`), its
+    signature verifies with the certificate's public key over the signed
+    attributes, and their message digest is SHA-256 of the two byte ranges.
+  - `sealed_copy_has_no_timestamp`.
+  - `one_byte_outside_contents_fails_the_byte_check` (unit on
+    `sealed_matches`); `bad_digit_inside_contents_fails`.
+  - `verify_refuses_a_different_space`.
+  - `wrong_passphrase_builds_nothing`: no worker is started (the count of
+    Task 3).
+  - `expired_key_is_refused_at_seal`.
+  - `too_small_space_is_retried` (unit, with a stand-in for `build` and
+    `seal`): asks again with the larger size and stops at the limit.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): seal the copy with the personal key`
+
+### Task 9: Opening from outside
+
+Spec §7.3, §8 points 1 and 2.
+
+**Files:**
+- Create: `src-tauri/src/arrivals.rs`
+- Modify: `lib.rs`, `commands.rs`, `notice.rs`, `build.rs`, `main.json`,
+  `tauri.conf.json` (`bundle.fileAssociations`), `Cargo.toml`
+  (`tauri-plugin-single-instance`), `src/api.ts`,
+  `release/start-test.mjs`, `start-test.test.mjs`, `Makefile`
+  (`desktop-start-test` passes a sample PDF)
+- Create: `apps/desktop/release/sample.pdf` (a one-page PDF with one text
+  field, made by the test builder once and committed, with the command that
+  made it in `release/README` or the file's own comment)
+
+**Interfaces:**
+- `fileAssociations`: `[{ "ext": ["pdf"], "mimeType": "application/pdf",
+  "role": "Viewer", "rank": "Alternate", "name": "PDF" }]`. The keys are
+  checked against Tauri's configuration schema of the version in the lock
+  file before use; a key the schema lacks is left out and named in the
+  pull request.
+- `tauri-plugin-single-instance` is registered in `run()` only, first,
+  never in `configure()`: a second test app must not exit the test process
+  or reach a running app. Its callback takes the arguments: exactly one
+  after the program, not starting with `-`, a path (or a `file://` URL, as
+  file managers pass for `%u`/`%U`) that is an existing regular file → it is
+  handed on; a relative path is resolved against the `cwd` the plugin
+  forwards. Anything else is ignored. The window is shown and focused
+  either way. `start-test.mjs` starts the app once more with
+  `DBUS_SESSION_BUS_ADDRESS` removed from its environment, with a test of
+  its own in `start-test.test.mjs`, and expects the same `document ready`.
+- The first start's own arguments are handled the same way.
+- macOS: `RunEvent::Opened { urls }`: the first `file:` URL that converts
+  to a path is handed on.
+- Drops: `WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. })`: exactly
+  one path, else ignored.
+- `Arrivals` (Tauri state): a map from an opaque token (32 hex digits,
+  `rand`) to a path, at most 8 entries, oldest dropped first. Handing on a
+  path stores it and sends `Notice::Arrived { token }`.
+- `open_dropped(token)`: takes the path out of the map (a token works once),
+  and opens it as `open_document` does after its dialog. An unknown token,
+  or one the bound has dropped, answers `Ok(Gone)`, a "nothing to do"
+  outcome (Task 5), so `every_listed_command_is_allowed` holds.
+- The page, on `Arrived`, asks first if unsaved, then calls `open_dropped`.
+
+- [ ] **Step 1: Write failing tests.**
+  - `capability_is_exactly_the_commands` covers `open_dropped`.
+  - Unit: `forwarded_arguments` (one file, a relative one with a `cwd`, a
+    `file://` URL → handed on; two files, a flag, a folder, a missing
+    file → ignored); `token_works_once`;
+    `unknown_token_is_gone`; `tokens_are_bounded`;
+    `notice_carries_no_path` (the JSON of `Arrived` has only `token`).
+  - `start-test.test.mjs`: the start test passes the sample PDF and waits
+    for the log line `document ready`, which the app writes once the first
+    page image has been sent (no name, no content).
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. All checks, and
+  `make desktop-package` then `make desktop-start-test`. On Linux, the
+  `.deb`'s desktop file lists `application/pdf` in `MimeType`, and its
+  `Exec` line ends in `%f`, `%F`, `%u` or `%U`; if it doesn't, stop and look
+  at Tauri's bundler template before going on.
+- [ ] **Step 5:** Risk review. **Commit** `feat(desktop): open PDFs from the file manager, a second start and drops`
+
+### Task 10: The page: document, fields and placed items
+
+Spec §3 steps 2 and 3, §7.2.
+
+**Files:**
+- Create: `src/document/DocumentView.vue`, `PageCanvas.vue`,
+  `FieldInput.vue`, `PlacedItem.vue`, `Toolbar.vue`, `geometry.ts`,
+  `values.ts`, and a test file beside each `.vue` and `.ts`
+- Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`
+
+**Interfaces:**
+- `geometry.ts`: `toPixels(rect, pageWidthPt, canvasWidthPx)` and back; one
+  scale per page, no rotation (the worker's sizes include it).
+- `PageCanvas`: fetches `page_image(page, round(viewWidth * devicePixelRatio))`
+  for pages in view and the next two (`IntersectionObserver`), decodes with
+  `createImageBitmap`, draws on a canvas. No `blob:` or `data:` URL. The
+  width asked for keeps the image under the crate's 32 million pixels for
+  tall pages; a refusal shows `strings.pageTooLarge`.
+- `FieldInput`: one input per field kind as spec §3 step 2's table; a radio
+  group shares a name; read-only shown as such; required marked; a field in
+  `unusable` marked until changed or cleared; `maxlength` from the field.
+  A multiple-selection choice keeps the first value and shows
+  `strings.firstValueOnly`.
+- `PlacedItem`: text, date (today, `YYYY-MM-DD`, editable), check mark,
+  signature, initials. Moved by mouse and by arrow keys (1 pt, 10 pt with
+  Shift), resized by its corner and by Shift+Alt+arrows, deleted by Delete
+  and by its button. It stays inside its page.
+- `values.ts`: the page's `Values`; `set_values` is called after each change,
+  at most one call in flight, the last value wins.
+- Saving with an empty required field asks first.
+- Focus order: toolbar, then pages in order, fields and items by position
+  (top to bottom, then left to right). Each input has a label (the field's
+  name, else `strings.unnamedField` and its number).
+
+- [ ] **Step 1: Write failing tests** (Vitest, happy-dom, `api.ts` mocked):
+  - `geometry.test.ts`: points to pixels and back at two widths.
+  - `FieldInput.test.ts`: one test per kind; read-only can't change;
+    `maxlength`; required mark; `unusable` mark cleared by a change.
+  - `PlacedItem.test.ts`: place, move by keys, resize, delete; stays on the
+    page.
+  - `values.test.ts`: two quick changes send at most two calls, the last
+    with both.
+  - `DocumentView.test.ts`: the required prompt before saving; the
+    `unusable` block before saving.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement. Components that the signing page has
+  (`apps/signing-ui/src/fields/FieldControl.vue`, `layout.ts`) are copied
+  and adapted, with a comment naming their source file (spec §7.2,
+  question 5).
+- [ ] **Step 4:** Run again. Expected: PASS. `make desktop-lint`,
+  `make desktop-test`. Then by hand with `tauri build --no-bundle`: open the
+  sample PDF and a form with each kind, fill, place, save; keyboard only.
+- [ ] **Step 5: Commit** `feat(desktop): show, fill and place on the page`
+
+### Task 11: The page: signature, seal and key settings
+
+Spec §3 steps 4 to 6, §6.1, §7.1.
+
+**Files:**
+- Create: `src/sign/SignatureEditor.vue`, `Draw.vue`, `Type.vue`,
+  `strokes.ts`, `image.ts`, `fonts.ts`, `fonts/` (the three `.woff2` files of
+  `apps/signing-ui/src/adopt/fonts`, copied), `src/save/SaveDialog.vue`,
+  `src/settings/SealKey.vue`, `src/parts/Confirm.vue`, and tests beside them
+- Modify: `src/App.vue`, `strings.ts`, `api.ts`, `index.html` only if the
+  font loading needs it (the content policy doesn't change)
+
+**Interfaces:**
+- The editor is copied from `apps/signing-ui/src/adopt/` (`Draw.vue`,
+  `Type.vue`, `strokes.ts`, `image.ts`, `fonts.ts`) and adapted: it ends in
+  `set_signature(which, png)` instead of HTTP. `Upload.vue` isn't copied.
+- `SaveDialog`: "Save signed copy…"; with a key, a choice to seal and a
+  passphrase field (`autocomplete="off"`, cleared after the call either
+  way); the message of spec §6.3 that `/M` is the computer's clock.
+- `SealKey`: shows `seal_key()`; make (name, email, passphrase twice, at
+  least 10 characters, the warning about unknown signers of spec §6.1),
+  import, export, delete (asks first).
+- `Confirm`: the one dialog for unsaved work, close and delete.
+- On `Notice::CloseAsked` and `Notice::Arrived` with unsaved work, `Confirm`
+  asks; yes → `close_document(true)` (and `open_dropped(token)`).
+
+- [ ] **Step 1: Write failing tests:**
+  - `SignatureEditor.test.ts`: typed name gives a PNG call (the canvas is
+    mocked, since happy-dom has none); drawing with no stroke is refused.
+  - `SaveDialog.test.ts`: without a key no seal choice; with one, the
+    passphrase is sent once and cleared; an error keeps the dialog open.
+  - `SealKey.test.ts`: passphrase under 10 characters and two that differ
+    are refused before the call; the warning is shown when making;
+    delete asks first.
+  - `App.test.ts`: `CloseAsked` while unsaved asks, and "no" keeps the
+    document.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. By hand, with the network
+  switched off: open, fill, sign, save without a key; make a key, seal a
+  copy, open it in a PDF viewer at hand; keyboard only; contrast checked
+  against WCAG 2.2 AA as 4.1 does.
+- [ ] **Step 5: Commit** `feat(desktop): sign, seal and manage the seal key on the page`
+
+### Task 12: Error reports without content
+
+Spec §8 point 4.
+
+**Files:**
+- Modify: `src/api.ts`, `src/main.ts`, `App.test.ts` (or a new
+  `api.test.ts`)
+
+**Interfaces:**
+- `reportError(error: unknown, where: string)`: sends
+  `page_error("<kind> at <file>:<line>:<column>")`. `kind` is the
+  constructor name (`Error`, `TypeError`, …) or `"unknown"`; the place is
+  taken from the first stack frame that points into the app's bundle
+  (`/assets/…`), file name only; none → `"unknown place"`. The message is
+  never sent.
+- A `securitypolicyviolation` sends `"csp <effectiveDirective>"` only.
+- Unhandled rejections go through `reportError`.
+- `page_error` in Rust and its tests don't change.
+
+- [ ] **Step 1: Write failing tests:** an `Error("secret-text")`, a
+  `TypeError` and a thrown string each send no `secret-text`; the kind and
+  place are as above; a policy violation sends its directive only.
+- [ ] **Step 2:** Run them. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run again. Expected: PASS. `make desktop-lint`,
+  `make desktop-test`.
+- [ ] **Step 5: Commit** `fix(desktop): report page errors without their text`
+
+### Task 13: Documentation and the pyHanko check
+
+**Files:**
+- Modify: `apps/desktop/README.md`, `src-tauri/tauri.conf.json`
+  (`longDescription`), `CHANGELOG.md` (Unreleased),
+  `README.md` (the desktop section), `docs/compat/matrix.md` only if it
+  lists the desktop app
+- Create: none
+
+- [ ] **Step 1:** Document: what the app does offline; that the saved copy
+  can't be filled again; the seal key (self-signed means unknown signer; the
+  passphrase is not recoverable; export is the backup); the worker and its
+  limits per system, and that Windows has a deadline only. `longDescription`
+  in `tauri.conf.json` no longer says that the app can't open or sign
+  documents.
+- [ ] **Step 2: pyHanko, by hand.** With a key made in the app, seal a copy
+  of the sample PDF (`tauri build --no-bundle`, by hand, or a test with
+  `#[ignore = "by hand: pyHanko"]` that writes the copy to a folder named
+  on its command line). Then run pyHanko from the image of
+  `tests/validators/pyhanko/` (`tests/validators/image.sh pyhanko`), with
+  the self-signed certificate as the trust root, and the command
+  `tests/validators/validate.sh` uses for B-B. Expected: the signature is
+  intact and valid, level B-B. Record the command and its output for the
+  pull request. If the image isn't on the machine, ask first (see "Before
+  starting").
+- [ ] **Step 3:** All checks.
+- [ ] **Step 4: Commit** `docs(desktop): offline fill and sign`
+
+## Done when
+
+| Spec §1.1 | Shown by |
+|---|---|
+| Open, fill, sign, save flattened, with or without a key, with no network | Tasks 4 to 8, 10, 11; by hand with the network off (Task 11 Step 4) |
+| Open from the app, a drop, the file manager, the command line | Tasks 5, 9 |
+| No form fields left; looks as shown; pyHanko B-B | Tasks 4, 6, 13 |
+| A hostile PDF ends only a worker | Task 3 (`a_panic_is_crashed`, `a_killed_worker_is_crashed_and_the_next_works`), Task 4 |
+| The four points of 4.1 §1.3 | Tasks 5 (`may_close`), 9 (file manager, second start), 12 (errors) |
+
+The pull request lists what was never run: macOS and Windows outside CI,
+real installation of the file association on macOS and Windows, and any
+question of spec §10 still open. It names each new crate with its licence and
+reason, the test of Task 1 added to `make test`, and how the spec and this
+plan were made and reviewed.

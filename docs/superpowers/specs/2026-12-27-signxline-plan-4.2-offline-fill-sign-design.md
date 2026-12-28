@@ -95,6 +95,8 @@ builds of `desktop.yml` still pass.
    - Required fields are marked, and saving with one empty asks first.
    - A value already in the file that the bundled fonts can't draw is found when the file
      is opened (§4.3). The field is marked, and it must be changed or cleared before saving.
+     A read-only field can be neither, so a file with such a value in a read-only field is
+     refused at open (a field that can't be drawn, step 1).
 3. **Place.** The person can add their own items anywhere on a page: text, date
    (today's date as text, editable), check mark, signature and initials. An item
    can be moved, resized and deleted. Placed items are sized with the server's layout rules
@@ -353,6 +355,7 @@ Each is listed in `build.rs`, in `generate_handler!` and in the capability file;
 | `make_seal_key(name, email?, passphrase)` | §6.1 |
 | `import_seal_key(file_password, passphrase)` | Shows the open dialog; §6.1 |
 | `export_seal_key()` / `delete_seal_key()` | Save dialog / deletes after the page asked the person |
+| `watch(channel)` | The page passes a channel once. The app sends it a token when a file arrives from outside (§7.3), and a notice when the window is closed over unsaved work. The page can't listen to Tauri events, which 4.1 refuses |
 
 File dialogs come from `tauri-plugin-dialog`, called from Rust only. The capability file
 grants none of the plugin's permissions, so the page can't open dialogs or read paths
@@ -383,7 +386,8 @@ itself (4.1 §4.3).
   first window and ends. The first window takes only a single path to a file from them, and
   comes to the front. On macOS, files arrive as `RunEvent::Opened`.
 - **Drop.** Tauri's drag-and-drop event carries the path to Rust. The app keeps the
-  path and gives the page an opaque token, which `open_dropped` takes.
+  path and gives the page an opaque token over the `watch` channel, which `open_dropped` takes.
+  A file from the file manager or a second start gets a token the same way.
 - If a document is open and unsaved when another arrives, the page asks first.
 
 ## 8. The four points of 4.1
