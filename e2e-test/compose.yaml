@@ -1,0 +1,102 @@
+# A copy of examples/compose.yaml as of v0.1.0-rc.2, for e2e.mjs. It differs in
+# the project name, the pinned image, where the config and secrets are, and the
+# mail password, which is passed on from the environment.
+name: signxline-e2e
+
+x-signxline: &signxline
+  image: ghcr.io/occupysaas/signxline:0.1.0-rc.2@sha256:183a58954bd311e743bea06649980e4d0eeb242ed247b84fed8d095aa2bc88f4
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  server:
+    <<: *signxline
+    restart: unless-stopped
+    # Requests in flight get 30 s when it stops.
+    stop_grace_period: 40s
+    environment:
+      - SIGNXLINE_EMAIL__PASSWORD
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      gotenberg: { condition: service_started }
+    ports: ["127.0.0.1:8443:8443"]
+    volumes:
+      - ./.state/config.yaml:/etc/signxline/config.yaml:ro,z
+      - data:/data
+    secrets: [master_key, db_password, tls_cert, tls_key]
+    networks: [front, database, convert]
+
+  # Brings the database up to date, then ends. The server waits for it.
+  migrate:
+    <<: *signxline
+    command: [migrate]
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes:
+      - ./.state/config.yaml:/etc/signxline/config.yaml:ro,z
+      - data:/data
+    secrets: [master_key, db_password]
+    networks: [database]
+
+  postgres:
+    image: docker.io/library/postgres:15@sha256:dc4093953f104054d485ef4829eb20b7e72d7aec8851de75408333d4002f9dcd
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: signxline
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    healthcheck:
+      # Over TCP: while the image sets itself up, it listens on a socket only.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, signxline]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    secrets: [db_password]
+    networks: [database]
+
+  # Converts documents to PDF. A document can link to addresses and Gotenberg
+  # would fetch them, so it must have no other network than `convert`.
+  gotenberg:
+    image: docker.io/gotenberg/gotenberg:9.16.0@sha256:bb1516dc41ef6cfdea4a38101db56613d21238c6e7bd4cc0066c054a83634c1d
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [convert]
+
+  # Only for the README's commands that make secrets; `up` doesn't start them.
+  setup:
+    <<: *signxline
+    profiles: [setup]
+    network_mode: none
+  certificate:
+    <<: *signxline
+    profiles: [setup]
+    network_mode: none
+    tmpfs: ["/tmp:mode=1777"]
+    # The files come out as a tar archive, so that they belong to whoever runs
+    # this. The authority's key stays behind and is gone with the container.
+    entrypoint: [sh, -c]
+    command:
+      - signxline dev certs --out /tmp/certs >&2 && tar -cf - -C /tmp/certs ca.crt tls.crt tls.key
+
+networks:
+  # The published port, and the way out for webhooks.
+  front:
+  database:
+    internal: true
+  # No way out, and with `isolated` none to the Docker host either.
+  convert:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+
+volumes:
+  data:
+  postgres:
+
+secrets:
+  master_key: { file: ./.state/secrets/master_key }
+  db_password: { file: ./.state/secrets/db_password }
+  tls_cert: { file: ./.state/secrets/tls.crt }
+  tls_key: { file: ./.state/secrets/tls.key }
