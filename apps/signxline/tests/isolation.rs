@@ -2073,26 +2073,26 @@ fn case(op: Operation) -> Case {
         Operation::CustomFieldsGetTemplateCustomFields => Case::new(
             Method::GET,
             "/templates/{templateId}/custom_fields",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::CustomFieldsPostTemplateCustomFields => Case::new(
             Method::POST,
             "/templates/{templateId}/custom_fields",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .body(|_: &str| json!({"textCustomFields": [{"name": "B"}]})),
         Operation::CustomFieldsPutTemplateCustomFields => Case::new(
             Method::PUT,
             "/templates/{templateId}/custom_fields",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .body(|_: &str| json!({"textCustomFields": [{"fieldId": "5", "value": "new"}]})),
         Operation::CustomFieldsDeleteTemplateCustomFields => Case::new(
             Method::DELETE,
             "/templates/{templateId}/custom_fields",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .body(|_: &str| json!({"textCustomFields": [{"fieldId": "5"}]})),
         Operation::PagesGetTemplatePageImages => Case::new(
             Method::GET,
             "/templates/{templateId}/documents/{documentId}/pages",

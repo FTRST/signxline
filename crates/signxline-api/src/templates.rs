@@ -16,7 +16,10 @@ use signxline_core::envelope::{Folder, Transition};
 use signxline_store::EnvelopeKind;
 
 use crate::contract_names::ContractType;
-use crate::custom_fields::{CustomFieldInput, CustomFieldsInput, CustomFieldsResponse};
+use crate::custom_fields::{
+    CustomFieldInput, CustomFieldItem, CustomFieldRef, CustomFieldsInput, CustomFieldsResponse,
+    read_fields,
+};
 use crate::envelopes::{
     TemplateMeta, UPDATE_ACTION, check_blurb, client_ip, create_from, embedded_response,
     optional_json_body, parse_definition, path_param, read_definition, store_error,
@@ -79,10 +82,6 @@ impl RequestBody for TemplateTabsInput {
 
 /// The body of the template custom field operations: `templateCustomFields`,
 /// read as the envelope custom fields are.
-#[expect(
-    dead_code,
-    reason = "read by the template handlers that follow in Plan 2.1 Task 4"
-)]
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(bound(deserialize = "F: serde::Deserialize<'de> + Default"))]
 pub(crate) struct TemplateCustomFieldsInput<F = CustomFieldInput>(pub(crate) CustomFieldsInput<F>);
@@ -778,4 +777,60 @@ pub async fn get_template_document_tabs(
     let subject = template_subject(&params)?;
     let raw = path_param(&params, crate::tabs::DOCUMENT_ID_PARAM)?;
     crate::tabs::get_document_tabs_of(&state, &caller, subject, raw, query).await
+}
+
+// --------------------------------------------------------- custom fields
+
+/// `CustomFields_GetTemplateCustomFields`: the template's custom fields, as
+/// `CustomFields_GetCustomFields` gives an envelope's.
+pub async fn get_template_custom_fields(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+) -> Result<Json<CustomFieldsResponse>, ApiError> {
+    let subject = template_subject(&params)?;
+    crate::custom_fields::get_custom_fields_of(&state, &caller, subject).await
+}
+
+/// `CustomFields_PostTemplateCustomFields`: adds custom fields to the
+/// template, with the rules of a draft's (spec §4).
+pub async fn add_template_custom_fields(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<(StatusCode, Json<CustomFieldsResponse<CustomFieldItem>>), ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let TemplateCustomFieldsInput(input) = read_fields(&optional_json_body(req).await?)?;
+    crate::custom_fields::add_custom_fields_to(&state, &caller, subject, client_ip, input).await
+}
+
+/// `CustomFields_PutTemplateCustomFields`: changes custom fields the
+/// template has, as a draft's.
+pub async fn update_template_custom_fields(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let TemplateCustomFieldsInput(input) = read_fields(&optional_json_body(req).await?)?;
+    crate::custom_fields::update_custom_fields_of(&state, &caller, subject, client_ip, input).await
+}
+
+/// `CustomFields_DeleteTemplateCustomFields`: deletes the custom fields the
+/// body lists, by ID alone, as a draft's.
+pub async fn remove_template_custom_fields(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let TemplateCustomFieldsInput::<CustomFieldRef>(input) =
+        read_fields(&optional_json_body(req).await?)?;
+    crate::custom_fields::delete_custom_fields_of(&state, &caller, subject, client_ip, input).await
 }

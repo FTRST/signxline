@@ -287,6 +287,16 @@ bin takes no tab changes (`ENVELOPE_INVALID_STATUS`). The bodies are
 `templateTabs`, whose fields are those of `envelopeRecipientTabs`. The ID
 rules are those of the recipients above.
 
+**Custom fields (as built, Task 4).** The four template custom field
+operations run the envelope custom field code on a template, as on a draft:
+the same checks of each field (`fieldId`, a name unique in the template
+across both lists, at most 1000 bytes), the same item errors, and the
+`add_custom_field`, `update_custom_field` and `delete_custom_field` audit
+events. A template in the recycle bin takes no changes
+(`ENVELOPE_INVALID_STATUS`). The bodies are `templateCustomFields`, whose
+fields are those of `envelopeCustomFields`. The ID rules are those of the
+recipients above.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's

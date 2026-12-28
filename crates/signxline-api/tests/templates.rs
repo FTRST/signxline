@@ -29,6 +29,8 @@ on_both_databases! {
     recipients_need_a_template,
     tabs_changed,
     tabs_need_a_template,
+    custom_fields_changed,
+    custom_fields_need_a_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -1006,4 +1008,135 @@ async fn tabs_need_a_template() {
             .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)),
         "{got}"
     );
+}
+
+// --------------------------------------------------------- custom fields
+
+const GET_FIELDS: (&str, Method) = ("CustomFields_GetTemplateCustomFields", Method::GET);
+const POST_FIELDS: (&str, Method) = ("CustomFields_PostTemplateCustomFields", Method::POST);
+const PUT_FIELDS: (&str, Method) = ("CustomFields_PutTemplateCustomFields", Method::PUT);
+const DELETE_FIELDS: (&str, Method) = ("CustomFields_DeleteTemplateCustomFields", Method::DELETE);
+
+/// The names and values of the template's text custom fields, as read back.
+async fn text_fields(e: &Env, token: &str, id: &str) -> Vec<(String, String)> {
+    let (status, got) = recipients_call(e, token, GET_FIELDS, id, "/custom_fields", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    got["textCustomFields"]
+        .as_array()
+        .expect("textCustomFields")
+        .iter()
+        .map(|f| {
+            let name = f["name"].as_str().expect("a name").to_owned();
+            (name, f["value"].as_str().expect("a value").to_owned())
+        })
+        .collect()
+}
+
+fn field(name: &str, value: &str) -> (String, String) {
+    (name.to_owned(), value.to_owned())
+}
+
+async fn custom_fields_changed() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    let fields = "/custom_fields";
+    assert_eq!(text_fields(&e, &token, &id).await, vec![field("A", "a")]);
+
+    // Added as on a draft, each item on its own: a name taken is refused.
+    let add = json!({"textCustomFields": [{"name": "B", "value": "b"}, {"name": "A"}]});
+    let (status, added) = recipients_call(&e, &token, POST_FIELDS, &id, fields, Some(&add)).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert!(
+        added["textCustomFields"][0]["errorDetails"].is_null(),
+        "{added}"
+    );
+    assert!(
+        added["textCustomFields"][1]["errorDetails"].is_object(),
+        "{added}"
+    );
+    let b_id = added["textCustomFields"][0]["fieldId"]
+        .as_str()
+        .expect("a fieldId")
+        .to_owned();
+
+    // Changed.
+    let change = json!({"textCustomFields": [{"fieldId": "5", "value": "new"}]});
+    let (status, got) = recipients_call(&e, &token, PUT_FIELDS, &id, fields, Some(&change)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        text_fields(&e, &token, &id).await,
+        vec![field("A", "new"), field("B", "b")]
+    );
+
+    // Removed.
+    let gone = json!({"textCustomFields": [{"fieldId": b_id}]});
+    let (status, got) = recipients_call(&e, &token, DELETE_FIELDS, &id, fields, Some(&gone)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(text_fields(&e, &token, &id).await, vec![field("A", "new")]);
+
+    // Read with the template too.
+    let (_, got) = get(&e, &token, &id, "").await;
+    assert_eq!(
+        got["customFields"]["textCustomFields"][0]["value"], "new",
+        "{got}"
+    );
+
+    let actions: Vec<String> = audited(&e, template_id)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect();
+    for action in [
+        "add_custom_field",
+        "update_custom_field",
+        "delete_custom_field",
+    ] {
+        assert!(actions.iter().any(|a| a == action), "{action}: {actions:?}");
+    }
+}
+
+async fn custom_fields_need_a_template() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    let add = json!({"textCustomFields": [{"name": "B"}]});
+    let fields = "/custom_fields";
+
+    // An envelope's ID, a value that is no GUID, and another member's template.
+    let envelope = e
+        .create_envelope(&token, &json!({"emailSubject": "x"}))
+        .await;
+    let other = e.other_sender().await;
+    for (who, target) in [
+        (&token, envelope.to_string()),
+        (&token, "not-a-guid".to_owned()),
+        (&other, id.clone()),
+    ] {
+        assert_missing(&recipients_call(&e, who, GET_FIELDS, &target, fields, None).await);
+        assert_missing(&recipients_call(&e, who, POST_FIELDS, &target, fields, Some(&add)).await);
+        assert_missing(&recipients_call(&e, who, PUT_FIELDS, &target, fields, Some(&add)).await);
+        assert_missing(&recipients_call(&e, who, DELETE_FIELDS, &target, fields, Some(&add)).await);
+    }
+    // A template's ID names no envelope.
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/custom_fields"));
+    let (_, _, body) = e
+        .call(
+            "CustomFields_PostCustomFields",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&add),
+        )
+        .await;
+    assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{body}");
+
+    // A template in the recycle bin keeps its fields.
+    to_bin(&e, template_id).await;
+    let (status, got) = recipients_call(&e, &token, POST_FIELDS, &id, fields, Some(&add)).await;
+    assert_ne!(status.as_u16() / 100, 2, "{got}");
+    assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
+    assert_eq!(text_fields(&e, &token, &id).await, vec![field("A", "a")]);
 }

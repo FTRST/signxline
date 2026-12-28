@@ -1097,25 +1097,17 @@ fn handler_for(
         }
         Operation::TabsGetTemplateDocumentTabs => get(crate::templates::get_template_document_tabs),
         Operation::CustomFieldsGetTemplateCustomFields => {
-            get(unsupported).layer(axum::Extension(op))
+            get(crate::templates::get_template_custom_fields)
         }
         Operation::CustomFieldsPostTemplateCustomFields => {
-            post(unsupported_body::<crate::templates::TemplateCustomFieldsInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            post(crate::templates::add_template_custom_fields).layer(small)
         }
         Operation::CustomFieldsPutTemplateCustomFields => {
-            put(unsupported_body::<crate::templates::TemplateCustomFieldsInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            put(crate::templates::update_template_custom_fields).layer(small)
         }
-        Operation::CustomFieldsDeleteTemplateCustomFields => delete(
-            unsupported_body::<
-                crate::templates::TemplateCustomFieldsInput<crate::custom_fields::CustomFieldRef>,
-            >,
-        )
-        .route_layer(small)
-        .layer(axum::Extension(op)),
+        Operation::CustomFieldsDeleteTemplateCustomFields => {
+            delete(crate::templates::remove_template_custom_fields).layer(small)
+        }
         Operation::PagesGetTemplatePageImages => get(unsupported).layer(axum::Extension(op)),
         Operation::PagesGetTemplatePageImage => get(unsupported).layer(axum::Extension(op)),
     }
