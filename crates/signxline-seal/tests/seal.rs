@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! The signature and its space.
 
 mod support;

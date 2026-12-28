@@ -45,6 +45,7 @@ dev:
 # last lines say which were skipped.
 test:
 	cargo test --workspace
+	cargo test --locked -p signxline-seal --no-default-features
 	@need() { [ -n "$$1" ] || echo "SKIPPED, but counted as passed: the tests that need $$2 (run make $$3)"; }; \
 	need "$$SIGNXLINE_TEST_PG_URL" PostgreSQL test-pg; \
 	need "$$SIGNXLINE_TEST_S3_ENDPOINT" S3 test-s3; \
@@ -177,6 +178,7 @@ conformance-test:
 lint:
 	cargo fmt --check
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --locked -p signxline-seal --no-default-features --all-targets -- -D warnings
 
 deny:
 	cargo deny check

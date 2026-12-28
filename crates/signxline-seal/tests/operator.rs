@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! An operator's own certificate and key (Plan 1.6 spec §6.2).
 
 mod support;

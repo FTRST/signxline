@@ -1,3 +1,4 @@
+#![cfg(feature = "server")]
 //! Timestamps, from an authority on this machine that answers as each test wants.
 
 mod support;
