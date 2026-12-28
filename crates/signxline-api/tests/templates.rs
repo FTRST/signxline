@@ -38,6 +38,8 @@ on_both_databases! {
     documents_need_a_template,
     pages_rendered,
     pages_need_a_template,
+    moved_to_bin_and_back,
+    bin_move_needs_a_visible_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -377,22 +379,7 @@ async fn changed_by_put() {
     assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA v3");
     assert_eq!(e.due_prepare_jobs().await, 0);
     // In the recycle bin it can't be changed, as a draft can't (D-0212).
-    // Moved there through the store until the folder move takes templates.
-    let viewer = e.admin_viewer();
-    let mut tx = e.store.begin().await.unwrap();
-    let mut row = tx
-        .get_envelope(e.a.id, template_id, &viewer, EnvelopeKind::Template)
-        .await
-        .unwrap()
-        .unwrap();
-    row.folder = signxline_core::envelope::Folder::RecycleBin;
-    let version = row.version;
-    assert!(
-        tx.update_with_policy(e.a.id, &viewer, &row, version, None)
-            .await
-            .unwrap()
-    );
-    tx.commit().await.unwrap();
+    to_bin(&e, template_id).await;
     let got = put(&e, &token, &id, &json!({"name": "NDA v4"})).await;
     assert_eq!(error_code(&got.1), "ENVELOPE_INVALID_STATUS", "{}", got.1);
     assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA v3");
@@ -479,25 +466,42 @@ fn listed_names(answer: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Puts the template in the recycle bin through the store, until the folder
-/// move takes templates (D-0212).
+/// `PUT /folders/{folder}` with these `envelopeIds`, by account A's path.
+async fn move_to(e: &Env, token: &str, folder: &str, ids: &[EnvelopeId]) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, &format!("/folders/{folder}"));
+    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    let body = json!({ "envelopeIds": ids });
+    let (status, _, body) = e
+        .call(
+            "Folders_PutFolderById",
+            Method::PUT,
+            &path,
+            Some(token),
+            Some(&body),
+        )
+        .await;
+    (status, body)
+}
+
+/// Puts the template in the recycle bin by the folder move (D-0212), as an
+/// admin of account A.
 async fn to_bin(e: &Env, id: EnvelopeId) {
+    let admin = e.token_a(&e.admin_a).await;
+    let (status, body) = move_to(e, &admin, "recyclebin", &[id]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The template's stored row, as an admin of account A sees it.
+async fn template_row(e: &Env, id: EnvelopeId) -> signxline_store::EnvelopeRow {
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
-    let mut row = tx
+    let row = tx
         .get_envelope(e.a.id, id, &viewer, EnvelopeKind::Template)
         .await
         .unwrap()
         .unwrap();
-    row.folder = signxline_core::envelope::Folder::RecycleBin;
-    row.deleted_at = Some(row.last_status_at);
-    let version = row.version;
-    assert!(
-        tx.update_with_policy(e.a.id, &viewer, &row, version, None)
-            .await
-            .unwrap()
-    );
-    tx.commit().await.unwrap();
+    tx.rollback().await.unwrap();
+    row
 }
 
 async fn listed() {
@@ -1487,5 +1491,110 @@ async fn pages_need_a_template() {
     assert_eq!(
         stored_pages(&e, template_id, EnvelopeKind::Template).await,
         0
+    );
+}
+
+// ------------------------------------------------------- recycle bin (D-0212)
+
+async fn moved_to_bin_and_back() {
+    use signxline_core::envelope::{EnvelopeStatus, Folder};
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let draft = e
+        .create_envelope(&token, &json!({"status": "created", "emailSubject": "x"}))
+        .await;
+
+    // A template and a draft move in one call, each answered with its uri.
+    let (status, body) = move_to(&e, &token, "recyclebin", &[template_id, draft]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let moved = body["envelopes"].as_array().unwrap();
+    assert_eq!(moved.len(), 2, "{body}");
+    assert_eq!(moved[0]["envelopeId"], template_id.to_string());
+    assert_eq!(moved[0]["status"], "created");
+    assert_eq!(moved[0]["uri"], format!("/templates/{template_id}"));
+    assert_eq!(moved[1]["uri"], format!("/envelopes/{draft}"));
+    let row = template_row(&e, template_id).await;
+    assert_eq!(row.kind, EnvelopeKind::Template);
+    assert_eq!(row.status, EnvelopeStatus::Created);
+    assert_eq!(row.folder, Folder::RecycleBin);
+    assert!(row.deleted_at.is_some());
+
+    // Lists leave it out; the bin lists it.
+    assert!(listed_names(&list(&e, &token, "").await.1).is_empty());
+    assert_eq!(
+        listed_names(&list(&e, &token, "?folder_types=recyclebin").await.1),
+        vec!["NDA".to_owned()]
+    );
+    // It can't be changed there.
+    let got = put(&e, &token, &template_id.to_string(), &json!({"name": "x"})).await;
+    assert_eq!(error_code(&got.1), "ENVELOPE_INVALID_STATUS", "{}", got.1);
+    // A move to `draft` is refused for a template as for a draft.
+    let got = move_to(&e, &token, "draft", &[template_id]).await;
+    assert_eq!(error_code(&got.1), BAD, "{}", got.1);
+
+    // Moved out of the bin, it is a live template again, in `draft`.
+    e.clock.advance(time::Duration::minutes(5));
+    let (status, body) = move_to(&e, &token, "sentitems", &[template_id]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["envelopes"][0]["status"], "created");
+    let row = template_row(&e, template_id).await;
+    assert_eq!(row.folder, Folder::Draft);
+    assert_eq!(row.deleted_at, None);
+    assert_eq!(
+        listed_names(&list(&e, &token, "").await.1),
+        vec!["NDA".to_owned()]
+    );
+    let (status, got) = put(
+        &e,
+        &token,
+        &template_id.to_string(),
+        &json!({"name": "NDA 2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    // Nothing was prepared on the way.
+    assert_eq!(e.due_prepare_jobs().await, 0);
+}
+
+async fn bin_move_needs_a_visible_template() {
+    use signxline_core::envelope::Folder;
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let draft = e
+        .create_envelope(&token, &json!({"status": "created", "emailSubject": "x"}))
+        .await;
+    // Another member doesn't see the template: nothing moves, not even the
+    // envelope named with it.
+    let other = e.other_sender().await;
+    let got = move_to(&e, &other, "recyclebin", &[template_id]).await;
+    assert_eq!(error_code(&got.1), "ENVELOPE_DOES_NOT_EXIST", "{}", got.1);
+    let got = move_to(&e, &token, "recyclebin", &[draft, EnvelopeId::new()]).await;
+    assert_eq!(error_code(&got.1), "ENVELOPE_DOES_NOT_EXIST", "{}", got.1);
+    assert_eq!(template_row(&e, template_id).await.folder, Folder::Draft);
+    // An admin of both accounts, on B's path, doesn't move A's template:
+    // the move reads in the path's account only.
+    e.add_member(e.admin_a.id, e.b.id, signxline_store::Role::Admin)
+        .await;
+    let admin_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
+    let path = account_path(e.b.id, "/folders/recyclebin");
+    let (status, _, body) = e
+        .call(
+            "Folders_PutFolderById",
+            Method::PUT,
+            &path,
+            Some(&admin_b),
+            Some(&json!({"envelopeIds": [template_id.to_string()]})),
+        )
+        .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{body}");
+    assert_eq!(template_row(&e, template_id).await.folder, Folder::Draft);
+    // The admin of account A moves it.
+    to_bin(&e, template_id).await;
+    assert_eq!(
+        template_row(&e, template_id).await.folder,
+        Folder::RecycleBin
     );
 }

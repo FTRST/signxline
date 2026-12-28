@@ -326,6 +326,18 @@ template's document blob, and `Documents_GetTemplateDocuments` still gives no
 `pages` (D-0218). The `nextUri` and `previousUri` of a window are under
 `/templates/{templateId}`. The ID rules are those of the recipients above.
 
+**Recycle bin (as built, Task 4; D-0212).** `Folders_PutFolderById` reads each
+ID of `envelopeIds` as an envelope or a template the caller may see, in one
+transaction, and the core's folder rules decide each move: a template goes to
+`recyclebin` and back as a draft does (to `inbox` or `sentitems` it returns to
+`draft`; a move to `draft` is `INVALID_REQUEST_PARAMETER`). One call may name
+both kinds. An ID neither kind finds is `ENVELOPE_DOES_NOT_EXIST`, since the
+body names envelopes, and nothing moves. The answer's `envelopeSummary` of a
+template has its `uri` under `/templates/`. In the bin a template is listed by
+`folder_types=recyclebin` only, takes no changes (`ENVELOPE_INVALID_STATUS`)
+and is purged as a draft. `GET /folders/{folderId}` still lists envelopes
+only: templates are listed by `Templates_GetTemplates`.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's

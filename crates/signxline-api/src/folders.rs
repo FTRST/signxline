@@ -32,6 +32,12 @@
 //! check cannot close that race without one transaction for all (D-0004).
 //! The answer is the contract's `foldersResponse`, whose `envelopes` hold the
 //! `envelopeSummary` of each envelope moved.
+//!
+//! **Templates.** An ID of `envelopeIds` may name a template (Plan 2.1,
+//! D-0212): it is read with the envelopes, moves to the recycle bin and back
+//! by the same folder rules as a draft, and its summary's `uri` is under
+//! `/templates/`. A missing template is a missing envelope. The items of a
+//! folder are envelopes only.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -273,12 +279,12 @@ pub async fn move_envelopes(
     let client_ip = client_ip(&req);
     let body: FoldersRequest = parse_json(&optional_json_body(req).await?)?;
     let ids = move_ids(&body.envelope_ids.unwrap_or_default())?;
-    check_moves(&state, &caller, &ids, to).await?;
+    let kinds = check_moves(&state, &caller, &ids, to).await?;
 
     let mut moved = Vec::with_capacity(ids.len());
     let writer = caller.writer();
-    for id in ids {
-        let target = Target::new(&state, &writer, id, client_ip.clone());
+    for (id, kind) in ids.into_iter().zip(kinds) {
+        let target = Target::of(kind, &state, &writer, id, client_ip.clone());
         let now = target.now;
         let written = write_envelope(&target, Retry::Fresh, move |fresh: &Fresh| {
             move_change(fresh, to, now)
@@ -287,7 +293,9 @@ pub async fn move_envelopes(
         match written {
             Ok(summary) => moved.push(summary),
             // Purged since the check: the others still move (D-0004).
-            Err(WriteError::Refused(ApiError::EnvelopeDoesNotExist)) => {}
+            Err(WriteError::Refused(
+                ApiError::EnvelopeDoesNotExist | ApiError::TemplateDoesNotExist,
+            )) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -331,39 +339,50 @@ fn move_ids(items: &[String]) -> Result<Vec<EnvelopeId>, ApiError> {
     Ok(ids)
 }
 
-/// Reads every envelope of `ids` in one transaction, as the caller may see
-/// it, and checks that each is there and may move to `to`. Writes nothing.
+/// Reads every envelope and template of `ids` in one transaction, as the
+/// caller may see it, and checks that each is there and may move to `to`.
+/// Writes nothing. Answers the kind of each, in the order of `ids`: a
+/// template moves to the recycle bin and back like a draft (D-0212).
 async fn check_moves(
     state: &ApiState,
     caller: &Caller,
     ids: &[EnvelopeId],
     to: Folder,
-) -> Result<(), ApiError> {
-    let filter = EnvelopeFilter {
-        ids: Some(ids.to_vec()),
-        // Every folder, so that the recycle bin is listed too (D-0004).
-        folders: Some(FOLDERS.to_vec()),
-        count: u32::try_from(ids.len()).map_err(|_| ApiError::InvalidRequestParameter)?,
-        kind: EnvelopeKind::Envelope,
-        from: None,
-        to: None,
-        statuses: None,
-        start: 0,
-    };
+) -> Result<Vec<EnvelopeKind>, ApiError> {
+    let count = u32::try_from(ids.len()).map_err(|_| ApiError::InvalidRequestParameter)?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let (rows, _) = tx
-        .list_envelopes(caller.account.id, &caller.viewer, &filter)
-        .await
-        .map_err(store_error)?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for kind in [EnvelopeKind::Envelope, EnvelopeKind::Template] {
+        let filter = EnvelopeFilter {
+            ids: Some(ids.to_vec()),
+            // Every folder, so that the recycle bin is listed too (D-0004).
+            folders: Some(FOLDERS.to_vec()),
+            count,
+            kind,
+            from: None,
+            to: None,
+            statuses: None,
+            start: 0,
+        };
+        let (found, _) = tx
+            .list_envelopes(caller.account.id, &caller.viewer, &filter)
+            .await
+            .map_err(store_error)?;
+        rows.extend(found);
+    }
 
     let by_id: HashMap<EnvelopeId, &EnvelopeRow> = rows.iter().map(|row| (row.id, row)).collect();
     let mut found = Vec::with_capacity(ids.len());
     for id in ids {
+        // The body names envelopes: a missing template is a missing envelope.
         found.push(*by_id.get(id).ok_or(ApiError::EnvelopeDoesNotExist)?);
     }
+    let kinds = found.iter().map(|row| row.kind).collect();
     let now = now_millis(&*state.oauth.clock);
     for row in found {
-        if row.status == EnvelopeStatus::Created
+        let template = row.kind == EnvelopeKind::Template;
+        if !template
+            && row.status == EnvelopeStatus::Created
             && tx
                 .bulk_frozen(caller.account.id, row.id)
                 .await
@@ -375,14 +394,9 @@ async fn check_moves(
         // The core decides a move on the envelope's status and folder, and an
         // open one goes to the bin only while someone can still act.
         let recipients = if to == Folder::RecycleBin && row.status.is_open() {
-            tx.recipients(
-                caller.account.id,
-                &caller.viewer,
-                row.id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
-            .await
-            .map_err(store_error)?
+            tx.recipients(caller.account.id, &caller.viewer, row.id, row.kind)
+                .await
+                .map_err(store_error)?
         } else {
             Vec::new()
         };
@@ -392,10 +406,14 @@ async fn check_moves(
                 .await
                 .map_err(store_error)?,
             access: Vec::new(),
-            workflow: tx
-                .workflow(caller.account.id, row.id)
-                .await
-                .map_err(store_error)?,
+            // A template has no workflow, and the store reads envelopes' only.
+            workflow: if template {
+                None
+            } else {
+                tx.workflow(caller.account.id, row.id)
+                    .await
+                    .map_err(store_error)?
+            },
             signing_date: String::new(),
             areas: Default::default(),
             laid: vec![],
@@ -415,7 +433,7 @@ async fn check_moves(
             .map_err(transition_error)?;
     }
     tx.rollback().await.map_err(store_error)?;
-    Ok(())
+    Ok(kinds)
 }
 
 /// The change of a move to `to` at `now`, with the moved envelope's
@@ -441,7 +459,10 @@ fn move_change(
         envelope_id: row.id.to_string(),
         status: status.as_str().to_owned(),
         status_date_time: date_time(status_at)?,
-        uri: envelope_uri(row.id),
+        uri: match row.kind {
+            EnvelopeKind::Envelope => envelope_uri(row.id),
+            EnvelopeKind::Template => crate::templates::template_uri(row.id),
+        },
     };
     Ok(Change::new(transition, summary))
 }
