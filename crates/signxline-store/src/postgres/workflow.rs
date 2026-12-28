@@ -180,8 +180,8 @@ impl WorkflowTx for PgTx {
     ) -> Result<Vec<DueRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT d.*,e.account_id FROM workflow_due d JOIN envelope e ON e.id=d.envelope_id AND e.kind = 'envelope'
-             WHERE retry_at<=$1 AND (retry_at,d.envelope_id,kind,subject)>($2,$3,$4,$5)
-             ORDER BY retry_at,d.envelope_id,kind,subject LIMIT $6",
+             WHERE retry_at<=$1 AND (retry_at,d.envelope_id,d.kind,subject)>($2,$3,$4,$5)
+             ORDER BY retry_at,d.envelope_id,d.kind,subject LIMIT $6",
         )
         .bind(now)
         .bind(cursor.map_or(i64::MIN, |r| r.retry_at))

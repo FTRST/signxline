@@ -887,7 +887,15 @@ async fn a_preparation_past_the_wall_limit_is_stored() {
         admin: false,
     };
     let mut tx = app.store.begin().await.unwrap();
-    let prep = tx.envelope_prep(owner.0.id, &viewer, id).await.unwrap();
+    let prep = tx
+        .envelope_prep(
+            owner.0.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     let error = prep.unwrap().preparation_error;
     assert_eq!(error, Some(("PDF_VALIDATION_FAILED".to_owned(), 1)));

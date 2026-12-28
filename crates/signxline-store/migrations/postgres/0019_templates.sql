@@ -14,6 +14,6 @@ CREATE TABLE template (
     name TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
     changed_by TEXT NOT NULL REFERENCES app_user (id),
-    changed_at BIGINT NOT NULL,
-    last_used_at BIGINT
+    changed_at TIMESTAMPTZ NOT NULL,
+    last_used_at TIMESTAMPTZ
 );

@@ -772,15 +772,15 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "COALESCE(host_email, email) = COALESCE($28, $8) AND client_user_id IS NOT DISTINCT FROM $9
-     AND host_user_id IS NOT DISTINCT FROM $26 AND host_name IS NOT DISTINCT FROM $27
-     AND host_email IS NOT DISTINCT FROM $28";
+    "COALESCE(host_email, email) = COALESCE($29, $9) AND client_user_id IS NOT DISTINCT FROM $10
+     AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
+     AND host_email IS NOT DISTINCT FROM $29";
 
 /// There too: a session or a view stays good.
-const SAME_AUTH: &str = "name = $7 AND email = $8 AND client_user_id IS NOT DISTINCT FROM $9
-     AND access_code_hash IS NOT DISTINCT FROM $10
-     AND host_user_id IS NOT DISTINCT FROM $26 AND host_name IS NOT DISTINCT FROM $27
-     AND host_email IS NOT DISTINCT FROM $28";
+const SAME_AUTH: &str = "name = $8 AND email = $9 AND client_user_id IS NOT DISTINCT FROM $10
+     AND access_code_hash IS NOT DISTINCT FROM $11
+     AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
+     AND host_email IS NOT DISTINCT FROM $29";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
@@ -793,8 +793,9 @@ const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type
      b.wrapped_dek, b.storage_key, b.created_at";
 
 /// The envelope `e` is the account's and visible to the viewer: its sender,
-/// or an admin. Its parameters are always `$1` to `$4`, bound first by
-/// [`visible_query`]; a statement's own parameters start at `$5`.
+/// or an admin, and of the kind asked for. Its parameters are always `$1`
+/// to `$5`, bound first by [`visible_query`]; a statement's own parameters
+/// start at `$6`.
 const VISIBLE: &str =
     "e.account_id = $1 AND e.id = $2 AND ($3 OR e.sender_user_id = $4) AND e.kind = $5";
 
@@ -975,7 +976,7 @@ async fn document_blob(
              FROM document d
              JOIN envelope e ON e.id = d.envelope_id
              JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
-             WHERE {VISIBLE} AND d.document_id = $5
+             WHERE {VISIBLE} AND d.document_id = $6
              FOR UPDATE OF d"
         ),
         account,
@@ -1277,7 +1278,7 @@ async fn document_visible(
     Ok(visible_query(
         format!(
             "SELECT 1 FROM document d JOIN envelope e ON e.id = d.envelope_id
-             WHERE {VISIBLE} AND d.document_id = $5
+             WHERE {VISIBLE} AND d.document_id = $6
              {lock}"
         ),
         account,
@@ -2312,8 +2313,8 @@ impl Tx for PgTx {
                                         decline_reason, signed_hash, disclosure,
                                         host_user_id, host_name, host_email, role_name,
                                         template_required)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2366,22 +2367,22 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE recipient SET
-                    kind = $5, routing_order = $6, name = $7, email = $8,
-                    client_user_id = $9, access_code_hash = $10, note = $11,
-                    email_subject = $12, email_body = $13, status = $14, sent_at = $15,
-                    delivered_at = $16, completed_at = $17, declined_at = $18,
-                    delivery_ip = $20, signing_ip = $21, user_agent = $22,
-                    decline_reason = $23, signed_hash = $24,
-                    disclosure = CASE WHEN name = $7 AND {SAME_WAY_IN} THEN $25 END,
+                    kind = $6, routing_order = $7, name = $8, email = $9,
+                    client_user_id = $10, access_code_hash = $11, note = $12,
+                    email_subject = $13, email_body = $14, status = $15, sent_at = $16,
+                    delivered_at = $17, completed_at = $18, declined_at = $19,
+                    delivery_ip = $21, signing_ip = $22, user_agent = $23,
+                    decline_reason = $24, signed_hash = $25,
+                    disclosure = CASE WHEN name = $8 AND {SAME_WAY_IN} THEN $26 END,
                     auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                     link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
-                    host_user_id = $26, host_name = $27, host_email = $28, role_name = $29,
-                    template_required = $30,
+                    host_user_id = $27, host_name = $28, host_email = $29, role_name = $30,
+                    template_required = $31,
                     handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                     guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
-                 WHERE envelope_id = $2 AND recipient_id = $19
+                 WHERE envelope_id = $2 AND recipient_id = $20
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = recipient.envelope_id AND {VISIBLE})"
             ),
@@ -2442,7 +2443,7 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM recipient
-                 WHERE envelope_id = $2 AND recipient_id = $5
+                 WHERE envelope_id = $2 AND recipient_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = recipient.envelope_id AND {VISIBLE})"
             ),
@@ -2501,11 +2502,11 @@ impl Tx for PgTx {
                 "INSERT INTO document (envelope_id, document_id, doc_order, name,
                                        file_extension, blob_id, size, sha256,
                                        source_blob_id, source_extension)
-                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10, $12, $13
-                 FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $11
+                 SELECT e.id, $6, $7, $8, $9, b.id, $10, $11, $13, $14
+                 FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $12
                  WHERE {VISIBLE}
-                   AND ($12 IS NULL OR EXISTS (SELECT 1 FROM blob s
-                                               WHERE s.id = $12 AND s.account_id = e.account_id))"
+                   AND ($13 IS NULL OR EXISTS (SELECT 1 FROM blob s
+                                               WHERE s.id = $13 AND s.account_id = e.account_id))"
             ),
             account,
             envelope,
@@ -2548,12 +2549,12 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE document SET
-                    doc_order = $5, name = $6, file_extension = $7, blob_id = $8,
-                    size = $9, sha256 = $10
-                 WHERE envelope_id = $2 AND document_id = $11
+                    doc_order = $6, name = $7, file_extension = $8, blob_id = $9,
+                    size = $10, sha256 = $11
+                 WHERE envelope_id = $2 AND document_id = $12
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $8 AND b.account_id = $1)"
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $9 AND b.account_id = $1)"
             ),
             account,
             envelope,
@@ -2589,11 +2590,11 @@ impl Tx for PgTx {
             format!(
                 "UPDATE document SET
                     source_blob_id = blob_id, source_extension = file_extension,
-                    file_extension = $5, blob_id = $6, size = $7, sha256 = $8
-                 WHERE envelope_id = $2 AND document_id = $9 AND source_blob_id IS NULL
+                    file_extension = $6, blob_id = $7, size = $8, sha256 = $9
+                 WHERE envelope_id = $2 AND document_id = $10 AND source_blob_id IS NULL
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $6 AND b.account_id = $1)"
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $7 AND b.account_id = $1)"
             ),
             account,
             envelope,
@@ -2626,7 +2627,7 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM document
-                 WHERE envelope_id = $2 AND document_id = $5
+                 WHERE envelope_id = $2 AND document_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})"
             ),
@@ -2684,7 +2685,7 @@ impl Tx for PgTx {
             format!(
                 "INSERT INTO custom_field (envelope_id, field_id, kind, name, value, show,
                                            required, list_items)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -2716,9 +2717,9 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE custom_field SET
-                    kind = $5, name = $6, value = $7, show = $8, required = $9,
-                    list_items = $10
-                 WHERE envelope_id = $2 AND field_id = $11
+                    kind = $6, name = $7, value = $8, show = $9, required = $10,
+                    list_items = $11
+                 WHERE envelope_id = $2 AND field_id = $12
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = custom_field.envelope_id AND {VISIBLE})"
             ),
@@ -2750,7 +2751,7 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM custom_field
-                 WHERE envelope_id = $2 AND field_id = $5
+                 WHERE envelope_id = $2 AND field_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = custom_field.envelope_id AND {VISIBLE})"
             ),
@@ -2780,7 +2781,7 @@ impl Tx for PgTx {
                 "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
                                           actor_name, action, details, client_ip,
                                           envelope_status, prev_hash, hash, actor_kind)
-                 SELECT e.account_id, e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+                 SELECT e.account_id, e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -3083,8 +3084,8 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE envelope e SET
-                    envelope_id_stamping = $5, preparation_error_code = $6,
-                    preparation_error_document_id = $7, preparation_blocked = $8, completion_budget = $9
+                    envelope_id_stamping = $6, preparation_error_code = $7,
+                    preparation_error_document_id = $8, preparation_blocked = $9, completion_budget = $10
                  WHERE {VISIBLE}"
             ),
             account,
@@ -3138,15 +3139,15 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE document SET
-                    transform_pdf_fields = $5, assign_tabs_to_recipient_id = $6,
-                    working_blob_id = $7, prepared_build = $8, page_count = $9, omitted_files = $11
-                 WHERE envelope_id = $2 AND document_id = $10
+                    transform_pdf_fields = $6, assign_tabs_to_recipient_id = $7,
+                    working_blob_id = $8, prepared_build = $9, page_count = $10, omitted_files = $12
+                 WHERE envelope_id = $2 AND document_id = $11
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND ($7::text IS NULL
-                        OR ($7 <> document.blob_id
+                   AND ($8::text IS NULL
+                        OR ($8 <> document.blob_id
                             AND EXISTS (SELECT 1 FROM blob b
-                                        WHERE b.id = $7 AND b.account_id = $1)))"
+                                        WHERE b.id = $8 AND b.account_id = $1)))"
             ),
             account,
             envelope,
@@ -3177,7 +3178,7 @@ impl Tx for PgTx {
             format!(
                 "SELECT {PAGE_COLUMNS}
                  FROM document_page p JOIN envelope e ON e.id = p.envelope_id
-                 WHERE {VISIBLE} AND p.document_id = $5
+                 WHERE {VISIBLE} AND p.document_id = $6
                  ORDER BY p.page"
             ),
             account,
@@ -3268,17 +3269,17 @@ impl Tx for PgTx {
             format!(
                 "INSERT INTO document_page (envelope_id, document_id, page, page_id, width,
                                             height, rotation)
-                 SELECT e.id, $5, v.page, v.page_id, v.width, v.height, v.rotation
+                 SELECT e.id, $6, v.page, v.page_id, v.width, v.height, v.rotation
                  FROM envelope e,
-                      unnest($7::int4[], $8::text[], $9::float8[], $10::float8[], $11::int4[])
+                      unnest($8::int4[], $9::text[], $10::float8[], $11::float8[], $12::int4[])
                           AS v(page, page_id, width, height, rotation)
                  WHERE {VISIBLE}
                    AND EXISTS (SELECT 1 FROM document d
-                               WHERE d.envelope_id = $2 AND d.document_id = $5
-                                 AND coalesce(d.working_blob_id, d.blob_id) = $6
+                               WHERE d.envelope_id = $2 AND d.document_id = $6
+                                 AND coalesce(d.working_blob_id, d.blob_id) = $7
                                FOR SHARE)
                    AND NOT EXISTS (SELECT 1 FROM document_page p
-                                   WHERE p.envelope_id = $2 AND p.document_id = $5)
+                                   WHERE p.envelope_id = $2 AND p.document_id = $6)
                  ON CONFLICT DO NOTHING"
             ),
             account,
@@ -3304,7 +3305,7 @@ impl Tx for PgTx {
             format!(
                 "SELECT coalesce(d.working_blob_id, d.blob_id) AS current
                  FROM document d JOIN envelope e ON e.id = d.envelope_id
-                 WHERE {VISIBLE} AND d.document_id = $5"
+                 WHERE {VISIBLE} AND d.document_id = $6"
             ),
             account,
             envelope,
@@ -3334,7 +3335,7 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM document_page
-                 WHERE envelope_id = $2 AND document_id = $5
+                 WHERE envelope_id = $2 AND document_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document_page.envelope_id AND {VISIBLE})"
             ),
@@ -3414,8 +3415,8 @@ impl Tx for PgTx {
         visible_query(
             format!(
                 r#"SELECT {TAB_COLUMNS} FROM tab t JOIN envelope e ON e.id = t.envelope_id
-                   WHERE {VISIBLE} AND t.recipient_id = $5 AND t.tab_type = $6
-                     AND t.document_id = $7 AND t.props->>'groupName' = $8
+                   WHERE {VISIBLE} AND t.recipient_id = $6 AND t.tab_type = $7
+                     AND t.document_id = $8 AND t.props->>'groupName' = $9
                    ORDER BY t.seq, t.tab_id COLLATE "C" LIMIT 1"#
             ),
             account,
@@ -3452,16 +3453,16 @@ impl Tx for PgTx {
                                   origin, anchor_source_id, transform_document_id, document_id,
                                   page, x, y, width, height, label, value, locked, required,
                                   tab_order, props, seq)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23,
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                        $20, $21, $22, $23, $24,
                         (SELECT coalesce(max(s.seq), 0) + 1 FROM tab s WHERE s.envelope_id = e.id)
                  FROM envelope e
                  WHERE {VISIBLE}
-                   AND ($8::text IS NULL
+                   AND ($9::text IS NULL
                         OR EXISTS (SELECT 1 FROM tab g
-                                   WHERE g.tab_id = $8 AND g.envelope_id = e.id
-                                     AND g.tab_type = $24 AND g.recipient_id = $6
-                                     AND g.document_id = $12))"
+                                   WHERE g.tab_id = $9 AND g.envelope_id = e.id
+                                     AND g.tab_type = $25 AND g.recipient_id = $7
+                                     AND g.document_id = $13))"
             ),
             account,
             envelope,
@@ -3513,7 +3514,7 @@ impl Tx for PgTx {
             visible_query(
                 format!(
                     "SELECT t.anchor_source_id FROM tab t JOIN envelope e ON e.id = t.envelope_id
-                     WHERE {VISIBLE} AND t.tab_id = $5 AND t.origin = 'anchor'"
+                     WHERE {VISIBLE} AND t.tab_id = $6 AND t.origin = 'anchor'"
                 ),
                 account,
                 envelope,
@@ -3532,15 +3533,15 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE tab SET
-                    document_id = $5, page = $6, x = $7, y = $8, width = $9, height = $10,
-                    label = $11, value = $12, locked = $13, required = $14, tab_order = $15,
-                    props = $16,
-                    origin = CASE WHEN $17 AND origin = 'anchor' THEN 'fixed' ELSE origin END,
-                    anchor_source_id = CASE WHEN $17 AND origin = 'anchor' THEN NULL
+                    document_id = $6, page = $7, x = $8, y = $9, width = $10, height = $11,
+                    label = $12, value = $13, locked = $14, required = $15, tab_order = $16,
+                    props = $17,
+                    origin = CASE WHEN $18 AND origin = 'anchor' THEN 'fixed' ELSE origin END,
+                    anchor_source_id = CASE WHEN $18 AND origin = 'anchor' THEN NULL
                                             ELSE anchor_source_id END
-                 WHERE envelope_id = $2 AND tab_id = $18
-                   AND tab_type = $19 AND parent_tab_id IS NOT DISTINCT FROM $20::text
-                   AND recipient_id = $21
+                 WHERE envelope_id = $2 AND tab_id = $19
+                   AND tab_type = $20 AND parent_tab_id IS NOT DISTINCT FROM $21::text
+                   AND recipient_id = $22
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab.envelope_id AND {VISIBLE})"
             ),
@@ -3614,7 +3615,7 @@ impl Tx for PgTx {
             format!(
                 "SELECT t.parent_tab_id, t.anchor_source_id
                  FROM tab t JOIN envelope e ON e.id = t.envelope_id
-                 WHERE {VISIBLE} AND t.tab_id = $5"
+                 WHERE {VISIBLE} AND t.tab_id = $6"
             ),
             account,
             envelope,
@@ -3632,7 +3633,7 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM tab
-                 WHERE envelope_id = $2 AND tab_id = $5
+                 WHERE envelope_id = $2 AND tab_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab.envelope_id AND {VISIBLE})"
             ),
@@ -3667,9 +3668,9 @@ impl Tx for PgTx {
         // A radio group is never anchor-placed (`check_tab_row`); the type
         // test is a second guard, so that `Anchors` never takes a group.
         let (which, document) = match placed {
-            Placed::Anchors => ("origin = 'anchor' AND tab_type <> $5", None),
+            Placed::Anchors => ("origin = 'anchor' AND tab_type <> $6", None),
             Placed::Transform(d) => (
-                "origin = 'transform' AND transform_document_id = $5",
+                "origin = 'transform' AND transform_document_id = $6",
                 Some(u32_to_i32(d)?),
             ),
             Placed::AllTransform => ("origin = 'transform'", None),
@@ -3751,13 +3752,13 @@ impl Tx for PgTx {
             format!(
                 "INSERT INTO tab_anchor (envelope_id, source_id, recipient_id, group_tab_id,
                                          tab_type, anchor, fields, state)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12
                  FROM envelope e
                  WHERE {VISIBLE}
-                   AND ($7::text IS NULL
+                   AND ($8::text IS NULL
                         OR EXISTS (SELECT 1 FROM tab g
-                                   WHERE g.tab_id = $7 AND g.envelope_id = e.id
-                                     AND g.tab_type = $12))"
+                                   WHERE g.tab_id = $8 AND g.envelope_id = e.id
+                                     AND g.tab_type = $13))"
             ),
             account,
             envelope,
@@ -3790,8 +3791,8 @@ impl Tx for PgTx {
         check_envelope(s.envelope_id, envelope)?;
         let done = visible_query(
             format!(
-                "UPDATE tab_anchor SET fields = $5
-                 WHERE envelope_id = $2 AND source_id = $6 AND state <> 'deleted'
+                "UPDATE tab_anchor SET fields = $6
+                 WHERE envelope_id = $2 AND source_id = $7 AND state <> 'deleted'
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
             ),
@@ -3818,7 +3819,7 @@ impl Tx for PgTx {
         let Some(found) = visible_query(
             format!(
                 "SELECT s.group_tab_id FROM tab_anchor s JOIN envelope e ON e.id = s.envelope_id
-                 WHERE {VISIBLE} AND s.source_id = $5 AND s.state = 'pending'"
+                 WHERE {VISIBLE} AND s.source_id = $6 AND s.state = 'pending'"
             ),
             account,
             envelope,
@@ -3860,8 +3861,8 @@ impl Tx for PgTx {
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
-                "UPDATE tab_anchor SET state = $5
-                 WHERE envelope_id = $2 AND source_id = $6 AND state <> 'deleted'
+                "UPDATE tab_anchor SET state = $6
+                 WHERE envelope_id = $2 AND source_id = $7 AND state <> 'deleted'
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
             ),
@@ -3982,7 +3983,7 @@ impl Tx for PgTx {
             format!(
                 "SELECT {IMAGE_COLUMNS}
                  FROM page_image i JOIN envelope e ON e.id = i.envelope_id
-                 WHERE {VISIBLE} AND i.rendered_blob_id = $5 AND i.page = $6 AND i.width = $7"
+                 WHERE {VISIBLE} AND i.rendered_blob_id = $6 AND i.page = $7 AND i.width = $8"
             ),
             account,
             envelope,
@@ -4015,16 +4016,16 @@ impl Tx for PgTx {
             format!(
                 "INSERT INTO page_image (envelope_id, document_id, rendered_blob_id, page, width,
                                          height, blob_id)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10
+                 SELECT e.id, $6, $7, $8, $9, $10, $11
                  FROM envelope e
                  WHERE {VISIBLE}
                    AND EXISTS (SELECT 1 FROM document d
-                               WHERE d.envelope_id = $2 AND d.document_id = $5
-                                 AND coalesce(d.working_blob_id, d.blob_id) = $6
-                                 AND d.blob_id <> $10
-                                 AND d.working_blob_id IS DISTINCT FROM $10
+                               WHERE d.envelope_id = $2 AND d.document_id = $6
+                                 AND coalesce(d.working_blob_id, d.blob_id) = $7
+                                 AND d.blob_id <> $11
+                                 AND d.working_blob_id IS DISTINCT FROM $11
                                FOR SHARE)
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $10 AND b.account_id = $1)
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $11 AND b.account_id = $1)
                  ON CONFLICT DO NOTHING"
             ),
             account,
