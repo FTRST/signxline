@@ -177,6 +177,12 @@ pub async fn account_field_ids_not_reused(store: Arc<dyn Store>) {
     let ids: Vec<_> = fields.rows.iter().map(|f| f.field_id).collect();
     assert_eq!(ids, [FIRST, FIRST + 2]);
     assert_eq!(fields.ids, FIRST..FIRST + 3);
+    // Together with what the other methods read one by one.
+    let setup = tx.account_setup(a.id).await.unwrap();
+    let row = tx.get_account(a.id).await.unwrap().unwrap();
+    assert_eq!((setup.name, setup.settings), (row.name, row.settings));
+    assert_eq!(setup.dates, tx.account_dates(a.id).await.unwrap());
+    assert_eq!(setup.fields, fields);
     let none = tx.account_fields(AccountId::new()).await;
     assert!(matches!(none, Err(StoreError::NotFound)), "{none:?}");
 }

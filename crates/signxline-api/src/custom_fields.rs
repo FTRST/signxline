@@ -526,9 +526,7 @@ fn update(
     for item in items {
         let changed = item.position(&rows).and_then(|at| {
             let row = changed_row(item, &rows, at)?;
-            let mut after = rows.clone();
-            after[at] = row.clone();
-            still_filled(fresh, &rows, &after)?;
+            still_filled(fresh, &rows[at], Some(&row))?;
             Ok((at, row))
         });
         let outcome = changed.as_ref().map(|(_, row)| row).map_err(Clone::clone);
@@ -547,8 +545,8 @@ fn update(
 /// Once the envelope is out, the fields that the account requires keep a value.
 fn still_filled(
     fresh: &Fresh,
-    before: &[CustomFieldRow],
-    after: &[CustomFieldRow],
+    before: &CustomFieldRow,
+    after: Option<&CustomFieldRow>,
 ) -> Result<(), ApiError> {
     if fresh.envelope.sent_at.is_none() {
         return Ok(());
@@ -601,11 +599,8 @@ fn delete(
     let mut all = Vec::with_capacity(items.len());
     for item in items {
         let gone = item.position(&rows).and_then(|at| {
-            let mut after = rows.clone();
-            let row = after.remove(at);
-            still_filled(fresh, &rows, &after)?;
-            rows = after;
-            Ok(row)
+            still_filled(fresh, &rows[at], None)?;
+            Ok(rows.remove(at))
         });
         let outcome = gone.as_ref().map_err(Clone::clone);
         if let Ok(row) = outcome.as_ref() {

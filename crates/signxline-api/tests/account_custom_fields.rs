@@ -40,6 +40,8 @@ on_both_databases! {
     deletion_leaves_copies,
     changes_are_recorded,
     a_field_changes_meanwhile,
+    the_account_decides_the_items,
+    what_the_account_requires_now_counts,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -717,4 +719,100 @@ async fn a_field_changes_meanwhile() {
     renderer.before_next(e.later_put(&path, &required).await);
     assert_code(&send(&e, draft).await, INCOMPLETE);
     assert_eq!(e.blob_count(), blobs);
+}
+
+/// Another list in the envelope doesn't make another value good.
+async fn the_account_decides_the_items() {
+    let e = env_pdf().await;
+    let older = created(&e, &definition("created", json!(null))).await;
+    let list = json!({
+        "customFieldType": "list", "name": "Region", "listItems": ["North", "South"],
+        "required": true,
+    });
+    let region = added(&e, &list).await;
+    let west = json!({
+        "fieldId": region, "name": "Region", "value": "West", "listItems": ["West"],
+    });
+    let north = json!({"fieldId": region, "value": "North", "listItems": ["North"]});
+
+    let draft = created(&e, &definition("created", json!(null))).await;
+    assert_eq!(
+        put_copy(&e, draft, "listCustomFields", west.clone()).await,
+        ""
+    );
+    let op = ("CustomFields_PostCustomFields", Method::POST);
+    let own = json!({"listCustomFields": [west]});
+    let (status, v) = on(&e, op, older, "/custom_fields", own).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    for id in [draft, older] {
+        assert_code(&send(&e, id).await, INCOMPLETE);
+        assert_eq!(
+            put_copy(&e, id, "listCustomFields", north.clone()).await,
+            ""
+        );
+        assert_eq!(send(&e, id).await.0, StatusCode::OK);
+        assert_eq!(
+            put_copy(&e, id, "listCustomFields", west.clone()).await,
+            BAD
+        );
+    }
+
+    // An item that the account has dropped since stays, but isn't emptied.
+    put(&e, region, &json!({"listItems": ["South"]})).await;
+    let shown = json!({"fieldId": region, "show": "true"});
+    assert_eq!(put_copy(&e, draft, "listCustomFields", shown).await, "");
+    let blank = json!({"fieldId": region, "value": ""});
+    assert_eq!(put_copy(&e, draft, "listCustomFields", blank).await, BAD);
+}
+
+/// Also on envelopes that are out: the settings of the send aren't kept.
+async fn what_the_account_requires_now_counts() {
+    let e = env_pdf().await;
+    let dept = added(&e, &json!({"name": "Dept", "value": "x"})).await;
+    let full = created(&e, &definition("sent", json!(null))).await;
+    let set = texts(json!([{"name": "Dept", "value": ""}]));
+    let empty = created(&e, &definition("sent", set)).await;
+    put(&e, dept, &json!({"required": true})).await;
+    let blank = json!({"fieldId": dept, "value": ""});
+    assert_eq!(
+        put_copy(&e, full, "textCustomFields", blank.clone()).await,
+        BAD
+    );
+    // Nothing is taken from this one.
+    assert_eq!(
+        put_copy(&e, empty, "textCustomFields", blank.clone()).await,
+        ""
+    );
+    put(&e, dept, &json!({"required": false})).await;
+    assert_eq!(put_copy(&e, full, "textCustomFields", blank).await, "");
+}
+
+/// An admin turns off a type, then changes a field, while the last transaction
+/// of a send reads the account. It may see neither or both, never only the
+/// second.
+#[tokio::test]
+async fn the_account_is_read_as_a_whole() {
+    on_postgres(async {
+        let renderer = ScriptedRenderer::by_call(ok_reply);
+        let e = scripted_env(&renderer).await;
+        let dept = added(&e, &json!({"name": "Dept", "value": "old"})).await;
+        let off = json!({"tabAccountSettings": {"textTabsEnabled": "false"}});
+        let off = e.later_put("/settings", &off).await;
+        let path = format!("/custom_fields/{dept}");
+        let new = e.later_put(&path, &json!({"value": "new"})).await;
+        let faults = e.faults.clone();
+        renderer.before_next(async move {
+            faults.set_after_account_read(async move {
+                off.await;
+                new.await;
+            });
+        });
+        let mut body = definition("sent", json!(null));
+        let place = json!({"documentId": 1, "pageNumber": 1, "xPosition": 10, "yPosition": 10});
+        body["recipients"]["signers"][0]["tabs"] = json!({"textTabs": [place]});
+        let id = created(&e, &body).await;
+        assert_eq!(fields(&e, id).await, [row(dept, "Dept", "old")]);
+        assert_eq!(read(&e).await["textCustomFields"][0]["value"], "new");
+    })
+    .await;
 }

@@ -1108,6 +1108,7 @@ pub struct Faults {
     pub revoke_download_on_read: AtomicUsize,
     pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
+    after_account_read: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
     pub fail_insert_envelope: AtomicBool,
@@ -1179,6 +1180,7 @@ impl Faults {
             revoke_download_on_read: AtomicUsize::new(0),
             forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
+            after_account_read: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
@@ -1231,6 +1233,23 @@ impl Faults {
             .after_rollback
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some((skip, Box::pin(run)));
+    }
+
+    /// Runs `run` once, after the next statement that reads the account's
+    /// settings, inside its transaction. Only on PostgreSQL: the write lock of
+    /// SQLite keeps every other writer out.
+    pub fn set_after_account_read(&self, run: impl Future<Output = ()> + Send + 'static) {
+        let mut hook = self.after_account_read.lock();
+        *hook.as_deref_mut().unwrap() = Some(Box::pin(run));
+    }
+
+    async fn read_account(&self, method: &str) {
+        if matches!(method, "get_account" | "account_setup") {
+            let run = self.after_account_read.lock().unwrap().take();
+            if let Some(run) = run {
+                run.await;
+            }
+        }
     }
 
     /// What to run after this rollback.
@@ -1328,7 +1347,9 @@ macro_rules! fault_tx {
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
-                    self.inner.$name($($arg),*).await
+                    let read = self.inner.$name($($arg),*).await;
+                    self.faults.read_account(stringify!($name)).await;
+                    read
                 }
             )*
 
@@ -1591,7 +1612,9 @@ macro_rules! forward_tx {
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.faults.pause(stringify!($name)).await;
                     if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
-                    self.inner.$name($($arg),*).await
+                    let read = self.inner.$name($($arg),*).await;
+                    self.faults.read_account(stringify!($name)).await;
+                    read
                 }
             )*
         }
@@ -1621,7 +1644,7 @@ forward_tx! { AccountSettingsTx,
     set_account_settings(account: AccountId, settings: &Value) -> Result<(), StoreError>;
     append_account_change(change: &AccountChange) -> Result<u64, StoreError>;
     account_changes(account: AccountId) -> Result<Vec<(u64, AccountChange)>, StoreError>;
-    account_fields(account: AccountId) -> Result<signxline_store::AccountFields, StoreError>;
+    account_setup(account: AccountId) -> Result<signxline_store::AccountSetup, StoreError>;
     insert_account_field(field: &AccountFieldRow) -> Result<u32, StoreError>;
     update_account_field(field: &AccountFieldRow) -> Result<bool, StoreError>;
     delete_account_field(account: AccountId, field_id: u32) -> Result<bool, StoreError>;

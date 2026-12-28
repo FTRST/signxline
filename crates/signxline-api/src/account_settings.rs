@@ -23,7 +23,7 @@ use serde_json::{Map, Value, json};
 use signxline_core::access_code::CodeFormat;
 use signxline_core::tabs::{TabSwitches, TabType};
 use signxline_core::{AccountId, Secret};
-use signxline_store::{AccountChange, DateSettings, TabKind, Tx};
+use signxline_store::{AccountChange, AccountFields, AccountSetup, DateSettings, TabKind, Tx};
 use time::OffsetDateTime;
 
 use crate::envelopes::{client_ip, now_millis, optional_json_body, store_error};
@@ -446,7 +446,18 @@ pub(crate) async fn rules(
     state: &ApiState,
     account: AccountId,
 ) -> Result<Rules, ApiError> {
-    Ok(Current::read(tx, state, account).await?.rules())
+    Ok(rules_and_fields(tx, state, account).await?.0)
+}
+
+/// The same with the account's custom fields, both of one moment.
+pub(crate) async fn rules_and_fields(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+) -> Result<(Rules, AccountFields), ApiError> {
+    let setup = tx.account_setup(account).await.map_err(store_error)?;
+    let fields = setup.fields.clone();
+    Ok((Current::of(setup, state, account)?.rules(), fields))
 }
 
 /// A value that a request changes.
@@ -469,16 +480,18 @@ struct Current<'r> {
 
 impl Current<'static> {
     async fn read(tx: &mut dyn Tx, state: &ApiState, account: AccountId) -> Result<Self, ApiError> {
-        let dates = tx.account_dates(account).await.map_err(store_error)?;
-        let row = tx.get_account(account).await.map_err(store_error)?;
-        let row = row.ok_or_else(|| ApiError::internal("account settings", &"no such account"))?;
+        let setup = tx.account_setup(account).await.map_err(store_error)?;
+        Current::of(setup, state, account)
+    }
+
+    fn of(setup: AccountSetup, state: &ApiState, account: AccountId) -> Result<Self, ApiError> {
         let facts = Facts {
-            account_name: row.name,
-            dates,
+            account_name: setup.name,
+            dates: setup.dates,
             expiry_days: state.config.default_expiry_days,
             idle_minutes: state.session_idle.as_secs() / 60,
         };
-        Current::new(ROWS, facts, row.settings).map_err(|place| {
+        Current::new(ROWS, facts, setup.settings).map_err(|place| {
             // Never the defaults: that could turn a rule off.
             let error = format!("account {account}: {place} is damaged");
             ApiError::internal("account settings", &error)

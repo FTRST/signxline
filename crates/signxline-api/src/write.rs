@@ -130,7 +130,7 @@ use signxline_store::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::account_settings::{Rules, rules};
+use crate::account_settings::{Rules, rules, rules_and_fields};
 use crate::connect;
 use crate::entry;
 use crate::envelopes::{now_millis, store_error};
@@ -661,9 +661,9 @@ impl Fresh {
         // The rest does nothing that the settings are about.
         if target.is_caller() || target.writer.bulk || target.writer.job.is_some() {
             let account = target.account().id;
-            fresh.rules = Some(rules(tx, target.state, account).await?);
-            let fields = tx.account_fields(account).await;
-            fresh.account_fields = Some(fields.map_err(store_error)?);
+            let (rules, fields) = rules_and_fields(tx, target.state, account).await?;
+            fresh.rules = Some(rules);
+            fresh.account_fields = Some(fields);
         }
         Ok(fresh)
     }
@@ -1650,14 +1650,16 @@ where
     T: Send,
     F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
 {
+    // On the heap, as every write goes through it: in a debug build it takes much
+    // of a thread's stack.
     match retry {
-        Retry::Never { version } => attempt(target, Some(version), read_held, &f).await,
+        Retry::Never { version } => Box::pin(attempt(target, Some(version), read_held, &f)).await,
         Retry::Fresh => {
             for run in 0..ATTEMPTS {
                 if run > 0 {
                     tokio::time::sleep(RETRY_WAIT * run).await;
                 }
-                match attempt(target, None, read_held, &f).await {
+                match Box::pin(attempt(target, None, read_held, &f)).await {
                     Err(WriteError::Lost) => {}
                     done => return done,
                 }

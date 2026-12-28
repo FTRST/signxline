@@ -100,7 +100,7 @@ use time::{OffsetDateTime, UtcOffset};
 use tokio::time::{Instant, timeout_at};
 
 use crate::account_fields::{copy_fields, require_filled};
-use crate::account_settings::Rules;
+use crate::account_settings::{Rules, rules_and_fields};
 use crate::config::ApiConfig;
 use crate::connect;
 use crate::custom_fields::NewCustomField;
@@ -792,10 +792,9 @@ async fn account_rules(
     account: AccountId,
 ) -> Result<(Rules, AccountFields), ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let rules = crate::account_settings::rules(&mut *tx, state, account).await?;
-    let fields = tx.account_fields(account).await.map_err(store_error)?;
+    let read = rules_and_fields(&mut *tx, state, account).await?;
     tx.rollback().await.map_err(store_error)?;
-    Ok((rules, fields))
+    Ok(read)
 }
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
@@ -1188,11 +1187,10 @@ async fn write_rows(
             ))
         }
     };
-    let rules = crate::account_settings::rules(&mut *tx, target.state, account).await?;
+    let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
         rules.require_embedded()?;
     }
-    let account_fields = tx.account_fields(account).await.map_err(store_error)?;
     let custom_fields = copy_fields(envelope_id, &account_fields, &new.custom_fields)?;
     if new.sent.is_some() {
         require_filled(&account_fields, &custom_fields)?;
@@ -1991,7 +1989,7 @@ async fn send_draft(
 ) -> Result<EnvelopeUpdateSummary, ApiError> {
     let start = Instant::now();
     for _ in 0..SEND_ATTEMPTS {
-        match send_once(target, update, start).await {
+        match Box::pin(send_once(target, update, start)).await {
             Err(WriteError::Lost) => {}
             done => return done.map_err(ApiError::from),
         }
@@ -2124,7 +2122,7 @@ async fn send_once(
     require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
     update.change(fresh, target.now)?;
 
-    let (work, prepared, pdfs, deadline) = prepare_send(target, &gathered, start).await?;
+    let (work, prepared, pdfs, deadline) = Box::pin(prepare_send(target, &gathered, start)).await?;
     let pdfs = put_pdfs(state, account, pdfs).await?;
     let copies = match crate::prepare::put_working_copies(state, account, &prepared).await {
         Ok(copies) => copies,

@@ -133,15 +133,17 @@ pub(crate) fn next_own(account: &AccountFields, highest: &mut u32) -> Result<u32
     Ok(*highest)
 }
 
-/// Whether `fields` have what `ours` asks for: a field of its name and kind with
-/// a value, and in a list one of its items.
-fn filled(ours: &AccountFieldRow, fields: &[CustomFieldRow]) -> bool {
-    fields.iter().any(|field| {
-        field.name == ours.name
-            && field.kind == ours.kind
-            && !field.value.trim().is_empty()
-            && (field.kind != LIST || field.list_items.contains(&field.value))
-    })
+/// Whether `field` is the envelope's one for `ours`: names are unique in both.
+fn is_for(field: &CustomFieldRow, ours: &AccountFieldRow) -> bool {
+    field.name == ours.name && field.kind == ours.kind
+}
+
+/// Whether `field` has a value that `ours` takes. The sender can change the
+/// items of a list in the envelope, so those of the account count as well.
+fn filled(ours: &AccountFieldRow, field: &CustomFieldRow) -> bool {
+    let item = |items: &[String]| items.contains(&field.value);
+    !field.value.trim().is_empty()
+        && (field.kind != LIST || (item(&field.list_items) && item(&ours.list_items)))
 }
 
 /// Before a send, every field that the account requires has a value.
@@ -149,8 +151,9 @@ pub(crate) fn require_filled(
     account: &AccountFields,
     fields: &[CustomFieldRow],
 ) -> Result<(), ApiError> {
+    let good = |ours: &AccountFieldRow| fields.iter().any(|f| is_for(f, ours) && filled(ours, f));
     let mut required = account.rows.iter().filter(|ours| ours.required);
-    match required.find(|ours| !filled(ours, fields)) {
+    match required.find(|ours| !good(ours)) {
         Some(ours) => Err(ApiError::RequiredFieldEmpty {
             field_id: ours.field_id,
         }),
@@ -158,22 +161,25 @@ pub(crate) fn require_filled(
     }
 }
 
-/// After the send, no change of `before` to `after` may empty a field that the
-/// account requires.
+/// After the send, a field that the account requires now keeps a value. `after`
+/// is none for a deletion.
 pub(crate) fn keep_filled(
     account: &AccountFields,
-    before: &[CustomFieldRow],
-    after: &[CustomFieldRow],
+    before: &CustomFieldRow,
+    after: Option<&CustomFieldRow>,
 ) -> Result<(), ApiError> {
-    let emptied = |ours: &AccountFieldRow| filled(ours, before) && !filled(ours, after);
-    if account
-        .rows
-        .iter()
-        .any(|ours| ours.required && emptied(ours))
-    {
-        return Err(ApiError::InvalidRequestParameter);
+    let mut required = account.rows.iter().filter(|ours| ours.required);
+    let Some(ours) = required.find(|ours| is_for(before, ours)) else {
+        return Ok(());
+    };
+    let same = |after: &CustomFieldRow| {
+        after.value == before.value && after.list_items == before.list_items
+    };
+    let kept = after.is_some_and(|a| is_for(a, ours) && (same(a) || filled(ours, a)));
+    if kept || before.value.trim().is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(ApiError::InvalidRequestParameter)
 }
 
 // ----------------------------------------------------------- operations

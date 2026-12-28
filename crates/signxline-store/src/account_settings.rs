@@ -1,6 +1,6 @@
 //! What an admin sets for an account: its settings, its custom fields, and the
 //! record of each change (Plan 3.5 spec §8, §9).
-use crate::StoreError;
+use crate::{DateSettings, StoreError};
 use std::ops::Range;
 
 use async_trait::async_trait;
@@ -48,6 +48,15 @@ pub struct AccountFields {
     pub ids: Range<u32>,
 }
 
+/// What an envelope takes from its account, all of one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountSetup {
+    pub name: String,
+    pub settings: Value,
+    pub dates: DateSettings,
+    pub fields: AccountFields,
+}
+
 #[async_trait]
 pub trait AccountSettingsTx: Send {
     /// The account's settings. Until this transaction ends, no other one can
@@ -71,8 +80,15 @@ pub trait AccountSettingsTx: Send {
         account: AccountId,
     ) -> Result<Vec<(u64, AccountChange)>, StoreError>;
 
-    /// `NotFound` without the account.
-    async fn account_fields(&mut self, account: AccountId) -> Result<AccountFields, StoreError>;
+    /// Read in one statement: PostgreSQL could show another admin's commit
+    /// between two. `NotFound` without the account.
+    async fn account_setup(&mut self, account: AccountId) -> Result<AccountSetup, StoreError>;
+    /// The fields of [`account_setup`] alone.
+    ///
+    /// [`account_setup`]: Self::account_setup
+    async fn account_fields(&mut self, account: AccountId) -> Result<AccountFields, StoreError> {
+        Ok(self.account_setup(account).await?.fields)
+    }
     /// Adds the field under a new ID, whatever `field_id` says, and returns that.
     /// An ID is never given out twice, also after a deletion. `Conflict` if the
     /// account has a field of this name.

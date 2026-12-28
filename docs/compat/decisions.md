@@ -3059,7 +3059,9 @@ A sender who has left holds up what still waits for them, never a deadline.
 
   What the account requires at the time of a send must have a value in the envelope, in
   each copy of a bulk send too. Else the send is `ENVELOPE_IS_INCOMPLETE` and names the
-  account's `fieldId`. After the send such a field can't be emptied, renamed or deleted.
+  account's `fieldId`. A list needs one of the account's items, also when the sender has
+  changed those of the envelope. After the send a field that the account requires at that
+  moment can't be emptied, renamed or deleted. What was required at the send isn't kept.
   `required` on a field that only the envelope has is without effect, as before.
   Deleting a field of the account leaves the copies. POST and PUT answer with the one
   field. This extends D-0135.

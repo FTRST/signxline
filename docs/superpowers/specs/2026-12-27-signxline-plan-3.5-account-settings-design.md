@@ -339,16 +339,19 @@ An account without fields behaves exactly as today.
 
 The spec file says that senders must fill a required field before they can send. At the
 send, each account field that is `required` at that moment needs a field of its name and
-kind in the envelope with a value that isn't blank, and for a list one of its items. Else the
-send is `ENVELOPE_IS_INCOMPLETE`, and the message names the `fieldId`.
+kind in the envelope with a value that isn't blank, and for a list one of the account's items, also when the
+sender has changed those of the envelope. Else the send is `ENVELOPE_IS_INCOMPLETE`, and
+the message names the `fieldId`.
 
 - The check runs for a create with `sent`, for the send of a draft, for a scheduled
   send when it is armed, and for each copy of a bulk send, in the test and at
   dispatch. It sits beside `require_ordinary_send`. For a bulk copy the values of the
   copy count.
 - A draft older than the field has no copy. Its sender adds the field by name first.
-- After the send, a change or deletion that would empty such a field fails on that
-  item with `INVALID_REQUEST_PARAMETER`.
+- After the send, a change or deletion that would empty a field that the account requires
+  at that moment fails on that item with `INVALID_REQUEST_PARAMETER`. What was required
+  at the send isn't kept: once the account no longer requires or has the field, its value
+  is the sender's data (§5.4), and the audit events show each change.
 - `required` on a field that only the envelope has stays stored without effect, as
   today. Enforcing it would break clients that send it now. The matrix says so.
 - `show` is stored and answered. The certificate doesn't list custom fields. The
