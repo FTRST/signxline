@@ -38,16 +38,15 @@ test("returns: review keeps identity and gives focus back without a callback", a
 
 test("returns: a duplicate finish cannot replace the first exit", async ({ page, server }) => {
   const { app, at } = await embedded(page, server.parent, await server.visit("sender", await server.draft()));
-  const finished = page.waitForResponse("**/api/finish");
-  await page.route("**/api/finish", async route => {
+  const finished = new Promise<number[]>(resolve => page.route("**/api/finish", async route => {
     const first = await route.fetch();
-    expect(first.ok()).toBe(true);
     const replay = await route.fetch();
-    expect(replay.status()).toBe(401);
-    await route.fulfill({ response: first });
-  });
+    resolve([first.status(), replay.status()]);
+    // The page may have seen by itself that the visit is over, and left.
+    await route.fulfill({ response: first }).catch(() => {});
+  }));
   await button(app, "Cancel").click();
-  expect((await finished).ok()).toBe(true);
+  expect(await finished).toEqual([200, 401]);
   await expect(app.locator("body")).toHaveText("Returned");
   expect(at().url()).toContain("event=cancel");
 });
