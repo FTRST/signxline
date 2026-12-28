@@ -21,7 +21,7 @@ on_both_databases! {
     disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
-    full_slots,
+    full_slots, long_lists, upload_room, one_review, abandoned_review,
     missing,
     edit_counter, hostile_text, revoked_download, remaining_account, evidence, first_list,
     list_page,
@@ -2433,10 +2433,15 @@ async fn write(
     }
     let (mime, body) = match input["file"].as_str() {
         Some(file) => {
-            let id = input["envelope"].as_str().unwrap();
+            let id = input["envelope"].as_str().map(|id| {
+                format!(
+                    "--part\r\nContent-Disposition: form-data; name=\"envelopeId\"\r\n\r\n{id}\r\n"
+                )
+            });
+            let id = id.unwrap_or_default();
             ("multipart/form-data; boundary=part", {
                 let text = format!(
-                    "--part\r\nContent-Disposition: form-data; name=\"envelopeId\"\r\n\r\n{id}\r\n--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"new.pdf\"\r\n\r\n{file}\r\n--part--\r\n"
+                    "{id}--part\r\nContent-Disposition: form-data; name=\"file\"; filename=\"new.pdf\"\r\n\r\n{file}\r\n--part--\r\n"
                 );
                 text.chars()
                     .map(|c| u8::try_from(c).unwrap())
@@ -6421,4 +6426,135 @@ async fn disabled_fields() {
         snapshot["documents"][0]["error"],
         "ACCOUNT_LACKS_PERMISSIONS"
     );
+}
+
+/// Copies of a long list are small requests that leave much behind.
+async fn long_lists() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items: Vec<_> = (0..1000)
+        .map(|n| json!({"text":n.to_string(),"value":n.to_string()}))
+        .collect();
+    let list = json!({"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10","listItems":items});
+    let mut person = common::person(1, 1);
+    person["tabs"] = json!({"listTabs":[list]});
+    let id = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","emailSubject":"Lease",
+                "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+                "recipients":{"signers":[person]}}),
+        )
+        .await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let copies = async |n: usize| {
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let field = &snap["fields"][0];
+        let copy = json!({"op":"duplicate","id":field["id"],"box":field["box"]});
+        let edits = json!({"edits":vec![copy; n]});
+        let path = format!("envelopes/{id}");
+        write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &path,
+            snap["revision"].as_str(),
+            &edits,
+        )
+        .await
+        .status()
+    };
+    assert_eq!(copies(10).await, 400);
+    assert_eq!(copies(9).await, 200);
+    assert_eq!(copies(1).await, 400);
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snap["fields"].as_array().unwrap().len(), 10);
+}
+
+/// Files that no envelope takes can't pile up without end.
+async fn upload_room() {
+    let e = common::env_with(signxline_api::ApiConfig {
+        envelope_max_bytes: 100,
+        ..Default::default()
+    })
+    .await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let stage = async |mark: &str| {
+        let file = json!({"file":format!("%PDF-{}", mark.repeat(95))});
+        write(&app, &c, &s, "POST", "uploads", None, &file).await
+    };
+    for mark in ["a", "b", "c", "d"] {
+        assert_eq!(stage(mark).await.status(), 200);
+    }
+    assert_eq!(stage("e").await.status(), 413);
+    assert_eq!(e.blob_count(), 4);
+    e.clock.advance(Duration::hours(1));
+    for (_, job) in e.faults.enqueued(signxline_api::jobs::UPLOAD_EXPIRY) {
+        signxline_api::jobs::expire_upload(&*e.store, &e.api.blobs, &job.payload, e.clock.now())
+            .await
+            .unwrap();
+    }
+    let (c, s) = signed_in(&e, &app).await;
+    let file = json!({"file":"%PDF-1"});
+    let answer = write(&app, &c, &s, "POST", "uploads", None, &file).await;
+    assert_eq!(answer.status(), 200);
+}
+
+/// A draft with a page of HTML, ready to be sent, and who may send it.
+async fn converted_draft(e: &common::Env) -> signxline_core::EnvelopeId {
+    let token = e.token_a(&e.sender_a).await;
+    let mut html = common::inline_doc(1, b"<p>Hello</p>");
+    html["name"] = json!("lease.html");
+    let definition = json!({"status":"created","emailSubject":"Lease","documents":[html],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    id
+}
+
+/// One account's reviews wait for each other and not in front of the others.
+async fn one_review() {
+    let converter = std::sync::Arc::new(Html::default());
+    let e = common::env_pdf_with(|state| state.converter = converter).await;
+    let id = converted_draft(&e).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let held = signxline_api::download::review_slot(e.a.id).await.unwrap();
+    let send = json!({"action":"send"});
+    let review = reviewed(&app, &c, &s, id, &send);
+    tokio::pin!(review);
+    let wait = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(wait, &mut review).await.is_err());
+    drop(signxline_api::download::review_slot(e.b.id).await.unwrap());
+    drop(held);
+    review.await;
+}
+
+/// Who closes the page during a review leaves no files behind.
+async fn abandoned_review() {
+    let converter = std::sync::Arc::new(Html::default());
+    let e = common::env_pdf_with(|state| state.converter = converter).await;
+    let id = converted_draft(&e).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let before = e.blob_count();
+    e.renderer.gate.store(true, Ordering::SeqCst);
+    let send = json!({"action":"send"});
+    {
+        let review = reviewed(&app, &c, &s, id, &send);
+        tokio::pin!(review);
+        tokio::select! {
+            _ = &mut review => panic!("it should wait"),
+            () = e.renderer.entered.notified() => {}
+        }
+    }
+    assert!(e.blob_count() > before);
+    e.renderer.resume.notify_one();
+    // Its slot is free once it has cleared up.
+    drop(signxline_api::download::review_slot(e.a.id).await.unwrap());
+    assert_eq!(e.blob_count(), before);
 }

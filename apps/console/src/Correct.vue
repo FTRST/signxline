@@ -4,7 +4,7 @@ import type { Correction, Problem, Proposal, Snapshot } from "./api";
 import { differences } from "./actions";
 import type { Work } from "./queue";
 import Review from "./Review.vue";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 import { en } from "./strings";
 
 const props = defineProps<{ mode: "correct" | "resend" | "void"; work: Work }>();
@@ -50,15 +50,15 @@ function review(resend: boolean) {
 }
 async function show(problem: Problem) {
   await back();
-  document.getElementById("correction-" + problem.path)?.focus();
+  reveal(document.getElementById("correction-" + problem.path));
 }
 async function back() {
   if (props.mode === "resend") return emit("cancel");
   proposal.value = undefined;
   await nextTick();
-  heading.value?.focus();
+  reveal(heading.value);
 }
-onMounted(() => { if (!proposal.value) heading.value?.focus(); });
+onMounted(() => { if (!proposal.value) reveal(heading.value); });
 </script>
 
 <template>

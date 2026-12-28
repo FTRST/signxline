@@ -11,7 +11,7 @@ import Properties from "./Properties.vue";
 import { beside, groupOf, overlaps } from "./properties";
 import { enqueue, fields as edited, flush, placeable, type as keep, type Work } from "./queue";
 import { kinds, place as where } from "./strings";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 
 const props = defineProps<{ snapshot: Snapshot; work?: Work }>();
 const emit = defineEmits<{ unavailable: []; lost: []; stale: [] }>();
@@ -121,7 +121,7 @@ async function select(id: string) {
 /** Goes to a field in any of the files. */
 async function show(id: string) {
   const target = (props.work ? edited(props.work) : props.snapshot.fields).find(f => f.id === id);
-  heading.value?.focus();
+  reveal(heading.value);
   if (!target) return;
   if (file.value?.id !== target.documentId) open(target.documentId);
   await nextTick();
@@ -201,7 +201,7 @@ function remove() {
   save({ op: "delete", id });
   marked.value = undefined;
   said.value = words.deleted;
-  heading.value?.focus();
+  reveal(heading.value);
 }
 function add(at: Point) {
   const size = shape(type.value);

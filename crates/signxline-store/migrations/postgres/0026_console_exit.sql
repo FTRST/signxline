@@ -1,4 +1,4 @@
--- oldest-server: 0024
+-- oldest-server: 0025
 CREATE TABLE console_exit (
     visit_id TEXT PRIMARY KEY NOT NULL,
     secret_hash BYTEA NOT NULL,

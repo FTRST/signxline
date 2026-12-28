@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { audit, banner, button, expect, framed, test } from "./fixture";
+import { audit, banner, button, embedded, expect, test } from "./fixture";
 
 for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as const) {
   test(`accessibility: reflow and focus on a ${name}`, async ({ page, server }) => {
@@ -54,13 +54,13 @@ for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as c
 
 test("accessibility: narrow embedded review", async ({ page, server }) => {
   await page.setViewportSize({ width: 320, height: 640 });
-  const app = await framed(page, server.parent, await server.visit("sender", await server.draft()));
+  const { app, at } = await embedded(page, server.parent, await server.visit("sender", await server.draft()));
   await button(app, "Continue").click();
   await button(app, "Review before sending").click();
   await expect(button(app, "Send now")).toBeVisible();
   await button(app, "Send now").scrollIntoViewIfNeeded();
   await expect(banner(app).first()).toBeInViewport();
-  const frame = page.frames().find(f => f.parentFrame())!;
+  const frame = at();
   await audit(frame);
   await frame.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
   await expect(banner(app).first()).toBeInViewport();

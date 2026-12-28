@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { endVisit, banner, button, expect, framed, test } from "./fixture";
+import { endVisit, banner, button, embedded, expect, test } from "./fixture";
 
 for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
   test(`returns: embedded visit ends on ${outcome}`, async ({ page, server }) => {
     const id = await server.draft();
-    const app = await framed(page, server.parent, await server.visit("sender", id));
+    const { app, at, alone } = await embedded(page, server.parent, await server.visit("sender", id));
     await expect(button(app, "Add a person")).toBeVisible();
     if (outcome === "error") {
       // The resource is denied while the visit itself still works.
@@ -19,9 +19,9 @@ for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
       await expect(banner(app)).toHaveCount(0);
     } else {
       await expect(app.locator("body")).toHaveText("Returned");
-      expect(new URL(page.frames().find(f => f.parentFrame())!.url()).searchParams.get("event")).toBe(outcome);
+      expect(new URL(at().url()).searchParams.get("event")).toBe(outcome);
     }
-    expect(page.url()).toBe(server.parent);
+    if (!alone) expect(page.url()).toBe(server.parent);
   });
 }
 
@@ -37,7 +37,7 @@ test("returns: review keeps identity and gives focus back without a callback", a
 });
 
 test("returns: a duplicate finish cannot replace the first exit", async ({ page, server }) => {
-  const app = await framed(page, server.parent, await server.visit("sender", await server.draft()));
+  const { app, at } = await embedded(page, server.parent, await server.visit("sender", await server.draft()));
   const finished = page.waitForResponse("**/api/finish");
   await page.route("**/api/finish", async route => {
     const first = await route.fetch();
@@ -49,7 +49,7 @@ test("returns: a duplicate finish cannot replace the first exit", async ({ page,
   await button(app, "Cancel").click();
   expect((await finished).ok()).toBe(true);
   await expect(app.locator("body")).toHaveText("Returned");
-  expect(page.frames().find(f => f.parentFrame())!.url()).toContain("event=cancel");
+  expect(at().url()).toContain("event=cancel");
 });
 
 test("returns: whoever comes back later is led on, but not forever", async ({ page, server }) => {

@@ -10,6 +10,7 @@ import People from "./People.vue";
 import Review from "./Review.vue";
 import { discard, enqueue, flush, local, valid, type as forget, type Work } from "./queue";
 import { labels } from "./strings";
+import { reveal, visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ unavailable: []; lost: []; discarded: []; resolved: []; stale: []; sent: [snapshot: Snapshot] }>();
@@ -31,11 +32,11 @@ const pages = ref<InstanceType<typeof Pages>>();
 async function close() {
   reviewing.value = false;
   await nextTick();
-  opener.value?.focus();
+  reveal(opener.value);
 }
 async function show({ target, path }: Problem) {
   await close();
-  if (target === "file" || target === "person" || target === "text") document.getElementById(`${target}-${path}`)?.focus();
+  if (target === "file" || target === "person" || target === "text") reveal(document.getElementById(`${target}-${path}`));
   else await pages.value?.show(path);
 }
 watch(() => props.work.halted, (now, before) => { if (before && !now) emit("resolved"); });
@@ -61,7 +62,7 @@ function store() {
   <People v-if="work.base && allowed(work.base.rights, 'people')" :work="work" @lost="emit('lost')" />
   <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
   <p v-for="edit in removed" :key="edit.id" role="alert">
-    The field “<bdi>{{ edit.label }}</bdi>” is gone. Its settings can't be applied.
+    The field “<bdi>{{ visible(edit.label) }}</bdi>” is gone. Its settings can't be applied.
     <button type="button" @click="forget(work, edit.id)">Discard these settings</button>
   </p>
   <Notices v-if="work.base && allowed(work.base.rights, 'notices')" :work="work" @store="store" />

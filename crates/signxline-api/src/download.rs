@@ -29,19 +29,23 @@ use signxline_store::{
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-static DOWNLOADS: Downloads = Downloads::new();
+static DOWNLOADS: Downloads = Downloads::new(8, 3);
+static REVIEWS: Downloads = Downloads::new(8, 1);
 // Eight jobs bound scratch memory (whole files, ZIP and base64 copies).
 // Finished bodies count against the server's open connections and file size
 // limits, not this budget. Slow readers never retain a preparation slot.
 struct Downloads {
     process: Semaphore,
+    /// How many of them one account can have.
+    share: usize,
     accounts: std::sync::Mutex<std::collections::BTreeMap<AccountId, std::sync::Weak<Semaphore>>>,
 }
 type Permit<'a> = (SemaphorePermit<'a>, tokio::sync::OwnedSemaphorePermit);
 impl Downloads {
-    const fn new() -> Self {
+    const fn new(process: usize, share: usize) -> Self {
         Self {
-            process: Semaphore::const_new(8),
+            process: Semaphore::const_new(process),
+            share,
             accounts: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
@@ -51,7 +55,7 @@ impl Downloads {
             accounts.retain(|_, s| s.strong_count() > 0);
             let entry = accounts.entry(account).or_default();
             entry.upgrade().unwrap_or_else(|| {
-                let slots = Arc::new(Semaphore::new(3));
+                let slots = Arc::new(Semaphore::new(self.share));
                 *entry = Arc::downgrade(&slots);
                 slots
             })
@@ -516,6 +520,11 @@ pub async fn slot(account: AccountId) -> Result<Permit<'static>, ApiError> {
     DOWNLOADS.acquire(account).await
 }
 
+#[doc(hidden)]
+pub async fn review_slot(account: AccountId) -> Result<Permit<'static>, ApiError> {
+    REVIEWS.acquire(account).await
+}
+
 // Intake validates the PDF header only for this extension. A doc or xls can contain HTML.
 pub(crate) fn needs_pdf(d: &signxline_store::DocumentRow) -> bool {
     d.file_extension != intake::PDF
@@ -749,7 +758,7 @@ mod tests {
     use super::*;
     #[tokio::test(start_paused = true)]
     async fn download_limits() {
-        let pool = Downloads::new();
+        let pool = Downloads::new(8, 3);
         let a = AccountId::new();
         let mut held = vec![];
         for i in 0..8 {
@@ -778,7 +787,7 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn download_unread_bodies() {
-        static POOL: Downloads = Downloads::new();
+        static POOL: Downloads = Downloads::new(8, 3);
         let mut bodies = vec![];
         for _ in 0..9 {
             let permit = tokio::time::timeout(

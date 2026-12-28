@@ -1,4 +1,4 @@
--- oldest-server: 0018
+-- oldest-server: 0019
 CREATE TABLE console_pending (
     id_hash BYTEA PRIMARY KEY NOT NULL,
     session_hash BYTEA NOT NULL,

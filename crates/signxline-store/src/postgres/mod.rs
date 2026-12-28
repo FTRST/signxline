@@ -2099,6 +2099,17 @@ impl Tx for PgTx {
             expires: r.try_get(4)?,
         }))
     }
+    async fn staged_uploads(&mut self, key: &crate::ReceiptKey) -> Result<(u64, u64), StoreError> {
+        let (files, bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*),COALESCE(SUM(byte_count),0)::BIGINT FROM console_upload WHERE account_id=$1 AND actor_id=$2 AND scope=$3",
+        )
+        .bind(key.account.to_string())
+        .bind(key.actor.to_string())
+        .bind(&key.scope)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok((files as u64, bytes as u64))
+    }
     async fn expire_upload(
         &mut self,
         account: AccountId,

@@ -409,6 +409,8 @@ pub trait Tx:
         now: OffsetDateTime,
         consume: bool,
     ) -> Result<Option<crate::ConsoleUpload>, StoreError>;
+    /// How many files the scope of `key` has staged, and their bytes.
+    async fn staged_uploads(&mut self, key: &crate::ReceiptKey) -> Result<(u64, u64), StoreError>;
     async fn expire_upload(
         &mut self,
         account: AccountId,

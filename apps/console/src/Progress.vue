@@ -9,7 +9,7 @@ import Draft from "./Draft.vue";
 import Pages from "./Pages.vue";
 import { abandon, gone, changed, flush, stageAction, track, work } from "./queue";
 import { en } from "./strings";
-import { mayLeave, visible } from "./switch";
+import { reveal, mayLeave, visible } from "./switch";
 import Workflow from "./Workflow.vue";
 
 const props = defineProps<{ id: string }>();
@@ -81,7 +81,7 @@ async function cancel() {
   if (detail.value) track(detail.value);
   mode.value = undefined;
   await nextTick();
-  heading.value?.focus();
+  reveal(heading.value);
 }
 watch(() => draft.value?.halted, reason => { if (reason === "gone") clearEnvelope(); }, { flush: "sync", immediate: true });
 // What a save or a conflict brought is newer than what was loaded.
@@ -105,7 +105,7 @@ async function sent(now: Snapshot) {
   detail.value = now;
   stale = true;
   await nextTick();
-  heading.value?.focus();
+  reveal(heading.value);
   await load(true);
 }
 
@@ -181,6 +181,8 @@ function look() {
 let active = true;
 watch([preparing, retry], look);
 async function save(file: FileInfo) {
+  // The button stays enabled, or a browser may take the focus from it.
+  if (busy.value) return;
   retry.value = undefined;
   busy.value = true;
   try {
@@ -198,7 +200,7 @@ async function save(file: FileInfo) {
   }
 }
 onMounted(() => {
-  heading.value?.focus();
+  reveal(heading.value);
   void load();
 });
 onUnmounted(() => { active = false; clearTimeout(timer); });
@@ -208,10 +210,10 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
   <button v-if="sessionAllows('list')" @click="leave">{{ words.back }}</button>
   <button :disabled="!detail || busy" @click="refresh">{{ en.refresh }}</button>
   <p v-if="unavailable" role="alert">{{ words.gone }}</p>
-  <p v-if="retry" role="alert">{{ words.failure }} <button @click="retry()">{{ words.retry }}</button></p>
+  <p v-if="retry" role="alert">{{ words.failure }} <button @click="reveal(heading); retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
-  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="heading?.focus()" @sent="sent">
+  <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="reveal(heading)" @sent="sent">
     <button v-if="detail && (allowed(detail.rights, 'move') || allowed(detail.rights, 'discard'))" :disabled="changed(draft)" @click="start('move')">{{ en.move }}</button>
   </Draft>
   <template v-if="detail">
@@ -249,7 +251,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
     <h3>{{ words.files }}</h3>
     <ul>
       <li v-for="file in detail.files" :key="file.id">
-        <button :disabled="busy" @click="save(file)">
+        <button :aria-disabled="busy" @click="save(file)">
           <bdi>{{ visible(file.name) }}</bdi> · {{ file.signed ? words.signed : words.working }}
         </button>
       </li>

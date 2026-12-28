@@ -2,7 +2,7 @@
 import { onMounted, ref } from "vue";
 import { LostSession, Refused } from "./api";
 import { choose, create, creation, CreationExpired } from "./queue";
-import { mayLeave, visible } from "./switch";
+import { reveal, mayLeave, visible } from "./switch";
 
 const emit = defineEmits<{ back: []; open: [id: string]; lost: [] }>();
 const words = {
@@ -41,7 +41,7 @@ async function start() {
     else error.value = failure instanceof Refused && failure.final ? words.failed : words.uncertain;
   } finally { busy.value = false; }
 }
-onMounted(() => heading.value?.focus());
+onMounted(() => reveal(heading.value));
 </script>
 
 <template>

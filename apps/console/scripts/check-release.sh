@@ -7,6 +7,7 @@ app=$fixture/apps/console
 crate=$fixture/crates/api
 mkdir -p "$app" "$crate/src"
 cp -r apps/console/{src,index.html,package*.json,tsconfig.json,vite.config.ts,dist} "$app/"
+cp -r apps/page-layout "$fixture/apps/"
 cp crates/signxline-api/build.rs "$crate/"
 cp Cargo.lock "$crate/"
 touch "$crate/src/lib.rs"

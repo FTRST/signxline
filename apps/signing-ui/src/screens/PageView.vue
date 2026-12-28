@@ -196,11 +196,20 @@ function onFocus(event: FocusEvent, field: Field) {
       target.addEventListener("focusout", () => target.classList.remove("up"), { once: true });
     }
   });
-  // Moving a button between pointer down and up can cancel its click.
-  const center = () => target.scrollIntoView({ block: "center" });
-  if (target.matches(":active")) target.addEventListener("pointerup", center, { once: true });
+  // Moving a button before its click can cancel that. A finger brings the focus
+  // after `pointerup` and still before the click, so wait for the whole gesture.
+  const center = () => setTimeout(() => {
+    if (target.contains(document.activeElement)) target.scrollIntoView({ block: "center" });
+  });
+  if (pressed) window.addEventListener("pointerup", center, { once: true });
   else center();
 }
+
+let pressed = false;
+const press = (event: Event) => { pressed = event.type === "pointerdown"; };
+const presses = ["pointerdown", "pointerup", "pointercancel"];
+onMounted(() => presses.forEach(type => window.addEventListener(type, press, true)));
+onBeforeUnmount(() => presses.forEach(type => window.removeEventListener(type, press, true)));
 
 const Adopt = shallowRef<typeof import("../adopt/Adopt.vue").default>();
 const adopting = ref<Field>();

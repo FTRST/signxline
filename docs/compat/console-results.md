@@ -13,7 +13,7 @@ Actions, with the full suites.
 | Page, unit tests | 177 passed, 0 failed, 0 skipped |
 | Chromium and Firefox: accessibility, frames and returns | 54 passed, 0 failed |
 | Chromium and Firefox: send, sign and collect, by mouse, touch and keyboard | 9 passed (on `35a6ee6`; the one by keyboard in Firefox after a repair of the test) |
-| WebKit | not run yet |
+| WebKit (Playwright's build for Linux) | runs on GitHub Actions. It keeps no cookie for a site in a frame of another, so the frame tests check the page that explains this, and the other tests open the view by itself. |
 | Browser performance budget | passed |
 
 | Unchanged example | Node | Python | Java | C# |

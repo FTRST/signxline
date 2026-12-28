@@ -2912,9 +2912,22 @@ struct ById<'a> {
 
 impl<'a> ById<'a> {
     fn of(held: &'a Held) -> ById<'a> {
-        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
+        ById::only(held, |_| true)
+    }
+
+    /// Those that `item` names, for one item among many held.
+    fn named(held: &'a Held, item: &TabItem) -> ById<'a> {
+        let radios = item.input.radios.iter().map(|r| r.tab_id.as_deref());
+        let ids = radios.chain([item.input.tab_id.as_deref()]);
+        let ids: BTreeSet<TabId> = ids.flatten().filter_map(parse_id).collect();
+        ById::only(held, |id| ids.contains(&id))
+    }
+
+    fn only(held: &'a Held, wanted: impl Fn(TabId) -> bool) -> ById<'a> {
+        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending && wanted(s.source_id);
+        let tabs = held.tabs.iter().filter(|t| wanted(t.tab_id));
         ById {
-            tabs: held.tabs.iter().map(|t| (t.tab_id, t)).collect(),
+            tabs: tabs.map(|t| (t.tab_id, t)).collect(),
             sources: held
                 .sources
                 .iter()
@@ -4086,7 +4099,7 @@ pub(crate) fn edit_one(
         open_errors: None,
         draft: true,
         held,
-        by_id: ById::of(held),
+        by_id: ById::named(held, item),
         seen: BTreeSet::new(),
         edits: TabEdits::default(),
         written: Vec::new(),

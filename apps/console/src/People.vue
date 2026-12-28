@@ -4,7 +4,7 @@ import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, turns, type Edit, type Person, type PersonEdit } from "./api";
 import { enqueue, flush, ready, type Work } from "./queue";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ lost: [] }>();
@@ -52,7 +52,7 @@ async function save(edit: Edit) {
 }
 async function show() {
   await nextTick();
-  (panel.value ?? heading.value)?.focus();
+  reveal(panel.value ?? heading.value);
 }
 function open(person?: Person) {
   const work = props.work;

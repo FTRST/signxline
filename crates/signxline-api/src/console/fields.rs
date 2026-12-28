@@ -511,6 +511,13 @@ struct Fields<'a> {
     clears: bool,
 }
 
+/// The most options that the lists of an envelope get here, all together.
+pub(super) const MAX_OPTIONS: usize = 10_000;
+
+pub(super) fn options(tabs: &[TabRow]) -> usize {
+    tabs.iter().map(|t| t.props.list_items.len()).sum()
+}
+
 /// Makes the edits of fields one after the other, or refuses them all. Only
 /// ordinary fields change, and only onto pages that are known.
 pub(super) fn edit(
@@ -541,6 +548,7 @@ pub(super) fn edit(
         clears: false,
     };
     let mut defaults = Vec::new();
+    let before = options(&gathered.tabs);
     for edit in edits {
         match edit {
             FieldEdit::Place(edit) => {
@@ -554,6 +562,11 @@ pub(super) fn edit(
             FieldEdit::Properties(edit) => all.properties(edit)?,
             FieldEdit::Copy(edit) => all.copy(edit)?,
             FieldEdit::Delete(id) => all.delete(&id)?,
+        }
+        // Copies of a long list are small to ask for and large to keep.
+        let options = options(&all.held.tabs);
+        if options > MAX_OPTIONS && options > before {
+            return Err(invalid());
         }
     }
     all.write(change);
@@ -598,16 +611,12 @@ impl Fields<'_> {
     /// Checks a new field as `POST …/tabs` does. `without` is a group whose
     /// name it may take.
     fn check(
-        &self,
+        &mut self,
         owner: u32,
         t: TabType,
         input: TabInput,
         without: Option<TabId>,
     ) -> Result<TabWrites, ApiError> {
-        let mut tabs = self.held.tabs.clone();
-        tabs.retain(|t| {
-            without.is_none() || (Some(t.tab_id) != without && t.parent_tab_id != without)
-        });
         // Rebuilding a group checks its existing options too. Only new options
         // need permission, checked when their positions are supplied.
         let switches = if without.is_some() {
@@ -615,20 +624,37 @@ impl Fields<'_> {
         } else {
             self.gathered.fresh.rules()?.tabs
         };
+        // Set aside, not left out of a copy: there can be thousands, and a
+        // request can bring as many edits.
+        let mut aside = Vec::new();
+        if let Some(group) = without {
+            let all = std::mem::take(&mut self.held.tabs);
+            for (i, tab) in all.into_iter().enumerate() {
+                if tab.tab_id == group || tab.parent_tab_id == Some(group) {
+                    aside.push((i, tab));
+                } else {
+                    self.held.tabs.push(tab);
+                }
+            }
+        }
         let env = EnvelopeTabs {
             switches,
             envelope_id: self.gathered.fresh.envelope.id,
             draft: true,
             documents: self.documents.clone(),
             pages: &self.held.pages,
-            tabs: &tabs,
+            tabs: &self.held.tabs,
             sources: &self.held.sources,
         };
         let parsed = ParsedTabs {
             items: vec![TabItem::one(t, input)],
             tooltip: false,
         };
-        plan(&env, &TabWrites::default(), owner, &parsed, false)
+        let planned = plan(&env, &TabWrites::default(), owner, &parsed, false);
+        for (i, tab) in aside {
+            self.held.tabs.insert(i, tab);
+        }
+        planned
     }
 
     /// Whether the row lies wholly on its page.

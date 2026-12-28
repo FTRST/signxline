@@ -4,7 +4,7 @@ import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, prepare, type DocumentInfo, type Edit } from "./api";
 import { attach, detach, enqueue, flush, ready, send, track, type Work } from "./queue";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ lost: [] }>();
@@ -54,12 +54,12 @@ async function ask(file: DocumentInfo, action: "remove" | "replace") {
   review.value = { file, action, ids: affected(file.id, rows),
     kept: rows.some(row => row.parent === file.id && row.protected) };
   await nextTick();
-  panel.value?.focus();
+  reveal(panel.value);
 }
 async function close() {
   review.value = undefined;
   await nextTick();
-  list.value?.focus();
+  reveal(list.value);
 }
 async function remove() {
   const { file, ids } = review.value!;

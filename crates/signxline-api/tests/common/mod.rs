@@ -1854,6 +1854,7 @@ fault_tx! {
     console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
     insert_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],file:&signxline_store::ConsoleUpload)->Result<(),StoreError>;
     console_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],now:OffsetDateTime,consume:bool)->Result<Option<signxline_store::ConsoleUpload>,StoreError>;
+    staged_uploads(key:&signxline_store::ReceiptKey)->Result<(u64,u64),StoreError>;
     expire_upload(account:AccountId,blob:BlobId,now:OffsetDateTime)->Result<Option<BlobMeta>,StoreError>;
     console_receipt(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<Option<signxline_store::ConsoleReceipt>,StoreError>;
     save_receipt(key:&signxline_store::ReceiptKey,row:&signxline_store::ConsoleReceipt,expires:OffsetDateTime)->Result<(),StoreError>;

@@ -163,6 +163,15 @@ pub(super) async fn stage(
         }
         return Ok(Upload::Answer(result, true));
     }
+    // Room for a few envelopes that were begun and left. What becomes part of an
+    // envelope or expires doesn't count.
+    let (files, bytes) = ctx.tx.staged_uploads(&key).await.map_err(store_error)?;
+    let most = ctx.state.config.envelope_max_bytes.saturating_mul(4);
+    if files >= crate::model::MAX_ITEMS as u64
+        || bytes.saturating_add(doc.bytes.len() as u64) > most
+    {
+        return Err(ApiError::RequestTooLarge);
+    }
     if let Some(id) = id {
         let snap = read::snapshot(ctx, read::Id { id }).await?;
         revision::compare(expected, &snap.revision)?;

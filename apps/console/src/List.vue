@@ -6,7 +6,7 @@ import { nextTick, onMounted, ref } from "vue";
 import { browse, folders, LostSession, type Listing, type ListQuery } from "./api";
 import { en } from "./strings";
 import { creation, opened } from "./queue";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 
 const props = defineProps<{ canCreate?: boolean; start?: string; returns?: boolean }>();
 const creating = ref(!!creation.value);
@@ -25,7 +25,7 @@ async function back(saved: boolean) {
   if (saved || !listing.value) await load(query.value.offset);
   await nextTick();
   const index = listing.value?.rows.findIndex(row => row.id === id) ?? -1;
-  (rows.value?.querySelectorAll<HTMLElement>("h2 button")[index] ?? document.getElementById("main"))?.focus();
+  reveal(rows.value?.querySelectorAll<HTMLElement>("h2 button")[index] ?? document.getElementById("main"));
 }
 const size = 50;
 const listing = ref<Listing>();
@@ -68,6 +68,12 @@ async function load(offset: number, selection = query.value) {
   }
 }
 
+// The button goes away, and the focus would go with it.
+function again() {
+  reveal(document.getElementById("main"));
+  void load(query.value.offset);
+}
+
 function apply(clear = false) {
   if (clear) filters.value = {};
   void load(0, { ...filters.value, offset: 0 });
@@ -86,7 +92,7 @@ onMounted(() => load(0));
       <button :disabled="!listing && !failed" @click="load(query.offset)">{{ en.refresh }}</button>
     </div>
     <div v-if="folderFailed" role="alert">{{ en.folderError }} <button @click="toggle">{{ en.retryLoad }}</button></div>
-    <div v-if="failed" role="alert">{{ en.listError }} <button @click="load(query.offset)">{{ en.retryLoad }}</button></div>
+    <div v-if="failed" role="alert">{{ en.listError }} <button @click="again">{{ en.retryLoad }}</button></div>
     <form v-if="expanded && names" class="controls" @submit.prevent="apply()">
       <label>{{ en.folder }}
         <select v-model="filters.folder" name="folder">

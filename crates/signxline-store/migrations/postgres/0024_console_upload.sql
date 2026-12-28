@@ -1,4 +1,4 @@
--- oldest-server: 0022
+-- oldest-server: 0023
 CREATE TABLE console_upload (
     handle_hash BYTEA PRIMARY KEY,
     actor_id TEXT NOT NULL,

@@ -4,7 +4,7 @@ import { LostSession, type Edit } from "./api";
 import { discard, isText, key, valid, reapply, stored, type Work } from "./queue";
 import { label } from "./display";
 import { effect, kinds, labels, place } from "./strings";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ lost: []; discarded: []; retry: [] }>();
@@ -52,7 +52,7 @@ function drop() {
   discard(props.work.id);
   emit("discarded");
 }
-onMounted(() => heading.value?.focus());
+onMounted(() => reveal(heading.value));
 </script>
 
 <template>

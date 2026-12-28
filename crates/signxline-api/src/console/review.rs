@@ -367,6 +367,11 @@ fn problems(
             add("person", r.recipient_id.to_string(), "role");
         }
     }
+    // This holds the envelope, so what takes long is left to the trial, which
+    // names one of them only.
+    if fields::options(&gathered.tabs) > fields::MAX_OPTIONS {
+        return Ok(all);
+    }
     let unfit = crate::complete::unfit(
         &state.fonts,
         &gathered.tabs,
@@ -440,7 +445,25 @@ impl Trial {
         }
     }
 
-    pub async fn run(self, state: &ApiState) -> Result<Option<Review>, ApiError> {
+    /// A review changes nothing and so can be asked for again and again. One
+    /// runs at a time for an account, ahead of the memory that all share. Its
+    /// files are cleared away even when nobody waits for the answer any more.
+    pub async fn run(self, state: &Arc<ApiState>) -> Result<Option<Review>, ApiError> {
+        if self.proposal.action != Action::Send {
+            return self.rehearse(state).await;
+        }
+        let slot = crate::download::review_slot(self.writer.account.id).await?;
+        let state = state.clone();
+        tokio::spawn(async move {
+            let review = self.rehearse(&state).await;
+            drop(slot);
+            review
+        })
+        .await
+        .map_err(|e| ApiError::internal("review", &e))?
+    }
+
+    async fn rehearse(self, state: &ApiState) -> Result<Option<Review>, ApiError> {
         let rehearsal = Arc::new(Rehearsal {
             seal: self.seal,
             seen: OnceLock::new(),

@@ -7,10 +7,15 @@ const shows = async (app: App, scope: string) => {
 };
 
 for (const frame of [false, true]) {
-  test(`frames: a sender's visit goes its way ${frame ? "in a frame" : "at the top"}`, async ({ page, server }) => {
+  test(`frames: a sender's visit goes its way ${frame ? "in a frame" : "at the top"}`, async ({ page, server, browserName }) => {
     const url = await server.visit("sender", await server.draft());
     if (!frame) await page.goto(url);
     const app = frame ? await framed(page, server.parent, url) : page;
+    if (frame && browserName === "webkit") {
+      // It keeps no cookie for a site in a frame of another, so the page says what helps.
+      await expect(app.getByText("ask for a fresh link")).toContainText("in a tab of its own");
+      return;
+    }
     await shows(app, "Preparing and sending one envelope");
     await expect(app.getByRole("heading", { name: "People", exact: true })).toBeVisible();
     await button(app, "Continue").click();

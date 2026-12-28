@@ -1,4 +1,4 @@
--- oldest-server: 0019
+-- oldest-server: 0020
 CREATE TABLE console_access (
     event_id TEXT PRIMARY KEY NOT NULL,
     at INTEGER NOT NULL,

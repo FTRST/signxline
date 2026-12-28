@@ -1,4 +1,4 @@
--- oldest-server: 0023
+-- oldest-server: 0024
 ALTER TABLE integration_key ADD COLUMN disabled BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE TABLE console_ticket (

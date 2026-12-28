@@ -16,6 +16,8 @@ export const TRACKS = {
   "server-render": { crate: "signxline", files: ["render_worker", "render_pool", "render_parity"] },
   server: { crates: ["signxline"] },
   "api-complete": { crate: "signxline-api", files: ["complete", "pages", "prepare", "prepare_completion"] },
+  // Needs the page, which CI builds for this one alone.
+  console: { crate: "signxline-api", files: ["console"] },
   api: { crates: ["signxline-api"] },
   signing: { crates: ["signxline-signing"] },
   store: { crates: ["signxline-store", "signxline-oauth"] },

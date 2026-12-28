@@ -6,7 +6,7 @@ import { LostSession, Refused, review, type Proposal, type Delivery, type MailIn
 import { label, localInstant, zone } from "./display";
 import { changed, flush, work as current, type Work } from "./queue";
 import { en, effect, kinds, labels, place } from "./strings";
-import { visible } from "./switch";
+import { reveal, visible } from "./switch";
 import Banner from "./Banner.vue";
 import { shown } from "./visit";
 
@@ -121,7 +121,7 @@ async function run() {
       await nextTick();
       // Whoever went on elsewhere hears of it, but keeps typing there.
       const now = document.activeElement;
-      if (!now || now === document.body || root.value?.contains(now)) errors.value?.focus();
+      if (!now || now === document.body || root.value?.contains(now)) reveal(errors.value);
     }
   } catch (error) {
     if (stopped()) return;
@@ -164,7 +164,7 @@ async function confirm(again = false) {
     if (!props.proposal || phase.value !== "changed") await run();
   }
   await nextTick();
-  heading.value?.focus();
+  reveal(heading.value);
 }
 watch(preparing, now => { if (!now && phase.value === "preparing") void run(); });
 // What somebody else saved isn't what was reviewed.
@@ -173,7 +173,7 @@ watch(() => props.work.revision, () => {
   made.value = undefined;
   phase.value = "changed";
 });
-onMounted(() => { heading.value?.focus(); void run(); });
+onMounted(() => { reveal(heading.value); void run(); });
 onUnmounted(() => { active = false; });
 
 const person = (id: string) => base.value?.people.find(p => p.id === id);

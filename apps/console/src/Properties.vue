@@ -144,7 +144,7 @@ function apply() {
       </fieldset>
       <p v-if="wrong" role="alert">{{ words.problems[wrong] }}</p>
       <div class="wide">
-        <p v-if="warning" role="alert">The settings for “{{ stored.label }}” changed. Apply again to replace them.</p>
+        <p v-if="warning" role="alert">The settings for “<bdi>{{ visible(stored.label) }}</bdi>” changed. Apply again to replace them.</p>
         <button :disabled="!touched || !!wrong">{{ words.apply }}</button>
         <button type="button" :disabled="!touched" @click="form = copy(stored)">{{ words.reset }}</button>
         <button v-if="offered && allowed(work.base?.rights ?? [], 'duplicate')" type="button" :disabled="locked || !page" @click="emit('duplicate')">{{ words.duplicate }}</button>

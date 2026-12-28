@@ -45,6 +45,16 @@ export async function framed(page: Page, parent: string, url: string) {
   return page.frameLocator("iframe");
 }
 
+/** As `framed`, except in WebKit, which keeps no cookie for a site in a frame of
+ * another: there the visit opens by itself. `at` is where it is. */
+export async function embedded(page: Page, parent: string, url: string) {
+  const alone = page.context().browser()!.browserType().name() === "webkit";
+  if (alone) await page.goto(url);
+  const app: App = alone ? page : await framed(page, parent, url);
+  const at = () => alone ? page.mainFrame() : page.frames().find(f => f.parentFrame())!;
+  return { app, at, alone };
+}
+
 export function endVisit(server: Server, id: string, how: "revoked" | "sessionEnd") {
   // Age this visit past the 30-minute idle limit. Rust checks the exact boundary.
   const db = new DatabaseSync(join(server.cwd, "data/signxline.db"), { timeout: 60_000 });
@@ -183,7 +193,9 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"):
   for (const kind of ["combined", "certificate"]) {
     const download = page.waitForEvent("download");
     await press(kind + ".pdf · Signed");
-    const bytes = readFileSync(await (await download).path());
+    const saved = join(server.cwd, kind + ".pdf");
+    await (await download).saveAs(saved);
+    const bytes = readFileSync(saved);
     expect(bytes.equals(await server.download(id, kind))).toBe(true);
   }
   await press("Back to envelopes");

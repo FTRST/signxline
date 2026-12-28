@@ -1,4 +1,4 @@
--- oldest-server: 0021
+-- oldest-server: 0022
 CREATE TABLE console_receipt (
     actor_id TEXT NOT NULL,
     account_id TEXT NOT NULL,

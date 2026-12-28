@@ -2029,6 +2029,16 @@ impl Gathered {
     pub(crate) fn documents(&self, state: &ApiState) -> Vec<DocumentPlan> {
         let fresh = &self.fresh;
         let mut plans = Vec::with_capacity(fresh.documents.len());
+        // A document that was added later can leave too little room for a stored
+        // conversion. Then it doesn't count, and `convert` refuses its document.
+        let sizes = fresh.documents.iter().map(|doc| {
+            let copy = self.working.get(&doc.document_id).and_then(Option::as_ref);
+            match copy {
+                Some(copy) if doc.file_extension != PDF => copy.size,
+                _ => doc.size,
+            }
+        });
+        let full = sizes.fold(0, u64::saturating_add) > state.config.envelope_max_bytes;
         for (doc, meta) in fresh.documents.iter().zip(&self.metas) {
             // `transformPdfFields` is the document's own (spec §7.1): the
             // create and `PUT …/documents` store it in its preparation
@@ -2047,7 +2057,8 @@ impl Gathered {
                 .get(&doc.document_id)
                 .is_some_and(Option::is_some);
             let draft = fresh.envelope.status == EnvelopeStatus::Created;
-            let prepared = prep.is_some_and(|p| is_prepared(state, draft, doc, p, stored, copy));
+            let prepared = prep.is_some_and(|p| is_prepared(state, draft, doc, p, stored, copy))
+                && !(full && doc.file_extension != PDF);
             let source = match self.working.get(&doc.document_id) {
                 None => meta.clone(),
                 Some(_) if !prepared => meta.clone(),
@@ -2313,7 +2324,6 @@ async fn send_once(
     };
     // The version is that of `fresh`, so its documents are the ones converted.
     let written = write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
-        fresh.check_rules(gathered.fresh.rules()?)?;
         fresh.rules()?.require_tabs(preparation.made())?;
         require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
         let mut change = update.change(fresh, write.now)?;
