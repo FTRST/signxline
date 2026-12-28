@@ -210,13 +210,13 @@ pub(crate) async fn resolve_request(
             }
         }
     }
+    // The templates' documents count against the limits before any is read:
+    // a short request can name one large template a thousand times.
+    let metas = template_blobs(state, caller, &resolved.documents, &blobs).await?;
     // The content of the templates' documents, as if it had been sent.
-    for source in &resolved.documents {
-        let (template_id, document_id) = match &source.from {
-            DocumentFrom::Template {
-                template_id,
-                document_id,
-            } => (template_id, document_id),
+    for (source, meta) in resolved.documents.iter().zip(metas) {
+        match &source.from {
+            DocumentFrom::Template { .. } => {}
             DocumentFrom::Request {
                 composite_template_id,
                 document_id: sent,
@@ -235,12 +235,13 @@ pub(crate) async fn resolve_request(
                 }
                 continue;
             }
-        };
-        let blob = blobs
-            .get(&(template_id.clone(), document_id.clone()))
-            .copied()
-            .ok_or_else(|| ApiError::internal("template document", &"no blob"))?;
-        let bytes = read_blob(state, caller, blob).await?;
+        }
+        let meta = meta.ok_or_else(|| ApiError::internal("template document", &"no blob"))?;
+        let bytes = state
+            .blobs
+            .get(&caller.account, &meta)
+            .await
+            .map_err(|e| ApiError::internal("template blob", &e))?;
         let doc = definition["documents"]
             .as_array_mut()
             .and_then(|docs| {
@@ -286,24 +287,47 @@ fn definition_tabs(tabs: &Value) -> Value {
     tabs
 }
 
-/// The bytes of a template's document.
-async fn read_blob(
+/// The stored blob of each template document among `sources`, in their
+/// order (`None` for a document of the request), once their sizes have kept
+/// to `api.document_max_bytes` each and `api.envelope_max_bytes` together:
+/// over either is `413` `REQUEST_TOO_LARGE`, as the intake answers, but
+/// before any is read into memory. The intake counts them again with the
+/// request's own documents.
+async fn template_blobs(
     state: &ApiState,
     caller: &Caller,
-    blob: signxline_core::BlobId,
-) -> Result<Vec<u8>, ApiError> {
+    sources: &[from_template::DocumentSource],
+    blobs: &BTreeMap<(String, String), signxline_core::BlobId>,
+) -> Result<Vec<Option<signxline_store::BlobMeta>>, ApiError> {
+    let mut metas = Vec::with_capacity(sources.len());
+    let mut total: u64 = 0;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let meta = tx
-        .get_blob_meta(caller.account.id, blob)
-        .await
-        .map_err(store_error)?
-        .ok_or(ApiError::TemplateDoesNotExist)?;
+    for source in sources {
+        let DocumentFrom::Template {
+            template_id,
+            document_id,
+        } = &source.from
+        else {
+            metas.push(None);
+            continue;
+        };
+        let blob = blobs
+            .get(&(template_id.clone(), document_id.clone()))
+            .copied()
+            .ok_or_else(|| ApiError::internal("template document", &"no blob"))?;
+        let meta = tx
+            .get_blob_meta(caller.account.id, blob)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::TemplateDoesNotExist)?;
+        total = total.saturating_add(meta.size);
+        if meta.size > state.config.document_max_bytes || total > state.config.envelope_max_bytes {
+            return Err(ApiError::RequestTooLarge);
+        }
+        metas.push(Some(meta));
+    }
     tx.rollback().await.map_err(store_error)?;
-    state
-        .blobs
-        .get(&caller.account, &meta)
-        .await
-        .map_err(|e| ApiError::internal("template blob", &e))
+    Ok(metas)
 }
 
 /// The answer to a request the core refused before it read a template.

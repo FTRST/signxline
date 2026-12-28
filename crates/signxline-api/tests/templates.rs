@@ -47,6 +47,7 @@ on_both_databases! {
     composite_documents_sent_as_parts,
     template_of_another_account_not_used,
     template_envelope_sent_and_signed,
+    template_documents_kept_to_the_limits,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -2067,4 +2068,40 @@ async fn template_envelope_sent_and_signed() {
     }
     // The last signature asks for the completion, as for any envelope.
     assert_eq!(e.faults.enqueued("complete_envelope").len(), 1);
+}
+
+/// The templates' documents count against `api.envelope_max_bytes` before
+/// any is read: one template named three times passes the limit, and the
+/// answer is `413` even though its content can no longer be read (were it
+/// read first, the missing object would be a `500`).
+async fn template_documents_kept_to_the_limits() {
+    let config = signxline_api::ApiConfig {
+        document_max_bytes: 1000,
+        envelope_max_bytes: 250,
+        ..signxline_api::ApiConfig::default()
+    };
+    let e = common::env_with(config).await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let item = |n: u32| {
+        json!({
+            "compositeTemplateId": n.to_string(),
+            "serverTemplates": [{"sequence": "1", "templateId": template.to_string()}],
+            "inlineTemplates": [{"sequence": "2", "recipients": {"signers": [{
+                "recipientId": "1", "roleName": "signer",
+                "name": "Bea", "email": "bea@example.test",
+            }]}}],
+        })
+    };
+    // Twice fits (200 of 250 bytes).
+    let two = json!({"status": "created", "compositeTemplates": [item(1), item(2)]});
+    let (status, answer) = post_envelope(&e, &token, &two).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    // Three times doesn't, and nothing is read to find that out.
+    std::fs::remove_dir_all(&e.blob_dir).unwrap();
+    std::fs::create_dir_all(&e.blob_dir).unwrap();
+    let three = json!({"status": "created", "compositeTemplates": [item(1), item(2), item(3)]});
+    let (status, answer) = post_envelope(&e, &token, &three).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+    assert_eq!(answer["errorCode"], "REQUEST_TOO_LARGE");
 }

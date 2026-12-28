@@ -517,7 +517,11 @@ to `from_templates::resolve_request` before its first check. Each stored
 template is read, in one transaction, as the caller sees it (owner and admins,
 spec §4) and turned into an `envelopeDefinition`: its subject and blurb, its
 documents (`documentId`, `name`, `fileExtension`, `order`), its recipients
-with their tabs and its custom fields. After `resolve`, the content of each
+with their tabs and its custom fields. After `resolve`, the stored sizes of
+the template documents are counted against `api.document_max_bytes` each and
+`api.envelope_max_bytes` together, before any is read (over either is `413`
+`REQUEST_TOO_LARGE`, as the intake answers): a short request can name one
+large template in a thousand composite items. Then the content of each
 template document is read from its blob and put into the definition as
 `documentBase64`, and the ordinary create runs on the result. The create's
 audit event gets `template_ids` (comma-separated) and `roles_left_out` (a JSON
