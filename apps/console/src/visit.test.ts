@@ -319,6 +319,42 @@ it("leaving: a save that hangs doesn't block the page that was opened again", as
   close();
 });
 
+it("leaving: a draft's save that hangs doesn't block it either", async () => {
+  let saves = 0;
+  const hangs = (sent?: RequestInit) => new Promise((_, no) => {
+    saves++;
+    sent!.signal!.addEventListener("abort", () => no(new Error("aborted")));
+  });
+  const missing = { ok: false, status: 404, json: () => ({}) };
+  serve({ ...session, visit: info }, { finish: () => reply({ redirect: back }), receipts: () => missing,
+    "envelopes/a": sent => sent?.method !== "PATCH" ? reply(editable)
+      : saves ? reply({ ref: { revision: "r2" }, snapshot: { ...editable, revision: "r2", subject: "New" } }) : hangs(sent) });
+  const { click, has, close } = open();
+  await has("Lease");
+  await vi.waitFor(() => { enqueue("a", [{ op: "setSubject", value: "New" }]); expect(dirty()).toBe(true); });
+  click("Save and leave");
+  await vi.waitFor(() => expect(saves).toBe(1));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(dirty()).toBe(false));
+  await has("Lease Ltd");
+  click("Save and leave");
+  await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
+  close();
+});
+
+it("two tabs: a step that changed while this one was hidden costs what was typed, and says so", async () => {
+  let now = { ...session, visit: info } as Session;
+  serve(now, { session: () => reply(now), "envelopes/a": () => reply(editable) });
+  const { has, close } = open();
+  await has("Continue");
+  await vi.waitFor(() => { enqueue("a", [{ op: "setSubject", value: "x".repeat(200) }]); expect(dirty()).toBe(true); });
+  now = { ...now, step: "Tagger", visit: { ...info, steps: ["back"] } };
+  document.dispatchEvent(new Event("visibilitychange"));
+  await has("Your last changes couldn't be saved.");
+  expect(dirty()).toBe(false);
+  close();
+});
+
 it("two tabs: what another tab's step costs is said", async () => {
   let now = { ...session, visit: info } as Session;
   const denied = { ok: false, status: 403, json: () => ({ errorCode: "USER_LACKS_PERMISSIONS" }) };

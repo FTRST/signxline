@@ -5,8 +5,6 @@ button, select, input { font: inherit; max-width: 100%; min-height: 44px; box-si
 header, dl { display: grid; gap: .5rem; }
 html:has(header.visit) { scroll-padding-top: calc(25vh + .5rem); }
 header.visit { position: sticky; top: 0; z-index: 3; }
-/* During review only the copy within the review sticks. */
-#app:has(main .identity) header.visit { position: static; }
 .exits { display: flex; flex-wrap: wrap; gap: .75rem; }
 .exits p { flex-basis: 100%; }
 ul { padding: 0; list-style: none; }

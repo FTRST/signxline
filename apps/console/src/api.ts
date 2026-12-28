@@ -58,12 +58,20 @@ export interface Listing {
 let current: Session | undefined;
 let logoutId: string | undefined;
 let requests = new AbortController();
+// Saves go on while the page is hidden.
+let saves = new AbortController();
 const options = { cache: "no-store", mode: "same-origin", redirect: "error" } as const;
 
 export function clearSession() {
   current = undefined;
   logoutId = undefined;
   cancelReads();
+}
+
+/** What becomes of a save without an answer is found out later. */
+export function cancelSaves() {
+  saves.abort();
+  saves = new AbortController();
 }
 
 function cancelReads() {
@@ -316,7 +324,7 @@ export interface SaveRequest extends Id, RequestKey { revision: string; batch: B
 export async function save(input: SaveRequest): Promise<Saved> {
   if (!current?.account) throw new Error("Missing account");
   const response = await fetch(base() + "envelopes" + envelope(input), {
-    ...options, referrerPolicy: "same-origin", method: "PATCH", body: JSON.stringify(input.batch),
+    ...options, referrerPolicy: "same-origin", method: "PATCH", body: JSON.stringify(input.batch), signal: saves.signal,
     headers: { ...binding(current), "Content-Type": "application/json",
       "X-Console-CSRF": current.csrf, "X-Request-ID": input.requestId,
       "If-Match": '"' + input.revision + '"' },

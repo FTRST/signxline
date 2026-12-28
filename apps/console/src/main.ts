@@ -12,7 +12,7 @@ function revealControl() {
   const viewport = window.visualViewport;
   const top = viewport?.offsetTop ?? 0;
   const bottom = top + (viewport?.height ?? innerHeight);
-  const banner = document.querySelector("main .identity") ?? document.querySelector("header.visit");
+  const banner = document.querySelector("header.visit");
   const bar = banner?.getBoundingClientRect();
   const edge = bar && bar.top <= top ? Math.max(top, bar.bottom) : top;
   const box = control.getBoundingClientRect();

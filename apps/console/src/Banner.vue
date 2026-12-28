@@ -27,6 +27,6 @@ const words = {
 .term { font-weight: bold; }
 .term::after { content: ": "; }
 span:not(.term)::after { content: " "; padding-right: .5rem; }
-/* Always in sight. In a low window it scrolls by itself. */
-.identity { position: sticky; top: 0; z-index: 3; max-height: 25vh; overflow: auto; }
+/* The header with it stays in sight. In a low window it scrolls by itself. */
+.identity { max-height: 25vh; overflow: auto; }
 </style>

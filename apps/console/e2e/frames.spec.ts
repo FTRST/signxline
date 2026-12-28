@@ -20,7 +20,7 @@ for (const frame of [false, true]) {
     await expect(send).toBeVisible();
     await expect(banner(app)).toHaveCount(2);
     await send.scrollIntoViewIfNeeded();
-    await expect(banner(app).last()).toBeInViewport();
+    await expect(banner(app).first()).toBeInViewport();
     for (const box of await app.getByLabel("I have checked this").all()) await box.check();
     await send.click();
     await expect(app.locator("body")).toHaveText("Returned");

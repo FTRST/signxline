@@ -85,6 +85,7 @@ const seen = ref<string[]>([]);
 const alarming = computed(() => ["failed", "busy", "unsaved", "changed", "unknown", "expired"].includes(phase.value));
 const heading = ref<HTMLElement>();
 const errors = ref<HTMLElement>();
+const root = ref<HTMLElement>();
 const base = computed(() => props.work.base);
 const permitted = computed(() => {
   const rights = base.value?.rights ?? [];
@@ -117,7 +118,9 @@ async function run() {
     phase.value = "done";
     if (answer.errors.length) {
       await nextTick();
-      errors.value?.focus();
+      // Whoever went on elsewhere hears of it, but keeps typing there.
+      const now = document.activeElement;
+      if (!now || now === document.body || root.value?.contains(now)) errors.value?.focus();
     }
   } catch (error) {
     if (stopped()) return;
@@ -208,7 +211,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
 </script>
 
 <template>
-  <section>
+  <section ref="root">
     <h3 ref="heading" tabindex="-1">{{ proposal ? button : words.title }}</h3>
     <Banner v-if="shown" :visit="shown" />
     <p v-if="!proposal">{{ words.nothing }}</p>

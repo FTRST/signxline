@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { audit, banner, button, expect, framed, test } from "./fixture";
 
 for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as const) {
@@ -11,7 +13,12 @@ for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as c
       document.documentElement.dir = "rtl";
       document.documentElement.lang = "ar";
       document.querySelector("h1")!.textContent = "المغلفات المرسلة ".repeat(20);
+      for (const el of document.querySelectorAll("main button:not(.field), main label > span, main h3, main h4")) {
+        if (!el.children.length) el.textContent += " المغلفات المرسلة".repeat(4);
+      }
     });
+    await audit(page);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     const field = page.locator(".sheet .field").first();
     await field.click();
     const left = page.getByLabel("From the left", { exact: true });
@@ -30,6 +37,18 @@ for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as c
       return box.top >= Math.max(0, document.querySelector("header")!.getBoundingClientRect().bottom)
         && box.bottom <= innerHeight;
     })).toBe(true);
+    // A keyboard on the screen leaves less to see, but the page keeps its size.
+    await page.evaluate(() => {
+      const seen = Math.round(innerHeight * .6);
+      scrollBy(0, document.activeElement!.getBoundingClientRect().bottom - innerHeight + 4);
+      Object.defineProperty(visualViewport!, "height", { configurable: true, value: seen });
+      visualViewport!.dispatchEvent(new Event("resize"));
+    });
+    await expect(page.locator("input[name=y]")).toBeFocused();
+    await expect.poll(() => page.evaluate(() => {
+      const box = document.activeElement!.getBoundingClientRect();
+      return box.bottom <= visualViewport!.height && box.top >= document.querySelector("header")!.getBoundingClientRect().bottom;
+    })).toBe(true);
   });
 }
 
@@ -40,8 +59,28 @@ test("accessibility: narrow embedded review", async ({ page, server }) => {
   await button(app, "Review before sending").click();
   await expect(button(app, "Send now")).toBeVisible();
   await button(app, "Send now").scrollIntoViewIfNeeded();
-  await expect(banner(app).last()).toBeInViewport();
+  await expect(banner(app).first()).toBeInViewport();
   const frame = page.frames().find(f => f.parentFrame())!;
   await audit(frame);
+  await frame.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await expect(banner(app).first()).toBeInViewport();
   expect(await frame.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("accessibility: hostile names are shown as text", async ({ page, server }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const id = await server.draft();
+  // Whatever is in the database, not only what a new draft may have.
+  const db = new DatabaseSync(join(server.cwd, "data/signxline.db"), { timeout: 60_000 });
+  const name = "<img src=x onerror=alert(1)>\u202e\r\n" + "W".repeat(60);
+  db.prepare("UPDATE envelope SET email_subject = ? WHERE id = ?").run(name, id);
+  db.prepare("UPDATE document SET name = ? WHERE envelope_id = ?").run(name, id);
+  db.close();
+  await page.goto(await server.visit("console", id));
+  await expect(button(page, "Add a person")).toBeVisible();
+  await expect(page.getByText("<img src=x onerror=alert(1)>U+202EU+000DU+000A", { exact: false }).first()).toBeVisible();
+  await expect(page.locator("img[src=x]")).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await button(page, "Review before sending").click();
+  await expect(button(page, "Back to editing")).toBeInViewport();
 });

@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { endVisit, banner, button, expect, framed, test } from "./fixture";
 
 for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
@@ -48,4 +50,23 @@ test("returns: a duplicate finish cannot replace the first exit", async ({ page,
   expect((await finished).ok()).toBe(true);
   await expect(app.locator("body")).toHaveText("Returned");
   expect(page.frames().find(f => f.parentFrame())!.url()).toContain("event=cancel");
+});
+
+test("returns: whoever comes back later is led on, but not forever", async ({ page, server }) => {
+  await page.goto(await server.visit("sender", await server.draft()));
+  await expect(button(page, "Cancel")).toBeVisible();
+  const own = page.url();
+  await button(page, "Cancel").click();
+  await expect(page.locator("body")).toHaveText("Returned");
+  await page.goto(own);
+  await expect(page.locator("body")).toHaveText("Returned");
+  expect(new URL(page.url()).searchParams.get("event")).toBe("cancel");
+
+  const db = new DatabaseSync(join(server.cwd, "data/signxline.db"), { timeout: 60_000 });
+  // The five minutes are over. Rust checks the exact boundary.
+  expect(db.prepare("UPDATE console_exit SET deadline = deadline - 300000").run().changes).toBeGreaterThan(0);
+  db.close();
+  await page.goto(own);
+  await expect(page.locator("main [role=status]")).toContainText("can't be opened here");
+  expect(page.url()).toBe(own);
 });

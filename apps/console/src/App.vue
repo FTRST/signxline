@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { allowed } from "./rights";
 import { onMounted, onUnmounted, ref } from "vue";
-import { accept, clearSession, finish, logout, LostSession, probe, session, step, switchAccount, type Session } from "./api";
+import { accept, cancelSaves, clearSession, finish, logout, LostSession, probe, session, step, switchAccount, type Session } from "./api";
 import { dirty, flushAll, keep } from "./queue";
 import { localInstant, zone } from "./display";
 import { leaveGuard, mayLeave, visible } from "./switch";
@@ -32,6 +32,8 @@ let generation = 0;
 let expiry: number | undefined;
 let until: number | undefined;
 let scope: string | undefined;
+let at: Session["step"];
+let since = 0;
 const signedOut = ref(false);
 const signingOut = ref(false);
 const logoutFailed = ref(false);
@@ -80,8 +82,6 @@ async function recover(before: Session["step"]) {
     if (now.step === before) ended(await finish("error"));
     if (request !== generation) return;
     if (done()) return end();
-    unsaved.value = dirty();
-    keep();
     adopt(now);
   } catch (error) {
     if (request !== generation) return;
@@ -100,7 +100,15 @@ const notice = 5 * 60 * 1000;
 function adopt(user: Session) {
   accept(user);
   const remaining = Date.parse(user.expiresAt) - Date.now();
-  keep(user.scope, visit ? longest : remaining);
+  // Another tab took the visit to its other step. What was typed for this one ends here.
+  if (at !== undefined && at !== user.step) {
+    if (dirty()) unsaved.value = true;
+    keep();
+  }
+  at = user.step;
+  if (scope !== user.scope) since = Date.now();
+  // No visit lasts longer, whatever this page is told or not told.
+  keep(user.scope, visit ? since + longest - Date.now() : remaining);
   scope = user.scope;
   if (visit) openVisit(user);
   identity.value = user;
@@ -119,6 +127,7 @@ function adopt(user: Session) {
 function atEnd() {
   clearView();
   clearSession();
+  cancelSaves();
   void look();
 }
 
@@ -189,6 +198,7 @@ async function load(accountId?: string) {
   if (signingOut.value || logoutFailed.value) return;
   if (document.hidden) void flushAll();
   if (document.hidden || signedOut.value || over.value) return clearSession();
+  cancelSaves();
   failed.value = unavailable.value = false;
   const request = generation;
   try {
