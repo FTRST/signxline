@@ -65,6 +65,8 @@ pub const ALL_CODES: &[&str] = &[
     "NOT_IMPLEMENTED_IN_THIS_RELEASE",
     // Plan 2.1 (D-0217): the public pages list no code for a missing template.
     "TEMPLATE_DOES_NOT_EXIST",
+    // Listed on the troubleshooting page (Plan 2.1 spec §5.1).
+    "INVALID_USERNAME_FOR_RECIPIENT",
 ];
 
 /// The code [`ApiError::Internal`] and [`ApiError::Busy`] report through
@@ -112,6 +114,12 @@ pub enum ApiError {
     /// `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`, with the recipient's ID (never
     /// the address).
     InvalidEmailAddressForRecipient {
+        recipient_id: String,
+    },
+    /// `INVALID_USERNAME_FOR_RECIPIENT`, with the template recipient's ID:
+    /// a role with an address and no name, a required role without either,
+    /// or a name that isn't the template's (Plan 2.1 spec §5.1).
+    InvalidUserNameForRecipient {
         recipient_id: String,
     },
     /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
@@ -259,6 +267,7 @@ impl ApiError {
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
             }
+            ApiError::InvalidUserNameForRecipient { .. } => "INVALID_USERNAME_FOR_RECIPIENT",
             ApiError::EnvelopeHasDuplicateRecipients => "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
@@ -338,6 +347,7 @@ impl ApiError {
             | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
+            | ApiError::InvalidUserNameForRecipient { .. }
             | ApiError::EnvelopeHasDuplicateRecipients
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
@@ -427,6 +437,9 @@ impl ApiError {
             }
             ApiError::InvalidEmailAddressForRecipient { recipient_id } => {
                 format!("Recipient {recipient_id} has an email address that is not valid.")
+            }
+            ApiError::InvalidUserNameForRecipient { recipient_id } => {
+                format!("Recipient {recipient_id} has no user name, or not the template's.")
             }
             ApiError::EnvelopeHasDuplicateRecipients => {
                 "The envelope names a recipient ID more than once.".to_owned()

@@ -40,6 +40,11 @@ on_both_databases! {
     pages_need_a_template,
     moved_to_bin_and_back,
     bin_move_needs_a_visible_template,
+    made_from_one_template,
+    made_from_templates_refused,
+    template_access_code_kept,
+    made_from_composite_templates,
+    template_envelope_sent_and_signed,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -1597,4 +1602,325 @@ async fn bin_move_needs_a_visible_template() {
         template_row(&e, template_id).await.folder,
         Folder::RecycleBin
     );
+}
+
+// ------------------------------------------- envelopes made from templates
+
+/// `POST /envelopes` with `body`.
+async fn post_envelope(e: &Env, token: &str, body: &Value) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, "/envelopes");
+    let (status, _, body) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &path,
+            Some(token),
+            Some(body),
+        )
+        .await;
+    (status, body)
+}
+
+/// The envelope's signers as `GET …/recipients?include_tabs=true` answers.
+async fn envelope_signers(e: &Env, token: &str, id: EnvelopeId) -> Vec<Value> {
+    let (status, body) = e
+        .on_envelope(
+            ("Recipients_GetRecipients", Method::GET),
+            id,
+            "/recipients?include_tabs=true",
+            token,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["signers"].as_array().cloned().unwrap_or_default()
+}
+
+async fn made_from_one_template() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+        "status": "created",
+    });
+    let (status, summary) = post_envelope(&e, &token, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+
+    // The template's subject, document, signer with its tab; the cc role,
+    // which had neither a name nor an address, is left out.
+    let row = e.read_envelope(id).await;
+    assert_eq!(row.kind, EnvelopeKind::Envelope);
+    assert_eq!(row.email_subject, "Please sign");
+    let people = e.read_recipients(id).await;
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].role_name.as_deref(), Some("signer"));
+    assert_eq!(people[0].name, "Bea");
+    assert_eq!(people[0].template_required, None);
+    let signers = envelope_signers(&e, &token, id).await;
+    assert_eq!(
+        signers[0]["tabs"]["signHereTabs"].as_array().unwrap().len(),
+        1
+    );
+    let docs = e.read_documents(id).await;
+    assert_eq!(docs.len(), 1);
+    assert_eq!(e.read_content(&docs[0]).await, pdf(100));
+    let fields = e.read_custom_fields(id).await;
+    assert_eq!(fields.len(), 1);
+
+    // The create's audit event names the template and the role left out;
+    // the template records its use and is otherwise unchanged.
+    let create = e
+        .audit_records(id)
+        .await
+        .into_iter()
+        .find(|r| r.action == "create")
+        .unwrap();
+    assert_eq!(
+        create.details.get("template_ids"),
+        Some(&template.to_string())
+    );
+    assert_eq!(
+        create.details.get("roles_left_out").map(String::as_str),
+        Some("[\"cc\"]")
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    let own = tx
+        .template_row(e.a.id, &e.admin_viewer(), template, EnvelopeKind::Template)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(own.last_used_at.is_some());
+    let (_, read) = get(&e, &token, &template.to_string(), "").await;
+    assert_eq!(
+        read["recipients"]["carbonCopies"].as_array().unwrap().len(),
+        1
+    );
+    assert!(read["lastUsed"].is_string(), "{read}");
+}
+
+async fn made_from_templates_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let with = |roles: Value| json!({"templateId": template.to_string(), "templateRoles": roles});
+    // A required role without a name and an address.
+    let got = post_envelope(&e, &token, &with(json!([]))).await;
+    assert_eq!(
+        error_code(&got.1),
+        "INVALID_USERNAME_FOR_RECIPIENT",
+        "{}",
+        got.1
+    );
+    assert_eq!(got.0, StatusCode::BAD_REQUEST);
+    // An address without a name.
+    let got = post_envelope(
+        &e,
+        &token,
+        &with(json!([{"roleName": "signer", "email": "bea@example.test"}])),
+    )
+    .await;
+    assert_eq!(
+        error_code(&got.1),
+        "INVALID_USERNAME_FOR_RECIPIENT",
+        "{}",
+        got.1
+    );
+    // A name without an address.
+    let got = post_envelope(
+        &e,
+        &token,
+        &with(json!([{"roleName": "signer", "name": "Bea"}])),
+    )
+    .await;
+    assert_eq!(
+        error_code(&got.1),
+        "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT",
+        "{}",
+        got.1
+    );
+    // A role the template doesn't have.
+    let got = post_envelope(
+        &e,
+        &token,
+        &with(json!([
+            {"roleName": "signer", "name": "Bea", "email": "bea@example.test"},
+            {"roleName": "nobody", "name": "N", "email": "n@example.test"},
+        ])),
+    )
+    .await;
+    assert_eq!(error_code(&got.1), BAD, "{}", got.1);
+    // No such template, a template ID that isn't one, another sender's.
+    let filled = json!([{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}]);
+    for id in [EnvelopeId::new().to_string(), "not-an-id".to_owned()] {
+        let body = json!({"templateId": id, "templateRoles": filled});
+        assert_missing(&post_envelope(&e, &token, &body).await);
+    }
+    let other = e.other_sender().await;
+    assert_missing(&post_envelope(&e, &other, &with(filled.clone())).await);
+    // An ordinary envelope is not a template.
+    let envelope = e
+        .create_envelope(
+            &token,
+            &json!({"emailSubject": "x", "documents": [inline_doc(1, &pdf(100))]}),
+        )
+        .await;
+    let body = json!({"templateId": envelope.to_string(), "templateRoles": filled});
+    assert_missing(&post_envelope(&e, &token, &body).await);
+    // A template in the recycle bin.
+    to_bin(&e, template).await;
+    assert_missing(&post_envelope(&e, &token, &with(filled.clone())).await);
+    // Nothing was made of any of them.
+    assert_eq!(e.envelope_count().await, 1);
+}
+
+async fn template_access_code_kept() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition();
+    body["recipients"]["signers"][0]["accessCode"] = json!("4321");
+    let template = create(&e, &token, &body).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let stored = tx
+        .recipients(e.a.id, &e.admin_viewer(), template, EnvelopeKind::Template)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let hash = stored[0].access_code_hash.clone().unwrap();
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+    });
+    let id = e.create_envelope(&token, &request).await;
+    let people = e.read_recipients(id).await;
+    assert_eq!(
+        people[0].access_code_hash.as_ref().map(|s| s.expose()),
+        Some(hash.expose())
+    );
+    // A role's own code replaces it.
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{
+            "roleName": "signer", "name": "Bea", "email": "bea@example.test",
+            "accessCode": "9999",
+        }],
+    });
+    let id = e.create_envelope(&token, &request).await;
+    let people = e.read_recipients(id).await;
+    let own = people[0].access_code_hash.clone().unwrap();
+    assert_ne!(own.expose(), hash.expose());
+}
+
+async fn made_from_composite_templates() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let request = json!({
+        "status": "created",
+        "compositeTemplates": [
+            {
+                "compositeTemplateId": "1",
+                "serverTemplates": [{"sequence": "1", "templateId": template.to_string()}],
+                "inlineTemplates": [{"sequence": "2", "recipients": {"signers": [{
+                    "recipientId": "1", "roleName": "signer",
+                    "name": "Bea", "email": "bea@example.test",
+                }]}}],
+            },
+            {
+                "compositeTemplateId": "2",
+                "document": inline_doc(7, &pdf(120)),
+                "inlineTemplates": [{"sequence": "1", "recipients": {"signers": [{
+                    "recipientId": "1", "roleName": "second",
+                    "name": "Cy", "email": "cy@example.test", "routingOrder": "2",
+                    "tabs": {"signHereTabs": [{
+                        "documentId": "7", "pageNumber": "1",
+                        "xPosition": "10", "yPosition": "10",
+                    }]},
+                }]}}],
+            },
+        ],
+    });
+    let (status, summary) = post_envelope(&e, &token, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    // The template's document first, then the item's own, numbered again.
+    let docs = e.read_documents(id).await;
+    let ids: Vec<u32> = docs.iter().map(|d| d.document_id).collect();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!(e.read_content(&docs[0]).await, pdf(100));
+    assert_eq!(e.read_content(&docs[1]).await, pdf(120));
+    let people = e.read_recipients(id).await;
+    let names: Vec<&str> = people.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["Bea", "Cy"]);
+    let signers = envelope_signers(&e, &token, id).await;
+    let cy = signers.iter().find(|s| s["name"] == "Cy").unwrap();
+    assert_eq!(cy["tabs"]["signHereTabs"][0]["documentId"], "2", "{cy}");
+    // Parts of a multipart body aren't matched to composite templates yet.
+    let got = post_multipart(&e, &token, &request).await;
+    assert_eq!(error_code(&got.1), REFUSED, "{}", got.1);
+}
+
+/// `POST /envelopes` as a multipart body with `definition` as its only part.
+async fn post_multipart(e: &Env, token: &str, definition: &Value) -> (StatusCode, Value) {
+    let boundary = "templates-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Type: application/json\r\nContent-Disposition: form-data; \
+         name=\"definition\"\r\n\r\n{definition}\r\n--{boundary}--\r\n"
+    );
+    let path = account_path(e.a.id, "/envelopes");
+    let (status, _, answer) = e
+        .call_bytes(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &path,
+            Some(token),
+            Some((
+                format!("multipart/form-data; boundary={boundary}"),
+                body.into_bytes(),
+            )),
+        )
+        .await;
+    (status, answer)
+}
+
+async fn template_envelope_sent_and_signed() {
+    use signxline_api::write::{Change, Retry, Target, write_envelope};
+    use signxline_core::envelope::{Action, apply};
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition();
+    body["documents"] = json!([inline_doc(1, &pdf::letter_hello())]);
+    let template = create(&e, &token, &body).await;
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [
+            {"roleName": "signer", "name": "Bea", "email": "bea@example.test"},
+            {"roleName": "cc", "name": "Cy", "email": "cy@example.test"},
+        ],
+        "status": "sent",
+    });
+    let (status, summary) = post_envelope(&e, &token, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    assert_eq!(summary["status"], "sent");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    let writer = common::signer_writer(&e, id, 1).await;
+    let target = Target::new(&e.api, &writer, id, None);
+    for action in [
+        Action::Delivered { recipient_id: 1 },
+        Action::Completed { recipient_id: 1 },
+    ] {
+        write_envelope(&target, Retry::Fresh, |fresh| {
+            Ok(Change::new(
+                apply(&fresh.state(), &action, target.now).unwrap(),
+                (),
+            ))
+        })
+        .await
+        .unwrap();
+    }
+    // The last signature asks for the completion, as for any envelope.
+    assert_eq!(e.faults.enqueued("complete_envelope").len(), 1);
 }

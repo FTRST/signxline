@@ -166,7 +166,16 @@ pub async fn create_template(
         name: name.clone(),
         description: own.description.unwrap_or_default(),
     };
-    let summary = create_from(&state, &caller, client_ip, definition, parts, Some(meta)).await?;
+    let summary = create_from(
+        &state,
+        &caller,
+        client_ip,
+        definition,
+        parts,
+        Some(meta),
+        None,
+    )
+    .await?;
     let id: EnvelopeId = summary
         .envelope_id
         .parse()
@@ -453,7 +462,7 @@ pub async fn get_template(
 /// with what `includes` names and, with `with_tabs`, each recipient's tabs.
 /// A template purged meanwhile is `ENVELOPE_DOES_NOT_EXIST`, as
 /// [`embedded_response`] answers it.
-async fn template_answer(
+pub(crate) async fn template_answer(
     tx: &mut (dyn signxline_store::Tx + '_),
     caller: &Caller,
     row: &signxline_store::EnvelopeRow,

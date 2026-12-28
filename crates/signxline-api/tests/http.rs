@@ -370,6 +370,7 @@ fn listed(e: &ApiError) {
         | ApiError::InvalidRequestParameter
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
+        | ApiError::InvalidUserNameForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
         | ApiError::ValueOfOtherViewers { .. }
         | ApiError::DocumentDoesNotExist { .. }
@@ -460,6 +461,13 @@ async fn error_codes_listed() {
                 recipient_id: "2".to_owned(),
             },
             "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT",
+            bad,
+        ),
+        (
+            ApiError::InvalidUserNameForRecipient {
+                recipient_id: "3".to_owned(),
+            },
+            "INVALID_USERNAME_FOR_RECIPIENT",
             bad,
         ),
         (
@@ -675,8 +683,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 44);
-    assert_eq!(distinct.len(), 44);
+    assert_eq!(ALL_CODES.len(), 45);
+    assert_eq!(distinct.len(), 45);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

@@ -815,6 +815,21 @@ async fn refused_fields_name_the_field() {
                 _ => body["recipients"]["signers"][0][field] = value,
             }
             let got = create(&e, &token, &body).await;
+            if matches!(field, "templateId" | "compositeTemplates")
+                && i <= 3
+                && !body[field].is_null()
+            {
+                // Read as a request made from templates (Plan 2.1 spec §5,
+                // §6), where `[]` names none.
+                assert_refused(
+                    &e,
+                    &got,
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_REQUEST_PARAMETER",
+                )
+                .await;
+                continue;
+            }
             assert_refused(
                 &e,
                 &got,

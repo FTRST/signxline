@@ -1,0 +1,330 @@
+//! `POST /envelopes` with `templateId` or `compositeTemplates` (Plan 2.1
+//! spec §2.2, §5, §6): the stored templates the request names are read as
+//! `envelopeDefinition`s, [`signxline_core::from_template::resolve`] makes
+//! one plain definition of them and the request, and the ordinary create
+//! runs on it. The content of a template's documents is read from its blobs
+//! and handed to the intake as `documentBase64`, as if it had been sent.
+//!
+//! A template's access codes are stored hashed and can't be sent again: a
+//! recipient's code is handed to `resolve` as a token made for this request
+//! only, and the create stores the template's hash for it (see
+//! [`Used::codes`]). A request can't guess a token, so it can't name a hash.
+
+use std::collections::BTreeMap;
+
+use base64::Engine as _;
+use serde_json::{Map, Value};
+use signxline_core::envelope::Folder;
+use signxline_core::from_template::{self, DocumentFrom, FromTemplateError, RECIPIENT_LISTS};
+use signxline_core::{EnvelopeId, Secret};
+use signxline_store::EnvelopeKind;
+
+use crate::envelopes::store_error;
+use crate::error::ApiError;
+use crate::guard::Caller;
+use crate::model::Includes;
+use crate::state::ApiState;
+
+/// The fields of a template's recipient that go into its definition; the
+/// others of the answer (`recipientIdGuid`, `status`, times) are the
+/// template's own.
+const RECIPIENT_FIELDS: [&str; 13] = [
+    "recipientId",
+    "roleName",
+    "name",
+    "email",
+    "hostName",
+    "hostEmail",
+    "signerName",
+    "signerEmail",
+    "inPersonSigningType",
+    "routingOrder",
+    "clientUserId",
+    "note",
+    "emailNotification",
+];
+
+/// The fields of a template's tab that are the template's own: the
+/// envelope's tabs get IDs of their own, and `resolve` numbers recipients
+/// again.
+const TAB_FIELDS_LEFT: [&str; 5] = [
+    "tabId",
+    "recipientId",
+    "recipientIdGuid",
+    "status",
+    "tabType",
+];
+
+/// What the create keeps of the templates used.
+#[derive(Default)]
+pub(crate) struct Used {
+    /// The stored templates used, each once.
+    pub(crate) templates: Vec<EnvelopeId>,
+    /// The roles left out because they had neither a name nor an address.
+    pub(crate) roles_left_out: Vec<String>,
+    /// A template's access code hash by the token that stands for it.
+    pub(crate) codes: BTreeMap<String, Secret>,
+}
+
+impl Used {
+    /// The stored hash a token stands for, if `code` is one of this
+    /// request's tokens.
+    pub(crate) fn hash_of(&self, code: &Secret) -> Option<Secret> {
+        self.codes.get(code.expose()).cloned()
+    }
+}
+
+/// A plain definition and what it was made of, or `None` when the request
+/// names no template.
+pub(crate) async fn resolve_request(
+    state: &ApiState,
+    caller: &Caller,
+    raw: &[u8],
+    multipart: bool,
+) -> Result<Option<(Vec<u8>, Used)>, ApiError> {
+    // A body that is not JSON is the ordinary create's to refuse.
+    let Ok(request) = serde_json::from_slice::<Value>(raw) else {
+        return Ok(None);
+    };
+    if !from_template::uses_templates(&request) {
+        return Ok(None);
+    }
+    if multipart {
+        // Documents of composite templates sent as parts aren't matched
+        // yet: refused by name before any part is read, rather than lost.
+        return Err(ApiError::NotImplementedInThisRelease {
+            field: "compositeTemplates",
+        });
+    }
+    let ids = from_template::template_ids(&request).map_err(error)?;
+    let mut used = Used::default();
+    let mut templates = BTreeMap::new();
+    let mut blobs = BTreeMap::new();
+    let account = caller.account.id;
+    let kind = EnvelopeKind::Template;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    for raw_id in &ids {
+        let id: EnvelopeId = raw_id.parse().map_err(|_| ApiError::TemplateDoesNotExist)?;
+        let row = tx
+            .get_envelope(account, id, &caller.viewer, kind)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::TemplateDoesNotExist)?;
+        // A template in the recycle bin is not used (spec §5, ours).
+        if row.folder == Folder::RecycleBin {
+            return Err(ApiError::TemplateDoesNotExist);
+        }
+        let own = tx
+            .template_row(account, &caller.viewer, id, kind)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::TemplateDoesNotExist)?;
+        let includes = Includes {
+            recipients: true,
+            documents: false,
+            custom_fields: true,
+        };
+        let answer =
+            crate::templates::template_answer(&mut *tx, caller, &row, own, includes, true).await?;
+        let answer = serde_json::to_value(answer)
+            .map_err(|e| ApiError::internal("template definition", &e))?;
+        let rows = tx
+            .recipients(account, &caller.viewer, id, kind)
+            .await
+            .map_err(store_error)?;
+        let documents = tx
+            .documents(account, &caller.viewer, id, kind)
+            .await
+            .map_err(store_error)?;
+        let mut definition = Map::new();
+        for field in ["emailSubject", "emailBlurb"] {
+            if let Some(v) = answer.get(field).filter(|v| v.as_str() != Some("")) {
+                definition.insert(field.to_owned(), v.clone());
+            }
+        }
+        let mut docs = Vec::new();
+        for doc in &documents {
+            let mut d = Map::new();
+            d.insert("documentId".into(), doc.document_id.to_string().into());
+            d.insert("name".into(), doc.name.clone().into());
+            d.insert("fileExtension".into(), doc.file_extension.clone().into());
+            d.insert("order".into(), doc.order.to_string().into());
+            docs.push(Value::Object(d));
+            blobs.insert((raw_id.clone(), doc.document_id.to_string()), doc.blob_id);
+        }
+        if !docs.is_empty() {
+            definition.insert("documents".into(), Value::Array(docs));
+        }
+        let mut recipients = Map::new();
+        for list in RECIPIENT_LISTS {
+            let mut items = Vec::new();
+            for r in answer["recipients"][list].as_array().into_iter().flatten() {
+                let mut out = Map::new();
+                for field in RECIPIENT_FIELDS {
+                    if let Some(v) = r.get(field).filter(|v| !v.is_null()) {
+                        out.insert(field.to_owned(), v.clone());
+                    }
+                }
+                if let Some(tabs) = r.get("tabs").filter(|v| v.is_object()) {
+                    out.insert("tabs".into(), definition_tabs(tabs));
+                }
+                let stored = rows.iter().find(|row| {
+                    Some(row.recipient_id.to_string().as_str()) == r["recipientId"].as_str()
+                });
+                if let Some(stored) = stored {
+                    if let Some(required) = stored.template_required {
+                        out.insert("templateRequired".into(), required.to_string().into());
+                    }
+                    if let Some(hash) = &stored.access_code_hash {
+                        let token = format!("template-code-{}", uuid::Uuid::new_v4().simple());
+                        out.insert("accessCode".into(), token.clone().into());
+                        used.codes.insert(token, hash.clone());
+                    }
+                }
+                items.push(Value::Object(out));
+            }
+            recipients.insert(list.to_owned(), Value::Array(items));
+        }
+        definition.insert("recipients".into(), Value::Object(recipients));
+        if let Some(fields) = answer.get("customFields").filter(|v| v.is_object()) {
+            definition.insert("customFields".into(), fields.clone());
+        }
+        templates.insert(raw_id.clone(), Value::Object(definition));
+        used.templates.push(id);
+    }
+    tx.rollback().await.map_err(store_error)?;
+
+    let resolved =
+        from_template::resolve(&request, &templates).map_err(|e| role_error(e, &templates))?;
+    for path in &resolved.ignored {
+        tracing::debug!(path = %path, "tab item left out: neither a label nor a place");
+    }
+    let mut definition = resolved.definition;
+    // `templateRequired` is a template's only.
+    if let Some(recipients) = definition
+        .get_mut("recipients")
+        .and_then(Value::as_object_mut)
+    {
+        for list in recipients.values_mut() {
+            for r in list.as_array_mut().into_iter().flatten() {
+                if let Some(r) = r.as_object_mut() {
+                    r.remove("templateRequired");
+                }
+            }
+        }
+    }
+    // The content of the templates' documents, as if it had been sent.
+    for source in &resolved.documents {
+        let DocumentFrom::Template {
+            template_id,
+            document_id,
+        } = &source.from
+        else {
+            continue;
+        };
+        let blob = blobs
+            .get(&(template_id.clone(), document_id.clone()))
+            .copied()
+            .ok_or_else(|| ApiError::internal("template document", &"no blob"))?;
+        let bytes = read_blob(state, caller, blob).await?;
+        let doc = definition["documents"]
+            .as_array_mut()
+            .and_then(|docs| {
+                docs.iter_mut()
+                    .find(|d| d["documentId"].as_str() == Some(source.document_id.as_str()))
+            })
+            .ok_or_else(|| ApiError::internal("template document", &"not in the definition"))?;
+        doc["documentBase64"] =
+            Value::from(base64::engine::general_purpose::STANDARD.encode(&bytes));
+    }
+    used.roles_left_out = resolved.roles_left_out;
+    let raw = serde_json::to_vec(&definition)
+        .map_err(|e| ApiError::internal("template definition", &e))?;
+    Ok(Some((raw, used)))
+}
+
+/// A template's tabs as a definition's: without what is the template's own.
+fn definition_tabs(tabs: &Value) -> Value {
+    let mut tabs = tabs.clone();
+    if let Some(lists) = tabs.as_object_mut() {
+        for list in lists.values_mut() {
+            for tab in list.as_array_mut().into_iter().flatten() {
+                if let Some(tab) = tab.as_object_mut() {
+                    for field in TAB_FIELDS_LEFT {
+                        tab.remove(field);
+                    }
+                    for radio in tab
+                        .get_mut("radios")
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(radio) = radio.as_object_mut() {
+                            for field in TAB_FIELDS_LEFT {
+                                radio.remove(field);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tabs
+}
+
+/// The bytes of a template's document.
+async fn read_blob(
+    state: &ApiState,
+    caller: &Caller,
+    blob: signxline_core::BlobId,
+) -> Result<Vec<u8>, ApiError> {
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let meta = tx
+        .get_blob_meta(caller.account.id, blob)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::TemplateDoesNotExist)?;
+    tx.rollback().await.map_err(store_error)?;
+    state
+        .blobs
+        .get(&caller.account, &meta)
+        .await
+        .map_err(|e| ApiError::internal("template blob", &e))
+}
+
+/// The answer to a request the core refused before it read a template.
+fn error(e: FromTemplateError) -> ApiError {
+    role_error(e, &BTreeMap::new())
+}
+
+/// The answer to a request the core refused. A role's error names the
+/// `recipientId` of the first template recipient with that role, never the
+/// role's name, as the other recipient errors do (D-0006).
+fn role_error(e: FromTemplateError, templates: &BTreeMap<String, Value>) -> ApiError {
+    let recipient_of = |role: &str| {
+        templates
+            .values()
+            .flat_map(|t| {
+                RECIPIENT_LISTS
+                    .iter()
+                    .map(move |list| &t["recipients"][*list])
+            })
+            .flat_map(|list| list.as_array().into_iter().flatten())
+            .find(|r| r["roleName"].as_str() == Some(role))
+            .and_then(|r| r["recipientId"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match e {
+        FromTemplateError::InvalidRequestParameter { path } => {
+            ApiError::InvalidParameterAt { path }
+        }
+        FromTemplateError::InvalidUserName { role } => ApiError::InvalidUserNameForRecipient {
+            recipient_id: recipient_of(&role),
+        },
+        FromTemplateError::InvalidEmail { role } => ApiError::InvalidEmailAddressForRecipient {
+            recipient_id: recipient_of(&role),
+        },
+        FromTemplateError::TemplateDoesNotExist { .. } => ApiError::TemplateDoesNotExist,
+    }
+}

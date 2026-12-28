@@ -150,9 +150,17 @@ pub async fn create_envelope(
 ) -> Result<(StatusCode, Json<EnvelopeSummary>), ApiError> {
     let client_ip = client_ip(&req);
     let (raw, parts) = read_definition(req).await?;
+    // With `templateId` or `compositeTemplates`, the templates and the
+    // request make one plain definition first (Plan 2.1 spec §2.2).
+    let multipart = parts.is_some();
+    let (raw, used) =
+        match crate::from_templates::resolve_request(&state, &caller, &raw, multipart).await? {
+            Some((plain, used)) => (Bytes::from(plain), Some(used)),
+            None => (raw, None),
+        };
     let definition = parse_definition(&state, &caller, &raw)?;
     drop(raw);
-    let summary = create_from(&state, &caller, client_ip, definition, parts, None).await?;
+    let summary = create_from(&state, &caller, client_ip, definition, parts, None, used).await?;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -185,6 +193,7 @@ pub(crate) async fn create_from(
     mut definition: EnvelopeDefinition,
     mut parts: Option<Multipart>,
     template: Option<TemplateMeta>,
+    used: Option<crate::from_templates::Used>,
 ) -> Result<EnvelopeSummary, ApiError> {
     let kind = if template.is_some() {
         signxline_store::EnvelopeKind::Template
@@ -274,6 +283,7 @@ pub(crate) async fn create_from(
     let mut new = NewEnvelope {
         kind,
         template,
+        used,
         workflow,
         notice,
         visibility,
@@ -589,6 +599,8 @@ struct NewEnvelope {
     kind: signxline_store::EnvelopeKind,
     /// A template's own row; none for an envelope.
     template: Option<TemplateMeta>,
+    /// The stored templates an envelope is made from (Plan 2.1 spec §5).
+    used: Option<crate::from_templates::Used>,
     workflow: Option<crate::workflow::Edit>,
     notice: Option<crate::notices::EffectiveNotification>,
     visibility: Option<Vec<(u32, u32)>>,
@@ -633,7 +645,10 @@ async fn finish(
 ) -> Result<EnvelopeSummary, Failure> {
     let mut hashes = Vec::with_capacity(new.recipients.len());
     for recipient in &mut new.recipients {
+        let template_hash = |code: &Secret| new.used.as_ref().and_then(|u| u.hash_of(code));
         hashes.push(match recipient.access_code.take() {
+            // A template's code, kept as its hash (`from_templates`).
+            Some(code) if template_hash(&code).is_some() => template_hash(&code),
             Some(code) => Some(hash_access_code(code).await?),
             None => None,
         });
@@ -1223,6 +1238,18 @@ fn audit_events(
             .map(|r| r.recipient_id.to_string())
             .collect()),
     );
+    if let Some(used) = &new.used {
+        // The templates used and the roles left out (Plan 2.1 spec §5.1).
+        create.insert(
+            "template_ids".to_owned(),
+            ids(used.templates.iter().map(ToString::to_string).collect()),
+        );
+        create.insert(
+            "roles_left_out".to_owned(),
+            serde_json::to_string(&used.roles_left_out)
+                .map_err(|e| ApiError::internal("audit", &e))?,
+        );
+    }
     let mut events = vec![(audit_effect(CREATE_ACTION, create), new.draft.status)];
     if let Some(details) = preparation.and_then(PreparationWrite::audit_details) {
         events.push((audit_effect(PREPARE_ACTION, details), new.draft.status));
@@ -1287,6 +1314,19 @@ async fn write_rows(
                 .await
                 .map_err(store_error)?,
         )?;
+    }
+    for template in new.used.iter().flat_map(|u| &u.templates) {
+        // A template purged meanwhile is not written: the envelope holds
+        // copies (Plan 2.1 spec §2.2).
+        tx.use_template(
+            account,
+            &viewer,
+            *template,
+            signxline_store::EnvelopeKind::Template,
+            rows.envelope.created_at,
+        )
+        .await
+        .map_err(store_error)?;
     }
     for meta in metas {
         tx.insert_blob_meta(meta).await.map_err(store_error)?;

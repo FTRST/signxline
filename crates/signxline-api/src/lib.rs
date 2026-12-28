@@ -32,6 +32,7 @@ pub mod envelopes;
 pub mod error;
 pub mod fields;
 pub mod folders;
+pub mod from_templates;
 pub mod guard;
 pub mod host;
 pub mod hosted;

@@ -510,6 +510,41 @@ documentation is silent:
   sent, so the create refuses them by name as it does today.
 - A role left out in several items is named once in the audit event.
 
+### 6.2 As built (API)
+
+`POST /envelopes` hands a JSON body with `templateId` or `compositeTemplates`
+to `from_templates::resolve_request` before its first check. Each stored
+template is read, in one transaction, as the caller sees it (owner and admins,
+spec §4) and turned into an `envelopeDefinition`: its subject and blurb, its
+documents (`documentId`, `name`, `fileExtension`, `order`), its recipients
+with their tabs and its custom fields. After `resolve`, the content of each
+template document is read from its blob and put into the definition as
+`documentBase64`, and the ordinary create runs on the result. The create's
+audit event gets `template_ids` (comma-separated) and `roles_left_out` (a JSON
+list), and each template's `lastUsed` is written in the create's transaction.
+`INVALID_USERNAME_FOR_RECIPIENT` (listed on the troubleshooting page) joins
+`ALL_CODES`. Choices made while building it, ours where the documentation is
+silent:
+
+- A template in the recycle bin is not used: `TEMPLATE_DOES_NOT_EXIST`, as for
+  a template the caller can't see. An envelope's ID given as `templateId` is
+  the same.
+- A template recipient's access code is stored hashed, so it can't be sent
+  again: `resolve` gets a token in its place, made for this request only, and
+  the create stores the template's hash for it. A role's own `accessCode`
+  replaces it. Two template recipients with the same code still differ (each
+  hash has its own salt), so joining them (§6) is refused.
+- `INVALID_USERNAME_FOR_RECIPIENT` and `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`
+  name the `recipientId` of the template recipient with the role, never the
+  role's name, as the other recipient errors name an ID.
+- A multipart body with templates is `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming
+  `compositeTemplates` for now: matching its parts to the items' documents
+  (by `compositeTemplateId` and `documentId`) isn't built yet.
+- A document converted when the template was made is handed in as its PDF, so
+  the envelope keeps no original of it.
+- The paths of tab items left out (§5.2) are logged at debug level, not counted
+  with the ignored fields, whose names are fixed.
+
 ## 7. Storage and upgrade
 
 One migration, both drivers:
