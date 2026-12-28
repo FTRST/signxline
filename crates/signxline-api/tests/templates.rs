@@ -50,6 +50,7 @@ on_both_databases! {
     template_documents_kept_to_the_limits,
     account_fields_not_in_template,
     tab_switches_hold_for_template_envelopes,
+    template_used_while_it_changes,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -2243,4 +2244,109 @@ async fn tab_switches_hold_for_template_envelopes() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert_eq!(answer["errorCode"], "ACCOUNT_LACKS_PERMISSIONS");
     assert_eq!(e.envelope_count().await, 0);
+}
+
+/// Spec §6.2 and §7: two creates from one template at once both succeed,
+/// writing only its `lastUsed`; a change of the template and a change of its
+/// recipients at once both land; a create racing a change of the roles sees
+/// the template before or after the change, never a mix; and one racing a
+/// move to the recycle bin either succeeds or misses the template.
+async fn template_used_while_it_changes() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let id = template.to_string();
+    let request = json!({
+        "templateId": id,
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+        "status": "created",
+    });
+
+    let (one, two) = tokio::join!(
+        post_envelope(&e, &token, &request),
+        post_envelope(&e, &token, &request)
+    );
+    assert_eq!(one.0, StatusCode::CREATED, "{}", one.1);
+    assert_eq!(two.0, StatusCode::CREATED, "{}", two.1);
+    assert_ne!(one.1["envelopeId"], two.1["envelopeId"]);
+    assert!(template_row(&e, template).await.kind == EnvelopeKind::Template);
+    let (_, read) = get(&e, &token, &id, "").await;
+    assert!(read["lastUsed"].is_string(), "{read}");
+    assert_eq!(read["name"], "NDA", "{read}");
+
+    // The template's name and a recipient's role change at once: both land.
+    let rename = json!({"name": "NDA v2"});
+    let roles = json!({"carbonCopies": [{"recipientId": "2", "roleName": "copy"}]});
+    let (named, changed) = tokio::join!(
+        put(&e, &token, &id, &rename),
+        recipients_call(&e, &token, PUT_RECIPIENTS, &id, "/recipients", Some(&roles))
+    );
+    assert_eq!(named.0, StatusCode::OK, "{}", named.1);
+    assert_eq!(changed.0, StatusCode::OK, "{}", changed.1);
+    let (_, read) = get(&e, &token, &id, "").await;
+    assert_eq!(read["name"], "NDA v2", "{read}");
+    assert_eq!(
+        stored_roles(&e, template).await,
+        vec![role(1, "signer", Some(true)), role(2, "copy", None)]
+    );
+
+    // A create races the signer role's rename, back and forth.
+    for (from, to) in [("signer", "lead"), ("lead", "signer")] {
+        let mut asked = request.clone();
+        asked["templateRoles"][0]["roleName"] = json!(from);
+        let rename = json!({"signers": [{"recipientId": "1", "roleName": to}]});
+        let (made, renamed) = tokio::join!(
+            post_envelope(&e, &token, &asked),
+            recipients_call(
+                &e,
+                &token,
+                PUT_RECIPIENTS,
+                &id,
+                "/recipients",
+                Some(&rename)
+            )
+        );
+        assert_eq!(renamed.0, StatusCode::OK, "{}", renamed.1);
+        assert!(
+            renamed.1["recipientUpdateResults"][0]["errorDetails"].is_null(),
+            "{}",
+            renamed.1
+        );
+        match made.0 {
+            StatusCode::CREATED => {
+                let envelope: EnvelopeId = made.1["envelopeId"].as_str().unwrap().parse().unwrap();
+                let people = e.read_recipients(envelope).await;
+                assert_eq!(people.len(), 1, "{people:?}");
+                assert_eq!(people[0].role_name.as_deref(), Some(from));
+                assert_eq!(people[0].name, "Bea");
+                let signers = envelope_signers(&e, &token, envelope).await;
+                assert_eq!(
+                    signers[0]["tabs"]["signHereTabs"].as_array().map(Vec::len),
+                    Some(1),
+                    "{signers:?}"
+                );
+            }
+            StatusCode::BAD_REQUEST => assert_eq!(error_code(&made.1), BAD, "{}", made.1),
+            other => panic!("{other}: {}", made.1),
+        }
+    }
+
+    // A create races a move of the template to the recycle bin.
+    let admin = e.token_a(&e.admin_a).await;
+    let binned = [template];
+    let (made, moved) = tokio::join!(
+        post_envelope(&e, &token, &request),
+        move_to(&e, &admin, "recyclebin", &binned)
+    );
+    assert_eq!(moved.0, StatusCode::OK, "{}", moved.1);
+    match made.0 {
+        StatusCode::CREATED => {
+            let envelope: EnvelopeId = made.1["envelopeId"].as_str().unwrap().parse().unwrap();
+            assert_eq!(e.read_recipients(envelope).await.len(), 1);
+        }
+        StatusCode::NOT_FOUND => assert_missing(&made),
+        other => panic!("{other}: {}", made.1),
+    }
+    // Afterwards the template in the bin can't be used.
+    assert_missing(&post_envelope(&e, &token, &request).await);
 }

@@ -2769,7 +2769,10 @@ explicit opt-out.
   `roleName` that isn't blank and that no other recipient has, byte for byte.
   On an in-person signer the role's name and email are the host's. A template
   recipient's access code is stored hashed, so the envelope keeps its hash; a
-  role's own `accessCode` replaces it. `merge_roles_on_draft` is ignored.
+  role's own `accessCode` replaces it. An access code format set for the
+  account (D-0351) holds for a role's own `accessCode`; the
+  template's stored code was checked when it was set and isn't checked again.
+  `merge_roles_on_draft` is ignored.
 - **Rationale:** What remains after the roles are filled passes the ordinary
   checks of a create, so a template can't bring in what a create refuses.
 - **Sources:** Plan 2.1 design §5.1, §5.3 and §6.2;
@@ -2876,14 +2879,23 @@ explicit opt-out.
   preparation, so a tab on a page its document lacks is found when an envelope
   is made. An envelope gets copies of the template's documents, as they were
   stored (a converted document as its PDF), and never depends on the template
-  afterwards. A template's documents are read one by one: `combined`,
+  afterwards. A template is read in a transaction of its own before the
+  create's: one moved to the recycle bin or purged after that read is still
+  used by that create. A template gets no copies of the account's custom
+  fields; an envelope made from it gets them in the ordinary create, and a
+  template field with an account field's name gives it its value. A type of
+  field the account turned off after a template got one stays on the
+  template, and a create from it is refused with `ACCOUNT_LACKS_PERMISSIONS`,
+  as any create that adds that type. A template's documents are read one by one: `combined`,
   `archive` and `certificate` are refused by name. Its page images are
   rendered when asked, as a draft's before preparation, and its documents
   answer no `pages`. A request may name 1,000 composite items and 100
   different stored templates.
 - **Rationale:** Preparing a template would look for anchors in documents that
-  are replaced when it is used.
-- **Sources:** Plan 2.1 design §4 and §7.
+  are replaced when it is used. Locking a template for the length of a create
+  would make every edit of a busy template wait, and a copy of the account's
+  custom fields would keep that day's names and IDs in every later envelope.
+- **Sources:** Plan 2.1 design §4, §6.2 and §7.
 
 ## D-0219: No native templates through the API yet
 
