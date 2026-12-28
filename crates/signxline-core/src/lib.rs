@@ -15,6 +15,7 @@ pub mod layout;
 pub mod mail;
 pub mod oauth;
 pub mod page_image;
+pub mod password_rules;
 pub mod secret;
 pub mod tabs;
 pub mod totp;

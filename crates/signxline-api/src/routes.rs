@@ -26,6 +26,7 @@ use crate::folders;
 use crate::host::require_rest_host;
 use crate::list;
 use crate::pages;
+use crate::password_rules;
 use crate::recipients;
 use crate::state::ApiState;
 use crate::tabs;
@@ -950,16 +951,14 @@ fn handler_for(
         Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
         Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),
         Operation::TabSettingsPutSettings => put(account_settings::put_tab_settings).layer(small),
-        // Refused until passwords are checked: an answer would name rules that
-        // nothing enforces.
-        Operation::AccountPasswordRulesGetAccountPasswordRules
-        | Operation::AccountCustomFieldsGetAccountCustomFields => {
-            get(unsupported).layer(axum::Extension(op))
+        Operation::AccountPasswordRulesGetAccountPasswordRules => {
+            get(password_rules::get_password_rules)
         }
         Operation::AccountPasswordRulesPutAccountPasswordRules => {
-            put(unsupported_body::<crate::names::PasswordRules>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            put(password_rules::put_password_rules).layer(small)
+        }
+        Operation::AccountCustomFieldsGetAccountCustomFields => {
+            get(unsupported).layer(axum::Extension(op))
         }
         Operation::AccountCustomFieldsPostAccountCustomFields => {
             post(unsupported_body::<crate::names::AccountCustomField>)

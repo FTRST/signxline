@@ -229,19 +229,20 @@ envelope works; in-person signing works).
 **Tests:** `switched_off_types_cant_be_added` (six switches on create, `POST …/tabs` and
 recipients), `held_tabs_stay_usable` (echo, change, send, fill), `a_form_field_of_a_type_that_is_off`.
 
-### Task 8: Password rules
+### Task 8: Password rules (done)
 
-**Files:** create `crates/signxline-core/src/password_rules.rs`; modify
+**Files:** create `crates/signxline-core/src/password_rules.rs`,
+`crates/signxline-api/src/password_rules.rs`; modify
 `crates/signxline-api/src/{account_settings,routes}.rs`, `apps/signxline/src/{admin,seed}.rs`,
 `apps/signxline/tests/{cli,seed}.rs`, and the test passwords that are too short.
 
 **Interfaces:** `PasswordRules { min: u32, upper: bool, lower: bool, digit: bool, special: bool, digit_or_special: bool }`,
 `PasswordRules::check(&self, &Secret) -> Result<(), BrokenRule>`;
 `password_rules(tx: &mut dyn Tx, user: UserId) -> anyhow::Result<Vec<PasswordRules>>`;
-`get_password_rules`, `put_password_rules` over a second table of properties
-(`PASSWORD_ROWS`, root `AccountPasswordRules`).
+`get_password_rules`, `put_password_rules` over a table of their own (`RULES`), as the
+type decides the values of the others.
 
-**Tests:** core `the_four_types`, `each_rule`, `characters_outside_ascii`; `account_settings.rs`
+**Tests:** core `the_named_types`, `each_rule`, `characters_outside_ascii`; `account_settings.rs`
 `password_rules` (types, `custom`, contradictions, metadata bounds, refused expiry and lockout);
 `cli.rs` and `seed.rs`: the strictest account wins, a failed seed writes nothing, a repeated seed
 with an old short password passes, that user can still sign in.

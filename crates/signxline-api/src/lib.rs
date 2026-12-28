@@ -45,6 +45,7 @@ pub mod model;
 pub mod names;
 pub mod notices;
 pub mod pages;
+pub mod password_rules;
 pub mod prepare;
 pub mod recipients;
 pub mod render;

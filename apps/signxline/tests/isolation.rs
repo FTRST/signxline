@@ -1934,10 +1934,10 @@ fn case(op: Operation) -> Case {
             Case::new(Method::PUT, "/settings/tabs", AdminOnly).body(|_| json!({}))
         }
         Operation::AccountPasswordRulesGetAccountPasswordRules => {
-            Case::new(Method::GET, "/settings/password_rules", Kind::Refused)
+            Case::new(Method::GET, "/settings/password_rules", AccountRead)
         }
         Operation::AccountPasswordRulesPutAccountPasswordRules => {
-            Case::new(Method::PUT, "/settings/password_rules", Kind::Refused).body(|_| json!({}))
+            Case::new(Method::PUT, "/settings/password_rules", AdminOnly).body(|_| json!({}))
         }
         Operation::AccountCustomFieldsGetAccountCustomFields => {
             Case::new(Method::GET, "/custom_fields", Kind::Refused)

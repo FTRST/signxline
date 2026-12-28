@@ -79,7 +79,7 @@ const SILENT: &[&str] = &[
 const SETTINGS_ACTION: &str = "settings";
 
 /// The version of what `account.settings` holds.
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 /// The longest expiry, warning and reminder time, in days (D-0252).
 const MAX_DAYS: u32 = 3650;
@@ -103,7 +103,7 @@ enum Class {
 }
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     /// `true` or `false`.
     Flag,
     /// An integer from 0 to this.
@@ -118,7 +118,7 @@ enum Kind {
 
 impl Kind {
     /// The value sent at `path`, as an answer shows it.
-    fn read(self, path: &str, value: &Value) -> Result<String, ApiError> {
+    pub(crate) fn read(self, path: &str, value: &Value) -> Result<String, ApiError> {
         let wrong_type = || ApiError::InvalidRequestBody {
             path: Some(path.to_owned()),
         };
@@ -142,7 +142,7 @@ impl Kind {
     }
 
     /// Whether an admin may set `value` at `path`.
-    fn check(self, path: &str, value: &str) -> Result<(), ApiError> {
+    pub(crate) fn check(self, path: &str, value: &str) -> Result<(), ApiError> {
         match self {
             Kind::Number(max) if value.parse().is_ok_and(|n: u32| n > max) => Err(invalid(path)),
             Kind::Word { later, .. } if later.contains(&value) => {
@@ -154,7 +154,7 @@ impl Kind {
     }
 
     /// `value` as it is stored.
-    fn store(self, value: &str) -> Value {
+    pub(crate) fn store(self, value: &str) -> Value {
         match self {
             Kind::Flag => json!(value == "true"),
             Kind::Number(_) => value.parse::<u32>().map_or(Value::Null, |n| json!(n)),
@@ -163,7 +163,7 @@ impl Kind {
     }
 
     /// The inverse of [`Kind::store`]. None if it can't have made `stored`.
-    fn load(self, stored: &Value) -> Option<String> {
+    pub(crate) fn load(self, stored: &Value) -> Option<String> {
         let value = match stored {
             Value::String(text) => text.clone(),
             other => other.to_string(),
@@ -172,10 +172,27 @@ impl Kind {
     }
 }
 
-fn invalid(path: &str) -> ApiError {
+pub(crate) fn invalid(path: &str) -> ApiError {
     ApiError::InvalidParameterAt {
         path: path.to_owned(),
     }
+}
+
+/// `account.settings`, if its outer form is one that we write. The error is the
+/// place that isn't.
+pub(crate) fn check_stored(stored: Value) -> Result<Map<String, Value>, String> {
+    let Value::Object(stored) = stored else {
+        return Err("the whole".to_owned());
+    };
+    if !stored.is_empty() && stored.get("version") != Some(&json!(VERSION)) {
+        return Err("version".to_owned());
+    }
+    for section in ["settings", "notification", "accessCode", "tabs", "password"] {
+        if stored.get(section).is_some_and(|value| !value.is_object()) {
+            return Err(section.to_owned());
+        }
+    }
+    Ok(stored)
 }
 
 /// Where the value comes from while no admin has set one.
@@ -472,17 +489,7 @@ impl Current<'static> {
 impl<'r> Current<'r> {
     /// The error is the place in `stored` that no version so far has written.
     fn new(rows: &'r [Property], facts: Facts, stored: Value) -> Result<Self, String> {
-        let Value::Object(stored) = stored else {
-            return Err("the whole".to_owned());
-        };
-        if !stored.is_empty() && stored.get("version") != Some(&json!(VERSION)) {
-            return Err("version".to_owned());
-        }
-        for section in ["settings", "notification", "accessCode", "tabs", "password"] {
-            if stored.get(section).is_some_and(|value| !value.is_object()) {
-                return Err(section.to_owned());
-            }
-        }
+        let stored = check_stored(stored)?;
         let mut values = Vec::with_capacity(rows.len());
         for row in rows {
             let set = place(row).and_then(|(section, name)| stored.get(section)?.get(name));
@@ -823,7 +830,7 @@ pub async fn put_tab_settings(
 
 /// A body that is empty changes nothing, with or without a `Content-Type`
 /// (spec §8).
-async fn body_of(req: Request) -> Result<Bytes, ApiError> {
+pub(crate) async fn body_of(req: Request) -> Result<Bytes, ApiError> {
     let body = optional_json_body(req).await?;
     Ok(if body.is_empty() {
         Bytes::from_static(b"{}")
@@ -832,7 +839,7 @@ async fn body_of(req: Request) -> Result<Bytes, ApiError> {
     })
 }
 
-fn admin_only(caller: &Caller) -> Result<(), ApiError> {
+pub(crate) fn admin_only(caller: &Caller) -> Result<(), ApiError> {
     if caller.viewer.admin {
         Ok(())
     } else {

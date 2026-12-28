@@ -145,7 +145,7 @@ impl RequestBody for TabSettings {
     const CONTRACT: ContractType = ContractType::TabAccountSettings;
 }
 #[derive(serde::Deserialize)]
-pub(crate) struct PasswordRules {}
+pub(crate) struct PasswordRules(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for PasswordRules {
     const CONTRACT: ContractType = ContractType::AccountPasswordRules;
 }

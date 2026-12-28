@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use crate::App;
 use crate::admin::{
-    AdminError, check_email, check_redirect_uris, hash_password, key_scopes, seed_consent,
-    verify_password,
+    AdminError, check_email, check_password, check_redirect_uris, hash_password, key_scopes,
+    seed_consent, verify_password,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -428,10 +428,13 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         });
     }
 
+    // Checked once the memberships are there.
+    let mut new_passwords = Vec::new();
     for u in &seed.users {
         check_email(&u.email)?;
         let outcome = match tx.get_user(u.id).await? {
             None => {
+                new_passwords.extend(u.password.as_ref().map(|p| (u, p)));
                 tx.upsert_user(&User {
                     id: u.id,
                     email: u.email.clone(),
@@ -456,6 +459,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                         .as_ref()
                         .is_some_and(|h| verify_password(h, password.expose()));
                     if !same {
+                        new_passwords.push((u, password));
                         existing.password_hash = Some(hash_password(password)?);
                         changed = true;
                     }
@@ -503,6 +507,9 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
             tx.upsert_membership(&wanted).await?;
         }
         report.add(outcome);
+    }
+    for (user, password) in new_passwords {
+        check_password(&mut *tx, user.id, &user.email, password).await?;
     }
 
     for k in &keys {

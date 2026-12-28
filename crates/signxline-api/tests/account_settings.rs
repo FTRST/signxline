@@ -35,6 +35,8 @@ on_both_databases! {
     a_writer_waits_for_another,
     damaged_settings_are_an_error,
     account_with_settings,
+    password_rules,
+    password_rules_are_recorded,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -247,16 +249,6 @@ async fn later_operations_are_refused() {
     let e = env().await;
     let token = e.token_a(&e.admin_a).await;
     for (operation, method, path) in [
-        (
-            "AccountPasswordRules_GetAccountPasswordRules",
-            Method::GET,
-            "/settings/password_rules",
-        ),
-        (
-            "AccountPasswordRules_PutAccountPasswordRules",
-            Method::PUT,
-            "/settings/password_rules",
-        ),
         (
             "AccountCustomFields_GetAccountCustomFields",
             Method::GET,
@@ -817,4 +809,172 @@ async fn a_change_is_logged_without_values() {
     assert!(logs_contain("properties=signDateFormat"));
     assert!(logs_contain(&format!("user={}", e.admin_a.id)));
     assert!(!logs_contain("yyyy-MM-dd"));
+}
+
+/// The values of `medium`, `strong` and so on, as the rules show them.
+fn password_values(strength: &str, min: u32, on: &[&str]) -> Value {
+    let mut rules = json!({
+        "passwordStrengthType": strength,
+        "minimumPasswordLength": min.to_string(),
+        "expirePassword": "false",
+        "minimumPasswordAgeDays": "0",
+        "questionsRequired": "0",
+    });
+    for name in [
+        "UpperCase",
+        "LowerCase",
+        "Digit",
+        "SpecialCharacter",
+        "DigitOrSpecialCharacter",
+    ] {
+        rules[format!("passwordInclude{name}")] = json!(on.contains(&name).to_string());
+    }
+    rules
+}
+
+async fn put_rules(e: &Env, token: &str, body: &Value) -> (StatusCode, Value) {
+    let op = "AccountPasswordRules_PutAccountPasswordRules";
+    let path = account_path(e.a.id, "/settings/password_rules");
+    let (status, _, body) = e
+        .call(op, Method::PUT, &path, Some(token), Some(body))
+        .await;
+    (status, body)
+}
+
+async fn read_rules(e: &Env, token: &str) -> Value {
+    let op = "AccountPasswordRules_GetAccountPasswordRules";
+    let path = account_path(e.a.id, "/settings/password_rules");
+    let (status, _, body) = e.call(op, Method::GET, &path, Some(token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn password_rules() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let sender = e.token_a(&e.sender_a).await;
+    let basic = password_values("basic", 6, &[]);
+    let shown = read_rules(&e, &sender).await;
+    assert_eq!(values(&shown), basic);
+    assert_eq!(
+        shown["minimumPasswordLengthMetadata"],
+        json!({"minimumLength": "6", "maximumLength": "15"})
+    );
+    let options = shown["passwordStrengthTypeMetadata"]["options"].as_array();
+    let options = options.unwrap();
+    let names: Vec<_> = options.iter().map(|o| o["name"].clone()).collect();
+    assert_eq!(names, ["basic", "medium", "strong", "custom"]);
+    assert_eq!(options[1]["minimumLength"], "7");
+    assert_eq!(options[1]["passwordIncludeUpperCase"], "true");
+
+    let (status, refused) = put_rules(&e, &sender, &json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    // What was read, sent back.
+    assert_eq!(put_rules(&e, &token, &shown).await.1, shown);
+    assert!(changes(&e).await.is_empty());
+
+    let medium = ["UpperCase", "LowerCase", "DigitOrSpecialCharacter"];
+    let strong = ["UpperCase", "LowerCase", "Digit", "SpecialCharacter"];
+    for (body, expected) in [
+        (
+            json!({"passwordStrengthType": "medium"}),
+            password_values("medium", 7, &medium),
+        ),
+        // Its own values may come with it.
+        (
+            json!({"passwordStrengthType": "strong", "minimumPasswordLength": 9}),
+            password_values("strong", 9, &strong),
+        ),
+        // The others start from those in force.
+        (
+            json!({"passwordStrengthType": "custom", "minimumPasswordLength": "12"}),
+            password_values("custom", 12, &strong),
+        ),
+        (
+            json!({"passwordIncludeDigit": false, "minimumPasswordLength": null}),
+            password_values(
+                "custom",
+                12,
+                &["UpperCase", "LowerCase", "SpecialCharacter"],
+            ),
+        ),
+        (json!({"passwordStrengthType": "basic"}), basic.clone()),
+    ] {
+        let (status, got) = put_rules(&e, &token, &body).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(values(&got), expected, "{body}");
+        assert_eq!(read_rules(&e, &sender).await, got);
+    }
+
+    let invalid = "INVALID_REQUEST_PARAMETER";
+    for (body, code) in [
+        (json!({"minimumPasswordLength": 12}), invalid),
+        (json!({"passwordIncludeDigit": true}), invalid),
+        (
+            json!({"passwordStrengthType": "basic", "minimumPasswordLength": 12}),
+            invalid,
+        ),
+        (json!({"passwordStrengthType": "weak"}), invalid),
+        (
+            json!({"passwordStrengthType": "custom", "minimumPasswordLength": 5}),
+            invalid,
+        ),
+        (
+            json!({"passwordStrengthType": "custom", "minimumPasswordLength": 16}),
+            invalid,
+        ),
+        (
+            json!({"passwordIncludeDigit": "maybe"}),
+            "INVALID_REQUEST_BODY",
+        ),
+        (json!({"expirePassword": true}), NOT_IMPLEMENTED),
+        (json!({"expirePasswordDays": "90"}), NOT_IMPLEMENTED),
+        (json!({"minimumPasswordAgeDays": 1}), NOT_IMPLEMENTED),
+        (json!({"questionsRequired": 1}), NOT_IMPLEMENTED),
+        (json!({"lockoutDurationMinutes": "2"}), NOT_IMPLEMENTED),
+        (json!({"lockoutDurationType": "minutes"}), NOT_IMPLEMENTED),
+    ] {
+        let got = put_rules(&e, &token, &body).await;
+        assert_code(&got, code);
+        assert_eq!(values(&read_rules(&e, &token).await), basic, "{body}");
+    }
+
+    // Stored values that nobody could have set are an error, not weaker rules.
+    for damaged in [
+        json!({"minimumPasswordLength": 12}),
+        json!({"passwordStrengthType": "weak"}),
+        json!({"passwordStrengthType": "custom", "minimumPasswordLength": 12}),
+    ] {
+        let mut tx = e.store.begin().await.unwrap();
+        let stored = json!({"version": 1, "password": damaged});
+        tx.set_account_settings(e.a.id, &stored).await.unwrap();
+        tx.commit().await.unwrap();
+        let got = put_rules(&e, &token, &json!({"passwordStrengthType": "basic"})).await;
+        assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{damaged}");
+    }
+}
+
+/// Beside the other settings, which stay.
+async fn password_rules_are_recorded() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    put_ok(&e, &token, &json!({"allowBulkSend": false})).await;
+    let body = json!({"passwordStrengthType": "custom", "passwordIncludeDigit": true});
+    assert_eq!(put_rules(&e, &token, &body).await.0, StatusCode::OK);
+    assert_eq!(read(&e, &token).await["allowBulkSend"], "false");
+    let changes = changes(&e).await;
+    let last = changes.last().unwrap();
+    assert_eq!((changes.len(), last.action.as_str()), (2, "password_rules"));
+    assert_eq!(last.actor.as_ref().unwrap().0, e.admin_a.id);
+    let details = json!({
+        "passwordStrengthType": {"old": "basic", "new": "custom"},
+        "passwordIncludeDigit": {"old": false, "new": true},
+    });
+    assert_eq!(last.details, details);
+    // And the other way round.
+    put_ok(&e, &token, &json!({"allowBulkSend": true})).await;
+    assert_eq!(
+        read_rules(&e, &token).await["passwordStrengthType"],
+        "custom"
+    );
 }
