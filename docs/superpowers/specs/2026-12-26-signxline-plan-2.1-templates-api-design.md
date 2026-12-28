@@ -407,6 +407,30 @@ added.
 - A label that begins or ends with `*` is compared as it stands. Matching by
   pattern isn't built (D-0216).
 
+### 5.3 As built (core)
+
+`signxline_core::from_template` holds the step of §2.2: `template_ids` lists
+the stored templates a request names (each once, at most 100), `resolve` takes
+the request and those templates as JSON `envelopeDefinition`s and gives back a
+plain definition, the roles left out, the paths of tab items left out and the
+templates used. It reads and writes nothing. Choices made while building it,
+ours where the documentation is silent:
+
+- An address is compared without the case of its ASCII letters
+  (`Bea@Example.com` is the template's `bea@example.com`); a name is compared
+  byte for byte.
+- On an in-person signer the role's `name` and `email` are the host's
+  (`hostName`, `hostEmail`) and `inPersonSignerName` its `signerName`.
+- A request custom field replaces the value of a template field with the same
+  `name` in the same list (`textCustomFields` or `listCustomFields`); one of
+  another list is added.
+- A radio group that matches none is added when all its radios have a place.
+  A radio that matches none in a matched group is added when it has a place,
+  else `INVALID_REQUEST_PARAMETER` with its path.
+- A place is `xPosition` with `yPosition`, or an `anchorString`. A tab of the
+  five lists of §5.2 matches by `pageNumber`, `xPosition` and `yPosition` (and
+  `documentId` if sent), compared as text, so `"100"` and `100` are equal.
+
 ## 6. An envelope from composite templates (D-0215)
 
 Each item of `compositeTemplates` is put together on its own, then the items
