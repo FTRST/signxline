@@ -2019,30 +2019,56 @@ fn case(op: Operation) -> Case {
         Operation::RecipientsGetTemplateRecipientTabs => Case::new(
             Method::GET,
             "/templates/{templateId}/recipients/{recipientId}/tabs",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::RecipientsPostTemplateRecipientTabs => Case::new(
             Method::POST,
             "/templates/{templateId}/recipients/{recipientId}/tabs",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .body(|_: &str| {
+            json!({"textTabs": [{
+                "documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200",
+            }]})
+        })
+        .whole(),
         Operation::RecipientsPutTemplateRecipientTabs => Case::new(
             Method::PUT,
             "/templates/{templateId}/recipients/{recipientId}/tabs",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"], "tabLabel": "changed"}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{
+                        "tabId": tabs["radioGroupTabs"][0]["radios"][1]["tabId"],
+                        "selected": "true",
+                    }],
+                }],
+            })
+        })
+        .whole(),
         Operation::RecipientsDeleteTemplateRecipientTabs => Case::new(
             Method::DELETE,
             "/templates/{templateId}/recipients/{recipientId}/tabs",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"]}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{"tabId": tabs["radioGroupTabs"][0]["radios"][0]["tabId"]}],
+                }],
+            })
+        })
+        .whole(),
         Operation::TabsGetTemplateDocumentTabs => Case::new(
             Method::GET,
             "/templates/{templateId}/documents/{documentId}/tabs",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::CustomFieldsGetTemplateCustomFields => Case::new(
             Method::GET,
@@ -2151,19 +2177,21 @@ async fn first_step(e: &Env, envelope: &str) -> String {
 async fn signer_tabs(e: &Env, envelope: &str) -> Value {
     let id: EnvelopeId = envelope.parse().expect("an envelope ID");
     let mut tx = e._app.store.begin().await.unwrap();
+    let kinds = [
+        signxline_store::EnvelopeKind::Envelope,
+        signxline_store::EnvelopeKind::Template,
+    ];
     for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
         let viewer = Viewer { user, admin: true };
-        if tx
-            .get_envelope(
-                account,
-                id,
-                &viewer,
-                signxline_store::EnvelopeKind::Envelope,
-            )
-            .await
-            .unwrap()
-            .is_none()
-        {
+        let mut found = false;
+        for kind in kinds {
+            found |= tx
+                .get_envelope(account, id, &viewer, kind)
+                .await
+                .unwrap()
+                .is_some();
+        }
+        if !found {
             continue;
         }
         let rows = tx

@@ -27,6 +27,8 @@ on_both_databases! {
     list_refuses_bad_values,
     recipients_changed,
     recipients_need_a_template,
+    tabs_changed,
+    tabs_need_a_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -834,4 +836,174 @@ async fn recipients_need_a_template() {
     assert_ne!(status.as_u16() / 100, 2, "{got}");
     assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
     assert_eq!(stored_roles(&e, template_id).await.len(), 2);
+}
+
+const GET_TABS: (&str, Method) = ("Recipients_GetTemplateRecipientTabs", Method::GET);
+const POST_TABS: (&str, Method) = ("Recipients_PostTemplateRecipientTabs", Method::POST);
+const PUT_TABS: (&str, Method) = ("Recipients_PutTemplateRecipientTabs", Method::PUT);
+const DELETE_TABS: (&str, Method) = ("Recipients_DeleteTemplateRecipientTabs", Method::DELETE);
+const DOCUMENT_TABS: (&str, Method) = ("Tabs_GetTemplateDocumentTabs", Method::GET);
+
+async fn tabs_changed() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+
+    let (status, got) =
+        recipients_call(&e, &token, GET_TABS, &id, "/recipients/1/tabs", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        got["signHereTabs"].as_array().map(Vec::len),
+        Some(1),
+        "{got}"
+    );
+
+    // Added as on a draft, each item on its own.
+    let add = json!({"textTabs": [
+        {"documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200",
+         "tabLabel": "company"},
+        {"documentId": "9", "pageNumber": "1", "xPosition": "200", "yPosition": "300"},
+    ]});
+    let (status, added) =
+        recipients_call(&e, &token, POST_TABS, &id, "/recipients/1/tabs", Some(&add)).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let text_id = added["textTabs"][0]["tabId"]
+        .as_str()
+        .expect("a tabId")
+        .to_owned();
+    assert!(added["textTabs"][0]["errorDetails"].is_null(), "{added}");
+    assert!(added["textTabs"][1]["errorDetails"].is_object(), "{added}");
+
+    // Changed.
+    let change = json!({"textTabs": [{"tabId": text_id, "tabLabel": "employer"}]});
+    let (status, changed) = recipients_call(
+        &e,
+        &token,
+        PUT_TABS,
+        &id,
+        "/recipients/1/tabs",
+        Some(&change),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    let (_, got) = recipients_call(&e, &token, GET_TABS, &id, "/recipients/1/tabs", None).await;
+    assert_eq!(got["textTabs"][0]["tabLabel"], "employer", "{got}");
+
+    // Read by document, with page_numbers; an unknown document is refused.
+    let (status, got) =
+        recipients_call(&e, &token, DOCUMENT_TABS, &id, "/documents/1/tabs", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        got["signHereTabs"].as_array().map(Vec::len),
+        Some(1),
+        "{got}"
+    );
+    assert_eq!(got["textTabs"].as_array().map(Vec::len), Some(1), "{got}");
+    let (_, got) = recipients_call(
+        &e,
+        &token,
+        DOCUMENT_TABS,
+        &id,
+        "/documents/1/tabs?page_numbers=2",
+        None,
+    )
+    .await;
+    assert!(
+        got.get("textTabs")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)),
+        "{got}"
+    );
+    let (status, got) =
+        recipients_call(&e, &token, DOCUMENT_TABS, &id, "/documents/9/tabs", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{got}");
+    assert_eq!(error_code(&got), "DOCUMENT_DOES_NOT_EXIST", "{got}");
+
+    // A carbon copy holds no tabs.
+    let (status, got) =
+        recipients_call(&e, &token, POST_TABS, &id, "/recipients/2/tabs", Some(&add)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{got}");
+    assert_eq!(error_code(&got), BAD, "{got}");
+
+    // Removed.
+    let gone = json!({"textTabs": [{"tabId": text_id}]});
+    let (status, got) = recipients_call(
+        &e,
+        &token,
+        DELETE_TABS,
+        &id,
+        "/recipients/1/tabs",
+        Some(&gone),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let (_, got) = recipients_call(&e, &token, GET_TABS, &id, "/recipients/1/tabs", None).await;
+    assert!(
+        got.get("textTabs")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)),
+        "{got}"
+    );
+
+    let actions: Vec<String> = audited(&e, template_id)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect();
+    for action in ["add_tabs", "update_tabs", "delete_tabs"] {
+        assert!(actions.iter().any(|a| a == action), "{action}: {actions:?}");
+    }
+}
+
+async fn tabs_need_a_template() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    let add = json!({"textTabs": [
+        {"documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200"},
+    ]});
+
+    // An envelope's ID, a value that is no GUID, and another member's template.
+    let envelope = e
+        .create_envelope(&token, &json!({"emailSubject": "x"}))
+        .await;
+    let other = e.other_sender().await;
+    for (who, target) in [
+        (&token, envelope.to_string()),
+        (&token, "not-a-guid".to_owned()),
+        (&other, id.clone()),
+    ] {
+        let tabs = "/recipients/1/tabs";
+        assert_missing(&recipients_call(&e, who, GET_TABS, &target, tabs, None).await);
+        assert_missing(&recipients_call(&e, who, POST_TABS, &target, tabs, Some(&add)).await);
+        assert_missing(&recipients_call(&e, who, PUT_TABS, &target, tabs, Some(&add)).await);
+        assert_missing(&recipients_call(&e, who, DELETE_TABS, &target, tabs, Some(&add)).await);
+        let docs = "/documents/1/tabs";
+        assert_missing(&recipients_call(&e, who, DOCUMENT_TABS, &target, docs, None).await);
+    }
+    // A template's ID names no envelope.
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/recipients/1/tabs"));
+    let (_, _, body) = e
+        .call(
+            "Recipients_PostRecipientTabs",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&add),
+        )
+        .await;
+    assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{body}");
+
+    // A template in the recycle bin keeps its tabs.
+    to_bin(&e, template_id).await;
+    let (status, got) =
+        recipients_call(&e, &token, POST_TABS, &id, "/recipients/1/tabs", Some(&add)).await;
+    assert_ne!(status.as_u16() / 100, 2, "{got}");
+    assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
+    let (_, got) = recipients_call(&e, &token, GET_TABS, &id, "/recipients/1/tabs", None).await;
+    assert!(
+        got.get("textTabs")
+            .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty)),
+        "{got}"
+    );
 }

@@ -277,6 +277,16 @@ before. The bodies are `templateRecipients`, whose fields are those of
 an envelope recipient operation is `ENVELOPE_DOES_NOT_EXIST`, and an envelope's
 ID given to a template one is `TEMPLATE_DOES_NOT_EXIST`.
 
+**Tabs (as built, Task 4).** The four operations on a template recipient's
+tabs and `Tabs_GetTemplateDocumentTabs` run the envelope tab code on a
+template, as on a draft: the same checks of each item, the same item errors,
+the same `add_tabs`, `update_tabs` and `delete_tabs` audit events, and
+`page_numbers` on the document read. Only a signer holds tabs (a carbon copy's
+are refused with `INVALID_REQUEST_PARAMETER`), and a template in the recycle
+bin takes no tab changes (`ENVELOPE_INVALID_STATUS`). The bodies are
+`templateTabs`, whose fields are those of `envelopeRecipientTabs`. The ID
+rules are those of the recipients above.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's

@@ -1084,24 +1084,18 @@ fn handler_for(
             delete(crate::templates::remove_template_recipient)
         }
         Operation::RecipientsGetTemplateRecipientTabs => {
-            get(unsupported).layer(axum::Extension(op))
+            get(crate::templates::get_template_recipient_tabs)
         }
         Operation::RecipientsPostTemplateRecipientTabs => {
-            post(unsupported_body::<crate::templates::TemplateTabsInput>)
-                .route_layer(tab_rows)
-                .layer(axum::Extension(op))
+            post(crate::templates::add_template_recipient_tabs).layer(tab_rows)
         }
         Operation::RecipientsPutTemplateRecipientTabs => {
-            put(unsupported_body::<crate::templates::TemplateTabsInput>)
-                .route_layer(tab_rows)
-                .layer(axum::Extension(op))
+            put(crate::templates::update_template_recipient_tabs).layer(tab_rows)
         }
         Operation::RecipientsDeleteTemplateRecipientTabs => {
-            delete(unsupported_body::<crate::templates::TemplateTabsInput>)
-                .route_layer(tab_rows)
-                .layer(axum::Extension(op))
+            delete(crate::templates::remove_template_recipient_tabs).layer(tab_rows)
         }
-        Operation::TabsGetTemplateDocumentTabs => get(unsupported).layer(axum::Extension(op)),
+        Operation::TabsGetTemplateDocumentTabs => get(crate::templates::get_template_document_tabs),
         Operation::CustomFieldsGetTemplateCustomFields => {
             get(unsupported).layer(axum::Extension(op))
         }

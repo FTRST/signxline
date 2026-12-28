@@ -1605,7 +1605,7 @@ pub const DELETE_TABS_ACTION: &str = "delete_tabs";
 
 /// The path parameters of the tab operations.
 const RECIPIENT_ID_PARAM: &str = "recipientId";
-const DOCUMENT_ID_PARAM: &str = "documentId";
+pub(crate) const DOCUMENT_ID_PARAM: &str = "documentId";
 
 const ACTIVE: &str = "active";
 
@@ -2164,12 +2164,24 @@ pub async fn get_recipient_tabs(
 ) -> Result<Json<Value>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let raw = path_param(&params, RECIPIENT_ID_PARAM)?;
+    let subject = (envelope_id, signxline_store::EnvelopeKind::Envelope);
+    get_recipient_tabs_of(&state, &caller, subject, raw).await
+}
+
+/// [`get_recipient_tabs`] on `subject`, an envelope or a template.
+pub(crate) async fn get_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    subject: (EnvelopeId, signxline_store::EnvelopeKind),
+    raw: &str,
+) -> Result<Json<Value>, ApiError> {
+    let (envelope_id, kind) = subject;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let holder = recipient_of(&fresh, raw)?.recipient_id;
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
+    let (tabs, sources) = read_all(&mut *tx, caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
     let scope = Scope {
         recipient: Some(holder),
@@ -2215,6 +2227,19 @@ pub async fn get_document_tabs(
 ) -> Result<Json<Value>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let raw = path_param(&params, DOCUMENT_ID_PARAM)?;
+    let subject = (envelope_id, signxline_store::EnvelopeKind::Envelope);
+    get_document_tabs_of(&state, &caller, subject, raw, query).await
+}
+
+/// [`get_document_tabs`] on `subject`, an envelope or a template.
+pub(crate) async fn get_document_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    subject: (EnvelopeId, signxline_store::EnvelopeKind),
+    raw: &str,
+    query: Result<Query<DocumentTabsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (envelope_id, kind) = subject;
     let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
     let pages = query
         .page_numbers
@@ -2222,14 +2247,14 @@ pub async fn get_document_tabs(
         .map(page_numbers)
         .transpose()?;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let document_id = caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?;
     if !fresh.documents.iter().any(|d| d.document_id == document_id) {
         return Err(ApiError::DocumentDoesNotExist { document_id });
     }
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
+    let (tabs, sources) = read_all(&mut *tx, caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
     let scope = Scope {
         recipient: None,
@@ -2477,8 +2502,10 @@ pub async fn get_form_data(
 /// recipient its path names, the client's address, and its items
 /// ([`parse_tabs`]: every error there is the whole call's, and so is more
 /// than [`MAX_TABS_PER_REQUEST`] items).
-struct TabCall {
+pub(crate) struct TabCall {
     envelope_id: EnvelopeId,
+    /// Whether `envelope_id` names an envelope or a template.
+    kind: signxline_store::EnvelopeKind,
     recipient: String,
     client_ip: Option<String>,
     parsed: ParsedTabs,
@@ -2487,7 +2514,7 @@ struct TabCall {
 /// The body of a tab write. Its names are in the contract's spelling
 /// ([`crate::names`], D-0180), and [`parse_tabs`] reads it.
 #[derive(Deserialize)]
-pub(crate) struct TabsBody(Value);
+pub(crate) struct TabsBody(pub(crate) Value);
 
 impl RequestBody for TabsBody {
     const CONTRACT: ContractType = ContractType::EnvelopeRecipientTabs;
@@ -2495,15 +2522,34 @@ impl RequestBody for TabsBody {
 
 impl TabCall {
     async fn read(params: &PathParams, req: Request) -> Result<TabCall, ApiError> {
-        let envelope_id = path_envelope_id(params)?;
+        let subject = (
+            path_envelope_id(params)?,
+            signxline_store::EnvelopeKind::Envelope,
+        );
+        TabCall::read_as(subject, params, req, |body| {
+            parse_json::<TabsBody>(body).map(|TabsBody(value)| value)
+        })
+        .await
+    }
+
+    /// The call on `subject` (an envelope or a template), whose body
+    /// `parse` reads as the operation's contract type names it.
+    pub(crate) async fn read_as(
+        subject: (EnvelopeId, signxline_store::EnvelopeKind),
+        params: &PathParams,
+        req: Request,
+        parse: fn(&[u8]) -> Result<Value, ApiError>,
+    ) -> Result<TabCall, ApiError> {
+        let (envelope_id, kind) = subject;
         let recipient = path_param(params, RECIPIENT_ID_PARAM)?.to_owned();
         let client_ip = client_ip(&req);
         let body = optional_json_body(req).await?;
-        let TabsBody(value) = parse_json(&body)?;
+        let value = parse(&body)?;
         let parsed = parse_tabs(Some(&value))?;
         check_request_count(parsed.items.len())?;
         Ok(TabCall {
             envelope_id,
+            kind,
             recipient,
             client_ip,
             parsed,
@@ -2622,8 +2668,19 @@ pub async fn post_recipient_tabs(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let call = TabCall::read(&params, req).await?;
+    post_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// [`post_recipient_tabs`] once its call is read, on an envelope or a
+/// template. A template is a draft: its tabs are placed as a draft's.
+pub(crate) async fn post_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    call: TabCall,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     let writer = caller.writer();
-    let mut target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
+    let client_ip = call.client_ip.clone();
+    let mut target = Target::of(call.kind, state, &writer, call.envelope_id, client_ip);
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     signer_of(&first, &call.recipient)?;
@@ -2640,7 +2697,7 @@ pub async fn post_recipient_tabs(
         store_opened(&target, posted.sent.opened()).await;
         answers
     };
-    call.note_tooltip(&state, &caller);
+    call.note_tooltip(state, caller);
     let answer = listed_answers(&call.parsed.items, answers);
     Ok((StatusCode::CREATED, Json(answer)))
 }
@@ -3019,8 +3076,19 @@ pub async fn put_recipient_tabs(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let call = TabCall::read(&params, req).await?;
+    put_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// [`put_recipient_tabs`] once its call is read, on an envelope or a
+/// template.
+pub(crate) async fn put_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    call: TabCall,
+) -> Result<Json<Value>, ApiError> {
     let writer = caller.writer();
-    let mut target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
+    let client_ip = call.client_ip.clone();
+    let mut target = Target::of(call.kind, state, &writer, call.envelope_id, client_ip);
     let opened = open_for_put(&target, &call).await?;
     let answers = match &opened {
         None => {
@@ -3038,7 +3106,7 @@ pub async fn put_recipient_tabs(
             answers
         }
     };
-    call.note_tooltip(&state, &caller);
+    call.note_tooltip(state, caller);
     Ok(Json(listed_answers(&call.parsed.items, answers)))
 }
 
@@ -4049,11 +4117,22 @@ pub async fn delete_recipient_tabs(
     req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let call = TabCall::read(&params, req).await?;
+    delete_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// [`delete_recipient_tabs`] once its call is read, on an envelope or a
+/// template.
+pub(crate) async fn delete_recipient_tabs_of(
+    state: &ApiState,
+    caller: &Caller,
+    call: TabCall,
+) -> Result<Json<Value>, ApiError> {
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, call.envelope_id, call.client_ip.clone());
+    let client_ip = call.client_ip.clone();
+    let target = Target::of(call.kind, state, &writer, call.envelope_id, client_ip);
     let write = |fresh: &Fresh, held: &Held| delete_change(fresh, held, &call);
     let answers = write_envelope_with(&target, Retry::Fresh, true, write).await?;
-    call.note_tooltip(&state, &caller);
+    call.note_tooltip(state, caller);
     Ok(Json(listed_answers(&call.parsed.items, answers)))
 }
 

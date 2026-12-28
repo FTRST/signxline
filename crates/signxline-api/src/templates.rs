@@ -70,10 +70,6 @@ impl RequestBody for TemplateRecipientsInput {
 
 /// The body of the template recipient tab operations: `templateTabs`, read as
 /// the envelope recipient tabs are.
-#[expect(
-    dead_code,
-    reason = "read by the template handlers that follow in Plan 2.1 Task 4"
-)]
 #[derive(serde::Deserialize)]
 pub(crate) struct TemplateTabsInput(pub(crate) TabsBody);
 
@@ -707,4 +703,79 @@ pub async fn remove_template_recipient(
     let client_ip = client_ip(&req);
     drop(req);
     crate::recipients::remove_recipient_of(&state, &caller, subject, client_ip, recipient_id).await
+}
+
+// ------------------------------------------------------------------ tabs
+
+/// A tab call on the template of the path, its body read as `templateTabs`.
+async fn template_tab_call(
+    params: &crate::envelopes::PathParams,
+    req: Request,
+) -> Result<crate::tabs::TabCall, ApiError> {
+    let subject = template_subject(params)?;
+    crate::tabs::TabCall::read_as(subject, params, req, |body| {
+        crate::json::parse_json::<TemplateTabsInput>(body).map(|TemplateTabsInput(TabsBody(v))| v)
+    })
+    .await
+}
+
+/// `Recipients_GetTemplateRecipientTabs`: the tabs of a recipient of the
+/// template, as `Recipients_GetRecipientTabs` gives a draft's.
+pub async fn get_template_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let subject = template_subject(&params)?;
+    let raw = path_param(&params, RECIPIENT_ID_PARAM)?;
+    crate::tabs::get_recipient_tabs_of(&state, &caller, subject, raw).await
+}
+
+/// `Recipients_PostTemplateRecipientTabs`: adds tabs to a signer of the
+/// template, as to a draft's (spec §4).
+pub async fn add_template_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let call = template_tab_call(&params, req).await?;
+    crate::tabs::post_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// `Recipients_PutTemplateRecipientTabs`: changes tabs of a signer of the
+/// template, as a draft's.
+pub async fn update_template_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let call = template_tab_call(&params, req).await?;
+    crate::tabs::put_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// `Recipients_DeleteTemplateRecipientTabs`: removes tabs of a signer of the
+/// template, as a draft's.
+pub async fn remove_template_recipient_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let call = template_tab_call(&params, req).await?;
+    crate::tabs::delete_recipient_tabs_of(&state, &caller, call).await
+}
+
+/// `Tabs_GetTemplateDocumentTabs`: the tabs on a document of the template,
+/// as `Tabs_GetDocumentTabs` gives a draft's (`page_numbers` too).
+pub async fn get_template_document_tabs(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<crate::tabs::DocumentTabsQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let subject = template_subject(&params)?;
+    let raw = path_param(&params, crate::tabs::DOCUMENT_ID_PARAM)?;
+    crate::tabs::get_document_tabs_of(&state, &caller, subject, raw, query).await
 }
