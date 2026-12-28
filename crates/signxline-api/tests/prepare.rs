@@ -2277,6 +2277,27 @@ async fn after_send_list_stored_meanwhile() {
     assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
 }
 
+/// A budget that no machine is too slow for. A renderer that stands for one
+/// that takes too long ends it with [`out_of_time`].
+const LONG_BUDGET_SECS: u64 = 3600;
+
+/// Moves Tokio's clock past every budget, then never ends. So a budget runs
+/// out exactly when the work has come this far, however slow the machine is.
+async fn out_of_time() {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
+    tokio::time::pause();
+    {
+        let _running = Running;
+        tokio::time::advance(Duration::from_secs(4 * LONG_BUDGET_SECS)).await;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Never gets a slot, or never ends once it has one.
 struct StuckRenderer {
     waits: bool,
@@ -2286,9 +2307,10 @@ struct StuckRenderer {
 impl Renderer for StuckRenderer {
     async fn run(&self, _request: RenderRequest) -> Result<RenderOutput, RenderError> {
         if self.waits {
-            waiting_for_slot(std::future::pending::<()>()).await;
+            waiting_for_slot(out_of_time()).await;
         }
-        std::future::pending().await
+        out_of_time().await;
+        unreachable!("it never ends")
     }
 }
 
@@ -2301,7 +2323,7 @@ async fn send_without_a_free_slot_is_503() {
         let worker: Arc<dyn Renderer> = Arc::new(StuckRenderer { waits });
         let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
         let config = ApiConfig {
-            send_budget_secs: 1,
+            send_budget_secs: LONG_BUDGET_SECS,
             ..ApiConfig::default()
         };
         let e = env_full(config, Some(Arc::new(preparer))).await;
@@ -2337,9 +2359,9 @@ impl Renderer for HeldRenderer {
         let other = request.document[..] != self.first[..];
         if other && self.stuck.load(Ordering::SeqCst) {
             if self.waits {
-                waiting_for_slot(std::future::pending::<()>()).await;
+                waiting_for_slot(out_of_time()).await;
             }
-            std::future::pending::<()>().await;
+            out_of_time().await;
         }
         let mut output = empty_output();
         for call in &request.calls {
@@ -2350,7 +2372,7 @@ impl Renderer for HeldRenderer {
 }
 
 /// An environment whose worker is a [`HeldRenderer`] (not yet stuck) and
-/// whose budget is one second, and an envelope sent with document 1 and
+/// whose budget ends only when that is stuck, and an envelope sent with document 1 and
 /// document 2, signer 1 holding no tab; document 2's pages are forgotten,
 /// so that a tab on it needs worker work.
 async fn held_env(waits: bool) -> (Arc<HeldRenderer>, Env, String, EnvelopeId) {
@@ -2364,7 +2386,7 @@ async fn held_env(waits: bool) -> (Arc<HeldRenderer>, Env, String, EnvelopeId) {
     let worker: Arc<dyn Renderer> = renderer.clone();
     let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
     let config = ApiConfig {
-        send_budget_secs: 1,
+        send_budget_secs: LONG_BUDGET_SECS,
         ..ApiConfig::default()
     };
     let e = env_full(config, Some(Arc::new(preparer))).await;
@@ -2608,7 +2630,8 @@ async fn after_send_budget_fails_items() {
 
 /// Keeps one account's share of the send slots as the pool does (#73, §1):
 /// one slot per account, awaited inside `waiting_for_slot`; a request with
-/// no account in scope is refused. Answers as `run_local`, and records the
+/// no account in scope is refused, and one that finds the share held waits
+/// until its budget ends. Answers as `run_local`, and records the
 /// account each request ran for.
 #[derive(Default)]
 struct ShareRenderer {
@@ -2645,7 +2668,14 @@ impl Renderer for ShareRenderer {
         };
         self.seen.lock().unwrap().push(account);
         let share = self.share(account);
-        let _permit = waiting_for_slot(share.acquire_owned()).await.unwrap();
+        let _permit = waiting_for_slot(async {
+            if let Ok(permit) = share.try_acquire_owned() {
+                return permit;
+            }
+            out_of_time().await;
+            unreachable!("it never ends")
+        })
+        .await;
         Ok(run_local(&request))
     }
 }
@@ -2679,7 +2709,7 @@ async fn send_waits_for_its_accounts_share() {
     let worker: Arc<dyn Renderer> = renderer.clone();
     let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
     let config = ApiConfig {
-        send_budget_secs: 1,
+        send_budget_secs: LONG_BUDGET_SECS,
         ..ApiConfig::default()
     };
     let e = env_full(config, Some(Arc::new(preparer))).await;
@@ -2713,8 +2743,8 @@ async fn send_waits_for_its_accounts_share() {
 
 /// Each file of the completion trial counts while it is in flight and waits
 /// on `gate`, which stays closed until a second file is in flight at the
-/// same time, and then opens for good; everything else is a
-/// [`LocalRenderer`]'s. Two send slots, so one account's share is one
+/// same time, and then opens for good. If none comes, the budget ends.
+/// Records the account in scope. Everything else is a [`LocalRenderer`]'s. Two send slots, so one account's share is one
 /// (#73, §1).
 struct GatedFiles {
     local: Arc<LocalRenderer>,
@@ -2722,17 +2752,28 @@ struct GatedFiles {
     in_flight: AtomicUsize,
     most: AtomicUsize,
     opened: AtomicBool,
+    accounts: Mutex<Vec<Option<AccountId>>>,
 }
 
 impl GatedFiles {
     async fn file<T>(&self, work: impl Future<Output = T>) -> T {
+        self.accounts.lock().unwrap().push(send_account());
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         if now >= 2 && !self.opened.swap(true, Ordering::SeqCst) {
             // A trial wider than the share: let every file through, once.
             self.gate.add_permits(Semaphore::MAX_PERMITS / 2);
         }
-        self.gate.acquire().await.unwrap().forget();
+        // Real time for a second file to come. Too little of it on a slow
+        // machine can hide a wider trial, never fail a right one.
+        let alone = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            out_of_time().await;
+        };
+        tokio::select! {
+            open = self.gate.acquire() => open.unwrap().forget(),
+            () = alone => unreachable!("it never ends"),
+        }
         let done = work.await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         done
@@ -2772,15 +2813,11 @@ impl Renderer for GatedFiles {
 /// Each document's file first lays out its fonts on a blocking thread, so
 /// the files of a trial do not reach the renderer within one poll. The gate
 /// therefore stays closed until a second file is in flight: with the trial
-/// at its share that never happens, the first file waits until the send's
-/// budget ends, and the send answers `503` with nothing stored. A trial of
-/// two at once would bring the second file to the gate while the first
-/// waits there, however long its fonts take within the budget, open it,
-/// and answer `201`. The budget only ends the wait. On a machine so slow
-/// that it ends before the first file reaches the gate, no file is in
-/// flight at all, so the test asks for at most one, never exactly one: it
-/// cannot fail because something was slow, and a second file in flight
-/// always fails it.
+/// at its share that never happens: the first file waits alone, then ends
+/// the budget, and the send answers `503` with nothing stored. A trial of
+/// two at once would bring the second file to the gate, open it, and answer
+/// `201`. Each file runs for the sender's account, without which the pool
+/// refuses it.
 #[tokio::test]
 async fn trial_width_is_the_share() {
     let gated = Arc::new(GatedFiles {
@@ -2789,10 +2826,11 @@ async fn trial_width_is_the_share() {
         in_flight: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
         opened: AtomicBool::new(false),
+        accounts: Mutex::default(),
     });
     let renderer: Arc<dyn Renderer> = gated.clone();
     let config = ApiConfig {
-        send_budget_secs: 5,
+        send_budget_secs: LONG_BUDGET_SECS,
         ..ApiConfig::default()
     };
     let e = env_built(config, move |state| {
@@ -2807,9 +2845,9 @@ async fn trial_width_is_the_share() {
     let documents = (1..=3).map(|n| inline_doc(n, &letter_hello())).collect();
     let body = definition("sent", documents, json!({}));
     let got = create(&e, &token, &body).await;
-    // No second file joined one at the gate: at most one in flight.
-    let most = gated.most.load(Ordering::SeqCst);
-    assert!(most <= 1, "{most} files of one account's trial at once");
+    // One file came to the gate, and no second one joined it.
+    assert_eq!(gated.most.load(Ordering::SeqCst), 1, "files at once");
+    assert_eq!(*gated.accounts.lock().unwrap(), vec![Some(e.a.id)]);
     assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, Value::Null));
     assert_eq!(e.envelope_count().await, 0);
     assert_eq!(e.blob_count(), 0);
