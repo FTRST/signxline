@@ -18,7 +18,12 @@ async fn replay_writes_preparation_state_once() {
     let id = e.create_envelope(&token, &definition).await;
     let mut tx = e.store.begin().await.unwrap();
     let draft = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -37,7 +42,12 @@ async fn replay_writes_preparation_state_once() {
     assert_eq!(e.read_envelope(id).await.status.as_str(), "sent");
     let mut tx = e.store.begin().await.unwrap();
     let stored = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
