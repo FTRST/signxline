@@ -65,8 +65,41 @@ async fn legacy_upgrade() {
     let mut tx = store.begin().await.unwrap();
     tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
-    tx.insert_envelope(account.id, &row).await.unwrap();
     tx.commit().await.unwrap();
+    // The server of that schema wrote no kind: seed the row its way.
+    let (sql_at, sql_false) = if url.starts_with("postgres") {
+        (format!("to_timestamp({})", at.unix_timestamp()), "FALSE")
+    } else {
+        ((at.unix_timestamp() * 1000).to_string(), "0")
+    };
+    let insert = format!(
+        "INSERT INTO envelope (id, account_id, sender_user_id, status, version, folder,
+         deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
+         last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
+         purge_state, transform_pdf_fields)
+         VALUES ('{}', '{}', '{}', '{}', 1, '{}', NULL, {sql_at}, NULL, NULL, NULL, NULL, NULL,
+         {sql_at}, 'Legacy', '', NULL, NULL, 'unpurged', {sql_false})",
+        row.id,
+        account.id,
+        user.id,
+        row.status.as_str(),
+        row.folder.as_str(),
+    );
+    if url.starts_with("postgres") {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(insert))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    } else {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(insert))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
     store.migrate().await.unwrap();
     assert!(matches!(
         store.check_schema(before).await,
