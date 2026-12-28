@@ -6,18 +6,32 @@
 //! its working folder, its standard error sent to nothing, and nothing but
 //! bytes through its pipes. Whatever goes wrong with it is `Crashed`, and
 //! the next call starts a new one.
+//!
+//! One thread starts every worker, as in the server's render pool. A worker
+//! asks to die with its parent (`PR_SET_PDEATHSIG`), and on Linux that
+//! signal comes when the *thread* that started it ends, not the process.
+//! tokio's blocking threads end when they are idle, and a call may run on
+//! one, so a worker started there could die before its answer. The thread
+//! lives as long as the `Workers` and ends when they drop. It enters the
+//! runtime of each call to start its worker, so no runtime is kept. Where
+//! the thread could not be started, every call is `Crashed`.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::Mutex;
+use tokio::runtime::Handle;
+use tokio::sync::{Mutex, oneshot};
+use tokio::time::Instant;
 
 use crate::worker::WORKER_FLAG;
 use crate::worker_protocol::{
@@ -118,36 +132,70 @@ impl WorkerCommand {
     }
 }
 
+/// The name of the thread that starts the workers.
+const SPAWNER_THREAD: &str = "pdf-worker-spawner";
+
+/// The name of the thread that started the last worker, for the tests.
+#[cfg(test)]
+type SpawnedBy = Arc<std::sync::Mutex<Option<String>>>;
+
+/// One worker to start: the runtime of the call, and where its process goes.
+struct SpawnOrder {
+    handle: Handle,
+    reply: oneshot::Sender<io::Result<Child>>,
+}
+
 /// Starts the workers, one at a time.
 pub struct Workers {
-    command: WorkerCommand,
     deadlines: Deadlines,
+    /// The orders to the spawner thread; `None` where it could not be
+    /// started.
+    spawner: Option<mpsc::Sender<SpawnOrder>>,
     /// Held for the whole of a call, so that a page image never runs beside
     /// a save.
     one: Mutex<()>,
     /// The processes started.
     #[cfg(test)]
     started: AtomicUsize,
+    /// The process ID of the last worker started; 0 before the first.
+    #[cfg(test)]
+    last_pid: AtomicU32,
+    /// The name of the thread that started the last worker.
+    #[cfg(test)]
+    spawned_by: SpawnedBy,
     /// The version written in the header.
     #[cfg(test)]
     version: u32,
 }
 
 impl Workers {
+    /// Also outside a runtime: the spawner thread enters the runtime of each
+    /// call.
     pub fn new(command: WorkerCommand, deadlines: Deadlines) -> Workers {
+        #[cfg(test)]
+        let spawned_by = SpawnedBy::default();
+        #[cfg(test)]
+        let spawner = start_spawner(command, Arc::clone(&spawned_by));
+        #[cfg(not(test))]
+        let spawner = start_spawner(command);
         Workers {
-            command,
             deadlines,
+            spawner,
             one: Mutex::new(()),
             #[cfg(test)]
             started: AtomicUsize::new(0),
+            #[cfg(test)]
+            last_pid: AtomicU32::new(0),
+            #[cfg(test)]
+            spawned_by,
             #[cfg(test)]
             version: PROTOCOL_VERSION,
         }
     }
 
     /// Sends one request with its bytes frames to a new worker, and returns
-    /// its answer. A worker that misses the deadline, ends without an
+    /// its answer. The deadline starts with the order to start the worker.
+    /// A worker that is not started, misses the deadline, ends without an
     /// answer, or answers anything but one complete answer to this request
     /// and then ends with success, is `Crashed`, and is killed.
     pub async fn call(
@@ -171,11 +219,21 @@ impl Workers {
         let json = serde_json::to_vec(&header).map_err(|_| WorkerFailure::Crashed)?;
 
         let _one = self.one.lock().await;
-        let mut child = self.spawn().map_err(|_| WorkerFailure::Crashed)?;
+        let limit = self.deadlines.of(deadline);
+        let begun = Instant::now();
+        // A worker started after its call gave up is dropped, which kills it.
+        let Ok(Ok(mut child)) = tokio::time::timeout(limit, self.start()).await else {
+            return Err(WorkerFailure::Crashed);
+        };
         #[cfg(test)]
-        self.started.fetch_add(1, Ordering::SeqCst);
+        {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.last_pid
+                .store(child.id().unwrap_or_default(), Ordering::SeqCst);
+        }
         let talk = exchange(&mut child, &json, &bytes, &header.request);
-        let result = tokio::time::timeout(self.deadlines.of(deadline), talk)
+        let left = limit.saturating_sub(begun.elapsed());
+        let result = tokio::time::timeout(left, talk)
             .await
             .unwrap_or(Err(WorkerFailure::Crashed));
         if matches!(result, Err(WorkerFailure::Crashed)) {
@@ -185,26 +243,20 @@ impl Workers {
         result
     }
 
-    fn spawn(&self) -> io::Result<Child> {
-        if self.command.program.as_os_str().is_empty() {
-            return Err(io::ErrorKind::NotFound.into());
+    /// Asks the spawner thread for a worker, in the runtime of this call.
+    async fn start(&self) -> Result<Child, WorkerFailure> {
+        let Some(spawner) = &self.spawner else {
+            return Err(WorkerFailure::Crashed);
+        };
+        let handle = Handle::try_current().map_err(|_| WorkerFailure::Crashed)?;
+        let (reply, answer) = oneshot::channel();
+        spawner
+            .send(SpawnOrder { handle, reply })
+            .map_err(|_| WorkerFailure::Crashed)?;
+        match answer.await {
+            Ok(Ok(child)) => Ok(child),
+            _ => Err(WorkerFailure::Crashed),
         }
-        let mut command = Command::new(&self.command.program);
-        command
-            .args(&self.command.args)
-            .env_clear()
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            if let Some(root) = std::env::var_os("SystemRoot") {
-                command.env("SystemRoot", root);
-            }
-        }
-        command.spawn()
     }
 
     /// The number of processes started.
@@ -213,12 +265,96 @@ impl Workers {
         self.started.load(Ordering::SeqCst)
     }
 
+    /// The process ID of the last worker started.
+    #[cfg(test)]
+    pub(crate) fn last_pid(&self) -> Option<u32> {
+        match self.last_pid.load(Ordering::SeqCst) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
+    /// The name of the thread that started the last worker.
+    #[cfg(test)]
+    pub(crate) fn spawned_by(&self) -> Option<String> {
+        self.spawned_by.lock().unwrap().clone()
+    }
+
     /// Writes another version in the header.
     #[cfg(test)]
     pub(crate) fn with_version(mut self, version: u32) -> Workers {
         self.version = version;
         self
     }
+}
+
+/// Starts the spawner thread, which ends when the `Workers` drop their
+/// sender. `None` where it could not be started.
+fn start_spawner(
+    command: WorkerCommand,
+    #[cfg(test)] spawned_by: SpawnedBy,
+) -> Option<mpsc::Sender<SpawnOrder>> {
+    let (orders, received) = mpsc::channel::<SpawnOrder>();
+    let started = std::thread::Builder::new()
+        .name(SPAWNER_THREAD.to_owned())
+        .spawn(move || {
+            while let Ok(order) = received.recv() {
+                // A call that ended while its order waited needs no worker.
+                if order.reply.is_closed() {
+                    continue;
+                }
+                // Held until the worker is sent, or dropped where its call
+                // is gone: tokio's `Command` and `Child` need the runtime.
+                let _entered = order.handle.enter();
+                #[cfg(test)]
+                let start = || spawn(&command, &spawned_by);
+                #[cfg(not(test))]
+                let start = || spawn(&command);
+                // A panic (a runtime without its drivers) is `Crashed` for
+                // that call, and the thread goes on for the next one. A
+                // process already forked then ends by itself, unreaped.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start))
+                    .unwrap_or_else(|_| Err(io::ErrorKind::Other.into()));
+                // A call that is gone drops the worker, which kills it.
+                let _ = order.reply.send(result);
+            }
+        });
+    match started {
+        Ok(_) => Some(orders),
+        Err(_) => None,
+    }
+}
+
+/// Starts one worker, in the runtime entered.
+fn spawn(
+    command: &WorkerCommand,
+    #[cfg(test)] spawned_by: &std::sync::Mutex<Option<String>>,
+) -> io::Result<Child> {
+    if command.program.as_os_str().is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut process = Command::new(&command.program);
+    process
+        .args(&command.args)
+        .env_clear()
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            process.env("SystemRoot", root);
+        }
+    }
+    let child = process.spawn()?;
+    // Where the fork happened.
+    #[cfg(test)]
+    if let Ok(mut name) = spawned_by.lock() {
+        *name = std::thread::current().name().map(str::to_owned);
+    }
+    Ok(child)
 }
 
 /// Writes the request, reads the answer, then waits for the worker's end.

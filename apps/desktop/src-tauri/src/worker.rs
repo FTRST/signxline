@@ -105,6 +105,7 @@ fn answer(request: Request, frames: Vec<Vec<u8>>) -> Result<Encoded, u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
@@ -390,9 +391,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_killed_worker_is_crashed_and_the_next_works() {
-        // The short deadline only ends the hang.
+        // The deadline only ends the hang. It also covers the start of the
+        // worker, so it is not short.
         let deadlines = Deadlines {
-            render: Duration::from_secs(1),
+            render: Duration::from_secs(10),
             ..Deadlines::all(LONG)
         };
         let workers = Workers::new(command(), deadlines);
@@ -405,6 +407,22 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(failure, WorkerFailure::Crashed);
+        // Killed and reaped: no process has its ID now. (The system gives
+        // IDs out in a cycle, so it isn't another's yet.)
+        let pid = workers.last_pid().expect("a worker was started");
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, test_kill_process};
+
+            let pid = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+            assert_eq!(
+                test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH),
+                "the hung worker still runs"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
 
         let answer = workers
             .call(
@@ -415,6 +433,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(answer.bytes, [b"next".to_vec()]);
+        assert_eq!(workers.started(), 2);
+    }
+
+    /// Every worker is started by the spawner thread, also for a call from
+    /// a thread and a runtime that have ended since: each order brings its
+    /// call's runtime, so none is kept.
+    #[tokio::test]
+    async fn workers_are_started_by_the_spawner_thread() {
+        const SPAWNER: &str = "pdf-worker-spawner";
+        let workers = Arc::new(workers());
+        let theirs = Arc::clone(&workers);
+        let other = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let answer = runtime.block_on(call(&theirs, Echo::default())).unwrap();
+            assert_eq!(answer.bytes, [b"echo".to_vec()]);
+            assert_eq!(theirs.spawned_by().as_deref(), Some(SPAWNER));
+        });
+        other.join().expect("the call on the other thread");
+
+        let answer = call(&workers, Echo::default()).await.unwrap();
+        assert_eq!(answer.bytes, [b"echo".to_vec()]);
+        assert_eq!(workers.spawned_by().as_deref(), Some(SPAWNER));
         assert_eq!(workers.started(), 2);
     }
 
