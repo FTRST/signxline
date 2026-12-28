@@ -125,6 +125,8 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"):
   }
 
   await page.goto(server.origin + "/console/login");
+  // The page focuses this field by itself, in Firefox sometimes late.
+  await expect(page.getByLabel("Email address")).toBeFocused();
   await enter(page.getByLabel("Email address"), "admin@example.test");
   await enter(page.getByLabel("Password"), "change-me-now");
   await press("Sign in");
