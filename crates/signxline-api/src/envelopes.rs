@@ -1280,7 +1280,7 @@ async fn write_rows(
         let released = rows.envelope.sent_at.filter(|_| !held);
         let released = released.map(crate::write::millis);
         let defaults = &rules.notification;
-        crate::notices::start_clocks(target, &mut policy, new.notice, defaults, released)?;
+        crate::notices::start_clocks(target, &mut policy, new.notice, defaults, false, released)?;
     }
     let steps = new.workflow.as_ref().map_or(&[][..], |edit| &edit.steps);
     if let Some(edit) = &new.workflow {

@@ -59,13 +59,16 @@ pub struct CodeFormat {
 }
 
 impl CodeFormat {
+    /// The most characters, as the contract documents it.
+    const MAX: usize = 50;
+
     /// `<`, `>`, `&` and `#` are never allowed.
     pub fn accepts(&self, code: &Secret) -> bool {
         let code = code.expose();
         let has = |test: fn(char) -> bool| code.chars().any(test);
         let special = |c: char| !(c.is_alphabetic() || c.is_ascii_digit() || c.is_whitespace());
         !code.contains(['<', '>', '&', '#'])
-            && code.chars().count() >= self.min as usize
+            && (self.min as usize..=Self::MAX).contains(&code.chars().count())
             && (!self.letter || has(char::is_alphabetic))
             && (!self.digit || has(|c| c.is_ascii_digit()))
             && (!self.special || has(special))
@@ -105,6 +108,8 @@ mod tests {
             (min, "abc", true),
             // Characters, not bytes.
             (min, "äö", false),
+            (any, &"ä".repeat(50), true),
+            (any, &"ä".repeat(51), false),
             (letter, "12-", false),
             (letter, "1ä", true),
             (digit, "abc", false),

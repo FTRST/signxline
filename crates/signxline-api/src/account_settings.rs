@@ -458,12 +458,17 @@ impl<'r> Current<'r> {
                 (None, Origin::Of(value)) => value(&facts),
             });
         }
-        Ok(Current {
+        let current = Current {
             rows,
             values,
             dates: facts.dates,
             stored,
-        })
+        };
+        // Also what no admin could have set together.
+        match current.check() {
+            Ok(()) => Ok(current),
+            Err(_) => Err(EXPIRATIONS.to_owned()),
+        }
     }
 
     /// What `body`, an `accountSettingsInformation`, changes. The error is about

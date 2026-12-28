@@ -32,6 +32,7 @@ on_both_databases! {
     merged_defaults_are_checked,
     enforced_settings_change,
     two_admins_at_once,
+    a_writer_waits_for_another,
     damaged_settings_are_an_error,
     account_with_settings,
 }
@@ -460,17 +461,69 @@ async fn two_admins_at_once() {
     const ROUNDS: u32 = 15;
     let e = env().await;
     let token = e.token_a(&e.admin_a).await;
-    let change = async |name: &str| {
-        for n in 1..=ROUNDS {
-            let path = format!("accountNotification.reminders.{name}");
-            put_ok(&e, &token, &nested(&path, json!(n))).await;
-        }
+    let change = async |name: &str, n: u32| {
+        let path = format!("accountNotification.reminders.{name}");
+        put_ok(&e, &token, &nested(&path, json!(n))).await;
     };
-    tokio::join!(change("reminderDelay"), change("reminderFrequency"));
-    let reminders = &read(&e, &token).await["accountNotification"]["reminders"];
-    assert_eq!(reminders["reminderDelay"], ROUNDS.to_string());
-    assert_eq!(reminders["reminderFrequency"], ROUNDS.to_string());
+    // After each round: a later one would hide what an earlier one lost.
+    for n in 1..=ROUNDS {
+        tokio::join!(change("reminderDelay", n), change("reminderFrequency", n));
+        let reminders = &read(&e, &token).await["accountNotification"]["reminders"];
+        assert_eq!(reminders["reminderDelay"], n.to_string());
+        assert_eq!(reminders["reminderFrequency"], n.to_string());
+    }
     assert_eq!(changes(&e).await.len(), 2 * ROUNDS as usize);
+}
+
+/// The second writer reads what the first one wrote, although it came while the
+/// first one was still at it.
+async fn a_writer_waits_for_another() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let mut first = e.store.begin().await.unwrap();
+    first.lock_account_settings(e.a.id).await.unwrap();
+    let body = nested("accountNotification.reminders.reminderFrequency", json!(3));
+    let mut second = std::pin::pin!(put(&e, &token, &body));
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        // Until it waits for the row.
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let sql = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                   WHERE locktype = 'tuple' AND relation = 'account'::regclass)";
+        loop {
+            tokio::select! {
+                biased;
+                waits = sqlx::query_scalar::<_, bool>(sql).fetch_one(&pool) => {
+                    if waits.unwrap() {
+                        break;
+                    }
+                }
+                got = &mut second => panic!("it didn't wait: {got:?}"),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                got = &mut second => panic!("it didn't wait: {got:?}"),
+            }
+        }
+        pool.close().await;
+    }
+    let settings = json!({"version": 1, "notification": {"reminderDelay": 2}});
+    first.set_account_settings(e.a.id, &settings).await.unwrap();
+    let (committed, got) = tokio::join!(first.commit(), second);
+    committed.unwrap();
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let mut tx = e.store.begin().await.unwrap();
+    assert_eq!(
+        tx.lock_account_settings(e.a.id).await.unwrap(),
+        json!({"version": 1, "notification": {"reminderDelay": 2, "reminderFrequency": 3}})
+    );
+    drop(tx);
+    let [change] = &changes(&e).await[..] else {
+        panic!("one record");
+    };
+    let recorded = json!({
+        "accountNotification.reminders.reminderFrequency": {"old": 0, "new": 3},
+    });
+    assert_eq!(change.details, recorded);
 }
 
 /// Not shown, but no error while they ask for nothing.
@@ -688,6 +741,11 @@ async fn damaged_settings_are_an_error() {
         json!({"settings": {}}),
         json!({"version": 2, "settings": {}}),
         json!({"version": 1, "tabs": "all"}),
+        // Each value is one that can be set, but not with the others.
+        json!({"version": 1, "notification":
+            {"expireEnabled": true, "expireAfter": 0, "expireWarn": 0}}),
+        json!({"version": 1, "notification":
+            {"expireEnabled": true, "expireAfter": 20, "expireWarn": 20}}),
     ] {
         let mut tx = e.store.begin().await.unwrap();
         tx.set_account_settings(e.a.id, &damaged).await.unwrap();

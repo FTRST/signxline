@@ -1327,13 +1327,20 @@ async fn access_code_format() {
         "specialCharacterRequired": true,
     }}))
     .await;
-    let id = create(&e, &token, "created", with_codes(1, &["1", "2"])).await;
+    let unchecked = "2".repeat(51);
+    let id = create(&e, &token, "created", with_codes(1, &["1", &unchecked])).await;
     let first = recipient(&e, id, 1).await.access_code_hash;
     e.set_settings(&json!({"accessCodeFormat": {"formatRequired": true}}))
         .await;
 
     let envelopes = e.envelope_count().await;
-    for code in POOR.into_iter().chain(["marker-7<", "marker-7#"]) {
+    // Codes are documented with 50 characters at most.
+    let longest = format!("marker-7{}", "ä".repeat(42));
+    let long = format!("{longest}ä");
+    for code in POOR
+        .into_iter()
+        .chain(["marker-7<", "marker-7#", long.as_str()])
+    {
         for status in ["created", "sent"] {
             let body = json!({
                 "status": status,
@@ -1357,16 +1364,16 @@ async fn access_code_format() {
         }
     }
     assert_eq!(e.envelope_count().await, envelopes);
-    create(&e, &token, "sent", with_codes(1, &[GOOD])).await;
+    create(&e, &token, "sent", with_codes(1, &[GOOD, &longest])).await;
 
-    let (_, added) = post(&e, &token, id, with_codes(3, &[POOR[0], GOOD])).await;
+    let (_, added) = post(&e, &token, id, with_codes(3, &[POOR[0], GOOD, &long])).await;
     let codes: Vec<_> = added["signers"]
         .as_array()
         .unwrap()
         .iter()
         .map(item_code)
         .collect();
-    assert_eq!(codes, [BAD, ""]);
+    assert_eq!(codes, [BAD, "", BAD]);
     assert!(!added.to_string().contains(POOR[0]));
     // A change, an addition by `PUT`, and the code that is there already.
     let body = json!({"signers": [
@@ -1384,6 +1391,11 @@ async fn access_code_format() {
     let row = recipient(&e, id, 1).await;
     assert_eq!(row.note.as_deref(), Some("Kept"));
     assert!(row.access_code_hash == first);
+    for (code, expected) in [(&long, BAD), (&longest, "")] {
+        let body = json!({"signers": [{"recipientId": "2", "accessCode": code}]});
+        let (_, changed) = put(&e, &token, id, body).await;
+        assert_eq!(result_codes(&changed), [expected]);
+    }
     // One without a code needs none.
     let clear = json!({"signers": [{"recipientId": "2", "accessCode": ""}]});
     let (_, cleared) = put(&e, &token, id, clear).await;

@@ -154,7 +154,11 @@ that without `true` the account's default counts. So:
   default. While an account hasn't set its expiry, the operator's
   `api.default_expiry_days` counts, also after the operator changes it.
 - A draft follows the account until it is sent. The send stores the values (D-0252),
-  so a later change never touches an envelope that is out.
+  so a later change never touches an envelope that is out. A later `PUT` of its
+  reminders alone keeps the expiry it was sent with. Only a `PUT` with
+  `useAccountDefaults` `true` asks for the account's values of that day.
+- A `notification` that gives nothing, such as `{}`, means the account's defaults on a
+  draft and the values it was sent with on an envelope that is out.
 - `userOverrideEnabled` is fixed at `true`. `smartReminderEnabled` and
   `maximumReminderCount` are refused if they ask for something, as on an envelope.
 
@@ -164,7 +168,7 @@ that without `true` the account's default counts. So:
 goes away.
 
 **Access codes.** With `formatRequired` `true`, a code needs at least `minimumLength`
-characters (0 to 50, as codes are documented with at most 50), a letter, a digit
+characters (0 to 50) and at most 50, as codes are documented, a letter, a digit
 0–9 and a special character where asked. A special character is neither a letter, a
 digit nor white space. As documented, the code can't hold `<`, `>`, `&` or `#`. A bad
 code is `INVALID_REQUEST_PARAMETER` on that recipient, or on the create. The

@@ -2095,7 +2095,8 @@ where
             released.or(envelope.sent_at.map(millis))
         };
         let defaults = &fresh.rules()?.notification;
-        crate::notices::start_clocks(target, &mut policy, change.notice, defaults, base)?;
+        let was_sent = fresh.envelope.sent_at.is_some();
+        crate::notices::start_clocks(target, &mut policy, change.notice, defaults, was_sent, base)?;
     }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
@@ -2554,7 +2555,7 @@ async fn apply_locked(
     if dispatched {
         let now = Some(millis(target.now));
         let defaults = rules(&mut *tx, target.state, account).await?.notification;
-        crate::notices::start_clocks(target, &mut policy, None, &defaults, now)?;
+        crate::notices::start_clocks(target, &mut policy, None, &defaults, true, now)?;
     }
     let mut policy = policy.ok_or(ApiError::Internal)?;
     if envelope.sent_at.is_none() {
