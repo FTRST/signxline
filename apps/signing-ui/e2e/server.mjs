@@ -259,7 +259,7 @@ email:
       // Links name the OAuth host, for which port 443 is assumed.
       return origin + new URL(made.url).pathname;
     }
-    return { send, draft, visit, origin, parent, close };
+    return { call, send, draft, visit, origin, parent, close };
   } catch (error) {
     await close();
     throw error;

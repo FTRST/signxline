@@ -32,6 +32,15 @@ interface Entry extends Picture { stop: AbortController }
 
 const key = (q: ImageQuery) => JSON.stringify([account(), q.id, q.revision, q.documentId, q.page, q.width]);
 
+let retained = 0;
+let running = 0;
+
+export function retainedImages(): number { return retained; }
+
+function sample() {
+  window.dispatchEvent(new CustomEvent("console-images", { detail: { running, retained: retainedImages() } }));
+}
+
 /** Loads and holds what is wanted, at most three images, and nothing else. */
 export class Pictures {
   private held = shallowReactive(new Map<string, Entry>());
@@ -66,7 +75,11 @@ export class Pictures {
     const entry = this.held.get(k);
     this.held.delete(k);
     entry?.stop.abort();
-    if (entry?.url) URL.revokeObjectURL(entry.url);
+    if (entry?.url) {
+      URL.revokeObjectURL(entry.url);
+      retained--;
+      sample();
+    }
   }
 
   private pump() {
@@ -82,9 +95,15 @@ export class Pictures {
     const live = () => this.held.get(k) === entry;
     this.held.set(k, entry);
     this.running++;
+    running++;
+    sample();
     try {
       const blob = await image(query, entry.stop.signal);
-      if (live()) this.held.set(k, { ...entry, url: URL.createObjectURL(blob) });
+      if (live()) {
+        this.held.set(k, { ...entry, url: URL.createObjectURL(blob) });
+        retained++;
+        sample();
+      }
     } catch (error) {
       if (!live()) return;
       if (error instanceof Refused && error.wait !== undefined) this.later(k, error.wait);
@@ -94,6 +113,8 @@ export class Pictures {
       }
     } finally {
       this.running--;
+      running--;
+      sample();
       this.pump();
     }
   }
