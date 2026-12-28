@@ -23,6 +23,8 @@ on_both_databases! {
     changed_by_put,
     put_refuses_by_name,
     put_needs_a_template,
+    listed,
+    list_refuses_bad_values,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -439,4 +441,178 @@ async fn put_needs_a_template() {
         .await;
     assert_eq!(error_code(&answer), "ENVELOPE_DOES_NOT_EXIST", "{answer}");
     assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA");
+}
+
+async fn list(e: &Env, token: &str, query: &str) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, &format!("/templates{query}"));
+    let (status, _, body) = e
+        .call(
+            "Templates_GetTemplates",
+            Method::GET,
+            &path,
+            Some(token),
+            None,
+        )
+        .await;
+    (status, body)
+}
+
+fn listed_names(answer: &Value) -> Vec<String> {
+    answer["envelopeTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Puts the template in the recycle bin through the store, until the folder
+/// move takes templates (D-0212).
+async fn to_bin(e: &Env, id: EnvelopeId) {
+    let viewer = e.admin_viewer();
+    let mut tx = e.store.begin().await.unwrap();
+    let mut row = tx
+        .get_envelope(e.a.id, id, &viewer, EnvelopeKind::Template)
+        .await
+        .unwrap()
+        .unwrap();
+    row.folder = signxline_core::envelope::Folder::RecycleBin;
+    row.deleted_at = Some(row.last_status_at);
+    let version = row.version;
+    assert!(
+        tx.update_with_policy(e.a.id, &viewer, &row, version, None)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn listed() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut ids = Vec::new();
+    for name in ["Beta NDA", "alpha nda", "Gamma", "Old NDA"] {
+        let mut body = definition();
+        body["name"] = json!(name);
+        ids.push(create(&e, &token, &body).await);
+        e.clock.advance(time::Duration::minutes(1));
+    }
+    to_bin(&e, ids[3]).await;
+    // An envelope is not a template, and another member's template is not
+    // listed for the sender.
+    let draft = json!({"status": "created", "emailSubject": "x"});
+    let path = account_path(e.a.id, "/envelopes");
+    let (status, _, _) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &path,
+            Some(&token),
+            Some(&draft),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let other = e.other_sender().await;
+    let mut body = definition();
+    body["name"] = json!("Theirs");
+    create(&e, &other, &body).await;
+
+    let (status, answer) = list(&e, &token, "").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(listed_names(&answer), ["Beta NDA", "Gamma", "alpha nda"]);
+    assert_eq!(answer["resultSetSize"], "3");
+    assert_eq!(answer["totalSetSize"], "3");
+    assert_eq!(answer["startPosition"], "0");
+    assert_eq!(answer["endPosition"], "2");
+    let first = &answer["envelopeTemplates"][0];
+    assert_eq!(first["templateId"], ids[0].to_string());
+    assert_eq!(first["uri"], format!("/templates/{}", ids[0]));
+    assert_eq!(first["shared"], "false");
+    assert!(first.get("recipients").is_none(), "{first}");
+    assert!(first.get("documents").is_none(), "{first}");
+    assert!(first.get("customFields").is_none(), "{first}");
+
+    // include, order, search, paging and the bin.
+    let (_, answer) = list(&e, &token, "?include=recipients,documents,custom_fields").await;
+    let first = &answer["envelopeTemplates"][0];
+    assert_eq!(
+        first["recipients"]["signers"][0]["roleName"], "signer",
+        "{first}"
+    );
+    assert_eq!(first["documents"][0]["documentId"], "1", "{first}");
+    assert_eq!(
+        first["customFields"]["textCustomFields"][0]["name"], "A",
+        "{first}"
+    );
+    let (_, answer) = list(&e, &token, "?order_by=modified&order=desc").await;
+    assert_eq!(listed_names(&answer), ["Gamma", "alpha nda", "Beta NDA"]);
+    let (_, answer) = list(&e, &token, "?order_by=NAME&order=DESC").await;
+    assert_eq!(listed_names(&answer), ["alpha nda", "Gamma", "Beta NDA"]);
+    let (_, answer) = list(&e, &token, "?search_text=nDa").await;
+    assert_eq!(listed_names(&answer), ["Beta NDA", "alpha nda"]);
+    assert_eq!(answer["totalSetSize"], "2");
+    let (_, answer) = list(&e, &token, "?search_text=").await;
+    assert_eq!(answer["totalSetSize"], "3");
+    let (_, answer) = list(&e, &token, "?start_position=1&count=1").await;
+    assert_eq!(listed_names(&answer), ["Gamma"]);
+    assert_eq!(answer["startPosition"], "1");
+    assert_eq!(answer["endPosition"], "1");
+    assert_eq!(answer["totalSetSize"], "3");
+    let (_, answer) = list(&e, &token, "?start_position=9").await;
+    assert_eq!(answer["envelopeTemplates"], json!([]));
+    assert_eq!(answer["resultSetSize"], "0");
+    for bin in ["recylebin", "recyclebin", "templates,RecycleBin"] {
+        let (_, answer) = list(&e, &token, &format!("?folder_types={bin}")).await;
+        assert_eq!(listed_names(&answer), ["Old NDA"], "{bin}");
+        assert!(answer["envelopeTemplates"][0]["deletedDateTime"].is_string());
+    }
+    let (_, answer) = list(&e, &token, "?folder_types=templates&shared_by_me=true").await;
+    assert_eq!(answer["totalSetSize"], "3");
+    // An admin sees the account's; the other member only theirs.
+    let admin = e.token_a(&e.admin_a).await;
+    let (_, answer) = list(&e, &admin, "").await;
+    assert_eq!(answer["totalSetSize"], "4");
+    let (_, answer) = list(&e, &other, "").await;
+    assert_eq!(listed_names(&answer), ["Theirs"]);
+    // Using a template moves it up the `used` order; never used come last.
+    let mut tx = e.store.begin().await.unwrap();
+    let at = time::OffsetDateTime::now_utc();
+    for (id, at) in [(ids[2], at), (ids[1], at + time::Duration::seconds(1))] {
+        assert!(
+            tx.use_template(e.a.id, &e.admin_viewer(), id, EnvelopeKind::Template, at)
+                .await
+                .unwrap()
+        );
+    }
+    tx.commit().await.unwrap();
+    let (_, answer) = list(&e, &token, "?order_by=used&order=desc").await;
+    assert_eq!(listed_names(&answer), ["alpha nda", "Gamma", "Beta NDA"]);
+    assert!(answer["envelopeTemplates"][0]["lastUsed"].is_string());
+    let (_, answer) = list(&e, &token, "?order_by=used").await;
+    assert_eq!(listed_names(&answer), ["Gamma", "alpha nda", "Beta NDA"]);
+}
+
+async fn list_refuses_bad_values() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let long = "a".repeat(49);
+    let fine = "é".repeat(48);
+    for query in [
+        format!("?search_text={long}"),
+        "?order=up".to_owned(),
+        "?order_by=sender".to_owned(),
+        "?count=-1".to_owned(),
+        "?count=%2B1".to_owned(),
+        "?start_position=x".to_owned(),
+        "?count=1&count=2".to_owned(),
+    ] {
+        let (status, answer) = list(&e, &token, &query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {answer}");
+        assert_eq!(error_code(&answer), BAD, "{query}");
+    }
+    let (status, answer) = list(&e, &token, &format!("?search_text={fine}")).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    // A count above the largest is read as the largest.
+    let (status, _) = list(&e, &token, "?count=999999").await;
+    assert_eq!(status, StatusCode::OK);
 }

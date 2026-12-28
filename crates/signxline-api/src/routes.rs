@@ -1058,7 +1058,7 @@ fn handler_for(
         // The template operations (Plan 2.1) answer `NOT_IMPLEMENTED_IN_THIS_RELEASE`
         // until their handlers land in `crate::templates`.
         Operation::TemplatesPostTemplates => post(crate::templates::create_template),
-        Operation::TemplatesGetTemplates => get(unsupported).layer(axum::Extension(op)),
+        Operation::TemplatesGetTemplates => get(crate::templates::list_templates),
         Operation::TemplatesGetTemplate => get(crate::templates::get_template),
         Operation::TemplatesPutTemplate => put(crate::templates::put_template).route_layer(small),
         Operation::DocumentsGetTemplateDocuments => get(unsupported).layer(axum::Extension(op)),

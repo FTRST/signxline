@@ -225,6 +225,30 @@ pub struct EnvelopeFilter {
     pub count: u32,
 }
 
+/// What `list_templates` sorts by (spec §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateOrder {
+    /// The name, byte by byte.
+    Name,
+    /// When the template was last changed.
+    Modified,
+    /// When it was last used; a template never used comes last.
+    Used,
+}
+
+/// The filters of `list_templates` (spec §3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateFilter {
+    /// Part of the name, ASCII letters in any case; `None` matches all.
+    pub search: Option<String>,
+    /// The recycle bin instead of the templates outside it.
+    pub recycle_bin: bool,
+    pub order: TemplateOrder,
+    pub descending: bool,
+    pub start: u32,
+    pub count: u32,
+}
+
 /// The result of `purge_draft`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Purge {

@@ -1396,6 +1396,9 @@ enum Kind {
     /// account's, or another sender's for a non-admin, does not exist
     /// (`TEMPLATE_DOES_NOT_EXIST`, D-0217).
     Template,
+    /// The list of templates (Plan 2.1): it answers `200` and leaves out a
+    /// template the caller may not see.
+    TemplateList,
 }
 
 /// What an operation's request carries beyond its path.
@@ -1949,7 +1952,9 @@ fn case(op: Operation) -> Case {
         Operation::TemplatesPostTemplates => {
             Case::new(Method::POST, "/templates", Kind::Create).body(|_| json!({"name": "T"}))
         }
-        Operation::TemplatesGetTemplates => Case::new(Method::GET, "/templates", Kind::Refused),
+        Operation::TemplatesGetTemplates => {
+            Case::new(Method::GET, "/templates", Kind::TemplateList)
+        }
         Operation::TemplatesGetTemplate => {
             Case::new(Method::GET, "/templates/{templateId}", Kind::Template)
         }
@@ -2349,7 +2354,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     }
     // A template operation is called on templates `ta` and `tb`, made the
     // same way; every other on `ea` and `eb`.
-    let (ta, tb) = if c.kind == Kind::Template {
+    let (ta, tb) = if matches!(c.kind, Kind::Template | Kind::TemplateList) {
         (
             create_template(e, e.a, &t.a1).await,
             create_template(e, e.b, &t.b1).await,
@@ -2358,7 +2363,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         (ea.clone(), eb.clone())
     };
     let mut before = snapshot(e, t, &ea, &eb).await;
-    if c.kind == Kind::Template {
+    if matches!(c.kind, Kind::Template | Kind::TemplateList) {
         before.extend(template_snapshot(e, t, &ta, &tb).await);
     }
 
@@ -2429,7 +2434,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 );
             }
         }
-        Kind::Filtered => {
+        Kind::Filtered | Kind::TemplateList => {
             for (token, envelope, who) in hidden {
                 let res = call(e, c, e.a, envelope, token).await;
                 let what = format!("{name}: {who}");
@@ -2458,7 +2463,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         Kind::AccountRead | Kind::Create => {}
     }
     let mut after = snapshot(e, t, &ea, &eb).await;
-    if c.kind == Kind::Template {
+    if matches!(c.kind, Kind::Template | Kind::TemplateList) {
         after.extend(template_snapshot(e, t, &ta, &tb).await);
     }
     for ((what, was), (_, now)) in before.iter().zip(&after) {
@@ -2467,7 +2472,12 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
 
     // The same calls with the right tokens.
     match c.kind {
-        Kind::Envelope | Kind::Private | Kind::Filtered | Kind::Move | Kind::Template => {
+        Kind::Envelope
+        | Kind::Private
+        | Kind::Filtered
+        | Kind::Move
+        | Kind::Template
+        | Kind::TemplateList => {
             for (account, envelope, token, who) in
                 [(e.a, &ta, &t.a1, "a1 on ea"), (e.b, &tb, &t.b1, "b1 on eb")]
             {

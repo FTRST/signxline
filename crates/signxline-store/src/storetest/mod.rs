@@ -54,6 +54,7 @@ macro_rules! cases {
 const CASES: &[(&str, Case)] = cases![
     a_template_is_not_an_envelope,
     template_rows_are_kept,
+    templates_are_listed,
     account_roundtrip,
     user_email_lookup_case_insensitive,
     duplicate_email_conflicts,
@@ -8571,5 +8572,207 @@ async fn template_rows_are_kept(store: Arc<dyn Store>) {
         .unwrap()
         .is_none()
     );
+    tx.commit().await.unwrap();
+}
+
+async fn templates_are_listed(store: Arc<dyn Store>) {
+    use crate::{TemplateFilter, TemplateOrder};
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let o = team(&store, "B").await;
+    let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    // (name, changed, used, in the bin, account)
+    let specs: [(&str, i64, Option<i64>, bool, &Team); 6] = [
+        ("Beta NDA", 3, Some(5), false, &t),
+        ("alpha nda", 1, None, false, &t),
+        ("Gamma", 2, Some(9), false, &t),
+        ("Nda Ünïcode", 4, None, false, &t),
+        ("Deleted NDA", 5, None, true, &t),
+        ("Other NDA", 6, None, false, &o),
+    ];
+    // An envelope is never listed as a template.
+    let plain = envelope(&t, at);
+    let mut ids = Vec::new();
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &plain).await.unwrap();
+    for (name, changed, used, bin, team) in specs {
+        let mut tpl = envelope(team, at);
+        tpl.kind = crate::EnvelopeKind::Template;
+        if bin {
+            tpl.folder = Folder::RecycleBin;
+            tpl.deleted_at = Some(at);
+        }
+        tx.insert_envelope(team.account.id, &tpl).await.unwrap();
+        let row = TemplateRow {
+            envelope_id: tpl.id,
+            name: name.to_owned(),
+            description: String::new(),
+            changed_by: team.sender.id,
+            changed_at: at + ms(changed),
+            last_used_at: used.map(|u| at + ms(u)),
+        };
+        assert!(
+            tx.insert_template_row(
+                team.account.id,
+                &team.sender(),
+                tpl.id,
+                crate::EnvelopeKind::Template,
+                &row
+            )
+            .await
+            .unwrap()
+        );
+        ids.push(tpl.id);
+    }
+    let filter = |search: Option<&str>, order, descending, bin| TemplateFilter {
+        search: search.map(str::to_owned),
+        recycle_bin: bin,
+        order,
+        descending,
+        start: 0,
+        count: 100,
+    };
+    let names = |rows: &[(EnvelopeRow, TemplateRow)]| {
+        rows.iter().map(|(_, r)| r.name.clone()).collect::<Vec<_>>()
+    };
+    // By name, byte by byte: capitals first.
+    let (rows, total) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Name, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&rows),
+        ["Beta NDA", "Gamma", "Nda Ünïcode", "alpha nda"]
+    );
+    assert_eq!(total, 4);
+    assert!(
+        rows.iter()
+            .all(|(e, r)| e.id == r.envelope_id && e.kind == crate::EnvelopeKind::Template)
+    );
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Name, true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&rows),
+        ["alpha nda", "Nda Ünïcode", "Gamma", "Beta NDA"]
+    );
+    // By change, and by use with never used last in both directions.
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Modified, true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&rows),
+        ["Nda Ünïcode", "Beta NDA", "Gamma", "alpha nda"]
+    );
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Used, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows)[..2], ["Beta NDA", "Gamma"]);
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Used, true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows)[..2], ["Gamma", "Beta NDA"]);
+    // Search: ASCII letters in any case, the text taken as it is (no
+    // wildcards), only outside the bin unless the bin is asked for.
+    let (rows, total) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(Some("nDa"), TemplateOrder::Name, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Beta NDA", "Nda Ünïcode", "alpha nda"]);
+    assert_eq!(total, 3);
+    for nothing in ["%", "_", "ÜNÏ", "nda%"] {
+        let (rows, total) = tx
+            .list_templates(
+                t.account.id,
+                &t.sender(),
+                &filter(Some(nothing), TemplateOrder::Name, false, false),
+            )
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "{nothing}");
+        assert_eq!(total, 0);
+    }
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(Some("Ünï"), TemplateOrder::Name, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Nda Ünïcode"]);
+    let (rows, total) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Name, false, true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Deleted NDA"]);
+    assert_eq!(total, 1);
+    // start and count; the total ignores them.
+    let mut paged = filter(None, TemplateOrder::Name, false, false);
+    paged.start = 1;
+    paged.count = 2;
+    let (rows, total) = tx
+        .list_templates(t.account.id, &t.sender(), &paged)
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Gamma", "Nda Ünïcode"]);
+    assert_eq!(total, 4);
+    // Another member sees none of the sender's; an admin sees all; another
+    // account sees only its own.
+    let all = filter(None, TemplateOrder::Name, false, false);
+    let (rows, total) = tx
+        .list_templates(t.account.id, &t.other(), &all)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(total, 0);
+    let (_, total) = tx
+        .list_templates(t.account.id, &t.admin(), &all)
+        .await
+        .unwrap();
+    assert_eq!(total, 4);
+    let (rows, _) = tx
+        .list_templates(o.account.id, &o.sender(), &all)
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Other NDA"]);
+    let (rows, _) = tx
+        .list_templates(o.account.id, &t.sender(), &all)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(ids.len(), 6);
     tx.commit().await.unwrap();
 }

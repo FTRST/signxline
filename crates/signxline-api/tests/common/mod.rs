@@ -1832,6 +1832,8 @@ fault_tx! {
 
     list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    list_templates(account: AccountId, viewer: &Viewer, filter: &signxline_store::TemplateFilter)
+        -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
     envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)

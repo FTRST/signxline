@@ -1124,6 +1124,37 @@ fn push_list_where(
     }
 }
 
+/// Appends the `FROM` and `WHERE` of `list_templates`: the account, the viewer
+/// (its sender, or an admin), the kind, the folder and the name searched,
+/// every value a bound parameter. `lower` changes ASCII letters only on both
+/// databases.
+fn push_template_where(
+    q: &mut QueryBuilder<Sqlite>,
+    account: AccountId,
+    viewer: &Viewer,
+    f: &crate::TemplateFilter,
+) {
+    q.push(" FROM envelope e JOIN template t ON t.envelope_id = e.id WHERE e.account_id = ")
+        .push_bind(account.to_string())
+        .push(" AND (")
+        .push_bind(viewer.admin)
+        .push(" OR e.sender_user_id = ")
+        .push_bind(viewer.user.to_string())
+        .push(") AND e.kind = ")
+        .push_bind(EnvelopeKind::Template.as_str())
+        .push(if f.recycle_bin {
+            " AND e.folder = "
+        } else {
+            " AND e.folder <> "
+        })
+        .push_bind(Folder::RecycleBin.as_str());
+    if let Some(search) = &f.search {
+        q.push(" AND instr(lower(t.name), lower(")
+            .push_bind(search.clone())
+            .push(")) > 0");
+    }
+}
+
 /// Appends ` AND <column> IN (?, …)`, one bound parameter per value. An
 /// empty list matches nothing.
 fn push_in(
@@ -2998,6 +3029,47 @@ impl Tx for SqliteTx {
         // rows as the list.
         let mut c = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM envelope");
         push_list_where(&mut c, account, viewer, filter);
+        let total: i64 = c
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok((rows, u64_from_db(total)?))
+    }
+
+    async fn list_templates(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &crate::TemplateFilter,
+    ) -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError> {
+        let mut q = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT {ENVELOPE_COLUMNS}, t.envelope_id, t.name, t.description, t.changed_by,
+                    t.changed_at, t.last_used_at"
+        ));
+        push_template_where(&mut q, account, viewer, filter);
+        let dir = if filter.descending { " DESC" } else { "" };
+        q.push(" ORDER BY ");
+        match filter.order {
+            crate::TemplateOrder::Name => q.push("t.name").push(dir),
+            crate::TemplateOrder::Modified => q.push("t.changed_at").push(dir),
+            // Never used comes last whichever the direction.
+            crate::TemplateOrder::Used => {
+                q.push("(t.last_used_at IS NULL), t.last_used_at").push(dir)
+            }
+        };
+        q.push(r#", e.id LIMIT "#)
+            .push_bind(i64::from(filter.count))
+            .push(" OFFSET ")
+            .push_bind(i64::from(filter.start));
+        let rows = q
+            .build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(|r| Ok((envelope_row(r)?, template_row(r)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut c = QueryBuilder::<Sqlite>::new("SELECT COUNT(*)");
+        push_template_where(&mut c, account, viewer, filter);
         let total: i64 = c
             .build_query_scalar::<i64>()
             .fetch_one(&mut *self.tx)

@@ -152,6 +152,22 @@ reference spells it, `recylebin`) and `include` (`recipients`, `documents`,
 `custom_fields`). It ignores the other filters, so a list can hold more than
 such a filter asks for, as the list of envelopes does.
 
+As built: `count` is 2,000 when absent and 2,000 at most (the reference's
+default limit), `start_position` counts from 0. The list is by name, byte by
+byte, ascending, unless `order_by` and `order` (`asc`, `desc`) say otherwise,
+then by ID. By `used`, a template never used comes last in either direction.
+`search_text` matches part of the name, ASCII letters in any case, the text
+taken as it is (`%` and `_` are no wildcards); other letters match only as
+written, the same on both databases. Empty, it matches every name. A
+`search_text` longer than 48 characters, an `order` or `order_by` the
+reference doesn't list, a number that doesn't parse or a parameter given twice
+is `INVALID_REQUEST_PARAMETER`. `folder_types` naming `recyclebin` or
+`recylebin` lists the templates in the bin instead; its other values are
+ignored. The answer is `envelopeTemplateResults` with `resultSetSize`,
+`totalSetSize`, `startPosition`, `endPosition` and `envelopeTemplates`, each
+item shaped as `Templates_GetTemplate` answers it, recipients and custom fields
+only when `include` names them, and no tabs.
+
 ### 3.2 Not offered
 
 These have no route and answer `RESOURCE_NOT_FOUND`, like every operation
@@ -410,7 +426,7 @@ template is filled and rendered before it is uploaded, as
 | | Decision | Basis |
 |---|---|---|
 | D-0210 | A template is an envelope of another kind that can't be sent. Its parts are rows of the same tables, written through `write.rs`. | Ours (§2.1); agreed: the kind is a required argument of the store's checks, §11 lists every query without `VISIBLE`, a `CHECK` keeps a template from a sent status |
-| D-0211 | 25 template operations (§3.1). Each behaves as its twin does on a draft. The list ignores filters it doesn't read. | The contract; the rule is ours |
+| D-0211 | 25 template operations (§3.1). Each behaves as its twin does on a draft. The list ignores filters it doesn't read; it is by name ascending by default, takes 2,000 at most, searches ASCII letters in any case and puts never-used templates last. | The contract; the rule is ours. The 2,000 is the reference's default limit |
 | D-0212 | A template is deleted and restored through `PUT /folders/{folderId}`, and follows a draft's rules in the bin; `purgeState` on `Templates_PutTemplate` is refused by name. | Ours: the reference says a saved template can be purged with the update method and names no operation |
 | D-0213 | Roles: matched by `roleName` with its case; a role without name and address is left out unless required; a mismatch is `INVALID_USERNAME_FOR_RECIPIENT`. | Documented (troubleshooting page); agreed as documented. Ours: unknown and repeated roles are refused; one `roleName` once per template |
 | D-0214 | Tabs of a role: matched by list, label and document, five types by place; unmatched ones with a place are added. | Documented (composite page, how-to); agreed. Ours: a label without a match and without a place is an error; no label and no place is ignored and logged |

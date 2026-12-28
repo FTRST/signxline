@@ -43,7 +43,8 @@ pub use connect::{
 };
 pub use envelopes::{
     AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeKind,
-    EnvelopeRow, Host, Purge, RecipientRow, SourceDocument, TemplateRow, Viewer,
+    EnvelopeRow, Host, Purge, RecipientRow, SourceDocument, TemplateFilter, TemplateOrder,
+    TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -731,6 +732,15 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         viewer: &Viewer,
         filter: &EnvelopeFilter,
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    /// The account's templates visible to `viewer` that match `filter`, with
+    /// their `template` rows, sorted as `filter` says and then by ID, from
+    /// `filter.start`, at most `filter.count`; and how many match in all.
+    async fn list_templates(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &TemplateFilter,
+    ) -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError>;
 
     // ---------------------------------------------------- consumer disclosure
 

@@ -380,9 +380,11 @@ pub struct TemplateResponse {
     pub envelope_id_stamping: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deleted_date_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recipients: Option<RecipientsResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub documents: Option<Vec<TemplateDocumentResponse>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_fields: Option<CustomFieldsResponse>,
 }
 
@@ -448,17 +450,35 @@ pub async fn get_template(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::TemplateDoesNotExist)?;
-    let mut answer = embedded_response(&mut *tx, &caller, &row, includes).await?;
+    let answer = template_answer(&mut *tx, &caller, &row, own, includes, with_tabs).await?;
+    tx.rollback().await.map_err(store_error)?;
+    Ok(Json(answer))
+}
+
+/// The contract's `envelopeTemplate` of `row` and its `template` row `own`,
+/// with what `includes` names and, with `with_tabs`, each recipient's tabs.
+/// A template purged meanwhile is `ENVELOPE_DOES_NOT_EXIST`, as
+/// [`embedded_response`] answers it.
+async fn template_answer(
+    tx: &mut (dyn signxline_store::Tx + '_),
+    caller: &Caller,
+    row: &signxline_store::EnvelopeRow,
+    own: signxline_store::TemplateRow,
+    includes: Includes,
+    with_tabs: bool,
+) -> Result<TemplateResponse, ApiError> {
+    let kind = EnvelopeKind::Template;
+    let template_id = row.id;
+    let mut answer = embedded_response(&mut *tx, caller, row, includes).await?;
     if with_tabs && let Some(recipients) = answer.recipients.as_mut() {
         let rows = tx
-            .recipients(account, &caller.viewer, template_id, kind)
+            .recipients(caller.account.id, &caller.viewer, template_id, kind)
             .await
             .map_err(store_error)?;
-        let (tabs, sources) = crate::tabs::read_all(&mut *tx, &caller, template_id, kind).await?;
+        let (tabs, sources) = crate::tabs::read_all(&mut *tx, caller, template_id, kind).await?;
         crate::tabs::embed(recipients, &rows, &tabs, &sources)?;
     }
-    tx.rollback().await.map_err(store_error)?;
-    Ok(Json(TemplateResponse {
+    Ok(TemplateResponse {
         template_id: template_id.to_string(),
         uri: template_uri(template_id),
         name: own.name,
@@ -481,5 +501,131 @@ pub async fn get_template(
                 .collect()
         }),
         custom_fields: answer.custom_fields,
+    })
+}
+
+/// `count` of `Templates_GetTemplates` when the request has none, and the
+/// largest: the reference's default limit of 2,000 templates (D-0211).
+pub const TEMPLATE_LIST_COUNT: u32 = 2000;
+
+/// The longest `search_text`, in characters (the reference's limit).
+pub const SEARCH_TEXT_MAX: usize = 48;
+
+/// The query of `GET /templates`: the parameters read (spec §3.1). The others
+/// the contract lists are ignored; one of these given twice does not parse.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct TemplateListQuery {
+    #[serde(default)]
+    pub search_text: Option<String>,
+    #[serde(default)]
+    pub count: Option<String>,
+    #[serde(default)]
+    pub start_position: Option<String>,
+    #[serde(default)]
+    pub order: Option<String>,
+    #[serde(default)]
+    pub order_by: Option<String>,
+    #[serde(default)]
+    pub folder_types: Option<String>,
+    #[serde(default)]
+    pub include: Option<String>,
+}
+
+/// The contract's `envelopeTemplateResults`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateResults {
+    pub result_set_size: String,
+    pub total_set_size: String,
+    pub start_position: String,
+    pub end_position: String,
+    pub envelope_templates: Vec<TemplateResponse>,
+}
+
+/// `Templates_GetTemplates`: the caller's templates (an admin's: the
+/// account's), outside the recycle bin unless `folder_types` names it, by
+/// name unless `order_by` says otherwise (D-0211), with what `include` names
+/// (`recipients`, `documents`, `custom_fields`).
+pub async fn list_templates(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    query: Result<Query<TemplateListQuery>, QueryRejection>,
+) -> Result<Json<TemplateResults>, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::InvalidRequestParameter)?;
+    let filter = template_filter(&query)?;
+    let includes = Includes::parse(query.include.as_deref());
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let (rows, total) = tx
+        .list_templates(caller.account.id, &caller.viewer, &filter)
+        .await
+        .map_err(store_error)?;
+    let mut templates = Vec::with_capacity(rows.len());
+    for (row, own) in rows {
+        // Under READ COMMITTED a purge may commit after the list was read:
+        // that template is gone and is left out.
+        match template_answer(&mut *tx, &caller, &row, own, includes, false).await {
+            Ok(template) => templates.push(template),
+            Err(ApiError::EnvelopeDoesNotExist) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    tx.rollback().await.map_err(store_error)?;
+    Ok(Json(TemplateResults {
+        result_set_size: templates.len().to_string(),
+        total_set_size: total.to_string(),
+        start_position: filter.start.to_string(),
+        end_position: crate::list::end_position(filter.start, templates.len()).to_string(),
+        envelope_templates: templates,
     }))
+}
+
+/// The store filter of `query`. A value that does not parse, a
+/// `search_text` longer than [`SEARCH_TEXT_MAX`], or an `order` or
+/// `order_by` the reference doesn't list is `INVALID_REQUEST_PARAMETER`.
+fn template_filter(query: &TemplateListQuery) -> Result<signxline_store::TemplateFilter, ApiError> {
+    use signxline_store::TemplateOrder;
+    let search = match query.search_text.as_deref() {
+        Some(text) if text.contains(char::REPLACEMENT_CHARACTER) => {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        Some(text) if text.chars().count() > SEARCH_TEXT_MAX => {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        Some("") | None => None,
+        Some(text) => Some(text.to_owned()),
+    };
+    let order = match query.order_by.as_deref().map(str::trim) {
+        None => TemplateOrder::Name,
+        Some(v) if v.eq_ignore_ascii_case("name") => TemplateOrder::Name,
+        Some(v) if v.eq_ignore_ascii_case("modified") => TemplateOrder::Modified,
+        Some(v) if v.eq_ignore_ascii_case("used") => TemplateOrder::Used,
+        Some(_) => return Err(ApiError::InvalidRequestParameter),
+    };
+    let descending = match query.order.as_deref().map(str::trim) {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("asc") => false,
+        Some(v) if v.eq_ignore_ascii_case("desc") => true,
+        Some(_) => return Err(ApiError::InvalidRequestParameter),
+    };
+    // The reference lists `recylebin`; `recyclebin` is read too.
+    let recycle_bin = query.folder_types.as_deref().is_some_and(|raw| {
+        raw.split(',').map(str::trim).any(|item| {
+            item.eq_ignore_ascii_case("recyclebin") || item.eq_ignore_ascii_case("recylebin")
+        })
+    });
+    Ok(signxline_store::TemplateFilter {
+        search,
+        recycle_bin,
+        order,
+        descending,
+        start: query
+            .start_position
+            .as_deref()
+            .map_or(Ok(0), crate::list::parse_number)?,
+        count: query
+            .count
+            .as_deref()
+            .map_or(Ok(TEMPLATE_LIST_COUNT), crate::list::parse_number)?
+            .min(TEMPLATE_LIST_COUNT),
+    })
 }
