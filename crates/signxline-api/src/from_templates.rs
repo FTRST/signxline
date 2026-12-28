@@ -122,6 +122,61 @@ fn check_role_fields(request: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// The fields of an inline template's `envelope` that the create would read
+/// at the top of a request but that the template doesn't take: only
+/// `emailSubject` and `emailBlurb` are taken (spec §6), so any of these with
+/// a value is refused by name rather than dropped (D-0216, our choice).
+const LOST_FROM_INLINE_ENVELOPE: [&str; 10] = [
+    "status",
+    "documents",
+    "recipients",
+    "customFields",
+    "notification",
+    "eventNotification",
+    "workflow",
+    "enforceSignerVisibility",
+    "allowReassign",
+    "envelopeIdStamping",
+];
+
+/// Each inline template's `envelope` gets the create's checks first (a field
+/// the create refuses, such as `anySigner` or `signingLocation` asking for
+/// something, is refused here too), then a field of
+/// [`LOST_FROM_INLINE_ENVELOPE`] with a value is refused by name.
+fn check_inline_envelopes(request: &Value) -> Result<(), ApiError> {
+    let any = crate::templates::field_any_case;
+    for item in any(request, "compositeTemplates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for inline in any(item, "inlineTemplates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(envelope) = any(inline, "envelope").filter(|e| e.is_object()) else {
+                continue;
+            };
+            let bytes =
+                serde_json::to_vec(envelope).map_err(|e| ApiError::internal("envelope", &e))?;
+            let body = crate::json::Body::new(
+                &bytes,
+                crate::contract_names::ContractType::EnvelopeDefinition,
+            )?;
+            crate::fields::check_fields_of(&body)?;
+            if let Some(field) = LOST_FROM_INLINE_ENVELOPE
+                .iter()
+                .copied()
+                .find(|f| any(envelope, f).is_some_and(|v| !v.is_null()))
+            {
+                return Err(ApiError::NotImplementedInThisRelease { field });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A plain definition and what it was made of, or `None` when the request
 /// names no template.
 pub(crate) async fn resolve_request(
@@ -137,6 +192,7 @@ pub(crate) async fn resolve_request(
         return Ok(None);
     }
     check_role_fields(&request)?;
+    check_inline_envelopes(&request)?;
     let ids = from_template::template_ids(&request).map_err(error)?;
     let mut used = Used::default();
     let mut templates = BTreeMap::new();

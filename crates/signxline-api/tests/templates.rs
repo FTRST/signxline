@@ -2471,6 +2471,41 @@ async fn template_and_role_fields_refused() {
         &post_envelope(&e, &token, &composite).await,
         "signingGroupId",
     );
+    // An inline template's `envelope` gives only its subject and message:
+    // what the create would read there, or refuse, is refused by name.
+    let inline_envelope = |envelope: Value| {
+        json!({"status": "created", "compositeTemplates": [{
+            "serverTemplates": [{"sequence": "1", "templateId": id}],
+            "inlineTemplates": [{"sequence": "2", "envelope": envelope}],
+        }]})
+    };
+    for (field, envelope) in [
+        ("anySigner", json!({"anySigner": "true"})),
+        ("status", json!({"emailSubject": "Hi", "Status": "sent"})),
+        (
+            "notification",
+            json!({"notification": {"useAccountDefaults": "false"}}),
+        ),
+        (
+            "eventNotification",
+            json!({"eventNotification": {"url": "https://example.test"}}),
+        ),
+        ("envelopeIdStamping", json!({"envelopeIdStamping": "false"})),
+        ("allowReassign", json!({"allowReassign": false})),
+        (
+            "customFields",
+            json!({"customFields": {"textCustomFields": []}}),
+        ),
+    ] {
+        let got = post_envelope(&e, &token, &inline_envelope(envelope)).await;
+        refused(&got, field);
+    }
+    let mut quiet = inline_envelope(json!({"emailSubject": "Inline", "status": null}));
+    quiet["compositeTemplates"][0]["inlineTemplates"][0]["recipients"] = json!({"signers": [
+        {"recipientId": "1", "roleName": "signer", "name": "Bea", "email": "bea@example.test"},
+    ]});
+    let got = post_envelope(&e, &token, &quiet).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
     // `email` delivery is what the server does anyway.
     let got = post_envelope(&e, &token, &with_role(json!({"deliveryMethod": "email"}))).await;
     assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);

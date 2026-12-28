@@ -2852,7 +2852,13 @@ explicit opt-out.
   a create's recipient before the template is filled (so `signingGroupId`,
   `recipientSignatureProviders` and `deliveryMethod` other than `email` are
   refused by name, as on a create, even on a role that is then left out), and
-  `defaultRecipient` true is refused there too. Refused with
+  `defaultRecipient` true is refused there too. An inline template's
+  `envelope` gives only `emailSubject` and `emailBlurb`: it gets a create's
+  checks, and `status`, `documents`, `recipients`, `customFields`,
+  `notification`, `eventNotification`, `workflow`,
+  `enforceSignerVisibility`, `allowReassign` and `envelopeIdStamping` with
+  any value but `null` are refused by name there, since the create would read
+  them at the top of the request and the template would drop them. Refused with
   `INVALID_REQUEST_PARAMETER`: a template `status` other than `created`, and
   `pdfMetaDataTemplateSequence` on a composite item. Ignored: the query
   parameter `merge_roles_on_draft`, and `templateLocked` and
