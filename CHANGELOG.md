@@ -45,7 +45,8 @@ The desktop app has versions and releases of its own.
     from several with `compositeTemplates`, in JSON or multipart. A role left
     without a name and an address is left out unless the template requires it.
   - A new error code, `TEMPLATE_DOES_NOT_EXIST` (404), and
-    `INVALID_USERNAME_FOR_RECIPIENT` for a role whose name doesn't fit.
+    `INVALID_USERNAME_FOR_RECIPIENT` for a role sent with an email but no
+    name, with a name other than the template's, or required and left empty.
   - Sharing templates, and the template settings for locks, notification and
     workflow, aren't offered yet.
 - **Account settings over the API,** for the account's admins. Without a change

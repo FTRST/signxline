@@ -44,11 +44,11 @@
 - `recipient.template_required` (nullable); `recipient.role_name` already exists since `0018_bulk.sql`
 - table `template` (one row per template: `name`, `description`, who changed it last and when, `last_used_at`)
 
-- [ ] **Step 1: Failing tests.** Store tests: a new envelope has kind `envelope`; an unknown kind is refused; a template cannot take a status other than `created`; a template row holds `name`, `description`, the last change and `last_used_at`; `recipient.template_required` may be empty.
-- [ ] **Step 2:** `cargo test -p signxline-store` — FAIL.
-- [ ] **Step 3:** Write the migration in both drivers, first line `-- oldest-server: this`, as spec §7 says. `make test-pg` starts its own PostgreSQL.
-- [ ] **Step 4:** Add the changelog "Upgrade" note (spec §7): all HTTP servers, schedulers and workers stop for this migration; an older server would read a template as a draft and could send it.
-- [ ] **Step 5:** PASS. Commit: `feat(store): templates as envelopes with a kind`.
+- [x] **Step 1: Failing tests.** Store tests: a new envelope has kind `envelope`; an unknown kind is refused; a template cannot take a status other than `created`; a template row holds `name`, `description`, the last change and `last_used_at`; `recipient.template_required` may be empty.
+- [x] **Step 2:** `cargo test -p signxline-store` — FAIL.
+- [x] **Step 3:** Write the migration in both drivers, first line `-- oldest-server: this`, as spec §7 says. `make test-pg` starts its own PostgreSQL.
+- [x] **Step 4:** Add the changelog "Upgrade" note (spec §7): all HTTP servers, schedulers and workers stop for this migration; an older server would read a template as a draft and could send it.
+- [x] **Step 5:** PASS. Commit: `feat(store): templates as envelopes with a kind`.
 
 ### Task 2: The store — the kind in every check and method
 
@@ -62,10 +62,10 @@
 - `push_list_where` leaves templates out of envelope lists and filters template lists by kind
 - `purge_draft`, `versioned_envelope`, `update_with_policy`, `insert_envelope` take the kind; `update_with_policy` refuses a status change on a template
 
-- [ ] **Step 1: Failing tests.** One test per area of the spec §11 table that a template is left alone by: signing (`hold_session`, `may_fill_in`, `open_signing_link`, `open_recipient_view`, `hand_over`, `session_for_redirect`, `recipients_with_lost_codes`), completion, Connect (`config_row`, `insert_event_notification`, `insert_connect_snapshot`, `append_delivery`), workflow and notice jobs (`notice_cursor`, `lock_due`, `scan_due`, `load_steps`, `save_steps`), lists, purging, envelope writes, bulk send. Plus every method with the wrong kind.
-- [ ] **Step 2:** `cargo test -p signxline-store` — FAIL.
-- [ ] **Step 3:** Change both drivers together; the kind goes in the `VISIBLE` check in the same statement as the account and viewer. `grep` the drivers for `envelope` to find every query of the table and attribute each to the spec §11 table; a query that isn't there is either an envelope-only write or gets the kind too.
-- [ ] **Step 4:** PASS on SQLite and `make test-pg`. Commit: `feat(store): every check and query knows the kind`.
+- [x] **Step 1: Failing tests.** One test per area of the spec §11 table that a template is left alone by: signing (`hold_session`, `may_fill_in`, `open_signing_link`, `open_recipient_view`, `hand_over`, `session_for_redirect`, `recipients_with_lost_codes`), completion, Connect (`config_row`, `insert_event_notification`, `insert_connect_snapshot`, `append_delivery`), workflow and notice jobs (`notice_cursor`, `lock_due`, `scan_due`, `load_steps`, `save_steps`), lists, purging, envelope writes, bulk send. Plus every method with the wrong kind.
+- [x] **Step 2:** `cargo test -p signxline-store` — FAIL.
+- [x] **Step 3:** Change both drivers together; the kind goes in the `VISIBLE` check in the same statement as the account and viewer. `grep` the drivers for `envelope` to find every query of the table and attribute each to the spec §11 table; a query that isn't there is either an envelope-only write or gets the kind too.
+- [x] **Step 4:** PASS on SQLite and `make test-pg`. Commit: `feat(store): every check and query knows the kind`.
 
 ### Task 3: The core — templates on the envelope model
 
@@ -78,8 +78,8 @@
 - the core refuses to send or sign a template; no preparation of a template
 - the `template` table row written on create; `last_used_at` written on use
 
-- [ ] **Step 1: Failing tests.** Sending, signing, completing or purging a template is refused; two recipients of one template with the same `roleName` are refused; `templateRequired` round-trips; creating a template writes its `template` row; using one writes only `last_used_at`.
-- [ ] **Step 2:** FAIL; then implement; PASS. Commit: `feat(core): templates carry roles and are never sent`.
+- [x] **Step 1: Failing tests.** Sending, signing, completing or purging a template is refused; two recipients of one template with the same `roleName` are refused; `templateRequired` round-trips; creating a template writes its `template` row; using one writes only `last_used_at`.
+- [x] **Step 2:** FAIL; then implement; PASS. Commit: `feat(core): templates carry roles and are never sent`.
 
 ### Task 4: The API — the 25 operations
 
@@ -94,9 +94,9 @@
 - the list's filters and `include`; the folders bin (D-0212); `purgeState` on `Templates_PutTemplate` refused by name
 - errors: `TEMPLATE_DOES_NOT_EXIST` for a missing template or one the caller may not see; `ENVELOPE_DOES_NOT_EXIST` for a template ID given to an envelope operation
 
-- [ ] **Step 1: Failing tests.** Each operation's fields read, refused and ignored (spec §3, §4, §11), its errors; the four example programs' requests as each of the four languages builds them; `make api-check`.
-- [ ] **Step 2:** FAIL; then implement the routes; `make api`, `make api-check`.
-- [ ] **Step 3:** PASS. Commit: `feat(api): the 25 template operations`.
+- [x] **Step 1: Failing tests.** Each operation's fields read, refused and ignored (spec §3, §4, §11), its errors; the four example programs' requests as each of the four languages builds them; `make api-check`.
+- [x] **Step 2:** FAIL; then implement the routes; `make api`, `make api-check`.
+- [x] **Step 3:** PASS. Commit: `feat(api): the 25 template operations`.
 
 ### Task 5: Envelope create from templates
 
@@ -110,8 +110,8 @@
 - `templateId` with `templateRoles`; `compositeTemplates`; rules of §5.1 (an unfilled role left out, audit event naming the roles left out, error when required), §5.2 (an item without label and place ignored and logged; a label that matches nothing and has no place is an error), §6; limits of §7 (1000 composite templates, 100 different stored templates)
 - the envelope gets copies: it never depends on a template afterwards
 
-- [ ] **Step 1: Failing tests.** Each row of the §5.1 table; each rule of §5.2 and §6; the limits of §7; the created envelope can be sent and signed.
-- [ ] **Step 2:** FAIL; then implement; PASS. Commit: `feat(core): an envelope made from templates`.
+- [x] **Step 1: Failing tests.** Each row of the §5.1 table; each rule of §5.2 and §6; the limits of §7; the created envelope can be sent and signed.
+- [x] **Step 2:** FAIL; then implement; PASS. Commit: `feat(core): an envelope made from templates`.
 
 ### Task 6: Docs and checks
 
@@ -120,6 +120,6 @@
 - Test: `crates/signxline-api/tests/` (decisions and matrix checks if they exist)
 
 - [x] **Step 1:** Write the decisions entries and the matrix rows from the spec's §9 table; the changelog entries.
-- [ ] **Step 2:** Run the gate on GitHub: push the branch, report the run's address; `make lint`, `make api-check`, `make test-pg`, `make test-convert` where conversion changed.
+- [x] **Step 2:** Run the gate on GitHub: push the branch, report the run's address; `make lint`, `make api-check`, `make test-pg`, `make test-convert` where conversion changed.
 - [ ] **Step 3:** Run the review rounds of the `requesting-code-review` skill; fix findings; commit.
 - [ ] **Step 4:** Ask the user before opening the pull request (`Closes #11`).

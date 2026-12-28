@@ -12,7 +12,8 @@
 - **Beside it:** [Plan 2.2](2026-12-26-signxline-plan-2.2-template-format-design.md)
   (merged) and [Plan 2.5](2026-12-26-signxline-plan-2.5-workflow-features-design.md)
   (merged, #101)
-- **Sources:** the code of `main` at `db89909`; DocuSign's MIT-licensed
+- **Sources:** the code of `main` at `db89909`, and from Task 6 on at
+  `fa39aea` (merged in, with Plan 3.5); DocuSign's MIT-licensed
   `esignature.rest.swagger-v2.1.json` at commit
   `858a3ae59b0edbc8beea4fa3a6d7fe803833dd68` (the file of `api/README.md`); the
   public pages below, read 2026-12-26; the MIT-licensed example programs at

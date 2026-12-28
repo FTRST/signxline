@@ -2909,11 +2909,11 @@ explicit opt-out.
   template field with an account field's name gives it its value. A type of
   field the account turned off after a template got one stays on the
   template, and a create from it is refused with `ACCOUNT_LACKS_PERMISSIONS`,
-  as any create that adds that type. A template's documents are read one by one: `combined`,
-  `archive` and `certificate` are refused by name. Its page images are
-  rendered when asked, as a draft's before preparation, and its documents
-  answer no `pages`. A request may name 1,000 composite items and 100
-  different stored templates.
+  as any create that adds that type. A template's documents are read one by
+  one: `combined`, `archive` and `certificate` are refused by name. Its page
+  images are rendered when asked, as a draft's before preparation, and its
+  documents answer no `pages`. A request may name 1,000 composite items and
+  100 different stored templates.
 - **Rationale:** Preparing a template would look for anchors in documents that
   are replaced when it is used. Locking a template for the length of a create
   would make every edit of a busy template wait, and a copy of the account's

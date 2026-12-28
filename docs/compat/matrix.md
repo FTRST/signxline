@@ -63,6 +63,7 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | Error `REQUEST_TOO_LARGE` | signxline's own | D-0006. A document, envelope or request body over its limit (`413`). |
 | Error `NOT_IMPLEMENTED_IN_THIS_RELEASE` | signxline's own | D-0006. A refused field (D-0005), or a request for portfolio or encrypted downloads. |
 | Error `TAB_DOES_NOT_EXIST` | signxline's own | D-0149. A `PUT` or `DELETE` of a `tabId`, or of a radio group's `groupName` and `documentId`, that the recipient does not hold, or of a radio the named group does not hold (on that radio). |
+| Error `TEMPLATE_DOES_NOT_EXIST` | signxline's own | D-0006, D-0217. A template that doesn't exist, that the caller may not see, that is in the recycle bin when it is used, or whose ID isn't a GUID or is an envelope's (`404`). |
 
 ## Request field rules
 
