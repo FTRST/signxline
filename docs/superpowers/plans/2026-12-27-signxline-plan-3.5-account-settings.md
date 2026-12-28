@@ -247,27 +247,27 @@ type decides the values of the others.
 `cli.rs` and `seed.rs`: the strictest account wins, a failed seed writes nothing, a repeated seed
 with an old short password passes, that user can still sign in.
 
-### Task 9: Account custom fields
+### Task 9: Account custom fields (done)
 
 **Files:** create `crates/signxline-api/src/account_fields.rs`, `tests/account_custom_fields.rs`;
-modify `src/{routes,envelopes,custom_fields,bulk,workflow,write}.rs`.
+modify `src/{routes,envelopes,custom_fields,bulk,write}.rs` and the store's `account_fields`.
 
-**Interfaces:** four handlers named after the operations; `copy_fields(account: &[AccountFieldRow], sent: Vec<CustomFieldRow>) -> Result<Vec<CustomFieldRow>, ApiError>`;
-`require_filled(account: &[AccountFieldRow], fields: &[CustomFieldRow]) -> Result<(), ApiError>`,
-called beside `require_ordinary_send`.
+**Interfaces:** four handlers named after the operations; `copy_fields(envelope_id, account: &AccountFields, sent: &[NewCustomField]) -> Result<Vec<CustomFieldRow>, ApiError>`;
+`require_filled(account: &AccountFields, fields: &[CustomFieldRow]) -> Result<(), ApiError>`,
+called beside `require_ordinary_send`. `AccountFields` has the rows and the IDs given out so far.
 
 **Tests:** `limits`, `ids_and_kinds`, `apply_to_templates`, `copied_into_new_envelopes`,
-`matched_by_id_then_by_name`, `required_at_each_kind_of_send`, `cant_be_emptied_after_the_send`,
+`matched_by_id_then_by_name`, `required_at_each_kind_of_send`, `required_in_a_bulk_send`, `a_field_changes_meanwhile`, `cant_be_emptied_after_the_send`,
 `own_numbers_start_at_1`, `deletion_leaves_copies`, `changes_are_recorded`.
 
-### Task 10: SDK checks and documents
+### Task 10: SDK checks and documents (done)
 
 **Files:** modify `tests/conformance/` (one check per language), `docs/compat/{decisions,matrix}.md`,
 `CHANGELOG.md`, `README.md`.
 
-- [ ] Read the settings, send them back, change `signDateFormat`, read it again, in each SDK. The
+- [x] Read the settings, send them back, change `signDateFormat`, read it again, in each SDK. The
   report calls it ours.
-- [ ] D-0350 to D-0356 as spec §11 has them; matrix rows for the ten operations, `locale`, form data,
+- [x] D-0350 to D-0356 as spec §11 has them; matrix rows for the ten operations, `locale`, form data,
   custom fields and tabs.
-- [ ] The changelog says: replace all servers and workers first, then change settings.
-- [ ] Check the migration number against `main`.
+- [x] The changelog says: replace all servers and workers first, then change settings.
+- [x] Check the migration number against `main`: 0019, as `main` ends at 0018. Again at the merge.

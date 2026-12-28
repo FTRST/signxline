@@ -131,7 +131,23 @@ def workflow_form(given):
     return fields
 
 
+def settings(given):
+    """Not an example: signxline's own check of the SDK."""
+    from docusign_esign import AccountsApi, AccountSettingsInformation, ApiClient
+
+    client = ApiClient()
+    client.host = given["basePath"]
+    client.set_default_header("Authorization", f"Bearer {given['token']}")
+    accounts, account = AccountsApi(client), given["account"]
+    before = accounts.list_settings(account)
+    accounts.update_settings(account, account_settings_information=before)
+    change = AccountSettingsInformation(sign_date_format=given["signDateFormat"])
+    accounts.update_settings(account, account_settings_information=change)
+    return {"data": {"before": plain(before), "after": plain(accounts.list_settings(account))}}
+
+
 SCENARIOS = {
+    "settings": settings,
     "14": workflow(14, "eg031_bulk_send", "Eg031BulkSendController"),
     "15": workflow(15, "eg032_pause_signature_workflow", "Eg032PauseSignatureWorkflowController"),
     "16": workflow(16, "eg033_unpause_signature_workflow", "Eg033UnpauseSignatureWorkflowController"),
@@ -184,7 +200,7 @@ def main(scenario, text):
         "accessCode": given.get("accessCode"),
         "document_id": given.get("documentId"),
     }
-    if int(scenario) >= 14:
+    if scenario.isdigit() and int(scenario) >= 14:
         form.update(workflow_form(given))
     from app import app
     from flask import session

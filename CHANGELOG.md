@@ -18,9 +18,30 @@ The desktop app has versions and releases of its own.
   The new schema rejects older binaries at startup. To roll back before
   reopening traffic, restore the backup. Once writes resume, fix forward.
   Existing envelopes keep their previous behaviour.
+- **Account settings: replace all servers and workers first, then change settings.** An
+  older server ignores them: it doesn't add the account's custom fields to envelopes,
+  and lets through what an admin has turned off. An older `signxline seed` can also undo
+  changes. Going back to an older version keeps the settings, without their effect.
+- The operator can't set a password of less than six characters any more. Existing
+  passwords stay valid, and a seed file that holds one can run again.
 
 ### Added
 
+- **Account settings over the API,** for the account's admins. Without a change
+  everything stays as it was. Settings that would have no effect are refused by name, so
+  a client that sends a full settings object from DocuSign gets an error
+  ([decisions](docs/compat/decisions.md) D-0350 to D-0356):
+  - The date format of signing dates, the default expiry and reminders of envelopes,
+    the envelope ID stamp, and a format for access codes.
+  - Switches for bulk sending, embedded signing and six types of fields. What is
+    out already keeps working.
+  - Rules for new passwords.
+  - Custom fields of the account, which every new envelope gets. A required one stops
+    sends that leave it empty, also those of programs that don't know it.
+  - A record of each change in the database, in the table `account_change`.
+
+  If a seed file has a `date_format`, each run of `signxline seed` puts that value back
+  over the admin's.
 - **Workflows over the API.** These work as in DocuSign's API, unless
   [the matrix](docs/compat/matrix.md) or the
   [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:

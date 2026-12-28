@@ -82,6 +82,10 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
   example. The pages for filling in, sending and editing them are Plans 2.3 and 4.3.
 
+- Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
+  codes, types of fields, password rules, and custom fields of the account. There
+  is no page for it yet.
+
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
 Windows, shows what it is, and has the code for updates and packages. It
@@ -256,8 +260,15 @@ it.
   and no environment variable.
 - **Envelope expiry.** New sends expire after 120 days by default. Set
   `api.default_expiry_days` to 1–3650 days or 0 to disable the default.
-  Senders can override it with `notification.expirations`. Changes to the
-  installation setting leave sent envelopes alone.
+  An admin of an account can set another default for it, and senders can
+  override both with `notification.expirations`. No change of a default touches
+  sent envelopes.
+- **Account settings.** The admins of an account change them over the API
+  (`/settings`, `/settings/tabs`, `/settings/password_rules` and `/custom_fields`);
+  the [matrix](docs/compat/matrix.md) lists what works. New passwords have to keep
+  the rules of every account of the user, with at least six characters. The
+  table `account_change` records who changed what. A `date_format` in a seed file
+  overwrites the admin's choice on each run, so leave it out if they should choose.
 - **Planned sends, delays, reminders and deadlines** need a process of role `worker`
   or `all`. While none runs, they wait and are made up for later; a link stops at
   the deadline all the same. Keep the clocks of all hosts in step. If a mail
