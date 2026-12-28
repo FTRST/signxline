@@ -95,11 +95,24 @@ async fn every_route_is_served() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    // A missing template is `404` too (D-0217): the template routes name a
+    // real one.
+    let (status, _, made) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&token),
+            Some(&json!({"name": "T"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let template = made["templateId"].as_str().unwrap();
     for (method, path, op) in ROUTES {
-        let uri = account_path(
-            e.a.id,
-            &fill(&path.replace("{bulkSendBatchId}", &batch.id.to_string())),
-        );
+        let path = path
+            .replace("{bulkSendBatchId}", &batch.id.to_string())
+            .replace("{templateId}", template);
+        let uri = account_path(e.a.id, &fill(&path));
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e
             .call(

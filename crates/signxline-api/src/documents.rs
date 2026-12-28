@@ -199,17 +199,12 @@ pub(crate) async fn read_pages(
     viewer: &Viewer,
     envelope_id: EnvelopeId,
     documents: &[DocumentRow],
+    kind: signxline_store::EnvelopeKind,
 ) -> Result<BTreeMap<u32, Vec<PageRow>>, ApiError> {
     let mut pages = BTreeMap::new();
     for doc in documents {
         let rows = tx
-            .pages(
-                account,
-                viewer,
-                envelope_id,
-                doc.document_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .pages(account, viewer, envelope_id, doc.document_id, kind)
             .await
             .map_err(store_error)?;
         if !rows.is_empty() {
@@ -271,6 +266,7 @@ pub async fn get_documents(
         &caller.viewer,
         envelope_id,
         &fresh.documents,
+        target.kind,
     )
     .await?;
     let error = shown_error(&fresh.envelope, &fresh.prep);

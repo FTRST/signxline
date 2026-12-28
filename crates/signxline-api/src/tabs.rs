@@ -1615,8 +1615,9 @@ pub(crate) async fn read_all(
     tx: &mut (dyn Tx + '_),
     caller: &Caller,
     envelope_id: EnvelopeId,
+    kind: signxline_store::EnvelopeKind,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
-    read_all_as(tx, caller.account.id, &caller.viewer, envelope_id).await
+    read_all_as(tx, caller.account.id, &caller.viewer, envelope_id, kind).await
 }
 
 /// [`read_all`] as `viewer` of `account`, for a write without a caller (a
@@ -1626,18 +1627,17 @@ pub(crate) async fn read_all_as(
     account: AccountId,
     viewer: &Viewer,
     envelope_id: EnvelopeId,
+    kind: signxline_store::EnvelopeKind,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
+    // READING: the store's `tabs` does not check the kind; every caller has
+    // read the envelope with `kind` in this transaction first, and the
+    // sources below are read with it.
     let tabs = tx
         .tabs(account, viewer, envelope_id, &TabFilter::default())
         .await
         .map_err(store_error)?;
     let sources = tx
-        .anchor_sources(
-            account,
-            viewer,
-            envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .anchor_sources(account, viewer, envelope_id, kind)
         .await
         .map_err(store_error)?;
     Ok((tabs, sources))
@@ -2169,7 +2169,7 @@ pub async fn get_recipient_tabs(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let holder = recipient_of(&fresh, raw)?.recipient_id;
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
     let scope = Scope {
         recipient: Some(holder),
@@ -2229,7 +2229,7 @@ pub async fn get_document_tabs(
     if !fresh.documents.iter().any(|d| d.document_id == document_id) {
         return Err(ApiError::DocumentDoesNotExist { document_id });
     }
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
     let scope = Scope {
         recipient: None,
@@ -2405,7 +2405,7 @@ pub async fn get_form_data(
     let target = Target::new(&state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
-    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id).await?;
+    let (tabs, sources) = read_all(&mut *tx, &caller, envelope_id, target.kind).await?;
     tx.rollback().await.map_err(store_error)?;
 
     let envelope = &fresh.envelope;

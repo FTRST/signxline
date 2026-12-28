@@ -149,13 +149,48 @@ pub async fn create_envelope(
     req: Request,
 ) -> Result<(StatusCode, Json<EnvelopeSummary>), ApiError> {
     let client_ip = client_ip(&req);
-    let (raw, mut parts) = read_definition(req).await?;
-    let body = Body::new(&raw, EnvelopeDefinition::CONTRACT)?;
+    let (raw, parts) = read_definition(req).await?;
+    let definition = parse_definition(&state, &caller, &raw)?;
+    drop(raw);
+    let summary = create_from(&state, &caller, client_ip, definition, parts, None).await?;
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+/// The `envelopeDefinition` of a create's raw body: its refused fields
+/// first, then its ignored ones logged, then the typed read.
+pub(crate) fn parse_definition(
+    state: &ApiState,
+    caller: &Caller,
+    raw: &[u8],
+) -> Result<EnvelopeDefinition, ApiError> {
+    let body = Body::new(raw, EnvelopeDefinition::CONTRACT)?;
     let ignored = crate::fields::check_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    let mut definition: EnvelopeDefinition = body.parse()?;
-    drop(body);
-    drop(raw);
+    body.parse()
+}
+
+/// What a template has beside a draft's fields (Plan 2.1 spec §4).
+pub(crate) struct TemplateMeta {
+    pub(crate) name: String,
+    pub(crate) description: String,
+}
+
+/// Creates a draft, sends one, or with `template` creates a template: a
+/// draft of kind `template` that is never sent nor prepared (Plan 2.1 spec
+/// §4, D-0218), whose recipients each need a role name of their own.
+pub(crate) async fn create_from(
+    state: &ApiState,
+    caller: &Caller,
+    client_ip: Option<String>,
+    mut definition: EnvelopeDefinition,
+    mut parts: Option<Multipart>,
+    template: Option<TemplateMeta>,
+) -> Result<EnvelopeSummary, ApiError> {
+    let kind = if template.is_some() {
+        signxline_store::EnvelopeKind::Template
+    } else {
+        signxline_store::EnvelopeKind::Envelope
+    };
     let signer_tabs = take_definition_tabs(definition.recipients.as_mut())?;
     let assigned = assigned_recipients(definition.documents.as_deref())?;
     let notification = match definition.event_notification.take() {
@@ -174,7 +209,11 @@ pub async fn create_envelope(
         None => None,
     };
     let mut checked = check_definition(definition, slot, &*state.converter)?;
-    crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
+    if template.is_some() && checked.send {
+        // A template is never sent (spec §2.1).
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    crate::recipients::find_hosts(state, caller.account.id, &mut checked.recipients).await?;
     let envelope_id = EnvelopeId::new();
     let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
@@ -184,9 +223,31 @@ pub async fn create_envelope(
     let states = checked
         .recipients
         .iter()
-        .map(|r| RecipientState::new(r.recipient_id, r.kind, Some(r.routing_order)))
+        .map(|r| {
+            let mut s = RecipientState::new(r.recipient_id, r.kind, Some(r.routing_order));
+            if template.is_some() {
+                s.role_name = r.role_name.clone();
+                s.template_required = r.template_required;
+            }
+            s
+        })
         .collect();
-    let mut draft = EnvelopeState::draft(!checked.documents.is_empty(), states);
+    let has_documents = !checked.documents.is_empty();
+    let mut draft = match template {
+        Some(_) => EnvelopeState::template(has_documents, states),
+        None => EnvelopeState::draft(has_documents, states),
+    };
+    if template.is_some() {
+        // Each role present and its own, byte for byte (spec §4).
+        for r in &draft.recipients {
+            signxline_core::envelope::check_role(
+                &draft.recipients,
+                Some(r.recipient_id),
+                r.role_name.as_deref(),
+            )
+            .map_err(transition_error)?;
+        }
+    }
     if let Some(edit) = &workflow {
         crate::workflow::validate_graph(&edit.steps, &draft.recipients)?;
         draft.route_plan = edit.plan(&[]);
@@ -211,6 +272,8 @@ pub async fn create_envelope(
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
+        kind,
+        template,
         workflow,
         notice,
         visibility,
@@ -242,10 +305,10 @@ pub async fn create_envelope(
                 bytes: doc.bytes.clone(),
             })
             .collect();
-        let (pdfs, deadline) = convert(&state, inputs.iter_mut().collect(), Instant::now()).await?;
+        let (pdfs, deadline) = convert(state, inputs.iter_mut().collect(), Instant::now()).await?;
         new.deadline = Some(deadline);
         let mut work = create_work(&new, inputs);
-        let preparation = prepare(&state, caller.account.id, &work, deadline).await?;
+        let preparation = prepare(state, caller.account.id, &work, deadline).await?;
         // plan_write only needs the document metadata.
         for doc in &mut work.documents {
             doc.input.bytes = Bytes::new();
@@ -257,14 +320,14 @@ pub async fn create_envelope(
     let metas = intake::put_all(&state.blobs, &caller.account, &received).await?;
     release_uploads(&mut received);
 
-    match finish(&state, &caller, new, &received, &metas, pdfs, prepared).await {
+    match finish(state, caller, new, &received, &metas, pdfs, prepared).await {
         Ok(summary) => {
             // READING: the ignored `tooltip` of a radio group is logged once
             // the create is committed, so a refused create logs nothing of it.
             if tooltip {
                 state.ignored.note_all(caller.account.id, &[TOOLTIP_FIELD]);
             }
-            Ok((StatusCode::CREATED, Json(summary)))
+            Ok(summary)
         }
         Err(Failure::BeforeCommit(err)) => {
             intake::discard(&state.blobs, &metas).await;
@@ -291,7 +354,7 @@ pub(crate) fn client_ip(req: &Request) -> Option<String> {
 /// The raw JSON definition, and for a multipart body the rest of its parts.
 /// A multipart body without a first part is `INVALID_REQUEST_BODY`; a body
 /// of another type is read as JSON (`415` without a JSON `Content-Type`).
-async fn read_definition(req: Request) -> Result<(Bytes, Option<Multipart>), ApiError> {
+pub(crate) async fn read_definition(req: Request) -> Result<(Bytes, Option<Multipart>), ApiError> {
     if !content_type_is(req.headers(), "multipart/form-data") {
         return Ok((json_body(req, &()).await?, None));
     }
@@ -522,6 +585,10 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    /// `template` for a template (Plan 2.1).
+    kind: signxline_store::EnvelopeKind,
+    /// A template's own row; none for an envelope.
+    template: Option<TemplateMeta>,
     workflow: Option<crate::workflow::Edit>,
     notice: Option<crate::notices::EffectiveNotification>,
     visibility: Option<Vec<(u32, u32)>>,
@@ -693,7 +760,9 @@ async fn commit_new(
     let mut rows = Rows::build(caller, envelope_id, &new, received, metas, pdfs, hashes)?;
     rows.preparation = new.preparation.take().filter(|p| !p.is_empty());
     // A draft with work to prepare (spec §9.2, reading 3).
+    // A template is never prepared (D-0218).
     rows.enqueue = new.sent.is_none()
+        && new.template.is_none()
         && (!rows.documents.is_empty()
             || rows
                 .tabs
@@ -708,7 +777,7 @@ async fn commit_new(
     };
     let writer = caller.writer();
     let target = Target {
-        kind: signxline_store::EnvelopeKind::Envelope,
+        kind: new.kind,
         state,
         writer: &writer,
         envelope_id,
@@ -986,7 +1055,7 @@ impl Rows {
         let fin = new.sent.as_ref().map_or(&new.draft, |t| &t.state);
         let now = new.now;
         let envelope = EnvelopeRow {
-            kind: signxline_store::EnvelopeKind::Envelope,
+            kind: new.kind,
             id: envelope_id,
             account_id: caller.account.id,
             sender_user_id: caller.viewer.user,
@@ -1044,7 +1113,7 @@ impl Rows {
                 .find(|s| s.recipient_id == r.recipient_id)
                 .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
             recipients.push(RecipientRow {
-                template_required: None,
+                template_required: r.template_required.filter(|_| new.template.is_some()),
                 envelope_id,
                 recipient_id: r.recipient_id,
                 recipient_id_guid: RecipientIdGuid::new(),
@@ -1204,6 +1273,21 @@ async fn write_rows(
             .await
             .map_err(store_error)?,
     )?;
+    if let Some(template) = &new.template {
+        let row = signxline_store::TemplateRow {
+            envelope_id,
+            name: template.name.clone(),
+            description: template.description.clone(),
+            changed_by: rows.envelope.sender_user_id,
+            changed_at: rows.envelope.created_at,
+            last_used_at: None,
+        };
+        written(
+            tx.insert_template_row(account, &viewer, envelope_id, target.kind, &row)
+                .await
+                .map_err(store_error)?,
+        )?;
+    }
     for meta in metas {
         tx.insert_blob_meta(meta).await.map_err(store_error)?;
     }
@@ -1385,15 +1469,11 @@ pub async fn get_envelope(
     }
     if with_tabs && let Some(recipients) = response.recipients.as_mut() {
         let rows = tx
-            .recipients(
-                caller.account.id,
-                &caller.viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .recipients(caller.account.id, &caller.viewer, envelope_id, row.kind)
             .await
             .map_err(store_error)?;
-        let (tabs, sources) = crate::tabs::read_all(&mut *tx, &caller, envelope_id).await?;
+        let (tabs, sources) =
+            crate::tabs::read_all(&mut *tx, &caller, envelope_id, row.kind).await?;
         crate::tabs::embed(recipients, &rows, &tabs, &sources)?;
     }
     tx.rollback().await.map_err(store_error)?;
@@ -1416,43 +1496,29 @@ pub(crate) async fn embedded_response(
     // COMMITTED a purge may commit after `row` was read: then the envelope
     // is gone (a list leaves it out).
     let prep = tx
-        .envelope_prep(
-            account,
-            &viewer,
-            envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .envelope_prep(account, &viewer, envelope_id, row.kind)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let recipients = if includes.recipients {
         Some(
-            tx.recipients(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
-            .await
-            .map_err(store_error)?,
+            tx.recipients(account, &viewer, envelope_id, row.kind)
+                .await
+                .map_err(store_error)?,
         )
     } else {
         None
     };
     let documents = if includes.documents {
         let rows = tx
-            .documents(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .documents(account, &viewer, envelope_id, row.kind)
             .await
             .map_err(store_error)?;
         // Their page lists in the same transaction (Plan 1.4b Task 9c), and
         // a draft's stored preparation error on its document (Task 10).
         let pages =
-            crate::documents::read_pages(&mut *tx, account, &viewer, envelope_id, &rows).await?;
+            crate::documents::read_pages(&mut *tx, account, &viewer, envelope_id, &rows, row.kind)
+                .await?;
         let error = crate::documents::shown_error(row, &prep);
         let mut documents = crate::documents::response_with_error(&rows, &pages, error);
         crate::documents::add_certificate(&mut *tx, row, &mut documents).await?;
@@ -1462,14 +1528,9 @@ pub(crate) async fn embedded_response(
     };
     let custom_fields = if includes.custom_fields {
         Some(
-            tx.custom_fields(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
-            .await
-            .map_err(store_error)?,
+            tx.custom_fields(account, &viewer, envelope_id, row.kind)
+                .await
+                .map_err(store_error)?,
         )
     } else {
         None

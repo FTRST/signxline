@@ -227,6 +227,9 @@ pub struct RecipientInput {
     /// Only `false` is allowed (design §2.3).
     #[serde(default, deserialize_with = "opt_str_or_bool")]
     pub require_id_lookup: Option<bool>,
+    /// Kept on a template's recipient only (Plan 2.1 spec §4, §5.1).
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub template_required: Option<bool>,
     /// The recipient's tabs as the request sent them, read by
     /// [`crate::tabs`] (Plan 1.4b spec §5). `null` reads as absent.
     #[serde(default)]
@@ -317,6 +320,8 @@ pub struct EmailNotificationInput {
 #[derive(Debug)]
 pub struct NewRecipient {
     pub role_name: Option<String>,
+    /// `templateRequired`, kept on a template's recipient only.
+    pub template_required: Option<bool>,
     pub recipient_id: u32,
     pub kind: RecipientKind,
     pub routing_order: u32,
@@ -486,6 +491,7 @@ fn check_any(
     };
     Ok(NewRecipient {
         role_name,
+        template_required: input.template_required,
         host,
         recipient_id,
         kind,
@@ -764,7 +770,7 @@ pub async fn get_recipients(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let held = if include_tabs {
-        Some(crate::tabs::read_all(&mut *tx, &caller, envelope_id).await?)
+        Some(crate::tabs::read_all(&mut *tx, &caller, envelope_id, target.kind).await?)
     } else {
         None
     };

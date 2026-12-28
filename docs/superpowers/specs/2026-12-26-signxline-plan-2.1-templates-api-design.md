@@ -208,6 +208,21 @@ a draft (D-0004): it can't be changed or used, lists leave it out, and it is
 purged after `api.draft_retention_days`. `purgeState` on `Templates_PutTemplate`
 is refused by name, so that nobody believes a template was purged.
 
+**Creating and reading (as built, Task 4).** `Templates_PostTemplates` reads
+the body as a draft's `envelopeDefinition` plus `name`, `description` and
+`shared`, as JSON or as the first part of a multipart body, and answers `201`
+with `templateSummary` (`templateId`, `name`, `uri`). Besides a draft's
+refusals: `status` other than `created` is `INVALID_REQUEST_PARAMETER` (a
+template is never sent), and `workflow`, `notification`, `eventNotification`
+and `enforceSignerVisibility: true` are refused by name, since a template
+doesn't offer them (§3.2) and ignoring them would change the envelopes made
+from it. `Templates_GetTemplate` always answers the recipients (with their
+`roleName`) and the custom fields; `include=documents` adds the documents
+(the contract's `document`, whose `pages` is a count) and `include=tabs` each
+signer's tabs, which is how the reference lists `include`. `owner` carries the
+`userId` only; `pageCount` is left out, because a template isn't prepared and
+its pages aren't counted.
+
 **Changing.** `Templates_PutTemplate` changes `name`, `description`,
 `emailSubject`, `emailBlurb` and `envelopeIdStamping`; `purgeState` is refused
 by name (D-0212). Documents, recipients, tabs and custom fields change through

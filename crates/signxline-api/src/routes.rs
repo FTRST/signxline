@@ -1057,13 +1057,9 @@ fn handler_for(
         Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
         // The template operations (Plan 2.1) answer `NOT_IMPLEMENTED_IN_THIS_RELEASE`
         // until their handlers land in `crate::templates`.
-        Operation::TemplatesPostTemplates => {
-            post(unsupported_body::<crate::templates::EnvelopeTemplateInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
-        }
+        Operation::TemplatesPostTemplates => post(crate::templates::create_template),
         Operation::TemplatesGetTemplates => get(unsupported).layer(axum::Extension(op)),
-        Operation::TemplatesGetTemplate => get(unsupported).layer(axum::Extension(op)),
+        Operation::TemplatesGetTemplate => get(crate::templates::get_template),
         Operation::TemplatesPutTemplate => {
             put(unsupported_body::<crate::templates::EnvelopeTemplateInput>)
                 .route_layer(small)
