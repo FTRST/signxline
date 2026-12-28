@@ -31,7 +31,6 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, oneshot};
-use tokio::time::Instant;
 
 use crate::worker::WORKER_FLAG;
 use crate::worker_protocol::{
@@ -39,6 +38,10 @@ use crate::worker_protocol::{
     TAG_JSON, WorkerFailure, read_frame, write_frame_async,
 };
 
+/// The deadline to create a worker's process, apart from the deadline of its
+/// request. What the new process does before it reads the request counts to
+/// the request's.
+pub const START: Duration = Duration::from_secs(60);
 /// The deadline to prepare a document.
 pub const PREPARE: Duration = Duration::from_secs(60);
 /// The deadline for one page image.
@@ -70,6 +73,8 @@ pub enum Deadline {
 /// the deadline only ends a worker that hangs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deadlines {
+    /// To create the worker's process, whatever the call.
+    pub start: Duration,
     pub prepare: Duration,
     pub render: Duration,
     pub build: Duration,
@@ -79,15 +84,17 @@ pub struct Deadlines {
 impl Deadlines {
     /// The app's.
     pub const APP: Deadlines = Deadlines {
+        start: START,
         prepare: PREPARE,
         render: RENDER,
         build: BUILD,
         verify: VERIFY,
     };
 
-    /// The same deadline for every call.
+    /// The same deadline for every call, and for the start.
     pub const fn all(deadline: Duration) -> Deadlines {
         Deadlines {
+            start: deadline,
             prepare: deadline,
             render: deadline,
             build: deadline,
@@ -194,16 +201,20 @@ impl Workers {
     }
 
     /// Sends one request with its bytes frames to a new worker, and returns
-    /// its answer. The deadline starts with the order to start the worker.
-    /// A worker that is not started, misses the deadline, ends without an
-    /// answer, or answers anything but one complete answer to this request
-    /// and then ends with success, is `Crashed`, and is killed.
+    /// its answer. The call's deadline starts when the worker's process exists;
+    /// creating it has its own. A worker that is not started, misses the deadline,
+    /// ends without an answer, or answers anything but one complete answer to
+    /// this request and then ends with success, is `Crashed`, and is killed.
+    /// Outside a runtime every call is `Crashed`. The runtime must have its
+    /// timer: tokio panics where it doesn't.
     pub async fn call(
         &self,
         request: Request,
         bytes: Vec<Vec<u8>>,
         deadline: Deadline,
     ) -> Result<Answer, WorkerFailure> {
+        // Before the deadlines below, which panic outside a runtime.
+        let handle = Handle::try_current().map_err(|_| WorkerFailure::Crashed)?;
         if bytes.len() != request.frames() {
             return Err(WorkerFailure::Crashed);
         }
@@ -219,10 +230,9 @@ impl Workers {
         let json = serde_json::to_vec(&header).map_err(|_| WorkerFailure::Crashed)?;
 
         let _one = self.one.lock().await;
-        let limit = self.deadlines.of(deadline);
-        let begun = Instant::now();
         // A worker started after its call gave up is dropped, which kills it.
-        let Ok(Ok(mut child)) = tokio::time::timeout(limit, self.start()).await else {
+        let started = tokio::time::timeout(self.deadlines.start, self.start(handle)).await;
+        let Ok(Ok(mut child)) = started else {
             return Err(WorkerFailure::Crashed);
         };
         #[cfg(test)]
@@ -232,8 +242,7 @@ impl Workers {
                 .store(child.id().unwrap_or_default(), Ordering::SeqCst);
         }
         let talk = exchange(&mut child, &json, &bytes, &header.request);
-        let left = limit.saturating_sub(begun.elapsed());
-        let result = tokio::time::timeout(left, talk)
+        let result = tokio::time::timeout(self.deadlines.of(deadline), talk)
             .await
             .unwrap_or(Err(WorkerFailure::Crashed));
         if matches!(result, Err(WorkerFailure::Crashed)) {
@@ -244,11 +253,10 @@ impl Workers {
     }
 
     /// Asks the spawner thread for a worker, in the runtime of this call.
-    async fn start(&self) -> Result<Child, WorkerFailure> {
+    async fn start(&self, handle: Handle) -> Result<Child, WorkerFailure> {
         let Some(spawner) = &self.spawner else {
             return Err(WorkerFailure::Crashed);
         };
-        let handle = Handle::try_current().map_err(|_| WorkerFailure::Crashed)?;
         let (reply, answer) = oneshot::channel();
         spawner
             .send(SpawnOrder { handle, reply })

@@ -117,7 +117,8 @@ mod tests {
     /// The last argument of the test worker.
     const TEST_FLAG: &str = "--signxline-worker-test";
 
-    /// Long enough for any machine; only the hang test has a short one.
+    /// Long enough for any machine. Only the request that hangs has a short
+    /// deadline.
     const LONG: Duration = Duration::from_secs(600);
 
     /// The worker of the tests: this test binary, which runs only the test
@@ -391,10 +392,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_killed_worker_is_crashed_and_the_next_works() {
-        // The deadline only ends the hang. It also covers the start of the
-        // worker, so it is not short.
+        // The short deadline only ends the hang. Creating the process has the
+        // long one, so there is a process to look for below. One so slow that it
+        // is killed before it hangs gives the same result.
         let deadlines = Deadlines {
-            render: Duration::from_secs(10),
+            render: Duration::from_secs(1),
             ..Deadlines::all(LONG)
         };
         let workers = Workers::new(command(), deadlines);
@@ -459,6 +461,48 @@ mod tests {
         assert_eq!(answer.bytes, [b"echo".to_vec()]);
         assert_eq!(workers.spawned_by().as_deref(), Some(SPAWNER));
         assert_eq!(workers.started(), 2);
+    }
+
+    /// No runtime, no worker: the call is refused before anything of it needs
+    /// one, also its deadline.
+    #[test]
+    fn a_call_outside_a_runtime_is_crashed() {
+        use std::task::{Context, Poll, Waker};
+
+        let workers = workers();
+        let mut outside = std::pin::pin!(call(&workers, Echo::default()));
+        let mut context = Context::from_waker(Waker::noop());
+        let Poll::Ready(result) = outside.as_mut().poll(&mut context) else {
+            panic!("the call waits for something");
+        };
+        assert_eq!(result.unwrap_err(), WorkerFailure::Crashed);
+        assert_eq!(workers.started(), 0);
+    }
+
+    /// tokio panics where it starts a process in a runtime without its I/O
+    /// driver. That ends neither the app nor the spawner thread. (On Windows
+    /// a start needs no such driver.)
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_in_the_start_is_crashed_and_the_next_works() {
+        let workers = workers();
+        let time_only = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let failure = time_only
+            .block_on(call(&workers, Echo::default()))
+            .unwrap_err();
+        assert_eq!(failure, WorkerFailure::Crashed);
+        assert_eq!(workers.started(), 0);
+
+        let complete = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let answer = complete.block_on(call(&workers, Echo::default())).unwrap();
+        assert_eq!(answer.bytes, [b"echo".to_vec()]);
+        assert_eq!(workers.started(), 1);
     }
 
     #[tokio::test]
