@@ -257,6 +257,11 @@ pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkT
         &mut self,
         id: IntegrationKeyId,
     ) -> Result<Option<IntegrationKey>, StoreError>;
+    /// The same, and nobody disables it before the end of the transaction.
+    async fn hold_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError>;
     /// Deletes the key with everything that goes with it: its client
     /// secrets, RSA keys, consents, pending authorization requests,
     /// authorization codes and refresh tokens (the schema cascades them).
@@ -1242,6 +1247,32 @@ pub struct ConsoleVisit {
     pub current_step: String,
     pub started_at: OffsetDateTime,
     pub last_active_at: OffsetDateTime,
+}
+
+impl ConsoleVisit {
+    /// When it ends unless somebody does something in it.
+    pub fn ends_at(&self) -> OffsetDateTime {
+        (self.last_active_at + VISIT_IDLE).min(self.started_at + VISIT_LIMIT)
+    }
+
+    /// The record of its end by time.
+    pub fn timed_out(&self) -> ConsoleAccess {
+        let kinds = ["sender", "edit", "correct", "console"];
+        ConsoleAccess {
+            owner: None,
+            client: Some(self.client),
+            visit_kind: kinds.into_iter().find(|kind| *kind == self.kind),
+            envelope: self.target,
+            affected_ids: vec![],
+            version: None,
+            request_id: None,
+            at: self.ends_at(),
+            kind: "sessionEnd",
+            outcome: "success",
+            actor: Some(self.issuer),
+            account: Some(self.account),
+        }
+    }
 }
 
 /// Without a change that long, a visit is over.

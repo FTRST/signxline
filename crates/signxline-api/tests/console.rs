@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract,
+    denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
@@ -5228,6 +5228,110 @@ async fn reviewed(
     (revision, given)
 }
 
+/// Only an envelope's page can be framed, and only by the sites that the
+/// operator lists. Where the visit leads back to says nothing about that.
+async fn frame_policy() {
+    framing(true).await;
+}
+
+async fn frame_default() {
+    framing(false).await;
+}
+
+async fn framing(listed: bool) {
+    use signxline_api::VisitKind::{Console, Correct, Edit, Sender};
+    const APP: &str = "https://app.example";
+    let e = common::env_pdf_with(|state| {
+        if listed {
+            state.console_frames = vec![APP.into(), "https://other.example:8443".into()];
+        }
+    })
+    .await;
+    let app = routes(&e);
+    let client = e.integration_key().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut definition = json!({"status":"created","emailSubject":"Lease",
+            "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+            "recipients":{"signers":[common::person(1,1)]}});
+    let draft = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    definition["status"] = json!("sent");
+    let sent = e.create_envelope(&token, &definition).await;
+    let policy = |r: &Response| {
+        let all = r.headers().get_all("content-security-policy");
+        let all: Vec<_> = all.iter().map(|v| v.to_str().unwrap()).collect();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].starts_with("default-src 'none'; "), "{}", all[0]);
+        let (_, frames) = all[0].split_once("frame-ancestors ").unwrap();
+        frames.to_owned()
+    };
+    let sites = if listed {
+        "https://app.example https://other.example:8443"
+    } else {
+        "'none'"
+    };
+    for (kind, target, start) in [
+        (Sender, Some(draft), "Prepare"),
+        (Edit, Some(draft), "Prepare"),
+        (Correct, Some(sent), "Prepare"),
+        (Console, None, "list"),
+        (Console, Some(draft), "draft"),
+        (Console, Some(sent), "documents"),
+    ] {
+        let path = ticket(&e, client, kind, target, &json!({})).await.unwrap();
+        let r = send(&app, &path, "", None, None).await;
+        assert_eq!(r.status(), 303);
+        let framed = listed && kind != Console;
+        let set = r.headers()["set-cookie"].to_str().unwrap().to_owned();
+        assert!(set.contains("; Secure; HttpOnly; "), "{set}");
+        assert_eq!(set.ends_with("SameSite=None; Partitioned"), framed, "{set}");
+        assert_eq!(set.ends_with("SameSite=Lax"), !framed, "{set}");
+        let to = r.headers()["location"].to_str().unwrap().to_owned();
+        // The page is the same for everybody, with or without a cookie.
+        let expected = if framed { sites } else { "'none'" };
+        let shell = send(&app, &to, "", None, None).await;
+        assert_eq!(policy(&shell), expected, "{kind:?}");
+        if !shell_available(&shell) {
+            return;
+        }
+        assert_eq!(
+            body(shell).await,
+            body(send(&app, "/console/", "", None, None).await).await
+        );
+        let c = set.split(';').next().unwrap();
+        let r = send(&app, &format!("{to}api/session"), c, None, None).await;
+        assert_eq!(policy(&r), "'none'");
+        let s: Value = serde_json::from_str(&body(r).await).unwrap();
+        let visit = &s["visit"];
+        assert_eq!(visit["start"], start);
+        assert_eq!(visit["targetId"], json!(target), "{visit}");
+        assert_eq!(visit["issuer"], json!(e.sender_a.name));
+        assert_eq!(visit["accountId"], json!(e.a.id));
+        assert_eq!(visit["accountName"], json!(e.a.name));
+        assert_eq!(visit["idleAt"], s["expiresAt"]);
+        assert_eq!(visit["canReturn"], true);
+        assert!(!visit["application"].as_str().unwrap().is_empty());
+        let (steps, exits) = match kind {
+            Console => (json!([]), json!(["save", "cancel"])),
+            Correct => (json!(["forward"]), json!(["cancel"])),
+            Sender | Edit => (json!(["forward"]), json!(["save", "cancel"])),
+        };
+        assert_eq!(
+            (&visit["steps"], &visit["exits"]),
+            (&steps, &exits),
+            "{kind:?}"
+        );
+    }
+    // One that never was looks like one that is over.
+    let unknown = format!("/console/visit/{}/", uuid::Uuid::new_v4());
+    assert_eq!(policy(&send(&app, &unknown, "", None, None).await), sites);
+    // The login and the list by itself are never framed.
+    for path in ["/console/", "/console/login", "/console/api/session"] {
+        let r = send(&app, path, "", None, None).await;
+        assert!(policy(&r).contains("'none'"), "{path}");
+    }
+}
+
 /// However a visit ends, it ends once and leads back for five minutes.
 async fn first_exit() {
     use signxline_api::VisitKind::{Console, Correct, Edit, Sender};
@@ -5351,6 +5455,8 @@ async fn first_exit() {
     for settings in [
         json!({"showBackButton":"false"}),
         json!({"backButtonAction":"redirect"}),
+        // Nothing comes before the first step. It can be cancelled.
+        json!({"startingScreen":"Tagger"}),
     ] {
         let (c, s) = come(Sender, settings).await;
         assert_eq!(read(step(&c, &s, "forward").await).await["step"], "Tagger");
@@ -5836,6 +5942,7 @@ async fn one_open() {
         // It is spent all the same.
         assert_eq!(open(&path).await.status(), 410);
     }
+    // With the membership go its visits and tickets.
     let path = issue(Sender, Some(id)).await.unwrap();
     execute(
         &e,
@@ -5845,7 +5952,7 @@ async fn one_open() {
     assert_eq!(open(&path).await.status(), 410);
     let rows = "SELECT count(*), (SELECT count(*) FROM console_ticket),
         (SELECT count(*) FROM console_access WHERE kind='open' AND outcome='denied') FROM console_visit";
-    assert_eq!(query_counts(&e, rows).await, (2, 0, 5));
+    assert_eq!(query_counts(&e, rows).await, (0, 0, 4));
 }
 
 /// Nothing but the visit's own cookie opens it, and it ends with the right to
@@ -5948,13 +6055,10 @@ async fn visit_ends() {
             format!("UPDATE app_user SET status='active' WHERE id='{user}'"),
         ),
         (
+            format!("DELETE FROM membership WHERE user_id='{user}' AND account_id='{account}'"),
             format!(
-                "UPDATE membership SET account_id='{}' WHERE user_id='{user}' AND account_id='{account}'",
-                e.b.id
-            ),
-            format!(
-                "UPDATE membership SET account_id='{account}' WHERE user_id='{user}' AND account_id='{}'",
-                e.b.id
+                "INSERT INTO membership (user_id, account_id, is_default, role)
+                 VALUES ('{user}', '{account}', TRUE, 'sender')"
             ),
         ),
     ] {

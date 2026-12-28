@@ -1099,6 +1099,15 @@ async fn integration_key_roundtrip(store: Arc<dyn Store>) {
 
 async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
     let (a, u, k) = oauth_setup(&store).await;
+    let member = Membership {
+        user_id: u.id,
+        account_id: a.id,
+        is_default: true,
+        role: Role::Sender,
+    };
+    let mut tx = store.begin().await.unwrap();
+    tx.upsert_membership(&member).await.unwrap();
+    tx.commit().await.unwrap();
     let visit = |id| crate::ConsoleVisit {
         id,
         secret_hash: [7; 32],
@@ -1146,6 +1155,26 @@ async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
     assert!(tx.hold_console_visit(two).await.unwrap().is_some());
     let nobody = IntegrationKeyId::new();
     assert!(!tx.set_integration_key_disabled(nobody, true).await.unwrap());
+    tx.commit().await.unwrap();
+
+    // One that nobody came back to is recorded when it is swept away.
+    let mut tx = store.begin().await.unwrap();
+    let late = now() + crate::VISIT_LIMIT + crate::VISIT_EXIT;
+    assert!(tx.delete_expired_oauth(late).await.unwrap() >= 1);
+    assert!(tx.hold_console_visit(two).await.unwrap().is_none());
+    tx.commit().await.unwrap();
+
+    // A new membership doesn't bring back what ended with the old one.
+    let three = Uuid::new_v4();
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_console_visit(&visit(three)).await.unwrap();
+    let fresh = ticket(plus(now(), 600));
+    tx.insert_console_ticket([3; 32], &fresh).await.unwrap();
+    assert!(tx.hold_integration_key(k.id).await.unwrap().is_some());
+    assert!(tx.delete_membership(u.id, a.id).await.unwrap());
+    tx.upsert_membership(&member).await.unwrap();
+    assert!(tx.hold_console_visit(three).await.unwrap().is_none());
+    assert!(tx.take_console_ticket([3; 32]).await.unwrap().is_none());
     tx.commit().await.unwrap();
 
     // Its requests and new visits wait for the key, or it for them.

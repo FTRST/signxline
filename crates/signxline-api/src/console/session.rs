@@ -25,6 +25,8 @@ pub(super) struct Session {
     accounts: Vec<MembershipInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     step: Option<super::settings::Step>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visit: Option<super::visit::VisitInfo>,
     rights: Vec<&'static str>,
     max_bytes: u64,
     max_files: usize,
@@ -80,8 +82,13 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
             Some(step)
         }
     };
+    let visit = match (step, selected) {
+        (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,
+        _ => None,
+    };
     Ok(Session {
         step,
+        visit,
         scope: auth.scope,
         account: selected.map(|a| a.id),
         name: selected.map(|a| a.name.clone()),

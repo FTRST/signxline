@@ -59,7 +59,7 @@ pub mod timers;
 pub mod views;
 pub mod write;
 
-pub use config::ApiConfig;
+pub use config::{ApiConfig, ConsoleConfig};
 pub use error::{ALL_CODES, ApiError};
 pub use fields::IgnoredFieldLog;
 pub use guard::{Caller, CallerRejection};

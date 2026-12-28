@@ -1687,6 +1687,7 @@ fault_tx! {
     accept_totp_step(user: UserId, step: u64) -> Result<bool, StoreError>;
     insert_integration_key(key: &IntegrationKey) -> Result<(), StoreError>;
     get_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
+    hold_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
     delete_integration_key(id: IntegrationKeyId) -> Result<bool, StoreError>;
     set_integration_key_disabled(id: IntegrationKeyId, disabled: bool) -> Result<bool, StoreError>;
     insert_console_ticket(hash:[u8;32],ticket:&signxline_store::ConsoleTicket)->Result<(),StoreError>;

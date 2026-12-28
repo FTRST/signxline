@@ -8,15 +8,19 @@ import { en } from "./strings";
 import { creation, opened } from "./queue";
 import { visible } from "./switch";
 
-defineProps<{ canCreate?: boolean }>();
+const props = defineProps<{ canCreate?: boolean; start?: string; returns?: boolean }>();
 const creating = ref(!!creation.value);
 const words = { create: "New" };
-const emit = defineEmits<{ lost: [] }>();
+const emit = defineEmits<{ lost: []; left: [] }>();
 // A draft that was open when the tab was hidden opens again.
-const selected = ref(opened());
+const selected = ref(opened() ?? props.start);
 const rows = ref<HTMLElement>();
 async function back(saved: boolean) {
   const id = selected.value;
+  if (id === props.start) {
+    emit("left");
+    if (props.returns) return;
+  }
   selected.value = undefined;
   if (saved || !listing.value) await load(query.value.offset);
   await nextTick();

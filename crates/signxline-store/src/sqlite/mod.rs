@@ -1699,6 +1699,14 @@ impl Tx for SqliteTx {
         .transpose()
     }
 
+    async fn hold_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError> {
+        // A transaction here is the only one that writes.
+        self.get_integration_key(key).await
+    }
+
     async fn set_integration_key_disabled(
         &mut self,
         key: IntegrationKeyId,
@@ -2749,13 +2757,18 @@ impl Tx for SqliteTx {
             .rows_affected();
         // For as long after its end somebody can ask for the way back.
         let since = |life: time::Duration| (life + crate::VISIT_EXIT).whole_seconds() * 1000;
-        deleted +=
-            sqlx::query("DELETE FROM console_visit WHERE started_at <= ? OR last_active_at <= ?")
-                .bind(now - since(crate::VISIT_LIMIT))
-                .bind(now - since(crate::VISIT_IDLE))
-                .execute(&mut *self.tx)
-                .await?
-                .rows_affected();
+        let ended = sqlx::query(
+            "DELETE FROM console_visit WHERE started_at <= ? OR last_active_at <= ? RETURNING *",
+        )
+        .bind(now - since(crate::VISIT_LIMIT))
+        .bind(now - since(crate::VISIT_IDLE))
+        .fetch_all(&mut *self.tx)
+        .await?;
+        for row in &ended {
+            let event = console_visit_row(row)?.timed_out();
+            self.append_console_access(&event).await?;
+            deleted += 1;
+        }
         deleted += sqlx::query("DELETE FROM console_receipt WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *self.tx)

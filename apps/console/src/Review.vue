@@ -7,6 +7,8 @@ import { label, localInstant, zone } from "./display";
 import { changed, flush, work as current, type Work } from "./queue";
 import { en, effect, kinds, labels, place } from "./strings";
 import { visible } from "./switch";
+import Banner from "./Banner.vue";
+import { shown } from "./visit";
 
 const props = defineProps<{ work: Work; proposal?: Proposal }>();
 const proposed = computed<Proposal>(() => props.proposal ?? { action: "send" });
@@ -203,6 +205,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
 <template>
   <section>
     <h3 ref="heading" tabindex="-1">{{ proposal ? button : words.title }}</h3>
+    <Banner v-if="shown" :visit="shown" />
     <p v-if="!proposal">{{ words.nothing }}</p>
     <button type="button" :disabled="phase === 'sending' || phase === 'unknown'" @click="emit('close')">{{ proposal && proposal.action !== "correct" && proposal.action !== "void" ? words.cancel : words.back }}</button>
     <p v-if="differs && phase === 'done'" role="alert">{{ proposal ? words.revised : words.differs }}</p>

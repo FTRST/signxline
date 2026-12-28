@@ -244,8 +244,8 @@ export function flush(id: string): Promise<Saved | undefined> {
   return run;
 }
 
-export function flushAll() {
-  for (const id of works.keys()) flush(id).catch(() => {});
+export async function flushAll() {
+  await Promise.all([...works.keys()].map(id => flush(id).catch(() => {})));
 }
 
 function alive(work: Work) { return works.get(work.id) === work && work.halted !== "gone"; }

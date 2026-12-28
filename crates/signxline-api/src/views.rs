@@ -529,7 +529,7 @@ fn origins(given: Option<Vec<String>>, dev: bool) -> Result<Vec<String>, ApiErro
 /// names between single dots: the characters a host has in `frame-ancestors`. An
 /// IPv6 address has others. CSP Level 3 allows a dot at the end, but it is
 /// refused: to a browser that is another origin than the name without it.
-fn origin(text: &str, dev: bool) -> Option<String> {
+pub(crate) fn origin(text: &str, dev: bool) -> Option<String> {
     if text.len() > MAX_ORIGIN {
         return None;
     }

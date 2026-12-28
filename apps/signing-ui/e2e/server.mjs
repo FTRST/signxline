@@ -125,6 +125,8 @@ hosts:
 signing:
   url: ${origin}
   session_idle_minutes: ${idle}
+console:
+  frame_ancestors: ["${new URL(parent).origin}"]
 limits:
   access_code_per_minute: 100
 email:
@@ -239,7 +241,25 @@ email:
         },
       };
     }
-    return { send, origin, parent, close };
+    /** A draft that can be sent as it is. */
+    async function draft() {
+      const made = await call("POST", "/envelopes", {
+        status: "created", emailSubject: "Test agreement",
+        documents: [{ documentId: "1", name: "Agreement", fileExtension: "pdf", documentBase64: document() }],
+        recipients: { signers: [{ recipientId: "1", routingOrder: "1", name: "Test Signer", email: "signer@example.test",
+          tabs: { signHereTabs: [{ documentId: "1", pageNumber: "1", xPosition: "72", yPosition: "210" }] } }] },
+      });
+      return /** @type {string} */ (made.envelopeId);
+    }
+    /** The link that opens the console. @param {"sender" | "edit" | "correct" | "console"} kind @param {string} [id] @param {boolean} [returns] */
+    async function visit(kind, id, returns = true) {
+      const returnUrl = returns ? parent + "done?state=keep" : undefined;
+      const made = kind === "console" ? await call("POST", "/views/console", { envelopeId: id, returnUrl })
+        : await call("POST", "/envelopes/" + id + "/views/" + kind, { returnUrl, viewAccess: "envelope" });
+      // Links name the OAuth host, for which port 443 is assumed.
+      return origin + new URL(made.url).pathname;
+    }
+    return { send, draft, visit, origin, parent, close };
   } catch (error) {
     await close();
     throw error;

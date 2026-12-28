@@ -1,7 +1,8 @@
 import { createApp, nextTick } from "vue";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act } from "./actions";
-import { accept, finish, LostSession, snapshot, step, type Session } from "./api";
+import { first, openVisit, shown } from "./visit";
+import { accept, finish, LostSession, snapshot, step, type Session, type VisitInfo } from "./api";
 import App from "./App.vue";
 import type { Work } from "./queue";
 import { base, leave } from "./visit";
@@ -27,6 +28,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   fetch.mockReset();
   replace.mockReset();
+  shown.value = first.value = undefined;
 });
 
 const asked = () => fetch.mock.calls.map(([url]) => url);
@@ -47,7 +49,7 @@ it("exit: the action that ends the visit says where to go", async () => {
   const work = { id: "a" } as Work;
   fetch.mockResolvedValueOnce(reply({ exit: { redirect: back } }));
   await expect(act(work, request)).rejects.toBeInstanceOf(LostSession);
-  expect(await leave()).toBe(true);
+  expect(await leave()).toBe("left");
   expect(replace.mock.calls).toEqual([[back]]);
   expect(fetch).toHaveBeenCalledTimes(1);
 
@@ -55,7 +57,7 @@ it("exit: the action that ends the visit says where to go", async () => {
   fetch.mockRejectedValueOnce(new TypeError()).mockResolvedValueOnce(over);
   await expect(act({ id: "a" } as Work, request)).rejects.toBeInstanceOf(LostSession);
   fetch.mockResolvedValueOnce(reply({ redirect: back }));
-  expect(await leave()).toBe(true);
+  expect(await leave()).toBe("left");
   expect(asked().at(-1)).toBe("/console/visit/7/api/exit");
 });
 
@@ -71,4 +73,164 @@ it.each([[{ redirect: back }, 1], [{}, 0]])("exit: a visit that is over leaves w
   expect(root.querySelector("a[href='/console/login']")).toBeNull();
   if (!times) expect(root.textContent).toContain("Go back to the application");
   app.unmount();
+});
+
+const info = { kind: "sender", issuer: "Pat", application: "Orders", accountId: "42", accountName: "Lease Ltd", targetId: "a", start: "Prepare",
+  canReturn: true, exits: ["save", "cancel"], steps: ["forward"], continues: false, idleAt: "", endsAt: "" } as VisitInfo;
+const page = { id: "a", revision: "1", version: "1", subject: "Lease", message: "", owner: "Pat", status: "created", completion: "none",
+  documents: [], dependencies: [], people: [], held: [], missing: [], fields: [], fieldTypes: [], locks: [], turns: [], files: [], rights: [],
+  notice: { defaults: true }, defaults: { days: 120 }, workflow: { phase: "", waits: [], visits: [], pauses: [], branches: [], due: [] } };
+const late = (minutes: number) => new Date(Date.now() + minutes * 60000).toISOString();
+
+/** Answers by path. `calls` holds what was posted. */
+function serve(user: Session, answers: Record<string, () => unknown> = {}) {
+  const calls: string[] = [];
+  fetch.mockImplementation(async (url: string, sent?: { method?: string; body?: string }) => {
+    const name = url.replace("/console/visit/7/api/", "").replace(/\?.*/, "");
+    if (sent?.method === "POST") calls.push(name + " " + sent.body);
+    if (answers[name]) return answers[name]();
+    if (name === "session") return reply(user);
+    if (name === "envelopes") return reply({ rows: [], total: 0 });
+    return reply(page);
+  });
+  return calls;
+}
+function open() {
+  const root = document.body.appendChild(document.createElement("div"));
+  const app = createApp(App);
+  app.mount(root);
+  const click = (name: string) => {
+    const button = [...root.querySelectorAll("button")].find(b => b.textContent!.trim() === name);
+    expect(button, name).toBeTruthy();
+    button!.click();
+  };
+  const has = (text: string) => vi.waitFor(() => expect(root.textContent).toContain(text));
+  return { root, click, has, close() { app.unmount(); root.remove(); } };
+}
+
+it("banner: says who acts where, and leads through the steps to the application", async () => {
+  const user = { ...session, visit: info };
+  const later = { ...user, step: "Tagger", visit: { ...info, steps: ["back"] } } as Session;
+  const calls = serve(user, { step: () => reply(later), finish: () => reply({ redirect: back }) });
+  const { root, click, has, close } = open();
+  await has("Lease Ltd");
+  for (const text of [location.host, "Pat", "42", "Orders", "Preparing and sending one envelope"]) {
+    expect(root.querySelector("header")!.textContent).toContain(text);
+  }
+  await has("Lease");
+  click("Continue");
+  await vi.waitFor(() => expect(root.textContent).toContain("Back"));
+  expect(root.textContent).not.toContain("Continue");
+  click("Save and leave");
+  await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
+  expect(calls).toEqual(['step {"direction":"forward"}', 'finish {"outcome":"save"}']);
+  await vi.waitFor(() => expect(root.textContent).not.toContain("Lease"));
+  close();
+});
+
+it("banner: without a way back nothing offers one, and the page says that it is done", async () => {
+  serve({ ...session, visit: { ...info, canReturn: false } });
+  const { root, has, close } = open();
+  await has("Lease");
+  for (const name of ["Save and leave", "Cancel", "Return to application"]) expect(root.textContent).not.toContain(name);
+  close();
+  accept(session);
+  fetch.mockResolvedValueOnce(reply({ exit: {} }));
+  await expect(act({ id: "a" } as Work, { id: "a", revision: "1", action: "send",
+    confirmation: { proposal: { action: "send" }, token: "t", acknowledged: [] } })).rejects.toBeInstanceOf(LostSession);
+  expect(await leave()).toBe("done");
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it.each([["list", undefined], ["draft", "finish"], ["documents", undefined]])("start: an account's visit begins with the %s", async (start, posted) => {
+  const user = { ...session, step: undefined, rights: ["list"], visit: { ...info, kind: "console", start, steps: [], targetId: start === "list" ? undefined : "a" } } as Session;
+  const calls = serve(user, { finish: () => reply({ redirect: back }) });
+  const { click, has, close } = open();
+  await has("Return to application");
+  if (start !== "list") {
+    await has("Routing");
+    click("Back to envelopes");
+  }
+  if (posted) await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
+  else await has("No envelopes on this page.");
+  expect(calls).toEqual(posted ? ['finish {"outcome":"save"}'] : []);
+  close();
+});
+
+it("start: counts once", () => {
+  openVisit({ ...session, visit: info });
+  expect(first.value).toBe("a");
+  first.value = undefined;
+  openVisit({ ...session, visit: info });
+  expect(first.value).toBeUndefined();
+});
+
+it("ending: warns before the visit ends, and staying takes it further", async () => {
+  const calls = serve({ ...session, expiresAt: late(4), visit: info },
+    { step: () => reply({ ...session, visit: info }) });
+  const { root, click, has, close } = open();
+  await has("Without a change this visit ends at");
+  click("Stay");
+  await vi.waitFor(() => expect(root.textContent).not.toContain("this visit ends"));
+  expect(calls).toEqual(['step {"direction":"activity"}']);
+  close();
+});
+
+it("unknown: a browser that kept no cookie is told so, once", async () => {
+  fetch.mockResolvedValueOnce(over).mockResolvedValue(reply({}));
+  const { root, has, close } = open();
+  await has("ask for a fresh link");
+  expect(root.textContent).toContain("in a tab of its own");
+  const times = fetch.mock.calls.length;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await nextTick();
+  expect(fetch).toHaveBeenCalledTimes(times);
+  close();
+});
+
+it("two tabs: what the other one did to the step is shown, not taken for the end", async () => {
+  let now = { ...session, visit: info } as Session;
+  serve(now, { session: () => reply(now), step: () => ({ ok: false, status: 403, json: () => ({ errorCode: "USER_LACKS_PERMISSIONS" }) }) });
+  const { click, has, close } = open();
+  await has("Continue");
+  now = { ...now, step: "Tagger", visit: { ...info, steps: ["back"] } };
+  click("Continue");
+  await has("Back");
+  expect(replace).not.toHaveBeenCalled();
+  close();
+});
+
+it("two tabs: the end in one leads the other back", async () => {
+  let live = true;
+  serve({ ...session, visit: info }, { session: () => live ? reply({ ...session, visit: info }) : over, exit: () => reply({ redirect: back }) });
+  const { has, close } = open();
+  await has("Lease Ltd");
+  live = false;
+  const other = new BroadcastChannel("/console/visit/7/api/");
+  other.postMessage(null);
+  await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
+  other.close();
+  close();
+});
+
+it("no answer: is no end, and can be tried again", async () => {
+  fetch.mockRejectedValue(new TypeError());
+  const { click, has, close } = open();
+  await has("The server could not be reached.");
+  serve({ ...session, visit: info });
+  click("Retry");
+  await has("Lease Ltd");
+  expect(replace).not.toHaveBeenCalled();
+  close();
+});
+
+it("no way on: what the visit no longer allows ends it as an error", async () => {
+  const calls = serve({ ...session, visit: info }, { finish: () => reply({ redirect: back }),
+    step: () => ({ ok: false, status: 403, json: () => ({ errorCode: "USER_LACKS_PERMISSIONS" }) }) });
+  const { click, has, close } = open();
+  await has("Continue");
+  click("Continue");
+  await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
+  expect(calls.at(-1)).toBe('finish {"outcome":"error"}');
+  close();
 });

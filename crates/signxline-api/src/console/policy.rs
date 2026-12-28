@@ -161,7 +161,7 @@ pub(super) async fn authenticate(
         let visit = visit
             .filter(|v| verify_slices_are_equal(&v.secret_hash, &hash).is_ok())
             .ok_or(Denied)?;
-        let expires_at = super::visit::ends_at(&visit);
+        let expires_at = visit.ends_at();
         if now >= expires_at {
             return Err(Denied);
         }

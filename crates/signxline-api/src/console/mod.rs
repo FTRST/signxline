@@ -50,6 +50,7 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
             axum::routing::any(|| async { StatusCode::NOT_FOUND }),
         )
         .route("/console/open/{ticket}", get(visit::open))
+        .route("/console/visit/{visit}/", get(visit::page))
         .merge(operations("/console/api", &state))
         .merge(operations("/console/visit/{visit}/api", &state))
         .route(
@@ -166,12 +167,23 @@ async fn private(req: Request, next: Next) -> Response {
     }
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
-    const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-        img-src 'self' blob:; connect-src 'self'; base-uri 'none'; \
-        form-action 'none'; frame-ancestors 'none'";
-    h.entry("content-security-policy")
-        .or_insert(axum::http::HeaderValue::from_static(CSP));
+    if !h.contains_key("content-security-policy")
+        && let Some(value) = content_policy(&[])
+    {
+        h.insert("content-security-policy", value);
+    }
     r
+}
+
+/// The policy of a page that only `frames` may show in a frame.
+fn content_policy(frames: &[String]) -> Option<axum::http::HeaderValue> {
+    let frames = crate::views::framed_by(frames, false);
+    let text = format!(
+        "default-src 'none'; script-src 'self'; style-src 'self'; \
+         img-src 'self' blob:; connect-src 'self'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors {frames}"
+    );
+    axum::http::HeaderValue::from_str(&text).ok()
 }
 
 struct Context<'a> {

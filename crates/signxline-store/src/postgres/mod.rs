@@ -1646,6 +1646,17 @@ impl Tx for PgTx {
         .transpose()
     }
 
+    async fn hold_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError> {
+        sqlx::query("SELECT 1 FROM integration_key WHERE id = $1 FOR SHARE")
+            .bind(key.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        self.get_integration_key(key).await
+    }
+
     async fn set_integration_key_disabled(
         &mut self,
         key: IntegrationKeyId,
@@ -2171,10 +2182,11 @@ impl Tx for PgTx {
         &mut self,
         hash: [u8; 32],
     ) -> Result<Option<crate::ConsoleTicket>, StoreError> {
-        // The key first, as whoever disables it does.
+        // The key and the membership first, as whoever ends one of them does.
         sqlx::query(
-            "SELECT 1 FROM integration_key WHERE id =
-             (SELECT client_id FROM console_ticket WHERE ticket_hash = $1) FOR SHARE",
+            "SELECT 1 FROM console_ticket t JOIN integration_key k ON k.id = t.client_id
+             JOIN membership m ON m.user_id = t.issuer_id AND m.account_id = t.account_id
+             WHERE t.ticket_hash = $1 FOR SHARE OF k, m",
         )
         .bind(hash.to_vec())
         .execute(&mut *self.tx)
@@ -2227,10 +2239,11 @@ impl Tx for PgTx {
         &mut self,
         id: Uuid,
     ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
-        // The key first, as whoever disables it does.
+        // The key and the membership first, as whoever ends one of them does.
         sqlx::query(
-            "SELECT 1 FROM integration_key WHERE id =
-             (SELECT client_id FROM console_visit WHERE id = $1) FOR SHARE",
+            "SELECT 1 FROM console_visit t JOIN integration_key k ON k.id = t.client_id
+             JOIN membership m ON m.user_id = t.issuer_id AND m.account_id = t.account_id
+             WHERE t.id = $1 FOR SHARE OF k, m",
         )
         .bind(id.to_string())
         .execute(&mut *self.tx)
@@ -2715,13 +2728,18 @@ impl Tx for PgTx {
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
-        deleted +=
-            sqlx::query("DELETE FROM console_visit WHERE started_at <= $1 OR last_active_at <= $2")
-                .bind(now - crate::VISIT_LIMIT - crate::VISIT_EXIT)
-                .bind(now - crate::VISIT_IDLE - crate::VISIT_EXIT)
-                .execute(&mut *self.tx)
-                .await?
-                .rows_affected();
+        let ended = sqlx::query(
+            "DELETE FROM console_visit WHERE started_at <= $1 OR last_active_at <= $2 RETURNING *",
+        )
+        .bind(now - crate::VISIT_LIMIT - crate::VISIT_EXIT)
+        .bind(now - crate::VISIT_IDLE - crate::VISIT_EXIT)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        for row in &ended {
+            let event = console_visit_row(row)?.timed_out();
+            self.append_console_access(&event).await?;
+            deleted += 1;
+        }
         deleted += sqlx::query("DELETE FROM console_receipt WHERE expires_at <= $1")
             .bind(now)
             .execute(&mut *self.tx)

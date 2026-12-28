@@ -114,6 +114,8 @@ fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiSta
     if let Ok(fonts) = app.fonts() {
         state.fonts = fonts.clone();
     }
+    // `check_serve_config` has refused what isn't an origin.
+    state.console_frames = app.config.console.origins().unwrap_or_default();
     state.dev = app.config.server.mode == Mode::Dev;
     state
 }

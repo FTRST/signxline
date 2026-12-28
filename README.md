@@ -226,6 +226,13 @@ it.
   a loopback address in `dev` mode. The signing pages answer only on its host.
   `link_days` (120) says how long the link in a mail works and
   `session_idle_minutes` (20) when a session without a request ends.
+- **Console in a frame.** Applications can open an envelope for its sender
+  (`POST …/envelopes/{envelopeId}/views/sender`, `edit` or `correct`). A page
+  of yours may show it in a frame only if `console.frame_ancestors` lists the
+  page's exact origin, as `[https://app.example.com]`; the list is empty by
+  default and takes no wildcards. The login and the pages of a whole account
+  are never framed. A browser that blocks partitioned cookies in frames needs
+  the link in a tab of its own.
 - **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which

@@ -36,5 +36,5 @@ export default defineConfig({
       writeFileSync("dist/fingerprint", hash.digest());
     },
   }],
-  test: { environment: "happy-dom" },
+  test: { environment: "happy-dom", include: ["src/**/*.test.ts"] },
 });

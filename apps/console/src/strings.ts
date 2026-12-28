@@ -38,7 +38,16 @@ export function effect(of: Notice, installed: Notice) {
 }
 
 export const en = {
-  over: "This visit has ended. Go back to the application and open it again.",
+  ends: {
+    done: "Done. You can close this page.",
+    over: "This visit has ended. Go back to the application and open it again.",
+    unknown: "This page can't be opened here. Its link works once, and the browser has to accept a cookie. "
+      + "Go back to the application and ask for a fresh link. If the page was inside another one, open the link in a tab of its own.",
+  },
+  abandon: "Discard your unsaved changes?",
+  exits: { continue: "Continue", back: "Back", save: "Save and leave", cancel: "Cancel", return: "Return to application" },
+  exitFailed: "That didn't work. Nothing was lost. Try again.",
+  ending: (at: string) => `Without a change this visit ends at ${at}.`, stay: "Stay",
   move: "Move to the recycle bin", restore: "Restore", purge: "Eligible for permanent deletion from",
   stop: "Signing stops for everybody and can't be started again.",
   title: "Envelopes", skip: "Skip to envelopes", loading: "Loading…",

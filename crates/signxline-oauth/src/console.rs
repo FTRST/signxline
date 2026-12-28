@@ -88,9 +88,15 @@ pub fn visit_credential(headers: &HeaderMap) -> Option<Secret> {
 
 /// Its path is the visit's own, so that two visits and the login don't meet.
 /// It outlasts the visit by the time in which the way back can be asked for.
-pub fn visit_cookie(visit: Uuid, secret: &Secret) -> Option<HeaderValue> {
+/// In a frame of another site a browser sends no `Lax` cookie.
+pub fn visit_cookie(visit: Uuid, secret: &Secret, framed: bool) -> Option<HeaderValue> {
+    let site = if framed {
+        "SameSite=None; Partitioned"
+    } else {
+        "SameSite=Lax"
+    };
     let mut cookie = HeaderValue::from_str(&format!(
-        "{VISIT_COOKIE}={}; Path=/console/visit/{visit}/; Max-Age=7500; Secure; HttpOnly; SameSite=Lax",
+        "{VISIT_COOKIE}={}; Path=/console/visit/{visit}/; Max-Age=7500; Secure; HttpOnly; {site}",
         secret.expose()
     ))
     .ok()?;

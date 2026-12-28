@@ -3,8 +3,22 @@ import { base } from "./visit";
 
 export interface MembershipInfo { id: string; name: string; role: string }
 
+export interface VisitInfo {
+  kind: "sender" | "edit" | "correct" | "console";
+  issuer: string; application: string; accountId: string; accountName: string; targetId?: string;
+  /** `list`, `draft` or `documents` for an account, else the first step. */
+  start: string;
+  canReturn: boolean;
+  /** What it can be left with, and the ways that lead on or back. */
+  exits: ("save" | "cancel")[]; steps: ("forward" | "back")[];
+  /** Saving hands the draft on instead of sending it. */
+  continues: boolean;
+  idleAt: string; endsAt: string;
+}
+
 export interface Session {
   step?: "Prepare" | "Tagger";
+  visit?: VisitInfo;
   scope: string;
   account?: string;
   name?: string;
@@ -94,6 +108,9 @@ export async function session(): Promise<Session> {
   signal.throwIfAborted();
   return identity;
 }
+
+/** Asks again without disturbing what is under way. */
+export function probe(): Promise<Session> { return read<Session>("session"); }
 
 function binding(identity: Session) {
   const headers: Record<string, string> = { "X-Console-Scope": identity.scope };

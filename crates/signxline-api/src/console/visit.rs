@@ -61,7 +61,7 @@ pub async fn issue_visit(
         expires_at: now + TICKET_LIFETIME,
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let client = tx.get_integration_key(input.client).await;
+    let client = tx.hold_integration_key(input.client).await;
     if client.map_err(store_error)?.is_none_or(|k| k.disabled) {
         return Err(ApiError::UserAuthenticationFailed);
     }
@@ -78,13 +78,20 @@ pub async fn issue_visit(
 }
 
 /// Whether the issuer may do now what the ticket is for.
-async fn admit(tx: &mut dyn Tx, ticket: &ConsoleTicket, kind: VisitKind) -> Result<(), ApiError> {
+///
+/// Returns where an account's visit begins. An envelope's begins at the step
+/// that its settings name.
+async fn admit(
+    tx: &mut dyn Tx,
+    ticket: &ConsoleTicket,
+    kind: VisitKind,
+) -> Result<&'static str, ApiError> {
     let (account, user) = (ticket.account, ticket.issuer);
     if !tx.hold_member(account, user).await.map_err(store_error)? {
         return Err(ApiError::UserAuthenticationFailed);
     }
     let Some(target) = ticket.target else {
-        return Ok(());
+        return Ok("list");
     };
     let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
     let viewer = crate::guard::viewer(user, account, &memberships);
@@ -99,7 +106,9 @@ async fn admit(tx: &mut dyn Tx, ticket: &ConsoleTicket, kind: VisitKind) -> Resu
         }
         VisitKind::Correct => row.status.is_open(),
     };
-    fits.then_some(()).ok_or(ApiError::EnvelopeInvalidStatus)
+    let draft = row.status == EnvelopeStatus::Created;
+    fits.then_some(if draft { "draft" } else { "documents" })
+        .ok_or(ApiError::EnvelopeInvalidStatus)
 }
 
 /// `GET /console/open/{ticket}`. Whatever is wrong with the ticket, the
@@ -125,7 +134,12 @@ pub(super) async fn open(
     let secret = random::token();
     let hash = random::hash(secret.expose());
     let now = state.oauth.clock.now();
-    let visit = ConsoleVisit {
+    // Whom to let frame what isn't an account's page, also if it is over.
+    let frames: &[String] = match kind {
+        VisitKind::Console => &[],
+        _ => &state.console_frames,
+    };
+    let mut visit = ConsoleVisit {
         id: Uuid::new_v4(),
         secret_hash: hash,
         issuer: ticket.issuer,
@@ -140,26 +154,30 @@ pub(super) async fn open(
         started_at: now,
         last_active_at: now,
     };
-    tx.insert_console_visit(&visit).await.map_err(store_error)?;
-    let held = tx.hold_console_visit(visit.id).await.map_err(store_error)?;
-    let mut fits = held.is_some();
+    let mut fits = match admit(&mut *tx, &ticket, kind).await {
+        Ok(start) => {
+            if kind == VisitKind::Console {
+                visit.start_step = start.into();
+            }
+            true
+        }
+        Err(
+            ApiError::UserAuthenticationFailed
+            | ApiError::EnvelopeDoesNotExist
+            | ApiError::EnvelopeInvalidStatus,
+        ) => false,
+        Err(error) => return Err(error),
+    };
     if fits {
-        fits = match admit(&mut *tx, &ticket, kind).await {
-            Ok(()) => true,
-            Err(
-                ApiError::UserAuthenticationFailed
-                | ApiError::EnvelopeDoesNotExist
-                | ApiError::EnvelopeInvalidStatus,
-            ) => false,
-            Err(error) => return Err(error),
-        };
-    }
-    // Waiting for the locks counts too.
-    fits &= state.oauth.clock.now() < ticket.expires_at;
-    if !fits {
-        tx.end_console_visit(visit.id, hash)
-            .await
-            .map_err(store_error)?;
+        tx.insert_console_visit(&visit).await.map_err(store_error)?;
+        let held = tx.hold_console_visit(visit.id).await.map_err(store_error)?;
+        // Waiting for the locks counts too.
+        fits = held.is_some() && state.oauth.clock.now() < ticket.expires_at;
+        if !fits {
+            tx.end_console_visit(visit.id, hash)
+                .await
+                .map_err(store_error)?;
+        }
     }
     let outcome = if fits { "success" } else { "denied" };
     tx.append_console_access(&event(&ticket, kind, "open", outcome, now))
@@ -167,15 +185,43 @@ pub(super) async fn open(
         .map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
     if !fits {
-        return Ok(gone());
+        return Ok(framed(gone(), frames));
     }
     let to = HeaderValue::from_str(&format!("/console/visit/{}/", visit.id));
-    let cookie = console::visit_cookie(visit.id, &secret).ok_or(ApiError::Internal)?;
+    let cookie =
+        console::visit_cookie(visit.id, &secret, !frames.is_empty()).ok_or(ApiError::Internal)?;
     let mut answer = StatusCode::SEE_OTHER.into_response();
     let headers = answer.headers_mut();
     headers.insert(header::LOCATION, to.map_err(|_| ApiError::Internal)?);
     headers.insert(header::SET_COOKIE, cookie);
     Ok(answer)
+}
+
+fn framed(mut page: Response, frames: &[String]) -> Response {
+    if let Some(value) = content_policy(frames) {
+        let headers = page.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+    }
+    page
+}
+
+/// `GET /console/visit/{visit}/`: the page alone. What it shows it has to ask
+/// for with the visit's cookie.
+pub(super) async fn page(
+    State(state): State<Arc<ApiState>>,
+    Path(visit): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    let mut frames: &[String] = &[];
+    if !state.console_frames.is_empty() {
+        let mut tx = state.store.begin().await.map_err(store_error)?;
+        let held = tx.hold_console_visit(visit).await.map_err(store_error)?;
+        tx.rollback().await.map_err(store_error)?;
+        // One that is over can't be told from one that never was.
+        if held.is_none_or(|v| v.kind != VisitKind::Console.name()) {
+            frames = &state.console_frames;
+        }
+    }
+    Ok(framed(assets::page().await, frames))
 }
 
 fn gone() -> Response {
@@ -197,10 +243,6 @@ pub(super) fn entry(visit: &ConsoleVisit) -> Result<Entry, ApiError> {
     })
 }
 
-pub(super) fn ends_at(visit: &ConsoleVisit) -> OffsetDateTime {
-    (visit.last_active_at + VISIT_IDLE).min(visit.started_at + VISIT_LIMIT)
-}
-
 /// Ends the visit of somebody who isn't let in any more, if it is theirs, and
 /// returns it. Only one that ran out of time leaves a way back.
 pub(super) async fn settle(
@@ -219,29 +261,16 @@ pub(super) async fn settle(
         Some(visit) if verify_slices_are_equal(&visit.secret_hash, &hash).is_err() => None,
         Some(visit) => {
             let member = tx.hold_member(visit.account, visit.issuer).await;
-            let end = ends_at(&visit);
+            let end = visit.ends_at();
             if !member.map_err(store_error)? {
                 tx.end_console_visit(id, hash).await.map_err(store_error)?
             } else if state.oauth.clock.now() < end {
                 None
             } else {
                 close(&mut *tx, id, headers, "sessionEnd", end).await?;
-                tx.append_console_access(&ConsoleAccess {
-                    owner: None,
-                    client: Some(visit.client),
-                    visit_kind: Some(entry(&visit)?.kind()),
-                    envelope: visit.target,
-                    affected_ids: vec![],
-                    version: None,
-                    request_id: None,
-                    at: end,
-                    kind: "sessionEnd",
-                    outcome: "success",
-                    actor: Some(visit.issuer),
-                    account: Some(visit.account),
-                })
-                .await
-                .map_err(store_error)?;
+                tx.append_console_access(&visit.timed_out())
+                    .await
+                    .map_err(store_error)?;
                 Some(visit)
             }
         }
@@ -356,6 +385,99 @@ enum Direction {
     Activity,
 }
 
+/// Where the step leads, if it is allowed. Another tab may have gone there
+/// already.
+fn next(kind: VisitKind, settings: &Settings, now: Step, to: Direction) -> Option<Step> {
+    match (to, now) {
+        (Direction::Activity, _) => Some(now),
+        _ if kind == VisitKind::Console => None,
+        (Direction::Forward, _) => Some(Step::Tagger),
+        (Direction::Back, Step::Prepare) => Some(now),
+        (Direction::Back, Step::Tagger) => {
+            let before = settings.start == Step::Prepare;
+            (before && settings.back && !settings.redirect_back).then_some(Step::Prepare)
+        }
+    }
+}
+
+/// A correction is applied or not: there is nothing to save.
+fn may_finish(kind: VisitKind, settings: &Settings, outcome: Outcome) -> bool {
+    match outcome {
+        Outcome::Error => true,
+        Outcome::Cancel => kind == VisitKind::Console || settings.back,
+        Outcome::Save => kind != VisitKind::Correct,
+    }
+}
+
+/// What the page tells of the visit, all of it from the server's records.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct VisitInfo {
+    kind: &'static str,
+    /// The one in whose name everything here happens.
+    issuer: String,
+    /// The one that opened it.
+    application: String,
+    account_id: AccountId,
+    account_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_id: Option<EnvelopeId>,
+    /// `list`, `draft` or `documents` for an account, else the first step.
+    start: String,
+    can_return: bool,
+    /// What it can be left with, and the ways that lead on or back.
+    exits: Vec<&'static str>,
+    steps: Vec<&'static str>,
+    /// Saving hands the draft on instead of sending it.
+    continues: bool,
+    idle_at: String,
+    ends_at: String,
+}
+
+pub(super) async fn info(
+    ctx: &mut Context<'_>,
+    account_name: &str,
+) -> Result<Option<VisitInfo>, ApiError> {
+    use ApiError::UserAuthenticationFailed as Denied;
+    let policy::Door::Visit(id) = policy::door(ctx.uri)? else {
+        return Ok(None);
+    };
+    let held = ctx.tx.hold_console_visit(id).await.map_err(store_error)?;
+    let visit = held.ok_or(Denied)?;
+    let issuer = ctx.tx.get_user(visit.issuer).await.map_err(store_error)?;
+    let client = ctx.tx.get_integration_key(visit.client).await;
+    let Entry::Visit {
+        kind,
+        settings,
+        step,
+        ..
+    } = entry(&visit)?
+    else {
+        return Err(ApiError::Internal);
+    };
+    let exits = [("save", Outcome::Save), ("cancel", Outcome::Cancel)];
+    let exits = exits.into_iter();
+    let exits = exits.filter(|(_, how)| may_finish(kind, &settings, *how));
+    let steps = [("forward", Direction::Forward), ("back", Direction::Back)];
+    let steps = steps.into_iter();
+    let steps = steps.filter(|(_, to)| next(kind, &settings, step, *to).is_some_and(|s| s != step));
+    Ok(Some(VisitInfo {
+        kind: kind.name(),
+        issuer: issuer.ok_or(Denied)?.name,
+        application: client.map_err(store_error)?.ok_or(Denied)?.name,
+        account_id: visit.account,
+        account_name: account_name.to_owned(),
+        target_id: visit.target,
+        can_return: visit.return_url.is_some(),
+        exits: exits.map(|(name, _)| name).collect(),
+        steps: steps.map(|(name, _)| name).collect(),
+        continues: settings.redirect_send,
+        idle_at: crate::model::date_time(visit.last_active_at + VISIT_IDLE)?,
+        ends_at: crate::model::date_time(visit.started_at + VISIT_LIMIT)?,
+        start: visit.start_step,
+    }))
+}
+
 pub(super) async fn step(
     ctx: &mut Context<'_>,
     change: StepChange,
@@ -382,17 +504,7 @@ pub(super) async fn step(
     else {
         return Err(denied);
     };
-    let single = kind != VisitKind::Console;
-    // Another tab may have gone there already.
-    let step = match (change.direction, step) {
-        (Direction::Activity, _) => step,
-        (Direction::Forward, _) if single => Step::Tagger,
-        (Direction::Back, Step::Prepare) if single => step,
-        (Direction::Back, Step::Tagger) if single && settings.back && !settings.redirect_back => {
-            Step::Prepare
-        }
-        _ => return Err(denied),
-    };
+    let step = next(kind, &settings, step, change.direction).ok_or(denied)?;
     let stored = ctx.tx.set_visit_step(id, &name(step)?).await;
     stored.map_err(store_error)?;
     ctx.entry = Entry::Visit {
@@ -402,10 +514,11 @@ pub(super) async fn step(
         step,
         target,
     };
+    let touched = ctx.tx.touch_console_visit(id, ctx.now).await;
+    touched.map_err(store_error)?;
     let held = ctx.tx.hold_console_visit(id).await.map_err(store_error)?;
-    let mut visit = held.ok_or(ApiError::UserAuthenticationFailed)?;
-    visit.last_active_at = ctx.now;
-    ctx.grant.expires_at = ends_at(&visit);
+    let visit = held.ok_or(ApiError::UserAuthenticationFailed)?;
+    ctx.grant.expires_at = visit.ends_at();
     session::session(ctx, ()).await
 }
 
@@ -440,12 +553,13 @@ pub(super) async fn finish(ctx: &mut Context<'_>, given: Finish) -> Result<Exit,
     else {
         return Err(denied);
     };
+    if !may_finish(kind, &settings, given.outcome) {
+        return Err(denied);
+    }
     let event = match given.outcome {
         Outcome::Error => "error",
-        Outcome::Cancel if kind == VisitKind::Console || settings.back => "cancel",
-        // A correction is applied or not. There is nothing to save.
-        Outcome::Save if kind != VisitKind::Correct => "save",
-        _ => return Err(denied),
+        Outcome::Cancel => "cancel",
+        Outcome::Save => "save",
     };
     close(ctx.tx, id, ctx.headers, event, ctx.now).await
 }

@@ -9,7 +9,8 @@
   },
   "scripts": {
     "build": "vue-tsc --noEmit && vite build",
-    "check": "vue-tsc --noEmit",
+    "check": "vue-tsc --noEmit && tsc -p tsconfig.e2e.json",
+    "e2e": "playwright test",
     "test": "vitest run"
   },
   "dependencies": {
