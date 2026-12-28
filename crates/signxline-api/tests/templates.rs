@@ -52,6 +52,7 @@ on_both_databases! {
     tab_switches_hold_for_template_envelopes,
     template_used_while_it_changes,
     template_and_role_fields_refused,
+    template_document_order_kept,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -390,6 +391,19 @@ async fn changed_by_put() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA v3");
     assert_eq!(e.due_prepare_jobs().await, 0);
+    let mut tx = e.store.begin().await.unwrap();
+    let own = tx
+        .template_row(
+            e.a.id,
+            &e.admin_viewer(),
+            template_id,
+            EnvelopeKind::Template,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(own.changed_by, e.admin_a.id);
     // In the recycle bin it can't be changed, as a draft can't (D-0212).
     to_bin(&e, template_id).await;
     let got = put(&e, &token, &id, &json!({"name": "NDA v4"})).await;
@@ -721,9 +735,14 @@ async fn recipients_changed() {
         {"recipientId": "5", "name": "No Role", "email": "n@example.com"},
         {"recipientId": "6", "roleName": "Signer"},
     ]});
+    let before = get(&e, &token, &id, "").await.1["lastModified"].clone();
+    e.clock.advance(time::Duration::minutes(5));
     let (status, added) =
         recipients_call(&e, &token, POST_RECIPIENTS, &id, "/recipients", Some(&add)).await;
     assert_eq!(status, StatusCode::CREATED, "{added}");
+    // Any change of a template is a change of its own (spec §4).
+    let after = get(&e, &token, &id, "").await.1["lastModified"].clone();
+    assert_ne!(after, before, "{after}");
     let signers = added["signers"].as_array().unwrap();
     assert_eq!(signers[0]["roleName"], "witness", "{added}");
     assert_eq!(signers[1]["errorDetails"]["errorCode"], BAD, "{added}");
@@ -1700,7 +1719,7 @@ async fn made_from_one_template() {
         .unwrap()
         .unwrap();
     tx.rollback().await.unwrap();
-    assert!(own.last_used_at.is_some());
+    assert_eq!(own.last_used_at, Some(row.created_at));
     let (_, read) = get(&e, &token, &template.to_string(), "").await;
     assert_eq!(
         read["recipients"]["carbonCopies"].as_array().unwrap().len(),
@@ -1714,7 +1733,8 @@ async fn made_from_templates_refused() {
     let token = e.token_a(&e.sender_a).await;
     let template = create(&e, &token, &definition()).await;
     let with = |roles: Value| json!({"templateId": template.to_string(), "templateRoles": roles});
-    // A required role without a name and an address.
+    // A required role without a name and an address; the error names the
+    // template recipient's ID, not the role.
     let got = post_envelope(&e, &token, &with(json!([]))).await;
     assert_eq!(
         error_code(&got.1),
@@ -1722,6 +1742,8 @@ async fn made_from_templates_refused() {
         "{}",
         got.1
     );
+    let message = got.1["message"].as_str().unwrap();
+    assert!(message.starts_with("Recipient 1 "), "{message}");
     assert_eq!(got.0, StatusCode::BAD_REQUEST);
     // An address without a name.
     let got = post_envelope(
@@ -2355,6 +2377,36 @@ async fn template_used_while_it_changes() {
 /// D-0216 and D-0005: what a template, its recipients and the roles that fill
 /// them refuse by name, where ignoring the field would change who signs or
 /// lift a lock; and what stays ignored.
+/// An envelope made from a template keeps the order of the template's
+/// documents, which isn't the order of their IDs.
+async fn template_document_order_kept() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition();
+    let mut first = inline_doc(1, &pdf(100));
+    first["order"] = json!("2");
+    let mut second = inline_doc(2, &pdf(120));
+    second["order"] = json!("1");
+    body["documents"] = json!([first, second]);
+    let template = create(&e, &token, &body).await;
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+        "status": "created",
+    });
+    let (status, summary) = post_envelope(&e, &token, &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    let mut docs: Vec<_> = e
+        .read_documents(id)
+        .await
+        .into_iter()
+        .map(|d| (d.document_id, d.order))
+        .collect();
+    docs.sort_unstable();
+    assert_eq!(docs, [(1, 2), (2, 1)]);
+}
+
 async fn template_and_role_fields_refused() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;

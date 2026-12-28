@@ -121,5 +121,5 @@
 
 - [x] **Step 1:** Write the decisions entries and the matrix rows from the spec's §9 table; the changelog entries.
 - [x] **Step 2:** Run the gate on GitHub: push the branch, report the run's address; `make lint`, `make api-check`, `make test-pg`, `make test-convert` where conversion changed.
-- [ ] **Step 3:** Run the review rounds of the `requesting-code-review` skill; fix findings; commit.
+- [x] **Step 3:** Run the review rounds of the `requesting-code-review` skill; fix findings; commit.
 - [ ] **Step 4:** Ask the user before opening the pull request (`Closes #11`).
