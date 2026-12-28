@@ -355,7 +355,7 @@ onBeforeUnmount(() => {
       {{ words.failure }} <button type="button" @click="again">{{ words.retry }}</button>
     </p>
     <p v-else-if="ready && !picture?.url" role="status">{{ words.loading }}</p>
-    <div ref="frame" class="frame">
+    <div ref="frame" class="frame" dir="ltr" tabindex="0" role="group" :aria-label="words.title">
       <div v-if="page?.widths.length && file" ref="sheet" class="sheet" :class="{ armed }" @click="tap"
         :style="{ width: px(page.width * factor), height: px(page.height * factor) }">
         <img v-if="picture?.url" :src="picture.url" :alt="words.shown(number, file.pages, visible(file.name))" />

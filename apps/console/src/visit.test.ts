@@ -85,12 +85,12 @@ const page = { id: "a", revision: "1", version: "1", subject: "Lease", message: 
 const late = (minutes: number) => new Date(Date.now() + minutes * 60000).toISOString();
 
 /** Answers by path. `calls` holds what was posted. */
-function serve(user: Session, answers: Record<string, () => unknown> = {}) {
+function serve(user: Session, answers: Record<string, (sent?: { method?: string }) => unknown> = {}) {
   const calls: string[] = [];
   fetch.mockImplementation(async (url: string, sent?: { method?: string; body?: string }) => {
     const name = url.replace("/console/visit/7/api/", "").replace(/\?.*/, "");
     if (sent?.method === "POST") calls.push(name + " " + sent.body);
-    if (answers[name]) return answers[name]();
+    if (answers[name]) return answers[name](sent);
     if (name === "session") return reply(user);
     if (name === "envelopes") return reply({ rows: [], total: 0 });
     return reply(page);
@@ -290,5 +290,45 @@ it("no answer: at the end nothing private stays, and the way back can still be f
   serve(session, { session: () => over, exit: () => reply({ redirect: back }) });
   click("Retry");
   await vi.waitFor(() => expect(replace.mock.calls).toEqual([[back]]));
+  close();
+});
+
+it("no answer: a request that hangs keeps nothing private past the end", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  serve({ ...session, expiresAt: late(30), visit: info });
+  const { root, close } = open();
+  await vi.waitFor(() => expect(root.textContent).toContain("Lease Ltd"));
+  fetch.mockReturnValue(new Promise(() => {}));
+  await vi.advanceTimersByTimeAsync(30 * 60_000);
+  expect(root.textContent).not.toContain("Lease Ltd");
+  close();
+});
+
+it("leaving: a save that hangs doesn't block the page that was opened again", async () => {
+  let asked = 0;
+  serve({ ...session, visit: info }, { finish: () => { asked++; return new Promise(() => {}); } });
+  const { root, click, has, close } = open();
+  await has("Lease");
+  click("Save and leave");
+  await vi.waitFor(() => expect(asked).toBe(1));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => expect(root.querySelector("[inert]")).toBeNull());
+  await has("Lease Ltd");
+  click("Save and leave");
+  await vi.waitFor(() => expect(asked).toBe(2));
+  close();
+});
+
+it("two tabs: what another tab's step costs is said", async () => {
+  let now = { ...session, visit: info } as Session;
+  const denied = { ok: false, status: 403, json: () => ({ errorCode: "USER_LACKS_PERMISSIONS" }) };
+  serve(now, { session: () => reply(now), "envelopes/a": sent => sent?.method === "PATCH" ? denied : reply(editable) });
+  const { click, has, close } = open();
+  await has("Continue");
+  await vi.waitFor(() => { enqueue("a", [{ op: "setSubject", value: "x".repeat(200) }]); expect(dirty()).toBe(true); });
+  now = { ...now, step: "Tagger", visit: { ...info, steps: ["back"] } };
+  click("Save");
+  await has("Your last changes couldn't be saved.");
+  await has("Back");
   close();
 });

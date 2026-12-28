@@ -84,6 +84,7 @@ const differs = ref(false);
 const seen = ref<string[]>([]);
 const alarming = computed(() => ["failed", "busy", "unsaved", "changed", "unknown", "expired"].includes(phase.value));
 const heading = ref<HTMLElement>();
+const errors = ref<HTMLElement>();
 const base = computed(() => props.work.base);
 const permitted = computed(() => {
   const rights = base.value?.rights ?? [];
@@ -114,6 +115,10 @@ async function run() {
     if (current(now.id)?.revision !== revision) return void (phase.value = "changed");
     made.value = answer;
     phase.value = "done";
+    if (answer.errors.length) {
+      await nextTick();
+      errors.value?.focus();
+    }
   } catch (error) {
     if (stopped()) return;
     if (error instanceof LostSession) return emit("lost");
@@ -216,7 +221,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
     <button v-if="phase === 'unknown'" type="button" @click="confirm(true)">{{ words.retry }}</button>
     <button v-else-if="alarming" type="button" @click="run">{{ words.again }}</button>
     <template v-if="made && base">
-      <section v-if="made.errors.length" role="alert">
+      <section v-if="made.errors.length" ref="errors" tabindex="-1" role="alert">
         <h4>{{ words.errors }}</h4>
         <ul>
           <li v-for="(problem, i) in made.errors" :key="i">

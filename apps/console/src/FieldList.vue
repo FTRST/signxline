@@ -40,7 +40,7 @@ function apply() {
 </script>
 
 <template>
-  <section>
+  <section :aria-label="words.title">
     <h4>{{ words.title }}</h4>
     <p v-if="!fields.length">{{ words.none }}</p>
     <ol>

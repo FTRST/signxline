@@ -2,7 +2,7 @@ import { createApp } from "vue";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App.vue";
 import { accept, clearSession, type Session, type Snapshot } from "./api";
-import { changed, discard, enqueue, fields, flush, keep, local, reapply, track, work } from "./queue";
+import { changed, dirty, discard, enqueue, fields, flush, keep, local, reapply, track, work } from "./queue";
 
 const snap = (revision: string, subject = "", more: object = {}) => ({
   id: "a", version: revision, revision, subject, message: "", owner: "Pat", status: "created",
@@ -148,6 +148,9 @@ it("keeps refused and invalid edits, and drops them with the session", async () 
   expect(changed(work("a")!)).toBe(true);
   fetch.mockResolvedValueOnce(no(401));
   await expect(flush("a")).rejects.toThrow("401");
+  // Until the page has said what is lost.
+  expect(dirty()).toBe(true);
+  keep();
   expect(work("a")).toBeUndefined();
 });
 

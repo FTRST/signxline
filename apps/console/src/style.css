@@ -1,0 +1,32 @@
+body { margin: auto; max-width: 54rem; padding: 1rem; font: 1rem/1.5 system-ui; color: #182838; overflow-wrap: anywhere; }
+a { display: inline-block; padding-block: .75rem; color: #005198; }
+:focus-visible { outline: 3px solid #005198; outline-offset: 3px; }
+button, select, input { font: inherit; max-width: 100%; min-height: 44px; box-sizing: border-box; }
+header, dl { display: grid; gap: .5rem; }
+html:has(header.visit) { scroll-padding-top: calc(25vh + .5rem); }
+header.visit { position: sticky; top: 0; z-index: 3; }
+/* During review only the copy within the review sticks. */
+#app:has(main .identity) header.visit { position: static; }
+.exits { display: flex; flex-wrap: wrap; gap: .75rem; }
+.exits p { flex-basis: 100%; }
+ul { padding: 0; list-style: none; }
+li { border-top: 1px solid #687788; }
+h2 { font-size: 1.2rem; }
+dl { grid-template-columns: auto 1fr; }
+dt { font-weight: bold; }
+dd { margin: 0; }
+
+fieldset, label, input, select, textarea, dd { min-width: 0; }
+fieldset, label, legend { max-width: 100%; box-sizing: border-box; }
+button { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 32rem) {
+  dl { grid-template-columns: minmax(0, 1fr); }
+  dd { margin-bottom: .5rem; }
+  ol { padding-inline-start: 1.5rem; }
+}
+input:not([type=checkbox], [type=radio]), textarea, select, button {
+  border: 1px solid #596878;
+  border-radius: .25rem;
+}
+button:not(.field) { padding: .4rem .65rem; }
+:focus-visible { scroll-margin-block: .5rem; }

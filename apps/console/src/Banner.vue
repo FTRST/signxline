@@ -13,20 +13,20 @@ const words = {
 </script>
 
 <template>
-  <dl role="group" :aria-label="words.title">
-    <dt>{{ words.server }}</dt><dd>{{ server }}</dd>
-    <dt>{{ words.issuer }}</dt><dd><bdi>{{ visible(visit.issuer) }}</bdi></dd>
-    <dt>{{ words.account }}</dt><dd><bdi>{{ visible(visit.accountName) }}</bdi> {{ visit.accountId }}</dd>
-    <dt>{{ words.application }}</dt><dd><bdi>{{ visible(visit.application) }}</bdi></dd>
-    <dt>{{ words.scope }}</dt><dd>{{ label(words.scopes, visit.kind) }}</dd>
-  </dl>
+  <div class="identity" role="group" tabindex="0" :aria-label="words.title">
+    <span class="term">{{ words.server }}</span><span>{{ server }}</span>
+    <span class="term">{{ words.issuer }}</span><span><bdi>{{ visible(visit.issuer) }}</bdi></span>
+    <span class="term">{{ words.account }}</span><span><bdi>{{ visible(visit.accountName) }}</bdi> {{ visit.accountId }}</span>
+    <span class="term">{{ words.application }}</span><span><bdi>{{ visible(visit.application) }}</bdi></span>
+    <span class="term">{{ words.scope }}</span><span>{{ label(words.scopes, visit.kind) }}</span>
+  </div>
 </template>
 
 <style scoped>
-dl { display: block; border: 2px solid #005198; padding: .5rem; background: white; font-size: .875rem; }
-dt, dd { display: inline; }
-dt::after { content: ": "; }
-dd::after { content: " "; padding-right: .5rem; }
-/* Always in sight, unless that leaves too little for the rest. */
-@media (min-height: 30rem) { dl { position: sticky; top: 0; z-index: 1; max-height: 25vh; overflow: auto; } }
+.identity { box-sizing: border-box; display: block; border: 2px solid #005198; padding: .5rem; background: white; font-size: .875rem; }
+.term { font-weight: bold; }
+.term::after { content: ": "; }
+span:not(.term)::after { content: " "; padding-right: .5rem; }
+/* Always in sight. In a low window it scrolls by itself. */
+.identity { position: sticky; top: 0; z-index: 3; max-height: 25vh; overflow: auto; }
 </style>

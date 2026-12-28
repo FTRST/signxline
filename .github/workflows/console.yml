@@ -84,7 +84,7 @@ jobs:
       fail-fast: false
       matrix:
         browser: [chromium, firefox, webkit]
-        shard: [1, 2]
+        shard: [1, 2, 3]
         include:
           - browser: chromium
             shard: budget
@@ -111,5 +111,5 @@ jobs:
           if [ "$SHARD" = budget ]; then
             npm run budget
           else
-            npm run e2e -- --project="$BROWSER-*" --shard="$SHARD/2"
+            npm run e2e -- --project="$BROWSER-*" --shard="$SHARD/3"
           fi

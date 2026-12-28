@@ -23,7 +23,7 @@ on_both_databases! {
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
     missing,
-    edit_counter, revoked_download, remaining_account, evidence, first_list,
+    edit_counter, hostile_text, revoked_download, remaining_account, evidence, first_list,
     list_page,
     access_fields,
     mixed_logout,
@@ -6129,4 +6129,51 @@ async fn visit_ends() {
     let denied = "SELECT count(*), count(actor_id), count(client_id) FROM console_access
         WHERE outcome='denied' AND visit_kind='sender' AND kind IN ('snapshot','save') AND envelope_id IS NULL";
     assert_eq!(query_counts(&e, denied).await, (5, 5, 5));
+}
+
+#[tracing_test::traced_test]
+async fn hostile_text() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(
+            &token,
+            &json!({
+                "status":"sent", "emailSubject":"Lease",
+                "documents":[common::inline_doc(1,&common::pdf(100))],
+                "recipients":{"signers":[common::person(1,1)]}
+            }),
+        )
+        .await;
+    // Read existing data independently of what a new draft accepts.
+    execute(
+        &e,
+        "UPDATE envelope SET email_subject='<b>lease' || 'Marker</b>/\u{202e}\r\n'",
+    )
+    .await;
+    execute(
+        &e,
+        "UPDATE document SET name='<b>lease' || 'Marker</b>/\u{202e}\r\n.pdf'",
+    )
+    .await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let snapshot = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(snapshot["subject"], "<b>leaseMarker</b>/\u{202e}\r\n");
+    let r = send(
+        &app,
+        &format!("/console/api/envelopes/{id}/files/1"),
+        &c,
+        None,
+        Some(&s),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let header = r.headers()["content-disposition"].to_str().unwrap();
+    assert!(header.starts_with("attachment; filename=\"_b_leaseMarker"));
+    assert!(!header.contains(['<', '>', '/', '\r', '\n', '\u{202e}']));
+    assert!(!logs_contain("leaseMarker"));
+    let log = "SELECT count(*),count(envelope_id),count(actor_id) FROM console_access
+        WHERE affected_ids LIKE '%lease' || 'Marker%' OR request_id LIKE '%lease' || 'Marker%' OR kind LIKE '%lease' || 'Marker%'";
+    assert_eq!(query_counts(&e, log).await, (0, 0, 0));
 }

@@ -35,7 +35,7 @@ export function link(mail, address, completed = false) {
 }
 
 // One US Letter page with known positions and two lines in reading order.
-function document() {
+export function document() {
   const stream = "BT /F1 16 Tf 72 740 Td (First clause) Tj 0 -26 Td (Second clause) Tj ET\n";
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
@@ -191,13 +191,8 @@ email:
         })),
       });
       const path = "/envelopes/" + made.envelopeId;
-      /** @param {string} kind */
-      async function download(kind) {
-        const response = await api.get(account + path + "/documents/" + kind, { headers, failOnStatusCode: true });
-        return response.body();
-      }
       return {
-        download,
+        download: (/** @type {string} */ kind) => download(made.envelopeId, kind),
         /** @param {string} output @param {Buffer} combined */
         async saveCases(output, combined) {
           const ca = cli("keys", "export-ca");
@@ -210,7 +205,7 @@ email:
             writeFileSync(join(dir, "trust/seal.pem"), ca);
             writeFileSync(join(dir, "crl/seal.crl"), Buffer.from(list, "base64"));
             const query = kind === "with-certificate" ? "combined?certificate=true" : kind;
-            writeFileSync(join(dir, "file.pdf"), kind === "combined" ? combined : await download(query));
+            writeFileSync(join(dir, "file.pdf"), kind === "combined" ? combined : await download(made.envelopeId, query));
           }
         },
         status: async () => (await call("GET", path)).status,
@@ -227,20 +222,29 @@ email:
             returnUrl: parent + "done?state=keep&event=old", frameAncestors: framed ? [new URL(parent).origin] : undefined,
           })).url;
         },
-        async mail(number = 1, completed = false) {
-          const directory = join(cwd, "data/mail");
-          let url = "";
-          await waitFor(() => {
-            for (const file of readdirSync(directory).filter(file => file.endsWith(".eml"))) {
-              url = link(readFileSync(join(directory, file), "utf8"), signers[number - 1].email, completed) ?? "";
-              if (url) return true;
-            }
-            return false;
-          });
-          return url;
-        },
+        mail: (number = 1, completed = false) => mail(signers[number - 1].email, completed),
       };
     }
+    /** @param {string} address */
+    async function mail(address, completed = false) {
+      const directory = join(cwd, "data/mail");
+      let url = "";
+      await waitFor(() => {
+        for (const file of readdirSync(directory).filter(file => file.endsWith(".eml"))) {
+          url = link(readFileSync(join(directory, file), "utf8"), address, completed) ?? "";
+          if (url) return true;
+        }
+        return false;
+      });
+      return url;
+    }
+
+    /** @param {string} id @param {string} kind */
+    async function download(id, kind) {
+      const response = await api.get(account + "/envelopes/" + id + "/documents/" + kind, { headers, failOnStatusCode: true });
+      return response.body();
+    }
+
     /** A draft that can be sent as it is. */
     async function draft() {
       const made = await call("POST", "/envelopes", {
@@ -259,7 +263,7 @@ email:
       // Links name the OAuth host, for which port 443 is assumed.
       return origin + new URL(made.url).pathname;
     }
-    return { call, send, draft, visit, origin, parent, close };
+    return { call, send, draft, visit, origin, parent, close, mail, download, cwd, cli };
   } catch (error) {
     await close();
     throw error;

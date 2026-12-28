@@ -1,6 +1,5 @@
 import { expect, test as base } from "@playwright/test";
-import type { FrameLocator, Page } from "playwright-core";
-import axe from "axe-core";
+export { audit, button, done, review, sign } from "./helpers";
 import { start } from "./server.mjs";
 
 export { expect };
@@ -60,31 +59,3 @@ export const test = base.extend<{ idle: number; server: Server }, { serve: (minu
     expect(problems).toEqual([]);
   },
 });
-
-export const button = (app: Page | FrameLocator, name: string) => app.getByRole("button", { name, exact: true });
-export const sign = (app: Page | FrameLocator) => app.getByRole("button", { name: /^Sign / });
-
-export async function review(app: Page | FrameLocator) {
-  await button(app, "I agree").click();
-  await button(app, "Continue").click();
-}
-
-export async function done(page: Page) {
-  await expect(page.locator("h1")).toHaveText("There’s nothing left to do");
-}
-
-export async function audit(page: Page) {
-  // Evaluate in the browser without adding an inline script or weakening CSP.
-  if (!await page.evaluate(() => "axe" in window)) await page.evaluate(axe.source);
-  const result = await page.evaluate(async () => {
-    const engine = (window as Window & typeof globalThis & { axe: typeof axe }).axe;
-    const { passes, violations } = await engine.run(document, {
-      runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"] },
-    });
-    return { passed: passes.length, violations: violations.map(({ id, nodes }) => ({
-      id, nodes: nodes.map(node => ({ target: node.target, failure: node.failureSummary })),
-    })) };
-  });
-  expect(result.passed).toBeGreaterThan(0);
-  expect(result.violations).toEqual([]);
-}

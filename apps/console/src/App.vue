@@ -30,7 +30,7 @@ const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel(vi
 let switching: Promise<Session> | undefined;
 let generation = 0;
 let expiry: number | undefined;
-let until = 0;
+let until: number | undefined;
 let scope: string | undefined;
 const signedOut = ref(false);
 const signingOut = ref(false);
@@ -39,8 +39,11 @@ const logoutFailed = ref(false);
 function clearView() {
   generation++;
   clearTimeout(expiry);
+  clearTimeout(until);
   ending.value = undefined;
   identity.value = undefined;
+  // Whatever is still under way belongs to the view that is gone.
+  busy.value = moving.value = false;
 }
 
 function clear() {
@@ -77,6 +80,7 @@ async function recover(before: Session["step"]) {
     if (now.step === before) ended(await finish("error"));
     if (request !== generation) return;
     if (done()) return end();
+    unsaved.value = dirty();
     keep();
     adopt(now);
   } catch (error) {
@@ -98,17 +102,24 @@ function adopt(user: Session) {
   const remaining = Date.parse(user.expiresAt) - Date.now();
   keep(user.scope, visit ? longest : remaining);
   scope = user.scope;
-  until = Date.parse(user.expiresAt);
   if (visit) openVisit(user);
   identity.value = user;
   clearTimeout(expiry);
   ending.value = undefined;
   if (!visit) expiry = window.setTimeout(lost, remaining);
-  else if (remaining > notice) expiry = window.setTimeout(look, remaining - notice);
   else {
-    ending.value = user.expiresAt;
-    expiry = window.setTimeout(look, remaining);
+    // Also when a request hangs, nothing stays longer than the server allowed.
+    clearTimeout(until);
+    until = window.setTimeout(atEnd, remaining);
+    if (remaining > notice) expiry = window.setTimeout(look, remaining - notice);
+    else ending.value = user.expiresAt;
   }
+}
+
+function atEnd() {
+  clearView();
+  clearSession();
+  void look();
 }
 
 /** Changes have kept a visit open for longer than it said. */
@@ -122,8 +133,8 @@ async function look() {
   } catch (error) {
     if (request !== generation) return;
     if (error instanceof LostSession) end();
-    else if (until <= Date.now()) offline();
-    else expiry = window.setTimeout(look, Math.min(30_000, until - Date.now()));
+    else if (!identity.value) offline();
+    else expiry = window.setTimeout(look, 30_000);
   }
 }
 
@@ -136,6 +147,7 @@ async function settled(save = true) {
 async function go(how: "forward" | "back" | "activity" | "save" | "cancel") {
   if (busy.value) return;
   busy.value = true;
+  unsaved.value = false;
   moving.value = how !== "activity";
   exitFailed.value = false;
   const request = generation;
@@ -156,7 +168,7 @@ async function go(how: "forward" | "back" | "activity" | "save" | "cancel") {
     if (error instanceof LostSession) lost();
     else exitFailed.value = true;
   } finally {
-    busy.value = moving.value = false;
+    if (request === generation) busy.value = moving.value = false;
   }
 }
 
@@ -273,6 +285,7 @@ onUnmounted(() => {
     </div>
     <div v-if="identity && shown" class="exits">
       <p v-if="ending" role="alert">{{ en.ending(localInstant(ending, zone)) }} <button :disabled="busy" @click="go('activity')">{{ en.stay }}</button></p>
+      <p v-if="unsaved" role="alert">{{ en.unsaved }}</p>
       <p v-if="exitFailed" role="alert">{{ en.exitFailed }}</p>
       <button v-if="shown.steps.includes('back')" :disabled="busy" @click="go('back')">{{ en.exits.back }}</button>
       <button v-if="shown.steps.includes('forward')" :disabled="busy" @click="go('forward')">{{ en.exits.continue }}</button>
@@ -291,21 +304,3 @@ onUnmounted(() => {
     </div>
   </main>
 </template>
-
-<style>
-body { margin: auto; max-width: 54rem; padding: 1rem; font: 1rem/1.5 system-ui; color: #182838; overflow-wrap: anywhere; }
-a { display: inline-block; padding-block: .75rem; color: #005198; }
-:focus-visible { outline: 3px solid #005198; outline-offset: 3px; }
-button, select, input { font: inherit; max-width: 100%; min-height: 44px; box-sizing: border-box; }
-header, dl { display: grid; gap: .5rem; }
-html:has(header.visit) { scroll-padding-top: 9rem; }
-@media (min-height: 30rem) { header.visit { position: sticky; top: 0; z-index: 1; } }
-.exits { display: flex; flex-wrap: wrap; gap: .75rem; }
-.exits p { flex-basis: 100%; }
-ul { padding: 0; list-style: none; }
-li { border-top: 1px solid #687788; }
-h2 { font-size: 1.2rem; }
-dl { grid-template-columns: auto 1fr; }
-dt { font-weight: bold; }
-dd { margin: 0; }
-</style>

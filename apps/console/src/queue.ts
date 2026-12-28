@@ -274,7 +274,8 @@ async function drain(work: Work): Promise<Saved | undefined> {
     }
   } catch (error) {
     if (error instanceof LostSession) {
-      if (alive(work)) works.clear();
+      // Whoever ends the session drops the edits, and says so.
+      if (alive(work)) work.state = "unsaved";
       throw error;
     }
     if (alive(work) && (!work.halted || (error instanceof Refused && error.code === "ENVELOPE_DOES_NOT_EXIST"))) await refused(work, error);

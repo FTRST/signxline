@@ -121,9 +121,17 @@ async function record(page) {
     window.samples = [];
     window.addEventListener("console-images", event => window.samples.push(event.detail));
   });
-  return { log, async drain() {
-    await page.waitForFunction(() => !window.samples.at(-1)?.running);
-    await client.send("Runtime.evaluate", { expression: "0" });
+  return { log, async drain(pictures = false) {
+    await page.waitForFunction(needed => {
+      const last = window.samples.at(-1);
+      return last ? !last.running : !needed;
+    }, pictures);
+    // Two frames without a request: whatever a picture's arrival starts has started.
+    let quiet = 0;
+    while (quiet < 2) {
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => setTimeout(done))));
+      quiet = active.size ? 0 : quiet + 1;
+    }
     await Promise.all(bodies);
     return page.evaluate(() => window.samples.splice(0));
   } };
@@ -145,9 +153,10 @@ export async function measure(page, fixture) {
   const image = number => page.locator('img[alt^="Page ' + number + ' of "]');
   const refusal = page.getByText("This page is too long or too narrow", { exact: false });
   await (tall ? image(1).or(refusal) : image(1)).waitFor();
-  const opening = counts(log, await drain(), tall ? [200, 6000] : undefined);
+  const opening = counts(log, await drain(!tall), tall ? [200, 6000] : undefined);
   if (tall) {
-    if (!opening.requests && !await refusal.isVisible()) throw Error("Tall1 missing explanation");
+    const drawn = await image(1).evaluateAll(all => all.some(one => one.naturalWidth > 0));
+    if (!drawn && !await refusal.isVisible()) throw Error("Tall1 has neither a picture nor an explanation");
     return opening;
   }
 
@@ -158,8 +167,23 @@ export async function measure(page, fixture) {
     await input.fill(String(number));
     await input.blur();
     await image(number).waitFor();
-    steps.push(counts(log.slice(start), await drain()));
+    steps.push(counts(log.slice(start), await drain(true)));
   }
+  // Answers that come after the next jump count for what is under way and kept.
+  const free = [];
+  await page.route("**/image?*", route => new Promise(go => free.push(go)).then(() => route.continue()).catch(() => {}));
+  for (const number of [400, 100, 250]) {
+    const seen = free.length;
+    const input = page.locator('input[name="page"]');
+    await input.fill(String(number));
+    await input.blur();
+    while (free.length === seen) await page.waitForTimeout(20);
+  }
+  await page.unroute("**/image?*");
+  for (const go of free) go();
+  await image(250).waitFor();
+  const { peak, retained } = counts([], await drain(true));
+  steps.push({ ...counts([]), peak, retained });
 
   const beforeDrag = log.length;
   const field = page.locator(".sheet button.field").first();

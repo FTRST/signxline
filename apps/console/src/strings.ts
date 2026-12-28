@@ -18,7 +18,7 @@ export const place = {
   page: (n: number) => `Page ${numbers.format(n)}`,
 };
 
-const days = (n: number) => n === 1 ? "1 day" : `${numbers.format(n)} days`;
+const days = (n: number) => message("days", "en", n);
 export const notices = {
   remind: (delay: number, repeat: number) => repeat
     ? `First reminder after ${days(delay)}, then every ${days(repeat)}.` : `One reminder after ${days(delay)}.`,
@@ -64,7 +64,20 @@ export const en = {
   folders: { draft: "Drafts", inbox: "Inbox", sentitems: "Sent items", recyclebin: "Recycle bin" },
   statuses: { created: "Draft", sent: "Sent", delivered: "Delivered", completed: "Completed",
     declined: "Declined", voided: "Voided" },
-  count: (page: number, total: number) => total === 1
-    ? `Page ${numbers.format(page)} of results for 1 envelope.`
-    : `Page ${numbers.format(page)} of results for ${numbers.format(total)} envelopes.`,
+  days: { one: "{count} day", other: "{count} days" },
+  results: { one: "Page {page} of results for {count} envelope.", other: "Page {page} of results for {count} envelopes." },
+  count: (page: number, total: number) => message("results", "en", total).replace("{page}", numbers.format(page)),
 };
+
+const catalogues = new Map([["en", en]]);
+const plurals = new Intl.PluralRules("en");
+
+export function message(key: string, locale: string, count?: number): string {
+  const catalogue = catalogues.get(locale) ?? en;
+  if (!Object.hasOwn(catalogue, key)) return key;
+  const entry = catalogue[key as keyof typeof en];
+  if (typeof entry === "string") return entry;
+  if (count === undefined || !("other" in entry)) return key;
+  const pattern = plurals.select(count) === "one" ? entry.one : entry.other;
+  return pattern.replace("{count}", numbers.format(count));
+}

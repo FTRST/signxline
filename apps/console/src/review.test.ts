@@ -204,6 +204,7 @@ it("shows the text that might be missing", async () => {
   try {
     await page.press("Review before sending");
     await vi.advanceTimersByTimeAsync(0);
+    expect(document.activeElement).toBe(page.root.querySelector("section[role=alert]"));
     await page.press("Show");
     await nextTick();
     expect(document.activeElement?.id).toBe("text-t");
