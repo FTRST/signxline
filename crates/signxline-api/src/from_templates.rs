@@ -79,6 +79,49 @@ impl Used {
     }
 }
 
+/// The roles of `templateRoles` and the recipients of each inline template
+/// get the checks of a create's recipients first (D-0005): a field such as
+/// `signingGroupId` or `deliveryMethod` that the create refuses would
+/// otherwise be dropped with the role, or with a recipient left out for want
+/// of a name and an email. `defaultRecipient` true is refused there too
+/// (D-0216).
+fn check_role_fields(request: &Value) -> Result<(), ApiError> {
+    let any = crate::templates::field_any_case;
+    let mut objects = Vec::new();
+    if let Some(roles) = any(request, "templateRoles").filter(|r| r.is_array()) {
+        objects.push(serde_json::json!({ "signers": roles }));
+    }
+    for item in any(request, "compositeTemplates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for inline in any(item, "inlineTemplates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(recipients) = any(inline, "recipients").filter(|r| r.is_object()) {
+                objects.push(recipients.clone());
+            }
+        }
+    }
+    for recipients in &objects {
+        let bytes = serde_json::to_vec(recipients).map_err(|e| ApiError::internal("roles", &e))?;
+        let body = crate::json::Body::new(
+            &bytes,
+            crate::contract_names::ContractType::EnvelopeRecipients,
+        )?;
+        crate::fields::check_recipients_fields_of(&body)?;
+        if let Some(field) =
+            crate::templates::refused_on_recipients(recipients, &["defaultRecipient"])
+        {
+            return Err(ApiError::NotImplementedInThisRelease { field });
+        }
+    }
+    Ok(())
+}
+
 /// A plain definition and what it was made of, or `None` when the request
 /// names no template.
 pub(crate) async fn resolve_request(
@@ -93,6 +136,7 @@ pub(crate) async fn resolve_request(
     if !from_template::uses_templates(&request) {
         return Ok(None);
     }
+    check_role_fields(&request)?;
     let ids = from_template::template_ids(&request).map_err(error)?;
     let mut used = Used::default();
     let mut templates = BTreeMap::new();

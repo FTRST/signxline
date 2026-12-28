@@ -51,6 +51,7 @@ on_both_databases! {
     account_fields_not_in_template,
     tab_switches_hold_for_template_envelopes,
     template_used_while_it_changes,
+    template_and_role_fields_refused,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -2349,4 +2350,128 @@ async fn template_used_while_it_changes() {
     }
     // Afterwards the template in the bin can't be used.
     assert_missing(&post_envelope(&e, &token, &request).await);
+}
+
+/// D-0216 and D-0005: what a template, its recipients and the roles that fill
+/// them refuse by name, where ignoring the field would change who signs or
+/// lift a lock; and what stays ignored.
+async fn template_and_role_fields_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let refused = |got: &(StatusCode, Value), field: &str| {
+        assert_eq!(got.0, StatusCode::BAD_REQUEST, "{field}: {}", got.1);
+        assert_eq!(error_code(&got.1), REFUSED, "{field}: {}", got.1);
+        assert!(
+            got.1["message"].as_str().unwrap().ends_with(field),
+            "{field}: {}",
+            got.1
+        );
+    };
+    let on_signer = |field: &str, value: Value| {
+        let mut body = definition();
+        body["recipients"]["signers"][0][field] = value;
+        body
+    };
+    for (field, body) in [
+        ("templateLocked", on_signer("TemplateLocked", json!("TRUE"))),
+        (
+            "defaultRecipient",
+            on_signer("defaultRecipient", json!(true)),
+        ),
+        ("allowRecipientRecursion", {
+            let mut b = definition();
+            b["allowRecipientRecursion"] = json!("true");
+            b
+        }),
+        ("passwordProtected", {
+            let mut b = definition();
+            b["passwordProtected"] = json!("true");
+            b
+        }),
+        ("newPassword", {
+            let mut b = definition();
+            b["newPassword"] = json!("secret");
+            b
+        }),
+    ] {
+        refused(&post(&e, &token, &body).await, field);
+    }
+    // False, blank and output fields ask for nothing and are ignored.
+    let mut quiet = on_signer("templateLocked", json!("false"));
+    quiet["passwordProtected"] = json!(false);
+    quiet["newPassword"] = json!(" ");
+    quiet["autoMatch"] = json!("true");
+    quiet["folderId"] = json!("somewhere");
+    quiet["pageCount"] = json!("9");
+    let template = create(&e, &token, &quiet).await;
+    let id = template.to_string();
+
+    // A change of the template, and of its recipients.
+    refused(
+        &put(&e, &token, &id, &json!({"passwordProtected": "true"})).await,
+        "passwordProtected",
+    );
+    refused(
+        &put(&e, &token, &id, &json!({"allowRecipientRecursion": true})).await,
+        "allowRecipientRecursion",
+    );
+    let locked = json!({"signers": [{"recipientId": "1", "templateLocked": "true"}]});
+    for op in [POST_RECIPIENTS, PUT_RECIPIENTS] {
+        let got = recipients_call(&e, &token, op, &id, "/recipients", Some(&locked)).await;
+        refused(&got, "templateLocked");
+    }
+    let default =
+        json!({"signers": [{"recipientId": "7", "roleName": "x", "defaultRecipient": "true"}]});
+    let got = recipients_call(
+        &e,
+        &token,
+        POST_RECIPIENTS,
+        &id,
+        "/recipients",
+        Some(&default),
+    )
+    .await;
+    refused(&got, "defaultRecipient");
+    assert_eq!(stored_roles(&e, template).await.len(), 2);
+
+    // A role gets the checks of a create's recipient, before it fills the
+    // template, so a refused field isn't dropped with an unfilled role.
+    let with_role = |extra: Value| {
+        let mut role = json!({"roleName": "cc"});
+        for (k, v) in extra.as_object().unwrap() {
+            role[k] = v.clone();
+        }
+        json!({"templateId": id, "status": "created", "templateRoles": [
+            {"roleName": "signer", "name": "Bea", "email": "bea@example.test"}, role,
+        ]})
+    };
+    for (field, extra) in [
+        ("signingGroupId", json!({"signingGroupId": "12"})),
+        (
+            "signingGroupUsers",
+            json!({"signingGroupUsers": [{"email": "g@example.test"}]}),
+        ),
+        ("deliveryMethod", json!({"deliveryMethod": "SMS"})),
+        (
+            "recipientSignatureProviders",
+            json!({"recipientSignatureProviders": [{"signatureProviderName": "x"}]}),
+        ),
+        ("defaultRecipient", json!({"defaultRecipient": "true"})),
+    ] {
+        refused(&post_envelope(&e, &token, &with_role(extra)).await, field);
+    }
+    // So do the recipients of an inline template.
+    let composite = json!({"status": "created", "compositeTemplates": [{
+        "serverTemplates": [{"sequence": "1", "templateId": id}],
+        "inlineTemplates": [{"sequence": "2", "recipients": {"carbonCopies": [
+            {"recipientId": "2", "roleName": "cc", "signingGroupId": "12"},
+        ]}}],
+    }]});
+    refused(
+        &post_envelope(&e, &token, &composite).await,
+        "signingGroupId",
+    );
+    // `email` delivery is what the server does anyway.
+    let got = post_envelope(&e, &token, &with_role(json!({"deliveryMethod": "email"}))).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
 }

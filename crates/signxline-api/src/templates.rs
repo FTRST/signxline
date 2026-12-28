@@ -34,7 +34,7 @@ use crate::model::{
 use crate::names::RequestBody;
 use crate::recipients::{
     RECIPIENT_ID_PARAM, RecipientItem, RecipientsInput, RecipientsQuery, RecipientsResponse,
-    RecipientsUpdateSummary, read_recipients,
+    RecipientsUpdateSummary,
 };
 use crate::state::ApiState;
 use crate::tabs::TabsBody;
@@ -116,6 +116,96 @@ pub struct TemplateSummary {
     pub uri: String,
 }
 
+/// The fields of a template's recipients refused by name when they ask for
+/// something (spec §9, D-0216): a lock that ignoring would lift, and a default
+/// recipient for form fields, which a template doesn't map.
+const REFUSED_ON_TEMPLATE_RECIPIENT: [&str; 2] = ["templateLocked", "defaultRecipient"];
+
+/// The field `name` of a JSON object, its name in any case, as the contract's
+/// names match.
+pub(crate) fn field_any_case<'v>(
+    object: &'v serde_json::Value,
+    name: &str,
+) -> Option<&'v serde_json::Value> {
+    object
+        .as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
+/// Whether a flag asks for something: `true`, or the text `true` in any case.
+fn says_true(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// The first of `fields` that a recipient of the recipients object
+/// `recipients` sets true, in the order of `fields`.
+pub(crate) fn refused_on_recipients(
+    recipients: &serde_json::Value,
+    fields: &[&'static str],
+) -> Option<&'static str> {
+    let lists = recipients.as_object()?;
+    fields.iter().copied().find(|field| {
+        lists
+            .values()
+            .filter_map(serde_json::Value::as_array)
+            .flatten()
+            .any(|r| says_true(field_any_case(r, field)))
+    })
+}
+
+/// The first top-level field of a template's create or change refused by
+/// name (D-0216): `allowRecipientRecursion` true, and a password, which
+/// ignoring would leave the template open to every sender.
+fn refused_on_template(body: &serde_json::Value) -> Option<&'static str> {
+    if says_true(field_any_case(body, "allowRecipientRecursion")) {
+        Some("allowRecipientRecursion")
+    } else if says_true(field_any_case(body, "passwordProtected")) {
+        Some("passwordProtected")
+    } else if field_any_case(body, "newPassword")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        Some("newPassword")
+    } else {
+        None
+    }
+}
+
+/// [`refused_on_template`], then on the template's recipients
+/// [`REFUSED_ON_TEMPLATE_RECIPIENT`], as `NOT_IMPLEMENTED_IN_THIS_RELEASE`.
+fn check_template_body(raw: &[u8], recipients_at: Option<&str>) -> Result<(), ApiError> {
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Ok(());
+    };
+    let refused = match recipients_at {
+        Some(name) => refused_on_template(&body).or_else(|| {
+            field_any_case(&body, name)
+                .and_then(|r| refused_on_recipients(r, &REFUSED_ON_TEMPLATE_RECIPIENT))
+        }),
+        None => refused_on_recipients(&body, &REFUSED_ON_TEMPLATE_RECIPIENT),
+    };
+    match refused {
+        Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
+        None => Ok(()),
+    }
+}
+
+/// [`crate::recipients::read_recipients`] for a template: the envelope's checks, then
+/// [`REFUSED_ON_TEMPLATE_RECIPIENT`].
+async fn read_template_recipients(req: Request) -> Result<TemplateRecipientsInput, ApiError> {
+    let raw = optional_json_body(req).await?;
+    let body = Body::new(&raw, TemplateRecipientsInput::CONTRACT)?;
+    crate::fields::check_recipients_fields_of(&body)?;
+    check_template_body(&raw, None)?;
+    body.parse()
+}
+
 /// `Templates_PostTemplates`: creates a template from an `envelopeTemplate`,
 /// as JSON or as the first part of a multipart body, the way a draft is
 /// created (spec §4). Answers `201` with `templateSummary`.
@@ -138,6 +228,7 @@ pub async fn create_template(
         return Err(ApiError::NotImplementedInThisRelease { field: "shared" });
     }
     let definition = parse_definition(&state, &caller, &raw)?;
+    check_template_body(&raw, Some("recipients"))?;
     drop(raw);
     // A template is never sent (spec §2.1): only `created`, in any case.
     if definition
@@ -278,10 +369,11 @@ pub async fn put_template(
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
     let update: TemplateUpdate = Body::new(&raw, TemplateUpdate::CONTRACT)?.parse()?;
-    drop(raw);
     if let Some(field) = update.refused() {
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
+    check_template_body(&raw, Some("recipients"))?;
+    drop(raw);
     if update
         .status
         .as_deref()
@@ -665,7 +757,7 @@ pub async fn add_template_recipients(
 ) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
     let subject = template_subject(&params)?;
     let client_ip = client_ip(&req);
-    let TemplateRecipientsInput(input) = read_recipients(req).await?;
+    let TemplateRecipientsInput(input) = read_template_recipients(req).await?;
     crate::recipients::add_recipients_to(&state, &caller, subject, client_ip, input).await
 }
 
@@ -680,7 +772,7 @@ pub async fn update_template_recipients(
 ) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
     let subject = template_subject(&params)?;
     let client_ip = client_ip(&req);
-    let TemplateRecipientsInput(input) = read_recipients(req).await?;
+    let TemplateRecipientsInput(input) = read_template_recipients(req).await?;
     crate::recipients::update_recipients_of(&state, &caller, subject, client_ip, input).await
 }
 

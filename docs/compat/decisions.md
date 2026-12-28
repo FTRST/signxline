@@ -2844,15 +2844,32 @@ explicit opt-out.
   `shared` true (until sharing is built), `workflow`, `notification`,
   `eventNotification` and `enforceSignerVisibility` true on a template, and on
   a template's change `purgeState`, `recipients`, `documents` and
-  `customFields`, which change through their own operations. Refused with
+  `customFields`, which change through their own operations. On a template's
+  create and change, `allowRecipientRecursion` true, `passwordProtected` true
+  and a `newPassword` that isn't blank; on its recipients (create and
+  recipient operations) `templateLocked` and `defaultRecipient` true. A role
+  of `templateRoles` and a recipient of an inline template get the checks of
+  a create's recipient before the template is filled (so `signingGroupId`,
+  `recipientSignatureProviders` and `deliveryMethod` other than `email` are
+  refused by name, as on a create, even on a role that is then left out), and
+  `defaultRecipient` true is refused there too. Refused with
   `INVALID_REQUEST_PARAMETER`: a template `status` other than `created`, and
   `pdfMetaDataTemplateSequence` on a composite item. Ignored: the query
   parameter `merge_roles_on_draft`, and `templateLocked` and
-  `templateRequired` on tabs, as before. Labels with `*` aren't patterns. A
+  `templateRequired` on tabs, as before, and the template's own fields that
+  change nothing an envelope made from it does: `autoMatch`, `folderId`,
+  `folderIds`, `folderName`, `isDocGenTemplate`, `isAceGenTemplate`,
+  `powerForms`, and those the server sets (`created`, `lastModified`,
+  `lastModifiedBy`, `lastUsed`, `owner`, `pageCount`, `uri`,
+  `favoritedByMe`, `autoMatchSpecifiedByUser`). The other fields of
+  `envelopeTemplate` are read as on an envelope's create or change
+  (D-0005). Labels with `*` aren't patterns. A
   create reads JSON or multipart only, so a zip of several templates isn't
   taken.
 - **Rationale:** Ignoring any of the refused fields would change what the
-  envelopes made from a template do.
+  envelopes made from a template do, who signs them, or who may use the
+  template. A role is checked before the template is filled because a role
+  without a name and an email is left out, and its fields with it.
 - **Sources:** Plan 2.1 design §4, §5.2, §6.1.
 
 ## D-0217: `TEMPLATE_DOES_NOT_EXIST`
