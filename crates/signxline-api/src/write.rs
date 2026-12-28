@@ -313,6 +313,10 @@ pub struct Target<'a> {
     pub state: &'a ApiState,
     pub writer: &'a Writer,
     pub envelope_id: EnvelopeId,
+    /// Whether `envelope_id` names an envelope or a template (Plan 2.1 spec
+    /// §2.1): every read and write names it, so a template's ID given to an
+    /// envelope operation finds nothing, and the other way round.
+    pub kind: signxline_store::EnvelopeKind,
     /// The time the write records, in whole milliseconds: that of the
     /// request, or the one after its slow work ([`Target::stamp`], and for a
     /// send the one after its preparation).
@@ -332,8 +336,32 @@ impl<'a> Target<'a> {
             state,
             writer,
             envelope_id,
+            kind: signxline_store::EnvelopeKind::Envelope,
             now: now_millis(&*state.oauth.clock),
             client_ip,
+        }
+    }
+
+    /// The target of a request on the template `template_id`.
+    pub fn template(
+        state: &'a ApiState,
+        writer: &'a Writer,
+        template_id: EnvelopeId,
+        client_ip: Option<String>,
+    ) -> Target<'a> {
+        Target {
+            kind: signxline_store::EnvelopeKind::Template,
+            ..Target::new(state, writer, template_id, client_ip)
+        }
+    }
+
+    /// What a target that isn't there, or that the caller may not see,
+    /// answers (D-0130): `TEMPLATE_DOES_NOT_EXIST` for a template,
+    /// `ENVELOPE_DOES_NOT_EXIST` for an envelope.
+    pub fn missing(&self) -> ApiError {
+        match self.kind {
+            signxline_store::EnvelopeKind::Envelope => ApiError::EnvelopeDoesNotExist,
+            signxline_store::EnvelopeKind::Template => ApiError::TemplateDoesNotExist,
         }
     }
 
@@ -644,55 +672,30 @@ impl Fresh {
         let viewer = target.viewer();
         for _ in 0..ATTEMPTS {
             let (envelope, marker) = tx
-                .versioned_envelope(
-                    account,
-                    target.envelope_id,
-                    &viewer,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .versioned_envelope(account, target.envelope_id, &viewer, target.kind)
                 .await
                 .map_err(store_error)?
-                .ok_or(ApiError::EnvelopeDoesNotExist)?;
+                .ok_or_else(|| target.missing())?;
             let recipients = tx
-                .recipients(
-                    account,
-                    &viewer,
-                    target.envelope_id,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .recipients(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?;
             let documents = tx
-                .documents(
-                    account,
-                    &viewer,
-                    target.envelope_id,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .documents(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?;
             let custom_fields = tx
-                .custom_fields(
-                    account,
-                    &viewer,
-                    target.envelope_id,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .custom_fields(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?;
             // Every envelope row holds its preparation state, but under READ
             // COMMITTED a purge may commit after the envelope was read: then
             // it is gone, as one the caller may not see is.
             let prep = tx
-                .envelope_prep(
-                    account,
-                    &viewer,
-                    target.envelope_id,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .envelope_prep(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?
-                .ok_or(ApiError::EnvelopeDoesNotExist)?;
+                .ok_or_else(|| target.missing())?;
             let (tabs, signing_values, adopted) = match &target.writer.signer {
                 Some(grant) => (
                     own_tabs(&mut *tx, target, grant.at.recipient).await?,
@@ -744,12 +747,7 @@ impl Fresh {
             let mut working_hashes = BTreeMap::new();
             if target.writer.signer.is_some() {
                 for doc in tx
-                    .document_preps(
-                        account,
-                        &viewer,
-                        target.envelope_id,
-                        signxline_store::EnvelopeKind::Envelope,
-                    )
+                    .document_preps(account, &viewer, target.envelope_id, target.kind)
                     .await
                     .map_err(store_error)?
                 {
@@ -793,7 +791,7 @@ impl Fresh {
                             &viewer,
                             target.envelope_id,
                             doc.document_id,
-                            signxline_store::EnvelopeKind::Envelope,
+                            target.kind,
                         )
                         .await
                         .map_err(store_error)?;
@@ -940,24 +938,13 @@ impl Held {
             .await
             .map_err(store_error)?;
         let sources = tx
-            .anchor_sources(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .anchor_sources(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?;
         let mut pages = BTreeMap::new();
         for doc in &fresh.documents {
             let rows = tx
-                .pages(
-                    account,
-                    &viewer,
-                    envelope_id,
-                    doc.document_id,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .pages(account, &viewer, envelope_id, doc.document_id, target.kind)
                 .await
                 .map_err(store_error)?;
             if rows.is_empty() {
@@ -1964,12 +1951,7 @@ where
     };
     if fresh.envelope.status == EnvelopeStatus::Created {
         if !tx
-            .lock_envelope(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .lock_envelope(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?
         {
@@ -1991,12 +1973,7 @@ where
             .is_some_and(|p| p.expires_at.is_some())
     {
         if !tx
-            .lock_envelope(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .lock_envelope(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?
         {
@@ -2247,13 +2224,7 @@ where
     }
     if let Some(prep) = &prep {
         let written = tx
-            .set_envelope_prep(
-                account,
-                &viewer,
-                envelope_id,
-                prep,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .set_envelope_prep(account, &viewer, envelope_id, prep, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "the preparation state was not written")?;
@@ -2871,12 +2842,7 @@ pub(crate) async fn append_audit(
 ) -> Result<(), ApiError> {
     let (account, viewer) = (target.account().id, target.viewer());
     let last = tx
-        .last_audit_event(
-            account,
-            &viewer,
-            target.envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .last_audit_event(account, &viewer, target.envelope_id, target.kind)
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
@@ -2891,12 +2857,7 @@ pub(crate) async fn write_audit_rows(
     let (account, viewer) = (target.account().id, target.viewer());
     for event in events {
         let written = tx
-            .append_audit_event(
-                account,
-                &viewer,
-                event,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .append_audit_event(account, &viewer, event, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "an audit event was not written")?;
@@ -2996,12 +2957,7 @@ pub(crate) async fn queue_mails(
     let account = target.account().id;
     let envelope_id = target.envelope_id;
     let rows = tx
-        .recipients(
-            account,
-            &target.viewer(),
-            envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .recipients(account, &target.viewer(), envelope_id, target.kind)
         .await
         .map_err(store_error)?;
     let invited = tx
@@ -3151,12 +3107,7 @@ async fn clear_transforms(
     let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     let preps = tx
-        .document_preps(
-            account,
-            &viewer,
-            envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .document_preps(account, &viewer, envelope_id, target.kind)
         .await
         .map_err(store_error)?;
     let mut taken = Vec::new();
@@ -3172,7 +3123,7 @@ async fn clear_transforms(
                     envelope_id,
                     document_id,
                     Derived::All,
-                    signxline_store::EnvelopeKind::Envelope,
+                    target.kind,
                 )
                 .await
                 .map_err(store_error)?,
@@ -3182,7 +3133,7 @@ async fn clear_transforms(
                 &viewer,
                 envelope_id,
                 Placed::Transform(document_id),
-                signxline_store::EnvelopeKind::Envelope,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3193,13 +3144,7 @@ async fn clear_transforms(
         next.prepared_build = None;
         if next != *stored {
             let written = tx
-                .set_document_prep(
-                    account,
-                    &viewer,
-                    envelope_id,
-                    &next,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
+                .set_document_prep(account, &viewer, envelope_id, &next, target.kind)
                 .await
                 .map_err(store_error)?;
             done(written, "a document's preparation state was not written")?;
@@ -3223,12 +3168,7 @@ async fn of_fields(
         .map_err(store_error)?;
     tabs.retain(|t| t.props.from_field);
     let mut sources = tx
-        .anchor_sources(
-            account,
-            &viewer,
-            envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .anchor_sources(account, &viewer, envelope_id, target.kind)
         .await
         .map_err(store_error)?;
     sources.retain(|s| {
@@ -3257,14 +3197,7 @@ async fn take_back_field_values(
     for mut tab in tabs {
         take_back_value(&mut tab.value, &mut tab.props);
         let written = tx
-            .update_tab(
-                account,
-                &viewer,
-                envelope_id,
-                &tab,
-                Detach::No,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .update_tab(account, &viewer, envelope_id, &tab, Detach::No, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a field's value was not taken back")?;
@@ -3284,7 +3217,7 @@ async fn take_back_field_values(
                 envelope_id,
                 source.source_id,
                 &source,
-                signxline_store::EnvelopeKind::Envelope,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3297,7 +3230,8 @@ async fn take_back_field_values(
 /// when the draft `envelope`, as written, is not in the recycle bin, its
 /// preparation state `prep` holds no error and no block, and work is left
 /// unprepared: a document not marked by this build, or a `pending` source.
-/// Read after every other write of the change.
+/// Read after every other write of the change. A template is never prepared
+/// (Plan 2.1 spec §4, D-0218): nothing is enqueued for one.
 pub(crate) async fn enqueue_if_unprepared(
     tx: &mut (dyn Tx + '_),
     state: &ApiState,
@@ -3306,7 +3240,8 @@ pub(crate) async fn enqueue_if_unprepared(
     prep: &EnvelopePrepRow,
     advancing: bool,
 ) -> Result<(), ApiError> {
-    if envelope.status != EnvelopeStatus::Created
+    if envelope.kind == signxline_store::EnvelopeKind::Template
+        || envelope.status != EnvelopeStatus::Created
         || envelope.folder == Folder::RecycleBin
         || prep.preparation_error.is_some()
         || prep.preparation_blocked
@@ -3375,39 +3310,21 @@ async fn write_recipients(
     let envelope_id = target.envelope_id;
     for &recipient_id in removed {
         let written = tx
-            .delete_recipient(
-                account,
-                &viewer,
-                envelope_id,
-                recipient_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .delete_recipient(account, &viewer, envelope_id, recipient_id, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a recipient was not deleted")?;
     }
     for recipient in &writes.updated {
         let written = tx
-            .update_recipient(
-                account,
-                &viewer,
-                envelope_id,
-                recipient,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .update_recipient(account, &viewer, envelope_id, recipient, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a recipient was not written")?;
     }
     for recipient in &writes.inserted {
         let written = tx
-            .insert_recipient(
-                account,
-                &viewer,
-                envelope_id,
-                recipient,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .insert_recipient(account, &viewer, envelope_id, recipient, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a recipient was not added")?;
@@ -3456,32 +3373,20 @@ async fn write_documents(
                             envelope_id,
                             row.document_id,
                             Derived::All,
-                            signxline_store::EnvelopeKind::Envelope,
+                            target.kind,
                         )
                         .await
                         .map_err(store_error)?,
                     );
                     let old = tx
-                        .replace_document(
-                            account,
-                            &viewer,
-                            envelope_id,
-                            row,
-                            signxline_store::EnvelopeKind::Envelope,
-                        )
+                        .replace_document(account, &viewer, envelope_id, row, target.kind)
                         .await
                         .map_err(store_error)?;
                     done(old.is_some(), "a document was not replaced")?;
                     replaced.extend(old);
                 } else {
                     let written = tx
-                        .insert_document(
-                            account,
-                            &viewer,
-                            envelope_id,
-                            row,
-                            signxline_store::EnvelopeKind::Envelope,
-                        )
+                        .insert_document(account, &viewer, envelope_id, row, target.kind)
                         .await
                         .map_err(store_error)?;
                     done(written, "a document was not added")?;
@@ -3494,13 +3399,7 @@ async fn write_documents(
             DocumentWrite::Convert { row, meta } => {
                 tx.insert_blob_meta(meta).await.map_err(store_error)?;
                 let written = tx
-                    .store_converted_document(
-                        account,
-                        &viewer,
-                        envelope_id,
-                        row,
-                        signxline_store::EnvelopeKind::Envelope,
-                    )
+                    .store_converted_document(account, &viewer, envelope_id, row, target.kind)
                     .await
                     .map_err(store_error)?;
                 done(written, "a converted document was not written")?;
@@ -3517,19 +3416,13 @@ async fn write_documents(
                         envelope_id,
                         *document_id,
                         Derived::All,
-                        signxline_store::EnvelopeKind::Envelope,
+                        target.kind,
                     )
                     .await
                     .map_err(store_error)?,
                 );
                 let old = tx
-                    .delete_document(
-                        account,
-                        &viewer,
-                        envelope_id,
-                        *document_id,
-                        signxline_store::EnvelopeKind::Envelope,
-                    )
+                    .delete_document(account, &viewer, envelope_id, *document_id, target.kind)
                     .await
                     .map_err(store_error)?;
                 done(old.is_some(), "a document was not deleted")?;
@@ -3543,12 +3436,7 @@ async fn write_documents(
     }
     if !put.is_empty() {
         let preps = tx
-            .document_preps(
-                account,
-                &viewer,
-                envelope_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .document_preps(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?;
         for (document_id, flags) in put {
@@ -3569,32 +3457,20 @@ async fn write_documents(
             prep.page_count = None;
             if prep != *stored {
                 let written = tx
-                    .set_document_prep(
-                        account,
-                        &viewer,
-                        envelope_id,
-                        &prep,
-                        signxline_store::EnvelopeKind::Envelope,
-                    )
+                    .set_document_prep(account, &viewer, envelope_id, &prep, target.kind)
                     .await
                     .map_err(store_error)?;
                 done(written, "a document's preparation state was not written")?;
             }
-            tx.delete_pages(
-                account,
-                &viewer,
-                envelope_id,
-                document_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
-            .await
-            .map_err(store_error)?;
+            tx.delete_pages(account, &viewer, envelope_id, document_id, target.kind)
+                .await
+                .map_err(store_error)?;
             tx.delete_placed_tabs(
                 account,
                 &viewer,
                 envelope_id,
                 Placed::Transform(document_id),
-                signxline_store::EnvelopeKind::Envelope,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3602,15 +3478,9 @@ async fn write_documents(
     }
     // Every anchor placement, once: a source may match on the documents
     // that changed (spec §9.2).
-    tx.delete_placed_tabs(
-        account,
-        &viewer,
-        envelope_id,
-        Placed::Anchors,
-        signxline_store::EnvelopeKind::Envelope,
-    )
-    .await
-    .map_err(store_error)?;
+    tx.delete_placed_tabs(account, &viewer, envelope_id, Placed::Anchors, target.kind)
+        .await
+        .map_err(store_error)?;
     Ok(replaced)
 }
 
@@ -3627,34 +3497,16 @@ async fn write_custom_fields(
     for write in writes {
         let written = match write {
             CustomFieldWrite::Insert(row) => {
-                tx.insert_custom_field(
-                    account,
-                    &viewer,
-                    envelope_id,
-                    row,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
-                .await
+                tx.insert_custom_field(account, &viewer, envelope_id, row, target.kind)
+                    .await
             }
             CustomFieldWrite::Update(row) => {
-                tx.update_custom_field(
-                    account,
-                    &viewer,
-                    envelope_id,
-                    row,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
-                .await
+                tx.update_custom_field(account, &viewer, envelope_id, row, target.kind)
+                    .await
             }
             CustomFieldWrite::Delete(field_id) => {
-                tx.delete_custom_field(
-                    account,
-                    &viewer,
-                    envelope_id,
-                    *field_id,
-                    signxline_store::EnvelopeKind::Envelope,
-                )
-                .await
+                tx.delete_custom_field(account, &viewer, envelope_id, *field_id, target.kind)
+                    .await
             }
         }
         .map_err(store_error)?;
@@ -3693,7 +3545,7 @@ async fn write_pages(
                 write.document_id,
                 write.opened_blob,
                 &write.pages,
-                signxline_store::EnvelopeKind::Envelope,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3706,7 +3558,7 @@ async fn write_pages(
                         &viewer,
                         envelope_id,
                         write.document_id,
-                        signxline_store::EnvelopeKind::Envelope,
+                        target.kind,
                     )
                     .await
                     .map_err(store_error)?;
@@ -3740,26 +3592,14 @@ pub(crate) async fn write_tabs(
     let envelope_id = target.envelope_id;
     for tab in &writes.tabs {
         let written = tx
-            .insert_tab(
-                account,
-                &viewer,
-                envelope_id,
-                tab,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .insert_tab(account, &viewer, envelope_id, tab, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a tab was not added")?;
     }
     for source in &writes.sources {
         let written = tx
-            .insert_anchor_source(
-                account,
-                &viewer,
-                envelope_id,
-                source,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .insert_anchor_source(account, &viewer, envelope_id, source, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not added")?;
@@ -3790,7 +3630,7 @@ async fn write_tab_edits(
                 envelope_id,
                 source.source_id,
                 source,
-                signxline_store::EnvelopeKind::Envelope,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3798,40 +3638,21 @@ async fn write_tab_edits(
     }
     for (tab, detach) in &edits.updated {
         let written = tx
-            .update_tab(
-                account,
-                &viewer,
-                envelope_id,
-                tab,
-                *detach,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .update_tab(account, &viewer, envelope_id, tab, *detach, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a tab was not changed")?;
     }
     for tab_id in &edits.deleted {
         let written = tx
-            .delete_tab(
-                account,
-                &viewer,
-                envelope_id,
-                *tab_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .delete_tab(account, &viewer, envelope_id, *tab_id, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a tab was not deleted")?;
     }
     for source_id in &edits.sources_deleted {
         let written = tx
-            .delete_anchor_source(
-                account,
-                &viewer,
-                envelope_id,
-                *source_id,
-                signxline_store::EnvelopeKind::Envelope,
-            )
+            .delete_anchor_source(account, &viewer, envelope_id, *source_id, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not deleted")?;

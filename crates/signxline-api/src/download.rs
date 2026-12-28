@@ -234,11 +234,11 @@ async fn serve(
     loop {
         let mut tx = state.store.begin().await.map_err(store_error)?;
         if !tx
-            .lock_envelope(a, v, id, signxline_store::EnvelopeKind::Envelope)
+            .lock_envelope(a, v, id, t.kind)
             .await
             .map_err(store_error)?
         {
-            return Err(ApiError::EnvelopeDoesNotExist);
+            return Err(t.missing());
         }
         match crate::timers::expire_if_due(&mut *tx, state, a, id).await? {
             crate::timers::Gate::Expired => {
@@ -427,11 +427,11 @@ async fn serve(
         if sealed {
             let mut tx = state.store.begin().await.map_err(store_error)?;
             if !tx
-                .lock_envelope(a, v, id, signxline_store::EnvelopeKind::Envelope)
+                .lock_envelope(a, v, id, t.kind)
                 .await
                 .map_err(store_error)?
             {
-                return Err(ApiError::EnvelopeDoesNotExist);
+                return Err(t.missing());
             }
             t.stamp();
             append_audit(

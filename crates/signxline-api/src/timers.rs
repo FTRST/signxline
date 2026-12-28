@@ -139,6 +139,7 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             .ok_or(ApiError::Internal)?;
         let writer = Writer::system(account);
         let target = Target {
+            kind: signxline_store::EnvelopeKind::Envelope,
             state,
             writer: &writer,
             envelope_id: k.envelope,
@@ -273,6 +274,7 @@ async fn expire_at(
             .ok_or(ApiError::Internal)?,
     );
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &writer,
         envelope_id: id,

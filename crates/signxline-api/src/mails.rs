@@ -105,6 +105,7 @@ pub async fn record_mail(
         details.insert("recipient_id".to_owned(), to.to_string());
     }
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &Writer::system(mail.account.clone()),
         envelope_id: mail.envelope.id,

@@ -388,12 +388,7 @@ async fn read_document(
     let account = target.account().id;
     let viewer = target.viewer();
     let current = tx
-        .document_preps(
-            account,
-            &viewer,
-            target.envelope_id,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .document_preps(account, &viewer, target.envelope_id, target.kind)
         .await
         .map_err(store_error)?
         .iter()
@@ -411,7 +406,7 @@ async fn read_document(
             &viewer,
             target.envelope_id,
             document_id,
-            signxline_store::EnvelopeKind::Envelope,
+            target.kind,
         )
         .await
         .map_err(store_error)?;
@@ -470,7 +465,7 @@ async fn store_pages(
             document_id,
             opened_blob,
             &rows,
-            signxline_store::EnvelopeKind::Envelope,
+            target.kind,
         )
         .await
         .map_err(store_error)?;
@@ -486,7 +481,7 @@ async fn store_pages(
                     &viewer,
                     target.envelope_id,
                     document_id,
-                    signxline_store::EnvelopeKind::Envelope,
+                    target.kind,
                 )
                 .await
                 .map_err(store_error)?;
@@ -673,13 +668,7 @@ async fn insert_image(target: &Target<'_>, meta: &BlobMeta, row: &PageImageRow) 
         return CacheEnd::BeforeCommit;
     }
     match tx
-        .insert_page_image_if_current(
-            account,
-            &viewer,
-            target.envelope_id,
-            row,
-            signxline_store::EnvelopeKind::Envelope,
-        )
+        .insert_page_image_if_current(account, &viewer, target.envelope_id, row, target.kind)
         .await
     {
         Ok(true) => {}
@@ -834,7 +823,7 @@ async fn page_image_once(
                     doc.blob.id,
                     page,
                     planned.width,
-                    signxline_store::EnvelopeKind::Envelope,
+                    target.kind,
                 )
                 .await
                 .map_err(store_error)?;

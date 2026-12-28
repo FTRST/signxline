@@ -121,6 +121,7 @@ pub async fn open(
     };
     let writer = signer(&mut *tx, grant, session.host).await?;
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &writer,
         envelope_id: at.envelope,
@@ -325,6 +326,7 @@ async fn settle_lost(
     let account = tx.get_account(at.account).await.map_err(store_error)?;
     let writer = Writer::system(account.ok_or_else(gone)?);
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &writer,
         envelope_id: at.envelope,
@@ -349,6 +351,7 @@ pub(crate) async fn settle_removed(
     let open = tx.settle_open_codes(at).await.map_err(store_error)?;
     // The address is of whoever removes them.
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         client_ip: None,
         ..*target
     };
@@ -643,6 +646,7 @@ async fn record_as<const N: usize>(
 ) -> Result<(), ApiError> {
     let writer = target.writer.for_audit(by);
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state: target.state,
         writer: &writer,
         envelope_id: target.envelope_id,

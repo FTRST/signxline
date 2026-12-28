@@ -2852,7 +2852,7 @@ async fn insert_opened(target: &Target<'_>, opened: &[PagesWrite]) -> Result<(),
             write.document_id,
             write.opened_blob,
             &write.pages,
-            signxline_store::EnvelopeKind::Envelope,
+            target.kind,
         )
         .await
         .map_err(store_error)?;

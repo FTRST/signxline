@@ -170,11 +170,11 @@ pub(crate) async fn after_edit(
     let id = target.envelope_id;
     let v = target.viewer();
     let docs = tx
-        .documents(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .documents(a, &v, id, target.kind)
         .await
         .map_err(store_error)?;
     let people = tx
-        .recipients(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .recipients(a, &v, id, target.kind)
         .await
         .map_err(store_error)?;
     let tabs = tx
