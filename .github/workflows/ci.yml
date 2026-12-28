@@ -157,6 +157,8 @@ jobs:
     env:
       SIGNXLINE_TEST_PG_URL: postgres://postgres:signxline@127.0.0.1:5432/postgres
     steps:
+      - name: Require the PostgreSQL test database
+        run: test -n "$SIGNXLINE_TEST_PG_URL"
       - uses: actions/checkout@v4
       - run: rustup show
       # sqlite keeps them, for both.

@@ -5,6 +5,7 @@ on:
     branches: [main, "plan-*"]
     paths: &paths
       - apps/console/**
+      - tests/conformance/lib/console*.mjs
       - apps/page-layout/**
       - apps/signing-ui/**
       - apps/signxline/**

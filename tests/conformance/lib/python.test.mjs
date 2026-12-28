@@ -141,8 +141,8 @@ test("every package in the image of Python is in the list with its hash, and not
 });
 
 test("Python's driver tells an error as its answer", async (t) => {
-  const { status, lines } = await inRunner(t, "python", ["driver", "22", "{}"]);
-  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 22" }]);
+  const { status, lines } = await inRunner(t, "python", ["driver", "24", "{}"]);
+  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 24" }]);
   // The answer of a server that refuses, as the SDK and as Requests have it.
   const refused = await answer(t, `
 from docusign_esign import EnvelopesApi

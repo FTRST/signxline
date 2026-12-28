@@ -39,7 +39,7 @@ jobs:
             BEFORE=
           fi
           paths=(crates apps api tests/conformance tests/validators Dockerfile Dockerfile.dockerignore .dockerignore
-                 scripts LICENSE NOTICE
+                 scripts LICENSE NOTICE docs/compat/matrix.md
                  Cargo.toml Cargo.lock rust-toolchain.toml Makefile .github/workflows .github/actions)
           if [[ -n "$BEFORE" ]] && git diff --quiet "$BEFORE" HEAD -- "${paths[@]}"; then
             exit 0

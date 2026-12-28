@@ -150,6 +150,12 @@ sealed class Driver
                 return new { url = InPersonSigning.SendEnvelopeForInPersonSigning(
                     (string)page["host"]["email"], (string)page["host"]["name"], name,
                     token, basePath, account, Pdf, returnUrl, PingUrl()) };
+            case "22":
+                return new { url = EmbeddedSending.SendEnvelopeUsingEmbeddedSending(
+                    email, name, ccEmail, ccName, Plan, Pdf, token, basePath, account, (string)page["startingView"], returnUrl) };
+            case "23":
+                return new { url = ShowEmbeddedConsole.CreateEmbeddedConsoleView(
+                    token, basePath, account, (string)page["startingView"], returnUrl, id) };
             case "21":
                 return new { envelopeId = SetDocumentVisibility.SendEnvelopeWithEnvelopeVisibility(
                     email, name, secondEmail, secondName, ccEmail, ccName,

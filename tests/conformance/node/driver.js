@@ -41,6 +41,12 @@ function pair({ signer, second }) {
 }
 
 const SCENARIOS = {
+  22: async ({ session, signer, copy }, { startingView, returnUrl }) =>
+    made(await example('embeddedSending').sendEnvelopeUsingEmbeddedSending({
+      ...session, envelopeArgs: { ...signer, ...copy, startingView, dsReturnUrl: returnUrl, doc2File: DOCX, doc3File: PDF },
+    })),
+  23: async ({ session }, { startingView, returnUrl }) =>
+    made(await example('embeddedConsole').createEmbeddedConsoleView({ ...session, startingView, dsReturnUrl: returnUrl })),
   14: ({ session }, { signer, copy, second, copy2 }) =>
     read(example('bulkSendEnvelope').bulkSendEnvelopes({
       ...session, docFile: PDF, list1: { signer, cc: copy }, list2: { signer: second, cc: copy2 },

@@ -35,6 +35,7 @@ export const SCENARIOS = [
   "Access code", "Custom field data", "Delete and restore",
   "Bulk send", "Pause signature workflow", "Unpause signature workflow", "Conditional recipients",
   "Scheduled sending", "Delayed routing", "Signing in person", "Document visibility",
+  "Embedded sending", "Embedded console",
 ];
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // The scenario whose envelope each of these uses.
@@ -310,13 +311,16 @@ function table(text) {
       });
     }
   }
+  // The last published run predates the two console examples.
+  if (said.size === 21 * LANGUAGES.length &&
+      NUMBERS.slice(0, 21).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
   if (said.size !== NUMBERS.length * LANGUAGES.length) {
     throw new Error("the table of the conformance results in matrix.md can't be read");
   }
   return said;
 }
 
-// Holds a report against the matrix. `release` needs a full run in which all 84
+// Holds a report against the matrix. `release` needs a full run in which all 92
 // passed or have a known faulty example, with its logs in `folder`, and the matrix of that image and those
 // commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
@@ -340,6 +344,8 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   const said = table(matrix);
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");
+  } else if (release && said.size !== NUMBERS.length * LANGUAGES.length) {
+    problems.push("the matrix lacks console results");
   } else if (release && !parts(matrix)[1].startsWith(`${heading(report, pins).join("\n")}\n`)) {
     problems.push("the matrix names another image or other commits than this report");
   }
@@ -567,6 +573,7 @@ const isErrorCode = (value, before = "") =>
 // Each rule has what stays in its first group and what goes in its last. A third
 // function says whether it is a secret at all; it gets that and what is before it.
 const RULES = [
+  [`(${SLASH}console${SLASH}(?:open|visit)${SLASH})(${VALUE})`],
   // Signing and download links. A link's token has 43 characters, so after that
   // many the next line is no part of it. A short path is no link.
   [

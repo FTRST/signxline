@@ -21,6 +21,19 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- **Sending console.** Open `/console/` on the OAuth host. Sign in with
+  your password and, when enabled, your second factor. Upload documents,
+  prepare a draft, place fields, send, track progress and download files.
+  Restore deleted drafts before the worker purges them after
+  `api.draft_retention_days` (30 days by default).
+- **Sending views.** Applications can open sender, edit, correct and account
+  console views. A console link grants the sender's account rights even when
+  it opens one envelope. Only envelope views allow framing. Set
+  `console.frame_ancestors` to trusted HTTPS origins to enable it.
+- **Integration keys.** Use `signxline integration-key disable --key ID` to
+  stop access through a key and `signxline integration-key enable --key ID`
+  to allow it again.
+
 - **Workflows over the API.** These work as in DocuSign's API, unless
   [the matrix](docs/compat/matrix.md) or the
   [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:

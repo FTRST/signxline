@@ -13,6 +13,8 @@ import com.docusign.controller.eSignature.examples.EG007ControllerEnvelopeGetDoc
 import com.docusign.controller.eSignature.examples.EnvelopeHelpers;
 import com.docusign.controller.eSignature.services.AccessCodeAuthenticationService;
 import com.docusign.controller.eSignature.services.DeleteRestoreEnvelopeService;
+import com.docusign.controller.eSignature.services.EmbeddedConsoleService;
+import com.docusign.controller.eSignature.services.EmbeddedSendingService;
 import com.docusign.controller.eSignature.services.EmbeddedSigningService;
 import com.docusign.controller.eSignature.services.EnvelopeCustomFieldValuesService;
 import com.docusign.controller.eSignature.services.EnvelopeDocsService;
@@ -168,6 +170,19 @@ public final class Driver {
                         InPersonSigningService.makeRecipientViewRequest(hostEmail, hostName, site)).getUrl());
                 break;
             }
+            case "22": {
+                String draft = EmbeddedSendingService.createEnvelopeWithDraftStatus(envelopes, email, name,
+                        form.getCcEmail(), form.getCcName(), EnvelopeHelpers.ENVELOPE_STATUS_CREATED, form, account)
+                        .getEnvelopeId();
+                made(draft);
+                view(EmbeddedSendingService.createSenderView(envelopes, account, draft,
+                        text("returnUrl"), text("startingView")).getUrl());
+                break;
+            }
+            case "23":
+                view(EmbeddedConsoleService.createConsoleView(envelopes, text("returnUrl"), envelopeId,
+                        text("startingView"), account).getUrl());
+                break;
             case "21":
                 made(envelopes.createEnvelope(account, SetDocumentVisibilityService.makeEnvelope(
                         email, name, secondEmail, secondName, form.getCcEmail(), form.getCcName(), pdf,

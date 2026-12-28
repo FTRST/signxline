@@ -10,6 +10,12 @@
 !apps/signxline
 !apps/signing-ui
 !apps/page-layout
+!apps/console/package.json
+!apps/console/package-lock.json
+!apps/console/index.html
+!apps/console/tsconfig.json
+!apps/console/vite.config.ts
+!apps/console/src
 !crates
 crates/*/fuzz
 crates/*/corpus
@@ -19,9 +25,3 @@ apps/signing-ui/e2e
 apps/signing-ui/node_modules
 **/target
 apps/signing-ui/page-modules.json
-!apps/console/package.json
-!apps/console/package-lock.json
-!apps/console/index.html
-!apps/console/tsconfig.json
-!apps/console/vite.config.ts
-!apps/console/src

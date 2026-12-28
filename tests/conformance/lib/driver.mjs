@@ -25,6 +25,7 @@ export function driverOf(container, scenario, { account, token, log, returnUrl =
     const hear = ({ stdout, stderr }) => {
       // First, so that no log and no error can be without them.
       linksOf(stdout.toString()).forEach(keepLink);
+      if (scenario === 22 || scenario === 23) return;
       // A document can be many megabytes. Never keep it or a signing URL.
       if (scenario !== 8) log(`${stdout}${stderr}`.replace(/https:\/\/sign\.example\.test\/[^"\s]+/g, "[removed]"));
     };
@@ -35,6 +36,7 @@ export function driverOf(container, scenario, { account, token, log, returnUrl =
       if (error.stdout) {
         hear(error);
       }
+      if (scenario === 22 || scenario === 23) throw new Error("console driver stopped");
       throw error;
     }
     hear(ended);
