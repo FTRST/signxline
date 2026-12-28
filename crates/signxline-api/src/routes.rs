@@ -1060,11 +1060,7 @@ fn handler_for(
         Operation::TemplatesPostTemplates => post(crate::templates::create_template),
         Operation::TemplatesGetTemplates => get(unsupported).layer(axum::Extension(op)),
         Operation::TemplatesGetTemplate => get(crate::templates::get_template),
-        Operation::TemplatesPutTemplate => {
-            put(unsupported_body::<crate::templates::EnvelopeTemplateInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
-        }
+        Operation::TemplatesPutTemplate => put(crate::templates::put_template).route_layer(small),
         Operation::DocumentsGetTemplateDocuments => get(unsupported).layer(axum::Extension(op)),
         Operation::DocumentsPutTemplateDocuments => put(unsupported).layer(axum::Extension(op)),
         Operation::DocumentsDeleteTemplateDocuments => {

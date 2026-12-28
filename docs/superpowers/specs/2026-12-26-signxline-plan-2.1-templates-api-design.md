@@ -229,6 +229,22 @@ by name (D-0212). Documents, recipients, tabs and custom fields change through
 their own operations. A change of a template never changes an envelope that was
 made from it.
 
+**Changing (as built, Task 4).** `Templates_PutTemplate` answers `200` with
+`templateUpdateSummary`, whose `envelopeId` is the template's ID. A value equal
+to the stored one is no change; a change is audited as `update` with the names
+of the fields (never their values), as a draft's is. Refused by name with
+`NOT_IMPLEMENTED_IN_THIS_RELEASE`: `purgeState` (any non-empty value),
+`shared: true`, `recipients`, `documents` and `customFields` (they change
+through their own operations, and ignoring them would leave the sender
+believing they changed), `workflow`, `notification`, `eventNotification` and
+`enforceSignerVisibility: true`. A `status` other than `created` is
+`INVALID_REQUEST_PARAMETER`; other fields are ignored. A change of a template
+in the recycle bin is `ENVELOPE_INVALID_STATUS`, as a draft's. Every written
+change of a template, through any operation, writes its row's `changed_by`
+and `changed_at` in the same transaction, so `lastModified` follows every
+change. A template has no workflow: the write path doesn't read one for it,
+since the store reads workflows of envelopes only.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's

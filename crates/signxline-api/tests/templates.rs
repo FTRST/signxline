@@ -20,6 +20,9 @@ on_both_databases! {
     refused_by_name,
     template_is_not_an_envelope,
     others_do_not_see_it,
+    changed_by_put,
+    put_refuses_by_name,
+    put_needs_a_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -85,6 +88,34 @@ async fn get(e: &Env, token: &str, id: &str, query: &str) -> (StatusCode, Value)
         )
         .await;
     (status, body)
+}
+
+async fn put(e: &Env, token: &str, id: &str, body: &Value) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, &format!("/templates/{id}"));
+    let (status, _, body) = e
+        .call(
+            "Templates_PutTemplate",
+            Method::PUT,
+            &path,
+            Some(token),
+            Some(body),
+        )
+        .await;
+    (status, body)
+}
+
+/// The template's audit actions with their `fields` detail.
+async fn audited(e: &Env, id: EnvelopeId) -> Vec<(String, Option<String>)> {
+    let mut tx = e.store.begin().await.unwrap();
+    let events = tx
+        .audit_events(e.a.id, &e.admin_viewer(), id, EnvelopeKind::Template)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    events
+        .into_iter()
+        .map(|r| (r.record.action, r.record.details.get("fields").cloned()))
+        .collect()
 }
 
 fn assert_missing(got: &(StatusCode, Value)) {
@@ -275,4 +306,137 @@ async fn others_do_not_see_it() {
         )
         .await;
     assert_ne!(status, StatusCode::OK);
+}
+
+async fn changed_by_put() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    let (_, before) = get(&e, &token, &id, "").await;
+    e.clock.advance(time::Duration::minutes(5));
+    let change = json!({
+        "name": "NDA v2",
+        "description": "Our new NDA",
+        "emailSubject": "Please sign this",
+        "emailBlurb": "Thanks",
+        "envelopeIdStamping": "true",
+        "status": "created",
+    });
+    let (status, answer) = put(&e, &token, &id, &change).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["envelopeId"], id.as_str());
+    let (status, after) = get(&e, &token, &id, "").await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["name"], "NDA v2");
+    assert_eq!(after["description"], "Our new NDA");
+    assert_eq!(after["emailSubject"], "Please sign this");
+    assert_eq!(after["emailBlurb"], "Thanks");
+    assert_eq!(after["envelopeIdStamping"], "true");
+    assert_ne!(after["lastModified"], before["lastModified"], "{after}");
+    assert_eq!(after["created"], before["created"]);
+    let updates: Vec<_> = audited(&e, template_id)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "update")
+        .collect();
+    assert_eq!(
+        updates,
+        [(
+            "update".to_owned(),
+            Some("name,description,emailSubject,emailBlurb,envelopeIdStamping".to_owned())
+        )]
+    );
+    // The same values again change nothing, and audit nothing.
+    let events = audited(&e, template_id).await.len();
+    e.clock.advance(time::Duration::minutes(5));
+    let (status, answer) = put(&e, &token, &id, &change).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(audited(&e, template_id).await.len(), events);
+    let (_, again) = get(&e, &token, &id, "").await;
+    assert_eq!(again["lastModified"], after["lastModified"]);
+    // An admin of the account changes it too, and nothing is prepared.
+    let admin = e.token_a(&e.admin_a).await;
+    let (status, answer) = put(&e, &admin, &id, &json!({"name": "NDA v3"})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA v3");
+    assert_eq!(e.due_prepare_jobs().await, 0);
+    // In the recycle bin it can't be changed, as a draft can't (D-0212).
+    // Moved there through the store until the folder move takes templates.
+    let viewer = e.admin_viewer();
+    let mut tx = e.store.begin().await.unwrap();
+    let mut row = tx
+        .get_envelope(e.a.id, template_id, &viewer, EnvelopeKind::Template)
+        .await
+        .unwrap()
+        .unwrap();
+    row.folder = signxline_core::envelope::Folder::RecycleBin;
+    let version = row.version;
+    assert!(
+        tx.update_with_policy(e.a.id, &viewer, &row, version, None)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    let got = put(&e, &token, &id, &json!({"name": "NDA v4"})).await;
+    assert_eq!(error_code(&got.1), "ENVELOPE_INVALID_STATUS", "{}", got.1);
+    assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA v3");
+}
+
+async fn put_refuses_by_name() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &definition()).await.to_string();
+    for (field, value) in [
+        ("purgeState", json!("documents_queued")),
+        ("shared", json!("true")),
+        ("recipients", json!({"signers": []})),
+        ("documents", json!([])),
+        ("customFields", json!({})),
+        ("notification", json!({"useAccountDefaults": "true"})),
+        ("enforceSignerVisibility", json!("true")),
+    ] {
+        let got = put(&e, &token, &id, &json!({"name": "changed", field: value})).await;
+        assert_eq!(got.0, StatusCode::BAD_REQUEST, "{field}: {}", got.1);
+        assert_eq!(error_code(&got.1), REFUSED, "{field}: {}", got.1);
+        assert!(
+            got.1["message"].as_str().unwrap().contains(field),
+            "{}",
+            got.1
+        );
+    }
+    let sent = put(&e, &token, &id, &json!({"status": "sent"})).await;
+    assert_eq!(error_code(&sent.1), BAD, "{}", sent.1);
+    let long = put(&e, &token, &id, &json!({"emailBlurb": "x".repeat(10_001)})).await;
+    assert_eq!(error_code(&long.1), BAD, "{}", long.1);
+    // Nothing of it was written.
+    assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA");
+}
+
+async fn put_needs_a_template() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &definition()).await.to_string();
+    let body = json!({"name": "x"});
+    let other = e.other_sender().await;
+    assert_missing(&put(&e, &other, &id, &body).await);
+    let envelope = e
+        .create_envelope(&token, &json!({"emailSubject": "x"}))
+        .await;
+    assert_missing(&put(&e, &token, &envelope.to_string(), &body).await);
+    assert_missing(&put(&e, &token, "not-a-guid", &body).await);
+    assert_missing(&put(&e, &token, &EnvelopeId::new().to_string(), &body).await);
+    // Nor is a template changed by the envelope operation.
+    let path = account_path(e.a.id, &format!("/envelopes/{id}"));
+    let (_, _, answer) = e
+        .call(
+            "Envelopes_PutEnvelope",
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(&json!({"emailSubject": "x"})),
+        )
+        .await;
+    assert_eq!(error_code(&answer), "ENVELOPE_DOES_NOT_EXIST", "{answer}");
+    assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA");
 }

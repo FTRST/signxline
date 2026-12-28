@@ -720,12 +720,21 @@ impl Fresh {
                     .await
                     .map_err(store_error)?
             };
-            let workflow = match tx
-                .workflow_at(account, target.envelope_id, Some(marker))
-                .await
-            {
-                Err(signxline_store::StoreError::Conflict(_)) => continue,
-                result => result.map_err(store_error)?,
+            // A template has no workflow (Plan 2.1 spec §3.2), and the
+            // store reads workflows of envelopes only.
+            let workflow = if target.kind == signxline_store::EnvelopeKind::Template {
+                if marker != 0 {
+                    return Err(ApiError::internal("read", &"a template with a workflow"));
+                }
+                None
+            } else {
+                match tx
+                    .workflow_at(account, target.envelope_id, Some(marker))
+                    .await
+                {
+                    Err(signxline_store::StoreError::Conflict(_)) => continue,
+                    result => result.map_err(store_error)?,
+                }
             };
             if target.writer.signer.is_some()
                 && workflow.as_ref().is_some_and(|p| p.failure_code.is_some())
@@ -1053,6 +1062,10 @@ pub struct Change<T> {
     pub(crate) transform_pdf_fields: bool,
     /// The new `envelopeIdStamping`, when it changes (spec §4).
     pub(crate) envelope_id_stamping: Option<bool>,
+    /// The new name and description of a template, when they change
+    /// (Plan 2.1 spec §4). Every written change of a template moves its
+    /// `lastModified`, with or without this.
+    pub(crate) template: Option<TemplateEdit>,
     /// New recipients.
     pub(crate) recipients_added: Vec<RecipientRow>,
     /// Recipients whose own fields (name, email, ...) change, as they will
@@ -1172,6 +1185,7 @@ impl<T> Change<T> {
             email_blurb: None,
             transform_pdf_fields: false,
             envelope_id_stamping: None,
+            template: None,
             recipients_added: Vec::new(),
             recipients_changed: Vec::new(),
             recipients_removed: Vec::new(),
@@ -1204,6 +1218,7 @@ impl<T> Change<T> {
             email_blurb: self.email_blurb,
             transform_pdf_fields: self.transform_pdf_fields,
             envelope_id_stamping: self.envelope_id_stamping,
+            template: self.template,
             recipients_added: self.recipients_added,
             recipients_changed: self.recipients_changed,
             recipients_removed: self.recipients_removed,
@@ -1390,6 +1405,7 @@ impl<T> Change<T> {
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
             || self.envelope_id_stamping.is_some()
+            || self.template.is_some()
             || !self.recipients_added.is_empty()
             || !self.recipients_changed.is_empty()
             || !self.recipients_removed.is_empty()
@@ -1637,6 +1653,48 @@ where
     F: Fn(&Fresh) -> Result<Change<T>, ApiError> + Send + Sync,
 {
     write_envelope_with(target, retry, false, |fresh: &Fresh, _: &Held| f(fresh)).await
+}
+
+/// What a change of a template sets of its own row (Plan 2.1 spec §4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TemplateEdit {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+/// Writes the template row of a written change of a template: who changed
+/// it and when (its `lastModified`), and the name and description the change
+/// sets. A template without its row is a fault: both are written together.
+async fn write_template_row(
+    tx: &mut (dyn signxline_store::Tx + Send),
+    target: &Target<'_>,
+    viewer: &signxline_store::Viewer,
+    envelope_id: EnvelopeId,
+    edit: Option<&TemplateEdit>,
+) -> Result<(), WriteError> {
+    let account = target.writer.account.id;
+    let kind = signxline_store::EnvelopeKind::Template;
+    let mut row = tx
+        .template_row(account, viewer, envelope_id, kind)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| ApiError::internal("write", &"a template without its row"))?;
+    if let Some(edit) = edit {
+        if let Some(name) = &edit.name {
+            row.name.clone_from(name);
+        }
+        if let Some(description) = &edit.description {
+            row.description.clone_from(description);
+        }
+    }
+    row.changed_by = viewer.user;
+    row.changed_at = target.now;
+    let written = tx
+        .update_template_row(account, viewer, envelope_id, kind, &row)
+        .await
+        .map_err(store_error)?;
+    done(written, "the template row was not written")?;
+    Ok(())
 }
 
 /// [`write_envelope`], whose `f` also sees what the envelope holds of tabs
@@ -2083,6 +2141,7 @@ where
             || !change.recipients_removed.is_empty()
             || change.writes_items()
             || change.signing.is_some()
+            || change.template.is_some()
         {
             return Err(ApiError::internal("write", &"a change without an audit event").into());
         }
@@ -2196,6 +2255,16 @@ where
         })?;
     if !won {
         return Err(WriteError::Lost);
+    }
+    if target.kind == signxline_store::EnvelopeKind::Template {
+        write_template_row(
+            &mut *tx,
+            target,
+            &viewer,
+            envelope_id,
+            change.template.as_ref(),
+        )
+        .await?;
     }
     if let Some(p) = &policy
         && p.expires_at.is_some()

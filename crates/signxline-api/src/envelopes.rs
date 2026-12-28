@@ -134,7 +134,7 @@ const UNPURGED: &str = "unpurged";
 const CREATE_ACTION: &str = "create";
 
 /// The audit action of a changed subject or blurb.
-const UPDATE_ACTION: &str = "update";
+pub(crate) const UPDATE_ACTION: &str = "update";
 
 /// How often a send prepares the documents before it gives up.
 const SEND_ATTEMPTS: u32 = 2;

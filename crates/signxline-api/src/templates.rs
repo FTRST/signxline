@@ -2,6 +2,7 @@
 //! `envelope` with kind `template`; its documents, recipients, tabs and custom
 //! fields are the draft's, read and written with the kind `template`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Json;
@@ -11,25 +12,27 @@ use axum::http::StatusCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use signxline_core::EnvelopeId;
+use signxline_core::envelope::{Folder, Transition};
 use signxline_store::EnvelopeKind;
 
 use crate::contract_names::ContractType;
 use crate::custom_fields::{CustomFieldInput, CustomFieldsInput, CustomFieldsResponse};
 use crate::envelopes::{
-    TemplateMeta, client_ip, create_from, embedded_response, parse_definition, path_param,
-    read_definition, store_error,
+    TemplateMeta, UPDATE_ACTION, check_blurb, client_ip, create_from, embedded_response,
+    optional_json_body, parse_definition, path_param, read_definition, store_error,
 };
 use crate::error::ApiError;
 use crate::guard::Caller;
 use crate::json::Body;
 use crate::model::{
-    EnvelopeDocumentResponse, IncludeQuery, Includes, date_time, includes_tabs, opt_date_time,
-    opt_str_or_bool,
+    EnvelopeDocumentResponse, EnvelopeUpdateSummary, IncludeQuery, Includes, date_time,
+    includes_tabs, opt_date_time, opt_str_or_bool,
 };
 use crate::names::RequestBody;
 use crate::recipients::{RecipientsInput, RecipientsResponse};
 use crate::state::ApiState;
 use crate::tabs::TabsBody;
+use crate::write::{Change, Fresh, Retry, Target, TemplateEdit, audit_effect, write_envelope};
 
 /// The path parameter that names a template.
 const TEMPLATE_ID_PARAM: &str = "templateId";
@@ -182,6 +185,174 @@ pub async fn create_template(
             uri: template_uri(id),
         }),
     ))
+}
+
+// ------------------------------------------------------------------ update
+
+/// What `Templates_PutTemplate` reads of an `envelopeTemplate` (spec §4):
+/// what it changes, and what it refuses. Every other field is ignored.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TemplateUpdate {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    email_subject: Option<String>,
+    #[serde(default)]
+    email_blurb: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    envelope_id_stamping: Option<bool>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    shared: Option<bool>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    enforce_signer_visibility: Option<bool>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    purge_state: Option<String>,
+    #[serde(default)]
+    recipients: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    documents: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    custom_fields: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    workflow: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    notification: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    event_notification: Option<serde::de::IgnoredAny>,
+}
+
+impl RequestBody for TemplateUpdate {
+    const CONTRACT: ContractType = ContractType::EnvelopeTemplate;
+}
+
+impl TemplateUpdate {
+    /// The first field refused by name: `purgeState` (D-0212: no operation
+    /// purges a template), `shared` true (D-0216), what changes through its
+    /// own operations, and what a template doesn't offer (spec §3.2).
+    fn refused(&self) -> Option<&'static str> {
+        if self.purge_state.as_deref().is_some_and(|s| !s.is_empty()) {
+            Some("purgeState")
+        } else if self.shared == Some(true) {
+            Some("shared")
+        } else if self.recipients.is_some() {
+            Some("recipients")
+        } else if self.documents.is_some() {
+            Some("documents")
+        } else if self.custom_fields.is_some() {
+            Some("customFields")
+        } else if self.workflow.is_some() {
+            Some("workflow")
+        } else if self.notification.is_some() {
+            Some("notification")
+        } else if self.event_notification.is_some() {
+            Some("eventNotification")
+        } else if self.enforce_signer_visibility == Some(true) {
+            Some("enforceSignerVisibility")
+        } else {
+            None
+        }
+    }
+}
+
+/// `Templates_PutTemplate`: changes a template's `name`, `description`,
+/// `emailSubject`, `emailBlurb` and `envelopeIdStamping` (spec §4). A value
+/// equal to the stored one is no change; a change is audited by the names of
+/// the fields and moves `lastModified`. Answers `200` with
+/// `templateUpdateSummary`, whose `envelopeId` is the template's ID.
+///
+/// Refused: the fields of [`TemplateUpdate::refused`] by name, a `status`
+/// other than `created` (`INVALID_REQUEST_PARAMETER`), and any change of a
+/// template in the recycle bin (`ENVELOPE_INVALID_STATUS`, as a draft's,
+/// D-0212).
+pub async fn put_template(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<EnvelopeUpdateSummary>, ApiError> {
+    let template_id = path_template_id(&params)?;
+    let client_ip = client_ip(&req);
+    let raw = optional_json_body(req).await?;
+    let update: TemplateUpdate = Body::new(&raw, TemplateUpdate::CONTRACT)?.parse()?;
+    drop(raw);
+    if let Some(field) = update.refused() {
+        return Err(ApiError::NotImplementedInThisRelease { field });
+    }
+    if update
+        .status
+        .as_deref()
+        .is_some_and(|s| !s.eq_ignore_ascii_case("created"))
+    {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    check_blurb(update.email_blurb.as_deref())?;
+
+    let kind = EnvelopeKind::Template;
+    let account = caller.account.id;
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let own = tx
+        .template_row(account, &caller.viewer, template_id, kind)
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::TemplateDoesNotExist)?;
+    tx.rollback().await.map_err(store_error)?;
+
+    let writer = caller.writer();
+    let target = Target::template(&state, &writer, template_id, client_ip);
+    let summary = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
+        let row = &fresh.envelope;
+        let differs = |new: &Option<String>, old: &String| new.clone().filter(|n| n != old);
+        let name = differs(&update.name, &own.name);
+        let description = differs(&update.description, &own.description);
+        let email_subject = differs(&update.email_subject, &row.email_subject);
+        let email_blurb = differs(&update.email_blurb, &row.email_blurb);
+        let envelope_id_stamping = update
+            .envelope_id_stamping
+            .filter(|&new| new != fresh.prep.envelope_id_stamping);
+        let fields: Vec<&str> = [
+            ("name", name.is_some()),
+            ("description", description.is_some()),
+            ("emailSubject", email_subject.is_some()),
+            ("emailBlurb", email_blurb.is_some()),
+            ("envelopeIdStamping", envelope_id_stamping.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(field, changed)| changed.then_some(field))
+        .collect();
+        if !fields.is_empty() && row.folder == Folder::RecycleBin {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+        let summary = EnvelopeUpdateSummary {
+            envelope_id: template_id.to_string(),
+        };
+        let mut change = Change::new(
+            Transition {
+                state: fresh.state(),
+                effects: Vec::new(),
+            },
+            summary,
+        );
+        if !fields.is_empty() {
+            let details = BTreeMap::from([("fields".to_owned(), fields.join(","))]);
+            change
+                .events
+                .push((audit_effect(UPDATE_ACTION, details), row.status));
+            change.email_subject = email_subject;
+            change.email_blurb = email_blurb;
+            change.envelope_id_stamping = envelope_id_stamping;
+            if name.is_some() || description.is_some() {
+                change.template = Some(TemplateEdit { name, description });
+            }
+        }
+        Ok(change)
+    })
+    .await?;
+    Ok(Json(summary))
 }
 
 // --------------------------------------------------------------------- get

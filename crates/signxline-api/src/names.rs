@@ -816,7 +816,7 @@ mod tests {
             of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
             of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
             of::<crate::templates::EnvelopeTemplateInput>("Templates_PostTemplates", &mut unknown),
-            of::<crate::templates::EnvelopeTemplateInput>("Templates_PutTemplate", &mut unknown),
+            of::<crate::templates::TemplateUpdate>("Templates_PutTemplate", &mut unknown),
             of::<EnvelopeDefinition>("Documents_PutTemplateDocuments", &mut unknown),
             of::<EnvelopeDefinition>("Documents_DeleteTemplateDocuments", &mut unknown),
             of::<EnvelopeDefinition>("Documents_PutTemplateDocument", &mut unknown),

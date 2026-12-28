@@ -1954,7 +1954,8 @@ fn case(op: Operation) -> Case {
             Case::new(Method::GET, "/templates/{templateId}", Kind::Template)
         }
         Operation::TemplatesPutTemplate => {
-            Case::new(Method::PUT, "/templates/{templateId}", Kind::Refused).body(|_| json!({}))
+            Case::new(Method::PUT, "/templates/{templateId}", Kind::Template)
+                .body(|_| json!({"name": "changed"}))
         }
         Operation::DocumentsGetTemplateDocuments => Case::new(
             Method::GET,
