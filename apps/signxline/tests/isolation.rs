@@ -1924,6 +1924,130 @@ fn case(op: Operation) -> Case {
         Operation::ConnectHmacDeleteConnectSecret => {
             Case::new(Method::DELETE, "/connect/secret/{keyId}", AdminOnly)
         }
+        Operation::TemplatesPostTemplates => {
+            Case::new(Method::POST, "/templates", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::TemplatesGetTemplates => Case::new(Method::GET, "/templates", Kind::Refused),
+        Operation::TemplatesGetTemplate => {
+            Case::new(Method::GET, "/templates/{templateId}", Kind::Refused)
+        }
+        Operation::TemplatesPutTemplate => {
+            Case::new(Method::PUT, "/templates/{templateId}", Kind::Refused).body(|_| json!({}))
+        }
+        Operation::DocumentsGetTemplateDocuments => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents",
+            Kind::Refused,
+        ),
+        Operation::DocumentsPutTemplateDocuments => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/documents",
+            Kind::Refused,
+        ),
+        Operation::DocumentsDeleteTemplateDocuments => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/documents",
+            Kind::Refused,
+        ),
+        Operation::DocumentsGetTemplateDocument => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}",
+            Kind::Refused,
+        ),
+        Operation::DocumentsPutTemplateDocument => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/documents/{documentId}",
+            Kind::Refused,
+        ),
+        Operation::RecipientsGetTemplateRecipients => Case::new(
+            Method::GET,
+            "/templates/{templateId}/recipients",
+            Kind::Refused,
+        ),
+        Operation::RecipientsPostTemplateRecipients => Case::new(
+            Method::POST,
+            "/templates/{templateId}/recipients",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsPutTemplateRecipients => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/recipients",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsDeleteTemplateRecipients => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/recipients",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsDeleteTemplateRecipient => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/recipients/{recipientId}",
+            Kind::Refused,
+        ),
+        Operation::RecipientsGetTemplateRecipientTabs => Case::new(
+            Method::GET,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Refused,
+        ),
+        Operation::RecipientsPostTemplateRecipientTabs => Case::new(
+            Method::POST,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsPutTemplateRecipientTabs => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::RecipientsDeleteTemplateRecipientTabs => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::TabsGetTemplateDocumentTabs => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}/tabs",
+            Kind::Refused,
+        ),
+        Operation::CustomFieldsGetTemplateCustomFields => Case::new(
+            Method::GET,
+            "/templates/{templateId}/custom_fields",
+            Kind::Refused,
+        ),
+        Operation::CustomFieldsPostTemplateCustomFields => Case::new(
+            Method::POST,
+            "/templates/{templateId}/custom_fields",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::CustomFieldsPutTemplateCustomFields => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/custom_fields",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::CustomFieldsDeleteTemplateCustomFields => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/custom_fields",
+            Kind::Refused,
+        )
+        .body(|_| json!({})),
+        Operation::PagesGetTemplatePageImages => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}/pages",
+            Kind::Refused,
+        ),
+        Operation::PagesGetTemplatePageImage => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image",
+            Kind::Refused,
+        ),
     }
 }
 
@@ -1933,6 +2057,7 @@ fn fill(c: &Case, envelope: &str) -> String {
     let path = c
         .template
         .replace("{envelopeId}", envelope)
+        .replace("{templateId}", envelope)
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")

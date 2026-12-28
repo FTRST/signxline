@@ -67,10 +67,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 78);
+    assert_eq!(ROUTES.len(), 103);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 78);
+    assert_eq!(ops.len(), 103);
 }
 
 #[tokio::test]
@@ -351,6 +351,7 @@ async fn caller_viewer_admin_from_role() {
 fn listed(e: &ApiError) {
     match e {
         ApiError::EnvelopeDoesNotExist
+        | ApiError::TemplateDoesNotExist
         | ApiError::EnvelopeInvalidStatus
         | ApiError::EnvelopeCannotVoidInvalidState
         | ApiError::InvalidRequestParameter
@@ -413,6 +414,11 @@ async fn error_codes_listed() {
             ApiError::EnvelopeDoesNotExist,
             "ENVELOPE_DOES_NOT_EXIST",
             bad,
+        ),
+        (
+            ApiError::TemplateDoesNotExist,
+            "TEMPLATE_DOES_NOT_EXIST",
+            StatusCode::NOT_FOUND,
         ),
         (
             ApiError::EnvelopeInvalidStatus,
@@ -656,8 +662,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 43);
-    assert_eq!(distinct.len(), 43);
+    assert_eq!(ALL_CODES.len(), 44);
+    assert_eq!(distinct.len(), 44);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

@@ -63,6 +63,8 @@ pub const ALL_CODES: &[&str] = &[
     "UNSUPPORTED_FILE_TYPE",
     "REQUEST_TOO_LARGE",
     "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+    // Plan 2.1 (D-0217): the public pages list no code for a missing template.
+    "TEMPLATE_DOES_NOT_EXIST",
 ];
 
 /// The code [`ApiError::Internal`] and [`ApiError::Busy`] report through
@@ -92,6 +94,10 @@ pub enum ApiError {
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
     /// not see (spec §7.3, D-0130).
     EnvelopeDoesNotExist,
+    /// `TEMPLATE_DOES_NOT_EXIST`, `404`: no such template, or one the caller
+    /// may not see (Plan 2.1 spec §4, D-0217). Ours: the public pages list
+    /// no code.
+    TemplateDoesNotExist,
     /// `ENVELOPE_INVALID_STATUS`: the envelope's status does not allow the
     /// operation.
     EnvelopeInvalidStatus,
@@ -243,6 +249,7 @@ impl ApiError {
     pub fn code(&self) -> &'static str {
         match self {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
+            ApiError::TemplateDoesNotExist => "TEMPLATE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
             ApiError::InvalidRequestParameter | ApiError::ValueOfOtherViewers { .. } => {
@@ -318,7 +325,7 @@ impl ApiError {
         match self {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
             ApiError::UserLacksPermissions => StatusCode::FORBIDDEN,
-            ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
+            ApiError::ResourceNotFound | ApiError::TemplateDoesNotExist => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -401,6 +408,7 @@ impl ApiError {
             ApiError::BulkSendMaxCopiesExceeded => "The list contains too many copies.".to_owned(),
             ApiError::WorkflowUpdateNotAllowed => "The workflow cannot be updated now.".to_owned(),
             ApiError::EnvelopeDoesNotExist => "The envelope does not exist.".to_owned(),
+            ApiError::TemplateDoesNotExist => "The template does not exist.".to_owned(),
             ApiError::EnvelopeInvalidStatus => {
                 "The envelope's status does not allow this operation.".to_owned()
             }
