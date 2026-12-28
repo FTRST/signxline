@@ -61,6 +61,7 @@ use axum::body::Bytes;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use signxline_core::envelope::{EnvelopeStatus, Folder};
+use signxline_core::tabs::TabSwitches;
 use signxline_core::{AccountId, EnvelopeId, UserId};
 use signxline_store::{BlobMeta, Blobs, NewJob, Purge, Store, StoreError, Tx};
 use time::OffsetDateTime;
@@ -312,7 +313,7 @@ pub async fn prepare_job_within(
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, document_id))) => {
             target.stamp();
-            return store_failed(&target, version, &err, document_id).await;
+            return store_failed(&target, version, switches, &err, document_id).await;
         }
         Err(OutOfTime::NoSlot) => return Err(prepare_retry(envelope_id, "got no worker in time")),
         // Again would take as long, and hold the slot as long.
@@ -341,7 +342,7 @@ pub async fn prepare_job_within(
         Err((err, document_id)) => {
             discard_copies(state, &copies).await;
             target.stamp();
-            return store_failed(&target, version, &err, document_id).await;
+            return store_failed(&target, version, switches, &err, document_id).await;
         }
     };
     if write.is_empty() {
@@ -368,7 +369,7 @@ pub async fn prepare_job_within(
         // Retrying unchanged access cannot make a shared field safe.
         Err(WriteError::Refused(err @ ApiError::ValueOfOtherViewers { document_id })) => {
             discard_copies(state, &copies).await;
-            store_failed(&target, version, &err, document_id).await
+            store_failed(&target, version, switches, &err, document_id).await
         }
         Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
             discard_copies(state, &copies).await;
@@ -385,10 +386,13 @@ pub async fn prepare_job_within(
 /// `version`: a server fault is tried again; any other is the document's,
 /// stored as the envelope's `preparation_error` by a write at `version`
 /// with its `prepare` audit event (`error_code` and `document_id` only). A
-/// write that loses ends the job: a newer job exists.
+/// write that loses ends the job: a newer job exists. No job would clear the
+/// error, so one that a tab setting caused is stored only while the account
+/// still has the `switches` that the preparer was given.
 async fn store_failed(
     target: &Target<'_>,
     version: u64,
+    switches: TabSwitches,
     err: &ApiError,
     document_id: u32,
 ) -> Result<(), JobFailure> {
@@ -398,7 +402,12 @@ async fn store_failed(
         return Err(prepare_retry(envelope_id, &what));
     }
     let code = err.code();
+    let switched_off = matches!(err, ApiError::AccountLacksPermissions { .. });
     let written = write_envelope(target, Retry::Never { version }, |fresh: &Fresh| {
+        if switched_off && fresh.rules()?.tabs != switches {
+            // Refused, so the job is tried again.
+            return Err(err.clone());
+        }
         let mut change = fresh.unchanged();
         change.store_error = Some((code.to_owned(), document_id));
         let details = BTreeMap::from([

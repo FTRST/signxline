@@ -26,7 +26,9 @@ use common::{
     env_pdf_with, error_code, inline_doc, item_code, person,
 };
 use serde_json::{Value, json};
-use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
+use signxline_api::jobs::{
+    JobFailure, PREPARE_KIND, PURGE_KIND, draft_retention, prepare_job, purge,
+};
 use signxline_api::prepare::{DocumentWork, PrepareMode, PrepareWork, WorkerPreparer};
 use signxline_api::render::{
     Call, FileJob, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer,
@@ -52,6 +54,7 @@ const MARKER: &str = "MARKER-9c-5e1";
 
 common::on_both_databases! {
     a_form_field_of_a_type_that_is_off,
+    a_type_turned_on_during_the_job,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -2686,6 +2689,43 @@ async fn a_form_field_of_a_type_that_is_off() {
     let got = send(&e, &token, draft).await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     assert_eq!(converted(&tabs_of(&e, draft).await), 1);
+}
+
+/// The job has read that the type is off. An error from then would stay with
+/// the draft, so it runs again.
+async fn a_type_turned_on_during_the_job() {
+    let renderer = ScriptedRenderer::new(|request| Ok(run_local(request)));
+    let e = scripted_env(&renderer).await;
+    let token = e.token_a(&e.sender_a).await;
+    let set = |on: bool| json!({"tabAccountSettings": {"textTabsEnabled": on}});
+    e.set_settings(&set(false)).await;
+    let form = Doc::new(vec![Page::default()])
+        .field(text_field("name", 1, [72.0, 600.0, 272.0, 620.0], None))
+        .build();
+    let body = definition("created", vec![transformed(1, &form)], json!({}));
+    let draft = created_id(&create(&e, &token, &body).await);
+    let jobs = e.faults.enqueued(PREPARE_KIND);
+    let [(_, job)] = &jobs[..] else {
+        panic!("one job: {}", jobs.len());
+    };
+    let records = e.audit_records(draft).await.len();
+    let error = async || {
+        let mut tx = e.store.begin().await.unwrap();
+        let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), draft).await;
+        tx.rollback().await.unwrap();
+        prep.unwrap().unwrap().preparation_error
+    };
+
+    renderer.before_next(e.later_put("/settings", &set(true)).await);
+    let got = prepare_job(&e.api, &job.payload).await;
+    assert!(matches!(got, Err(JobFailure::Retry(_))), "{got:?}");
+    assert_eq!(error().await, None);
+    assert_eq!(e.audit_records(draft).await.len(), records);
+
+    prepare_job(&e.api, &job.payload).await.unwrap();
+    assert_eq!(error().await, None);
+    let origin = TabOrigin::Transform { document_id: 1 };
+    assert_eq!(with_origin(&tabs_of(&e, draft).await, origin).len(), 1);
 }
 
 // ------------------------------------------- one account's share (#73, §1)
