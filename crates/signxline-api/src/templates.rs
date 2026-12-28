@@ -29,7 +29,10 @@ use crate::model::{
     includes_tabs, opt_date_time, opt_str_or_bool,
 };
 use crate::names::RequestBody;
-use crate::recipients::{RecipientsInput, RecipientsResponse};
+use crate::recipients::{
+    RECIPIENT_ID_PARAM, RecipientItem, RecipientsInput, RecipientsQuery, RecipientsResponse,
+    RecipientsUpdateSummary, read_recipients,
+};
 use crate::state::ApiState;
 use crate::tabs::TabsBody;
 use crate::write::{Change, Fresh, Retry, Target, TemplateEdit, audit_effect, write_envelope};
@@ -58,10 +61,6 @@ impl RequestBody for EnvelopeTemplateInput {
 
 /// The body of the template recipient operations: `templateRecipients`, read
 /// as the envelope recipients are.
-#[expect(
-    dead_code,
-    reason = "read by the template handlers that follow in Plan 2.1 Task 4"
-)]
 #[derive(Debug, Default, serde::Deserialize)]
 pub(crate) struct TemplateRecipientsInput(pub(crate) RecipientsInput);
 
@@ -628,4 +627,84 @@ fn template_filter(query: &TemplateListQuery) -> Result<signxline_store::Templat
             .map_or(Ok(TEMPLATE_LIST_COUNT), crate::list::parse_number)?
             .min(TEMPLATE_LIST_COUNT),
     })
+}
+
+// ------------------------------------------------------------ recipients
+
+/// The template and the kind its recipient operations name.
+fn template_subject(
+    params: &crate::envelopes::PathParams,
+) -> Result<(EnvelopeId, EnvelopeKind), ApiError> {
+    Ok((path_template_id(params)?, EnvelopeKind::Template))
+}
+
+/// `Recipients_GetTemplateRecipients`: the template's recipients, as
+/// `Recipients_GetRecipients` gives an envelope's (`include_tabs` too).
+pub async fn get_template_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<RecipientsQuery>, QueryRejection>,
+) -> Result<Json<RecipientsResponse>, ApiError> {
+    let (template_id, kind) = template_subject(&params)?;
+    crate::recipients::get_recipients_of(&state, &caller, template_id, kind, query).await
+}
+
+/// `Recipients_PostTemplateRecipients`: adds recipients to the template, as
+/// to a draft. Each needs a role name no other recipient of the template has,
+/// byte for byte; name and email may be left out (spec §4).
+pub async fn add_template_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let TemplateRecipientsInput(input) = read_recipients(req).await?;
+    crate::recipients::add_recipients_to(&state, &caller, subject, client_ip, input).await
+}
+
+/// `Recipients_PutTemplateRecipients`: changes the template's recipients
+/// and adds those it does not have, as on a draft, with the role rules of
+/// [`add_template_recipients`]; `templateRequired` changes too.
+pub async fn update_template_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let TemplateRecipientsInput(input) = read_recipients(req).await?;
+    crate::recipients::update_recipients_of(&state, &caller, subject, client_ip, input).await
+}
+
+/// `Recipients_DeleteTemplateRecipients`: removes the recipients the body
+/// lists, by ID alone.
+pub async fn remove_template_recipients(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<RecipientsResponse<RecipientItem>>, ApiError> {
+    let subject = template_subject(&params)?;
+    let client_ip = client_ip(&req);
+    let raw = optional_json_body(req).await?;
+    crate::recipients::remove_recipients_of(&state, &caller, subject, client_ip, &raw).await
+}
+
+/// `Recipients_DeleteTemplateRecipient`: removes the recipient of the path.
+/// A body is not read, as for an envelope's recipient.
+pub async fn remove_template_recipient(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    params: Result<RawPathParams, RawPathParamsRejection>,
+    req: Request,
+) -> Result<Json<RecipientsResponse>, ApiError> {
+    let subject = template_subject(&params)?;
+    let recipient_id = path_param(&params, RECIPIENT_ID_PARAM)?;
+    let client_ip = client_ip(&req);
+    drop(req);
+    crate::recipients::remove_recipient_of(&state, &caller, subject, client_ip, recipient_id).await
 }

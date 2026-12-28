@@ -192,7 +192,13 @@ impl<'a> Body<'a> {
     }
 
     pub(crate) fn parse<T: RequestBody>(&self) -> Result<T, ApiError> {
-        assert_eq!(T::CONTRACT, self.contract, "the body of one operation");
+        // A template's definition and its envelope twin have the same fields
+        // (`templateRecipients` and `envelopeRecipients`), so one is read as
+        // the other.
+        assert!(
+            T::CONTRACT == self.contract || T::CONTRACT.fields() == self.contract.fields(),
+            "the body of one operation"
+        );
         match &self.text {
             Ok(text) => typed(text),
             // An error of type before the place where reading ended comes

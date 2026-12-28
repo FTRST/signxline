@@ -25,6 +25,8 @@ on_both_databases! {
     put_needs_a_template,
     listed,
     list_refuses_bad_values,
+    recipients_changed,
+    recipients_need_a_template,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -615,4 +617,221 @@ async fn list_refuses_bad_values() {
     // A count above the largest is read as the largest.
     let (status, _) = list(&e, &token, "?count=999999").await;
     assert_eq!(status, StatusCode::OK);
+}
+
+// ------------------------------------------------------------ recipients
+
+/// Calls a template recipient operation on `/templates/{id}{rest}`.
+async fn recipients_call(
+    e: &Env,
+    token: &str,
+    (op, method): (&str, Method),
+    id: &str,
+    rest: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let path = account_path(e.a.id, &format!("/templates/{id}{rest}"));
+    let (status, _, body) = e.call(op, method, &path, Some(token), body).await;
+    (status, body)
+}
+
+const GET_RECIPIENTS: (&str, Method) = ("Recipients_GetTemplateRecipients", Method::GET);
+const POST_RECIPIENTS: (&str, Method) = ("Recipients_PostTemplateRecipients", Method::POST);
+const PUT_RECIPIENTS: (&str, Method) = ("Recipients_PutTemplateRecipients", Method::PUT);
+const DELETE_RECIPIENTS: (&str, Method) = ("Recipients_DeleteTemplateRecipients", Method::DELETE);
+const DELETE_RECIPIENT: (&str, Method) = ("Recipients_DeleteTemplateRecipient", Method::DELETE);
+
+/// The stored recipients of the template: ID, role and `templateRequired`.
+async fn stored_roles(e: &Env, id: EnvelopeId) -> Vec<(u32, Option<String>, Option<bool>)> {
+    let mut tx = e.store.begin().await.unwrap();
+    let rows = tx
+        .recipients(e.a.id, &e.admin_viewer(), id, EnvelopeKind::Template)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let mut out: Vec<_> = rows
+        .into_iter()
+        .map(|r| (r.recipient_id, r.role_name, r.template_required))
+        .collect();
+    out.sort();
+    out
+}
+
+fn role(id: u32, name: &str, required: Option<bool>) -> (u32, Option<String>, Option<bool>) {
+    (id, Some(name.to_owned()), required)
+}
+
+async fn recipients_changed() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+
+    let (status, got) = recipients_call(&e, &token, GET_RECIPIENTS, &id, "/recipients", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["recipientCount"], "2", "{got}");
+    assert_eq!(got["signers"][0]["roleName"], "signer", "{got}");
+    assert_eq!(got["carbonCopies"][0]["roleName"], "cc", "{got}");
+    let (_, with_tabs) = recipients_call(
+        &e,
+        &token,
+        GET_RECIPIENTS,
+        &id,
+        "/recipients?include_tabs=true",
+        None,
+    )
+    .await;
+    assert!(
+        with_tabs["signers"][0]["tabs"]["signHereTabs"].is_array(),
+        "{with_tabs}"
+    );
+
+    // A new role needs no name nor email; a role taken byte for byte, or
+    // none, fails its item only. "Signer" differs from "signer".
+    let add = json!({"signers": [
+        {"recipientId": "3", "roleName": "witness", "templateRequired": "false"},
+        {"recipientId": "4", "roleName": "signer"},
+        {"recipientId": "5", "name": "No Role", "email": "n@example.com"},
+        {"recipientId": "6", "roleName": "Signer"},
+    ]});
+    let (status, added) =
+        recipients_call(&e, &token, POST_RECIPIENTS, &id, "/recipients", Some(&add)).await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    let signers = added["signers"].as_array().unwrap();
+    assert_eq!(signers[0]["roleName"], "witness", "{added}");
+    assert_eq!(signers[1]["errorDetails"]["errorCode"], BAD, "{added}");
+    assert_eq!(signers[2]["errorDetails"]["errorCode"], BAD, "{added}");
+    assert_eq!(signers[3]["roleName"], "Signer", "{added}");
+    assert_eq!(
+        stored_roles(&e, template_id).await,
+        vec![
+            role(1, "signer", Some(true)),
+            role(2, "cc", None),
+            role(3, "witness", Some(false)),
+            role(6, "Signer", None),
+        ]
+    );
+
+    // A change may not take another's role nor clear its own; a free role
+    // and templateRequired change.
+    let change = json!({
+        "signers": [
+            {"recipientId": "3", "roleName": "signer"},
+            {"recipientId": "6", "roleName": " "},
+            {"recipientId": "1", "templateRequired": "false"},
+        ],
+        "carbonCopies": [{"recipientId": "2", "roleName": "copy"}],
+    });
+    let (status, summary) = recipients_call(
+        &e,
+        &token,
+        PUT_RECIPIENTS,
+        &id,
+        "/recipients",
+        Some(&change),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let results = summary["recipientUpdateResults"].as_array().unwrap();
+    assert_eq!(results[0]["errorDetails"]["errorCode"], BAD, "{summary}");
+    assert_eq!(results[1]["errorDetails"]["errorCode"], BAD, "{summary}");
+    assert!(results[2]["errorDetails"].is_null(), "{summary}");
+    assert!(results[3]["errorDetails"].is_null(), "{summary}");
+    // Two roles may swap through a free name within one request.
+    let swap = json!({"signers": [
+        {"recipientId": "3", "roleName": "spare"},
+        {"recipientId": "6", "roleName": "witness"},
+    ]});
+    let (status, summary) =
+        recipients_call(&e, &token, PUT_RECIPIENTS, &id, "/recipients", Some(&swap)).await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert!(
+        summary["recipientUpdateResults"][1]["errorDetails"].is_null(),
+        "{summary}"
+    );
+    assert_eq!(
+        stored_roles(&e, template_id).await,
+        vec![
+            role(1, "signer", Some(false)),
+            role(2, "copy", None),
+            role(3, "spare", Some(false)),
+            role(6, "witness", None),
+        ]
+    );
+
+    // Removed by the path, then by the body.
+    let (status, got) =
+        recipients_call(&e, &token, DELETE_RECIPIENT, &id, "/recipients/6", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let gone = json!({"signers": [{"recipientId": "3"}], "carbonCopies": [{"recipientId": "2"}]});
+    let (status, got) = recipients_call(
+        &e,
+        &token,
+        DELETE_RECIPIENTS,
+        &id,
+        "/recipients",
+        Some(&gone),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        stored_roles(&e, template_id).await,
+        vec![role(1, "signer", Some(false))]
+    );
+    // Each write was audited on the template.
+    let actions: Vec<String> = audited(&e, template_id)
+        .await
+        .into_iter()
+        .map(|a| a.0)
+        .collect();
+    assert!(actions.len() > 1, "{actions:?}");
+}
+
+async fn recipients_need_a_template() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template_id = create(&e, &token, &definition()).await;
+    let id = template_id.to_string();
+    let add = json!({"signers": [{"recipientId": "3", "roleName": "witness"}]});
+
+    // An envelope's ID, a value that is no GUID, and another member's template.
+    let envelope = e
+        .create_envelope(&token, &json!({"emailSubject": "x"}))
+        .await;
+    let other = e.other_sender().await;
+    for (who, target) in [
+        (&token, envelope.to_string()),
+        (&token, "not-a-guid".to_owned()),
+        (&other, id.clone()),
+    ] {
+        assert_missing(
+            &recipients_call(&e, who, GET_RECIPIENTS, &target, "/recipients", None).await,
+        );
+        assert_missing(
+            &recipients_call(&e, who, POST_RECIPIENTS, &target, "/recipients", Some(&add)).await,
+        );
+        assert_missing(
+            &recipients_call(&e, who, DELETE_RECIPIENT, &target, "/recipients/1", None).await,
+        );
+    }
+    // A template's ID names no envelope.
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/recipients"));
+    let (_, _, body) = e
+        .call(
+            "Recipients_GetRecipients",
+            Method::GET,
+            &path,
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(error_code(&body), "ENVELOPE_DOES_NOT_EXIST", "{body}");
+
+    // A template in the recycle bin keeps its recipients.
+    to_bin(&e, template_id).await;
+    let (status, got) =
+        recipients_call(&e, &token, POST_RECIPIENTS, &id, "/recipients", Some(&add)).await;
+    assert_ne!(status.as_u16() / 100, 2, "{got}");
+    assert_eq!(error_code(&got), "ENVELOPE_INVALID_STATUS", "{got}");
+    assert_eq!(stored_roles(&e, template_id).await.len(), 2);
 }

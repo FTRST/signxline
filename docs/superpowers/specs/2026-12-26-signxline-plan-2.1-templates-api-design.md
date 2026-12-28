@@ -262,6 +262,21 @@ and `changed_at` in the same transaction, so `lastModified` follows every
 change. A template has no workflow: the write path doesn't read one for it,
 since the store reads workflows of envelopes only.
 
+**Recipients (as built, Task 4).** The five template recipient operations run
+the envelope recipient code on a template, with the same answers and item
+errors as on a draft. Each recipient added needs a role name that isn't blank
+and that no other recipient of the template has, byte for byte (`Signer` and
+`signer` are two roles); name and email may be left out. A missing or taken
+role fails that item with `INVALID_REQUEST_PARAMETER`, and the other items
+still apply. A change may rename a role under the same rule, checked against
+the template as the earlier items of the same request left it, so two roles
+can swap through a free name in one call. `templateRequired` is stored and
+changed on a template's recipient only; on an envelope's it is ignored, as
+before. The bodies are `templateRecipients`, whose fields are those of
+`envelopeRecipients`, so they are read the same way. A template's ID given to
+an envelope recipient operation is `ENVELOPE_DOES_NOT_EXIST`, and an envelope's
+ID given to a template one is `TEMPLATE_DOES_NOT_EXIST`.
+
 ## 5. An envelope from one template
 
 `templateId` with `templateRoles`. The envelope takes the template's

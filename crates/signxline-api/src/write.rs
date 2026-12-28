@@ -355,6 +355,20 @@ impl<'a> Target<'a> {
         }
     }
 
+    /// [`Target::new`] or [`Target::template`], as `kind` says.
+    pub fn of(
+        kind: signxline_store::EnvelopeKind,
+        state: &'a ApiState,
+        writer: &'a Writer,
+        envelope_id: EnvelopeId,
+        client_ip: Option<String>,
+    ) -> Target<'a> {
+        Target {
+            kind,
+            ..Target::new(state, writer, envelope_id, client_ip)
+        }
+    }
+
     /// What a target that isn't there, or that the caller may not see,
     /// answers (D-0130): `TEMPLATE_DOES_NOT_EXIST` for a template,
     /// `ENVELOPE_DOES_NOT_EXIST` for an envelope.

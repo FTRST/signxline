@@ -67,7 +67,7 @@ use signxline_core::envelope::{
     Transition, TransitionError, apply, caller_id,
 };
 use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
-use signxline_store::{Host, RecipientRow, Tx};
+use signxline_store::{EnvelopeKind, Host, RecipientRow, Tx};
 use time::OffsetDateTime;
 
 use crate::envelopes::{
@@ -94,7 +94,7 @@ use crate::write::{
 };
 
 /// The path parameter that names a recipient.
-const RECIPIENT_ID_PARAM: &str = "recipientId";
+pub(crate) const RECIPIENT_ID_PARAM: &str = "recipientId";
 
 pub use signxline_core::email::{MAX_EMAIL_LEN, email_is_valid};
 
@@ -761,16 +761,28 @@ pub async fn get_recipients(
     query: Result<Query<RecipientsQuery>, QueryRejection>,
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
+    get_recipients_of(&state, &caller, envelope_id, EnvelopeKind::Envelope, query).await
+}
+
+/// [`get_recipients`] of the envelope or template `envelope_id`, as `kind`
+/// says.
+pub(crate) async fn get_recipients_of(
+    state: &ApiState,
+    caller: &Caller,
+    envelope_id: EnvelopeId,
+    kind: EnvelopeKind,
+    query: Result<Query<RecipientsQuery>, QueryRejection>,
+) -> Result<Json<RecipientsResponse>, ApiError> {
     let writer = caller.writer();
     let include_tabs = query.ok().is_some_and(|Query(q)| {
         q.include_tabs
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     });
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, envelope_id, None);
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let held = if include_tabs {
-        Some(crate::tabs::read_all(&mut *tx, &caller, envelope_id, target.kind).await?)
+        Some(crate::tabs::read_all(&mut *tx, caller, envelope_id, target.kind).await?)
     } else {
         None
     };
@@ -793,6 +805,18 @@ pub async fn add_recipients(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let input: RecipientsInput = read_recipients(req).await?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    add_recipients_to(&state, &caller, subject, client_ip, input).await
+}
+
+/// [`add_recipients`] to the envelope or template `subject` names.
+pub(crate) async fn add_recipients_to(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, of): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    input: RecipientsInput,
+) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
     for (list, mut recipient) in input.by_kind() {
@@ -806,7 +830,7 @@ pub async fn add_recipients(
     let tabs = RequestTabs::of(checked.iter().map(|(_, _, tabs)| tabs))?;
 
     let writer = caller.writer();
-    let mut target = Target::new(&state, &writer, envelope_id, client_ip);
+    let mut target = Target::of(of, state, &writer, envelope_id, client_ip);
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
@@ -825,7 +849,7 @@ pub async fn add_recipients(
         let row = match new {
             Ok(mut new) => {
                 let hash = hash_given(new.access_code.take()).await?;
-                Ok(new_row(envelope_id, new, hash)?)
+                Ok(new_row(envelope_id, new, hash, of)?)
             }
             Err(e) => Err(e),
         };
@@ -863,7 +887,7 @@ pub async fn add_recipients(
         };
         write_envelope_with(&target, Retry::Fresh, tabs.any, write).await?
     };
-    tabs.note_tooltip(&state, &caller);
+    tabs.note_tooltip(state, caller);
     Ok((StatusCode::CREATED, Json(answer)))
 }
 
@@ -1268,6 +1292,18 @@ pub async fn update_recipients(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let input: RecipientsInput = read_recipients(req).await?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    update_recipients_of(&state, &caller, subject, client_ip, input).await
+}
+
+/// [`update_recipients`] of the envelope or template `subject` names.
+pub(crate) async fn update_recipients_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, of): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    input: RecipientsInput,
+) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
     let mut seen = HashSet::new();
     let mut checked = Vec::new();
     for (list, mut recipient) in input.by_kind() {
@@ -1284,7 +1320,7 @@ pub async fn update_recipients(
     let tabs = RequestTabs::of(checked.iter().map(|(_, _, _, tabs)| tabs))?;
 
     let writer = caller.writer();
-    let mut target = Target::new(&state, &writer, envelope_id, client_ip);
+    let mut target = Target::of(of, state, &writer, envelope_id, client_ip);
     let first = Fresh::load(&target).await?;
     first.check_open()?;
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
@@ -1322,7 +1358,7 @@ pub async fn update_recipients(
             Ok(new) if matches!(new.host, HostOf::Asked { .. }) => {
                 Err(ApiError::InvalidRequestParameter)
             }
-            Ok(new) => Ok(new_row(envelope_id, new, hash)?),
+            Ok(new) => Ok(new_row(envelope_id, new, hash, of)?),
             Err(e) => Err(e),
         };
         items.push(UpdateItem {
@@ -1362,7 +1398,7 @@ pub async fn update_recipients(
         };
         write_envelope_with(&target, Retry::Fresh, tabs.any, write).await?
     };
-    tabs.note_tooltip(&state, &caller);
+    tabs.note_tooltip(state, caller);
     Ok(Json(summary))
 }
 
@@ -1377,7 +1413,25 @@ pub async fn remove_recipients(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let raw = optional_json_body(req).await?;
-    let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    remove_recipients_of(&state, &caller, subject, client_ip, &raw).await
+}
+
+/// [`remove_recipients`] of the envelope or template `subject` names; `raw`
+/// is the body, read as `envelopeRecipients` or its twin
+/// `templateRecipients`.
+pub(crate) async fn remove_recipients_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, of): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    raw: &[u8],
+) -> Result<Json<RecipientsResponse<RecipientItem>>, ApiError> {
+    let contract = match of {
+        EnvelopeKind::Envelope => <RecipientsInput>::CONTRACT,
+        EnvelopeKind::Template => ContractType::TemplateRecipients,
+    };
+    let body = Body::new(raw, contract)?;
     crate::fields::check_recipient_delete(&body)?;
     let input: RecipientsInput<RecipientRef> = body.parse()?;
     let mut seen = HashSet::new();
@@ -1389,7 +1443,7 @@ pub async fn remove_recipients(
     check_count(&items)?;
 
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip);
+    let target = Target::of(of, state, &writer, envelope_id, client_ip);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove(&items, fresh, target.now)
     })
@@ -1408,9 +1462,22 @@ pub async fn remove_recipient(
 ) -> Result<Json<RecipientsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let recipient_id = path_param(&params, RECIPIENT_ID_PARAM)?;
-    let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip(&req));
+    let client_ip = client_ip(&req);
     drop(req);
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    remove_recipient_of(&state, &caller, subject, client_ip, recipient_id).await
+}
+
+/// [`remove_recipient`] of the envelope or template `subject` names.
+pub(crate) async fn remove_recipient_of(
+    state: &ApiState,
+    caller: &Caller,
+    (envelope_id, of): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    recipient_id: &str,
+) -> Result<Json<RecipientsResponse>, ApiError> {
+    let writer = caller.writer();
+    let target = Target::of(of, state, &writer, envelope_id, client_ip);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         remove_one(recipient_id, fresh, target.now)
     })
@@ -1420,9 +1487,9 @@ pub async fn remove_recipient(
 
 /// The recipients of a `POST` or `PUT`. A field of spec §8.8 that is not
 /// built is refused by name first.
-async fn read_recipients<T: RequestBody>(req: Request) -> Result<T, ApiError> {
+pub(crate) async fn read_recipients<T: RequestBody>(req: Request) -> Result<T, ApiError> {
     let raw = optional_json_body(req).await?;
-    let body = Body::new(&raw, <RecipientsInput>::CONTRACT)?;
+    let body = Body::new(&raw, T::CONTRACT)?;
     check_recipients_fields_of(&body)?;
     body.parse()
 }
@@ -1489,10 +1556,14 @@ fn new_row(
     envelope_id: EnvelopeId,
     new: NewRecipient,
     access_code_hash: Option<Secret>,
+    of: EnvelopeKind,
 ) -> Result<RecipientRow, ApiError> {
     let host = new.host()?;
     Ok(RecipientRow {
-        template_required: None,
+        // Kept on a template's recipient only (Plan 2.1 spec §4).
+        template_required: new
+            .template_required
+            .filter(|_| of == EnvelopeKind::Template),
         envelope_id,
         recipient_id: new.recipient_id,
         recipient_id_guid: RecipientIdGuid::new(),
@@ -1534,6 +1605,8 @@ enum CodeChange {
 /// The fields of a recipient an update gives; `None` keeps the stored one.
 struct RecipientChange {
     role_name: Option<String>,
+    /// Applied to a template's recipient only ([`changed_row`]).
+    template_required: Option<bool>,
     routing_order: Option<u32>,
     name: Option<String>,
     email: Option<String>,
@@ -1589,6 +1662,7 @@ fn check_change(
     };
     let change = RecipientChange {
         role_name: input.role_name,
+        template_required: input.template_required,
         routing_order,
         name: input.name,
         email: input.email,
@@ -1637,6 +1711,9 @@ impl RecipientChange {
         let mut next = row.clone();
         if let Some(role) = &self.role_name {
             next.role_name = Some(role.clone());
+        }
+        if self.template_required.is_some() {
+            next.template_required = self.template_required;
         }
         if let Some(name) = &self.name {
             next.name = name.clone();
@@ -1722,7 +1799,10 @@ fn add_row(
     now: OffsetDateTime,
 ) -> Result<Result<(), ApiError>, ApiError> {
     let order = Some(row.routing_order);
-    let recipient = RecipientState::new(row.recipient_id, row.kind, order);
+    let mut recipient = RecipientState::new(row.recipient_id, row.kind, order);
+    // A template checks the role (Plan 2.1 spec §4).
+    recipient.role_name = row.role_name.clone();
+    recipient.template_required = row.template_required;
     let next = match step(&change.state, &Action::AddRecipient(recipient), now)? {
         Ok(next) => next,
         Err(e) => return Ok(Err(e)),
@@ -1909,9 +1989,12 @@ fn update_one(
                     .filter(|order| *order != row.routing_order),
             };
             match step(&change.state, &action, now)? {
-                Ok(next) => match tabs.ok_or_else(tabs_missing)? {
+                Ok(mut next) => match tabs.ok_or_else(tabs_missing)? {
                     Ok(placed) => {
-                        let after = own.applied_to(row);
+                        let after = match changed_row(own, row, &mut next) {
+                            Ok(after) => after,
+                            Err(e) => return Ok(Some(e)),
+                        };
                         let differs = after != *row;
                         if differs || next.state != change.state {
                             change.take(next);
@@ -1934,6 +2017,36 @@ fn update_one(
         }
         Err(e) => Some(e),
     })
+}
+
+/// `row` with the fields `own` gives, and `next` with the role it then has.
+/// Of a template, the role must stay unique (Plan 2.1 spec §4) and
+/// `templateRequired` changes; another envelope keeps the latter as it is
+/// (none).
+fn changed_row(
+    own: &RecipientChange,
+    row: &RecipientRow,
+    next: &mut Transition,
+) -> Result<RecipientRow, ApiError> {
+    let mut after = own.applied_to(row);
+    if next.state.kind != EnvelopeKind::Template {
+        after.template_required = row.template_required;
+        return Ok(after);
+    }
+    let id = row.recipient_id;
+    let role = after.role_name.as_deref();
+    signxline_core::envelope::check_role(&next.state.recipients, Some(id), role)
+        .map_err(transition_error)?;
+    let state = next
+        .state
+        .recipients
+        .iter_mut()
+        .find(|r| r.recipient_id == id);
+    if let Some(state) = state {
+        state.role_name = after.role_name.clone();
+        state.template_required = after.template_required;
+    }
+    Ok(after)
 }
 
 /// What becomes of an item of an update, or why nothing does: its ID, then of

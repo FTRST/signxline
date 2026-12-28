@@ -1990,30 +1990,31 @@ fn case(op: Operation) -> Case {
         Operation::RecipientsGetTemplateRecipients => Case::new(
             Method::GET,
             "/templates/{templateId}/recipients",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::RecipientsPostTemplateRecipients => Case::new(
             Method::POST,
             "/templates/{templateId}/recipients",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .body(|_| json!({"signers": [{"recipientId": "9", "roleName": "extra"}]})),
         Operation::RecipientsPutTemplateRecipients => Case::new(
             Method::PUT,
             "/templates/{templateId}/recipients",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        .body(|_| json!({"signers": [{"recipientId": "9", "roleName": "extra"}]})),
         Operation::RecipientsDeleteTemplateRecipients => Case::new(
             Method::DELETE,
             "/templates/{templateId}/recipients",
-            Kind::Refused,
+            Kind::Template,
         )
-        .body(|_| json!({})),
+        // The one the POST above added; the path's recipient 1 goes next.
+        .body(|_| json!({"signers": [{"recipientId": "9"}]})),
         Operation::RecipientsDeleteTemplateRecipient => Case::new(
             Method::DELETE,
             "/templates/{templateId}/recipients/{recipientId}",
-            Kind::Refused,
+            Kind::Template,
         ),
         Operation::RecipientsGetTemplateRecipientTabs => Case::new(
             Method::GET,

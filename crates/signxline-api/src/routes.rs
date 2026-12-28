@@ -1068,24 +1068,20 @@ fn handler_for(
         }
         Operation::DocumentsGetTemplateDocument => get(unsupported).layer(axum::Extension(op)),
         Operation::DocumentsPutTemplateDocument => put(unsupported).layer(axum::Extension(op)),
-        Operation::RecipientsGetTemplateRecipients => get(unsupported).layer(axum::Extension(op)),
+        Operation::RecipientsGetTemplateRecipients => {
+            get(crate::templates::get_template_recipients)
+        }
         Operation::RecipientsPostTemplateRecipients => {
-            post(unsupported_body::<crate::templates::TemplateRecipientsInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            post(crate::templates::add_template_recipients).layer(small)
         }
         Operation::RecipientsPutTemplateRecipients => {
-            put(unsupported_body::<crate::templates::TemplateRecipientsInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            put(crate::templates::update_template_recipients).layer(small)
         }
         Operation::RecipientsDeleteTemplateRecipients => {
-            delete(unsupported_body::<crate::templates::TemplateRecipientsInput>)
-                .route_layer(small)
-                .layer(axum::Extension(op))
+            delete(crate::templates::remove_template_recipients).layer(small)
         }
         Operation::RecipientsDeleteTemplateRecipient => {
-            delete(unsupported).layer(axum::Extension(op))
+            delete(crate::templates::remove_template_recipient)
         }
         Operation::RecipientsGetTemplateRecipientTabs => {
             get(unsupported).layer(axum::Extension(op))
