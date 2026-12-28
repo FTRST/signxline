@@ -201,15 +201,25 @@ function onFocus(event: FocusEvent, field: Field) {
   const center = () => setTimeout(() => {
     if (target.contains(document.activeElement)) target.scrollIntoView({ block: "center" });
   });
-  if (pressed) window.addEventListener("pointerup", center, { once: true });
+  if (pressed) released = center;
   else center();
 }
 
 let pressed = false;
-const press = (event: Event) => { pressed = event.type === "pointerdown"; };
-const presses = ["pointerdown", "pointerup", "pointercancel"];
+let released: (() => void) | undefined;
+function press({ type, target }: Event) {
+  // Leaving the window can hide how a press ends. A field's own blur is not that.
+  if (type === "blur" && target instanceof Node) return;
+  if (type === "pointerup") released?.();
+  released = undefined;
+  pressed = type === "pointerdown";
+}
+const presses = ["pointerdown", "pointerup", "pointercancel", "blur"];
 onMounted(() => presses.forEach(type => window.addEventListener(type, press, true)));
-onBeforeUnmount(() => presses.forEach(type => window.removeEventListener(type, press, true)));
+onBeforeUnmount(() => {
+  released = undefined;
+  presses.forEach(type => window.removeEventListener(type, press, true));
+});
 
 const Adopt = shallowRef<typeof import("../adopt/Adopt.vue").default>();
 const adopting = ref<Field>();

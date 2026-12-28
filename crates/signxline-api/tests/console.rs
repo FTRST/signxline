@@ -21,7 +21,7 @@ on_both_databases! {
     disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
-    full_slots, long_lists, upload_room, one_review, abandoned_review,
+    full_slots, crowded_draft, long_lists, upload_room, one_review, abandoned_review,
     missing,
     edit_counter, hostile_text, revoked_download, remaining_account, evidence, first_list,
     list_page,
@@ -6493,11 +6493,6 @@ async fn upload_room() {
     assert_eq!(stage("e").await.status(), 413);
     assert_eq!(e.blob_count(), 4);
     e.clock.advance(Duration::hours(1));
-    for (_, job) in e.faults.enqueued(signxline_api::jobs::UPLOAD_EXPIRY) {
-        signxline_api::jobs::expire_upload(&*e.store, &e.api.blobs, &job.payload, e.clock.now())
-            .await
-            .unwrap();
-    }
     let (c, s) = signed_in(&e, &app).await;
     let file = json!({"file":"%PDF-1"});
     let answer = write(&app, &c, &s, "POST", "uploads", None, &file).await;
@@ -6557,4 +6552,65 @@ async fn abandoned_review() {
     // Its slot is free once it has cleared up.
     drop(signxline_api::download::review_slot(e.a.id).await.unwrap());
     assert_eq!(e.blob_count(), before);
+}
+
+/// One conversion too many is that document's fault, not the others'.
+async fn crowded_draft() {
+    use common::pdf::{Doc, Page, two_pages};
+    let limit = 2 * two_pages().len() + 10;
+    let converter = std::sync::Arc::new(Html::default());
+    let e = common::env_pdf_with(|state| {
+        state.converter = converter;
+        state.config.envelope_max_bytes = limit as u64;
+    })
+    .await;
+    let html = |id| {
+        let mut doc = common::inline_doc(id, b"<p>Hello</p>");
+        doc["name"] = json!("lease.html");
+        doc
+    };
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"created","emailSubject":"Lease","documents":[html(1),html(2)],
+        "recipients":{"signers":[common::person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let copy = query_counts(
+        &e,
+        "SELECT count(*),max(size),count(*) FROM blob WHERE content_type='application/pdf'",
+    )
+    .await
+    .1 as usize;
+    let long = (1..)
+        .map(|n| Doc::new((0..n).map(|_| Page::default()).collect()).build())
+        .find(|pdf| pdf.len() + 2 * copy > limit)
+        .unwrap();
+    assert!(long.len() + copy <= limit);
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let states = async || {
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let all = snap["documents"].as_array().unwrap();
+        all.iter().map(|d| d["state"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(states().await, ["ready", "ready"]);
+    let documents = common::account_path(e.a.id, &format!("/envelopes/{id}/documents"));
+    let call = async |op, method, body: Value| {
+        let (status, _, answer) = e
+            .call(op, method, &documents, Some(&token), Some(&body))
+            .await;
+        assert_eq!(status, 200, "{answer}");
+        assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    };
+    let add = json!({"documents":[common::inline_doc(3, &long)]});
+    call("Documents_PutDocuments", axum::http::Method::PUT, add).await;
+    let now = states().await;
+    assert_eq!(now[..2], ["ready", "failed"]);
+    let gone = json!({"documents":[{"documentId":"3"}]});
+    call(
+        "Documents_DeleteDocuments",
+        axum::http::Method::DELETE,
+        gone,
+    )
+    .await;
+    assert_eq!(states().await, ["ready", "ready"]);
 }

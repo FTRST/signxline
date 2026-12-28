@@ -2029,22 +2029,38 @@ impl Gathered {
     pub(crate) fn documents(&self, state: &ApiState) -> Vec<DocumentPlan> {
         let fresh = &self.fresh;
         let mut plans = Vec::with_capacity(fresh.documents.len());
+        let prep_of = |doc: &DocumentRow| {
+            let mut preps = self.preps.iter();
+            preps.find(|p| p.document_id == doc.document_id)
+        };
+        let copy_of = |doc: &DocumentRow| {
+            let copy = self.working.get(&doc.document_id);
+            copy.and_then(Option::as_ref)
+        };
+        let ready = |doc: &DocumentRow| {
+            let pages = self.pages.get(&doc.document_id);
+            let pages = pages.map_or(&[][..], Vec::as_slice);
+            let draft = fresh.envelope.status == EnvelopeStatus::Created;
+            prep_of(doc)
+                .is_some_and(|p| is_prepared(state, draft, doc, p, pages, copy_of(doc).is_some()))
+        };
         // A document that was added later can leave too little room for a stored
-        // conversion. Then it doesn't count, and `convert` refuses its document.
-        let sizes = fresh.documents.iter().map(|doc| {
-            let copy = self.working.get(&doc.document_id).and_then(Option::as_ref);
-            match copy {
-                Some(copy) if doc.file_extension != PDF => copy.size,
-                _ => doc.size,
-            }
-        });
-        let full = sizes.fold(0, u64::saturating_add) > state.config.envelope_max_bytes;
+        // conversion. That one doesn't count then, and `convert` refuses its
+        // document. The others stay as they are.
+        let size = |doc: &DocumentRow| match copy_of(doc) {
+            Some(copy) if ready(doc) => copy.size,
+            _ => doc.size,
+        };
+        let is_pdf = |doc: &&DocumentRow| doc.file_extension == PDF;
+        let given = fresh.documents.iter().filter(is_pdf).map(size);
+        let given = given.fold(0, u64::saturating_add);
+        let mut left = state.config.envelope_max_bytes.saturating_sub(given);
         for (doc, meta) in fresh.documents.iter().zip(&self.metas) {
             // `transformPdfFields` is the document's own (spec §7.1): the
             // create and `PUT …/documents` store it in its preparation
             // state. Only a document without that state takes the
             // envelope's flag (fail closed), as in `create_work`.
-            let prep = self.preps.iter().find(|p| p.document_id == doc.document_id);
+            let prep = prep_of(doc);
             let transform = prep.map_or(fresh.envelope.transform_pdf_fields, |p| {
                 p.transform_pdf_fields
             });
@@ -2052,13 +2068,13 @@ impl Gathered {
                 .pages
                 .get(&doc.document_id)
                 .map_or(&[][..], Vec::as_slice);
-            let copy = self
-                .working
-                .get(&doc.document_id)
-                .is_some_and(Option::is_some);
-            let draft = fresh.envelope.status == EnvelopeStatus::Created;
-            let prepared = prep.is_some_and(|p| is_prepared(state, draft, doc, p, stored, copy))
-                && !(full && doc.file_extension != PDF);
+            let mut prepared = ready(doc);
+            if prepared && !is_pdf(&doc) {
+                match left.checked_sub(size(doc)) {
+                    Some(rest) => left = rest,
+                    None => prepared = false,
+                }
+            }
             let source = match self.working.get(&doc.document_id) {
                 None => meta.clone(),
                 Some(_) if !prepared => meta.clone(),

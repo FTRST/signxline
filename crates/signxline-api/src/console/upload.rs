@@ -165,7 +165,11 @@ pub(super) async fn stage(
     }
     // Room for a few envelopes that were begun and left. What becomes part of an
     // envelope or expires doesn't count.
-    let (files, bytes) = ctx.tx.staged_uploads(&key).await.map_err(store_error)?;
+    let (files, bytes) = ctx
+        .tx
+        .staged_uploads(&key, ctx.now)
+        .await
+        .map_err(store_error)?;
     let most = ctx.state.config.envelope_max_bytes.saturating_mul(4);
     if files >= crate::model::MAX_ITEMS as u64
         || bytes.saturating_add(doc.bytes.len() as u64) > most

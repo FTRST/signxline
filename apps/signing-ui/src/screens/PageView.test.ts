@@ -148,6 +148,22 @@ test("the page doesn't move between a finger and its click", async () => {
   expect(scroll).toHaveBeenCalledTimes(1);
 });
 
+test.each(["pointercancel", "blur"])("a press that ends in %s leaves nothing behind", async type => {
+  const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
+  const scroll = vi.spyOn(place.querySelector(".target")!, "scrollIntoView");
+  const input = place.querySelector("input")!;
+  input.dispatchEvent(pointer("pointerdown"));
+  input.focus();
+  window.dispatchEvent(new Event(type));
+  window.dispatchEvent(new Event("pointerup"));
+  await later();
+  expect(scroll).not.toHaveBeenCalled();
+  input.blur();
+  input.focus();
+  await later();
+  expect(scroll).toHaveBeenCalledTimes(1);
+});
+
 test("pointer focus scrolls only after release", async () => {
   const { place } = await openApp("/s/t", opened(at("fields")), { body: pages() });
   const target = place.querySelector<HTMLElement>(".target")!;
