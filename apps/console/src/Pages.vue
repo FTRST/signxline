@@ -293,7 +293,8 @@ function measure() {
 let size: ResizeObserver | undefined;
 onMounted(() => {
   measure();
-  size = new ResizeObserver(measure);
+  // In the next frame: a change during the report would be one more to report.
+  size = new ResizeObserver(() => requestAnimationFrame(measure));
   size.observe(frame.value!);
   // Zooming the browser changes the pixels, not always the frame.
   window.addEventListener("resize", measure);
