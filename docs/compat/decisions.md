@@ -1720,8 +1720,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     a preparation past the send budget, unless it was waiting for a free
     worker slot: that is the server's state and not the document's, so the
     send answers `503` with `Retry-After: 5` and no body, as a page image
-    does (D-0148), and may be tried again. For tabs added after a send, the
-    item still fails with `UNABLE_TO_LOAD_DOCUMENT`.
+    does (D-0148), and may be tried again. Tabs added after a send
+    (through `…/tabs` or `…/recipients`) answer the same way: the whole
+    call `503` while it waited for a slot, and the item
+    `UNABLE_TO_LOAD_DOCUMENT` otherwise.
     `ANCHOR_TAG_PROCESSING_FAILURE` when
     a document's anchor search fails or passes a limit; too many matches
     or form fields are `INVALID_REQUEST_PARAMETER`, as the tab limit is;
@@ -1824,7 +1826,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     document, 10 s and 15 s for a page request. Three kinds of slot run
     them: 2 for sends and tabs after the send, 1 for the job, 2 for page
     images, so that neither page requests nor the job can hold the slots a
-    send waits for.
+    send waits for. One account holds at most half of the send slots,
+    rounded up, as for the job (#73): its sends, tabs after a send and
+    completion trials wait for its share, and that wait counts as waiting
+    for a slot (`503`), so one account cannot keep the others waiting.
   - **Platforms.** Where memory cannot be limited (any system but Linux),
     `serve` refuses to start unless `render.allow_unenforced_memory_limit`
     is true.

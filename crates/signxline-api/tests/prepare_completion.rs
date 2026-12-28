@@ -4,7 +4,141 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together,}
+on_both_databases! {draft_race, concurrent_write, failures, missing_glyph, refuses_recipient_change, field_past_the_edge, page_limit, tab_limit, documents_together, replay_writes_preparation_state_once, a_send_is_replayed_on_the_present_settings, a_field_becomes_required_during_the_trial,}
+
+/// The send of a draft that also changes its `envelopeIdStamping` is
+/// replayed after its completion trial: the transaction that commits writes
+/// the preparation state once, with the new stamping and the trial's budget
+/// (#73, spec §4). The trial's own pass is rolled back, so not counted.
+async fn replay_writes_preparation_state_once() {
+    use std::sync::atomic::Ordering;
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = json!({"status":"created","documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    let id = e.create_envelope(&token, &definition).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let draft = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(!draft.envelope_id_stamping);
+    assert_eq!(draft.completion_budget, None);
+    let before = e.faults.committed_prep_writes.load(Ordering::SeqCst);
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let send = json!({"status":"sent","envelopeIdStamping":true});
+    let got = e.on_envelope(op, id, "", &token, Some(&send)).await;
+    assert!(got.0.is_success(), "{got:?}");
+    assert_eq!(
+        e.faults.committed_prep_writes.load(Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(e.read_envelope(id).await.status.as_str(), "sent");
+    let mut tx = e.store.begin().await.unwrap();
+    let stored = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(stored.envelope_id_stamping);
+    assert_eq!(stored.preparation_error, None);
+    assert!(!stored.preparation_blocked);
+    assert!(stored.completion_budget.is_some_and(|left| left > 0));
+}
+
+/// The account's settings change during the trial of a create or of a draft's
+/// send. The write that commits follows them, after another trial if they matter
+/// to it, and writes the preparation state once, with the trial's budget.
+async fn a_send_is_replayed_on_the_present_settings() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = |status| json!({"status":status,"documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    let sent = json!({"status":"sent"});
+    for as_draft in [false, true] {
+        let mut files = Vec::new();
+        for change in [false, true] {
+            let stamping = json!({"envelopeStampingDefaultValue": change});
+            e.set_settings(&json!({"envelopeStampingDefaultValue": false}))
+                .await;
+            let draft = e.create_envelope(&token, &definition("created")).await;
+            let before = e.renderer.files.load(SeqCst);
+            let writes = e.faults.committed_prep_writes.load(SeqCst);
+            e.renderer.gate.store(true, SeqCst);
+            let send = async {
+                if !as_draft {
+                    return e.create_envelope(&token, &definition("sent")).await;
+                }
+                let op = ("Envelopes_PutEnvelope", Method::PUT);
+                let got = e.on_envelope(op, draft, "", &token, Some(&sent)).await;
+                assert!(got.0.is_success(), "{got:?}");
+                draft
+            };
+            let (id, ()) = tokio::join!(send, async {
+                e.renderer.entered.notified().await;
+                e.set_settings(&stamping).await;
+                e.renderer.resume.notify_one();
+            });
+            assert_eq!(e.faults.committed_prep_writes.load(SeqCst), writes + 1);
+            files.push(e.renderer.files.load(SeqCst) - before);
+            let mut tx = e.store.begin().await.unwrap();
+            let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), id).await;
+            let prep = prep.unwrap().unwrap();
+            tx.rollback().await.unwrap();
+            // A draft has kept its own since it was made.
+            assert_eq!(prep.envelope_id_stamping, change && !as_draft);
+            assert!(prep.completion_budget.is_some_and(|left| left > 0));
+        }
+        // Its trial stands, then: nothing that it has drawn is different.
+        let trials = if as_draft { 1 } else { 2 };
+        assert_eq!(files[1], trials * files[0], "draft: {as_draft}");
+    }
+}
+
+/// A field that becomes required during the trial stops the send.
+async fn a_field_becomes_required_during_the_trial() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let definition = |status| json!({"status":status,"documents":[inline_doc(1,&pdf::letter_hello())],"recipients":{"signers":[person(1,1)]}});
+    let fields = account_path(e.a.id, "/custom_fields");
+    let admin = e.token_a(&e.admin_a).await;
+    let post = "AccountCustomFields_PostAccountCustomFields";
+    let field = json!({"customFieldType": "text", "name": "Dept"});
+    let (status, _, made) = e
+        .call(post, Method::POST, &fields, Some(&admin), Some(&field))
+        .await;
+    assert!(status.is_success(), "{made}");
+    let field = format!(
+        "/custom_fields/{}",
+        made["textCustomFields"][0]["fieldId"].as_str().unwrap()
+    );
+    let draft = e.create_envelope(&token, &definition("created")).await;
+    let count = e.envelope_count().await;
+    let envelopes = account_path(e.a.id, "/envelopes");
+    let one = account_path(e.a.id, &format!("/envelopes/{draft}"));
+    let new = definition("sent");
+    let sent = json!({"status":"sent"});
+    for (op, method, path, body) in [
+        ("Envelopes_PostEnvelopes", Method::POST, &envelopes, &new),
+        ("Envelopes_PutEnvelope", Method::PUT, &one, &sent),
+    ] {
+        e.later_put(&field, &json!({"required": false})).await.await;
+        let required = e.later_put(&field, &json!({"required": true})).await;
+        e.renderer.gate.store(true, SeqCst);
+        let send = e.call(op, method, path, Some(&token), Some(body));
+        let ((status, _, answer), ()) = tokio::join!(send, async {
+            e.renderer.entered.notified().await;
+            required.await;
+            e.renderer.resume.notify_one();
+        });
+        assert_code(&(status, answer), "ENVELOPE_IS_INCOMPLETE");
+        assert_eq!(e.envelope_count().await, count);
+        assert_eq!(e.read_envelope(draft).await.status.as_str(), "created");
+    }
+}
 
 async fn missing_glyph() {
     let e = env_pdf().await;
@@ -191,6 +325,9 @@ async fn documents_together() {
         .collect();
     let definition = |status| json!({"status":status,"documents":documents,"recipients":{"signers":[person(1,1)]}});
     let draft = e.create_envelope(&token, &definition("created")).await;
+    // One account's trial takes at most its share of the send slots, half
+    // of them (#73): four slots let two of its files run together.
+    *e.renderer.send_slots.lock().unwrap() = Some(4);
     *e.renderer.together.lock().unwrap() = Some(std::sync::Arc::new(tokio::sync::Barrier::new(2)));
     e.create_envelope(&token, &definition("sent")).await;
     let send = json!({"status":"sent"});

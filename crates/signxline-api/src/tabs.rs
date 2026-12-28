@@ -1332,7 +1332,9 @@ impl SentEnvelope {
 /// `others` counts the envelope's tabs besides these (stored, and added by
 /// the call before). Gives the rows to write, the placed tabs, the sources'
 /// states and the pages the rows need that this call opened, or the item's
-/// error (`ApiError::Internal` is a server fault, the whole call's). The
+/// error (`ApiError::Internal` is a server fault and `ApiError::Busy` the
+/// server's state when no render slot came free in time, each the whole
+/// call's). The
 /// pages it opens are kept in `sent` for the next item, whatever becomes of
 /// this one. Task 11's `POST …/tabs` calls it too.
 pub(crate) async fn place_after_send(
@@ -1432,20 +1434,33 @@ pub(crate) async fn place_after_send(
         };
         let first = needed.first().copied().unwrap_or(0);
         // READING: one budget of `api.send_budget_secs` holds for the
-        // worker work of the whole call; an item whose work does not end
-        // within it fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
-        // document, as a send does (D-0006), and so does every later item
-        // that needs worker work.
+        // worker work of the whole call, run under `run_until` as a send
+        // does (#73, D-0149). When it ends while the work still waits for a
+        // render slot, the server is busy: `ApiError::Busy`, which ends the
+        // whole call with `503` and `Retry-After: 5` (every caller returns
+        // it as it does `Internal`). When it ends while a worker is at
+        // work, the item fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+        // document (D-0006), and so does every later item that needs
+        // worker work.
         // The budget may be spent before this item's work starts: then it
-        // fails at once, whatever the worker would answer.
+        // fails at once with `UNABLE_TO_LOAD_DOCUMENT`, whatever the worker
+        // would answer: no slot was waited for.
         if tokio::time::Instant::now() >= deadline {
             return Err(ApiError::UnableToLoadDocument { document_id: first });
         }
-        let run = state.preparer.prepare(&work);
-        let prepared = match tokio::time::timeout_at(deadline, run).await {
+        // The work counts against the account's share of the send slots
+        // (#73, §1); a wait for that share is a wait for a slot.
+        let run = crate::render::for_account(account.id, state.preparer.prepare(&work));
+        let prepared = match crate::render::run_until(deadline, run).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err((err, _document_id))) => return Err(err),
-            Err(_elapsed) => return Err(ApiError::UnableToLoadDocument { document_id: first }),
+            Err(crate::render::OutOfTime::NoSlot) => {
+                tracing::warn!("no render slot came free within a call's budget");
+                return Err(ApiError::Busy);
+            }
+            Err(crate::render::OutOfTime::Working) => {
+                return Err(ApiError::UnableToLoadDocument { document_id: first });
+            }
         };
         // Fails closed, whatever the preparer was.
         check_complete(&work, &prepared)?;
@@ -2749,8 +2764,14 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             }
             Err(e) => Err(e),
         };
-        if matches!(placed, Err(ApiError::Internal)) {
-            return Err(ApiError::Internal);
+        // `Busy` (no render slot came free within the budget) is the
+        // server's state, not the item's: like `Internal` it ends the call
+        // (#73, D-0149). Nothing of the call is stored by then: the read
+        // above was rolled back, `place_after_send` only reads blobs and
+        // keeps what it opens in `sent`, and the write and `store_opened`
+        // come after this function.
+        if let Err(e @ (ApiError::Internal | ApiError::Busy)) = &placed {
+            return Err(e.clone());
         }
         if let Ok(p) = &placed {
             added.extend(p.writes.clone());
@@ -3164,7 +3185,12 @@ async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Open
         .await
         {
             Ok(_) => {}
-            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            // `Busy` (no render slot came free within the budget) is the
+            // server's state, not the document's: like `Internal` it ends
+            // the call (#73, D-0149). Nothing is stored by then: the read
+            // above was rolled back, `place_after_send` only reads blobs and
+            // keeps what it opens in `sent`, and the write comes after.
+            Err(e @ (ApiError::Internal | ApiError::Busy)) => return Err(e),
             Err(e) => {
                 errors.insert(document_id, e);
             }
@@ -3566,12 +3592,18 @@ impl Put<'_> {
             shown.value.to_owned()
         };
         // READING: a value sent as it is stored changes nothing (an echo of
-        // a read), so one that a form field gave stays the field's. Two
-        // items of a list may share a value: the same one must be selected.
-        let item = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
+        // a read), so one that a form field gave stays the field's, with the
+        // documents it came from. For a list the whole list of items (text,
+        // value and selection of each, in order) must be unchanged too: items
+        // may share a value, so a swap of two of them, or an earlier item
+        // given the selected value, is a sender's choice that a later
+        // replacement of the PDF must not undo. A `PUT` without `listItems`
+        // keeps the stored list (`overlay`), so it compares equal.
         let mut props = tab.props;
-        if shown.props.from_field && value == shown.value && item(&props) == item(shown.props) {
-            props.from_field = true;
+        props.from_field = shown.props.from_field
+            && value == shown.value
+            && props.list_items == shown.props.list_items;
+        if props.from_field {
             props
                 .field_documents
                 .clone_from(&shown.props.field_documents);

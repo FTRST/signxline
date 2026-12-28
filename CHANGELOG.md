@@ -106,6 +106,13 @@ The desktop app has versions and releases of its own.
   page, and other PDF viewers don't. A sender could have shown signers something
   that isn't visible in the signed file. Such text now stays outside. The fault
   is in version 0.1.0-rc.2, too.
+- One account can no longer hold every send slot: its sends, tabs added after a
+  send and completion trials use at most half of `render.send_workers`, rounded up.
+  With the default of 2 that is one, so one account's sends run one at a time.
+- Tabs added after a send answer `503` with `Retry-After: 5` when no render slot
+  came free in time, as a send does, instead of `UNABLE_TO_LOAD_DOCUMENT`.
+- A change to a list tab's items, also a swap of two items with the same value, now
+  drops the value that the PDF's own field gave it, as any other change does.
 
 ## [0.1.0-rc.2]
 

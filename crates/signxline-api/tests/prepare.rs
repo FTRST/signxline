@@ -9,27 +9,28 @@
 mod common;
 use common::on_postgres;
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::pdf::{
-    Doc, Page, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group, signed_form,
-    text_field, two_pages,
+    Doc, Page, choice_field, form_pdf, hidden_text, letter_hello, many_x, pdf, radio_group,
+    signed_form, text_field, two_pages,
 };
-use common::renderer::{ScriptedRenderer, empty_output};
+use common::renderer::{LocalRenderer, ScriptedRenderer, empty_output, run_local};
 use common::{
-    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_full, env_pdf, env_pdf_with,
-    error_code, inline_doc, item_code, person,
+    Env, TEST_BUILD, account_path, assert_code, change_row, env, env_built, env_full, env_pdf,
+    env_pdf_with, error_code, inline_doc, item_code, person,
 };
 use serde_json::{Value, json};
 use signxline_api::jobs::{PREPARE_KIND, PURGE_KIND, draft_retention, purge};
 use signxline_api::prepare::{DocumentWork, PrepareMode, PrepareWork, WorkerPreparer};
 use signxline_api::render::{
-    Call, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer, Reply,
-    Slot, waiting_for_slot,
+    Call, FileJob, PdfFailure, RenderError, RenderFailure, RenderOutput, RenderRequest, Renderer,
+    Reply, Slot, Space, send_account, waiting_for_slot,
 };
 use signxline_api::{ApiConfig, BuildId, PreparedInput, Preparer};
 use signxline_convert::{ConvertError, ConvertInput, Converter};
@@ -37,12 +38,13 @@ use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_core::geometry::{PageBox, round_px};
 use signxline_core::tabs::TabType;
 use signxline_core::tabs::transform::RecipientRef;
-use signxline_core::{BlobId, EnvelopeId, PageId};
+use signxline_core::{AccountId, BlobId, EnvelopeId, PageId};
 use signxline_pdf::{AnchorMatch, AnchorQuery};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, DocumentPrepRow, InsertPages, PageImageRow, PageRow, SourceState,
-    TabFilter, TabKind, TabOrigin, TabRow,
+    AnchorSourceRow, BlobMeta, DocumentPrepRow, InsertPages, PageImageRow, PageRow, Role,
+    SourceState, TabFilter, TabKind, TabOrigin, TabRow,
 };
+use tokio::sync::Semaphore;
 
 const BAD: &str = "INVALID_REQUEST_PARAMETER";
 /// A value only the test sends, so that finding it means it leaked.
@@ -1513,6 +1515,209 @@ async fn put_documents_replace_takes_its_flag() {
     assert!(prep_of(&e, id, 1).await.working_blob_id.is_some());
 }
 
+// ------------------------------------------ a list given a field's value
+
+/// Every job of the run succeeded.
+fn all_ok(results: &[Result<(), signxline_api::jobs::JobFailure>]) {
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+/// Document 1 with `transformPdfFields`: one page with the list box
+/// `colour`, whose options `First` and `Second` share the export value `A`
+/// beside `Third` (`B`), and `value` chosen.
+fn colour_form(value: &str) -> Value {
+    let options = [("A", "First"), ("A", "Second"), ("B", "Third")];
+    let rect = [72.0, 600.0, 272.0, 620.0];
+    let field = choice_field("colour", 1, rect, &options, Some(value), false);
+    transformed(1, &Doc::new(vec![Page::default()]).field(field).build())
+}
+
+/// The one `list` tab of the envelope, as stored.
+async fn list_row(e: &Env, id: EnvelopeId) -> TabRow {
+    let mut lists: Vec<TabRow> = tabs_of(e, id)
+        .await
+        .into_iter()
+        .filter(|t| t.tab_type == TabKind::Tab(TabType::List))
+        .collect();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    lists.remove(0)
+}
+
+/// Text and selection of each stored item, in order.
+fn items_of(row: &TabRow) -> Vec<(String, bool)> {
+    row.props
+        .list_items
+        .iter()
+        .map(|i| (i.text.clone(), i.selected))
+        .collect()
+}
+
+/// A draft whose signer 1 holds a fixed `list` tab labelled `colour` with
+/// `items`, none selected, on [`colour_form`] with `A` chosen: once
+/// prepared, the field's value is in the tab (`from_field`).
+async fn list_from_field(e: &Env, token: &str, items: Value) -> (EnvelopeId, TabRow) {
+    let mut list = fixed("10", "20");
+    list["tabLabel"] = json!("colour");
+    list["listItems"] = items;
+    let tabs = json!({"listTabs": [list]});
+    let got = create(
+        e,
+        token,
+        &definition("created", vec![colour_form("A")], tabs),
+    )
+    .await;
+    let id = created_id(&got);
+    all_ok(&e.run_jobs().await);
+    let row = list_row(e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "A");
+    (id, row)
+}
+
+/// `…/recipients/1/tabs` with `method`, which must answer `200`.
+async fn signer_tabs(
+    e: &Env,
+    token: &str,
+    id: EnvelopeId,
+    method: Method,
+    body: Option<&Value>,
+) -> Value {
+    let op = if method == Method::GET {
+        "Recipients_GetRecipientTabs"
+    } else {
+        "Recipients_PutRecipientTabs"
+    };
+    let (status, got) = e
+        .on_envelope((op, method), id, "/recipients/1/tabs", token, body)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    got
+}
+
+/// `PUT …/recipients/1/tabs` of `body`, whose one list item must succeed.
+async fn put_list(e: &Env, token: &str, id: EnvelopeId, body: &Value) {
+    let got = signer_tabs(e, token, id, Method::PUT, Some(body)).await;
+    assert_eq!(item_code(&got["listTabs"][0]), "", "{got}");
+}
+
+/// `PUT …/documents` replacing document 1 with [`colour_form`] of `value`,
+/// and the preparation it enqueues.
+async fn replace_form(e: &Env, token: &str, id: EnvelopeId, value: &str) {
+    let body = json!({"documents": [colour_form(value)]});
+    let (status, got) = e
+        .on_envelope(
+            ("Documents_PutDocuments", Method::PUT),
+            id,
+            "/documents",
+            token,
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    all_ok(&e.run_jobs().await);
+}
+
+/// #73, spec §3: two items of the field's value swapped, so that the other
+/// one is selected at the same position, is the sender's choice: the tab
+/// no longer holds the field's value, and a replaced PDF leaves the
+/// sender's item selected.
+#[tokio::test]
+async fn list_swap_of_equal_values_clears_from_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = json!([
+        {"text": "First", "value": "A"},
+        {"text": "Second", "value": "A"},
+    ]);
+    let (id, row) = list_from_field(&e, &token, items).await;
+    let sent = |s: &str| (s.to_owned(), true);
+    let not = |s: &str| (s.to_owned(), false);
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    let swapped = json!({"tabId": row.tab_id.to_string(), "listItems": [
+        {"text": "Second", "value": "A", "selected": "true"},
+        {"text": "First", "value": "A", "selected": "false"},
+    ]});
+    put_list(&e, &token, id, &json!({"listTabs": [swapped]})).await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [sent("Second"), not("First")]);
+
+    replace_form(&e, &token, id, "A").await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "A");
+    assert_eq!(items_of(&row), [sent("Second"), not("First")]);
+}
+
+/// #73, spec §3: an earlier, unselected item given the selected value, the
+/// selection's position and text unchanged, is the sender's choice: the
+/// tab no longer holds the field's value, and a replaced PDF does not move
+/// the selection to that earlier item.
+#[tokio::test]
+async fn list_earlier_item_given_selected_value_clears_from_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = json!([
+        {"text": "First", "value": "B"},
+        {"text": "Second", "value": "A"},
+    ]);
+    let (id, row) = list_from_field(&e, &token, items).await;
+    let sent = |s: &str| (s.to_owned(), true);
+    let not = |s: &str| (s.to_owned(), false);
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+
+    let changed = json!({"tabId": row.tab_id.to_string(), "listItems": [
+        {"text": "First", "value": "A", "selected": "false"},
+        {"text": "Second", "value": "A", "selected": "true"},
+    ]});
+    put_list(&e, &token, id, &json!({"listTabs": [changed]})).await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+
+    replace_form(&e, &token, id, "A").await;
+    let row = list_row(&e, id).await;
+    assert!(!row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "A");
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+}
+
+/// #73, spec §3: the echo of a read, and a `PUT` without `listItems`, keep
+/// the field's value in the tab, so a replaced PDF fills the list again
+/// from the field.
+#[tokio::test]
+async fn list_echo_keeps_from_field() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let items = json!([
+        {"text": "First", "value": "A"},
+        {"text": "Second", "value": "B"},
+    ]);
+    let (id, row) = list_from_field(&e, &token, items).await;
+    let sent = |s: &str| (s.to_owned(), true);
+    let not = |s: &str| (s.to_owned(), false);
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    let read = signer_tabs(&e, &token, id, Method::GET, None).await;
+    put_list(&e, &token, id, &read).await;
+    let row = list_row(&e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    let without = json!({"tabId": row.tab_id.to_string()});
+    put_list(&e, &token, id, &json!({"listTabs": [without]})).await;
+    let row = list_row(&e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(items_of(&row), [sent("First"), not("Second")]);
+
+    replace_form(&e, &token, id, "B").await;
+    let row = list_row(&e, id).await;
+    assert!(row.props.from_field, "{row:?}");
+    assert_eq!(row.value, "B");
+    assert_eq!(items_of(&row), [not("First"), sent("Second")]);
+}
+
 /// Spec §7.1: a create transforms only the documents that ask.
 #[tokio::test]
 async fn create_transforms_only_flagged_documents() {
@@ -2077,6 +2282,27 @@ async fn after_send_list_stored_meanwhile() {
     assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
 }
 
+/// A budget that no machine is too slow for. A renderer that stands for one
+/// that takes too long ends it with [`out_of_time`].
+const LONG_BUDGET_SECS: u64 = 3600;
+
+/// Moves Tokio's clock past every budget, then never ends. So a budget runs
+/// out exactly when the work has come this far, however slow the machine is.
+async fn out_of_time() {
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            tokio::time::resume();
+        }
+    }
+    tokio::time::pause();
+    {
+        let _running = Running;
+        tokio::time::advance(Duration::from_secs(4 * LONG_BUDGET_SECS)).await;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Never gets a slot, or never ends once it has one.
 struct StuckRenderer {
     waits: bool,
@@ -2086,9 +2312,10 @@ struct StuckRenderer {
 impl Renderer for StuckRenderer {
     async fn run(&self, _request: RenderRequest) -> Result<RenderOutput, RenderError> {
         if self.waits {
-            waiting_for_slot(std::future::pending::<()>()).await;
+            waiting_for_slot(out_of_time()).await;
         }
-        std::future::pending().await
+        out_of_time().await;
+        unreachable!("it never ends")
     }
 }
 
@@ -2101,7 +2328,7 @@ async fn send_without_a_free_slot_is_503() {
         let worker: Arc<dyn Renderer> = Arc::new(StuckRenderer { waits });
         let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
         let config = ApiConfig {
-            send_budget_secs: 1,
+            send_budget_secs: LONG_BUDGET_SECS,
             ..ApiConfig::default()
         };
         let e = env_full(config, Some(Arc::new(preparer))).await;
@@ -2117,6 +2344,229 @@ async fn send_without_a_free_slot_is_503() {
         }
         assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
     }
+}
+
+/// Answers as `ok_reply` every request for document 1 (`first`: its
+/// bytes). Once `stuck` is set, a request for any other document never
+/// ends: it waits for a slot, as when every send slot is held, if `waits`;
+/// else it never ends at work.
+struct HeldRenderer {
+    first: Vec<u8>,
+    waits: bool,
+    stuck: AtomicBool,
+    runs: AtomicUsize,
+}
+
+#[async_trait]
+impl Renderer for HeldRenderer {
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let other = request.document[..] != self.first[..];
+        if other && self.stuck.load(Ordering::SeqCst) {
+            if self.waits {
+                waiting_for_slot(out_of_time()).await;
+            }
+            out_of_time().await;
+        }
+        let mut output = empty_output();
+        for call in &request.calls {
+            output.replies.push(ok_reply(call).unwrap());
+        }
+        Ok(output)
+    }
+}
+
+/// An environment whose worker is a [`HeldRenderer`] (not yet stuck) and
+/// whose budget ends only when that is stuck, and an envelope sent with document 1 and
+/// document 2, signer 1 holding no tab; document 2's pages are forgotten,
+/// so that a tab on it needs worker work.
+async fn held_env(waits: bool) -> (Arc<HeldRenderer>, Env, String, EnvelopeId) {
+    let first = letter_hello();
+    let renderer = Arc::new(HeldRenderer {
+        first: first.clone(),
+        waits,
+        stuck: AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
+    });
+    let worker: Arc<dyn Renderer> = renderer.clone();
+    let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
+    let config = ApiConfig {
+        send_budget_secs: LONG_BUDGET_SECS,
+        ..ApiConfig::default()
+    };
+    let e = env_full(config, Some(Arc::new(preparer))).await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = vec![inline_doc(1, &first), inline_doc(2, &two_pages())];
+    let id = created_id(&create(&e, &token, &definition("sent", documents, json!({}))).await);
+    forget_pages(&e, id, 2).await;
+    (renderer, e, token, id)
+}
+
+/// A fixed tab on page 1 of document 2.
+fn on_two(x: &str, y: &str) -> Value {
+    let mut tab = fixed(x, y);
+    tab["documentId"] = json!("2");
+    tab
+}
+
+/// A call on envelope `id`, with the answer's headers.
+async fn on_envelope_with_headers(
+    e: &Env,
+    (op_id, method): (&str, Method),
+    id: EnvelopeId,
+    rest: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    let path = account_path(e.a.id, &format!("/envelopes/{id}{rest}"));
+    e.call(op_id, method, &path, Some(token), body).await
+}
+
+/// `503` with `Retry-After: 5` and no body.
+fn assert_busy(got: &(StatusCode, HeaderMap, Value)) {
+    assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE, "{}", got.2);
+    assert_eq!(
+        got.1.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    assert_eq!(got.2, Value::Null, "a body");
+}
+
+/// #73 (spec §2): a recipient added after the send with tabs, while every
+/// send slot is held, gets no slot within the call's budget: the whole
+/// call answers `503` with `Retry-After: 5` and no body, and the recipient
+/// is not added.
+#[tokio::test]
+async fn after_send_recipients_busy_is_503() {
+    let (renderer, e, token, id) = held_env(true).await;
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [on_two("10", "20")]});
+    let body = json!({"signers": [three]});
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let got = on_envelope_with_headers(&e, post, id, "/recipients", &token, Some(&body)).await;
+    assert_busy(&got);
+
+    // It waited on document 2; nothing of the call is stored.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 1);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// #73 (spec §2): tabs of a recipient added after the send, while the
+/// worker waits for a slot until the budget ends: `POST …/tabs` and the
+/// `PUT …/tabs` that moves a tab onto a document not yet opened each answer
+/// `503` with `Retry-After: 5` and no body; nothing of either is stored.
+#[tokio::test]
+async fn after_send_tabs_busy_is_503() {
+    let (renderer, e, token, id) = held_env(true).await;
+    // Recipient 3, added after the send with a tab on document 1, whose
+    // pages the send stored: no worker work.
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let got = post_recipients(&e, &token, id, &json!({"signers": [three]})).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(codes(&got.1, "signers"), vec![""]);
+    let tabs = tabs_of(&e, id).await;
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert_eq!(tabs[0].recipient_id, 3);
+    let rest = "/recipients/3/tabs";
+    let get = || ("Recipients_GetRecipientTabs", Method::GET);
+    let shown = e.on_envelope(get(), id, rest, &token, None).await;
+    assert_eq!(shown.0, StatusCode::OK, "{}", shown.1);
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let post = ("Recipients_PostRecipientTabs", Method::POST);
+    let body = json!({"signHereTabs": [on_two("10", "20")]});
+    let got = on_envelope_with_headers(&e, post, id, rest, &token, Some(&body)).await;
+    assert_busy(&got);
+
+    let mut moved = on_two("30", "40");
+    moved["tabId"] = json!(tabs[0].tab_id.to_string());
+    let put = ("Recipients_PutRecipientTabs", Method::PUT);
+    let body = json!({"signHereTabs": [moved]});
+    let got = on_envelope_with_headers(&e, put, id, rest, &token, Some(&body)).await;
+    assert_busy(&got);
+
+    // Each waited on document 2; neither stored anything.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 2);
+    assert_eq!(e.on_envelope(get(), id, rest, &token, None).await, shown);
+    assert_eq!(tabs_of(&e, id).await, tabs);
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// #73 (spec §2): a `POST …/recipients` of two items, the first placed
+/// (its worker request on document 1 answered), the second meeting `Busy`
+/// on document 2: `503`, and neither item's tabs nor pages are stored,
+/// although the first item's opened pages were kept for the call.
+#[tokio::test]
+async fn after_send_busy_drops_earlier_items() {
+    let (renderer, e, token, id) = held_env(true).await;
+    forget_pages(&e, id, 1).await;
+    let version = e.read_envelope(id).await.version;
+    let records = e.audit_records(id).await.len();
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [fixed("10", "20")]});
+    let mut four = person(4, 2);
+    four["tabs"] = json!({"signHereTabs": [on_two("10", "20")]});
+    let body = json!({"signers": [three, four]});
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let got = on_envelope_with_headers(&e, post, id, "/recipients", &token, Some(&body)).await;
+    assert_busy(&got);
+
+    // Two worker requests: document 1 for the first item, answered, and
+    // document 2 for the second, which waited.
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 2);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2]);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(sources_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 1).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
+    assert_eq!(e.read_envelope(id).await.version, version);
+    assert_eq!(e.audit_records(id).await.len(), records);
+}
+
+/// #73 (spec §2): a worker still at work when the call's budget ends is
+/// not `Busy`: that item fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+/// document, as before (D-0006), and the call's other items commit.
+#[tokio::test]
+async fn after_send_working_stays_unable_to_load() {
+    let (renderer, e, token, id) = held_env(false).await;
+    let runs = renderer.runs.load(Ordering::SeqCst);
+    renderer.stuck.store(true, Ordering::SeqCst);
+
+    let mut three = person(3, 2);
+    three["tabs"] = json!({"signHereTabs": [on_two("10", "20")]});
+    let body = json!({"signers": [three, person(4, 2)]});
+    let got = post_recipients(&e, &token, id, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    assert_eq!(
+        codes(&got.1, "signers"),
+        vec!["UNABLE_TO_LOAD_DOCUMENT", ""]
+    );
+    let detail = &got.1["signers"][0]["errorDetails"]["message"];
+    assert_eq!(detail, "Document 2 could not be loaded.", "{}", got.1);
+    assert_eq!(renderer.runs.load(Ordering::SeqCst), runs + 1);
+    assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
+    assert!(tabs_of(&e, id).await.is_empty());
+    assert!(pages_of(&e, id, 2).await.is_empty());
 }
 
 /// Answers as `ok_reply`; once `late` is set, only after two seconds.
@@ -2236,4 +2686,308 @@ async fn a_form_field_of_a_type_that_is_off() {
     let got = send(&e, &token, draft).await;
     assert_eq!(got.0, StatusCode::OK, "{}", got.1);
     assert_eq!(converted(&tabs_of(&e, draft).await), 1);
+}
+
+// ------------------------------------------- one account's share (#73, §1)
+
+/// Keeps one account's share of the send slots as the pool does (#73, §1):
+/// one slot per account, awaited inside `waiting_for_slot`; a request with
+/// no account in scope is refused, and one that finds the share held waits
+/// until its budget ends. Answers as `run_local`, and records the
+/// account each request ran for.
+#[derive(Default)]
+struct ShareRenderer {
+    shares: Mutex<BTreeMap<AccountId, Arc<Semaphore>>>,
+    seen: Mutex<Vec<AccountId>>,
+}
+
+impl ShareRenderer {
+    fn share(&self, account: AccountId) -> Arc<Semaphore> {
+        let mut shares = self.shares.lock().unwrap();
+        shares
+            .entry(account)
+            .or_insert_with(|| Arc::new(Semaphore::new(1)))
+            .clone()
+    }
+
+    fn seen(&self) -> Vec<AccountId> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl Renderer for ShareRenderer {
+    fn send_workers(&self) -> usize {
+        2
+    }
+
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        let Some(account) = send_account() else {
+            return Err(RenderError {
+                at: 0,
+                failure: RenderFailure::NoAccount,
+            });
+        };
+        self.seen.lock().unwrap().push(account);
+        let share = self.share(account);
+        let _permit = waiting_for_slot(async {
+            if let Ok(permit) = share.try_acquire_owned() {
+                return permit;
+            }
+            out_of_time().await;
+            unreachable!("it never ends")
+        })
+        .await;
+        Ok(run_local(&request))
+    }
+}
+
+/// `POST /envelopes` of `account` with `definition`, with the answer's
+/// headers.
+async fn post_envelope(
+    e: &Env,
+    account: AccountId,
+    token: &str,
+    definition: &Value,
+) -> (StatusCode, HeaderMap, Value) {
+    let path = account_path(account, "/envelopes");
+    e.call(
+        "Envelopes_PostEnvelopes",
+        Method::POST,
+        &path,
+        Some(token),
+        Some(definition),
+    )
+    .await
+}
+
+/// #73 (spec §1): a send of account A while A holds its share of the send
+/// slots waits for that share, so when the budget ends it answers `503` with
+/// `Retry-After: 5` and no body; a send of account B in the same state goes
+/// through. Each request runs for the account of its call.
+#[tokio::test]
+async fn send_waits_for_its_accounts_share() {
+    let renderer = Arc::new(ShareRenderer::default());
+    let worker: Arc<dyn Renderer> = renderer.clone();
+    let preparer = WorkerPreparer::new(worker, BuildId::new(TEST_BUILD));
+    let config = ApiConfig {
+        send_budget_secs: LONG_BUDGET_SECS,
+        ..ApiConfig::default()
+    };
+    let e = env_full(config, Some(Arc::new(preparer))).await;
+    let token_a = e.token_a(&e.sender_a).await;
+    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    let token_b = e.token(&e.sender_a, e.b.id, &["signature"]).await;
+    let doc = inline_doc(1, &common::pdf::letter());
+    let sent = definition("sent", vec![doc], json!({}));
+
+    // A holds its share, as while a send of its own is at work.
+    let held = renderer
+        .share(e.a.id)
+        .try_acquire_owned()
+        .expect("A's share is free");
+    let got = post_envelope(&e, e.a.id, &token_a, &sent).await;
+    assert_busy(&got);
+    assert_eq!(renderer.seen(), vec![e.a.id]);
+
+    // B's send goes through, A's share still held.
+    let got = post_envelope(&e, e.b.id, &token_b, &sent).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.2);
+    assert_eq!(got.2["status"], "sent");
+    let seen = renderer.seen();
+    assert!(seen.len() > 1, "{seen:?}");
+    assert!(
+        seen[1..].iter().all(|account| *account == e.b.id),
+        "{seen:?}"
+    );
+    drop(held);
+}
+
+/// Each file of the completion trial counts while it is in flight and waits
+/// on `gate`, which stays closed until a second file is in flight at the
+/// same time, and then opens for good. If none comes, the budget ends.
+/// Records the account in scope. Everything else is a [`LocalRenderer`]'s. Two send slots, so one account's share is one
+/// (#73, §1).
+struct GatedFiles {
+    local: Arc<LocalRenderer>,
+    gate: Semaphore,
+    in_flight: AtomicUsize,
+    most: AtomicUsize,
+    opened: AtomicBool,
+    accounts: Mutex<Vec<Option<AccountId>>>,
+}
+
+impl GatedFiles {
+    async fn file<T>(&self, work: impl Future<Output = T>) -> T {
+        self.accounts.lock().unwrap().push(send_account());
+        let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        if now >= 2 && !self.opened.swap(true, Ordering::SeqCst) {
+            // A trial wider than the share: let every file through, once.
+            self.gate.add_permits(Semaphore::MAX_PERMITS / 2);
+        }
+        // Real time for a second file to come. Too little of it on a slow
+        // machine can hide a wider trial, never fail a right one.
+        let alone = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            out_of_time().await;
+        };
+        tokio::select! {
+            open = self.gate.acquire() => open.unwrap().forget(),
+            () = alone => unreachable!("it never ends"),
+        }
+        let done = work.await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        done
+    }
+}
+
+#[async_trait]
+impl Renderer for GatedFiles {
+    fn send_workers(&self) -> usize {
+        2
+    }
+
+    fn completion_enabled(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        self.local.run(request).await
+    }
+
+    async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        self.local.flatten(source).await
+    }
+
+    async fn make_file(&self, job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
+        self.file(self.local.make_file(job)).await
+    }
+
+    async fn verify_file(&self, job: &FileJob, bytes: &[u8]) -> Result<Space, RenderError> {
+        self.file(self.local.verify_file(job, bytes)).await
+    }
+}
+
+/// #73 (spec §1): the completion trial of a send runs no more documents at
+/// once than the account's share of the send slots, here one of two.
+///
+/// Each document's file first lays out its fonts on a blocking thread, so
+/// the files of a trial do not reach the renderer within one poll. The gate
+/// therefore stays closed until a second file is in flight: with the trial
+/// at its share that never happens: the first file waits alone, then ends
+/// the budget, and the send answers `503` with nothing stored. A trial of
+/// two at once would bring the second file to the gate, open it, and answer
+/// `201`. Each file runs for the sender's account, without which the pool
+/// refuses it.
+#[tokio::test]
+async fn trial_width_is_the_share() {
+    let gated = Arc::new(GatedFiles {
+        local: LocalRenderer::new(),
+        gate: Semaphore::new(0),
+        in_flight: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        opened: AtomicBool::new(false),
+        accounts: Mutex::default(),
+    });
+    let renderer: Arc<dyn Renderer> = gated.clone();
+    let config = ApiConfig {
+        send_budget_secs: LONG_BUDGET_SECS,
+        ..ApiConfig::default()
+    };
+    let e = env_built(config, move |state| {
+        state.preparer = Arc::new(WorkerPreparer::new(
+            renderer.clone(),
+            BuildId::new(TEST_BUILD),
+        ));
+        state.renderer = renderer;
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let documents = (1..=3).map(|n| inline_doc(n, &letter_hello())).collect();
+    let body = definition("sent", documents, json!({}));
+    let got = create(&e, &token, &body).await;
+    // One file came to the gate, and no second one joined it.
+    assert_eq!(gated.most.load(Ordering::SeqCst), 1, "files at once");
+    assert_eq!(*gated.accounts.lock().unwrap(), vec![Some(e.a.id)]);
+    assert_eq!(got, (StatusCode::SERVICE_UNAVAILABLE, Value::Null));
+    assert_eq!(e.envelope_count().await, 0);
+    assert_eq!(e.blob_count(), 0);
+}
+
+/// Refuses a send slot as the pool does when no account is in scope
+/// (`RenderFailure::NoAccount`): in `run` if `in_run`, else in `flatten`;
+/// everything else is a [`LocalRenderer`]'s. With completion on, so that a
+/// send's preparation flattens each new document after its first request.
+struct NoAccountRenderer {
+    local: Arc<LocalRenderer>,
+    in_run: bool,
+    flattens: AtomicUsize,
+}
+
+fn no_account() -> RenderError {
+    RenderError {
+        at: 0,
+        failure: RenderFailure::NoAccount,
+    }
+}
+
+#[async_trait]
+impl Renderer for NoAccountRenderer {
+    fn completion_enabled(&self) -> bool {
+        true
+    }
+
+    async fn run(&self, request: RenderRequest) -> Result<RenderOutput, RenderError> {
+        if self.in_run {
+            return Err(no_account());
+        }
+        self.local.run(request).await
+    }
+
+    async fn flatten(&self, _source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
+        self.flattens.fetch_add(1, Ordering::SeqCst);
+        Err(no_account())
+    }
+}
+
+/// #73 (spec §1): a send slot asked for with no account is a fault of the
+/// server, never a busy one: a send whose preparation meets
+/// `RenderFailure::NoAccount`, in a worker request or in the flatten of a
+/// new document, answers `500`, not `503`, and nothing is stored.
+#[tokio::test]
+async fn send_slot_without_account_is_500() {
+    for in_run in [true, false] {
+        let renderer = Arc::new(NoAccountRenderer {
+            local: LocalRenderer::new(),
+            in_run,
+            flattens: AtomicUsize::new(0),
+        });
+        let worker: Arc<dyn Renderer> = renderer.clone();
+        let e = env_built(ApiConfig::default(), move |state| {
+            state.preparer = Arc::new(WorkerPreparer::new(
+                worker.clone(),
+                BuildId::new(TEST_BUILD),
+            ));
+            state.renderer = worker;
+        })
+        .await;
+        let token = e.token_a(&e.sender_a).await;
+        let body = definition("sent", vec![inline_doc(1, &letter_hello())], json!({}));
+        let got = post_envelope(&e, e.a.id, &token, &body).await;
+        assert_eq!(
+            got.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{in_run}: {}",
+            got.2
+        );
+        assert!(got.1.get(header::RETRY_AFTER).is_none(), "{in_run}");
+        assert_eq!(got.2, Value::Null, "{in_run}: a body");
+        // Refused where it was asked for: in the request, or in the
+        // flatten after the request was answered.
+        let flattens = if in_run { 0 } else { 1 };
+        assert_eq!(renderer.flattens.load(Ordering::SeqCst), flattens);
+        assert_eq!(e.envelope_count().await, 0, "{in_run}");
+        assert_eq!(e.blob_count(), 0, "{in_run}");
+    }
 }

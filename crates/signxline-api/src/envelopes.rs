@@ -119,7 +119,7 @@ use crate::prepare::{
     build_work, check_complete, invalid_on, plan_write,
 };
 use crate::recipients::NewRecipient;
-use crate::render::{OutOfTime, run_until};
+use crate::render::{OutOfTime, for_account, run_until};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
@@ -257,7 +257,7 @@ pub async fn create_envelope(
         let (pdfs, deadline) = convert(&state, inputs.iter_mut().collect(), Instant::now()).await?;
         new.deadline = Some(deadline);
         let mut work = create_work(&new, inputs);
-        let preparation = prepare(&state, &work, deadline).await?;
+        let preparation = prepare(&state, caller.account.id, &work, deadline).await?;
         // plan_write only needs the document metadata.
         for doc in &mut work.documents {
             doc.input.bytes = Bytes::new();
@@ -741,7 +741,7 @@ async fn commit_new(
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
-    let mut taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
+    let (mut taken, _) = write_rows(&mut *tx, &target, &new, &rows, None, &blobs, &audit).await?;
     let events: Vec<_> = new
         .sent
         .iter()
@@ -758,14 +758,24 @@ async fn commit_new(
     if new.sent.is_some() && state.preparer.trial() {
         for run in 1..=crate::write::ATTEMPTS {
             let prep = crate::complete::trial(tx, &target, new.deadline).await?;
+            // The rows are written again with the trial's budget, so that the
+            // preparation state is written once (spec §4 of #73).
+            let budget = prep.row().completion_budget;
             tx = state.store.begin().await.map_err(store_error)?;
-            taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
-            if crate::complete::accept_trial(&mut *tx, &target, &prep).await? {
+            let mut written;
+            (taken, written) =
+                write_rows(&mut *tx, &target, &new, &rows, budget, &blobs, &audit).await?;
+            // Not if the account's settings or fields have changed what is written.
+            if crate::complete::accept_trial(&mut *tx, &target, &prep, None).await? {
                 break;
             }
             if run == crate::write::ATTEMPTS {
                 return Err(ApiError::Busy.into());
             }
+            // The next trial runs without a budget, not on this trial's
+            // (rolled back with the trial's transaction).
+            written.completion_budget = None;
+            crate::complete::save_budget(&mut *tx, &target, &written).await?;
         }
     }
     commit_route(
@@ -898,15 +908,19 @@ async fn convert(
 /// then, which is [`ApiError::Busy`]; a refusal is the preparer's error.
 /// A block (spec §9.2) fails at once, before the preparer runs. What it
 /// gives must answer the whole work ([`check_complete`]), else `500`.
+/// The work runs for `account`, whose share of the send slots it takes
+/// (spec of #73, §1).
 async fn prepare(
     state: &ApiState,
+    account: AccountId,
     work: &PrepareWork,
     deadline: Instant,
 ) -> Result<Preparation, ApiError> {
     if let Some((err, _document_id)) = &work.blocked {
         return Err(err.clone());
     }
-    let prepared = match run_until(deadline, state.preparer.prepare(work)).await {
+    let run = for_account(account, state.preparer.prepare(work));
+    let prepared = match run_until(deadline, run).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, _document_id))) => return Err(err),
         Err(OutOfTime::NoSlot) => {
@@ -1165,15 +1179,17 @@ fn audit_events(
 /// Writes every row of a new envelope in `tx`: a send's preparation after
 /// its tabs and sources, a draft's prepare job before the audit events. A
 /// row the store did not write (`false`) is a server fault. Returns the
-/// metas the preparation took, for deletion after the commit.
+/// metas the preparation took, for deletion after the commit, and the
+/// preparation state, with the account's stamping and `completion_budget`.
 async fn write_rows(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     new: &NewEnvelope,
     rows: &Rows,
+    completion_budget: Option<i64>,
     metas: &[&BlobMeta],
     audit: &[AuditEventRow],
-) -> Result<Vec<BlobMeta>, ApiError> {
+) -> Result<(Vec<BlobMeta>, EnvelopePrepRow), ApiError> {
     let account = target.account().id;
     let viewer = target.viewer();
     let envelope_id = rows.envelope.id;
@@ -1205,6 +1221,7 @@ async fn write_rows(
         .map_err(store_error)?;
     let prep = EnvelopePrepRow {
         envelope_id_stamping: new.envelope_id_stamping.unwrap_or(rules.stamping),
+        completion_budget,
         ..EnvelopePrepRow::default()
     };
     written(
@@ -1335,7 +1352,7 @@ async fn write_rows(
             crate::timers::set_expiry(tx, &w, w.expires_at).await?;
         }
     }
-    Ok(taken)
+    Ok((taken, prep))
 }
 
 // --------------------------------------------------------------------- get
@@ -2041,7 +2058,7 @@ async fn prepare_send(
         fresh.rules()?.tabs,
         blocked,
     );
-    let prepared = prepare(state, &work, deadline).await?;
+    let prepared = prepare(state, account.id, &work, deadline).await?;
     Ok((work, prepared, pdfs, deadline))
 }
 

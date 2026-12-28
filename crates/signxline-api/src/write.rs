@@ -1709,6 +1709,27 @@ enum Pass<T> {
     Replay(u64, Box<crate::complete::TrialBudget>),
 }
 
+/// The row a replay writes (spec §4 of #73): `computed` with the budget of
+/// the trial's row, or `None` when the two differ in any other field. The
+/// budget depends on the state the trial ran on, so it is never stored beside
+/// another one. Every field is named, so that a new one does not compile
+/// until it is compared here.
+fn with_budget(computed: &EnvelopePrepRow, trial: &EnvelopePrepRow) -> Option<EnvelopePrepRow> {
+    let EnvelopePrepRow {
+        envelope_id_stamping,
+        preparation_error,
+        preparation_blocked,
+        completion_budget: _,
+    } = computed;
+    let same = *envelope_id_stamping == trial.envelope_id_stamping
+        && *preparation_error == trial.preparation_error
+        && *preparation_blocked == trial.preparation_blocked;
+    same.then(|| EnvelopePrepRow {
+        completion_budget: trial.completion_budget,
+        ..computed.clone()
+    })
+}
+
 /// A trial rolls back its write. Replay at the same version.
 /// A conflict goes back to the caller's retry policy.
 async fn attempt<T, F>(
@@ -2067,6 +2088,22 @@ where
         tx.rollback().await.map_err(store_error)?;
         return Ok(Pass::Done(change.value));
     }
+    // A replay writes the preparation state once, with the trial's budget,
+    // and only beside the state the trial ran on (spec §4 of #73): a pass
+    // that would not run a trial stores no trial's budget (fail closed).
+    // `untried` is that row with the budget it read, for the check of the
+    // trial and, if that fails, for the next trial.
+    let (prep, untried) = match &budget {
+        Some(_) if !(trial == TrialMode::Required && target.state.preparer.trial()) => {
+            return Err(WriteError::Lost);
+        }
+        Some((tried, _)) => {
+            let row = prep.unwrap_or_else(|| fresh.prep.clone());
+            let written = with_budget(&row, tried.row()).ok_or(WriteError::Lost)?;
+            (Some(written), Some(row))
+        }
+        None => (prep, None),
+    };
 
     let enforced = fresh
         .workflow
@@ -2374,7 +2411,11 @@ where
     }
     if trial == TrialMode::Required && target.state.preparer.trial() {
         let accepted = if let Some((prep, run)) = budget {
-            let accepted = crate::complete::accept_trial(&mut *tx, target, &prep).await?;
+            let before = untried
+                .as_ref()
+                .ok_or(ApiError::Internal)?
+                .completion_budget;
+            let accepted = crate::complete::accept_trial(&mut *tx, target, &prep, before).await?;
             if !accepted && run == ATTEMPTS {
                 return Err(ApiError::Busy.into());
             }
@@ -2383,6 +2424,11 @@ where
             false
         };
         if !accepted {
+            // The next trial runs on the budget that was read, not on the
+            // last trial's (rolled back with the trial's transaction).
+            if let Some(row) = &untried {
+                crate::complete::save_budget(&mut *tx, target, row).await?;
+            }
             let prep = crate::complete::trial(tx, target, change.deadline).await?;
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
@@ -3803,6 +3849,51 @@ mod tests {
     use signxline_core::envelope::{RecipientKind, RecipientStatus};
 
     use super::*;
+
+    fn prep_row(budget: Option<i64>) -> EnvelopePrepRow {
+        EnvelopePrepRow {
+            envelope_id_stamping: true,
+            preparation_error: None,
+            preparation_blocked: false,
+            completion_budget: budget,
+        }
+    }
+
+    #[test]
+    fn with_budget_takes_the_trials_budget_when_all_else_is_equal() {
+        let computed = prep_row(Some(10));
+        let trial = prep_row(Some(7));
+        assert_eq!(with_budget(&computed, &trial), Some(prep_row(Some(7))));
+        assert_eq!(
+            with_budget(&prep_row(None), &trial),
+            Some(prep_row(Some(7)))
+        );
+        assert_eq!(
+            with_budget(&computed, &prep_row(None)),
+            Some(prep_row(None))
+        );
+    }
+
+    #[test]
+    fn with_budget_refuses_a_row_that_differs_in_another_field() {
+        let computed = prep_row(None);
+        let stamping = EnvelopePrepRow {
+            envelope_id_stamping: false,
+            ..prep_row(Some(7))
+        };
+        assert_eq!(with_budget(&computed, &stamping), None);
+        let error = EnvelopePrepRow {
+            preparation_error: Some(("UNABLE_TO_LOAD_DOCUMENT".to_owned(), 1)),
+            ..prep_row(Some(7))
+        };
+        assert_eq!(with_budget(&computed, &error), None);
+        assert_eq!(with_budget(&error, &computed), None);
+        let blocked = EnvelopePrepRow {
+            preparation_blocked: true,
+            ..prep_row(Some(7))
+        };
+        assert_eq!(with_budget(&computed, &blocked), None);
+    }
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {

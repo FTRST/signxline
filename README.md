@@ -298,13 +298,17 @@ it.
   page request, each 1 to 600 seconds. A page request that finds no free
   slot within `image_wall_secs` gets `503`. Before accepting a send the
   server tries completion with the longest values. Documents share the
-  send slots with other requests. The trials of a process share a budget of
+  send slots with other requests. One account holds at most half of the send
+  slots, rounded up (1 with the default of 2): its sends, its tabs added after
+  a send and its trials wait for its own share, so one account cannot hold
+  every slot. The trials of a process share a budget of
   1 GiB, estimated from the sizes of the documents and fields and 256 MiB for
   each additional document in flight. So even with more slots one trial
-  runs at most four documents at once. The
+  runs at most four documents at once, and no more than its account's share. The
   certificate and combined files follow in order. The trial adds 50 ms
   per page (up to 100 s) to the send deadline. Waiting for memory and
-  slots counts towards that deadline. A timeout returns `503`. A process of role
+  slots counts towards that deadline. A timeout while waiting for a slot
+  returns `503`, also for tabs added after a send. A process of role
   `api` has the send and image slots, one of role `worker` the job slots,
   and one of role `all` all three, so the children of one process use at
   most the sum of its slots times `memory_mib`: with the defaults 10 GiB

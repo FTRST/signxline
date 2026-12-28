@@ -518,6 +518,11 @@ impl Preparer for WorkerPreparer {
                                 ApiError::UnableToLoadDocument { document_id }
                             }
                             RenderFailure::Pdf(_) => ApiError::PdfValidationFailed { document_id },
+                            // A server fault: a `503` would invite a retry
+                            // that can never succeed.
+                            RenderFailure::NoAccount => {
+                                ApiError::internal("prepare", &"a send slot without an account")
+                            }
                             _ => ApiError::Busy,
                         },
                         document_id,
@@ -587,7 +592,10 @@ fn read_run(
         Ok(output) => output,
         Err(RenderError { at, failure }) => {
             return Err(match failure {
-                RenderFailure::Pdf(_) | RenderFailure::Protocol | RenderFailure::Unavailable => {
+                RenderFailure::Pdf(_)
+                | RenderFailure::Protocol
+                | RenderFailure::Unavailable
+                | RenderFailure::NoAccount => {
                     ApiError::internal("prepare", &"the render worker failed")
                 }
                 RenderFailure::Busy => ApiError::Busy,
