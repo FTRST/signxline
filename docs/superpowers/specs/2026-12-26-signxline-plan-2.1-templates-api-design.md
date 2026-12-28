@@ -480,6 +480,36 @@ Without it, the `documentId` must fit exactly one `document` of the request.
 The result is one definition. From here on it is an ordinary create, with
 `status` `created` or `sent`.
 
+### 6.1 As built (core)
+
+`from_template::resolve` takes `compositeTemplates` too, and its result now
+lists for each document where it comes from (`DocumentSource`: a stored
+template's document by its ID, or a document of the request by item,
+`compositeTemplateId` and the `documentId` sent), so that the caller can find
+the content of each. Choices made while building it, ours where the
+documentation is silent:
+
+- `sequence` is taken as a number or as text of digits; `"0"`, a negative or a
+  fraction is `INVALID_REQUEST_PARAMETER` with its path.
+- An item's tabs that name a document the item doesn't have are
+  `INVALID_REQUEST_PARAMETER` (`compositeTemplates[i].documentId`); a tab that
+  names none goes onto the item's document when it has exactly one.
+  `excludedDocuments` of a recipient follow the renumbering too, and a tab's
+  own `recipientId`, when it has one, follows its recipient's new ID.
+- A later template's recipient whose `roleName` is in another recipient list
+  (a signer's role sent as a carbon copy) is `INVALID_REQUEST_PARAMETER` with
+  its path: changing the kind of a recipient is not offered.
+- For joining, a recipient without `routingOrder` is at 1; addresses compare
+  without ASCII case, as in §5.3.
+- A server template's `emailSubject` and `emailBlurb` count as applied, like
+  an inline template's `envelope`.
+- `templateId` and `templateRoles` beside `compositeTemplates` are
+  `INVALID_REQUEST_PARAMETER`; `pdfMetaDataTemplateSequence` on an item is
+  `INVALID_REQUEST_PARAMETER` with its path (refused by name, D-0216).
+- Recipient lists other than the four of `RECIPIENT_LISTS` are passed on as
+  sent, so the create refuses them by name as it does today.
+- A role left out in several items is named once in the audit event.
+
 ## 7. Storage and upgrade
 
 One migration, both drivers:

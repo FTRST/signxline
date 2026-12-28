@@ -18,6 +18,9 @@ use serde_json::{Map, Value};
 /// The most different stored templates one request may name (D-0218).
 pub const MAX_STORED_TEMPLATES: usize = 100;
 
+/// The most items of `compositeTemplates` one request may have (D-0218).
+pub const MAX_COMPOSITE_TEMPLATES: usize = 1000;
+
 /// The recipient lists a template's recipients are in, as a create takes
 /// them.
 pub const RECIPIENT_LISTS: [&str; 4] = [
@@ -71,6 +74,36 @@ pub struct Resolved {
     pub ignored: Vec<String>,
     /// The stored templates used, each once, in the order first named.
     pub templates_used: Vec<String>,
+    /// Where each document of the definition comes from, in its order.
+    pub documents: Vec<DocumentSource>,
+}
+
+/// Where a document of the resolved definition comes from: its content is
+/// the caller's to find there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentSource {
+    /// Its `documentId` in the resolved definition.
+    pub document_id: String,
+    /// What it was.
+    pub from: DocumentFrom,
+}
+
+/// The origin of a resolved document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentFrom {
+    /// A document of a stored template, by that template's `documentId`.
+    Template {
+        template_id: String,
+        document_id: String,
+    },
+    /// A document sent in the request: the `document` of item `item` of
+    /// `compositeTemplates`, or one of its inline templates' `documents`. Its
+    /// `documentId` is the one sent, which a multipart part names.
+    Request {
+        item: usize,
+        composite_template_id: Option<String>,
+        document_id: String,
+    },
 }
 
 /// Whether the request is made from templates.
@@ -136,8 +169,7 @@ pub fn resolve(
         .get("compositeTemplates")
         .is_some_and(|v| !v.is_null())
     {
-        // Built with spec §6.
-        return Err(invalid("compositeTemplates"));
+        return resolve_composite(request, templates);
     }
     let Some(id) = request.get("templateId").filter(|v| !v.is_null()) else {
         return Err(invalid("templateRoles"));
@@ -193,12 +225,30 @@ pub fn resolve(
         Some(f) => definition.insert("customFields".to_owned(), f),
         None => definition.remove("customFields"),
     };
+    let documents = documents_of(template)
+        .iter()
+        .filter_map(|d| text(d.get("documentId")))
+        .map(|d| DocumentSource {
+            document_id: d.clone(),
+            from: DocumentFrom::Template {
+                template_id: id.to_owned(),
+                document_id: d,
+            },
+        })
+        .collect();
     Ok(Resolved {
         definition: Value::Object(definition),
         roles_left_out: out.left_out,
         ignored: out.ignored,
         templates_used: vec![id.to_owned()],
+        documents,
     })
+}
+
+fn documents_of(v: &Value) -> &[Value] {
+    v.get("documents")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
 }
 
 #[derive(Default)]
@@ -586,4 +636,497 @@ fn merge_custom_fields(template: Option<&Value>, request: Option<&Value>) -> Opt
         }
     }
     Some(merged)
+}
+
+/// The fields of two joined recipients that may not differ (spec §6).
+const MUST_AGREE: [&str; 4] = ["clientUserId", "accessCode", "note", "emailNotification"];
+
+/// One template of a composite item, in the order it is applied.
+struct Part<'a> {
+    sequence: u64,
+    /// 0 for a server template, 1 for an inline one: a server template
+    /// comes first of two with the same `sequence`.
+    rank: u8,
+    template_id: Option<&'a str>,
+    /// The stored template, or the inline template as sent.
+    value: &'a Value,
+    path: String,
+}
+
+/// `sequence`: a whole number from 1, sent as a number or as text.
+fn sequence(v: &Value, path: &str) -> Result<u64, FromTemplateError> {
+    let n = match v.get("sequence") {
+        Some(Value::String(s)) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<u64>().ok()
+        }
+        Some(Value::Number(n)) => n.as_u64(),
+        _ => None,
+    };
+    n.filter(|n| *n >= 1)
+        .ok_or_else(|| invalid(format!("{path}.sequence")))
+}
+
+/// One item of `compositeTemplates` put together on its own.
+struct Item {
+    documents: Vec<(Value, DocumentFrom)>,
+    /// Whether the item sent `document`: every tab of the item goes onto it.
+    one_document: bool,
+    recipients: Value,
+    subject: Option<Value>,
+    blurb: Option<Value>,
+    custom_fields: Option<Value>,
+}
+
+/// Spec §6: each item put together, then the items joined in their order.
+fn resolve_composite(
+    request: &Map<String, Value>,
+    templates: &BTreeMap<String, Value>,
+) -> Result<Resolved, FromTemplateError> {
+    for field in ["documents", "recipients", "templateId", "templateRoles"] {
+        if request.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(invalid(field));
+        }
+    }
+    let items = request
+        .get("compositeTemplates")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("compositeTemplates"))?;
+    if items.len() > MAX_COMPOSITE_TEMPLATES {
+        return Err(invalid("compositeTemplates"));
+    }
+    let templates_used = template_ids(&Value::Object(request.clone()))?;
+    let mut out = Out::default();
+    let mut joined = Map::new();
+    let mut next_recipient: u64 = 1;
+    let mut documents: Vec<Value> = Vec::new();
+    let mut sources: Vec<DocumentSource> = Vec::new();
+    let (mut subject, mut blurb, mut custom_fields) = (None, None, None);
+    for (i, item) in items.iter().enumerate() {
+        let at = format!("compositeTemplates[{i}]");
+        if !item.is_object() {
+            return Err(invalid(at));
+        }
+        if present(item, "pdfMetaDataTemplateSequence") {
+            return Err(invalid(format!("{at}.pdfMetaDataTemplateSequence")));
+        }
+        let built = build_item(i, item, &at, templates, &mut out)?;
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        let mut ids = Vec::new();
+        for (mut d, from) in built.documents {
+            let new_id = (documents.len() + 1).to_string();
+            if let Some(old) = text(d.get("documentId")) {
+                map.insert(old, new_id.clone());
+            }
+            d.as_object_mut()
+                .ok_or_else(|| invalid(format!("{at}.document")))?
+                .insert("documentId".to_owned(), Value::String(new_id.clone()));
+            documents.push(d);
+            sources.push(DocumentSource {
+                document_id: new_id.clone(),
+                from,
+            });
+            ids.push(new_id);
+        }
+        let all_to = if built.one_document {
+            ids.first().cloned()
+        } else {
+            None
+        };
+        let sole = (ids.len() == 1).then(|| ids[0].clone());
+        let mut recipients = built.recipients;
+        leave_out_unfilled(&mut recipients, &mut out)?;
+        let Value::Object(recipients) = recipients else {
+            return Err(invalid(at));
+        };
+        for (list, value) in recipients {
+            if !RECIPIENT_LISTS.contains(&list.as_str()) {
+                // Not one this step knows: the create checks it as sent.
+                joined.insert(list, value);
+                continue;
+            }
+            let Value::Array(people) = value else {
+                continue;
+            };
+            for mut r in people {
+                place_documents(&mut r, &map, all_to.as_deref(), sole.as_deref(), &at)?;
+                join(&mut joined, &list, r, &mut next_recipient, &at)?;
+            }
+        }
+        if built.subject.is_some() {
+            subject = built.subject;
+        }
+        if built.blurb.is_some() {
+            blurb = built.blurb;
+        }
+        custom_fields = merge_custom_fields(custom_fields.as_ref(), built.custom_fields.as_ref());
+    }
+    // A role left out of several items is named once.
+    let mut seen = BTreeSet::new();
+    out.left_out.retain(|r| seen.insert(r.clone()));
+    let mut definition = request.clone();
+    definition.remove("compositeTemplates");
+    if definition
+        .remove("customFields")
+        .is_some_and(|v| !v.is_null())
+    {
+        out.ignored.push("customFields".to_owned());
+    }
+    for (field, applied) in [("emailSubject", subject), ("emailBlurb", blurb)] {
+        if !non_empty(request.get(field)) {
+            match applied {
+                Some(v) => definition.insert(field.to_owned(), v),
+                None => definition.remove(field),
+            };
+        }
+    }
+    if !documents.is_empty() {
+        definition.insert("documents".to_owned(), Value::Array(documents));
+    }
+    definition.insert("recipients".to_owned(), Value::Object(joined));
+    if let Some(f) = custom_fields {
+        definition.insert("customFields".to_owned(), f);
+    }
+    Ok(Resolved {
+        definition: Value::Object(definition),
+        roles_left_out: out.left_out,
+        ignored: out.ignored,
+        templates_used,
+        documents: sources,
+    })
+}
+
+/// Spec §6, "Inside one item": the templates applied by `sequence`.
+fn build_item(
+    i: usize,
+    item: &Value,
+    at: &str,
+    templates: &BTreeMap<String, Value>,
+    out: &mut Out,
+) -> Result<Item, FromTemplateError> {
+    let mut parts: Vec<Part<'_>> = Vec::new();
+    for (key, rank) in [("serverTemplates", 0u8), ("inlineTemplates", 1)] {
+        let Some(list) = item.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let list = list
+            .as_array()
+            .ok_or_else(|| invalid(format!("{at}.{key}")))?;
+        for (j, t) in list.iter().enumerate() {
+            let path = format!("{at}.{key}[{j}]");
+            if !t.is_object() {
+                return Err(invalid(path));
+            }
+            let sequence = sequence(t, &path)?;
+            let (template_id, value) = if rank == 0 {
+                let id = t
+                    .get("templateId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid(format!("{path}.templateId")))?;
+                let stored =
+                    templates
+                        .get(id)
+                        .ok_or_else(|| FromTemplateError::TemplateDoesNotExist {
+                            template_id: id.to_owned(),
+                        })?;
+                (Some(id), stored)
+            } else {
+                (None, t)
+            };
+            parts.push(Part {
+                sequence,
+                rank,
+                template_id,
+                value,
+                path,
+            });
+        }
+    }
+    // Stable: of two with the same place, the order in the request.
+    parts.sort_by_key(|p| (p.sequence, p.rank));
+
+    let composite_template_id = text(item.get("compositeTemplateId"));
+    let from_request = |d: &Value| DocumentFrom::Request {
+        item: i,
+        composite_template_id: composite_template_id.clone(),
+        document_id: text(d.get("documentId")).unwrap_or_default(),
+    };
+    let (documents, one_document) = match item.get("document").filter(|v| !v.is_null()) {
+        Some(doc) => {
+            if !doc.is_object() {
+                return Err(invalid(format!("{at}.document")));
+            }
+            // The document takes the place of a server template's: the tabs
+            // of a second one would be lost.
+            if let Some(p) = parts
+                .iter()
+                .find(|p| p.rank == 0 && documents_of(p.value).len() > 1)
+            {
+                return Err(invalid(p.path.clone()));
+            }
+            (vec![(doc.clone(), from_request(doc))], true)
+        }
+        None => {
+            let first = parts.iter().find(|p| !documents_of(p.value).is_empty());
+            let docs = first.map_or_else(Vec::new, |p| {
+                documents_of(p.value)
+                    .iter()
+                    .map(|d| {
+                        let from = match p.template_id {
+                            Some(id) => DocumentFrom::Template {
+                                template_id: id.to_owned(),
+                                document_id: text(d.get("documentId")).unwrap_or_default(),
+                            },
+                            None => from_request(d),
+                        };
+                        (d.clone(), from)
+                    })
+                    .collect()
+            });
+            (docs, false)
+        }
+    };
+
+    let mut recipients = Value::Object(Map::new());
+    let (mut subject, mut blurb, mut custom_fields) = (None, None, None);
+    for p in &parts {
+        if let Some(rs) = p.value.get("recipients").filter(|v| !v.is_null()) {
+            let rs = rs
+                .as_object()
+                .ok_or_else(|| invalid(format!("{}.recipients", p.path)))?;
+            for (list, people) in rs {
+                if people.is_null() {
+                    continue;
+                }
+                if !RECIPIENT_LISTS.contains(&list.as_str()) {
+                    if let Some(m) = recipients.as_object_mut() {
+                        m.insert(list.clone(), people.clone());
+                    }
+                    continue;
+                }
+                let people = people
+                    .as_array()
+                    .ok_or_else(|| invalid(format!("{}.recipients.{list}", p.path)))?;
+                for (k, r) in people.iter().enumerate() {
+                    let path = format!("{}.recipients.{list}[{k}]", p.path);
+                    apply_recipient(&mut recipients, list, r, &path, out)?;
+                }
+            }
+        }
+        let envelope = if p.rank == 0 {
+            Some(p.value)
+        } else {
+            p.value.get("envelope")
+        };
+        if let Some(e) = envelope {
+            if non_empty(e.get("emailSubject")) {
+                subject = e.get("emailSubject").cloned();
+            }
+            if non_empty(e.get("emailBlurb")) {
+                blurb = e.get("emailBlurb").cloned();
+            }
+        }
+        custom_fields = merge_custom_fields(custom_fields.as_ref(), p.value.get("customFields"));
+    }
+    Ok(Item {
+        documents,
+        one_document,
+        recipients,
+        subject,
+        blurb,
+        custom_fields,
+    })
+}
+
+/// A recipient of a later template: with the `roleName` of one already
+/// there it changes that one (what is sent replaces what is there, its tabs
+/// by §5.2); else it is added.
+fn apply_recipient(
+    recipients: &mut Value,
+    list: &str,
+    r: &Value,
+    path: &str,
+    out: &mut Out,
+) -> Result<(), FromTemplateError> {
+    let sent = r.as_object().ok_or_else(|| invalid(path))?;
+    let role = sent
+        .get("roleName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    if let Some(role) = role
+        && let Some((found, index)) = find_role(recipients, role)
+    {
+        // A role kept in another list would change the kind of recipient:
+        // our choice is to refuse it.
+        if found != list {
+            return Err(invalid(format!("{path}.roleName")));
+        }
+        let target = recipients[found][index]
+            .as_object_mut()
+            .ok_or_else(|| invalid(path))?;
+        for (k, v) in sent {
+            if k != "tabs" {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(tabs) = sent.get("tabs").filter(|v| !v.is_null()) {
+            apply_tabs(target, tabs, &format!("{path}.tabs"), out)?;
+        }
+        return Ok(());
+    }
+    let all = recipients.as_object_mut().ok_or_else(|| invalid(path))?;
+    list_in(all, list, path)?.push(r.clone());
+    Ok(())
+}
+
+/// Moves a recipient's tabs (and `excludedDocuments`) onto the item's
+/// renumbered documents. A tab naming a document the item lacks is
+/// `INVALID_REQUEST_PARAMETER`; one naming none goes onto the item's only
+/// document, if it has one.
+fn place_documents(
+    r: &mut Value,
+    map: &BTreeMap<String, String>,
+    all_to: Option<&str>,
+    sole: Option<&str>,
+    at: &str,
+) -> Result<(), FromTemplateError> {
+    let new_id = |old: Option<String>| -> Result<Option<String>, FromTemplateError> {
+        if let Some(to) = all_to {
+            return Ok(Some(to.to_owned()));
+        }
+        match old {
+            Some(old) => map
+                .get(&old)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| invalid(format!("{at}.documentId"))),
+            None => Ok(sole.map(str::to_owned)),
+        }
+    };
+    let move_tab = |tab: &mut Value| -> Result<(), FromTemplateError> {
+        if let Some(t) = tab.as_object_mut()
+            && let Some(id) = new_id(text(t.get("documentId")))?
+        {
+            t.insert("documentId".to_owned(), Value::String(id));
+        }
+        Ok(())
+    };
+    if let Some(tabs) = r.get_mut("tabs").and_then(Value::as_object_mut) {
+        for (list, items) in tabs.iter_mut() {
+            let Some(items) = items.as_array_mut() else {
+                continue;
+            };
+            for tab in items {
+                move_tab(tab)?;
+                if list == "radioGroupTabs"
+                    && let Some(radios) = tab.get_mut("radios").and_then(Value::as_array_mut)
+                {
+                    for radio in radios {
+                        if radio.get("documentId").is_some_and(|v| !v.is_null()) {
+                            move_tab(radio)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(excluded) = r.get_mut("excludedDocuments").and_then(Value::as_array_mut) {
+        for d in excluded.iter_mut() {
+            if let Some(id) = new_id(text(Some(d)))? {
+                *d = Value::String(id);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sets a recipient's ID, and the `recipientId` of each of its tabs that
+/// names one.
+fn set_recipient_id(r: &mut Map<String, Value>, id: &str) {
+    r.insert("recipientId".to_owned(), Value::String(id.to_owned()));
+    if let Some(tabs) = r.get_mut("tabs").and_then(Value::as_object_mut) {
+        for items in tabs.values_mut() {
+            for tab in items.as_array_mut().into_iter().flatten() {
+                if let Some(t) = tab.as_object_mut()
+                    && t.contains_key("recipientId")
+                {
+                    t.insert("recipientId".to_owned(), Value::String(id.to_owned()));
+                }
+            }
+        }
+    }
+}
+
+/// Whether two recipients of the same list are one person at one step: the
+/// same name, address and `routingOrder` (1 when not sent; our choice).
+fn same_person(list: &str, a: &Value, b: &Value) -> bool {
+    let (name, email) = person_fields(list);
+    let order = |v: &Value| text(v.get("routingOrder")).unwrap_or_else(|| "1".to_owned());
+    let s = |v: &Value, f: &str| v.get(f).and_then(Value::as_str).map(str::to_owned);
+    s(a, name).is_some()
+        && s(a, name) == s(b, name)
+        && match (s(a, email), s(b, email)) {
+            (Some(x), Some(y)) => same_email(&x, &y),
+            _ => false,
+        }
+        && order(a) == order(b)
+}
+
+/// Spec §6, "Joined": a recipient becomes one with an earlier equal one,
+/// with all their tabs, or is added with the next `recipientId`.
+fn join(
+    joined: &mut Map<String, Value>,
+    list: &str,
+    r: Value,
+    next: &mut u64,
+    at: &str,
+) -> Result<(), FromTemplateError> {
+    let Value::Object(mut r) = r else {
+        return Err(invalid(format!("{at}.recipients.{list}")));
+    };
+    let people = list_in(joined, list, list)?;
+    let r_value = Value::Object(r.clone());
+    let Some(existing) = people.iter_mut().find(|p| same_person(list, p, &r_value)) else {
+        set_recipient_id(&mut r, &next.to_string());
+        *next += 1;
+        people.push(Value::Object(r));
+        return Ok(());
+    };
+    let existing = existing
+        .as_object_mut()
+        .ok_or_else(|| invalid(format!("{at}.recipients.{list}")))?;
+    let id = text(existing.get("recipientId")).unwrap_or_default();
+    set_recipient_id(&mut r, &id);
+    for (k, v) in r {
+        if k == "recipientId" || v.is_null() {
+            continue;
+        }
+        if k == "tabs" {
+            let Value::Object(tabs) = v else { continue };
+            let have = existing
+                .entry("tabs")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if have.is_null() {
+                *have = Value::Object(Map::new());
+            }
+            let have = have
+                .as_object_mut()
+                .ok_or_else(|| invalid(format!("{at}.recipients.{list}.tabs")))?;
+            for (tab_list, items) in tabs {
+                let Value::Array(items) = items else { continue };
+                list_in(have, &tab_list, &tab_list)?.extend(items);
+            }
+            continue;
+        }
+        match existing.get(&k).filter(|x| !x.is_null()) {
+            None => {
+                existing.insert(k, v);
+            }
+            Some(x) if *x != v && MUST_AGREE.contains(&k.as_str()) => {
+                return Err(invalid(format!("{at}.recipients.{list}.{k}")));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }

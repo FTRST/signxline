@@ -392,3 +392,26 @@ fn stored_templates_named_are_limited() {
         invalid("compositeTemplates[0].serverTemplates[0].templateId")
     );
 }
+
+#[test]
+fn documents_name_their_template() {
+    use signxline_core::from_template::DocumentFrom;
+    let r = ok(request(json!([buyer()])));
+    let from: Vec<_> = r
+        .documents
+        .iter()
+        .map(|d| (d.document_id.clone(), d.from.clone()))
+        .collect();
+    assert_eq!(
+        from,
+        ["1", "2"]
+            .map(|id| (
+                id.to_owned(),
+                DocumentFrom::Template {
+                    template_id: ID.to_owned(),
+                    document_id: id.to_owned()
+                }
+            ))
+            .to_vec()
+    );
+}
