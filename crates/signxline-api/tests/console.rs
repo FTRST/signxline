@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
+    disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots,
@@ -2049,6 +2049,19 @@ async fn staging(revoke: bool) {
     expire().await;
     assert_eq!(query_counts(&e, rows).await, (0, 0, 0));
     assert_eq!(e.blob_count(), 0);
+    let admin = e.token_a(&e.admin_a).await;
+    e.set_settings(&json!({"envelopeStampingDefaultValue":"true"}))
+        .await;
+    let (status, _, answer) = e
+        .call(
+            "AccountCustomFields_PostAccountCustomFields",
+            axum::http::Method::POST,
+            &common::account_path(e.a.id, "/custom_fields"),
+            Some(&admin),
+            Some(&json!({"name":"Order ID","required":"true"})),
+        )
+        .await;
+    assert!(status.is_success(), "{answer}");
     let doc = upload("new").await;
     let hash = random::hash(doc["handle"].as_str().unwrap());
     for (actor, account, scope) in [
@@ -2081,6 +2094,35 @@ async fn staging(revoke: bool) {
     assert_eq!(result["snapshot"]["status"], "created");
     assert_eq!(result, saved().await);
     assert_eq!(create("reuse", &doc).await.status(), 404);
+    let created = result["ref"]["id"].as_str().unwrap().parse().unwrap();
+    let fields = e.read_custom_fields(created).await;
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name, "Order ID");
+    let mut tx = e.store.begin().await.unwrap();
+    let prep = tx
+        .envelope_prep(e.a.id, &e.admin_viewer(), created)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(prep.envelope_id_stamping);
+    let path = format!("envelopes/{created}/review");
+    let response = write(
+        &app,
+        &c,
+        &s,
+        "POST",
+        &path,
+        result["snapshot"]["revision"].as_str(),
+        &json!({"action":"send"}),
+    )
+    .await;
+    let review: Value = serde_json::from_str(&body(response).await).unwrap();
+    assert!(
+        review["errors"].as_array().unwrap().contains(
+            &json!({"target":"envelope","path":"Order ID","message":"requiredCustomField"})
+        )
+    );
     let id = result["ref"]["id"].as_str();
     assert_eq!(stage("need", pdf, id, None).await.status(), 428);
     assert_eq!(stage("old", pdf, id, Some("0")).await.status(), 412);
@@ -3941,6 +3983,24 @@ async fn field_types() {
             "{why}"
         );
     }
+    e.set_settings(&json!({"tabAccountSettings":{"radioTabsEnabled":false}}))
+        .await;
+    let existing = json!([stay(a, "1", true), stay(b, "2", false)]);
+    assert_eq!(
+        save(field(&a["id"], "Options", json!({"options":existing})))
+            .await
+            .0,
+        200
+    );
+    let added = json!([stay(a, "1", true), stay(b, "2", false), new("3", 12, 330)]);
+    assert_eq!(
+        save(field(&a["id"], "Options", json!({"options":added})))
+            .await
+            .0,
+        400
+    );
+    e.set_settings(&json!({"tabAccountSettings":{"radioTabsEnabled":true}}))
+        .await;
     let options = json!([stay(b, "blue", true), new("red", 12, 330)]);
     let (status, all) = save(field(
         &b["id"],
@@ -5555,6 +5615,8 @@ async fn view_contract() {
     use axum::http::Method;
     use common::{REST_HOST, account_path};
     let e = common::env_pdf().await;
+    e.set_settings(&json!({"inSessionEnabled":false,"allowBulkSend":false}))
+        .await;
     let app = routes(&e);
     let client = e.integration_key().await;
     let token = e
@@ -6176,4 +6238,187 @@ async fn hostile_text() {
     let log = "SELECT count(*),count(envelope_id),count(actor_id) FROM console_access
         WHERE affected_ids LIKE '%lease' || 'Marker%' OR request_id LIKE '%lease' || 'Marker%' OR kind LIKE '%lease' || 'Marker%'";
     assert_eq!(query_counts(&e, log).await, (0, 0, 0));
+}
+
+async fn account_defaults() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let mut signer = common::person(1, 1);
+    signer["tabs"] = json!({"dateSignedTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    let draft = json!({"status":"created","emailSubject":"Order",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[signer]}});
+    let id = e.create_envelope(&token, &draft).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let settings = async |delay: &str| {
+        let body = json!({"signDateFormat":"yyyy-MM-dd","allowBulkSend":"false","inSessionEnabled":"false",
+          "accountNotification":{"reminders":{"reminderEnabled":"true","reminderDelay":delay,"reminderFrequency":"3"},
+          "expirations":{"expireEnabled":"true","expireAfter":"30","expireWarn":"5"}},
+          "accessCodeFormat":{"formatRequired":"true","minimumLength":"6"},
+          "tabAccountSettings":{"textTabsEnabled":"false"}});
+        e.set_settings(&body).await;
+    };
+    settings("2").await;
+    let path = format!("envelopes/{id}");
+    let snap = async || console_snapshot(&app, &c, &s, id).await;
+    let before = snap().await;
+    let defaults = json!({"defaults":true,"remind":true,"delay":2,"repeat":3,"expire":false,"days":30,"warn":5});
+    assert_eq!(before["defaults"], defaults);
+    assert!(
+        !before["fieldTypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["type"] == "text")
+    );
+    let patch = async |edit: Value| {
+        write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &path,
+            snap().await["revision"].as_str(),
+            &json!({"edits":[edit]}),
+        )
+        .await
+    };
+    let bad = patch(json!({"op":"person","id":"1","kind":"signer","name":"Jo","email":"jo@example.test","order":1,"accessCode":"abc"})).await;
+    assert_eq!(bad.status(), 400);
+    let error: Value =
+        serde_json::from_slice(&to_bytes(bad.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(error["errorCode"], "INVALID_REQUEST_PARAMETER");
+    assert!(
+        error["message"].as_str().unwrap().ends_with(": accessCode"),
+        "{error}"
+    );
+    let place = json!({"op":"place","type":"text","documentId":"1","ownerId":"1","page":1,"box":{"x":10,"y":10,"width":120,"height":17}});
+    let denied = patch(place).await;
+    assert_eq!(denied.status(), 400);
+    let error: Value =
+        serde_json::from_slice(&to_bytes(denied.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(error["errorCode"], "ACCOUNT_LACKS_PERMISSIONS");
+    let mut own = defaults.clone();
+    own["defaults"] = json!(false);
+    own["delay"] = json!(7);
+    assert_eq!(
+        patch(json!({"op":"notices","value":own})).await.status(),
+        200
+    );
+    assert_eq!(snap().await["notice"]["delay"], 7);
+    assert_eq!(
+        patch(json!({"op":"notices","value":defaults}))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(snap().await["notice"], defaults);
+    let proposal = json!({"action":"send"});
+    let review = async || {
+        let rev = snap().await["revision"].as_str().unwrap().to_owned();
+        let answer = write(
+            &app,
+            &c,
+            &s,
+            "POST",
+            &format!("{path}/review"),
+            Some(&rev),
+            &proposal,
+        )
+        .await;
+        let r: Value = serde_json::from_str(&body(answer).await).unwrap();
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let now = snap().await["defaults"]["delay"].clone();
+        assert_eq!(
+            (&r["notice"]["delay"], &r["notice"]["days"]),
+            (&now, &json!(30))
+        );
+        (
+            rev,
+            json!({"proposal":proposal,"token":r["token"],"acknowledged":r["warnings"]}),
+        )
+    };
+    let confirm = async |(rev, input): (String, Value)| {
+        write(
+            &app,
+            &c,
+            &s,
+            "POST",
+            &format!("{path}/actions/send"),
+            Some(&rev),
+            &input,
+        )
+        .await
+    };
+    let date_review = review().await;
+    e.set_settings(&json!({"signDateFormat":"dd.MM.yyyy"}))
+        .await;
+    assert_eq!(confirm(date_review).await.status(), 409);
+    e.set_settings(&json!({"signDateFormat":"yyyy-MM-dd"}))
+        .await;
+    let first = review().await;
+    settings("4").await;
+    assert_eq!(confirm(first).await.status(), 409);
+    assert!(confirm(review().await).await.status().is_success());
+    settings("6").await;
+    let after = snap().await;
+    assert_eq!(after["notice"]["delay"], 4);
+    assert_eq!(after["defaults"]["delay"], 6);
+}
+
+async fn disabled_fields() {
+    use common::pdf::{Doc, Page, text_field};
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let mut signer = common::person(1, 1);
+    signer["tabs"] =
+        json!({"textTabs":[{"documentId":"1","pageNumber":"1","xPosition":"10","yPosition":"10"}]});
+    let draft = json!({"status":"created","emailSubject":"Text",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[signer]}});
+    let id = e.create_envelope(&token, &draft).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    e.set_settings(&json!({"tabAccountSettings":{"textTabsEnabled":false}}))
+        .await;
+    let snap = async || console_snapshot(&app, &c, &s, id).await;
+    let field = snap().await["fields"][0]["id"].clone();
+    let patch = async |edit: Value| {
+        write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &format!("envelopes/{id}"),
+            snap().await["revision"].as_str(),
+            &json!({"edits":[edit]}),
+        )
+        .await
+        .status()
+    };
+    let at = json!({"x":30,"y":30,"width":120,"height":17});
+    assert_eq!(
+        patch(json!({"op":"duplicate","id":field,"box":at})).await,
+        400
+    );
+    assert_eq!(patch(json!({"op":"place","type":"text","id":field,"documentId":"1","ownerId":"1","page":1,"box":at})).await,200);
+    assert_eq!(snap().await["fields"][0]["box"]["x"], 30);
+    assert_eq!(patch(json!({"op":"delete","id":field})).await, 200);
+    assert_eq!(snap().await["fields"], json!([]));
+
+    let form = Doc::new(vec![Page::default()])
+        .field(text_field("name", 1, [72.0, 600.0, 272.0, 620.0], None))
+        .build();
+    let mut doc = common::inline_doc(1, &form);
+    doc["transformPdfFields"] = json!("true");
+    let id=e.create_envelope(&token,&json!({"status":"created","emailSubject":"Form","documents":[doc],"recipients":{"signers":[common::person(1,1)]}})).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let snapshot = console_snapshot(&app, &c, &s, id).await;
+    assert_eq!(
+        snapshot["documents"][0]["error"],
+        "ACCOUNT_LACKS_PERMISSIONS"
+    );
 }

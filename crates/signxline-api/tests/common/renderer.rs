@@ -163,8 +163,12 @@ pub struct LocalRenderer {
     pub entered: tokio::sync::Notify,
     pub resume: tokio::sync::Notify,
     pub failure: Mutex<Option<RenderFailure>>,
+    /// How many files it was asked for.
+    pub files: std::sync::atomic::AtomicUsize,
     /// Each file of one document waits here, if there is one.
     pub together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    /// The send slots it reports, if not 2.
+    pub send_slots: Mutex<Option<usize>>,
     log: Log,
 }
 
@@ -200,6 +204,7 @@ impl Renderer for LocalRenderer {
         &self,
         j: &signxline_api::render::FileJob,
     ) -> Result<(Vec<u8>, signxline_api::render::Space), RenderError> {
+        self.files.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.gate.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
@@ -254,7 +259,7 @@ impl Renderer for LocalRenderer {
     }
 
     fn send_workers(&self) -> usize {
-        2
+        self.send_slots.lock().unwrap().unwrap_or(2)
     }
 
     fn completion_enabled(&self) -> bool {

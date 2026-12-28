@@ -129,6 +129,14 @@ pub(super) async fn apply_batch(
     if batch.edits.len() > crate::model::MAX_ITEMS {
         return Err(invalid());
     }
+    let target = Target::new(ctx.state, &writer, id, None);
+    let gathered = Gathered::read_in(ctx.tx, &target)
+        .await?
+        .ok_or(ApiError::Busy)?;
+    let fresh = &gathered.fresh;
+    for code in &codes {
+        fresh.rules()?.check_access_code(code)?;
+    }
     let Some(hashes) = hashes.or(codes.is_empty().then_some(&[])) else {
         return Ok(Applied::Hash(codes));
     };
@@ -220,11 +228,6 @@ pub(super) async fn apply_batch(
     {
         return Err(invalid());
     }
-    let target = Target::new(ctx.state, &writer, id, None);
-    let gathered = Gathered::read_in(ctx.tx, &target)
-        .await?
-        .ok_or(ApiError::Busy)?;
-    let fresh = &gathered.fresh;
     if crate::workflow::unknown(fresh) {
         return Err(ApiError::EnvelopeInvalidStatus);
     }
@@ -232,8 +235,7 @@ pub(super) async fn apply_batch(
     crate::documents::edit_files(ctx.state, fresh, files, &mut change)?;
     dependencies::validate_dependencies(ctx, &gathered, &destroyed, &mut change).await?;
     if let Some(notice) = notice {
-        let default = ctx.state.config.default_expiry_days;
-        crate::notices::edit_notices(fresh, notice, default, &mut change)?;
+        crate::notices::edit_notices(fresh, notice, &mut change)?;
     }
     people::check_unlocked(fresh, &persons)?;
     crate::recipients::edit_people(fresh, persons, &mut change, target.now)?;

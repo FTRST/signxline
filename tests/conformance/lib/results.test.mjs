@@ -40,11 +40,16 @@ function cell(scenario, language) {
 // The folder of a report, with a log for each of its runs.
 function withLogs(t, of) {
   const dir = folder(t);
-  of.cells.flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
+  [...of.cells, ...of.own].flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
   return dir;
 }
 
 const SCENARIOS = Array.from({ length: 23 }, (_, i) => i + 1);
+
+const ownCell = (language) => ({
+  language, result: "pass", reason: "",
+  runs: [{ part: "driver", level: null, result: "pass", seconds: 1, tests: [], log: `logs/settings-${language}-driver.txt` }],
+});
 
 function report(languages = LANGUAGES, more = {}) {
   return {
@@ -57,6 +62,7 @@ function report(languages = LANGUAGES, more = {}) {
     mode: "dev",
     kind: languages.length === 4 ? "full" : "partial",
     cells: languages.flatMap((language) => SCENARIOS.map((scenario) => cell(scenario, language))),
+    own: languages.map((language) => ({ check: "settings", ...ownCell(language) })),
     ...more,
   };
 }
@@ -458,7 +464,7 @@ test("logs and reports are redacted before they are written", (t) => {
 test("each run has a log beside the report, and it is redacted", (t) => {
   const dir = folder(t);
   const made = report(["node"]);
-  const logs = made.cells.flatMap((c) => c.runs.map((run) => run.log));
+  const logs = [...made.cells, ...made.own].flatMap((c) => c.runs.map((run) => run.log));
   logs.forEach((log) => writeLog(dir, log, "done\n", []));
   assert.deepEqual(checkLogs(made, dir), []);
   writeFileSync(join(dir, logs[0]), `Bearer ${opaque}\n`);
@@ -484,7 +490,7 @@ test("make conformance-matrix writes the table from a full run only", async (t) 
   };
   assert.throws(() => write(made), /has no log|no such log|ENOENT/);
   mkdirSync(join(dir, "logs"));
-  made.cells.flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
+  [...made.cells, ...made.own].flatMap((c) => c.runs).forEach((run) => writeLog(dir, run.log, "done\n", []));
   assert.throws(() => write({ ...made, kind: "partial" }), /not a full run/);
   assert.equal(readFileSync(target, "utf8"), matrixText);
   assert.throws(() => write({ ...made, content: "0".repeat(64) }), /checkout/);
@@ -833,4 +839,23 @@ test("only a known faulty example may say so", () => {
   assert.deepEqual(check(known, { languages: ["node"], matrix: text, pins }).problems, []);
   // An example that was mended has to change the matrix.
   assert.match(check(report(), { languages: ["node"], matrix: text, pins }).problems.join(), /16, node/);
+});
+
+test("our own check must pass in each language, and is never in the table", (t) => {
+  const node = (of) => check(of, { languages: ["node"], matrix: intoMatrix(matrixText, toMatrix(report(), pins)), pins });
+  const good = report(["node"]);
+  assert.deepEqual(node(good).problems, []);
+  assert.doesNotMatch(toMatrix(report(), pins), /settings/i);
+  const failed = structuredClone(good);
+  failed.own[0].result = "fail";
+  const silent = structuredClone(good);
+  silent.own[0].runs = [];
+  for (const own of [[], failed.own, silent.own, [...good.own, ...good.own]]) {
+    assert.match(node({ ...good, own }).problems.join(), /signxline's own check\), node: /);
+  }
+  const dir = withLogs(t, good);
+  assert.deepEqual(checkLogs(good, dir), []);
+  const shared = structuredClone(good);
+  shared.own[0].runs[0].log = good.cells[0].runs[0].log;
+  assert.match(checkLogs(shared, dir).join(), /used twice/);
 });

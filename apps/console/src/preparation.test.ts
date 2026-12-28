@@ -8,13 +8,14 @@ const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false
 
 it("preparation shows failures and requires every file ready", () => {
   const documents = [{id:"1", name:"lease.html", revision:"1", state:"failed" as const,
-    pages:0, error:"Conversion failed", remedy:"replace" as const}];
+    pages:0, error:"ACCOUNT_LACKS_PERMISSIONS", remedy:"replace" as const}];
   const root = document.createElement("div");
   const app = createApp(Draft, {work:{id:"a",revision:"1",pending:[],state:"saved",
     base:{rights:["files","delete"],documents,missing:[], fields:[], fieldTypes:[],message:"",subject:"",notice:none,defaults:none} as unknown as api.Snapshot}});
   app.mount(root);
   try {
     expect(root.textContent).toContain("lease.html");
+    expect(root.textContent).toContain("field type disabled");
     expect(root.textContent).toContain("replace it with a valid one");
     expect(api.canReview(documents)).toBe(false);
     expect(api.canReview([{...documents[0],state:"waiting"}])).toBe(false);

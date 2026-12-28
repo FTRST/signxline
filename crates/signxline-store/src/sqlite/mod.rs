@@ -1,5 +1,6 @@
 //! The SQLite driver: WAL mode, one writer at a time.
 
+mod account_settings;
 mod bulk;
 mod completion;
 mod connect;
@@ -147,38 +148,43 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 19,
-        name: "console_login",
-        sql: include_str!("../../migrations/sqlite/0019_console_login.sql"),
+        name: "account_settings",
+        sql: include_str!("../../migrations/sqlite/0019_account_settings.sql"),
     },
     Migration {
         version: 20,
-        name: "console_access",
-        sql: include_str!("../../migrations/sqlite/0020_console_access.sql"),
+        name: "console_login",
+        sql: include_str!("../../migrations/sqlite/0020_console_login.sql"),
     },
     Migration {
         version: 21,
-        name: "console_revision",
-        sql: include_str!("../../migrations/sqlite/0021_console_revision.sql"),
+        name: "console_access",
+        sql: include_str!("../../migrations/sqlite/0021_console_access.sql"),
     },
     Migration {
         version: 22,
-        name: "console_receipt",
-        sql: include_str!("../../migrations/sqlite/0022_console_receipt.sql"),
+        name: "console_revision",
+        sql: include_str!("../../migrations/sqlite/0022_console_revision.sql"),
     },
     Migration {
         version: 23,
-        name: "console_upload",
-        sql: include_str!("../../migrations/sqlite/0023_console_upload.sql"),
+        name: "console_receipt",
+        sql: include_str!("../../migrations/sqlite/0023_console_receipt.sql"),
     },
     Migration {
         version: 24,
-        name: "console_visit",
-        sql: include_str!("../../migrations/sqlite/0024_console_visit.sql"),
+        name: "console_upload",
+        sql: include_str!("../../migrations/sqlite/0024_console_upload.sql"),
     },
     Migration {
         version: 25,
+        name: "console_visit",
+        sql: include_str!("../../migrations/sqlite/0025_console_visit.sql"),
+    },
+    Migration {
+        version: 26,
         name: "console_exit",
-        sql: include_str!("../../migrations/sqlite/0025_console_exit.sql"),
+        sql: include_str!("../../migrations/sqlite/0026_console_exit.sql"),
     },
 ];
 
@@ -1454,7 +1460,7 @@ impl Tx for SqliteTx {
         sqlx::query(
             "INSERT INTO account (id, name, wrapped_key, settings, created_at) VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (id) DO UPDATE SET
-                name = excluded.name, wrapped_key = excluded.wrapped_key, settings = excluded.settings",
+                name = excluded.name, wrapped_key = excluded.wrapped_key",
         )
         .bind(a.id.to_string())
         .bind(&a.name)

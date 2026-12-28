@@ -19,7 +19,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::{
     CommitMode, Env, REST_HOST, account_path, env, env_full, env_with, error_code, link,
-    signer_writer, t0,
+    on_both_databases, on_postgres, signer_writer, t0,
 };
 use serde_json::{Value, json};
 use signxline_api::entry::{CodeEntry, Door, Opened, Opening, enter_code, leave, open};
@@ -60,6 +60,10 @@ const STATUS_OF_MANY: &str = "Envelopes_PutStatus";
 /// A value only the test sends, so that finding it means it leaked.
 const MARKER: &str = "MARKER-5f3a9c71";
 const BOUNDARY: &str = "sxl-test-boundary-7d2e";
+
+on_both_databases! {
+    stamping_follows_the_default,
+}
 
 // ----------------------------------------------------------------- helpers
 
@@ -953,6 +957,37 @@ async fn create_stamped(e: &Env, token: &str, status: &str, stamping: Option<Val
     let (code, summary) = create(e, token, &body).await;
     assert_eq!(code, StatusCode::CREATED, "{summary}");
     envelope_id(&summary)
+}
+
+/// A create that doesn't say takes the account's value, a draft at once.
+async fn stamping_follows_the_default() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let before = create_stamped(&e, &token, "created", None).await;
+    e.set_settings(&json!({"envelopeStampingDefaultValue": true}))
+        .await;
+    // It says that an admin may set it, and one can.
+    let settings = e.settings().await;
+    assert_eq!(settings["enableEnvelopeStampingByAccountAdmin"], "true");
+    for status in ["created", "sent"] {
+        for (stamping, expected) in [
+            (None, true),
+            (Some(json!(null)), true),
+            (Some(json!(false)), false),
+            (Some(json!("true")), true),
+        ] {
+            let id = create_stamped(&e, &token, status, stamping.clone()).await;
+            assert_eq!(
+                read_stamping(&e, id).await,
+                expected,
+                "{status} {stamping:?}"
+            );
+        }
+    }
+    assert!(
+        !read_stamping(&e, before).await,
+        "a draft keeps what it has"
+    );
 }
 
 /// Spec §4, D-0149: `envelopeIdStamping` is stored on create and update and

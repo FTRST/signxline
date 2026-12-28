@@ -47,6 +47,18 @@ const SCENARIOS = {
     })),
   23: async ({ session }, { startingView, returnUrl }) =>
     made(await example('embeddedConsole').createEmbeddedConsoleView({ ...session, startingView, dsReturnUrl: returnUrl })),
+  // Not an example: signxline's own check of the SDK.
+  settings: async ({ session: { basePath, accessToken, accountId } }, { signDateFormat }) => {
+    const { AccountsApi, ApiClient } = require('docusign-esign');
+    const client = new ApiClient();
+    client.setBasePath(basePath);
+    client.addDefaultHeader('Authorization', `Bearer ${accessToken}`);
+    const accounts = new AccountsApi(client);
+    const before = await accounts.listSettings(accountId);
+    await accounts.updateSettings(accountId, { accountSettingsInformation: before });
+    await accounts.updateSettings(accountId, { accountSettingsInformation: { signDateFormat } });
+    return { data: { before, after: await accounts.listSettings(accountId) } };
+  },
   14: ({ session }, { signer, copy, second, copy2 }) =>
     read(example('bulkSendEnvelope').bulkSendEnvelopes({
       ...session, docFile: PDF, list1: { signer, cc: copy }, list2: { signer: second, cc: copy2 },

@@ -129,9 +129,11 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let fields = fields::fields(&gathered);
     let missing = pages::missing(&gathered);
     let mut fresh = gathered.fresh;
-    let lifetime = ctx.state.config.default_expiry_days;
+    let rules = fresh.rules()?;
+    let field_types = fields::field_types(rules.tabs);
+    let defaults = effective(None, &rules.notification, false)?.into();
     let sent = fresh.envelope.sent_at.is_some();
-    let notice = effective(fresh.workflow.as_ref(), lifetime, sent)?.into();
+    let notice = effective(fresh.workflow.as_ref(), &rules.notification, sent)?.into();
     let workflow = workflow::workflow_info(ctx, &fresh).await?;
     let signed = !files::evidence(ctx.tx, &fresh).await?.is_empty();
     let completion = crate::complete::progress(ctx.tx, &fresh).await?;
@@ -269,10 +271,10 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         people,
         held,
         fields,
-        field_types: fields::field_types(),
+        field_types,
         missing,
         notice,
-        defaults: Notice::installation(lifetime),
+        defaults,
         workflow,
     })
 }

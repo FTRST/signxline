@@ -5,6 +5,7 @@
 //! storetest::run_all(|| async { Arc::new(make_store().await) as Arc<dyn Store> }).await;
 //! ```
 
+mod account_settings;
 pub mod completion;
 mod connect;
 mod seal;
@@ -29,15 +30,16 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::{
-    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
-    CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
-    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, IntegrationKey, Job, JobStatus,
-    KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob, PageImageRow, PageRow,
-    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
-    SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin,
-    TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
+    Account, AccountChange, AccountFieldRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
+    BlobMeta, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow,
+    DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, IntegrationKey,
+    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob,
+    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
+    RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter,
+    TabKind, TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
 };
 
+use account_settings::*;
 use completion::*;
 use connect::*;
 use seal::*;
@@ -53,6 +55,12 @@ macro_rules! cases {
 
 const CASES: &[(&str, Case)] = cases![
     account_roundtrip,
+    account_rename_keeps_settings,
+    account_settings_are_locked,
+    account_lock_lets_envelopes_through,
+    account_changes_in_order,
+    account_field_ids_not_reused,
+    account_fields_scoped_to_account,
     user_email_lookup_case_insensitive,
     duplicate_email_conflicts,
     one_default_membership_per_user,

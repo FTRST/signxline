@@ -424,3 +424,21 @@ test("a Node example without a body is told apart from a server that can't resum
   status = "in_progress";
   await assert.rejects(run("node"), /workflow after the example/);
 });
+
+test("our own check needs the SDK's change, and nothing else changed", async () => {
+  const start = { signDateFormat: "MM/dd/yyyy", inPersonSigningEnabled: "true", envelopeIntegrationEnabled: "true" };
+  const run = (change, answer = (after) => ({ before: start, after })) => {
+    let now = start;
+    const call = async ({ signDateFormat }) => {
+      now = change(signDateFormat);
+      return { data: answer(now) };
+    };
+    return runScenario("settings", call, { get: async () => now });
+  };
+  const good = (signDateFormat) => ({ ...start, signDateFormat });
+  await run(good);
+  await assert.rejects(run(() => start), /a plain request, after it/);
+  await assert.rejects(run((format) => ({ ...good(format), inPersonSigningEnabled: "false" })), /a plain request, after it/);
+  await assert.rejects(run(good, () => ({ before: start, after: start })), /the SDK, after/);
+  await assert.rejects(run(good, (after) => ({ before: {}, after })), /the SDK, before/);
+});

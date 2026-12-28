@@ -63,16 +63,16 @@ use signxline_oauth::{random, token};
 use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
-    BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse, ConnectConfigRow, ConnectTx,
-    Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived, Detach, DisclosureRow,
-    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, HmacKeyRow,
-    InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse, LoginSession, LostCodes,
-    MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery, NewJob, PageImageRow,
-    PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow, RefreshToken, RefreshUse,
-    Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow,
-    SigningSessionRow, SigningTx, SourceState, Store, StoreError, TabFilter, TabRow, Tx, User,
-    UserStatus, ViewUse, Viewer,
+    Account, AccountChange, AccountFieldRow, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow,
+    AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse,
+    ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived,
+    Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow,
+    EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse,
+    LoginSession, LostCodes, MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery,
+    NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow,
+    RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled,
+    SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, SourceState, Store, StoreError,
+    TabFilter, TabRow, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -598,6 +598,41 @@ impl Env {
         (status, headers, body)
     }
 
+    /// The settings of account A.
+    #[allow(dead_code)]
+    pub async fn settings(&self) -> Value {
+        let token = self.token_a(&self.admin_a).await;
+        let path = account_path(self.a.id, "/settings");
+        let (status, _, answer) = self
+            .call(
+                "Settings_GetSettings",
+                Method::GET,
+                &path,
+                Some(&token),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// An admin of account A changes its settings.
+    #[allow(dead_code)]
+    pub async fn set_settings(&self, body: &Value) {
+        let token = self.token_a(&self.admin_a).await;
+        let path = account_path(self.a.id, "/settings");
+        let (status, _, answer) = self
+            .call(
+                "Settings_PutSettings",
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(body),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
     /// As [`Env::call`], reading an answer of up to [`LARGE_BODY`]; every
     /// JSON answer is checked against the contract as `call` checks it.
     pub async fn call_large(
@@ -949,9 +984,38 @@ impl Env {
         after: Duration,
         body: &Value,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let path = format!("/envelopes/{id}{rest}");
+        self.later_call(method, &path, token, after, body)
+    }
+
+    /// As [`Env::later_request`]: an admin of account A changes its settings.
+    #[allow(dead_code)]
+    pub async fn later_settings(&self, body: &Value) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.later_put("/settings", body).await
+    }
+
+    /// The same with any `path` below the account.
+    #[allow(dead_code)]
+    pub async fn later_put(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let token = self.token_a(&self.admin_a).await;
+        self.later_call(Method::PUT, path, &token, Duration::ZERO, body)
+    }
+
+    fn later_call(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        after: Duration,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let request = Request::builder()
             .method(method)
-            .uri(account_path(self.a.id, &format!("/envelopes/{id}{rest}")))
+            .uri(account_path(self.a.id, path))
             .header(header::HOST, REST_HOST)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
@@ -1077,6 +1141,7 @@ pub struct Faults {
     pub forbid_account_lookup: AtomicBool,
     pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
+    after_account_read: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     blob_dir: PathBuf,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
     pub fail_insert_envelope: AtomicBool,
@@ -1111,6 +1176,9 @@ pub struct Faults {
     mails: Mutex<Vec<MailRow>>,
     /// `finish_mail` fails for this mail.
     pub fail_finish_mail: Mutex<Option<Uuid>>,
+    /// How many `set_envelope_prep` calls there were in transactions that
+    /// committed (`CommitMode::Pass` only).
+    pub committed_prep_writes: AtomicUsize,
 }
 
 impl Faults {
@@ -1150,6 +1218,7 @@ impl Faults {
             forbid_account_lookup: AtomicBool::new(false),
             forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
+            after_account_read: Mutex::new(None),
             blob_dir,
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
@@ -1167,6 +1236,7 @@ impl Faults {
             enqueued: Mutex::new(Vec::new()),
             mails: Mutex::new(Vec::new()),
             fail_finish_mail: Mutex::new(None),
+            committed_prep_writes: AtomicUsize::new(0),
         }
     }
 
@@ -1204,6 +1274,23 @@ impl Faults {
             .unwrap_or_else(PoisonError::into_inner) = Some((skip, Box::pin(run)));
     }
 
+    /// Runs `run` once, after the next statement that reads the account's
+    /// settings, inside its transaction. Only on PostgreSQL: the write lock of
+    /// SQLite keeps every other writer out.
+    pub fn set_after_account_read(&self, run: impl Future<Output = ()> + Send + 'static) {
+        let mut hook = self.after_account_read.lock();
+        *hook.as_deref_mut().unwrap() = Some(Box::pin(run));
+    }
+
+    async fn read_account(&self, method: &str) {
+        if matches!(method, "get_account" | "account_setup") {
+            let run = self.after_account_read.lock().unwrap().take();
+            if let Some(run) = run {
+                run.await;
+            }
+        }
+    }
+
     /// What to run after this rollback.
     fn take_after_rollback(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
         let mut hook = self
@@ -1236,6 +1323,8 @@ pub struct FaultTx<'a> {
     read_version: bool,
     inner: Box<dyn Tx + 'a>,
     faults: Arc<Faults>,
+    /// The `set_envelope_prep` calls of this transaction.
+    prep_writes: usize,
 }
 
 /// Writes the `Store` impl of [`FaultStore`]: the listed async methods
@@ -1260,6 +1349,7 @@ macro_rules! fault_store {
                     read_version: false,
                     inner,
                     faults: self.faults.clone(),
+                    prep_writes: 0,
                 }))
             }
 
@@ -1290,7 +1380,8 @@ fault_store! {
 
 /// Writes the `Tx` impl of [`FaultTx`]: the listed methods forward to the
 /// inner transaction; `insert_envelope`, `update_envelope_if_version`,
-/// `enqueue_job`, `commit` and `rollback` are written out with their hooks.
+/// `enqueue_job`, `set_envelope_prep`, `commit` and `rollback` are written
+/// out with their hooks.
 macro_rules! fault_tx {
     ($($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
         #[async_trait]
@@ -1301,7 +1392,9 @@ macro_rules! fault_tx {
                     if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
                     if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
-                    self.inner.$name($($arg),*).await
+                    let read = self.inner.$name($($arg),*).await;
+                    self.faults.read_account(stringify!($name)).await;
+                    read
                 }
             )*
 
@@ -1394,14 +1487,39 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,edited:Option<OffsetDa
                 Ok(id)
             }
 
+            /// Counted only in a transaction that commits.
+            async fn set_envelope_prep(
+                &mut self,
+                account: AccountId,
+                viewer: &Viewer,
+                envelope: EnvelopeId,
+                prep: &EnvelopePrepRow,
+            ) -> Result<bool, StoreError> {
+                self.prep_writes += 1;
+                self.inner
+                    .set_envelope_prep(account, viewer, envelope, prep)
+                    .await
+            }
+
             async fn commit(self: Box<Self>) -> Result<(), StoreError> {
-                let FaultTx { inner, faults, .. } = *self;
+                let FaultTx {
+                    inner,
+                    faults,
+                    prep_writes,
+                    ..
+                } = *self;
                 match faults.commit_mode() {
                     CommitMode::Unclear => {
                         inner.commit().await?;
                         Err(StoreError::Db("commit reply lost".into()))
                     }
-                    CommitMode::Pass => inner.commit().await,
+                    CommitMode::Pass => {
+                        inner.commit().await?;
+                        faults
+                            .committed_prep_writes
+                            .fetch_add(prep_writes, Ordering::SeqCst);
+                        Ok(())
+                    }
                     CommitMode::Fail => {
                         drop(inner);
                         Err(StoreError::Db("commit refused by the test".to_owned()))
@@ -1576,7 +1694,9 @@ macro_rules! forward_tx {
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.faults.pause(stringify!($name)).await;
                     if matches!(stringify!($name),"insert_sealed_files"|"insert_download_link"){self.faults.writing()?;}
-                    self.inner.$name($($arg),*).await
+                    let read = self.inner.$name($($arg),*).await;
+                    self.faults.read_account(stringify!($name)).await;
+                    read
                 }
             )*
         }
@@ -1601,6 +1721,16 @@ insert_bulk_list(owner: signxline_store::Owner, list: &signxline_store::BulkList
 replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &str) -> Result<bool, StoreError>;
 delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
 audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
+}
+forward_tx! { AccountSettingsTx,
+    lock_account_settings(account: AccountId) -> Result<Value, StoreError>;
+    set_account_settings(account: AccountId, settings: &Value) -> Result<(), StoreError>;
+    append_account_change(change: &AccountChange) -> Result<u64, StoreError>;
+    account_changes(account: AccountId) -> Result<Vec<(u64, AccountChange)>, StoreError>;
+    account_setup(account: AccountId) -> Result<signxline_store::AccountSetup, StoreError>;
+    insert_account_field(field: &AccountFieldRow) -> Result<u32, StoreError>;
+    update_account_field(field: &AccountFieldRow) -> Result<bool, StoreError>;
+    delete_account_field(account: AccountId, field_id: u32) -> Result<bool, StoreError>;
 }
 forward_tx! { WorkflowTx,
 notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;
@@ -1822,12 +1952,6 @@ fault_tx! {
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
     envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Option<EnvelopePrepRow>, StoreError>;
-    set_envelope_prep(
-        account: AccountId,
-        viewer: &Viewer,
-        envelope: EnvelopeId,
-        prep: &EnvelopePrepRow,
-    ) -> Result<bool, StoreError>;
     document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Vec<DocumentPrepRow>, StoreError>;
     set_document_prep(

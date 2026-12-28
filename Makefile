@@ -1,4 +1,4 @@
-.PHONY: dev test test-pg test-s3 test-convert test-corpus test-validators fuzz conformance conformance-prepare conformance-test conformance-selftest conformance-matrix \
+.PHONY: dev test test-pg test-s3 test-convert test-corpus test-corpus-pdf test-corpus-complete test-validators fuzz conformance conformance-prepare conformance-test conformance-selftest conformance-matrix \
 	lint deny api api-spec api-check desktop-lint desktop-test desktop-deny \
 	desktop-dev desktop-page desktop-notices desktop-package desktop-start-test \
 	desktop-update-test signing-ui signing-ui-lint signing-ui-test signing-ui-size signing-ui-e2e signing-ui-speed signing-ui-deny
@@ -109,9 +109,15 @@ test-convert:
 
 # Fetch the PDFs of the corpus, check them and run them. Needs the network once.
 # The files that are made in code run in `make test`.
-test-corpus: console
+# CI runs its two parts side by side.
+test-corpus: test-corpus-pdf test-corpus-complete
+
+test-corpus-pdf:
 	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-pdf --test corpus -- --ignored
+
+test-corpus-complete: console
+	bash scripts/fetch-pdf-corpus.sh --verify
 	cargo test --release -p signxline-api --test complete fetched_corpus_completes -- --ignored
 
 # Seal test files and judge them with pyHanko, EU DSS and veraPDF, in containers
@@ -344,7 +350,7 @@ signing-ui-size: $(SIGNING_UI_PAGE)
 # Build after the page so the real server embeds the files we just checked.
 signing-ui-e2e: signing-ui-size
 	cargo build --locked -p signxline
-	cd $(SIGNING_UI) && SIGNXLINE_BIN="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/signxline" npm run e2e -- $(if $(BROWSER),--project="$(BROWSER)-*")
+	cd $(SIGNING_UI) && SIGNXLINE_BIN="$(abspath $(or $(CARGO_TARGET_DIR),target))/debug/signxline" npm run e2e -- $(if $(BROWSER),--project="$(BROWSER)-*") $(if $(SHARD),--shard=$(SHARD))
 
 # How long a slow phone needs until a page with an image and 50 fields can be used. Only
 # for whoever wants to know: the times depend on the CPU, the RAM and the load of this

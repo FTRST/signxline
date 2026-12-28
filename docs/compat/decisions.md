@@ -1720,8 +1720,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     a preparation past the send budget, unless it was waiting for a free
     worker slot: that is the server's state and not the document's, so the
     send answers `503` with `Retry-After: 5` and no body, as a page image
-    does (D-0148), and may be tried again. For tabs added after a send, the
-    item still fails with `UNABLE_TO_LOAD_DOCUMENT`.
+    does (D-0148), and may be tried again. Tabs added after a send
+    (through `…/tabs` or `…/recipients`) answer the same way: the whole
+    call `503` while it waited for a slot, and the item
+    `UNABLE_TO_LOAD_DOCUMENT` otherwise.
     `ANCHOR_TAG_PROCESSING_FAILURE` when
     a document's anchor search fails or passes a limit; too many matches
     or form fields are `INVALID_REQUEST_PARAMETER`, as the tab limit is;
@@ -1824,7 +1826,10 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     document, 10 s and 15 s for a page request. Three kinds of slot run
     them: 2 for sends and tabs after the send, 1 for the job, 2 for page
     images, so that neither page requests nor the job can hold the slots a
-    send waits for.
+    send waits for. One account holds at most half of the send slots,
+    rounded up, as for the job (#73): its sends, tabs after a send and
+    completion trials wait for its share, and that wait counts as waiting
+    for a slot (`503`), so one account cannot keep the others waiting.
   - **Platforms.** Where memory cannot be limited (any system but Linux),
     `serve` refuses to start unless `render.allow_unenforced_memory_limit`
     is true.
@@ -2786,7 +2791,7 @@ explicit opt-out.
 - **Status:** Built in Plan 2.3.
 - **Decision:** Apply named edits together against the browser's revision.
   Preparation alone leaves that revision unchanged. Check the prepared pages,
-  changes and mail again at confirmation. Keep request receipts for 24 hours.
+  account rules, changes and mail again at confirmation. Keep request receipts for 24 hours.
 - **Rationale:** Retrying after a lost reply must never send twice or overwrite
   another editor's work.
 - **Sources:** Sending console design §3 and [Envelopes update](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/update/).
@@ -3119,3 +3124,108 @@ the guest's turn. Reminders go to the host until the guest has signed.
 Only the sender and the admins of the account manage an envelope's workflow, and
 only its sender sends it in bulk. Work in the background checks the sender again.
 A sender who has left holds up what still waits for them, never a deadline.
+
+## D-0350 Classes of account settings
+
+- **Basis:** signxline's own choice.
+- **Decision:** Each property of the contract's settings, tab settings and password
+  rules is enforced, fixed or not offered. An enforced one works from the moment it is
+  stored. A fixed one shows what the server does anyway. GET leaves out the rest.
+  A PUT may send back every value that GET shows. Any other value of a fixed property,
+  and any value of one that isn't offered, is `NOT_IMPLEMENTED_IN_THIS_RELEASE` with its
+  name, and nothing of the call is stored. `null` and `…Metadata` count as not sent.
+- **Rationale:** An admin relies on what the server confirms, so nothing without an
+  effect is stored. This is stricter than D-0005, which still covers names that the
+  contract doesn't have.
+
+## D-0351 Enforced account settings
+
+- **Basis:** the published API description, for the names, the bounds and
+  `expirations.expireEnabled`; the page on common errors, for
+  `ACCOUNT_LACKS_PERMISSIONS`; else signxline's own choice.
+- **Decision:** An account has a date format for signing, defaults for expiry and
+  reminders, a default for `envelopeIdStamping`, a format for access codes, and switches
+  for bulk sending and embedded signing. Without a change by an admin all of them are
+  what the server did before.
+  - Six date formats are taken, those that fit a date in ten characters. An operator's
+    other format stays valid. A change counts for everyone who signs after it.
+  - An envelope whose own `expireEnabled` isn't `true` gets the account's expiry and
+    warning. Without a `notification`, or with `useAccountDefaults`, it gets the
+    reminders too. A draft follows the account until it is sent. After the send an
+    envelope keeps what it was sent with, unless a PUT asks for `useAccountDefaults`.
+    This extends D-0252. An account that sets no expiry follows
+    `api.default_expiry_days`.
+  - The format of access codes counts for codes that are set after it, of at most 50
+    characters. The error names the field, never the code or what it lacks.
+  - A feature that is off answers `ACCOUNT_LACKS_PERMISSIONS`. What is out keeps
+    working: accepted bulk copies go out and embedded signers can still sign.
+- **Rationale:** Signers must not be stranded by a change they can't see.
+
+## D-0352 Password rules
+
+- **Basis:** the published API description and the page of the update operation, for the
+  types, the bounds and the defaults; else signxline's own choice.
+- **Decision:** `basic` asks for 6 characters. `medium` asks for 7, with an upper and a
+  lower case letter and a digit or special character. `strong` asks for 9, with all
+  four. `custom` has values of its own. A value that contradicts a named type is
+  `INVALID_REQUEST_PARAMETER`, so whoever changes the type leaves the others out. While
+  a rule on special characters is on, a password can't hold `<`, `>` or a space. This
+  goes for `medium` and `strong` too.
+
+  A new password has to pass the rules of every account that its user is in. Passwords
+  that are set stay valid, and sign-in checks no rules. The operator can't set one of
+  less than six characters any more. Expiry is refused, as users can't change their
+  password yet. Lockout isn't offered (D-0128).
+- **Rationale:** Only hashes are kept, so existing passwords can't be checked.
+
+## D-0353 Account custom fields
+
+- **Basis:** the published API description, for the lengths and for required fields; else
+  signxline's own choice.
+- **Decision:** An account has at most 100 fields, with IDs from 1,000,000,000 that are
+  never used again. Every new envelope gets a copy of each. The sender sets a copy by its
+  `fieldId`, or by its name and kind, and then it has the sender's `fieldId` if there is
+  one. The account decides `show`, `required` and the items. Without a value the
+  account's stays. Another name or kind, or the same field twice, is
+  `INVALID_REQUEST_PARAMETER`.
+
+  What the account requires at the time of a send must have a value in the envelope, in
+  each copy of a bulk send too. Else the send is `ENVELOPE_IS_INCOMPLETE` and names the
+  account's `fieldId`. A list needs one of the account's items, also when the sender has
+  changed those of the envelope. After the send a field that the account requires at that
+  moment can't be emptied, renamed or deleted. What was required at the send isn't kept.
+  `required` on a field that only the envelope has is without effect, as before.
+  Deleting a field of the account leaves the copies. POST and PUT answer with the one
+  field. This extends D-0135.
+- **Rationale:** Required fields of the envelope's own aren't enforced, as clients send
+  them today without a value.
+
+## D-0354 Tab settings
+
+- **Basis:** the published API description, for the names; else signxline's own choice.
+- **Decision:** Text, checkbox, radio, list, note and numerical fields can each be turned
+  off. A field of such a type can't be added: a create fails with
+  `ACCOUNT_LACKS_PERMISSIONS`, other calls answer it on the item. A form field that
+  `transformPdfFields` would make into one fails its document. Fields that are there can
+  be changed, sent and filled. This extends D-0145 and D-0147.
+- **Rationale:** Leaving out a form field would change what the signer is asked.
+
+  A document's form fields are read when it is prepared. If that happens only at the
+  send, as in a bulk copy, the switch of that moment counts.
+
+## D-0355 Changing account settings
+
+- **Basis:** the page on password rules, which asks for an admin; the settings page, which
+  documents partial updates; else signxline's own choice.
+- **Decision:** Admins write, every member reads. A write changes what it names and keeps
+  the rest, all or nothing. Two admins who change different properties both succeed, and
+  for the same one the last wins. Each write that changes something leaves a record
+  with who, when, from where, and the old and new values. The API has no operation to
+  read it, so the operator reads it in the table `account_change`.
+- **Rationale:** The contract has no version of the settings to compare.
+
+## D-0356 Audit events and `locale`
+
+- **Basis:** signxline's own choice.
+- **Decision:** `AuditEvents_GetAuditEvents` is complete since Plan 1.3 (D-0137). Its
+  `locale` is ignored: the messages are signxline's own and in English.

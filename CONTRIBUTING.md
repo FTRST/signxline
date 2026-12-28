@@ -46,7 +46,7 @@ each platform. The server and its checks need none of it.
 | `make conformance-prepare` | Fetches DocuSign's example programs at pinned commits, and builds the server's image. Repeat it after each change of the server: an older image is refused. Add `LANG=node` for one language |
 | `make conformance` | Starts the server from that image without a way out to the internet, and runs those programs against it unchanged. Takes `LANG` and `SCENARIO`. The report and its logs go to `tests/conformance/.cache/report`. Scenarios that need an unfinished plan are not run, and the others use envelopes that the harness makes, so until then a run without a failure ends with status 3 |
 | `make conformance-test` | Tests that harness itself, after `make conformance-prepare`, or after that command with `LANG=node`, with `LANG=python`, with `LANG=java` and with `LANG=csharp` |
-| `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it |
+| `make test-corpus` | Fetches the PDF corpus of `signxline-pdf` at pinned commits and runs it; `make test-corpus-pdf` and `make test-corpus-complete` run one part |
 | `make test-validators` | Seals test files and judges them with pyHanko, EU DSS and veraPDF in containers |
 | `make fuzz` | Fuzzes `signxline-pdf` and the JSON bodies of `signxline-api`, one minute per target; needs a nightly toolchain and cargo-fuzz (see the `Makefile`) |
 | `make lint` | `cargo fmt --check` and `cargo clippy` with warnings as errors |
@@ -81,6 +81,13 @@ into jobs that run side by side, or find out what makes it slow, before you
 add to it. A new kind of suite gets a job of its own. This is a rule for
 planning: the `timeout-minutes` of a job is higher, and only ends one that
 hangs.
+
+The Rust tests are divided into tracks, one job for each and per database.
+`scripts/test-track.mjs` has the list. `node scripts/test-track.mjs --list`
+shows what each runs, and `node scripts/test-track.mjs api` runs one. A new
+crate or test file gets into a track by itself; move it when that track comes
+close to 15 minutes. The signing page's browser tests run in two halves per
+browser, and the PDF corpus in two parts.
 
 ### Tests that depend on speed
 

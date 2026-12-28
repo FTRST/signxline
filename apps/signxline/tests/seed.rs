@@ -8,7 +8,7 @@ use std::sync::Arc;
 use assert_cmd::Command;
 use signxline::admin::{hash_password, verify_password};
 use signxline::seed::{SeedReport, apply_seed, parse_seed};
-use signxline::{Boot, bootstrap};
+use signxline::{App, Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_store::Role;
 
@@ -128,9 +128,12 @@ async fn seed_updates_changed_name() {
 async fn seed_keeps_account_key() {
     let dir = tempfile::tempdir().unwrap();
     let app = common::app(dir.path()).await;
-    apply_seed(&app, &parse_seed(&seed_yaml("Example Co", "pw")).unwrap())
-        .await
-        .unwrap();
+    apply_seed(
+        &app,
+        &parse_seed(&seed_yaml("Example Co", "pw-one")).unwrap(),
+    )
+    .await
+    .unwrap();
     let id: AccountId = A1.parse().unwrap();
     let before = app
         .store
@@ -141,9 +144,12 @@ async fn seed_keeps_account_key() {
         .await
         .unwrap()
         .unwrap();
-    apply_seed(&app, &parse_seed(&seed_yaml("Renamed Co", "pw")).unwrap())
-        .await
-        .unwrap();
+    apply_seed(
+        &app,
+        &parse_seed(&seed_yaml("Renamed Co", "pw-one")).unwrap(),
+    )
+    .await
+    .unwrap();
     let after = app
         .store
         .begin()
@@ -696,9 +702,28 @@ async fn two_seeds_at_once_make_one_configuration() {
 async fn account_dates() {
     let dir = tempfile::tempdir().unwrap();
     let app = common::app(dir.path()).await;
+    dates_of_the_operator(&app, dir.path()).await;
+}
+
+#[tokio::test]
+async fn account_dates_on_postgres() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    dates_of_the_operator(&app, dir.path()).await;
+    drop(app);
+    schema.drop().await;
+}
+
+/// The seed and `account set` change the dates of an account, and record it.
+async fn dates_of_the_operator(app: &signxline::App, dir: &std::path::Path) {
     let account = A1.parse().unwrap();
     let seed=parse_seed(&format!("accounts:\n  - id: {A1}\n    name: First\n    dateFormat: yyyy-MM-dd\n    timeZone: Asia/Tokyo\n  - id: {A2}\n    name: Second\n")).unwrap();
-    apply_seed(&app, &seed).await.unwrap();
+    apply_seed(app, &seed).await.unwrap();
     let mut tx = app.store.begin().await.unwrap();
     let first = tx.account_dates(account).await.unwrap();
     assert_eq!(first.date_format, "yyyy-MM-dd");
@@ -709,13 +734,13 @@ async fn account_dates() {
     tx.rollback().await.unwrap();
     let cfg = &app.config;
     let key = cfg.crypto.master_key.as_ref().unwrap().expose();
-    let yaml = dir.path().join("c.yaml");
+    let yaml = dir.join("c.yaml");
     std::fs::write(
         &yaml,
         format!(
             "store:\n  url: {}\nblobs:\n  kind: disk\n  path: {}\ncrypto:\n  master_key: {key}\n",
             cfg.store.url,
-            dir.path().join("blobs").display()
+            dir.join("blobs").display()
         ),
     )
     .unwrap();
@@ -736,4 +761,133 @@ async fn account_dates() {
     let after = tx.account_dates(account).await.unwrap();
     assert_eq!(after.time_zone, "UTC");
     assert_eq!(after.date_format, "yyyy-MM-dd");
+    tx.rollback().await.unwrap();
+
+    // The formats of the seed and of the command are recorded without a user. The
+    // time zone isn't, nor is what changes nothing.
+    apply_seed(app, &seed).await.unwrap();
+    for format in ["dd.MM.yyyy", "dd.MM.yyyy", "dd-MM"] {
+        let set = Command::cargo_bin("signxline")
+            .unwrap()
+            .arg("--config")
+            .arg(&yaml)
+            .args(["account", "set", "--account", A1, "--date-format", format])
+            .output()
+            .unwrap();
+        assert_eq!(set.status.success(), format == "dd.MM.yyyy");
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    let changes = tx.account_changes(account).await.unwrap();
+    let formats = changes.iter().map(|(seq, change)| {
+        assert_eq!((&change.actor, &change.client_ip), (&None, &None));
+        assert_eq!(change.action, "settings");
+        let format = &change.details["signDateFormat"];
+        (
+            *seq,
+            format["old"].as_str().unwrap(),
+            format["new"].as_str().unwrap(),
+        )
+    });
+    assert_eq!(
+        formats.collect::<Vec<_>>(),
+        [
+            (1, "MM/dd/yyyy", "yyyy-MM-dd"),
+            (2, "yyyy-MM-dd", "dd.MM.yyyy")
+        ]
+    );
+    assert_eq!(tx.account_changes(A2.parse().unwrap()).await.unwrap(), []);
+}
+
+/// Sets the password rules of an account.
+async fn set_rules(app: &App, account: &str, rules: serde_json::Value) {
+    let mut tx = app.store.begin().await.unwrap();
+    let settings = serde_json::json!({"version": 1, "password": rules});
+    let account = account.parse().unwrap();
+    tx.set_account_settings(account, &settings).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// The rules of every account count that the user is in when the command ends.
+#[tokio::test]
+async fn new_passwords_pass_the_rules_of_every_account() {
+    use signxline::admin::{AdminError, create_account, create_user_with_password};
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let create = async |email: &str, password: &str, account: Option<AccountId>| {
+        let password = Some(Secret(password.into()));
+        let role = account.map(|account| (account, Role::Sender));
+        create_user_with_password(&app, email, "U", password, role).await
+    };
+    let strict = create_account(&app, "Strict", None).await.unwrap();
+    let strong = serde_json::json!({"passwordStrengthType": "strong"});
+    set_rules(&app, &strict.to_string(), strong).await;
+
+    let short = create("a@example.test", "12345", None).await.unwrap_err();
+    assert!(matches!(short, AdminError::WeakPassword { .. }), "{short}");
+    create("a@example.test", "123456", None).await.unwrap();
+    let weak = create("b@example.test", "marker-123456", Some(strict)).await;
+    let weak = weak.unwrap_err().to_string();
+    assert!(weak.contains("b@example.test"), "{weak}");
+    assert!(weak.contains("upper case"), "{weak}");
+    assert!(!weak.contains("marker"), "{weak}");
+    // Nothing of it was written.
+    let mut tx = app.store.begin().await.unwrap();
+    assert!(
+        tx.find_user_by_email("b@example.test")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(tx);
+    create("b@example.test", "Marker-123456", Some(strict))
+        .await
+        .unwrap();
+
+    // A seed that adds the user to both accounts.
+    let two = |password: &str| {
+        let seed = seed_yaml("Example Co", password);
+        let member = format!(
+            "memberships:\n  - {{user: {U1}, account: {strict}, default: false, role: sender}}\n"
+        );
+        parse_seed(&seed.replacen("memberships:\n", &member, 1)).unwrap()
+    };
+    let refused = apply_seed(&app, &two("marker-123456")).await.unwrap_err();
+    let refused = refused.to_string();
+    assert!(refused.contains("upper case"), "{refused}");
+    assert!(!refused.contains("marker"), "{refused}");
+    let mut tx = app.store.begin().await.unwrap();
+    assert!(tx.get_account(A1.parse().unwrap()).await.unwrap().is_none());
+    drop(tx);
+    apply_seed(&app, &two("Marker-123456")).await.unwrap();
+}
+
+/// Rules are about the next password. The same seed goes on working.
+#[tokio::test]
+async fn an_old_password_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    apply_seed(
+        &app,
+        &parse_seed(&seed_yaml("Example Co", "pw-one")).unwrap(),
+    )
+    .await
+    .unwrap();
+    // As the versions before let the operator set it.
+    let user: UserId = U1.parse().unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    let mut row = tx.get_user(user).await.unwrap().unwrap();
+    row.password_hash = Some(hash_password(&Secret("old".into())).unwrap());
+    tx.upsert_user(&row).await.unwrap();
+    tx.commit().await.unwrap();
+    let strong = serde_json::json!({"passwordStrengthType": "strong"});
+    set_rules(&app, A1, strong).await;
+
+    let same = parse_seed(&seed_yaml("Renamed Co", "old")).unwrap();
+    assert_eq!(apply_seed(&app, &same).await.unwrap(), report(0, 1, 5));
+    let mut tx = app.store.begin().await.unwrap();
+    let hash = tx.get_user(user).await.unwrap().unwrap().password_hash;
+    assert!(verify_password(&hash.unwrap(), "old"));
+    drop(tx);
+    let new = parse_seed(&seed_yaml("Renamed Co", "new")).unwrap();
+    assert!(apply_seed(&app, &new).await.is_err());
 }

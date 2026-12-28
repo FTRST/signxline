@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { disabledField } from "./strings";
 import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, prepare, type DocumentInfo, type Edit } from "./api";
@@ -96,7 +97,7 @@ async function again() {
       <li v-for="(file, index) in documents" :id="`file-${file.id}`" :key="file.id" tabindex="-1">
         <p>
           <bdi>{{ visible(file.name) }}</bdi> · {{ words.states[file.state] }}
-          <span v-if="file.error">{{ visible(file.error) }}</span>
+          <span v-if="file.error">{{ file.error === "ACCOUNT_LACKS_PERMISSIONS" ? disabledField : visible(file.error) }}</span>
           {{ file.remedy && file.state === "failed" ? words.remedies[file.remedy] : "" }}
         </p>
         <button type="button" :disabled="locked || !index" @click="move(index, -1)">{{ words.up(visible(file.name)) }}</button>

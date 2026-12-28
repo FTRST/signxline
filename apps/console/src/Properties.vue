@@ -46,6 +46,7 @@ watch(form, now => {
   keep(props.work, touched.value ? copy(now) : now.id, stored.value);
 }, { deep: true });
 
+const offered = computed(() => props.work.base?.fieldTypes.some(t => t.type === (props.field.groupId ? "radioGroup" : props.field.type)));
 const has = (name: string) => applicable(props.field.type).includes(name);
 const list = computed(() => props.field.type === "list");
 const wrong = computed(() => touched.value ? problem(props.field.type, form.value) : undefined);
@@ -138,7 +139,7 @@ function apply() {
           </li>
         </ol>
         <label><input type="radio" name="first" :checked="!options.some(o => o.selected)" @change="choose(-1)" /> {{ words.none }}</label>
-        <button type="button" :disabled="locked || (!list && !room)" @click="more">{{ words.more }}</button>
+        <button type="button" :disabled="locked || (!list && (!offered || !room))" @click="more">{{ words.more }}</button>
         <p v-if="!list && page && !room">{{ words.full }}</p>
       </fieldset>
       <p v-if="wrong" role="alert">{{ words.problems[wrong] }}</p>
@@ -146,7 +147,7 @@ function apply() {
         <p v-if="warning" role="alert">The settings for “{{ stored.label }}” changed. Apply again to replace them.</p>
         <button :disabled="!touched || !!wrong">{{ words.apply }}</button>
         <button type="button" :disabled="!touched" @click="form = copy(stored)">{{ words.reset }}</button>
-        <button v-if="allowed(work.base?.rights ?? [], 'duplicate')" type="button" :disabled="locked || !page" @click="emit('duplicate')">{{ words.duplicate }}</button>
+        <button v-if="offered && allowed(work.base?.rights ?? [], 'duplicate')" type="button" :disabled="locked || !page" @click="emit('duplicate')">{{ words.duplicate }}</button>
         <button v-if="allowed(work.base?.rights ?? [], 'delete')" type="button" :disabled="locked" @click="emit('remove')">{{ words.remove }}</button>
         <p v-if="field.groupId">{{ words.whole }}</p>
       </div>

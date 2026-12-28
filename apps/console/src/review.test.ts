@@ -57,7 +57,9 @@ async function open(start: api.Snapshot, answers: (Response | object)[]) {
 const shown = (root: HTMLElement) => (root.querySelector("section") as HTMLElement).textContent!;
 
 it("review waits for the files, then shows who is told what and when", async () => {
-  const { root, asked, press, close } = await open(base, [full]);
+  const { root, asked, press, close } = await open(base, [{ ...full,
+    // The account's defaults have changed since the draft was loaded.
+    notice: { defaults: true, remind: true, delay: 2, repeat: 3, expire: false, days: 30, warn: 5 } }]);
   try {
     await press("Review before sending");
     await vi.waitFor(() => expect(shown(root)).toContain("being prepared"));
@@ -69,7 +71,7 @@ it("review waits for the files, then shows who is told what and when", async () 
       .toEqual(["/console/api/envelopes/a/review", "POST", '{"action":"send"}', '"1"']);
     const text = shown(root);
     for (const part of ["Your own application has to open", "Has to enter an access code", "Private", "Two\nlines", "Copy subject", "Copy message", "Within a few minutes", "Only if the rule", "lease.pdf · 1 page",
-      "Text · Jo · Page 1: This field overlaps", "Invitation: Jo", "Completed files: Pat", "Expires:", "Reminder · Jo", "1 field"]) expect(text).toContain(part);
+      "Text · Jo · Page 1: This field overlaps", "Invitation: Jo", "Completed files: Pat", "Expires:", "Reminder · Jo", "1 field", "First reminder after 2 days, then every 3 days."]) expect(text).toContain(part);
     expect(text).not.toContain("secret");
     // The editor can't change what is under review.
     expect((root.querySelector("form")!.closest("div[style]") as HTMLElement).style.display).toBe("none");
@@ -82,6 +84,7 @@ it("review waits for the files, then shows who is told what and when", async () 
 
 it("review names each error, leads to it and offers no confirmation", async () => {
   const errors: api.Problem[] = [
+    { target: "envelope", path: "Order ID", message: "requiredCustomField" },
     { target: "person", path: "2", message: "role" }, { target: "text", path: "t", message: "missing" },
     { target: "field", path: "f", message: "clipped" }, { target: "envelope", path: "", message: "NEW_CODE" },
   ];
@@ -90,7 +93,7 @@ it("review names each error, leads to it and offers no confirmation", async () =
     await press("Review before sending");
     await vi.waitFor(() => expect(shown(root)).toContain("put right first"));
     const text = shown(root);
-    for (const part of ["Jo has a role without a name", "“Sign” may be the missing text", "Text · Jo · Page 1 The text doesn't fit", "refused it: NEW_CODE"]) {
+    for (const part of ["Jo has a role without a name", "“Sign” may be the missing text", "Text · Jo · Page 1 The text doesn't fit", "refused it: NEW_CODE", "Order ID", "application or an administrator"]) {
       expect(text).toContain(part);
     }
     expect(text).not.toContain("can be sent");

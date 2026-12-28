@@ -8,7 +8,7 @@ use signxline_core::tabs::transform::{
     FieldRecord, FieldRecordKind, Fragment, RecipientRef, SenderLabel, SenderTab, TransformError,
     Transformed, fragment, map_fields, transform_recipient,
 };
-use signxline_core::tabs::{Placement, Tab, TabType};
+use signxline_core::tabs::{Placement, Tab, TabSwitches, TabType};
 
 const BOUNDS: Rect = Rect {
     x: 72.0,
@@ -45,7 +45,7 @@ fn text(name: &str, value: Option<&str>) -> FieldRecord {
 }
 
 fn map(fields: &[FieldRecord]) -> Result<Transformed, TransformError> {
-    map_fields(1, fields, &BTreeMap::new(), 1)
+    map_fields(1, fields, &BTreeMap::new(), 1, &TabSwitches::ON)
 }
 
 fn map_with(
@@ -56,7 +56,7 @@ fn map_with(
         .into_iter()
         .map(|(l, s)| (l.to_owned(), s))
         .collect::<BTreeMap<_, _>>();
-    map_fields(1, fields, &labels, 1)
+    map_fields(1, fields, &labels, 1, &TabSwitches::ON)
 }
 
 fn sender(tab_type: TabType, has_value: bool, list_values: &[&str]) -> SenderLabel {
@@ -679,4 +679,23 @@ fn widget_without_size() {
     for f in [required, typed] {
         assert_eq!(path(map(&[f])), "fields[0].width");
     }
+}
+
+/// Only what would make a tab of its type fails.
+#[test]
+fn a_switched_off_type_fails() {
+    let off = TabSwitches {
+        text: false,
+        ..TabSwitches::ON
+    };
+    let map =
+        |fields: &[FieldRecord], labels: &BTreeMap<_, _>| map_fields(1, fields, labels, 1, &off);
+    let none = BTreeMap::new();
+    let tab_type = TabType::Text;
+    let failed = Err(TransformError::SwitchedOff { tab_type });
+    assert_eq!(map(&[text("A", None)], &none), failed);
+    let ignored = text("DocusignIgnoreTransform", None);
+    assert!(map(&[ignored], &none).is_ok());
+    let labels = BTreeMap::from([("A".to_owned(), sender(TabType::Text, false, &[]))]);
+    assert!(map(&[text("A", Some("v"))], &labels).is_ok());
 }

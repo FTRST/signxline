@@ -82,6 +82,10 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
   example. The pages for filling in, sending and editing them are Plans 2.3 and 4.3.
 
+- Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
+  codes, types of fields, password rules, and custom fields of the account. There
+  is no page for it yet.
+
 The desktop app (sub-project 4) has begun too, in
 [`apps/desktop`](apps/desktop/README.md). It starts on Linux, macOS and
 Windows, shows what it is, and has the code for updates and packages. It
@@ -263,8 +267,15 @@ it.
   and no environment variable.
 - **Envelope expiry.** New sends expire after 120 days by default. Set
   `api.default_expiry_days` to 1–3650 days or 0 to disable the default.
-  Senders can override it with `notification.expirations`. Changes to the
-  installation setting leave sent envelopes alone.
+  An admin of an account can set another default for it, and senders can
+  override both with `notification.expirations`. No change of a default touches
+  sent envelopes.
+- **Account settings.** The admins of an account change them over the API
+  (`/settings`, `/settings/tabs`, `/settings/password_rules` and `/custom_fields`);
+  the [matrix](docs/compat/matrix.md) lists what works. New passwords have to keep
+  the rules of every account of the user, with at least six characters. The
+  table `account_change` records who changed what. A `date_format` in a seed file
+  overwrites the admin's choice on each run, so leave it out if they should choose.
 - **Planned sends, delays, reminders and deadlines** need a process of role `worker`
   or `all`. While none runs, they wait and are made up for later; a link stops at
   the deadline all the same. Keep the clocks of all hosts in step. If a mail
@@ -294,13 +305,17 @@ it.
   page request, each 1 to 600 seconds. A page request that finds no free
   slot within `image_wall_secs` gets `503`. Before accepting a send the
   server tries completion with the longest values. Documents share the
-  send slots with other requests. The trials of a process share a budget of
+  send slots with other requests. One account holds at most half of the send
+  slots, rounded up (1 with the default of 2): its sends, its tabs added after
+  a send and its trials wait for its own share, so one account cannot hold
+  every slot. The trials of a process share a budget of
   1 GiB, estimated from the sizes of the documents and fields and 256 MiB for
   each additional document in flight. So even with more slots one trial
-  runs at most four documents at once. The
+  runs at most four documents at once, and no more than its account's share. The
   certificate and combined files follow in order. The trial adds 50 ms
   per page (up to 100 s) to the send deadline. Waiting for memory and
-  slots counts towards that deadline. A timeout returns `503`. A process of role
+  slots counts towards that deadline. A timeout while waiting for a slot
+  returns `503`, also for tabs added after a send. A process of role
   `api` has the send and image slots, one of role `worker` the job slots,
   and one of role `all` all three, so the children of one process use at
   most the sum of its slots times `memory_mib`: with the defaults 10 GiB

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { codeError } from "./strings";
 import { allowed } from "./rights";
 import { computed, nextTick, ref } from "vue";
 import { affected, LostSession, turns, type Edit, type Person, type PersonEdit } from "./api";
@@ -57,6 +58,7 @@ function open(person?: Person) {
   const work = props.work;
   leaving.value = undefined;
   tried.value = false;
+  work.badCode = false;
   work.form = { before: JSON.stringify(person), id: person?.id, kind: person?.kind ?? "signer", name: person?.name ?? "", email: person?.email ?? "",
     order: String(person?.order ?? Math.max(0, ...people.value.map(p => p.order)) + 1), code: "", clear: false };
   return show();
@@ -89,6 +91,7 @@ async function apply() {
   else if (typed.code) edit.accessCode = typed.code;
   void close();
   await save(edit);
+  if (props.work.badCode) await show();
 }
 function ask(person: Person) {
   const work = props.work;
@@ -143,6 +146,7 @@ async function remove() {
         <label>{{ words.email }} <input v-model="form.email" name="email" type="text" inputmode="email" autocomplete="off" /></label>
         <label>{{ words.order }} <input v-model="form.order" name="order" type="text" inputmode="numeric" autocomplete="off" /></label>
         <label>{{ words.code }} <input v-model="form.code" name="code" autocomplete="off" :disabled="form.clear" /></label>
+        <p v-if="work.badCode" role="alert">{{ codeError }}</p>
         <template v-if="people.some(p => p.id === form?.id && p.hasCode)">
           <p>{{ words.keep }}</p>
           <label><input v-model="form.clear" name="clear" type="checkbox" /> {{ words.clear }}</label>

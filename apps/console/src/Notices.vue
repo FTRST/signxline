@@ -7,7 +7,7 @@ import { effect, labels } from "./strings";
 const props = defineProps<{ work: Work }>();
 const emit = defineEmits<{ store: [] }>();
 const words = {
-  defaults: "Use the settings of this server", remind: "Send reminders", delay: "Days until the first reminder",
+  defaults: "Use the account’s defaults", remind: "Send reminders", delay: "Days until the first reminder",
   repeat: "Days between further reminders (0 for only one reminder)", expire: "Set a deadline for this envelope",
   days: "Days until it expires", warn: "Days between the warning and the deadline (0 for no warning)",
   invalid: "Enter whole numbers from 0 to 3650. The warning has to come after the start and before the deadline.",

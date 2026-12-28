@@ -22,6 +22,7 @@ export interface Work {
   fileChanged?: boolean;
   // A person being typed, not applied yet.
   form?: PersonForm;
+  badCode?: boolean;
   // Settings of fields being typed, by the field's ID, not applied yet.
   originals?: Record<string, PropertiesEdit>;
   settings?: Record<string, PropertiesEdit>;
@@ -227,6 +228,7 @@ export function enqueue(id: string, edits: Edit[]): void {
   const work = works.get(id);
   if (!work || work.staging) return;
   work.refused = false;
+  work.badCode = false;
   work.pending = merge(work.pending, edits)
     .filter((e, i, all) => needed(work, e, i, all));
   if (work.state === "saving" || work.halted) return;
@@ -440,6 +442,19 @@ async function refused(work: Work, error: unknown) {
   else if (work.attempt?.confirmed) return;
   else if (error.status === 412 || error.code === "ENVELOPE_INVALID_STATUS") await halt(work, "changed");
   else {
+    if (error.badCode) {
+      release(work);
+      // The person's form comes back with it, also if the save was a later attempt.
+      const coded = (e: Edit): e is PersonEdit => e.op === "person" && !!e.accessCode;
+      const edit = work.pending.find(coded);
+      const now = work.base?.people.find(p => p.id === edit?.id);
+      if (edit) work.form ??= { before: JSON.stringify(now), id: edit.id, kind: edit.kind, name: edit.name, email: edit.email,
+        order: String(edit.order), code: edit.accessCode!, clear: false };
+      work.pending = work.pending.filter(e => !coded(e));
+      work.badCode = true;
+      work.state = edited(work) ? "unsaved" : "saved";
+      return;
+    }
     refuse(work);
   }
 }
@@ -523,6 +538,8 @@ export function gone(id: string) {
   release(item);
   item.base = item.fresh = item.upload = item.form = item.settings = item.originals = undefined;
   item.revision = "";
+  // Nobody can send it any more.
+  item.pending = item.pending.map(e => e.op === "person" ? { ...e, accessCode: undefined } : e);
   if (!item.pending.length) return abandon(id);
   item.state = "conflict";
   item.halted = "gone";

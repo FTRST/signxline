@@ -81,7 +81,7 @@ function cancelReads() {
 
 export class LostSession extends Error {}
 export class Refused extends Error {
-  constructor(readonly status: number, readonly code?: string, readonly wait?: number) { super(String(status)); }
+  constructor(readonly status: number, readonly code?: string, readonly wait?: number, readonly badCode = false) { super(String(status)); }
   /** The server decided and changed nothing. After any other answer the outcome is unknown. */
   get final() { return this.status >= 400 && this.status < 500 && ![408, 425, 429].includes(this.status); }
 }
@@ -98,12 +98,15 @@ async function check(response: Response) {
   if (response.ok) return;
   if (response.status === 401) throw new LostSession("401");
   let code: string | undefined;
+  let badCode = false;
   try {
-    code = (await response.json()).errorCode;
+    const body = await response.json();
+    code = body.errorCode;
+    badCode = code === "INVALID_REQUEST_PARAMETER" && body.message?.endsWith(": accessCode");
   } catch { /* An error without a body, such as a 500. */ }
   if (response.status === 403 && code === "USER_LACKS_PERMISSIONS") throw new LostSession("403");
   const wait = Number(response.headers?.get("retry-after") ?? NaN);
-  throw new Refused(response.status, code, wait >= 0 ? wait : undefined);
+  throw new Refused(response.status, code, wait >= 0 ? wait : undefined, badCode);
 }
 
 export function accept(identity: Session) { current = identity; }
@@ -390,6 +393,8 @@ export interface Problem { target: "envelope" | "file" | "person" | "field" | "t
 export interface Review {
   token?: string; delivery: Delivery[]; mail: MailInfo[]; warnings: string[]; errors: Problem[];
   deadlines: { kind: string; at: string; person?: string }[];
+  /** What a send stores, by the account's settings of that moment. */
+  notice?: Notice;
 }
 
 /** Changes nothing on the server. */

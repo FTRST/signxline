@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LANGUAGES } from "./pins.mjs";
 import { required } from "./results.mjs";
-import { suiteTests, validate, orderOf, runParts } from "./sealed.mjs";
+import { suiteTests, validate, orderOf, ownOf, runOwn, runParts } from "./sealed.mjs";
 
 test("suite counts only successful tests and rejects empty or skipped output", () => {
   const pass = '{"name":"send","result":"pass"}';
@@ -89,4 +89,15 @@ test("a faulty example is kept as such, and nothing else is", async () => {
     assert.equal(item.cell.result, result);
     assert.equal(item.cell.reason, "why");
   }
+});
+
+test("our own checks run in a whole run or alone, never with one example or in prod", async () => {
+  assert.deepEqual([ownOf(), ownOf("settings"), ownOf("9"), ownOf(undefined, true)], [["settings"], ["settings"], [], []]);
+  assert.deepEqual(orderOf("settings"), []);
+  const item = () => ({ cell: { check: "settings", language: "node", result: "pass", reason: "", runs: [] }, logs: [] });
+  const [failed, skipped] = [item(), item()];
+  await runOwn([failed], async (check) => ({ entry: { result: "fail" }, reason: `no ${check}`, text: "" }), () => {});
+  assert.deepEqual([failed.cell.result, failed.cell.reason, failed.logs.length], ["fail", "no settings", 1]);
+  await runOwn([skipped], null, () => {});
+  assert.equal(skipped.cell.result, "not_run");
 });

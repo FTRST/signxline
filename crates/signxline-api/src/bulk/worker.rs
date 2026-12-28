@@ -11,7 +11,9 @@ pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(
         .as_str()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| JobFailure::Permanent("Invalid bulk copy".into()))?;
-    let error = match dispatch(state, child).await {
+    // On the heap: a send's future is too big for the stack of a thread, in a
+    // debug build.
+    let error = match Box::pin(dispatch(state, child)).await {
         Ok(()) => return Ok(()),
         Err(ApiError::Busy | ApiError::Internal) if !last => {
             return Err(JobFailure::Retry("Bulk copy unavailable".into()));
@@ -150,7 +152,10 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
     } else {
         tx.rollback().await.map_err(store_error)?;
     }
-    crate::envelopes::dispatch_child(&Target::new(state, &writer, child, None)).await
+    Box::pin(crate::envelopes::dispatch_child(&Target::new(
+        state, &writer, child, None,
+    )))
+    .await
 }
 
 fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<(), ApiError> {
@@ -166,10 +171,8 @@ fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<()
         .retain(|r| !r.name.eq_ignore_ascii_case("mailingListId"));
     for field in &mut f.custom_fields {
         field.envelope_id = child;
-        if let Some(v) = copy.custom_fields.iter().find(|v| v.name == field.name) {
-            field.value = v.value.clone();
-        }
     }
+    super::set_values(&mut f.custom_fields, copy);
     for (id, person) in ids.into_iter().zip(&copy.recipients) {
         let row = f
             .recipients

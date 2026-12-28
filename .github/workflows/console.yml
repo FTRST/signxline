@@ -114,3 +114,11 @@ jobs:
           else
             npm run e2e -- --project="$BROWSER-*" --shard="$SHARD/3"
           fi
+      # Its accounts and links are those of a test server that is gone.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: traces-${{ matrix.browser }}-${{ matrix.shard }}
+          path: apps/console/test-results
+          if-no-files-found: ignore
+          retention-days: 7

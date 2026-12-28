@@ -122,7 +122,7 @@ use signxline_core::geometry::{PageBox, on_page};
 use signxline_core::mail::{self, MailRecipient, MailSide, MailTo};
 use signxline_core::{AccountId, BlobId, EnvelopeId, TabId, UserId};
 use signxline_store::{
-    Account, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
+    Account, AccountFields, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow, BlobMeta, Checked,
     CustomFieldRow, DELIVER_MAIL_KIND, DELIVER_MAIL_MAX_ATTEMPTS, Derived, Detach, DocumentPrepRow,
     DocumentRow, EnvelopePrepRow, EnvelopeRow, InsertPages, MailRow, MailStatus, MailTarget,
     NewJob, PageRow, Placed, RecipientAt, RecipientRow, SessionGrant, SigningSessionRow,
@@ -131,6 +131,7 @@ use signxline_store::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::account_settings::{Rules, rules, rules_and_fields};
 use crate::connect;
 use crate::entry;
 use crate::envelopes::{now_millis, store_error};
@@ -419,6 +420,10 @@ pub struct Fresh {
     /// The envelope's preparation state (`envelopeIdStamping`, Plan 1.4b spec
     /// §4).
     pub(crate) prep: EnvelopePrepRow,
+    /// Set in a sender's write only ([`Fresh::rules`]).
+    pub(crate) rules: Option<Rules>,
+    /// Read with them.
+    pub(crate) account_fields: Option<AccountFields>,
     /// The signer's session as this transaction found it. None for a user.
     pub session: Option<SigningSessionRow>,
     /// The signer's own tabs, by `seq`: a radio group and each of its radios
@@ -564,6 +569,28 @@ impl Fresh {
             .is_some_and(|p| p.failure_code.is_some())
     }
 
+    /// The account's settings, read in the transaction of the write.
+    pub(crate) fn rules(&self) -> Result<&Rules, ApiError> {
+        let missing = || ApiError::internal("write", &"the account's settings were not read");
+        self.rules.as_ref().ok_or_else(missing)
+    }
+
+    /// The account's custom fields, read with [`Fresh::rules`].
+    pub(crate) fn account_fields(&self) -> Result<&AccountFields, ApiError> {
+        let missing = || ApiError::internal("write", &"the account's fields were not read");
+        self.account_fields.as_ref().ok_or_else(missing)
+    }
+
+    /// For a write that rests on what `first`, the rules of an earlier read,
+    /// allowed: with others now it loses, as when the envelope has changed.
+    pub(crate) fn check_rules(&self, first: &Rules) -> Result<(), ApiError> {
+        if self.rules()? == first {
+            Ok(())
+        } else {
+            Err(ApiError::EnvelopeInvalidStatus)
+        }
+    }
+
     pub fn policy(&self) -> Result<Option<signxline_store::WorkflowRow>, ApiError> {
         if let Some(row) = &self.workflow {
             if row.account_id != self.envelope.account_id || row.envelope_id != self.envelope.id {
@@ -669,7 +696,15 @@ impl Fresh {
                 &"a signer's session is not checked",
             ));
         }
-        Fresh::read_held(tx, target).await
+        let mut fresh = Fresh::read_held(&mut *tx, target).await?;
+        // The rest does nothing that the settings are about.
+        if target.is_caller() || target.writer.bulk || target.writer.job.is_some() {
+            let account = target.account().id;
+            let (rules, fields) = rules_and_fields(tx, target.state, account).await?;
+            fresh.rules = Some(rules);
+            fresh.account_fields = Some(fields);
+        }
+        Ok(fresh)
     }
 
     /// [`Fresh::read`] for a signer too, without checking anything: only for a
@@ -833,6 +868,8 @@ impl Fresh {
                 documents,
                 custom_fields,
                 prep,
+                rules: None,
+                account_fields: None,
                 session: None,
                 tabs,
                 signing_values,
@@ -1667,14 +1704,16 @@ where
     T: Send,
     F: Fn(&Fresh, &Held) -> Result<Change<T>, ApiError> + Send + Sync,
 {
+    // On the heap, as every write goes through it: in a debug build it takes much
+    // of a thread's stack.
     match retry {
-        Retry::Never { version } => attempt(target, Some(version), read_held, &f).await,
+        Retry::Never { version } => Box::pin(attempt(target, Some(version), read_held, &f)).await,
         Retry::Fresh => {
             for run in 0..ATTEMPTS {
                 if run > 0 {
                     tokio::time::sleep(RETRY_WAIT * run).await;
                 }
-                match attempt(target, None, read_held, &f).await {
+                match Box::pin(attempt(target, None, read_held, &f)).await {
                     Err(WriteError::Lost) => {}
                     done => return done,
                 }
@@ -1722,6 +1761,27 @@ impl<T> Change<T> {
 enum Pass<T> {
     Done(T),
     Replay(u64, Box<crate::complete::TrialBudget>),
+}
+
+/// The row a replay writes (spec §4 of #73): `computed` with the budget of
+/// the trial's row, or `None` when the two differ in any other field. The
+/// budget depends on the state the trial ran on, so it is never stored beside
+/// another one. Every field is named, so that a new one does not compile
+/// until it is compared here.
+fn with_budget(computed: &EnvelopePrepRow, trial: &EnvelopePrepRow) -> Option<EnvelopePrepRow> {
+    let EnvelopePrepRow {
+        envelope_id_stamping,
+        preparation_error,
+        preparation_blocked,
+        completion_budget: _,
+    } = computed;
+    let same = *envelope_id_stamping == trial.envelope_id_stamping
+        && *preparation_error == trial.preparation_error
+        && *preparation_blocked == trial.preparation_blocked;
+    same.then(|| EnvelopePrepRow {
+        completion_budget: trial.completion_budget,
+        ..computed.clone()
+    })
 }
 
 /// A trial rolls back its write. Replay at the same version.
@@ -2088,6 +2148,22 @@ where
         tx.rollback().await.map_err(store_error)?;
         return Ok(Pass::Done(change.value));
     }
+    // A replay writes the preparation state once, with the trial's budget,
+    // and only beside the state the trial ran on (spec §4 of #73): a pass
+    // that would not run a trial stores no trial's budget (fail closed).
+    // `untried` is that row with the budget it read, for the check of the
+    // trial and, if that fails, for the next trial.
+    let (prep, untried) = match &budget {
+        Some(_) if !(trial == TrialMode::Required && target.state.preparer.trial()) => {
+            return Err(WriteError::Lost);
+        }
+        Some((tried, _)) => {
+            let row = prep.unwrap_or_else(|| fresh.prep.clone());
+            let written = with_budget(&row, tried.row()).ok_or(WriteError::Lost)?;
+            (Some(written), Some(row))
+        }
+        None => (prep, None),
+    };
 
     let enforced = fresh
         .workflow
@@ -2129,7 +2205,9 @@ where
         } else {
             released.or(envelope.sent_at.map(millis))
         };
-        crate::notices::start_clocks(target, &mut policy, change.notice, base)?;
+        let defaults = &fresh.rules()?.notification;
+        let was_sent = fresh.envelope.sent_at.is_some();
+        crate::notices::start_clocks(target, &mut policy, change.notice, defaults, was_sent, base)?;
     }
     let mut route_events = Vec::new();
     if let Some(p) = &mut policy {
@@ -2316,7 +2394,11 @@ where
     }
     if trial == TrialMode::Required && target.state.preparer.trial() {
         let accepted = if let Some((prep, run)) = budget {
-            let accepted = crate::complete::accept_trial(&mut *tx, target, &prep).await?;
+            let before = untried
+                .as_ref()
+                .ok_or(ApiError::Internal)?
+                .completion_budget;
+            let accepted = crate::complete::accept_trial(&mut *tx, target, &prep, before).await?;
             if !accepted && run == ATTEMPTS {
                 return Err(ApiError::Busy.into());
             }
@@ -2325,6 +2407,11 @@ where
             false
         };
         if !accepted {
+            // The next trial runs on the budget that was read, not on the
+            // last trial's (rolled back with the trial's transaction).
+            if let Some(row) = &untried {
+                crate::complete::save_budget(&mut *tx, target, row).await?;
+            }
             let prep = crate::complete::trial(tx, target, change.deadline).await?;
             return Ok(Pass::Replay(fresh.envelope.version, prep));
         }
@@ -2628,7 +2715,8 @@ async fn apply_locked(
     let mut policy = Some(policy);
     if dispatched {
         let now = Some(millis(target.now));
-        crate::notices::start_clocks(target, &mut policy, None, now)?;
+        let defaults = rules(&mut *tx, target.state, account).await?.notification;
+        crate::notices::start_clocks(target, &mut policy, None, &defaults, true, now)?;
     }
     let mut policy = policy.ok_or(ApiError::Internal)?;
     if envelope.sent_at.is_none() {
@@ -3716,6 +3804,13 @@ pub(crate) struct PreparationWrite {
 }
 
 impl PreparationWrite {
+    /// The fields that forms make with this write.
+    pub(crate) fn made(&self) -> impl Iterator<Item = signxline_store::TabKind> {
+        self.documents
+            .iter()
+            .flat_map(|d| d.tabs.iter().map(|t| t.tab_type))
+    }
+
     fn job_details(&self) -> BTreeMap<String, String> {
         self.audit_details().unwrap_or_else(|| {
             let ids = self
@@ -3943,7 +4038,14 @@ pub(crate) async fn save_draft(
         }
     }
     if change.notice.is_some() {
-        crate::notices::start_clocks(target, &mut policy, change.notice, None)?;
+        crate::notices::start_clocks(
+            target,
+            &mut policy,
+            change.notice,
+            &fresh.rules()?.notification,
+            false,
+            None,
+        )?;
     }
     if !tx
         .update_versioned(
@@ -4011,6 +4113,51 @@ mod tests {
     use signxline_core::envelope::{RecipientKind, RecipientStatus};
 
     use super::*;
+
+    fn prep_row(budget: Option<i64>) -> EnvelopePrepRow {
+        EnvelopePrepRow {
+            envelope_id_stamping: true,
+            preparation_error: None,
+            preparation_blocked: false,
+            completion_budget: budget,
+        }
+    }
+
+    #[test]
+    fn with_budget_takes_the_trials_budget_when_all_else_is_equal() {
+        let computed = prep_row(Some(10));
+        let trial = prep_row(Some(7));
+        assert_eq!(with_budget(&computed, &trial), Some(prep_row(Some(7))));
+        assert_eq!(
+            with_budget(&prep_row(None), &trial),
+            Some(prep_row(Some(7)))
+        );
+        assert_eq!(
+            with_budget(&computed, &prep_row(None)),
+            Some(prep_row(None))
+        );
+    }
+
+    #[test]
+    fn with_budget_refuses_a_row_that_differs_in_another_field() {
+        let computed = prep_row(None);
+        let stamping = EnvelopePrepRow {
+            envelope_id_stamping: false,
+            ..prep_row(Some(7))
+        };
+        assert_eq!(with_budget(&computed, &stamping), None);
+        let error = EnvelopePrepRow {
+            preparation_error: Some(("UNABLE_TO_LOAD_DOCUMENT".to_owned(), 1)),
+            ..prep_row(Some(7))
+        };
+        assert_eq!(with_budget(&computed, &error), None);
+        assert_eq!(with_budget(&error, &computed), None);
+        let blocked = EnvelopePrepRow {
+            preparation_blocked: true,
+            ..prep_row(Some(7))
+        };
+        assert_eq!(with_budget(&computed, &blocked), None);
+    }
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {

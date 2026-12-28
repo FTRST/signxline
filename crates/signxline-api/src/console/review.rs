@@ -179,6 +179,9 @@ pub(super) struct Review {
     pub warnings: Vec<String>,
     errors: Vec<Problem>,
     deadlines: Vec<workflow::Due>,
+    /// The reminders and the expiry that a send stores.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<crate::notices::Notice>,
 }
 
 /// How a person learns of their turn.
@@ -206,7 +209,7 @@ struct MailInfo {
 }
 
 /// `target` is `envelope`, `file`, `person`, `field` or `text`, `path` the ID
-/// of that one and `message` a key for the page's own words.
+/// or required field name, and `message` a key for the page’s own words.
 #[derive(Clone, Serialize)]
 struct Problem {
     target: &'static str,
@@ -325,6 +328,18 @@ fn problems(
             message,
         });
     };
+    let account = fresh.account_fields()?;
+    match crate::account_fields::require_filled(account, &fresh.custom_fields) {
+        Err(ApiError::RequiredFieldEmpty { field_id }) => {
+            let field = account
+                .rows
+                .iter()
+                .find(|f| f.field_id == field_id)
+                .ok_or(ApiError::Internal)?;
+            add("envelope", field.name.clone(), "requiredCustomField");
+        }
+        other => other?,
+    }
     if fresh.documents.is_empty() {
         add("envelope", String::new(), "noFiles");
     }
@@ -484,6 +499,8 @@ impl Seal {
         review: &Review,
         rows: &Gathered,
         state: &ApiState,
+        dates: &signxline_store::DateSettings,
+        rules: &crate::account_settings::Rules,
     ) -> Result<String, ApiError> {
         let files: Vec<_> = preparation::preparation(state, rows, None)
             .into_iter()
@@ -497,6 +514,8 @@ impl Seal {
             .collect();
         let parts = (
             &self.about,
+            (&dates.date_format, &dates.time_zone),
+            (format!("{rules:?}"), &review.notice),
             (&review.delivery, &review.mail, &review.warnings, due),
             files,
             fields::fields(rows),
@@ -638,6 +657,17 @@ pub(super) async fn effects(
             Action::Move | Action::Restore => Vec::new(),
             _ => workflow::due(tx, fresh, target.now).await?,
         },
+        notice: match seal.action {
+            Action::Send => Some(
+                crate::notices::effective(
+                    fresh.workflow.as_ref(),
+                    &before.fresh.rules()?.notification,
+                    true,
+                )?
+                .into(),
+            ),
+            _ => None,
+        },
     };
     if seal.action != Action::Send {
         review.warnings.clear();
@@ -650,6 +680,12 @@ pub(super) async fn effects(
             at,
         });
     }
-    review.token = Some(seal.token(&review, &rows, target.state)?);
+    let dates = tx
+        .account_dates(target.account().id)
+        .await
+        .map_err(store_error)?;
+    // The rules that the write went by. On PostgreSQL a read now may find others.
+    let rules = before.fresh.rules()?;
+    review.token = Some(seal.token(&review, &rows, target.state, &dates, rules)?);
     Ok(review)
 }

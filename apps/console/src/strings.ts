@@ -29,13 +29,16 @@ export const notices = {
 };
 /** What a notice means in effect. */
 export function effect(of: Notice, installed: Notice) {
-  const own = of.expire && !of.defaults;
-  const lifetime = own ? of.days : of.defaults ? installed.days : of.days;
+  const shown = of.defaults ? installed : of;
+  const expiry = of.defaults || !of.expire ? installed : of;
   return [
-    !of.defaults && of.remind ? notices.remind(of.delay, of.repeat) : notices.quiet,
-    ...lifetime ? [notices.expire(lifetime), own && of.warn ? notices.warn(of.warn) : notices.unwarned] : [notices.endless],
+    shown.remind ? notices.remind(shown.delay, shown.repeat) : notices.quiet,
+    ...expiry.days ? [notices.expire(expiry.days), expiry.warn ? notices.warn(expiry.warn) : notices.unwarned] : [notices.endless],
   ];
 }
+
+export const codeError = "Enter a code that meets this account’s access code requirements. Ask your administrator for the format.";
+export const disabledField = "This document contains a form field type disabled by your account administrator.";
 
 export const en = {
   ends: {

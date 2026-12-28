@@ -45,6 +45,7 @@ const words = {
   paused: "Nobody is invited until you end the pause.", both: "The pause has to be ended as well.",
   errors: "This has to be put right first", show: "Show",
   envelope: { noFiles: "There is no file.", noPeople: "There is nobody who has to act.",
+    requiredCustomField: "The application or an administrator must fill in this required account field before sending.",
     datePassed: "The time it was planned to be sent at has passed. Set a new one where the envelope was made.",
     ENVELOPE_IS_INCOMPLETE: "Something is missing in the envelope.",
     ENVELOPE_INVALID_STATUS: "This can't be done in the present state of the envelope." },
@@ -183,6 +184,7 @@ function field(id: string) {
   return found ? `${label(kinds, found.type)} · ${called(found.ownerId)} · ${place.page(found.page)}` : visible(id);
 }
 function about({ target, path }: Problem) {
+  if (target === "envelope" && path) return visible(path);
   if (target === "file") return visible(base.value?.documents.find(d => d.id === path)?.name ?? path);
   if (target === "person") return called(path);
   if (target === "field") return field(path);
@@ -288,7 +290,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
         </template>
         <template v-if="!proposal">
         <p v-if="made.deadlines.some(d => d.kind === 'expire')">{{ words.counted }}</p>
-        <p>{{ labels.notices }}: {{ effect(base.notice, base.defaults).join(" ") }}</p>
+        <p>{{ labels.notices }}: {{ effect(made.notice ?? base.notice, made.notice ?? base.defaults).join(" ") }}</p>
         <p v-if="plan">{{ words.planned(localInstant(plan.at, zone)) }} <template v-if="pause">{{ words.both }}</template></p>
         <p v-else-if="pause">{{ words.paused }}</p>
         </template>

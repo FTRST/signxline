@@ -126,6 +126,8 @@ fn draft() -> Fresh {
         },
         recipients: vec![],
         documents: vec![],
+        rules: None,
+        account_fields: None,
         custom_fields: vec![],
         prep: Default::default(),
         session: None,
@@ -217,7 +219,18 @@ fn cell(entry: Entry, fresh: &Fresh, name: &str, expected: bool) {
                     json!({"op":"setSubject","value":"new"})
                 }
                 "notices" => {
-                    change.notice = Some(crate::notices::effective(None, 120, false).unwrap());
+                    change.notice = Some(
+                        crate::notices::effective(
+                            None,
+                            &crate::account_settings::NotificationDefaults {
+                                lifetime: 120,
+                                reminder: None,
+                                warning: 0,
+                            },
+                            false,
+                        )
+                        .unwrap(),
+                    );
                     json!({"op":"notices","value":{"defaults":true,"remind":false,"delay":0,"repeat":0,"expire":false,"days":0,"warn":0}})
                 }
                 "people" => {

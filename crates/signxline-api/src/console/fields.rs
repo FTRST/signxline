@@ -14,7 +14,8 @@ use signxline_core::{
     fields::is_date,
     geometry::PageBox,
     tabs::{
-        ListItemInput, RADIO_SIZE, RadioInput, SizeRule, TabInput, TabType, default_size,
+        ListItemInput, RADIO_SIZE, RadioInput, SizeRule, TabInput, TabSwitches, TabType,
+        default_size,
         numerical::{MAX_AMOUNT, MIN_AMOUNT, NumericalInput, stored_text},
     },
 };
@@ -276,7 +277,7 @@ pub(super) fn kind(of: TabKind) -> &'static str {
     }
 }
 
-pub(super) fn field_types() -> Vec<FieldType> {
+pub(super) fn field_types(switches: TabSwitches) -> Vec<FieldType> {
     let one = |t: TabType| {
         let (width, height) = default_size(t, None, None, (None, None)).unwrap_or(GROUP);
         FieldType {
@@ -286,7 +287,11 @@ pub(super) fn field_types() -> Vec<FieldType> {
             scaled: t.size_rule() == SizeRule::ScaleOnly,
         }
     };
-    TabType::ALL.into_iter().map(one).collect()
+    TabType::ALL
+        .into_iter()
+        .filter(|t| switches.allows(*t))
+        .map(one)
+        .collect()
 }
 
 /// The IDs of those that cover a part of another one, or are covered. As
@@ -603,7 +608,15 @@ impl Fields<'_> {
         tabs.retain(|t| {
             without.is_none() || (Some(t.tab_id) != without && t.parent_tab_id != without)
         });
+        // Rebuilding a group checks its existing options too. Only new options
+        // need permission, checked when their positions are supplied.
+        let switches = if without.is_some() {
+            TabSwitches::ON
+        } else {
+            self.gathered.fresh.rules()?.tabs
+        };
         let env = EnvelopeTabs {
+            switches,
             envelope_id: self.gathered.fresh.envelope.id,
             draft: true,
             documents: self.documents.clone(),
@@ -871,7 +884,13 @@ impl Fields<'_> {
                     }
                     Some(row.clone())
                 }
-                (None, Some(at), None) if (at.width, at.height) == RADIO_SIZE => None,
+                (None, Some(at), None) if (at.width, at.height) == RADIO_SIZE => {
+                    crate::account_settings::require_tab(
+                        &self.gathered.fresh.rules()?.tabs,
+                        TabType::RadioGroup,
+                    )?;
+                    None
+                }
                 _ => return Err(invalid()),
             };
             let at = row.as_ref().and_then(|r| r.position);

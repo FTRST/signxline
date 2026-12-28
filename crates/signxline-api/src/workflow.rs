@@ -902,6 +902,8 @@ pub(crate) fn unknown(f: &Fresh) -> bool {
                 "version",
                 "generation",
                 "defaults",
+                "nothing",
+                "sent",
                 "delay",
                 "frequency",
                 "lifetime",

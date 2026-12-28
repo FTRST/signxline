@@ -92,7 +92,7 @@ use signxline_core::tabs::numerical::{
 use signxline_core::tabs::{
     Alignment, AnchorInput, AnchorSpec, ListItemInput, MAX_ITEMS_IN_TAB, MAX_TABS_PER_ENVELOPE,
     MAX_TABS_PER_REQUEST, Placement, REFUSED_TAB_FIELDS, REFUSED_TAB_LISTS, RadioInput, SizeRule,
-    Tab, TabContext, TabError, TabInput, TabProps, TabType, Units, check_tab,
+    Tab, TabContext, TabError, TabInput, TabProps, TabSwitches, TabType, Units, check_tab,
 };
 use signxline_core::{AccountId, EnvelopeId, PageId, TabId};
 use signxline_store::{
@@ -100,6 +100,7 @@ use signxline_store::{
     SourceState, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, Tx, Viewer,
 };
 
+use crate::account_settings::{Rules, require_tab};
 use crate::envelopes::{
     PathParams, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
 };
@@ -865,6 +866,8 @@ pub struct EnvelopeTabs<'a> {
     pub pages: &'a BTreeMap<u32, Vec<PageBox>>,
     pub tabs: &'a [TabRow],
     pub sources: &'a [AnchorSourceRow],
+    /// The types that can be added.
+    pub switches: TabSwitches,
 }
 
 /// A core refusal as the API's error: the path of the field, or the
@@ -980,6 +983,7 @@ pub fn plan(
         if !env.draft {
             return Err(ApiError::EnvelopeInvalidStatus);
         }
+        require_tab(&env.switches, item.tab_type)?;
         if item.bad_long_currency {
             return Err(ApiError::InvalidParameterAt {
                 path: format!("{}.localePolicy.useLongCurrencyFormat", item.path()),
@@ -1338,7 +1342,9 @@ impl SentEnvelope {
 /// `others` counts the envelope's tabs besides these (stored, and added by
 /// the call before). Gives the rows to write, the placed tabs, the sources'
 /// states and the pages the rows need that this call opened, or the item's
-/// error (`ApiError::Internal` is a server fault, the whole call's). The
+/// error (`ApiError::Internal` is a server fault and `ApiError::Busy` the
+/// server's state when no render slot came free in time, each the whole
+/// call's). The
 /// pages it opens are kept in `sent` for the next item, whatever becomes of
 /// this one. Task 11's `POST …/tabs` calls it too.
 pub(crate) async fn place_after_send(
@@ -1432,25 +1438,39 @@ pub(crate) async fn place_after_send(
             // No `tabLabel` matching after the send: no transform runs.
             senders: Vec::new(),
             recipients: Vec::new(),
+            switches: TabSwitches::ON,
             stored_tab_count: others,
             blocked: None,
         };
         let first = needed.first().copied().unwrap_or(0);
         // READING: one budget of `api.send_budget_secs` holds for the
-        // worker work of the whole call; an item whose work does not end
-        // within it fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
-        // document, as a send does (D-0006), and so does every later item
-        // that needs worker work.
+        // worker work of the whole call, run under `run_until` as a send
+        // does (#73, D-0149). When it ends while the work still waits for a
+        // render slot, the server is busy: `ApiError::Busy`, which ends the
+        // whole call with `503` and `Retry-After: 5` (every caller returns
+        // it as it does `Internal`). When it ends while a worker is at
+        // work, the item fails with `UNABLE_TO_LOAD_DOCUMENT` on its first
+        // document (D-0006), and so does every later item that needs
+        // worker work.
         // The budget may be spent before this item's work starts: then it
-        // fails at once, whatever the worker would answer.
+        // fails at once with `UNABLE_TO_LOAD_DOCUMENT`, whatever the worker
+        // would answer: no slot was waited for.
         if tokio::time::Instant::now() >= deadline {
             return Err(ApiError::UnableToLoadDocument { document_id: first });
         }
-        let run = state.preparer.prepare(&work);
-        let prepared = match tokio::time::timeout_at(deadline, run).await {
+        // The work counts against the account's share of the send slots
+        // (#73, §1); a wait for that share is a wait for a slot.
+        let run = crate::render::for_account(account.id, state.preparer.prepare(&work));
+        let prepared = match crate::render::run_until(deadline, run).await {
             Ok(Ok(prepared)) => prepared,
             Ok(Err((err, _document_id))) => return Err(err),
-            Err(_elapsed) => return Err(ApiError::UnableToLoadDocument { document_id: first }),
+            Err(crate::render::OutOfTime::NoSlot) => {
+                tracing::warn!("no render slot came free within a call's budget");
+                return Err(ApiError::Busy);
+            }
+            Err(crate::render::OutOfTime::Working) => {
+                return Err(ApiError::UnableToLoadDocument { document_id: first });
+            }
         };
         // Fails closed, whatever the preparer was.
         check_complete(&work, &prepared)?;
@@ -2651,6 +2671,7 @@ fn post_on_draft(
         pages: &held.pages,
         tabs: &held.tabs,
         sources: &held.sources,
+        switches: fresh.rules()?.tabs,
     };
     let mut added = TabWrites::default();
     let mut answers = Vec::with_capacity(call.parsed.items.len());
@@ -2677,6 +2698,7 @@ fn post_on_draft(
 /// one result per item; and the documents that read opened.
 struct Posted {
     version: u64,
+    rules: Rules,
     items: Vec<Result<PlacedTabs, ApiError>>,
     sent: SentEnvelope,
 }
@@ -2708,6 +2730,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
         return Err(ApiError::EnvelopeInvalidStatus);
     }
     let holder = signer_of(&fresh, &call.recipient)?.recipient_id;
+    let rules = fresh.rules()?.clone();
     let takes = takes_tabs(&fresh.state(), holder);
     // Only a caller's request places tabs after the send (fail closed).
     if !target.is_caller() {
@@ -2732,6 +2755,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             pages: &pages,
             tabs: &held.tabs,
             sources: &held.sources,
+            switches: rules.tabs,
         };
         let planned = plan(&env, &added, holder, &one_item(item), false);
         let placed = match planned {
@@ -2750,8 +2774,14 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
             }
             Err(e) => Err(e),
         };
-        if matches!(placed, Err(ApiError::Internal)) {
-            return Err(ApiError::Internal);
+        // `Busy` (no render slot came free within the budget) is the
+        // server's state, not the item's: like `Internal` it ends the call
+        // (#73, D-0149). Nothing of the call is stored by then: the read
+        // above was rolled back, `place_after_send` only reads blobs and
+        // keeps what it opens in `sent`, and the write and `store_opened`
+        // come after this function.
+        if let Err(e @ (ApiError::Internal | ApiError::Busy)) = &placed {
+            return Err(e.clone());
         }
         if let Ok(p) = &placed {
             added.extend(p.writes.clone());
@@ -2761,6 +2791,7 @@ async fn place_posted(target: &Target<'_>, call: &TabCall) -> Result<Posted, Api
     }
     Ok(Posted {
         version: fresh.envelope.version,
+        rules,
         items,
         sent,
     })
@@ -2776,6 +2807,7 @@ fn post_after_send(
     call: &TabCall,
     posted: &Posted,
 ) -> Result<Change<Vec<Value>>, ApiError> {
+    fresh.check_rules(&posted.rules)?;
     fresh.check_open()?;
     let row = signer_of(fresh, &call.recipient)?;
     let guid = row.recipient_id_guid.to_string();
@@ -3163,7 +3195,12 @@ async fn open_for_put(target: &Target<'_>, call: &TabCall) -> Result<Option<Open
         .await
         {
             Ok(_) => {}
-            Err(ApiError::Internal) => return Err(ApiError::Internal),
+            // `Busy` (no render slot came free within the budget) is the
+            // server's state, not the document's: like `Internal` it ends
+            // the call (#73, D-0149). Nothing is stored by then: the read
+            // above was rolled back, `place_after_send` only reads blobs and
+            // keeps what it opens in `sent`, and the write comes after.
+            Err(e @ (ApiError::Internal | ApiError::Busy)) => return Err(e),
             Err(e) => {
                 errors.insert(document_id, e);
             }
@@ -3565,12 +3602,18 @@ impl Put<'_> {
             shown.value.to_owned()
         };
         // READING: a value sent as it is stored changes nothing (an echo of
-        // a read), so one that a form field gave stays the field's. Two
-        // items of a list may share a value: the same one must be selected.
-        let choice = |p: &TabProps| p.list_items.iter().position(|i| i.selected);
+        // a read), so one that a form field gave stays the field's, with the
+        // documents it came from. For a list the whole list of items (text,
+        // value and selection of each, in order) must be unchanged too: items
+        // may share a value, so a swap of two of them, or an earlier item
+        // given the selected value, is a sender's choice that a later
+        // replacement of the PDF must not undo. A `PUT` without `listItems`
+        // keeps the stored list (`overlay`), so it compares equal.
         let mut props = tab.props;
-        if shown.props.from_field && value == shown.value && choice(&props) == choice(shown.props) {
-            props.from_field = true;
+        props.from_field = shown.props.from_field
+            && value == shown.value
+            && props.list_items == shown.props.list_items;
+        if props.from_field {
             props
                 .field_documents
                 .clone_from(&shown.props.field_documents);
@@ -4215,6 +4258,7 @@ mod tests {
             pages,
             tabs,
             sources,
+            switches: TabSwitches::ON,
         }
     }
 

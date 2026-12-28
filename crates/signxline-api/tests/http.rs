@@ -38,6 +38,7 @@ fn fill(path: &str) -> String {
         .replace("{workflowStepId}", "1")
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
+        .replace("{customFieldId}", "1")
 }
 
 fn uuid_like() -> String {
@@ -67,10 +68,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 82);
+    assert_eq!(ROUTES.len(), 92);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 82);
+    assert_eq!(ops.len(), 92);
 }
 
 #[tokio::test]
@@ -375,12 +376,14 @@ fn listed(e: &ApiError) {
         | ApiError::FieldDoesNotFit { .. }
         | ApiError::UserAuthenticationFailed
         | ApiError::UserLacksPermissions
+        | ApiError::AccountLacksPermissions { .. }
         | ApiError::ResourceNotFound
         | ApiError::InvalidRequestBody { .. }
         | ApiError::UnsupportedMediaType
         | ApiError::VoidedReasonRequired
         | ApiError::DuplicateDocumentId { .. }
         | ApiError::EnvelopeIsIncomplete
+        | ApiError::RequiredFieldEmpty { .. }
         | ApiError::FolderDoesNotExist
         | ApiError::CustomFieldDoesNotExist { .. }
         | ApiError::UnsupportedFileType
@@ -520,6 +523,13 @@ async fn error_codes_listed() {
             StatusCode::UNAUTHORIZED,
         ),
         (
+            ApiError::AccountLacksPermissions {
+                setting: "allowBulkSend",
+            },
+            "ACCOUNT_LACKS_PERMISSIONS",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             ApiError::UserLacksPermissions,
             "USER_LACKS_PERMISSIONS",
             StatusCode::FORBIDDEN,
@@ -558,6 +568,11 @@ async fn error_codes_listed() {
         ),
         (
             ApiError::EnvelopeIsIncomplete,
+            "ENVELOPE_IS_INCOMPLETE",
+            bad,
+        ),
+        (
+            ApiError::RequiredFieldEmpty { field_id: 9 },
             "ENVELOPE_IS_INCOMPLETE",
             bad,
         ),
@@ -669,8 +684,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 43);
-    assert_eq!(distinct.len(), 43);
+    assert_eq!(ALL_CODES.len(), 44);
+    assert_eq!(distinct.len(), 44);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

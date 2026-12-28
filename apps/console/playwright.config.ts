@@ -11,7 +11,7 @@ export default defineConfig({
   forbidOnly: true,
   timeout: 300_000,
   expect: { timeout: 180_000 },
-  use: { ignoreHTTPSErrors: true, hasTouch: true },
+  use: { ignoreHTTPSErrors: true, hasTouch: true, trace: "retain-on-failure" },
   projects: browsers.flatMap(browserName => sizes.map(viewport => ({
     name: browserName + "-" + viewport.width,
     use: { browserName, viewport },

@@ -82,7 +82,7 @@ const snap = (revision: string) => ({ id: "a", revision, version: revision, righ
   notice: none, defaults: none, missing: [], dependencies: locked, held: [], locks: [], fields: now,
   people: [["1", "Mina"], ["2", "Jo"]].map(([id, name]) => ({ id, name, eligible: true })),
   documents: [{ id: "1", name: "Terms", revision: "d1", state: "ready", pages: 1 }],
-  fieldTypes: [{ type: "text", width: 120, height: 17, scaled: false }] }) as unknown as Snapshot;
+  fieldTypes: [{ type: "radioGroup", width: 12, height: 12, scaled: false }, { type: "text", width: 120, height: 17, scaled: false }] }) as unknown as Snapshot;
 let root: HTMLElement;
 let app: ReturnType<typeof createApp> | undefined;
 const settle = async () => { await new Promise(done => setTimeout(done)); await nextTick(); };
@@ -261,4 +261,13 @@ it.each(["place", "properties", "duplicate", "delete", "owner"])("rights hide fi
   base.rights = base.rights.filter(r => r !== missing);
   await nextTick();
   expect(control()).toBeFalsy();
+});
+
+it("keeps delete available but hides duplicate for a disabled type", async () => {
+  await mount();
+  await choose(0);
+  work("a")!.base!.fieldTypes = [];
+  await nextTick();
+  expect(button("Duplicate")).toBeFalsy();
+  expect(button("Delete")).toBeTruthy();
 });

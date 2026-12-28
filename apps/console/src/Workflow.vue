@@ -49,7 +49,7 @@ const wait = (clock: Clock, as: { delay: (span: string) => string; at: (at: stri
   <p v-if="info.bulk">{{ label(words.bulk, info.bulk) }}</p>
   <template v-if="!editing">
     <h3>{{ labels.notices }}</h3>
-    <p>{{ effect(snapshot.notice, snapshot.defaults).join(" ") }}</p>
+    <p>{{ effect(snapshot.notice, snapshot.notice).join(" ") }}</p>
   </template>
   <p v-for="(due, i) in info.due" :key="i">{{ label(words.due, due.kind) }}<template v-if="due.person"> · <bdi>{{ visible(due.person) }}</bdi></template>: <time :datetime="due.at">{{ localInstant(due.at, zone) }}</time></p>
   <section v-if="ruled">

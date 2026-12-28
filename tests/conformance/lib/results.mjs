@@ -9,7 +9,11 @@
 //    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
 //    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
-//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}]}
+//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}],
+//    "own": [{"check", "language", "result", "reason", "runs"}]}
+//
+// `own` has our own checks with the SDKs, for what no example of DocuSign's does.
+// They are never in the matrix's table, which is about the examples.
 //
 // Sealed driver runs also record both validators and the informational
 // verapdf verdict (pass, fail or unavailable).
@@ -38,6 +42,8 @@ export const SCENARIOS = [
   "Embedded sending", "Embedded console",
 ];
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
+// Our own checks, by what `--scenario` and the drivers call them.
+export const OWN = { settings: "Account settings (signxline's own check)" };
 // The scenario whose envelope each of these uses.
 export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15 };
 // Examples with upstream tests, and those repeated for both seal levels.
@@ -84,13 +90,14 @@ const isCell = (cell) => NUMBERS.includes(cell?.scenario) && LANGUAGES.includes(
 const nameCell = (cell) =>
   cell && typeof cell === "object" ? `${cell.scenario}, ${cell.language}: there is no such cell` : `${cell} is no cell`;
 const nameOf = ({ part, level }) => (level ? `${part} ${level}` : part);
+const runsOf = (report) => [...list(report.cells), ...list(report.own)].flatMap((cell) => list(cell?.runs));
 const isLog = (path) => typeof path === "string" && /^logs\/\w[\w.-]*\.txt$/.test(path);
 
 // The logs that more than one run of the report names.
 function sharedLogs(report) {
   const seen = new Set();
   const shared = new Set();
-  for (const run of list(report.cells).flatMap((cell) => list(cell?.runs))) {
+  for (const run of runsOf(report)) {
     if (isLog(run?.log)) {
       (seen.has(run.log) ? shared : seen).add(run.log);
     }
@@ -214,6 +221,17 @@ function cellProblems(report, languages) {
     }
   }
   return [...problems, ...list(report.cells).filter((cell) => !isCell(cell)).map(nameCell)];
+}
+
+// What is wrong with our own checks in these languages: each once, and passed.
+function ownProblems(report, languages) {
+  return Object.entries(OWN).flatMap(([check, name]) => languages.flatMap((language) => {
+    const found = list(report.own).filter((own) => own?.check === check && own?.language === language);
+    const [own] = found;
+    const passed = found.length === 1 && own.result === "pass" && list(own.runs).length === 1 &&
+      own.runs[0].result === "pass" && isLog(own.runs[0].log);
+    return passed ? [] : [`${name}, ${language}: ${own ? "didn't pass" : "not in the report"}`];
+  }));
 }
 
 // Why this is not a full run of the pins.
@@ -341,6 +359,7 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (!release && report.mode !== "dev") {
     problems.push(`a report of the mode ${report.mode} isn't compared with the matrix`);
   }
+  problems.push(...ownProblems(report, wanted));
   const said = table(matrix);
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");
@@ -688,11 +707,11 @@ export function writeReport(folder, report, secrets) {
 export function checkLogs(report, folder) {
   const twice = [...sharedLogs(report)].map((log) => `${log}: the log is used twice`);
   return twice.concat(
-    list(report.cells).flatMap((cell) =>
+    [...list(report.cells), ...list(report.own)].flatMap((cell) =>
       list(cell?.runs).flatMap((run) => {
         const log = run?.log;
         if (!isLog(log)) {
-          return [`${cell.scenario}, ${cell.language}: a run has no log`];
+          return [`${cell.scenario ?? cell.check}, ${cell.language}: a run has no log`];
         }
         if (!existsSync(join(folder, log))) {
           return [`${log}: no such log`];

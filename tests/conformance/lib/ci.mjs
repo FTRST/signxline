@@ -14,7 +14,8 @@ export function joinReports(reports) {
     assert.equal(report.image, first.image);
     assert.deepEqual(report.pins, first.pins);
   }
-  return { ...first, sources: reports.flatMap(r => r.sources), cells: reports.flatMap(r => r.cells) };
+  const all = name => reports.flatMap(r => r[name] ?? []);
+  return { ...first, sources: all("sources"), cells: all("cells"), own: all("own") };
 }
 
 export function checkProduction(report, image) {

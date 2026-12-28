@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use signxline_core::oauth::Scope;
+use signxline_core::password_rules::BrokenRule;
 use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::{PasswordError, RsaKeyError};
 use signxline_store::{
@@ -44,6 +45,11 @@ pub enum AdminError {
     EmailTooLong,
     #[error("the password is over {max} bytes, so it could never sign in", max = signxline_oauth::MAX_PASSWORD_LEN)]
     PasswordTooLong,
+    /// Names the user, never the password.
+    #[error("the password of {user} is refused: {rule}")]
+    WeakPassword { user: String, rule: BrokenRule },
+    #[error("{0}")]
+    PasswordRules(anyhow::Error),
     #[error("integration key {key} does not allow the scope {scope}")]
     ScopeNotAllowed {
         key: IntegrationKeyId,
@@ -76,6 +82,26 @@ pub fn hash_password(password: &Secret) -> Result<Secret, AdminError> {
         return Err(AdminError::PasswordTooLong);
     }
     Ok(signxline_oauth::password::hash_password(password)?)
+}
+
+/// Checks a new password of `user` against the rules of every account that they
+/// belong to in `tx`. For after the command's memberships.
+pub(crate) async fn check_password(
+    tx: &mut dyn Tx,
+    user: UserId,
+    email: &str,
+    password: &Secret,
+) -> Result<(), AdminError> {
+    let rules = signxline_api::password_rules::password_rules(tx, user).await;
+    for rules in rules.map_err(AdminError::PasswordRules)? {
+        rules
+            .check(password)
+            .map_err(|rule| AdminError::WeakPassword {
+                user: email.to_owned(),
+                rule,
+            })?;
+    }
+    Ok(())
 }
 
 /// A new account with a fresh account key. Returns its ID.
@@ -137,6 +163,9 @@ pub async fn create_user_with_password(
             role,
         })
         .await?;
+    }
+    if let Some(password) = &password {
+        check_password(&mut *tx, id, email, password).await?;
     }
     tx.commit().await?;
     Ok(id)

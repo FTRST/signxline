@@ -148,3 +148,23 @@ it("stops a form for a removed person and hides Add under a rule", async () => {
   expect(button("Add a person")).toBeUndefined();
   expect(root.textContent).toContain("Set by the rules");
 });
+
+it("keeps a refused code next to the account format error", async () => {
+  fetch.mockResolvedValueOnce(Response.json({ errorCode: "INVALID_REQUEST_PARAMETER",
+    message: "A request parameter is missing or not valid: accessCode" }, { status: 400 }));
+  await click("Change Mina");
+  await type("code", "bad");
+  await click("Apply");
+  await vi.waitFor(() => expect(root.textContent).toContain("account’s access code requirements"));
+  expect(root.querySelector<HTMLInputElement>("[name=code]")!.value).toBe("bad");
+});
+
+it("keeps no code of a save on an envelope that is gone", async () => {
+  fetch.mockResolvedValueOnce(Response.json({ errorCode: "ENVELOPE_DOES_NOT_EXIST" }, { status: 400 }));
+  await click("Change Mina");
+  await type("code", "secret-code");
+  await click("Apply");
+  await vi.waitFor(() => expect(work("a")?.halted).toBe("gone"));
+  expect(work("a")!.pending).toHaveLength(1);
+  expect(JSON.stringify(work("a"))).not.toContain("secret-code");
+});
