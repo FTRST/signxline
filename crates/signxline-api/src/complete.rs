@@ -1305,6 +1305,9 @@ fn file_error(e: RenderError, document: u32) -> anyhow::Error {
         | RenderFailure::Aborted => ApiError::PdfValidationFailed {
             document_id: document,
         },
+        // A send slot asked for with no account is a fault of the server: a
+        // `503` would invite a retry that can never succeed.
+        RenderFailure::NoAccount => ApiError::Internal,
         _ => ApiError::Busy,
     }
     .into()
@@ -1493,17 +1496,33 @@ async fn trial_input(tx: &mut dyn Tx, t: &Target<'_>) -> Result<(Input, TrialKey
     Ok((input, key))
 }
 
+impl TrialBudget {
+    /// The preparation state the trial computed, with its budget.
+    pub(crate) fn row(&self) -> &signxline_store::EnvelopePrepRow {
+        &self.prep
+    }
+}
+
+/// Whether `tx` holds the state the trial ran on, with the trial's budget
+/// already written in the preparation state: the caller writes that state
+/// once, with the budget (spec §4 of #73). `before` is the budget the caller
+/// read, which it replaced with the trial's. The stored budget must be the
+/// trial's, and the key with `before` as its budget must equal the trial's
+/// key in full, the budget the trial read included (its correction for laid
+/// values depends on it). A `false` writes nothing: the caller puts `before`
+/// back before it runs the trial again, or gives up.
 pub(crate) async fn accept_trial(
     tx: &mut dyn Tx,
     t: &Target<'_>,
     budget: &TrialBudget,
+    before: Option<i64>,
 ) -> Result<bool, ApiError> {
-    let (_, key) = trial_input(tx, t).await?;
-    if key != budget.key {
+    let (_, mut key) = trial_input(tx, t).await?;
+    if key.prep.completion_budget != budget.prep.completion_budget {
         return Ok(false);
     }
-    save_budget(tx, t, &budget.prep).await?;
-    Ok(true)
+    key.prep.completion_budget = before;
+    Ok(key == budget.key)
 }
 
 pub(crate) async fn trial(
@@ -1518,8 +1537,9 @@ pub(crate) async fn trial(
     let pages: usize = input.documents.iter().map(|d| d.1.len()).sum();
     let bytes = input.fresh.documents.iter().map(|d| d.size).sum();
     let base = trial_weight(bytes, input.fresh.tabs.len());
-    let workers = t.state.renderer.send_workers().min(input.documents.len());
+    let workers = trial_workers(t.state.renderer.send_workers(), input.documents.len());
     let (width, weight) = trial_reservation(base, workers);
+    let account = t.account().id;
     // The transaction is over, so that waiting here holds nothing up.
     let work = async {
         let _room = TRIALS
@@ -1539,7 +1559,11 @@ pub(crate) async fn trial(
             }
             least.ok_or(ApiError::Internal)
         };
-        crate::render::TRIAL_WIDTH.scope(width, each).await
+        // The trial's children are polled in this task (`trial_documents`),
+        // so each takes its send slot within the account's share.
+        crate::render::TRIAL_WIDTH
+            .scope(width, crate::render::for_account(account, each))
+            .await
     };
     let mut prep = if let Some(end) = deadline {
         let end = end + trial_time(pages) * outcomes.len() as u32;
@@ -1615,6 +1639,13 @@ impl Outcome {
         }
         input
     }
+}
+
+/// How many documents a trial runs at once: no more than one account's share
+/// of the send slots (`send_workers.div_ceil(2)`, #73 §1), the send slots
+/// themselves and the documents, so that [`trial_time`] holds.
+fn trial_workers(send_workers: usize, documents: usize) -> usize {
+    send_workers.div_ceil(2).min(send_workers).min(documents)
 }
 
 /// What the trial adds to the time of a send. Every page is drawn several
@@ -1925,6 +1956,37 @@ fn trials_share_the_memory() {
     assert_eq!(trial_weight(200_000, 10), 2);
     assert_eq!(trial_weight(25 << 20, 80), 111);
     assert_eq!(trial_weight(u64::MAX, usize::MAX), TRIAL_MIB);
+}
+
+#[test]
+fn file_error_no_account_is_internal() {
+    let error = |failure| {
+        file_error(RenderError { at: 0, failure }, 3)
+            .downcast::<ApiError>()
+            .expect("an API error")
+    };
+    assert!(matches!(
+        error(RenderFailure::NoAccount),
+        ApiError::Internal
+    ));
+    // The other mappings stay as they were.
+    assert!(matches!(error(RenderFailure::Busy), ApiError::Busy));
+    assert!(matches!(error(RenderFailure::Unavailable), ApiError::Busy));
+    assert!(matches!(
+        error(RenderFailure::Cpu),
+        ApiError::PdfValidationFailed { document_id: 3 }
+    ));
+}
+
+#[test]
+fn trial_width_is_at_most_the_share() {
+    // One account's share of the send slots, rounded up (#73, §1).
+    assert_eq!(trial_workers(2, 3), 1);
+    assert_eq!(trial_workers(1, 3), 1);
+    assert_eq!(trial_workers(4, 3), 2);
+    assert_eq!(trial_workers(5, 10), 3);
+    assert_eq!(trial_workers(4, 1), 1);
+    assert_eq!(trial_workers(0, 3), 0);
 }
 
 #[test]

@@ -497,7 +497,12 @@ async fn run(state: &ApiState, request: RenderRequest) -> Result<RenderOutput, F
         Ok(output) => Ok(output),
         Err(RenderError { failure, .. }) => Err(match failure {
             RenderFailure::Busy => Failed::Busy,
-            RenderFailure::Pdf(_) | RenderFailure::Protocol | RenderFailure::Unavailable => {
+            // Page operations take image slots, which need no account: a
+            // `NoAccount` here is a fault of the server.
+            RenderFailure::Pdf(_)
+            | RenderFailure::Protocol
+            | RenderFailure::Unavailable
+            | RenderFailure::NoAccount => {
                 Failed::Api(ApiError::internal("pages", &"the render worker failed"))
             }
             RenderFailure::Cpu

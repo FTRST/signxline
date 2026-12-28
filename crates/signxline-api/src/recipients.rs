@@ -1154,8 +1154,14 @@ async fn place_items<I: CallItem>(
                 let tabs = call
                     .tabs(&mut sent, &change, holder, takes, item, counted)
                     .await;
-                if matches!(tabs, Err(ApiError::Internal)) {
-                    return Err(ApiError::Internal);
+                // `Busy` (no render slot came free within the budget) is
+                // the server's state, not the item's: like `Internal` it
+                // ends the call (#73, D-0149). Nothing of the call is stored
+                // by then: the read above was rolled back, `change` is held
+                // in memory, `place_after_send` only reads blobs and keeps
+                // what it opens in `sent`, and the write comes after.
+                if let Err(e @ (ApiError::Internal | ApiError::Busy)) = &tabs {
+                    return Err(e.clone());
                 }
                 Some(Recorded {
                     holder,
@@ -1194,7 +1200,8 @@ impl AfterSend<'_> {
     /// The tabs of `item` for `holder`: planned on the envelope as known
     /// now (its pages stored, or opened by an item before this one), beside
     /// what `change` holds, then placed (`counted`: the tabs the items
-    /// applied so far leave). The error is the item's, `Internal` a fault.
+    /// applied so far leave). The error is the item's, `Internal` a fault
+    /// and `Busy` the server's state, each the whole call's.
     async fn tabs<I: CallItem>(
         &self,
         sent: &mut SentEnvelope,

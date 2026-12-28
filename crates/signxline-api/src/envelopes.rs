@@ -87,7 +87,7 @@ use signxline_core::envelope::{
 };
 use signxline_core::geometry::PageBox;
 use signxline_core::tabs::transform::RecipientRef;
-use signxline_core::{EnvelopeId, RecipientIdGuid, Secret};
+use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
 use signxline_oauth::password::hash_password;
 use signxline_store::{
@@ -116,7 +116,7 @@ use crate::prepare::{
     build_work, check_complete, invalid_on, plan_write,
 };
 use crate::recipients::NewRecipient;
-use crate::render::{OutOfTime, run_until};
+use crate::render::{OutOfTime, for_account, run_until};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TOOLTIP_FIELD, TabWrites, take_definition_tabs};
 use crate::write::{
@@ -245,7 +245,7 @@ pub async fn create_envelope(
         let (pdfs, deadline) = convert(&state, inputs.iter_mut().collect(), Instant::now()).await?;
         new.deadline = Some(deadline);
         let mut work = create_work(&new, inputs);
-        let preparation = prepare(&state, &work, deadline).await?;
+        let preparation = prepare(&state, caller.account.id, &work, deadline).await?;
         // plan_write only needs the document metadata.
         for doc in &mut work.documents {
             doc.input.bytes = Bytes::new();
@@ -738,16 +738,24 @@ async fn commit_new(
         .collect();
     let after = new.sent.as_ref().map_or(&new.draft, |sent| &sent.state);
     if new.sent.is_some() && state.preparer.trial() {
+        let before = rows.prep.completion_budget;
         for run in 1..=crate::write::ATTEMPTS {
             let prep = crate::complete::trial(tx, &target, new.deadline).await?;
+            // The rows are written again with the trial's budget, so that the
+            // preparation state is written once (spec §4 of #73).
+            rows.prep.completion_budget = prep.row().completion_budget;
             tx = state.store.begin().await.map_err(store_error)?;
             taken = write_rows(&mut *tx, &target, &new, &rows, &blobs, &audit).await?;
-            if crate::complete::accept_trial(&mut *tx, &target, &prep).await? {
+            if crate::complete::accept_trial(&mut *tx, &target, &prep, before).await? {
                 break;
             }
             if run == crate::write::ATTEMPTS {
                 return Err(ApiError::Busy.into());
             }
+            // The next trial runs on the budget that was read, not on this
+            // trial's (rolled back with the trial's transaction).
+            rows.prep.completion_budget = before;
+            crate::complete::save_budget(&mut *tx, &target, &rows.prep).await?;
         }
     }
     commit_route(
@@ -868,15 +876,19 @@ async fn convert(
 /// then, which is [`ApiError::Busy`]; a refusal is the preparer's error.
 /// A block (spec §9.2) fails at once, before the preparer runs. What it
 /// gives must answer the whole work ([`check_complete`]), else `500`.
+/// The work runs for `account`, whose share of the send slots it takes
+/// (spec of #73, §1).
 async fn prepare(
     state: &ApiState,
+    account: AccountId,
     work: &PrepareWork,
     deadline: Instant,
 ) -> Result<Preparation, ApiError> {
     if let Some((err, _document_id)) = &work.blocked {
         return Err(err.clone());
     }
-    let prepared = match run_until(deadline, state.preparer.prepare(work)).await {
+    let run = for_account(account, state.preparer.prepare(work));
+    let prepared = match run_until(deadline, run).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, _document_id))) => return Err(err),
         Err(OutOfTime::NoSlot) => {
@@ -2011,7 +2023,7 @@ async fn prepare_send(
         recipients,
         blocked,
     );
-    let prepared = prepare(state, &work, deadline).await?;
+    let prepared = prepare(state, account.id, &work, deadline).await?;
     Ok((work, prepared, pdfs, deadline))
 }
 

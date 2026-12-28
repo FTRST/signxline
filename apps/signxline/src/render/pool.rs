@@ -26,17 +26,19 @@
 //!   No log line, error or metric label holds bytes of the document or of a
 //!   reply: a protocol fault is logged as its kind only.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use signxline_api::render::{
     Call, FileJob, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput, RenderRequest,
-    Renderer, Slot, Space, waiting_for_slot,
+    Renderer, Slot, Space, send_account, waiting_for_slot,
 };
+use signxline_core::AccountId;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::plan;
 use tokio::io::AsyncRead;
@@ -201,11 +203,20 @@ enum SpawnFailure {
 /// is made while a caller waits, and holds up other downloads.
 const DOWNLOAD_SHARES: usize = 4;
 
-/// The slot of a child, and with a download its turn among the downloads. Both
-/// are free only once the child is gone.
+/// The slot of a child, with a download its turn among the downloads, and on a
+/// send slot its account's share. All are free only once the child is gone.
 struct Held {
     _slot: OwnedSemaphorePermit,
     _turn: Option<OwnedSemaphorePermit>,
+    _account: Option<OwnedSemaphorePermit>,
+}
+
+/// What [`RenderPool::acquire`] gives: the slot's permit, and for a `Send`
+/// slot the permit of its account's share (#73, §1). Both move into a
+/// [`Held`], so that they are kept until the child is gone.
+struct Permits {
+    slot: OwnedSemaphorePermit,
+    account: Option<OwnedSemaphorePermit>,
 }
 
 /// One child to start, with the CPU-time limit and the slot of its request.
@@ -410,6 +421,9 @@ pub struct RenderPool {
     /// Files made for a download use `image` slots, but leave one for the pages
     /// that signers wait for, if there are several.
     downloads: Arc<Semaphore>,
+    /// Each account's share of the `send` slots, `send_workers.div_ceil(2)`
+    /// (#73, §1), kept only while one of its permits is held or awaited.
+    shares: Mutex<BTreeMap<AccountId, Weak<Semaphore>>>,
     spawner: Option<mpsc::Sender<SpawnOrder>>,
     hook: SharedHook,
 }
@@ -487,14 +501,15 @@ impl RenderPool {
         } else {
             shares
         };
-        let permit = self
+        let permits = self
             .acquire(self.file_slot(download))
             .await
             .map_err(error)?;
         let (cpu, wall) = self.limits(RenderKind::Prepare);
         let held = Held {
-            _slot: permit,
+            _slot: permits.slot,
             _turn: turn,
+            _account: permits.account,
         };
         let times = |secs: u64| secs.saturating_mul(shares as u64);
         let deadline = Instant::now() + Duration::from_secs(times(wall));
@@ -557,6 +572,7 @@ impl RenderPool {
             downloads: Arc::new(Semaphore::new(
                 config.image_workers.saturating_sub(1).max(1) as usize,
             )),
+            shares: Mutex::new(BTreeMap::new()),
             spawner,
             hook,
         })
@@ -616,13 +632,22 @@ impl RenderPool {
     /// does. The send budget bounds a send, which learns from
     /// [`waiting_for_slot`] that it was waiting when that ran out; a job has
     /// its slot at once, as `serve` runs no more of them than there are.
-    async fn acquire(&self, slot: Slot) -> Result<OwnedSemaphorePermit, RenderFailure> {
+    /// A `Send` slot also takes its account's share first ([`Self::acquire_send`]).
+    async fn acquire(&self, slot: Slot) -> Result<Permits, RenderFailure> {
         let Some(semaphore) = self.semaphore(slot) else {
             tracing::error!(slot = ?slot, "this process has no render slots of this kind");
             return Err(RenderFailure::Unavailable);
         };
+        // Before any fast path, which would skip the account's share.
+        if slot == Slot::Send {
+            return self.acquire_send(semaphore).await;
+        }
+        let slot_permit = |permit| Permits {
+            slot: permit,
+            account: None,
+        };
         if let Ok(permit) = semaphore.clone().try_acquire_owned() {
-            return Ok(permit);
+            return Ok(slot_permit(permit));
         }
         let _waiting = Waiting::start();
         let wait = semaphore.clone().acquire_owned();
@@ -638,7 +663,62 @@ impl RenderPool {
         } else {
             waiting_for_slot(wait).await
         };
-        acquired.map_err(|_| RenderFailure::Unavailable)
+        acquired
+            .map(slot_permit)
+            .map_err(|_| RenderFailure::Unavailable)
+    }
+
+    /// A `Send` slot for the account in scope ([`send_account`]): first a
+    /// permit of the account's share, then the process's slot, as
+    /// `download.rs` takes its own, so that an account waiting on its share
+    /// reserves nothing of the process. Both waits are inside the one
+    /// [`waiting_for_slot`], so that `run_until` reads either as a wait for a
+    /// slot. With no account in scope the slot is refused (fails closed),
+    /// never served without the limit.
+    async fn acquire_send(&self, semaphore: &Arc<Semaphore>) -> Result<Permits, RenderFailure> {
+        let Some(account) = send_account() else {
+            tracing::error!("a send slot was asked for with no account");
+            return Err(RenderFailure::NoAccount);
+        };
+        let share = self.share(account)?;
+        let own = share.clone().try_acquire_owned().ok();
+        if own.is_some()
+            && let Ok(slot) = semaphore.clone().try_acquire_owned()
+        {
+            return Ok(Permits { slot, account: own });
+        }
+        let _waiting = Waiting::start();
+        let wait = async {
+            let own = match own {
+                Some(own) => own,
+                None => share.acquire_owned().await?,
+            };
+            let slot = semaphore.clone().acquire_owned().await?;
+            Ok::<_, tokio::sync::AcquireError>(Permits {
+                slot,
+                account: Some(own),
+            })
+        };
+        waiting_for_slot(wait)
+            .await
+            .map_err(|_| RenderFailure::Unavailable)
+    }
+
+    /// The share of `account`, made when none of its permits is held or
+    /// awaited. Shares no one holds are dropped from the map here, so it
+    /// does not grow with the accounts that ever sent.
+    fn share(&self, account: AccountId) -> Result<Arc<Semaphore>, RenderFailure> {
+        let mut shares = self.shares.lock().map_err(|_| {
+            tracing::error!("the render pool's account shares are poisoned");
+            RenderFailure::Unavailable
+        })?;
+        shares.retain(|_, share| share.strong_count() > 0);
+        let entry = shares.entry(account).or_default();
+        Ok(entry.upgrade().unwrap_or_else(|| {
+            let share = Arc::new(Semaphore::new(self.config.send_workers.div_ceil(2) as usize));
+            *entry = Arc::downgrade(&share);
+            share
+        }))
     }
 
     /// Asks the spawner for a child in `slot`, until `deadline`.
@@ -672,7 +752,7 @@ impl RenderPool {
         &self,
         request: &RenderRequest,
         json: &[u8],
-        slot: OwnedSemaphorePermit,
+        permits: Permits,
     ) -> Result<RenderOutput, Failed> {
         let (cpu_secs, wall_secs) = self.limits(request.kind);
         let signature = request.calls == [Call::Signature];
@@ -684,8 +764,9 @@ impl RenderPool {
         let wall = Duration::from_secs(wall_secs);
         let deadline = Instant::now() + wall;
         let slot = Held {
-            _slot: slot,
+            _slot: permits.slot,
             _turn: None,
+            _account: permits.account,
         };
         let mut running = match self.start_child(cpu_secs, signature, slot, deadline).await {
             Ok(running) => running,
@@ -843,12 +924,12 @@ impl Renderer for RenderPool {
                 return Err(failed.into_error());
             }
         };
-        let permit = self
+        let permits = self
             .acquire(slot)
             .await
             .map_err(|failure| RenderError { at: 0, failure })?;
         let started = std::time::Instant::now();
-        match self.exchange(&request, &json, permit).await {
+        match self.exchange(&request, &json, permits).await {
             Ok(output) => {
                 record_seconds(kind, started);
                 if let Some((at, failure)) = output.error {
@@ -1072,7 +1153,11 @@ fn note_failure(kind: &'static str, slot: Slot, failed: &Failed) {
                 "a render worker's replies do not fit the request"
             );
         }
-        RenderFailure::Pdf(_) | RenderFailure::Unavailable | RenderFailure::Busy => {}
+        // `NoAccount` is refused before any child, where it is logged.
+        RenderFailure::Pdf(_)
+        | RenderFailure::Unavailable
+        | RenderFailure::Busy
+        | RenderFailure::NoAccount => {}
     }
 }
 

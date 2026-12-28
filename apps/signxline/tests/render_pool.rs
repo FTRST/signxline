@@ -36,8 +36,9 @@ use signxline::render::protocol::{
 };
 use signxline_api::render::{
     Call, OutOfTime, PdfFailure, RenderError, RenderFailure, RenderKind, RenderOutput,
-    RenderRequest, Renderer, Reply, Slot, run_until,
+    RenderRequest, Renderer, Reply, Slot, for_account, run_until,
 };
+use signxline_core::AccountId;
 use signxline_core::geometry::PageBox;
 use signxline_core::page_image::ImageRule;
 use signxline_core::tabs::anchor::AnchorQueryKey;
@@ -367,6 +368,13 @@ fn fake_request(calls: Vec<Call>) -> RenderRequest {
     request(RenderKind::Prepare, Slot::Send, pdf::letter(), calls)
 }
 
+/// Runs `work` for an account of its own (#73): a `Send` slot is taken
+/// within its account's share, and a fresh account's share is free, so a
+/// test of the process's slots sees those slots alone.
+async fn own_account<F: std::future::Future>(work: F) -> F::Output {
+    for_account(AccountId::new(), work).await
+}
+
 /// A normal page request: kind `Image` on the `Image` slot, with the image
 /// limits.
 fn normal() -> RenderRequest {
@@ -491,7 +499,7 @@ async fn run_started(
     let first = Instant::now();
     loop {
         let started = Instant::now();
-        let result = pool.run(wanted()).await;
+        let result = own_account(pool.run(wanted())).await;
         let slow = matches!(&result, Err(e) if e.failure == RenderFailure::Unavailable);
         if !slow {
             return (result, started.elapsed());
@@ -574,15 +582,14 @@ fn open_and_render(rule: ImageRule) -> Vec<Call> {
 async fn round_trip_through_the_pool() {
     scripts();
     let pool = real_pool(RenderConfig::default());
-    let output = pool
-        .run(request(
-            RenderKind::Prepare,
-            Slot::Send,
-            pdf::letter(),
-            open_and_render(width_480()),
-        ))
-        .await
-        .expect("the request is served");
+    let output = own_account(pool.run(request(
+        RenderKind::Prepare,
+        Slot::Send,
+        pdf::letter(),
+        open_and_render(width_480()),
+    )))
+    .await
+    .expect("the request is served");
     assert_letter_480(&output);
 }
 
@@ -598,14 +605,13 @@ async fn cpu_limit_kills_and_pool_recovers() {
         ..RenderConfig::default()
     });
     let started = Instant::now();
-    let result = pool
-        .run(request(
-            RenderKind::Prepare,
-            Slot::Send,
-            nested_forms(&[1000, 1000]),
-            open_and_render(at_72()),
-        ))
-        .await;
+    let result = own_account(pool.run(request(
+        RenderKind::Prepare,
+        Slot::Send,
+        nested_forms(&[1000, 1000]),
+        open_and_render(at_72()),
+    )))
+    .await;
     let elapsed = started.elapsed();
     match result {
         // The reply to `open` was read, so the render was in flight: the
@@ -718,14 +724,13 @@ async fn memory_limit_aborts_and_pool_recovers() {
 
     // The control, on the same pool and slot kind: the child starts, reads
     // a request and renders a normal page under that limit.
-    let control = pool
-        .run(request(
-            RenderKind::Prepare,
-            Slot::Send,
-            pdf::letter(),
-            open_and_render(width_480()),
-        ))
-        .await;
+    let control = own_account(pool.run(request(
+        RenderKind::Prepare,
+        Slot::Send,
+        pdf::letter(),
+        open_and_render(width_480()),
+    )))
+    .await;
     match &control {
         Ok(output) if output.error.is_none() => assert_letter_480(output),
         other => panic!(
@@ -739,14 +744,13 @@ async fn memory_limit_aborts_and_pool_recovers() {
         pdf::gray_run_length_image(12_000, 8000, 0x80),
         [4000.0, 0.0, 0.0, 8000.0, 0.0, 0.0],
     );
-    let heavy = pool
-        .run(request(
-            RenderKind::Prepare,
-            Slot::Send,
-            pdf::pdf(&[page]),
-            open_and_render(at_72()),
-        ))
-        .await;
+    let heavy = own_account(pool.run(request(
+        RenderKind::Prepare,
+        Slot::Send,
+        pdf::pdf(&[page]),
+        open_and_render(at_72()),
+    )))
+    .await;
     match heavy {
         Err(RenderError {
             failure: RenderFailure::Aborted,
@@ -813,7 +817,7 @@ async fn reply_over_cap_kills_child() {
     scripts();
     let pool = fake_pool("over_json");
     let pids = spawns(&pool);
-    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
     assert_eq!(error.failure, RenderFailure::TooLarge);
     assert_eq!(error.at, 0);
     assert_goes(last(&pids));
@@ -825,7 +829,7 @@ async fn reply_over_cap_kills_child() {
 async fn protocol_fault_logs_no_text() {
     scripts();
     let pool = fake_pool("marker");
-    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
     assert_eq!(error.failure, RenderFailure::Protocol);
     let shown = format!("{error:?}");
     assert!(!shown.contains("MARKER-11"), "{shown}");
@@ -902,8 +906,7 @@ async fn caps_through_the_pool() {
         wanted.window_budget = window;
 
         let pool = make(at_cap);
-        let output = pool
-            .run(wanted.clone())
+        let output = own_account(pool.run(wanted.clone()))
             .await
             .unwrap_or_else(|e| panic!("{at_cap}: {e:?}"));
         assert_eq!(output.error, None, "{at_cap}");
@@ -917,7 +920,7 @@ async fn caps_through_the_pool() {
 
         let pool = make(over);
         let pids = spawns(&pool);
-        let error = failure(pool.run(wanted).await);
+        let error = failure(own_account(pool.run(wanted)).await);
         assert_eq!(error.failure, RenderFailure::TooLarge, "{over}");
         assert_goes(last(&pids));
         assert_normal(&pool).await;
@@ -941,7 +944,7 @@ async fn wrong_tag_in_a_window_is_protocol() {
     wanted.page_sizes = Some(vec![letter_box()]);
     // The first image's 24 bytes and one more.
     wanted.window_budget = Some(25);
-    let error = failure(pool.run(wanted).await);
+    let error = failure(own_account(pool.run(wanted)).await);
     assert_eq!(error.failure, RenderFailure::Protocol);
     assert_eq!(error.at, 1);
     assert_goes(last(&pids));
@@ -954,12 +957,12 @@ async fn open_of_80000_pages_through_the_pool() {
     scripts();
     let pool = real_pool(RenderConfig::default());
     let error = failure(
-        pool.run(request(
+        own_account(pool.run(request(
             RenderKind::Prepare,
             Slot::Send,
             pdf::empty_pages(80_000, pdf::A4),
             vec![Call::Open],
-        ))
+        )))
         .await,
     );
     assert_eq!(error.failure, RenderFailure::TooLarge);
@@ -970,7 +973,7 @@ async fn open_of_80000_pages_through_the_pool() {
 async fn wrong_reply_kind_is_protocol() {
     scripts();
     let pool = fake_pool("stamped");
-    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
     assert_eq!(error.failure, RenderFailure::Protocol);
     assert_eq!(error.at, 0);
 }
@@ -987,17 +990,15 @@ async fn png_of_wrong_size_is_protocol() {
     };
 
     let pool = fake_pool("png_open");
-    let error = failure(
-        pool.run(fake_request(vec![Call::Open, render.clone()]))
-            .await,
-    );
+    let opened = fake_request(vec![Call::Open, render.clone()]);
+    let error = failure(own_account(pool.run(opened)).await);
     assert_eq!(error.failure, RenderFailure::Protocol);
     assert_eq!(error.at, 1);
 
     let pool = fake_pool("png_given");
     let mut given = fake_request(vec![render]);
     given.page_sizes = Some(vec![letter_box()]);
-    let error = failure(pool.run(given).await);
+    let error = failure(own_account(pool.run(given)).await);
     assert_eq!(error.failure, RenderFailure::Protocol);
     assert_eq!(error.at, 0);
 }
@@ -1071,7 +1072,7 @@ async fn failure_index_is_the_call_in_flight() {
             max_total: 10_001,
         },
     ];
-    let error = failure(pool.run(fake_request(calls)).await);
+    let error = failure(own_account(pool.run(fake_request(calls))).await);
     assert_eq!(error.at, 1);
     match error.failure {
         RenderFailure::Crashed { detail } => assert!(detail.contains('9'), "{detail}"),
@@ -1086,7 +1087,8 @@ async fn failure_index_is_the_call_in_flight() {
 async fn stop_signals_are_not_the_documents_fault() {
     scripts();
     for name in ["sigterm", "sigint", "sighup"] {
-        let error = failure(fake_pool(name).run(fake_request(vec![Call::Open])).await);
+        let pool = fake_pool(name);
+        let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
         assert_eq!(error.failure, RenderFailure::Unavailable, "{name}");
     }
 }
@@ -1107,7 +1109,7 @@ async fn sigkill_of_a_jobs_child_is_unavailable() {
 async fn sigkill_not_sent_is_crashed() {
     scripts();
     let pool = fake_pool("sigkill");
-    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
     match error.failure {
         RenderFailure::Crashed { detail } => assert!(detail.contains('9'), "{detail}"),
         other => panic!("expected Crashed: {other:?}"),
@@ -1181,12 +1183,12 @@ fn death_helper() {
         let running = {
             let pool = pool.clone();
             tokio::spawn(async move {
-                pool.run(request(
+                own_account(pool.run(request(
                     RenderKind::Prepare,
                     Slot::Send,
                     nested_forms(&[1000, 1000, 1000]),
                     open_and_render(at_72()),
-                ))
+                )))
                 .await
             })
         };
@@ -1302,15 +1304,14 @@ async fn image_slots_do_not_delay_send() {
     let error = failure(pool.run(normal()).await);
     assert_eq!(error.failure, RenderFailure::Busy);
 
-    let output = pool
-        .run(request(
-            RenderKind::Prepare,
-            Slot::Send,
-            pdf::letter(),
-            open_and_render(width_480()),
-        ))
-        .await
-        .expect("the send is served");
+    let output = own_account(pool.run(request(
+        RenderKind::Prepare,
+        Slot::Send,
+        pdf::letter(),
+        open_and_render(width_480()),
+    )))
+    .await
+    .expect("the send is served");
     assert_letter_480(&output);
 }
 
@@ -1358,7 +1359,7 @@ async fn no_api_role_no_send_or_image_slots() {
     );
     let error = failure(api.run(job()).await);
     assert_eq!(error.failure, RenderFailure::Unavailable);
-    assert_letter_480(&api.run(send()).await.expect("a send"));
+    assert_letter_480(&own_account(api.run(send())).await.expect("a send"));
     assert_normal(&api).await;
 }
 
@@ -1482,7 +1483,7 @@ async fn a_stuck_start_ends_in_time() {
         wanted
     };
     for wanted in [prepare(Slot::Send), prepare(Slot::Job), normal()] {
-        let ended = tokio::time::timeout(HANG, pool.run(wanted)).await;
+        let ended = tokio::time::timeout(HANG, own_account(pool.run(wanted))).await;
         let error = failure(ended.expect("the request ends by itself"));
         assert_eq!(error.failure, RenderFailure::Unavailable);
         assert_eq!(error.at, 0);
@@ -1516,7 +1517,7 @@ async fn a_slow_start_is_not_the_documents_fault() {
         WorkerExe::given(script("sleeper")),
     );
     pool.on_spawn(Box::new(|_| std::thread::sleep(Duration::from_secs(2))));
-    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
     assert_eq!(error.failure, RenderFailure::Unavailable);
 }
 
@@ -1532,7 +1533,7 @@ async fn a_cancelled_request_keeps_its_slot_until_its_child_is_gone() {
     };
     let pool = pool_over(config, WorkerExe::given(script("reader")));
     let pids = spawns(&pool);
-    let mut request = Box::pin(pool.run(fake_request(vec![Call::Open])));
+    let mut request = Box::pin(own_account(pool.run(fake_request(vec![Call::Open]))));
     let started = Instant::now();
     // A child that read the request is the request's own: the spawner has
     // handed it over.
@@ -1563,7 +1564,8 @@ async fn a_cancelled_request_keeps_its_slot_until_its_child_is_gone() {
 async fn a_failed_setup_is_not_the_documents_fault() {
     scripts();
     for name in ["orphaned", "setup_failed"] {
-        let error = failure(fake_pool(name).run(fake_request(vec![Call::Open])).await);
+        let pool = fake_pool(name);
+        let error = failure(own_account(pool.run(fake_request(vec![Call::Open]))).await);
         assert_eq!(error.failure, RenderFailure::Unavailable, "{name}");
     }
 }
@@ -1579,7 +1581,7 @@ async fn out_of_time_tells_a_wait_for_a_slot() {
     };
     let pool = pool_over(config, WorkerExe::given(script("sleeper")));
     let soon = || tokio::time::Instant::now() + Duration::from_secs(1);
-    let run = || pool.run(fake_request(vec![Call::Open]));
+    let run = || own_account(pool.run(fake_request(vec![Call::Open])));
     let held = pool.hold_slot(Slot::Send);
     assert_eq!(
         run_until(soon(), run()).await.err(),
@@ -1590,6 +1592,173 @@ async fn out_of_time_tells_a_wait_for_a_slot() {
         run_until(soon(), run()).await.err(),
         Some(OutOfTime::Working)
     );
+}
+
+// ------------------------------------------- one account's share (#73, §1)
+
+/// A pool of `send_workers` send slots whose `Prepare` children read
+/// nothing and stay until their request is dropped: each holds its slot,
+/// and its account's share, as long as the test keeps the request.
+fn held_pool(send_workers: u32) -> Arc<RenderPool> {
+    let config = RenderConfig {
+        send_workers,
+        prepare_wall_secs: 3600,
+        ..fake_config()
+    };
+    pool_over(config, WorkerExe::given(script("sleeper")))
+}
+
+/// Polls `pending` until `done` holds; it must not end meanwhile. The
+/// interval is only how often it looks; [`HANG`] ends a test that hangs.
+async fn poll_until<F>(pending: &mut std::pin::Pin<Box<F>>, done: impl Fn() -> bool)
+where
+    F: std::future::Future,
+    F::Output: std::fmt::Debug,
+{
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() <= HANG, "what was awaited did not come");
+        let polled = tokio::time::timeout(Duration::from_millis(10), pending.as_mut()).await;
+        assert!(polled.is_err(), "{polled:?}");
+    }
+}
+
+/// With two send slots one account holds at most one (#73, §1). While A's
+/// first request holds its slot, A's second waits on A's share, which takes
+/// nothing of the process's slots, and B's starts at once; once A's first
+/// is gone, A's second starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_share_per_account() {
+    scripts();
+    let pool = held_pool(2);
+    let pids = spawns(&pool);
+    let started = || pids.lock().unwrap().len();
+    let (a, b) = (AccountId::new(), AccountId::new());
+    let open = || pool.run(fake_request(vec![Call::Open]));
+
+    let mut first = Box::pin(for_account(a, open()));
+    poll_until(&mut first, || started() == 1).await;
+    assert_eq!(pool.free_slots(Slot::Send), 1);
+
+    // One poll takes A's second as far as it can go: to A's share.
+    let mut second = Box::pin(for_account(a, open()));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(pool.free_slots(Slot::Send), 1);
+
+    let mut other = Box::pin(for_account(b, open()));
+    poll_until(&mut other, || started() == 2).await;
+    assert_eq!(pool.free_slots(Slot::Send), 0);
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(started(), 2);
+
+    // A's first ends: once its child is gone, A's second starts.
+    drop(first);
+    poll_until(&mut second, || started() == 3).await;
+}
+
+/// A send whose time runs out while it waits on its account's share was
+/// waiting for a slot (#73, §1): `NoSlot`, although a process slot is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_share_wait_is_no_slot() {
+    scripts();
+    let pool = held_pool(2);
+    let pids = spawns(&pool);
+    let a = AccountId::new();
+    let open = || pool.run(fake_request(vec![Call::Open]));
+    let mut first = Box::pin(for_account(a, open()));
+    poll_until(&mut first, || pids.lock().unwrap().len() == 1).await;
+    assert_eq!(pool.free_slots(Slot::Send), 1);
+
+    let soon = tokio::time::Instant::now() + Duration::from_secs(1);
+    let second = run_until(soon, for_account(a, open())).await;
+    assert_eq!(second.err(), Some(OutOfTime::NoSlot));
+    assert_eq!(pool.free_slots(Slot::Send), 1);
+    assert_eq!(pids.lock().unwrap().len(), 1, "no child for A's second");
+}
+
+/// With one send slot an account's share is that slot (#73, §1): one
+/// account still sends, one request after another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_slot_one_account_sends() {
+    scripts();
+    let pool = real_pool(RenderConfig {
+        send_workers: 1,
+        ..RenderConfig::default()
+    });
+    let a = AccountId::new();
+    for _ in 0..2 {
+        let send = request(
+            RenderKind::Prepare,
+            Slot::Send,
+            pdf::letter(),
+            open_and_render(width_480()),
+        );
+        let output = for_account(a, pool.run(send))
+            .await
+            .expect("the send is served");
+        assert_letter_480(&output);
+    }
+    assert_eq!(pool.free_slots(Slot::Send), 1);
+}
+
+/// A send slot asked for with no account in scope is refused before any
+/// child starts, never served without the limit (#73, §1): for `run`, and
+/// for the file work of a pool with the API role and no job slots, which
+/// falls back to a send slot. Image and job slots need no account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_slot_without_account_refused() {
+    use signxline_api::render::{FileJob, Part};
+    scripts();
+    let slots = RenderConfig::default().send_workers as usize;
+    let pool = real_pool(RenderConfig::default());
+    let pids = spawns(&pool);
+    let error = failure(pool.run(fake_request(vec![Call::Open])).await);
+    assert_eq!(error.failure, RenderFailure::NoAccount);
+    assert_eq!(error.at, 0);
+    assert_eq!(pool.free_slots(Slot::Send), slots);
+    assert!(pids.lock().unwrap().is_empty(), "no child was started");
+    let mut job = fake_request(vec![Call::Open]);
+    job.slot = Slot::Job;
+    pool.run(job).await.expect("a job needs no account");
+    assert_normal(&pool).await;
+
+    let api = RenderPool::new(
+        &RenderConfig::default(),
+        WorkerExe::given(EXE),
+        DOCUMENT_MAX,
+        ServeRole::Api,
+    );
+    let api_pids = spawns(&api);
+    let file = FileJob {
+        in_progress: false,
+        parts: vec![Part::Certificate(pdf::letter())],
+        fonts: vec![],
+        meta: signxline_pdf::Meta {
+            envelope_id: "test".into(),
+            audit_hash: None,
+            stamp: false,
+        },
+        at: time::OffsetDateTime::UNIX_EPOCH,
+        space: 16384,
+    };
+    let refused = [
+        api.flatten(&pdf::letter()).await.map(|_| ()),
+        api.make_file(&file).await.map(|_| ()),
+        api.verify_file(&file, b"%PDF-").await.map(|_| ()),
+    ];
+    for result in refused {
+        let error = result.expect_err("refused without an account");
+        assert_eq!(error.failure, RenderFailure::NoAccount);
+        assert_eq!(error.at, 0);
+    }
+    assert_eq!(api.free_slots(Slot::Send), slots);
+    assert!(api_pids.lock().unwrap().is_empty(), "no child was started");
+    // With an account the same work is served.
+    own_account(api.flatten(&pdf::letter()))
+        .await
+        .expect("flattened for an account");
+    assert_normal(&api).await;
 }
 
 #[tokio::test]
