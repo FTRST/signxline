@@ -650,8 +650,8 @@ impl Fresh {
             ));
         }
         let mut fresh = Fresh::read_held(&mut *tx, target).await?;
-        // A signer and a job do nothing that the settings are about.
-        if target.is_caller() || target.writer.bulk {
+        // The rest does nothing that the settings are about.
+        if target.is_caller() || target.writer.bulk || target.writer.job.is_some() {
             fresh.rules = Some(rules(tx, target.state, target.account().id).await?);
         }
         Ok(fresh)
@@ -3599,6 +3599,13 @@ pub(crate) struct PreparationWrite {
 }
 
 impl PreparationWrite {
+    /// The fields that forms make with this write.
+    pub(crate) fn made(&self) -> impl Iterator<Item = signxline_store::TabKind> {
+        self.documents
+            .iter()
+            .flat_map(|d| d.tabs.iter().map(|t| t.tab_type))
+    }
+
     fn job_details(&self) -> BTreeMap<String, String> {
         self.audit_details().unwrap_or_else(|| {
             let ids = self

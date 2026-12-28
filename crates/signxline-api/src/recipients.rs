@@ -938,6 +938,7 @@ fn planned_tabs<T>(
         pages: &held.pages,
         tabs: &held.tabs,
         sources: &held.sources,
+        switches: fresh.rules()?.tabs,
     };
     crate::tabs::plan(&envelope, &change.tabs, holder, parsed, leave_held).map(PlacedTabs::of)
 }
@@ -1220,6 +1221,7 @@ impl AfterSend<'_> {
             pages: &pages,
             tabs: &self.held.tabs,
             sources: &self.held.sources,
+            switches: self.fresh.rules()?.tabs,
         };
         let writes = crate::tabs::plan(&envelope, &change.tabs, holder, parsed, I::LEAVE_HELD)?;
         let state = self.target.state;

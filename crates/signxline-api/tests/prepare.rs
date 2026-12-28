@@ -7,6 +7,7 @@
 //! `LocalRenderer` (`env_pdf()`), or answer with a `ScriptedRenderer`.
 
 mod common;
+use common::on_postgres;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,6 +47,10 @@ use signxline_store::{
 const BAD: &str = "INVALID_REQUEST_PARAMETER";
 /// A value only the test sends, so that finding it means it leaked.
 const MARKER: &str = "MARKER-9c-5e1";
+
+common::on_both_databases! {
+    a_form_field_of_a_type_that_is_off,
+}
 
 // ----------------------------------------------------------------- helpers
 
@@ -2174,4 +2179,61 @@ async fn after_send_budget_fails_items() {
     assert!(pages_of(&e, id, 1).await.is_empty());
     assert!(tabs_of(&e, id).await.is_empty());
     assert_eq!(recipient_ids(&e, id).await, vec![1, 2, 4]);
+}
+
+/// It fails its document. Without the field the signer would be asked less
+/// than the form asks. One that gives a sender's field its value adds none.
+async fn a_form_field_of_a_type_that_is_off() {
+    const OFF: &str = "ACCOUNT_LACKS_PERMISSIONS";
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let form = Doc::new(vec![Page::default()])
+        .field(text_field(
+            "name",
+            1,
+            [72.0, 600.0, 272.0, 620.0],
+            Some("Ada"),
+        ))
+        .build();
+    let form = || vec![transformed(1, &form)];
+    let converted = |tabs: &[TabRow]| {
+        let origin = TabOrigin::Transform { document_id: 1 };
+        with_origin(tabs, origin).len()
+    };
+    let set = async |on: bool| {
+        e.set_settings(&json!({"tabAccountSettings": {"textTabsEnabled": on}}))
+            .await;
+    };
+    // One was converted before.
+    let older = created_id(&create(&e, &token, &definition("created", form(), json!({}))).await);
+    assert!(e.run_jobs().await.iter().all(Result::is_ok));
+    assert_eq!(converted(&tabs_of(&e, older).await), 1);
+    let mut own = fixed("10", "20");
+    own["tabLabel"] = json!("name");
+    let own = json!({"textTabs": [own]});
+    let owned = created_id(&create(&e, &token, &definition("created", form(), own)).await);
+
+    set(false).await;
+    let count = e.envelope_count().await;
+    let got = create(&e, &token, &definition("sent", form(), json!({}))).await;
+    assert_code(&got, OFF);
+    assert!(message(&got.1).ends_with("textTabsEnabled"), "{}", got.1);
+    assert_eq!(e.envelope_count().await, count);
+
+    let draft = created_id(&create(&e, &token, &definition("created", form(), json!({}))).await);
+    assert!(e.run_jobs().await.iter().all(Result::is_ok));
+    assert!(tabs_of(&e, draft).await.is_empty());
+    assert_code(&send(&e, &token, draft).await, OFF);
+
+    for id in [older, owned] {
+        let got = send(&e, &token, id).await;
+        assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    }
+    assert_eq!(converted(&tabs_of(&e, owned).await), 0);
+
+    // The failed draft isn't stuck.
+    set(true).await;
+    let got = send(&e, &token, draft).await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(converted(&tabs_of(&e, draft).await), 1);
 }

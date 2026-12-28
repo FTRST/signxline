@@ -86,6 +86,7 @@ use signxline_core::envelope::{
     Transition, TransitionError, apply, caller_id,
 };
 use signxline_core::geometry::PageBox;
+use signxline_core::tabs::TabSwitches;
 use signxline_core::tabs::transform::RecipientRef;
 use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_oauth::Clock;
@@ -98,6 +99,7 @@ use signxline_store::{
 use time::{OffsetDateTime, UtcOffset};
 use tokio::time::{Instant, timeout_at};
 
+use crate::account_settings::Rules;
 use crate::config::ApiConfig;
 use crate::connect;
 use crate::custom_fields::NewCustomField;
@@ -175,9 +177,12 @@ pub async fn create_envelope(
     };
     let mut checked = check_definition(definition, slot, &*state.converter)?;
     crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
-    check_access_codes(&state, caller.account.id, &checked.recipients).await?;
+    let rules = account_rules(&state, caller.account.id).await?;
+    let codes = checked.recipients.iter();
+    let mut codes = codes.filter_map(|r| r.access_code.as_ref());
+    codes.try_for_each(|code| rules.check_access_code(code))?;
     let envelope_id = EnvelopeId::new();
-    let tabs = definition_tabs(envelope_id, &checked, &signer_tabs)?;
+    let tabs = definition_tabs(envelope_id, &checked, &signer_tabs, rules.tabs)?;
     let document_preps = document_preps(&checked.documents, &assigned)?;
     let now = now_millis(&*state.oauth.clock);
 
@@ -227,6 +232,7 @@ pub async fn create_envelope(
         custom_fields,
         document_preps,
         tabs,
+        switches: rules.tabs,
         notification,
         preparation: None,
         draft,
@@ -431,6 +437,7 @@ fn definition_tabs(
     envelope_id: EnvelopeId,
     checked: &CheckedDefinition,
     signer_tabs: &[ParsedTabs],
+    switches: TabSwitches,
 ) -> Result<TabWrites, ApiError> {
     let signers: Vec<u32> = checked
         .recipients
@@ -456,6 +463,7 @@ fn definition_tabs(
         pages: &pages,
         tabs: &[],
         sources: &[],
+        switches,
     };
     let mut all = TabWrites::default();
     for (holder, parsed) in signers.into_iter().zip(signer_tabs) {
@@ -543,6 +551,8 @@ struct NewEnvelope {
     document_preps: Vec<DocumentPrepRow>,
     /// The signers' fixed tabs and `pending` anchor sources.
     tabs: TabWrites,
+    /// The types that a form\'s fields can become.
+    switches: TabSwitches,
     /// The envelope's `eventNotification`.
     notification: Option<Settings>,
     /// The rows of a send's preparation, written after the tabs.
@@ -675,6 +685,7 @@ fn create_work(new: &NewEnvelope, inputs: Vec<PreparedInput>) -> PrepareWork {
         &new.tabs.tabs,
         &new.tabs.sources,
         recipients,
+        new.switches,
         None,
     )
 }
@@ -769,21 +780,13 @@ async fn commit_new(
     Ok(summary)
 }
 
-/// Checks the codes of new recipients in a transaction of its own, which ends
-/// before they are hashed.
-async fn check_access_codes(
-    state: &ApiState,
-    account: AccountId,
-    recipients: &[NewRecipient],
-) -> Result<(), ApiError> {
-    if recipients.iter().all(|r| r.access_code.is_none()) {
-        return Ok(());
-    }
+/// The account's settings before a create, in a transaction of their own. Its
+/// write reads them again.
+async fn account_rules(state: &ApiState, account: AccountId) -> Result<Rules, ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let rules = crate::account_settings::rules(&mut *tx, state, account).await?;
     tx.rollback().await.map_err(store_error)?;
-    let mut codes = recipients.iter().filter_map(|r| r.access_code.as_ref());
-    codes.try_for_each(|code| rules.check_access_code(code))
+    Ok(rules)
 }
 
 /// The argon2id hash of an access code, made on the blocking pool (D-0134).
@@ -1196,6 +1199,11 @@ async fn write_rows(
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
         rules.require_embedded()?;
     }
+    // They may have been turned off since the fields were made.
+    let sent = rows.tabs.tabs.iter().map(|t| t.tab_type);
+    let sources = rows.tabs.sources.iter().map(|s| s.tab_type);
+    rules.require_tabs(sent.chain(sources))?;
+    rules.require_tabs(rows.preparation.iter().flat_map(|p| p.made()))?;
     tx.insert_envelope(account, &rows.envelope)
         .await
         .map_err(store_error)?;
@@ -2034,6 +2042,7 @@ async fn prepare_send(
         &gathered.tabs,
         &gathered.sources,
         recipients,
+        fresh.rules()?.tabs,
         blocked,
     );
     let prepared = prepare(state, &work, deadline).await?;
@@ -2155,6 +2164,7 @@ async fn send_once(
     };
     // The version is that of `fresh`, so its documents are the ones converted.
     let written = write_envelope(&write, Retry::Never { version }, |fresh: &Fresh| {
+        fresh.rules()?.require_tabs(preparation.made())?;
         let mut change = update.change(fresh, write.now)?;
         for (doc, pdf) in fresh.documents.iter().zip(&pdfs) {
             if let Some(pdf) = pdf {

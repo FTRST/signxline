@@ -191,7 +191,9 @@ async fn defaults_are_todays() {
         ])
     );
     let tabs = &settings["tabAccountSettings"];
-    assert_eq!(tabs["checkBoxTabsMetadata"], json!({"rights": "read_only"}));
+    assert_eq!(tabs["checkBoxTabsMetadata"], json!({"rights": "editable"}));
+    let fixed = &tabs["calculatedFieldsMetadata"];
+    assert_eq!(*fixed, json!({"rights": "read_only"}));
 }
 
 async fn facts_of_the_server_show() {
@@ -404,6 +406,14 @@ fn enforced() -> Value {
         },
         "allowBulkSend": "false",
         "inSessionEnabled": "false",
+        "tabAccountSettings": {
+            "textTabsEnabled": "false",
+            "checkboxTabsEnabled": "false",
+            "radioTabsEnabled": "false",
+            "listTabsEnabled": "false",
+            "noteTabsEnabled": "false",
+            "numericalTabsEnabled": "false",
+        },
     })
 }
 

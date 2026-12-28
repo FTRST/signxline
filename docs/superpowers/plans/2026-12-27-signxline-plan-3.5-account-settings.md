@@ -217,14 +217,14 @@ change; `[omitted]` passes; bounds; no code in an error or a log), core `code_fo
 out), `embedded_switched_off` (create, add, change, send of an older draft; a view of a sent
 envelope works; in-person signing works).
 
-### Task 7: Tab settings
+### Task 7: Tab settings (done)
 
 **Files:** modify `crates/signxline-api/src/{account_settings,tabs,prepare,envelopes,recipients}.rs`,
 `crates/signxline-core/src/tabs/transform.rs`, `tests/{tabs,prepare}.rs`.
 
 **Interfaces:** `TabSwitches` in the core with `allows(&self, TabType) -> bool`; a field
-`switches: TabSwitches` in `EnvelopeTabs`; `map_fields(.., switches: &TabSwitches)` with
-`TransformError::SwitchedOff`; `Current::tab_switches(&self) -> TabSwitches`.
+`switches: TabSwitches` in `EnvelopeTabs` and `PrepareWork`; `map_fields(.., switches: &TabSwitches)` with
+`TransformError::SwitchedOff`; `Rules::tabs`, `Rules::require_tabs`, which checks new rows again in their write.
 
 **Tests:** `switched_off_types_cant_be_added` (six switches on create, `POST …/tabs` and
 recipients), `held_tabs_stay_usable` (echo, change, send, fill), `a_form_field_of_a_type_that_is_off`.

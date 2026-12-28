@@ -3,6 +3,7 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    a_field_of_a_type_that_is_off_is_filled,
     locked_fields_keep_their_value,
     date_format_changes_page_and_pdf,
     adoption_order,
@@ -1458,4 +1459,20 @@ async fn locked_fields_keep_their_value() {
     let mut tx = s.env.store.begin().await.unwrap();
     let rows = tx.laid_values(id).await.unwrap();
     assert_eq!(rows[0].laid.lines[0].text(), "old");
+}
+
+/// Turning a type off is about new fields: the signer still fills this one.
+async fn a_field_of_a_type_that_is_off_is_filled() {
+    let (s, id, b, c) = setup(text()).await;
+    s.env
+        .set_settings(&json!({"tabAccountSettings": {"textTabsEnabled": false}}))
+        .await;
+    let field = c["fields"][0]["id"].as_str().unwrap();
+    assert_eq!(save(&s, &b, field, 1, "new").await.status, 204);
+    let body = json!({"revision": c["revision"], "values": {(field): "new"}});
+    let done = call(&s, &b, "/finish", Some(body)).await;
+    assert_eq!(done.body["step"], "done");
+    let mut tx = s.env.store.begin().await.unwrap();
+    let rows = tx.laid_values(id).await.unwrap();
+    assert_eq!(rows[0].laid.lines[0].text(), "new");
 }

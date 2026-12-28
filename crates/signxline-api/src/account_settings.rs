@@ -21,8 +21,9 @@ use axum::body::Bytes;
 use axum::extract::{Request, State};
 use serde_json::{Map, Value, json};
 use signxline_core::access_code::CodeFormat;
+use signxline_core::tabs::{TabSwitches, TabType};
 use signxline_core::{AccountId, Secret};
-use signxline_store::{AccountChange, DateSettings, Tx};
+use signxline_store::{AccountChange, DateSettings, TabKind, Tx};
 use time::OffsetDateTime;
 
 use crate::envelopes::{client_ip, now_millis, optional_json_body, store_error};
@@ -233,8 +234,7 @@ const fn days(path: &'static str) -> Property {
     enforced(path, Kind::Number(MAX_DAYS), Origin::Is("0"))
 }
 
-/// Every property that is shown. Those of spec §3.2 stay fixed until the server
-/// acts on them.
+/// Every property that is shown.
 const ROWS: &[Property] = &[
     // Spec §3.2. The signing page and the PDF read this one from its column.
     enforced(
@@ -272,12 +272,12 @@ const ROWS: &[Property] = &[
     switch("accessCodeFormat.specialCharacterRequired", "false"),
     switch("allowBulkSend", "true"),
     switch("inSessionEnabled", "true"),
-    on("tabAccountSettings.textTabsEnabled"),
-    on("tabAccountSettings.checkboxTabsEnabled"),
-    on("tabAccountSettings.radioTabsEnabled"),
-    on("tabAccountSettings.listTabsEnabled"),
-    on("tabAccountSettings.noteTabsEnabled"),
-    on("tabAccountSettings.numericalTabsEnabled"),
+    switch("tabAccountSettings.textTabsEnabled", "true"),
+    switch("tabAccountSettings.checkboxTabsEnabled", "true"),
+    switch("tabAccountSettings.radioTabsEnabled", "true"),
+    switch("tabAccountSettings.listTabsEnabled", "true"),
+    switch("tabAccountSettings.noteTabsEnabled", "true"),
+    switch("tabAccountSettings.numericalTabsEnabled", "true"),
     // Facts (spec §3.3, §6).
     on("accountNotification.userOverrideEnabled"),
     on("usesAPI"),
@@ -348,6 +348,8 @@ pub(crate) struct Rules {
     code_format: Option<CodeFormat>,
     bulk: bool,
     embedded: bool,
+    /// Which types of fields can be added. Those that are there stay.
+    pub(crate) tabs: TabSwitches,
 }
 
 impl Rules {
@@ -370,6 +372,38 @@ impl Rules {
     /// has one be sent. What is out goes on.
     pub(crate) fn require_embedded(&self) -> Result<(), ApiError> {
         require(self.embedded, "inSessionEnabled")
+    }
+
+    /// Whether these new fields may be written. They were made on an earlier
+    /// read.
+    pub(crate) fn require_tabs(
+        &self,
+        kinds: impl IntoIterator<Item = TabKind>,
+    ) -> Result<(), ApiError> {
+        kinds.into_iter().try_for_each(|kind| match kind {
+            TabKind::Tab(t) => require_tab(&self.tabs, t),
+            // Its group counts.
+            TabKind::Radio => Ok(()),
+        })
+    }
+}
+
+/// Whether `switches` let a sender add a field of type `t`.
+pub(crate) fn require_tab(switches: &TabSwitches, t: TabType) -> Result<(), ApiError> {
+    require(switches.allows(t), tab_setting(t))
+}
+
+/// The setting that turns fields of type `t` off.
+pub(crate) fn tab_setting(t: TabType) -> &'static str {
+    match t {
+        TabType::Text => "textTabsEnabled",
+        TabType::Checkbox => "checkboxTabsEnabled",
+        TabType::RadioGroup => "radioTabsEnabled",
+        TabType::List => "listTabsEnabled",
+        TabType::Note => "noteTabsEnabled",
+        TabType::Numerical => "numericalTabsEnabled",
+        // They have none.
+        _ => TABS,
     }
 }
 
@@ -613,6 +647,19 @@ impl<'r> Current<'r> {
             code_format: self.code_format(),
             bulk: self.flag("allowBulkSend"),
             embedded: self.flag("inSessionEnabled"),
+            tabs: self.tab_switches(),
+        }
+    }
+
+    fn tab_switches(&self) -> TabSwitches {
+        let on = |t| self.flag(&format!("{TABS}.{}", tab_setting(t)));
+        TabSwitches {
+            text: on(TabType::Text),
+            checkbox: on(TabType::Checkbox),
+            radio: on(TabType::RadioGroup),
+            list: on(TabType::List),
+            note: on(TabType::Note),
+            numerical: on(TabType::Numerical),
         }
     }
 

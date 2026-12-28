@@ -163,6 +163,51 @@ pub enum TabType {
     List,
 }
 
+/// Which types an account lets its senders add. The others have no switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabSwitches {
+    pub text: bool,
+    pub checkbox: bool,
+    pub radio: bool,
+    pub list: bool,
+    pub note: bool,
+    pub numerical: bool,
+}
+
+impl TabSwitches {
+    pub const ON: Self = Self {
+        text: true,
+        checkbox: true,
+        radio: true,
+        list: true,
+        note: true,
+        numerical: true,
+    };
+
+    pub fn allows(&self, t: TabType) -> bool {
+        match t {
+            TabType::Text => self.text,
+            TabType::Checkbox => self.checkbox,
+            TabType::RadioGroup => self.radio,
+            TabType::List => self.list,
+            TabType::Note => self.note,
+            TabType::Numerical => self.numerical,
+            TabType::SignHere
+            | TabType::InitialHere
+            | TabType::DateSigned
+            | TabType::FullName
+            | TabType::FirstName
+            | TabType::LastName
+            | TabType::EmailAddress
+            | TabType::Company
+            | TabType::Title
+            | TabType::Email
+            | TabType::Number
+            | TabType::Date => true,
+        }
+    }
+}
+
 /// Which size fields a type takes from the request (spec §5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeRule {

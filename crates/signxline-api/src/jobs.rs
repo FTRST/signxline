@@ -278,6 +278,9 @@ pub async fn prepare_job_within(
         return Ok(());
     }
 
+    let rules = fresh.rules();
+    let rules = rules.map_err(|_| prepare_retry(envelope_id, "has no settings"))?;
+    let switches = rules.tabs;
     let mut documents = Vec::with_capacity(fresh.documents.len());
     for plan in gathered.documents(state.build.as_str()) {
         let Some(source) = &plan.source else {
@@ -301,6 +304,7 @@ pub async fn prepare_job_within(
         &gathered.tabs,
         &gathered.sources,
         gathered.recipients(),
+        switches,
         None,
     );
     let deadline = Instant::now() + budget;
@@ -348,6 +352,7 @@ pub async fn prepare_job_within(
     // Preparation may take long: the write records the time after it.
     target.stamp();
     let written = write_envelope(&target, Retry::Never { version }, |fresh: &Fresh| {
+        fresh.rules()?.require_tabs(write.made())?;
         let mut change = fresh.unchanged();
         change.add_job_preparation(write.clone());
         Ok(change)
