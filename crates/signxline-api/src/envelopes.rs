@@ -225,9 +225,15 @@ pub(crate) async fn create_from(
     }
     crate::recipients::find_hosts(state, caller.account.id, &mut checked.recipients).await?;
     let (rules, account_fields) = account_rules(state, caller.account.id).await?;
+    let account_fields = fields_for(account_fields, kind);
+    // A token for a template's stored code isn't the code; the template's
+    // code was checked when it was set (spec §5.3).
+    let from_template = |code: &&Secret| used.as_ref().is_some_and(|u| u.hash_of(code).is_some());
     let codes = checked.recipients.iter();
-    let mut codes = codes.filter_map(|r| r.access_code.as_ref());
-    codes.try_for_each(|code| rules.check_access_code(code))?;
+    let codes = codes.filter_map(|r| r.access_code.as_ref());
+    codes
+        .filter(|code| !from_template(code))
+        .try_for_each(|code| rules.check_access_code(code))?;
     let envelope_id = EnvelopeId::new();
     let fields = copy_fields(envelope_id, &account_fields, &checked.custom_fields)?;
     if checked.send {
@@ -882,6 +888,22 @@ async fn commit_new(
 
 /// The account's settings and custom fields before a create, in a transaction of
 /// their own. Its write reads them again.
+/// The account's custom fields that a new row of `kind` gets: none for a
+/// template, since `apply_to_templates` can only be false (Plan 3.5 §5.4;
+/// Plan 2.1 spec §5.3). An envelope made from a template gets them when it is
+/// created. The IDs given out stay, so the template's own fields keep clear of
+/// the account's numbers.
+fn fields_for(fields: AccountFields, kind: signxline_store::EnvelopeKind) -> AccountFields {
+    if kind == signxline_store::EnvelopeKind::Template {
+        AccountFields {
+            rows: Vec::new(),
+            ids: fields.ids,
+        }
+    } else {
+        fields
+    }
+}
+
 async fn account_rules(
     state: &ApiState,
     account: AccountId,
@@ -1303,6 +1325,7 @@ async fn write_rows(
         }
     };
     let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
+    let account_fields = fields_for(account_fields, target.kind);
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
         rules.require_embedded()?;
     }

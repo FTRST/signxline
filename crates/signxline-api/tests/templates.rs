@@ -48,6 +48,8 @@ on_both_databases! {
     template_of_another_account_not_used,
     template_envelope_sent_and_signed,
     template_documents_kept_to_the_limits,
+    account_fields_not_in_template,
+    tab_switches_hold_for_template_envelopes,
 }
 
 // ----------------------------------------------------------------- helpers
@@ -1815,6 +1817,42 @@ async fn template_access_code_kept() {
     let people = e.read_recipients(id).await;
     let own = people[0].access_code_hash.clone().unwrap();
     assert_ne!(own.expose(), hash.expose());
+
+    // A format the account asks for later (Plan 3.5) holds for a role's own
+    // code, not for the template's, which was checked when it was set.
+    let admin = e.token_a(&e.admin_a).await;
+    let format = json!({"accessCodeFormat": {"formatRequired": "true", "minimumLength": "50"}});
+    let path = account_path(e.a.id, "/settings");
+    let (status, _, v) = e
+        .call(
+            "Settings_PutSettings",
+            Method::PUT,
+            &path,
+            Some(&admin),
+            Some(&format),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {v}");
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+    });
+    let id = e.create_envelope(&token, &request).await;
+    let people = e.read_recipients(id).await;
+    assert_eq!(
+        people[0].access_code_hash.as_ref().map(|s| s.expose()),
+        Some(hash.expose())
+    );
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{
+            "roleName": "signer", "name": "Bea", "email": "bea@example.test",
+            "accessCode": "9999",
+        }],
+    });
+    let (status, answer) = post_envelope(&e, &token, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["errorCode"], BAD);
 }
 
 async fn made_from_composite_templates() {
@@ -2104,4 +2142,105 @@ async fn template_documents_kept_to_the_limits() {
     let (status, answer) = post_envelope(&e, &token, &three).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
     assert_eq!(answer["errorCode"], "REQUEST_TOO_LARGE");
+}
+
+/// The account's custom fields (Plan 3.5) are not copied into a template,
+/// since `apply_to_templates` can only be false, but an envelope made from
+/// the template gets them, with the value of a template field of the same
+/// name (spec §5.3).
+async fn account_fields_not_in_template() {
+    let e = env().await;
+    let admin = e.token_a(&e.admin_a).await;
+    let path = account_path(e.a.id, "/custom_fields");
+    let dept = json!({"name": "Dept", "value": "Sales", "required": "true"});
+    let (status, _, v) = e
+        .call(
+            "AccountCustomFields_PostAccountCustomFields",
+            Method::POST,
+            &path,
+            Some(&admin),
+            Some(&dept),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    assert_eq!(
+        text_fields(&e, &token, &template.to_string()).await,
+        vec![field("A", "a")]
+    );
+    let names = |rows: Vec<signxline_store::CustomFieldRow>| {
+        let mut got: Vec<_> = rows.into_iter().map(|r| (r.name, r.value)).collect();
+        got.sort();
+        got
+    };
+    let request = |id: EnvelopeId| {
+        json!({
+            "templateId": id.to_string(),
+            "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+            "status": "created",
+        })
+    };
+    let (status, summary) = post_envelope(&e, &token, &request(template)).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        names(e.read_custom_fields(id).await),
+        vec![field("A", "a"), field("Dept", "Sales")]
+    );
+
+    // A template field named like the account's gives the envelope its value.
+    let mut own = definition();
+    own["customFields"]["textCustomFields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "Dept", "value": "Ops"}));
+    let template = create(&e, &token, &own).await;
+    let (status, summary) = post_envelope(&e, &token, &request(template)).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        names(e.read_custom_fields(id).await),
+        vec![field("A", "a"), field("Dept", "Ops")]
+    );
+}
+
+/// A type of field the account turned off (Plan 3.5) after the template got
+/// one: the template keeps it, but an envelope made from it would add it, so
+/// the create is refused like any other that adds one (spec §5.3).
+async fn tab_switches_hold_for_template_envelopes() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition();
+    body["recipients"]["signers"][0]["tabs"]["textTabs"] = json!([{
+        "documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200",
+    }]);
+    let template = create(&e, &token, &body).await;
+    let (status, read) = get(&e, &token, &template.to_string(), "?include=tabs").await;
+    assert_eq!(status, StatusCode::OK, "before: {read}");
+    let admin = e.token_a(&e.admin_a).await;
+    let path = account_path(e.a.id, "/settings/tabs");
+    let off = json!({"textTabsEnabled": "false"});
+    let (status, _, v) = e
+        .call(
+            "TabSettings_PutSettings",
+            Method::PUT,
+            &path,
+            Some(&admin),
+            Some(&off),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {v}");
+    let (status, read) = get(&e, &token, &template.to_string(), "?include=tabs").await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+        "status": "created",
+    });
+    let (status, answer) = post_envelope(&e, &token, &request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["errorCode"], "ACCOUNT_LACKS_PERMISSIONS");
+    assert_eq!(e.envelope_count().await, 0);
 }

@@ -557,6 +557,29 @@ silent:
   the envelope keeps no original of it.
 - The paths of tab items left out (§5.2) are logged at debug level, not counted
   with the ignored fields, whose names are fixed.
+- A template is read in a transaction of its own, before the create's. A
+  template moved to the recycle bin, or purged, after that read is still used
+  by that one create: the envelope is a copy, the caller could see the
+  template when the request arrived, and holding the template's row for the
+  length of a create would make every edit of a busy template wait. Its
+  `lastUsed` is then not written (the row is gone or in the bin either way).
+
+With the account settings of Plan 3.5 (merged in at `fa39aea`), all our
+choice, since the documentation is silent:
+
+- A template gets no copies of the account's custom fields:
+  `apply_to_templates` can only be false (Plan 3.5 §5.4), and a copy would
+  carry the field's name and ID of that day into every envelope made later. An
+  envelope made from a template gets them in the ordinary create, and a
+  template field with an account field's name gives it its value. The account's
+  IDs stay reserved, so the template's own fields keep clear of them.
+- An access code format set for the account holds for a role's own
+  `accessCode`, not for the token that stands for a template's stored code:
+  that code was checked when it was set, and the token is not a code.
+- A type of field the account turned off after a template got one stays on the
+  template (what is there stays usable, D-0354), but an envelope made from it
+  would add new fields of that type, so the create is refused with the error
+  any other create gets (`ACCOUNT_LACKS_PERMISSIONS`).
 
 ## 7. Storage and upgrade
 
@@ -578,7 +601,9 @@ One migration, both drivers:
   plan's migration adds none for it — the two specs agree that only one of the
   two migrations adds it.
 
-Its first line is `-- oldest-server: this`, as agreed. Migrations 0011 to 0018
+The migration is `0020_templates.sql` (0019 went to Plan 3.5's account
+settings, which merged first). Its first line is `-- oldest-server: this`, as
+agreed. Migrations 0011 to 0018
 on main already say `this` and came after v0.1.0-rc.2, so that upgrade stops all
 servers anyway; templates in the same release cost no extra stop. A server
 without this plan reads no kind: it would list a template as a draft and could
