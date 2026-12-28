@@ -40,13 +40,16 @@ use signxline_core::tabs::transform::{
     FieldRecord, RecipientRef, SenderLabel, SenderTab, TransformError, map_fields,
     transform_recipient,
 };
-use signxline_core::tabs::{AnchorSpec, MAX_TABS_PER_ENVELOPE, Placement, Tab, TabProps, TabType};
+use signxline_core::tabs::{
+    AnchorSpec, MAX_TABS_PER_ENVELOPE, Placement, Tab, TabProps, TabSwitches, TabType,
+};
 use signxline_core::{BlobId, EnvelopeId, PageId, TabId};
 use signxline_store::{
     Account, AnchorSourceRow, BlobMeta, Derived, DocumentPrepRow, PageRow, SourceState, TabKind,
     TabOrigin, TabPosition, TabRow,
 };
 
+use crate::account_settings::tab_setting;
 use crate::error::ApiError;
 use crate::intake::PDF_CONTENT_TYPE;
 use crate::render::{
@@ -226,6 +229,8 @@ pub struct PrepareWork {
     /// 8, S1).
     pub senders: Vec<SenderWork>,
     pub recipients: Vec<RecipientRef>,
+    /// The types that a form's fields can become.
+    pub switches: TabSwitches,
     /// The envelope's tabs that stay, other than the pending sources and
     /// the transformed tabs made again (a radio group's own row is not
     /// counted, its radios are).
@@ -254,6 +259,7 @@ impl PrepareWork {
             fixed: Vec::new(),
             senders: Vec::new(),
             recipients: Vec::new(),
+            switches: TabSwitches::ON,
             stored_tab_count: 0,
             blocked: None,
         }
@@ -280,6 +286,7 @@ impl fmt::Debug for PrepareWork {
             .field("fixed", &self.fixed)
             .field("senders", &self.senders)
             .field("recipients", &self.recipients)
+            .field("switches", &self.switches)
             .field("stored_tab_count", &self.stored_tab_count)
             .field("blocked", &self.blocked)
             .finish()
@@ -712,6 +719,9 @@ fn transform_error(e: TransformError, document_id: u32) -> ApiError {
         TransformError::Refused { tab_type } => {
             ApiError::NotImplementedInThisRelease { field: tab_type }
         }
+        TransformError::SwitchedOff { tab_type } => ApiError::AccountLacksPermissions {
+            setting: tab_setting(tab_type),
+        },
         TransformError::Invalid { .. } | TransformError::NotASigner => invalid_on(document_id),
     }
 }
@@ -850,7 +860,7 @@ fn compute(work: &PrepareWork, runs: Vec<DocRun>) -> Result<Preparation, (ApiErr
                 field
             })
             .collect();
-        let mapped = map_fields(document_id, &fields, &labels, 0)
+        let mapped = map_fields(document_id, &fields, &labels, 0, &work.switches)
             .map_err(|e| (transform_error(e, document_id), document_id))?;
         if !mapped.tabs.is_empty() {
             transform_recipient(doc.assign_to, &work.recipients)
@@ -958,6 +968,7 @@ pub(crate) fn build_work(
     tabs: &[TabRow],
     sources: &[AnchorSourceRow],
     recipients: Vec<RecipientRef>,
+    switches: TabSwitches,
     blocked: Option<(ApiError, u32)>,
 ) -> PrepareWork {
     let again: BTreeSet<u32> = documents
@@ -1058,6 +1069,7 @@ pub(crate) fn build_work(
         fixed,
         senders,
         recipients,
+        switches,
         stored_tab_count: stored,
         blocked,
     }

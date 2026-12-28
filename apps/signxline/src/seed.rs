@@ -11,16 +11,16 @@ use serde::Deserialize;
 use signxline_api::connect::{MAX_CONFIGS, new_config};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_store::{
-    Account, ConnectConfigRow, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx,
-    User, UserStatus,
+    Account, ConnectConfigRow, DateSettings, IntegrationKey, Membership, Role, RsaPublicKey,
+    StoreError, Tx, User, UserStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::App;
 use crate::admin::{
-    AdminError, check_email, check_redirect_uris, hash_password, key_scopes, seed_consent,
-    verify_password,
+    AdminError, check_email, check_password, check_redirect_uris, hash_password, key_scopes,
+    seed_consent, verify_password,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -404,31 +404,37 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                 Outcome::Updated
             }
         };
-        let before = tx.account_dates(a.id).await?;
-        let mut dates = before.clone();
-        if let Some(value) = &a.date_format {
-            dates.date_format.clone_from(value);
-        }
-        if let Some(value) = &a.time_zone {
-            dates.time_zone.clone_from(value);
-        }
-        signxline_api::complete::date(&dates, now).map_err(|e| SeedError::Parse(e.to_string()))?;
-        if dates != before {
-            tx.set_account_dates(a.id, &dates).await?;
-            report.add(if matches!(outcome, Outcome::Created) {
-                Outcome::Created
-            } else {
-                Outcome::Updated
-            });
-        } else {
-            report.add(outcome);
-        }
+        let change = |dates: &mut DateSettings| {
+            if let Some(value) = &a.date_format {
+                dates.date_format.clone_from(value);
+            }
+            if let Some(value) = &a.time_zone {
+                dates.time_zone.clone_from(value);
+            }
+        };
+        let given = a.date_format.is_some() || a.time_zone.is_some();
+        let set = signxline_api::account_settings::set_dates;
+        // Without either there is no reason to lock the account.
+        let changed = given
+            && set(&mut *tx, a.id, change, now).await.map_err(|e| {
+                match e.downcast::<StoreError>() {
+                    Ok(e) => SeedError::Store(e),
+                    Err(e) => SeedError::Parse(e.to_string()),
+                }
+            })?;
+        report.add(match outcome {
+            Outcome::Unchanged if changed => Outcome::Updated,
+            outcome => outcome,
+        });
     }
 
+    // Checked once the memberships are there.
+    let mut new_passwords = Vec::new();
     for u in &seed.users {
         check_email(&u.email)?;
         let outcome = match tx.get_user(u.id).await? {
             None => {
+                new_passwords.extend(u.password.as_ref().map(|p| (u, p)));
                 tx.upsert_user(&User {
                     id: u.id,
                     email: u.email.clone(),
@@ -453,6 +459,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                         .as_ref()
                         .is_some_and(|h| verify_password(h, password.expose()));
                     if !same {
+                        new_passwords.push((u, password));
                         existing.password_hash = Some(hash_password(password)?);
                         changed = true;
                     }
@@ -500,6 +507,9 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
             tx.upsert_membership(&wanted).await?;
         }
         report.add(outcome);
+    }
+    for (user, password) in new_passwords {
+        check_password(&mut *tx, user.id, &user.email, password).await?;
     }
 
     for k in &keys {

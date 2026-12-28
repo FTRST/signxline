@@ -6,7 +6,8 @@ mod common;
 
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::{
-    Env, SIGNING_URL, account_path, assert_code, details, env, env_built, inline_doc, pdf, person,
+    Env, SIGNING_URL, account_path, assert_code, details, env, env_built, env_pdf, inline_doc,
+    item_code, pdf, person,
 };
 use common::{on_both_databases, on_postgres};
 use serde_json::{Value, json};
@@ -622,6 +623,7 @@ async fn ignored_fields_are_logged_once() {
 }
 
 on_both_databases! {
+    embedded_switched_off,
     the_answer_is_a_link_for_five_minutes,
     matching,
     of_two_that_match_the_one_who_can_act,
@@ -664,4 +666,113 @@ async fn a_panic_drops_the_schema() {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+/// Off: nobody new signs in the sender's app, but those who were asked to can.
+async fn embedded_switched_off() {
+    const OFF: &str = "ACCOUNT_LACKS_PERMISSIONS";
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    // A real PDF: fields are placed on an envelope that is out.
+    let made = async |status: &str, recipients: Value| {
+        let definition = json!({
+            "status": status,
+            "documents": [inline_doc(1, &pdf::letter())],
+            "recipients": recipients,
+        });
+        e.create_envelope(&token, &definition).await
+    };
+    let out = made("sent", json!({"signers": [embedded(1, 1), person(2, 2)]})).await;
+    let draft = made("created", json!({"signers": [embedded(1, 1)]})).await;
+    let plain = made("created", json!({"signers": [person(1, 1)]})).await;
+    e.set_settings(&json!({"inSessionEnabled": false})).await;
+
+    // A create, also of a draft.
+    let count = e.envelope_count().await;
+    let path = account_path(e.a.id, "/envelopes");
+    for status in ["created", "sent"] {
+        let body = json!({
+            "status": status,
+            "documents": [inline_doc(1, &pdf::letter())],
+            "recipients": {"signers": [person(1, 1), embedded(2, 1)]},
+        });
+        let (code, _, v) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(&body),
+            )
+            .await;
+        assert_code(&(code, v.clone()), OFF);
+        assert!(v["message"].as_str().unwrap().contains("inSessionEnabled"));
+    }
+    assert_eq!(e.envelope_count().await, count);
+
+    // On a list only that item fails, before and after the send.
+    let post = ("Recipients_PostRecipients", Method::POST);
+    let put = ("Recipients_PutRecipients", Method::PUT);
+    let tab = json!({"documentId": "1", "pageNumber": "1", "xPosition": "9", "yPosition": "9"});
+    for id in [plain, out] {
+        for tabs in [json!({}), json!({"textTabs": [tab]})] {
+            let mut new = embedded(8, 9);
+            new["tabs"] = tabs;
+            let body = json!({"signers": [new]});
+            let (_, v) = e
+                .on_envelope(post.clone(), id, "/recipients", &token, Some(&body))
+                .await;
+            assert_eq!(item_code(&v["signers"][0]), OFF, "{v}");
+        }
+    }
+    let results = async |id: EnvelopeId, signers: Value| {
+        let body = json!({"signers": signers});
+        let (_, v) = e
+            .on_envelope(put.clone(), id, "/recipients", &token, Some(&body))
+            .await;
+        let items = v["recipientUpdateResults"].as_array().expect("results");
+        items
+            .iter()
+            .map(|v| item_code(v).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let change = json!([
+        {"recipientId": "1", "clientUserId": "new"},
+        embedded(3, 1),
+        person(4, 1),
+    ]);
+    assert_eq!(results(plain, change).await, [OFF, OFF, ""]);
+    let change = json!([
+        // Who they are to the sender's app stays, or goes.
+        {"recipientId": "1", "clientUserId": "c1", "note": "Hello"},
+        {"recipientId": "2", "clientUserId": "c2", "tabs": {"textTabs": [tab]}},
+    ]);
+    assert_eq!(results(out, change).await, ["", OFF]);
+
+    // An older draft can't be sent until they sign by email.
+    let send = json!({"status": "sent"});
+    let op = ("Envelopes_PutEnvelope", Method::PUT);
+    let got = e
+        .on_envelope(op.clone(), draft, "", &token, Some(&send))
+        .await;
+    assert_code(&got, OFF);
+    assert_eq!(e.read_envelope(draft).await.status, EnvelopeStatus::Created);
+    let change = json!([{"recipientId": "1", "clientUserId": ""}]);
+    assert_eq!(results(draft, change).await, [""]);
+    let (status, v) = e
+        .on_envelope(op.clone(), draft, "", &token, Some(&send))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // The one that was out goes on.
+    token_of(&e, &token, out, &request(1)).await;
+
+    // A guest signs on the host's device, not in the sender's app.
+    let guest = json!({
+        "recipientId": "1",
+        "hostName": e.sender_a.name,
+        "hostEmail": e.sender_a.email,
+        "signerName": "Guest",
+    });
+    made("sent", json!({"inPersonSigners": [guest]})).await;
 }

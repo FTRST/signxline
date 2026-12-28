@@ -3,7 +3,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
+on_both_databases! {bulk_switched_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -682,4 +682,52 @@ async fn reprepare() {
     let (_, again) = e.faults.enqueued("prepare_envelope").pop().unwrap();
     assert_eq!(again.payload["envelopeId"], *source);
     assert_eq!(again.dedupe_key, None);
+}
+
+/// Off: no list is tested or sent. The lists stay, and what was accepted goes
+/// out.
+async fn bulk_switched_off() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let batch = submit(&e, &token, 2).await;
+    assert_eq!(batch["totalQueued"], "2", "{batch}");
+    let jobs = e.faults.enqueued("bulk.copy");
+    e.set_settings(&json!({"allowBulkSend": false})).await;
+
+    let list = batch["testListId"].as_str().unwrap();
+    let path = account_path(e.a.id, &format!("/bulk_send_lists/{list}"));
+    let body = json!({"envelopeOrTemplateId": batch["envelopeOrTemplateId"]});
+    for (operation, last) in [
+        ("BulkSendV2Send_PostBulkSendRequest", "send"),
+        ("BulkSendV2Test_PostBulkSendTestRequest", "test"),
+    ] {
+        let path = format!("{path}/{last}");
+        let (status, _, v) = e
+            .call(operation, Method::POST, &path, Some(&token), Some(&body))
+            .await;
+        assert_code(&(status, v.clone()), "ACCOUNT_LACKS_PERMISSIONS");
+        assert!(v["message"].as_str().unwrap().contains("allowBulkSend"));
+    }
+    assert_eq!(e.faults.enqueued("bulk.copy").len(), 2);
+
+    for job in &jobs {
+        signxline_api::jobs::bulk_job(&e.api, &job.1.payload, false)
+            .await
+            .unwrap();
+    }
+    let status = format!("/bulk_send_batch/{}", batch["batchId"].as_str().unwrap());
+    let status = account_path(e.a.id, &status);
+    let op = "BulkSendV2Batch_GetBulkSendBatchStatus";
+    let (_, _, v) = e.call(op, Method::GET, &status, Some(&token), None).await;
+    assert_eq!(v["sent"], "2", "{v}");
+
+    let change = json!({"name": "changed", "bulkCopies": []});
+    let op = "BulkSendV2CRUD_PutBulkSendList";
+    let (status, _, v) = e
+        .call(op, Method::PUT, &path, Some(&token), Some(&change))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    let op = "BulkSendV2CRUD_DeleteBulkSendList";
+    let (status, _, v) = e.call(op, Method::DELETE, &path, Some(&token), None).await;
+    assert_eq!(status, 200, "{v}");
 }

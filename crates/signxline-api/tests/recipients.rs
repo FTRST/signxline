@@ -9,8 +9,8 @@ use std::sync::atomic::Ordering;
 
 use axum::http::{Method, StatusCode};
 use common::{
-    Env, account_path, assert_code, change_row, details, env, inline_doc, item_code, pdf, person,
-    t0,
+    Env, account_path, assert_code, change_row, details, env, inline_doc, item_code,
+    on_both_databases, on_postgres, pdf, person, t0,
 };
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
@@ -23,6 +23,10 @@ const REST: &str = "/recipients";
 const BAD: &str = "INVALID_REQUEST_PARAMETER";
 /// A value only the test sends, so that finding it means it leaked.
 const MARKER: &str = "MARKER-c0de-71";
+
+on_both_databases! {
+    access_code_format,
+}
 
 // ----------------------------------------------------------------- helpers
 
@@ -1302,4 +1306,121 @@ async fn more_than_1000_items_refused() {
         }
     }
     assert_eq!(e.read_envelope(id).await, before);
+}
+
+// ------------------------------------------------- the account's code format
+
+/// The codes of a request, each on a recipient of its own from `first` on.
+fn with_codes(first: u32, codes: &[&str]) -> Value {
+    let signers = (first..).zip(codes).map(|(id, code)| {
+        let mut signer = person(id, 1);
+        signer["accessCode"] = json!(code);
+        signer
+    });
+    json!({"signers": signers.collect::<Vec<_>>()})
+}
+
+/// Only the code that breaks the account's format fails, on a list that item.
+async fn access_code_format() {
+    const GOOD: &str = "marker-7";
+    // Too short, and without a letter, a digit or a special character.
+    const POOR: [&str; 5] = ["mar-7", "7777-777", "marker-x", "marker77", "marker 7"];
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    // Alone the parts do nothing.
+    e.set_settings(&json!({"accessCodeFormat": {
+        "minimumLength": 6,
+        "letterRequired": true,
+        "numberRequired": true,
+        "specialCharacterRequired": true,
+    }}))
+    .await;
+    let unchecked = "2".repeat(51);
+    let id = create(&e, &token, "created", with_codes(1, &["1", &unchecked])).await;
+    let first = recipient(&e, id, 1).await.access_code_hash;
+    e.set_settings(&json!({"accessCodeFormat": {"formatRequired": true}}))
+        .await;
+
+    let envelopes = e.envelope_count().await;
+    // Codes are documented with 50 characters at most.
+    let longest = format!("marker-7{}", "ä".repeat(42));
+    let long = format!("{longest}ä");
+    for code in POOR
+        .into_iter()
+        .chain(["marker-7<", "marker-7#", long.as_str()])
+    {
+        for status in ["created", "sent"] {
+            let body = json!({
+                "status": status,
+                "documents": [inline_doc(1, &pdf(100))],
+                "recipients": with_codes(1, &[GOOD, code]),
+            });
+            let path = account_path(e.a.id, "/envelopes");
+            let (status, _, answer) = e
+                .call(
+                    "Envelopes_PostEnvelopes",
+                    Method::POST,
+                    &path,
+                    Some(&token),
+                    Some(&body),
+                )
+                .await;
+            assert_code(&(status, answer.clone()), BAD);
+            let message = answer["message"].as_str().unwrap();
+            assert!(message.ends_with(": accessCode"), "{message}");
+            assert!(!message.contains(code), "{message}");
+        }
+    }
+    assert_eq!(e.envelope_count().await, envelopes);
+    create(&e, &token, "sent", with_codes(1, &[GOOD, &longest])).await;
+
+    let (_, added) = post(&e, &token, id, with_codes(3, &[POOR[0], GOOD, &long])).await;
+    let codes: Vec<_> = added["signers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(item_code)
+        .collect();
+    assert_eq!(codes, [BAD, "", BAD]);
+    assert!(!added.to_string().contains(POOR[0]));
+    // A change, an addition by `PUT`, and the code that is there already.
+    let body = json!({"signers": [
+        {"recipientId": "1", "note": "Kept", "accessCode": "[omitted]"},
+        {"recipientId": "2", "accessCode": POOR[1]},
+        {"recipientId": "4", "accessCode": GOOD},
+        with_codes(5, &[POOR[2]])["signers"][0],
+        {"recipientId": "2", "accessCode": ""},
+    ]});
+    let (_, changed) = put(&e, &token, id, body).await;
+    assert_eq!(
+        result_codes(&changed),
+        ["", BAD, "", BAD, "ENVELOPE_HAS_DUPLICATE_RECIPIENTS"]
+    );
+    let row = recipient(&e, id, 1).await;
+    assert_eq!(row.note.as_deref(), Some("Kept"));
+    assert!(row.access_code_hash == first);
+    for (code, expected) in [(&long, BAD), (&longest, "")] {
+        let body = json!({"signers": [{"recipientId": "2", "accessCode": code}]});
+        let (_, changed) = put(&e, &token, id, body).await;
+        assert_eq!(result_codes(&changed), [expected]);
+    }
+    // One without a code needs none.
+    let clear = json!({"signers": [{"recipientId": "2", "accessCode": ""}]});
+    let (_, cleared) = put(&e, &token, id, clear).await;
+    assert_eq!(result_codes(&cleared), [""]);
+}
+
+/// A refused code is in no log.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_refused_code_is_not_logged() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    e.set_settings(&json!({"accessCodeFormat": {"formatRequired": true, "minimumLength": 50}}))
+        .await;
+    let id = create_two(&e, &token, "created").await;
+    let (_, added) = post(&e, &token, id, with_codes(3, &[MARKER])).await;
+    assert_eq!(item_code(&added["signers"][0]), BAD);
+    assert!(logs_contain("account settings changed"));
+    assert!(!logs_contain(MARKER));
 }

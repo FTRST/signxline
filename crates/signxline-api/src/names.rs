@@ -133,6 +133,27 @@ impl RequestBody for NotificationDefaults {
     const CONTRACT: ContractType = ContractType::NotificationDefaults;
 }
 
+/// Read by the table of [`crate::account_settings`].
+#[derive(serde::Deserialize)]
+pub(crate) struct AccountSettings(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for AccountSettings {
+    const CONTRACT: ContractType = ContractType::AccountSettingsInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct TabSettings(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for TabSettings {
+    const CONTRACT: ContractType = ContractType::TabAccountSettings;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct PasswordRules(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for PasswordRules {
+    const CONTRACT: ContractType = ContractType::AccountPasswordRules;
+}
+pub(crate) type AccountCustomField = crate::account_fields::FieldInput;
+impl RequestBody for AccountCustomField {
+    const CONTRACT: ContractType = ContractType::CustomField;
+}
+
 /// An object has the same name twice, with different values, or the body has too
 /// many levels or values.
 #[derive(Debug, PartialEq, Eq)]
@@ -858,6 +879,20 @@ mod tests {
             ),
             of::<crate::templates::TemplateCustomFieldsInput<CustomFieldRef>>(
                 "CustomFields_DeleteTemplateCustomFields",
+                &mut unknown,
+            ),
+            of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::TabSettings>("TabSettings_PutSettings", &mut unknown),
+            of::<super::PasswordRules>(
+                "AccountPasswordRules_PutAccountPasswordRules",
+                &mut unknown,
+            ),
+            of::<super::AccountCustomField>(
+                "AccountCustomFields_PostAccountCustomFields",
+                &mut unknown,
+            ),
+            of::<super::AccountCustomField>(
+                "AccountCustomFields_PutAccountCustomFields",
                 &mut unknown,
             ),
         ];

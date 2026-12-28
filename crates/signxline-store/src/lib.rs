@@ -1,6 +1,7 @@
 //! Storage for signxline: store traits, SQLite and PostgreSQL drivers,
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
+mod account_settings;
 mod blobs;
 mod bulk;
 mod completion;
@@ -35,6 +36,10 @@ use signxline_core::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+pub use account_settings::{
+    AccountChange, AccountFieldRow, AccountFields, AccountSettingsTx, AccountSetup,
+    FIRST_ACCOUNT_FIELD_ID,
+};
 pub use blobs::{BlobConfig, BlobError, Blobs, StaleObject};
 pub use completion::*;
 pub use connect::{
@@ -179,7 +184,11 @@ pub trait Store: Send + Sync {
 /// move of `update_tab`), those run only once that check passed, in the
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
-pub trait Tx: ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx {
+pub trait Tx:
+    ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx + AccountSettingsTx
+{
+    /// The `settings` count for a new account only. Those of an account that exists
+    /// stay, so that a rename from an older copy can't undo an admin's change.
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
     async fn get_account(&mut self, id: AccountId) -> Result<Option<Account>, StoreError>;
 

@@ -14,6 +14,8 @@ use axum::middleware;
 use axum::routing::{MethodRouter, any, delete, get, post, put};
 
 use crate::account;
+use crate::account_fields;
+use crate::account_settings;
 use crate::audit;
 use crate::connect;
 use crate::custom_fields;
@@ -25,6 +27,7 @@ use crate::folders;
 use crate::host::require_rest_host;
 use crate::list;
 use crate::pages;
+use crate::password_rules;
 use crate::recipients;
 use crate::state::ApiState;
 use crate::tabs;
@@ -161,6 +164,16 @@ pub enum Operation {
     CustomFieldsDeleteTemplateCustomFields,
     PagesGetTemplatePageImages,
     PagesGetTemplatePageImage,
+    SettingsGetSettings,
+    SettingsPutSettings,
+    AccountPasswordRulesGetAccountPasswordRules,
+    AccountPasswordRulesPutAccountPasswordRules,
+    TabSettingsGetTabSettings,
+    TabSettingsPutSettings,
+    AccountCustomFieldsGetAccountCustomFields,
+    AccountCustomFieldsPostAccountCustomFields,
+    AccountCustomFieldsPutAccountCustomFields,
+    AccountCustomFieldsDeleteAccountCustomFields,
 }
 
 impl Operation {
@@ -343,6 +356,28 @@ impl Operation {
             }
             Operation::PagesGetTemplatePageImages => "Pages_GetTemplatePageImages",
             Operation::PagesGetTemplatePageImage => "Pages_GetTemplatePageImage",
+            Operation::SettingsGetSettings => "Settings_GetSettings",
+            Operation::SettingsPutSettings => "Settings_PutSettings",
+            Operation::AccountPasswordRulesGetAccountPasswordRules => {
+                "AccountPasswordRules_GetAccountPasswordRules"
+            }
+            Operation::AccountPasswordRulesPutAccountPasswordRules => {
+                "AccountPasswordRules_PutAccountPasswordRules"
+            }
+            Operation::TabSettingsGetTabSettings => "TabSettings_GetTabSettings",
+            Operation::TabSettingsPutSettings => "TabSettings_PutSettings",
+            Operation::AccountCustomFieldsGetAccountCustomFields => {
+                "AccountCustomFields_GetAccountCustomFields"
+            }
+            Operation::AccountCustomFieldsPostAccountCustomFields => {
+                "AccountCustomFields_PostAccountCustomFields"
+            }
+            Operation::AccountCustomFieldsPutAccountCustomFields => {
+                "AccountCustomFields_PutAccountCustomFields"
+            }
+            Operation::AccountCustomFieldsDeleteAccountCustomFields => {
+                "AccountCustomFields_DeleteAccountCustomFields"
+            }
         }
     }
 }
@@ -846,6 +881,48 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image",
         Operation::PagesGetTemplatePageImage,
     ),
+    (Method::GET, "/settings", Operation::SettingsGetSettings),
+    (Method::PUT, "/settings", Operation::SettingsPutSettings),
+    (
+        Method::GET,
+        "/settings/password_rules",
+        Operation::AccountPasswordRulesGetAccountPasswordRules,
+    ),
+    (
+        Method::PUT,
+        "/settings/password_rules",
+        Operation::AccountPasswordRulesPutAccountPasswordRules,
+    ),
+    (
+        Method::GET,
+        "/settings/tabs",
+        Operation::TabSettingsGetTabSettings,
+    ),
+    (
+        Method::PUT,
+        "/settings/tabs",
+        Operation::TabSettingsPutSettings,
+    ),
+    (
+        Method::GET,
+        "/custom_fields",
+        Operation::AccountCustomFieldsGetAccountCustomFields,
+    ),
+    (
+        Method::POST,
+        "/custom_fields",
+        Operation::AccountCustomFieldsPostAccountCustomFields,
+    ),
+    (
+        Method::PUT,
+        "/custom_fields/{customFieldId}",
+        Operation::AccountCustomFieldsPutAccountCustomFields,
+    ),
+    (
+        Method::DELETE,
+        "/custom_fields/{customFieldId}",
+        Operation::AccountCustomFieldsDeleteAccountCustomFields,
+    ),
 ];
 
 /// The REST routes, answering only on the REST hosts (D-0132). As the
@@ -1055,8 +1132,6 @@ fn handler_for(
         Operation::ConnectHmacGetConnectSecret => get(connect::list_secrets),
         Operation::ConnectHmacCreateConnectSecret => post(connect::create_secret),
         Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
-        // The template operations (Plan 2.1) answer `NOT_IMPLEMENTED_IN_THIS_RELEASE`
-        // until their handlers land in `crate::templates`.
         Operation::TemplatesPostTemplates => post(crate::templates::create_template),
         Operation::TemplatesGetTemplates => get(crate::templates::list_templates),
         Operation::TemplatesGetTemplate => get(crate::templates::get_template),
@@ -1110,6 +1185,28 @@ fn handler_for(
         }
         Operation::PagesGetTemplatePageImages => get(crate::templates::get_template_page_images),
         Operation::PagesGetTemplatePageImage => get(crate::templates::get_template_page_image),
+        Operation::SettingsGetSettings => get(account_settings::get_settings),
+        Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
+        Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),
+        Operation::TabSettingsPutSettings => put(account_settings::put_tab_settings).layer(small),
+        Operation::AccountPasswordRulesGetAccountPasswordRules => {
+            get(password_rules::get_password_rules)
+        }
+        Operation::AccountPasswordRulesPutAccountPasswordRules => {
+            put(password_rules::put_password_rules).layer(small)
+        }
+        Operation::AccountCustomFieldsGetAccountCustomFields => {
+            get(account_fields::get_account_fields)
+        }
+        Operation::AccountCustomFieldsPostAccountCustomFields => {
+            post(account_fields::add_account_field).layer(small)
+        }
+        Operation::AccountCustomFieldsPutAccountCustomFields => {
+            put(account_fields::update_account_field).layer(small)
+        }
+        Operation::AccountCustomFieldsDeleteAccountCustomFields => {
+            delete(account_fields::delete_account_field)
+        }
     }
 }
 

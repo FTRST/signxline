@@ -6,8 +6,8 @@ use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, BlobId, EnvelopeId, KeyRing, MasterKey, UserId};
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuditEventRow, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, Migration, Store,
-    User, UserStatus, Viewer, storetest,
+    Account, AccountChange, AuditEventRow, BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow,
+    Migration, Store, User, UserStatus, Viewer, storetest,
 };
 use sqlx::Connection;
 use sqlx::sqlite::SqliteConnection;
@@ -587,4 +587,44 @@ async fn completion_storage() {
         assert!(err.to_string().contains("immutable"), "{err}");
     }
     raw.close().await.unwrap();
+}
+
+/// `account_change` is only ever added to (Plan 3.5 spec §8).
+#[tokio::test]
+async fn account_change_is_append_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    let account = stored_audit_event(&store, &url).await.0;
+    let before = stored_change(&store, account).await;
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    for sql in [
+        "UPDATE account_change SET action = 'x'",
+        "DELETE FROM account_change",
+        "REPLACE INTO account_change (account_id, seq, at, action, details)
+         SELECT account_id, seq, at, 'x', details FROM account_change",
+    ] {
+        let err = sqlx::query(sql).execute(&mut raw).await.expect_err(sql);
+        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+    }
+    raw.close().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.account_changes(account).await.unwrap(), [(1, before)]);
+}
+
+/// Stores a change of the account's settings and returns it.
+async fn stored_change(store: &dyn Store, account_id: AccountId) -> AccountChange {
+    let change = AccountChange {
+        account_id,
+        at: time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap(),
+        actor: None,
+        client_ip: None,
+        action: "settings".to_owned(),
+        details: serde_json::json!({}),
+    };
+    let mut tx = store.begin().await.unwrap();
+    tx.append_account_change(&change).await.unwrap();
+    tx.commit().await.unwrap();
+    change
 }

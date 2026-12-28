@@ -2,9 +2,10 @@ import { mkdir, writeFile, copyFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { docker, run } from "./command.mjs";
-import { required, USES, validSeal } from "./results.mjs";
+import { OWN, required, USES, validSeal } from "./results.mjs";
 
 export function orderOf(scenario, prod) {
+  if (Object.hasOwn(OWN, scenario ?? "")) return [];
   if (scenario) return [USES[scenario], Number(scenario)].filter(Boolean);
   const first = [1, 2, 3, 4, 5, 6, 7, 8];
   return prod ? first : [...first, 10, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
@@ -37,6 +38,29 @@ export async function runParts(cells, level, perform, progress) {
       progress(name + ": " + done.entry.result);
     }
     if (cell.result !== "pass") envelopes.delete(number);
+  }
+}
+
+// The checks of our own that a run has.
+export function ownOf(scenario, prod) {
+  if (scenario) return Object.hasOwn(OWN, scenario) ? [scenario] : [];
+  return prod ? [] : Object.keys(OWN);
+}
+
+// They come after the examples, as they change the account.
+export async function runOwn(checks, perform, progress) {
+  for (const { cell, logs } of checks) {
+    const name = `${cell.language} ${cell.check}`;
+    if (!perform) {
+      Object.assign(cell, { result: "not_run", reason: "no runner" });
+      progress(name + ": skipped");
+      continue;
+    }
+    const done = await perform(cell.check, { part: "driver", level: null }, new Map());
+    logs.push(done);
+    cell.runs.push(done.entry);
+    Object.assign(cell, { result: done.entry.result, reason: done.reason });
+    progress(name + ": " + done.entry.result);
   }
 }
 

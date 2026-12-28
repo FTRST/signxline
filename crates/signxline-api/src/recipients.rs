@@ -70,6 +70,7 @@ use signxline_core::{AccountId, EnvelopeId, RecipientIdGuid, Secret};
 use signxline_store::{EnvelopeKind, Host, RecipientRow, Tx};
 use time::OffsetDateTime;
 
+use crate::account_settings::{Rules, rules};
 use crate::envelopes::{
     client_ip, hash_access_code, optional_json_body, path_envelope_id, path_param, store_error,
     transition_error,
@@ -836,12 +837,14 @@ pub(crate) async fn add_recipients_to(
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
     let account = writer.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let rules = rules(&mut *tx, state, account).await?;
     for (_, new, _) in &mut checked {
         if let Ok(found) = new
             && let Err(e) = found.find_host(&mut *tx, account).await
         {
             *new = Err(own_error(e)?);
         }
+        check_code_of(new, |new| new.access_code.as_ref(), &rules);
     }
     tx.rollback().await.map_err(store_error)?;
     let mut items = Vec::with_capacity(checked.len());
@@ -862,6 +865,7 @@ pub(crate) async fn add_recipients_to(
         target.stamp();
         let version = placed.version;
         let write = |fresh: &Fresh, held: &Held| -> Result<_, ApiError> {
+            fresh.check_rules(&placed.rules)?;
             let mut used = 0;
             let change = add(&items, fresh, target.now, &mut |i, _, holder, takes| {
                 used += 1;
@@ -964,6 +968,7 @@ fn planned_tabs<T>(
         pages: &held.pages,
         tabs: &held.tabs,
         sources: &held.sources,
+        switches: fresh.rules()?.tabs,
     };
     crate::tabs::plan(&envelope, &change.tabs, holder, parsed, leave_held).map(PlacedTabs::of)
 }
@@ -1040,12 +1045,12 @@ impl CallItem for AddItem {
 
     fn apply(
         &self,
-        _fresh: &Fresh,
+        fresh: &Fresh,
         change: &mut Change<()>,
         tabs: Option<Result<PlacedTabs, ApiError>>,
         now: OffsetDateTime,
     ) -> Result<bool, ApiError> {
-        Ok(add_one(change, self, tabs, now)?.is_ok())
+        Ok(add_one(change, self, fresh, tabs, now)?.is_ok())
     }
 }
 
@@ -1089,6 +1094,8 @@ struct Recorded {
 /// item that failed before its tabs were looked at.
 struct PlacedItems {
     version: u64,
+    /// The account's rules that they were decided under.
+    rules: Rules,
     items: Vec<Option<Recorded>>,
 }
 
@@ -1212,6 +1219,7 @@ async fn place_items<I: CallItem>(
     }
     Ok(PlacedItems {
         version: fresh.envelope.version,
+        rules: fresh.rules()?.clone(),
         items: placed,
     })
 }
@@ -1250,6 +1258,7 @@ impl AfterSend<'_> {
             pages: &pages,
             tabs: &self.held.tabs,
             sources: &self.held.sources,
+            switches: self.fresh.rules()?.tabs,
         };
         let writes = crate::tabs::plan(&envelope, &change.tabs, holder, parsed, I::LEAVE_HELD)?;
         let state = self.target.state;
@@ -1326,7 +1335,10 @@ pub(crate) async fn update_recipients_of(
     let after_send = tabs.any && first.envelope.status != EnvelopeStatus::Created;
     let account = writer.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let rules = rules(&mut *tx, state, account).await?;
     for (named, own, new, _) in &mut checked {
+        check_code_of(own, |(_, code)| code.as_ref(), &rules);
+        check_code_of(new, |new| new.access_code.as_ref(), &rules);
         let stored = named.id().ok().and_then(|id| known(&first, id).ok());
         if stored.is_some() {
             if let Ok((change, _)) = own
@@ -1375,6 +1387,7 @@ pub(crate) async fn update_recipients_of(
         target.stamp();
         let version = placed.version;
         let write = |fresh: &Fresh, held: &Held| -> Result<_, ApiError> {
+            fresh.check_rules(&placed.rules)?;
             let mut used = 0;
             let change = update(&items, fresh, target.now, &mut |i, _, holder, takes| {
                 used += 1;
@@ -1539,6 +1552,20 @@ impl Named {
             recipient_id: self.shown.clone(),
             error_details: ErrorDetails::of_item(error)?,
         }))
+    }
+}
+
+/// Fails an item whose access code the account's format refuses.
+fn check_code_of<T>(
+    item: &mut Result<T, ApiError>,
+    code: impl Fn(&T) -> Option<&Secret>,
+    rules: &Rules,
+) {
+    if let Ok(given) = item
+        && let Some(code) = code(given)
+        && let Err(e) = rules.check_access_code(code)
+    {
+        *item = Err(e);
     }
 }
 
@@ -1826,6 +1853,7 @@ fn tabs_missing() -> ApiError {
 fn add_one<'a>(
     change: &mut Change<()>,
     item: &'a AddItem,
+    fresh: &Fresh,
     tabs: Option<Result<PlacedTabs, ApiError>>,
     now: OffsetDateTime,
 ) -> Result<Result<&'a RecipientRow, ApiError>, ApiError> {
@@ -1833,6 +1861,9 @@ fn add_one<'a>(
         Ok(row) => row,
         Err(e) => return Ok(Err(e.clone())),
     };
+    if let Err(e) = check_embedded(fresh, None, row) {
+        return Ok(Err(own_error(e)?));
+    }
     let placed = match tabs.ok_or_else(tabs_missing)? {
         Ok(placed) => placed,
         Err(e) => return Ok(Err(e)),
@@ -1862,7 +1893,7 @@ fn add(
             Some((holder, takes)) => Some(tabs_of(i, &change, holder, takes)?),
             None => None,
         };
-        outcomes.push(add_one(&mut change, item, tabs, now)?);
+        outcomes.push(add_one(&mut change, item, fresh, tabs, now)?);
     }
 
     // As stored: a later recipient of the request may have moved the order.
@@ -1970,7 +2001,16 @@ fn update_one(
     tabs: Option<Result<PlacedTabs, ApiError>>,
     now: OffsetDateTime,
 ) -> Result<Option<ApiError>, ApiError> {
-    Ok(match decide(item, fresh) {
+    let decided = decide(item, fresh);
+    let embedded = match &decided {
+        Ok(Decided::Add(row)) => check_embedded(fresh, None, row),
+        Ok(Decided::Change(row, own)) => check_embedded(fresh, Some(row), &own.applied_to(row)),
+        Err(_) => Ok(()),
+    };
+    if let Err(e) = embedded {
+        return Ok(Some(own_error(e)?));
+    }
+    Ok(match decided {
         Ok(Decided::Add(row)) => match tabs.ok_or_else(tabs_missing)? {
             Ok(placed) => match add_row(change, row, now)? {
                 Ok(()) => {
@@ -2047,6 +2087,20 @@ fn changed_row(
         state.template_required = after.template_required;
     }
     Ok(after)
+}
+
+/// Whether the account lets a recipient, `old` until now, be `new`: a
+/// `clientUserId` it didn't have needs embedded signing.
+fn check_embedded(
+    fresh: &Fresh,
+    old: Option<&RecipientRow>,
+    new: &RecipientRow,
+) -> Result<(), ApiError> {
+    let had = old.and_then(|row| row.client_user_id.as_ref());
+    if new.client_user_id.is_none() || new.client_user_id.as_ref() == had {
+        return Ok(());
+    }
+    fresh.rules()?.require_embedded()
 }
 
 /// What becomes of an item of an update, or why nothing does: its ID, then of

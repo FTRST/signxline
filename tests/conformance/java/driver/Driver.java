@@ -7,6 +7,7 @@ import com.docusign.controller.eSignature.services.UseConditionalRecipientsServi
 import com.docusign.controller.eSignature.services.UnpauseSignatureWorkflowService;
 import com.docusign.controller.eSignature.services.PauseSignatureWorkflowService;
 import com.docusign.controller.eSignature.services.BulkSendEnvelopesService;
+import com.docusign.esign.api.AccountsApi;
 import com.docusign.esign.api.BulkEnvelopesApi;
 import com.docusign.common.WorkArguments;
 import com.docusign.controller.eSignature.examples.EG007ControllerEnvelopeGetDoc;
@@ -28,6 +29,7 @@ import com.docusign.core.model.Session;
 import com.docusign.core.model.User;
 import com.docusign.esign.api.EnvelopesApi;
 import com.docusign.esign.client.ApiClient;
+import com.docusign.esign.model.AccountSettingsInformation;
 import com.docusign.esign.model.Folder;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -228,6 +230,20 @@ public final class Driver {
             case "13":
                 read(deleteOrRestore(text("folderName")));
                 break;
+            // Not an example: signxline's own check of the SDK.
+            case "settings": {
+                AccountsApi accounts = new AccountsApi(client);
+                AccountSettingsInformation before = accounts.listSettings(account);
+                accounts.updateSettings(account, before);
+                AccountSettingsInformation change = new AccountSettingsInformation();
+                change.setSignDateFormat(text("signDateFormat"));
+                accounts.updateSettings(account, change);
+                ObjectNode data = json.createObjectNode();
+                data.set("before", json.valueToTree(before));
+                data.set("after", json.valueToTree(accounts.listSettings(account)));
+                read(data);
+                break;
+            }
             default:
                 throw new Refused("no driver for scenario " + scenario);
         }

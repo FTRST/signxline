@@ -1,5 +1,6 @@
 //! The PostgreSQL driver.
 
+mod account_settings;
 mod bulk;
 mod completion;
 mod connect;
@@ -146,8 +147,13 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 19,
+        name: "account_settings",
+        sql: include_str!("../../migrations/postgres/0019_account_settings.sql"),
+    },
+    Migration {
+        version: 20,
         name: "templates",
-        sql: include_str!("../../migrations/postgres/0019_templates.sql"),
+        sql: include_str!("../../migrations/postgres/0020_templates.sql"),
     },
 ];
 
@@ -1384,8 +1390,7 @@ impl Tx for PgTx {
             "INSERT INTO account (id, name, wrapped_key, settings, created_at)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (id) DO UPDATE SET
-                name = excluded.name, wrapped_key = excluded.wrapped_key,
-                settings = excluded.settings",
+                name = excluded.name, wrapped_key = excluded.wrapped_key",
         )
         .bind(a.id.to_string())
         .bind(&a.name)

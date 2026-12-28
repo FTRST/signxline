@@ -1,6 +1,7 @@
 //! One wakeup per active email recipient. All changes hold the envelope lock.
 use crate::{
     ApiError,
+    account_settings::{NotificationDefaults, rules},
     envelopes::store_error,
     timers::replace_due,
     write::{Target, enqueue_mail, millis},
@@ -411,14 +412,21 @@ struct Expirations {
     expire_warn: Option<String>,
 }
 
+/// An envelope's settings. What it leaves to the account is filled in by
+/// [`EffectiveNotification::with`].
 #[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub(crate) struct EffectiveNotification {
+    /// `useAccountDefaults`: everything is the account's.
     defaults: bool,
+    /// Nothing was asked for. It is all the account's too, but the answer
+    /// doesn't say that somebody wanted that.
+    nothing: bool,
     delay: Option<u16>,
     frequency: u16,
     lifetime: u16,
     warning: u16,
+    /// The expiry is the envelope's own.
     explicit: bool,
     legacy: bool,
     #[serde(skip)]
@@ -437,7 +445,6 @@ fn days(s: Option<String>) -> Result<u16, ApiError> {
 
 pub(crate) fn resolve_notification(
     input: NotificationInput,
-    default: u16,
 ) -> Result<EffectiveNotification, ApiError> {
     let r = input.reminders.unwrap_or_default();
     let e = input.expirations.unwrap_or_default();
@@ -450,13 +457,24 @@ pub(crate) fn resolve_notification(
         }
     }
     let defaults = input.use_account_defaults.unwrap_or(false);
+    let blank = |s: &Option<String>| s.as_ref().is_none_or(|s| s.trim().is_empty());
     let mut result = EffectiveNotification {
         defaults,
-        lifetime: default,
+        nothing: input.use_account_defaults.is_none()
+            && r.reminder_enabled.is_none()
+            && e.expire_enabled.is_none()
+            && [
+                &r.reminder_delay,
+                &r.reminder_frequency,
+                &e.expire_after,
+                &e.expire_warn,
+            ]
+            .into_iter()
+            .all(blank),
         neutral: input.neutral,
         ..Default::default()
     };
-    if defaults {
+    if defaults || result.nothing {
         return Ok(result);
     }
     let delay = days(r.reminder_delay)?;
@@ -477,6 +495,48 @@ pub(crate) fn resolve_notification(
 }
 
 impl EffectiveNotification {
+    /// With the account's values where the envelope has none of its own.
+    fn with(mut self, account: &NotificationDefaults) -> Self {
+        if self.defaults || self.nothing {
+            self.delay = account.reminder.map(|(delay, _)| delay);
+            self.frequency = account.reminder.map_or(0, |(_, frequency)| frequency);
+        }
+        if !self.explicit {
+            self.lifetime = account.lifetime;
+            self.warning = account.warning;
+        }
+        // Sent before envelopes had a deadline.
+        if self.legacy {
+            self.lifetime = 0;
+            self.warning = 0;
+        }
+        self
+    }
+
+    /// What it asks for an envelope that is out, and that was sent with `sent`.
+    /// The account's settings of today count only if it asks for them.
+    fn after_send(
+        mut self,
+        sent: EffectiveNotification,
+        account: &NotificationDefaults,
+    ) -> Result<Self, ApiError> {
+        if sent.legacy && self.explicit {
+            return Err(ApiError::EnvelopeInvalidStatus);
+        }
+        self.legacy = sent.legacy;
+        if self.nothing {
+            return Ok(sent);
+        }
+        if self.defaults {
+            return Ok(self.with(account));
+        }
+        if !self.explicit {
+            self.lifetime = sent.lifetime;
+            self.warning = sent.warning;
+        }
+        Ok(self)
+    }
+
     fn response(self) -> Json<Value> {
         Json(json!({
             "useAccountDefaults": self.defaults.to_string(),
@@ -494,22 +554,48 @@ impl EffectiveNotification {
     }
 }
 
+fn stored(value: Option<&Value>) -> Result<Option<EffectiveNotification>, ApiError> {
+    let settings = value.map(EffectiveNotification::deserialize);
+    settings.transpose().map_err(|_| ApiError::Internal)
+}
+
+/// The settings that hold for an envelope: those stored by its send, and for a
+/// draft with those of the account now.
 fn effective(
     w: Option<&WorkflowRow>,
-    default: u16,
+    account: &NotificationDefaults,
     sent: bool,
 ) -> Result<EffectiveNotification, ApiError> {
-    let mut settings: EffectiveNotification = w
-        .and_then(|w| w.notification.clone())
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|_| ApiError::Internal)?
-        .unwrap_or_default();
-    if !sent && !settings.explicit {
-        settings.lifetime = default;
-    }
-    Ok(settings)
+    let settings = stored(w.and_then(|w| w.notification.as_ref()))?;
+    Ok(if sent {
+        // One sent before envelopes had a deadline never gets one.
+        settings.unwrap_or(EffectiveNotification {
+            legacy: true,
+            ..Default::default()
+        })
+    } else {
+        let nothing = EffectiveNotification {
+            nothing: true,
+            ..Default::default()
+        };
+        settings.unwrap_or(nothing).with(account)
+    })
 }
+
+/// The settings that an envelope was sent with, whatever it got since.
+fn as_sent(
+    w: Option<&WorkflowRow>,
+    account: &NotificationDefaults,
+) -> Result<EffectiveNotification, ApiError> {
+    let first = w.and_then(|w| w.notification.as_ref()?.get(AS_SENT));
+    match stored(first)? {
+        Some(settings) => Ok(settings),
+        None => effective(w, account, true),
+    }
+}
+
+/// Where [`as_sent`] is kept once the envelope has other settings.
+const AS_SENT: &str = "sent";
 
 pub(crate) fn new_policy(t: &Target<'_>) -> WorkflowRow {
     WorkflowRow {
@@ -531,23 +617,29 @@ pub(crate) fn new_policy(t: &Target<'_>) -> WorkflowRow {
     }
 }
 
-/// Drafts inherit the installation setting until the first send.
+/// Drafts follow the account until the first send, which stores its values.
+/// `sent` says whether that has been.
 pub(crate) fn start_clocks(
     t: &Target<'_>,
     policy: &mut Option<WorkflowRow>,
     input: Option<EffectiveNotification>,
+    account: &NotificationDefaults,
+    sent: bool,
     released: Option<i64>,
 ) -> Result<(), ApiError> {
-    let settings = match input {
-        Some(input) => input,
-        None => effective(
-            policy.as_ref(),
-            t.state.config.default_expiry_days,
-            policy.as_ref().is_some_and(|w| w.armed_at.is_some()),
-        )?,
+    let before = sent
+        .then(|| as_sent(policy.as_ref(), account))
+        .transpose()?;
+    let settings = match (input, before) {
+        (Some(input), Some(before)) => input.after_send(before, account)?,
+        (Some(input), None) => input.with(account),
+        (None, _) => effective(policy.as_ref(), account, sent)?,
     };
     let w = policy.get_or_insert_with(|| new_policy(t));
     let mut value = json!(settings);
+    if let Some(before) = before {
+        value[AS_SENT] = json!(before);
+    }
     value["version"] = json!(1);
     // Keep queued occurrences valid across a repeated settings update.
     let generation = w
@@ -591,12 +683,9 @@ pub(crate) async fn get_notification(
         .workflow(caller.account.id, id)
         .await
         .map_err(store_error)?;
-    Ok(effective(
-        w.as_ref(),
-        state.config.default_expiry_days,
-        row.sent_at.is_some(),
-    )?
-    .response())
+    let account = rules(&mut *tx, &state, caller.account.id).await?;
+    let sent = row.sent_at.is_some();
+    Ok(effective(w.as_ref(), &account.notification, sent)?.response())
 }
 
 pub(crate) async fn put_notification(
@@ -609,7 +698,7 @@ pub(crate) async fn put_notification(
     let id = path_envelope_id(&params)?;
     let writer = caller.writer();
     let target = Target::new(&state, &writer, id, None);
-    let settings = resolve_notification(input, state.config.default_expiry_days)?;
+    let settings = resolve_notification(input)?;
     Ok(
         write_envelope(&target, Retry::Fresh, |fresh: &crate::write::Fresh| {
             let row = &fresh.envelope;
@@ -620,22 +709,13 @@ pub(crate) async fn put_notification(
             {
                 return Err(ApiError::EnvelopeInvalidStatus);
             }
-            let mut selected = settings;
-            // A grandfathered send never acquires a deadline.
-            if row.sent_at.is_some()
-                && fresh
-                    .workflow
-                    .as_ref()
-                    .and_then(|w| w.notification.as_ref())
-                    .is_none_or(|v| v["legacy"] == true)
-            {
-                if selected.explicit {
-                    return Err(ApiError::EnvelopeInvalidStatus);
-                }
-                selected.legacy = true;
-                selected.lifetime = 0;
-                selected.warning = 0;
-            }
+            let account = &fresh.rules()?.notification;
+            // As `start_clocks` stores it.
+            let selected = if row.sent_at.is_some() {
+                settings.after_send(as_sent(fresh.workflow.as_ref(), account)?, account)?
+            } else {
+                settings.with(account)
+            };
             let mut change = Change::new(
                 Transition {
                     state,
@@ -643,7 +723,7 @@ pub(crate) async fn put_notification(
                 },
                 selected.response(),
             );
-            change.notice = Some(selected);
+            change.notice = Some(settings);
             change.events.push((
                 audit_effect("notification_updated", Default::default()),
                 row.status,
