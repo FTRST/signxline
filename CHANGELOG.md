@@ -28,6 +28,20 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- **Templates over the API.** These work as in DocuSign's API, unless
+  [the matrix](docs/compat/matrix.md) or the
+  [decisions](docs/compat/decisions.md) (D-0210 to D-0219) say otherwise:
+  - Create, list, read and change a template, with its documents, recipients
+    (each a role with a `roleName`), tabs, custom fields and page images.
+  - Delete a template by moving it to the recycle bin with `PUT
+    /folders/recyclebin`, and bring it back the same way.
+  - Make an envelope from a template with `templateId` and `templateRoles`, or
+    from several with `compositeTemplates`, in JSON or multipart. A role left
+    without a name and an address is left out unless the template requires it.
+  - A new error code, `TEMPLATE_DOES_NOT_EXIST` (404), and
+    `INVALID_USERNAME_FOR_RECIPIENT` for a role whose name doesn't fit.
+  - Sharing templates, and the template settings for locks, notification and
+    workflow, aren't offered yet.
 - **Workflows over the API.** These work as in DocuSign's API, unless
   [the matrix](docs/compat/matrix.md) or the
   [decisions](docs/compat/decisions.md) (D-0250 to D-0259) say otherwise:

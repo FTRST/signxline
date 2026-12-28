@@ -316,7 +316,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `VOIDED_REASON_REQUIRED`, `DUPLICATE_DOCUMENT_ID`,
     `ENVELOPE_IS_INCOMPLETE`, `FOLDER_DOES_NOT_EXIST`,
     `CUSTOM_FIELD_DOES_NOT_EXIST`, `UNSUPPORTED_FILE_TYPE`,
-    `REQUEST_TOO_LARGE` and `NOT_IMPLEMENTED_IN_THIS_RELEASE`. The matrix
+    `REQUEST_TOO_LARGE`, `NOT_IMPLEMENTED_IN_THIS_RELEASE` and
+    `TEMPLATE_DOES_NOT_EXIST` (D-0217). The matrix
     says when each is sent.
   - **Messages** are signxline's own. They hold no value of the request
     except an ID, or the path of a field in the body.
@@ -2669,6 +2670,231 @@ explicit opt-out.
 - **Rationale:** The image has no `curl`, and a fixed address in the health
   check would be wrong for whoever changes `server.listen` or runs in dev
   mode.
+
+## D-0210: A template is an envelope of another kind
+
+- **Basis:** signxline's own choice. The contract gives templates the same
+  bodies and answers as drafts (`envelopeDefinition`, `templateRecipients`,
+  `templateTabs`, `envelopeDocument`) but says nothing of how they are kept.
+- **Status:** Built in Plan 2.1. Agreed by the maintainer on #11
+  (2026-12-27), with the three conditions below.
+- **Decision:** A template is a row of `envelope` with `kind = 'template'`. Its
+  documents, recipients, tabs and custom fields are rows of the same tables,
+  written through the same write path as a draft's, with the same checks,
+  errors and audit chain. A table `template` holds its name, description, who
+  changed it last and when, and when it was last used. The kind is a required
+  argument of every visibility check of the store, so an envelope operation
+  given a template's ID finds nothing, and the reverse. Every query that reads
+  `envelope` without that check (signing, completion, Connect, the workflow,
+  notice and bulk jobs, lists and purging) names the kind it means. The core
+  refuses every action on a template but adding, changing and removing
+  recipients and moving it to and from the recycle bin, and a `CHECK` on both
+  databases keeps a template's status at `created`.
+- **Rationale:** The rules of a draft are most of the work and are right
+  already; a second set of tables would drift from them. What later plans build
+  for drafts comes to templates with a route.
+- **Sources:** Plan 2.1 design §2.1, §7 and §11; the pinned
+  `esignature.rest.swagger-v2.1.json`.
+
+## D-0211: The template operations, and the list of templates
+
+- **Basis:** The contract names the operations. The list's defaults and its
+  search are signxline's own choice; 2,000 is the reference's default limit.
+- **Status:** Built in Plan 2.1.
+- **Decision:** 25 operations on templates: create, list, read and change a
+  template, and its documents, recipients, tabs of a recipient, tabs of a
+  document, custom fields and page images. Each does what its twin does on a
+  draft, with the same body, answer and errors, unless the design says
+  otherwise. `Templates_GetTemplates` reads `search_text` (at most 48
+  characters; ASCII letters in any case, other letters as written, `%` and `_`
+  literal), `count` (2,000 when absent and at most), `start_position` (from
+  0), `order` (`asc`, `desc`), `order_by` (`name`, `modified`, `used`),
+  `folder_types` (`recyclebin`, also spelt `recylebin` as in the reference;
+  other values ignored) and `include` (`recipients`, `documents`,
+  `custom_fields`). It is by name, byte by byte, ascending by default, then by
+  ID; a template never used comes last whichever way `used` runs. Other
+  filters are ignored. A value it can't read is `INVALID_REQUEST_PARAMETER`.
+  `Templates_GetTemplate` always answers recipients and custom fields;
+  `include=documents` and `include=tabs` add the rest. `owner` carries the
+  `userId` only, and `pageCount` is left out. Sharing, locks, notification,
+  workflow, HTML definitions, favourites and automatic matching have no route.
+- **Rationale:** A twin that behaves as on a draft needs no rules of its own.
+  Searching only ASCII letters in any case gives the same result on SQLite and
+  PostgreSQL.
+- **Sources:** Plan 2.1 design §3 and §4; the Templates reference
+  (`/docs/esign-rest-api/reference/templates/templates/`), read 2026-12-26.
+
+## D-0212: Deleting a template is a move to the recycle bin
+
+- **Basis:** The Templates reference speaks of deleted templates and a bin they
+  stay in, and says that a saved template can be purged with the update method,
+  without explaining how. No operation of the contract deletes a template. The
+  rest is signxline's own choice.
+- **Status:** Built in Plan 2.1. Agreed by the maintainer on #11
+  (2026-12-27), with the refusal of `purgeState`.
+- **Decision:** `PUT /folders/recyclebin` with a template's ID in
+  `envelopeIds` deletes it, and a move to `inbox` or `sentitems` brings it
+  back. One call may name envelopes and templates. In the bin a template
+  follows a draft's rules (D-0004): it can't be changed or used, only
+  `folder_types=recyclebin` lists it, and it is purged after
+  `api.draft_retention_days`. An ID that is neither an envelope nor a template
+  the caller may see is `ENVELOPE_DOES_NOT_EXIST`, as the body names envelopes.
+  `GET /folders/{folderId}` lists envelopes only. `purgeState` on
+  `Templates_PutTemplate` is refused by name with
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, so that nobody believes a template was
+  purged.
+- **Rationale:** The folder move already does what a delete of a draft needs.
+- **Sources:** Plan 2.1 design §4; the Templates reference, read 2026-12-26.
+
+## D-0213: Roles when an envelope is made from a template
+
+- **Basis:** The troubleshooting page: a role without a name and an address
+  "will be dropped if it is not set as required", and a role whose name doesn't
+  fit the template is `INVALID_USERNAME_FOR_RECIPIENT`. The rest is signxline's
+  own choice.
+- **Status:** Built in Plan 2.1. The documented part was agreed by the
+  maintainer on #11 (2026-12-27).
+- **Decision:** A role of `templateRoles` goes to the template recipient with
+  the same `roleName`, byte for byte. A role the template doesn't have, or one
+  named twice, is `INVALID_REQUEST_PARAMETER` with its path. Name and email
+  come from the role where the template has none; where both differ, the
+  request is refused with `INVALID_USERNAME_FOR_RECIPIENT` (an email compares
+  without the case of its ASCII letters). A recipient left without a name and
+  an email is left out with its tabs, unless the template marks it
+  `templateRequired` (then `INVALID_USERNAME_FOR_RECIPIENT`); one with an email
+  but no name is `INVALID_USERNAME_FOR_RECIPIENT`, one with a name but no email
+  `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`. These errors name the template
+  recipient's `recipientId`. The audit event of the create names the roles left
+  out and the templates used. Within a template, each recipient needs a
+  `roleName` that isn't blank and that no other recipient has, byte for byte.
+  On an in-person signer the role's name and email are the host's. A template
+  recipient's access code is stored hashed, so the envelope keeps its hash; a
+  role's own `accessCode` replaces it. `merge_roles_on_draft` is ignored.
+- **Rationale:** What remains after the roles are filled passes the ordinary
+  checks of a create, so a template can't bring in what a create refuses.
+- **Sources:** Plan 2.1 design §5.1, §5.3 and §6.2;
+  `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`,
+  read 2026-12-26.
+
+## D-0214: Tabs sent with a role
+
+- **Basis:** The composite templates page and the how-to on setting template
+  tab values: tabs are matched by label, type and document, case-sensitively,
+  and a tab that matches none can be added. The rest is signxline's own
+  choice.
+- **Status:** Built in Plan 2.1. Agreed by the maintainer on #11
+  (2026-12-27): the item without label and place is ignored and logged, and the
+  published Node example works.
+- **Decision:** A tab sent with a role changes every tab of that recipient in
+  the same list with the same `tabLabel` (and on its `documentId`, if it names
+  one); a radio group matches by `groupName` and its radios by `value`.
+  `signHereTabs`, `initialHereTabs`, `companyTabs`, `envelopeIdTabs` and
+  `fullNameTabs` match only a tab at the same page and position. An item that
+  matches nothing and has a place (a position or an anchor) is added; one with
+  a label but no place is `INVALID_REQUEST_PARAMETER` with its path; one with
+  neither is left out and logged. A label with `*` is compared as written.
+- **Rationale:** A mistyped label must not lose its value without a word. The
+  Node example sends a tab whose label and place its SDK drops, and it must
+  still work.
+- **Sources:** Plan 2.1 design §5.2 and §5.3;
+  `/docs/esign-rest-api/esign101/concepts/templates/composite/` and
+  `/docs/esign-rest-api/how-to/set-template-tab-values/`, read 2026-12-26; the
+  example programs at the commits of `tests/conformance/pins.toml`.
+
+## D-0215: Composite templates
+
+- **Basis:** The composite templates page: templates are applied by
+  `sequence`, later ones change earlier ones, an item's `document` replaces a
+  server template's, IDs of documents and recipients change, and equal
+  recipients become one. The order of equal sequences, the conflicts and which
+  subject wins are signxline's own choice.
+- **Status:** Built in Plan 2.1.
+- **Decision:** Each item is put together on its own, by `sequence` (a whole
+  number from 1, as a number or digits; a server template first when two are
+  equal, then the order sent). An item's `document` is its only document and
+  takes the place of a server template's, which may then have one document at
+  most. A later template's recipient with a known `roleName` changes it; a
+  role in another recipient list is `INVALID_REQUEST_PARAMETER`. Then documents
+  are numbered from 1 in item order and recipients from 1 in the order they
+  first appear. Recipients of one type with the same name, email and routing
+  order (1 when absent) become one; two different values of `clientUserId`,
+  `accessCode`, `note` or `emailNotification` are `INVALID_REQUEST_PARAMETER`.
+  A non-empty subject or blurb at the top wins, else the last one applied.
+  `customFields` at the top are ignored and logged. `documents`, `recipients`,
+  `templateId` or `templateRoles` beside `compositeTemplates` are
+  `INVALID_REQUEST_PARAMETER`. In a multipart request a part names its document
+  with `documentId` and, beside it in its `Content-Disposition`,
+  `compositeTemplateId`; without it the `documentId` must fit exactly one
+  document of the request. At most 1,000 items.
+- **Rationale:** Each rule follows the documented one; the conflicts are
+  refused rather than settled silently, since either value would change what a
+  signer gets.
+- **Sources:** Plan 2.1 design §6, §6.1 and §6.2;
+  `/docs/esign-rest-api/esign101/concepts/templates/composite/`, read
+  2026-12-26.
+
+## D-0216: Template fields that are refused or ignored
+
+- **Basis:** signxline's own choice, by the rules of D-0005.
+- **Status:** Built in Plan 2.1.
+- **Decision:** Refused by name with `NOT_IMPLEMENTED_IN_THIS_RELEASE`:
+  `shared` true (until sharing is built), `workflow`, `notification`,
+  `eventNotification` and `enforceSignerVisibility` true on a template, and on
+  a template's change `purgeState`, `recipients`, `documents` and
+  `customFields`, which change through their own operations. Refused with
+  `INVALID_REQUEST_PARAMETER`: a template `status` other than `created`, and
+  `pdfMetaDataTemplateSequence` on a composite item. Ignored: the query
+  parameter `merge_roles_on_draft`, and `templateLocked` and
+  `templateRequired` on tabs, as before. Labels with `*` aren't patterns. A
+  create reads JSON or multipart only, so a zip of several templates isn't
+  taken.
+- **Rationale:** Ignoring any of the refused fields would change what the
+  envelopes made from a template do.
+- **Sources:** Plan 2.1 design §4, §5.2, §6.1.
+
+## D-0217: `TEMPLATE_DOES_NOT_EXIST`
+
+- **Basis:** signxline's own code (D-0006): the public pages list none for a
+  missing template.
+- **Status:** Built in Plan 2.1.
+- **Decision:** `TEMPLATE_DOES_NOT_EXIST`, `404`, "The template does not
+  exist.", for a template that doesn't exist, that the caller may not see,
+  that is in the recycle bin when it is used, or whose ID is an envelope's. A
+  template ID that isn't a GUID gets the same. In a create the answer is the
+  same and doesn't say which of the request's templates is missing.
+- **Rationale:** One answer for missing and hidden templates says nothing about
+  another account's templates.
+- **Sources:** Plan 2.1 design §2.1 and §6.2.
+
+## D-0218: A template isn't prepared
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.1.
+- **Decision:** A template's anchors aren't looked for and its form fields
+  don't become tabs: the document an anchor is looked for in may only come
+  with the request that uses it. Its tabs are checked as a draft's before its
+  preparation, so a tab on a page its document lacks is found when an envelope
+  is made. An envelope gets copies of the template's documents, as they were
+  stored (a converted document as its PDF), and never depends on the template
+  afterwards. A template's documents are read one by one: `combined`,
+  `archive` and `certificate` are refused by name. Its page images are
+  rendered when asked, as a draft's before preparation, and its documents
+  answer no `pages`. A request may name 1,000 composite items and 100
+  different stored templates.
+- **Rationale:** Preparing a template would look for anchors in documents that
+  are replaced when it is used.
+- **Sources:** Plan 2.1 design §4 and §7.
+
+## D-0219: No native templates through the API yet
+
+- **Basis:** signxline's own choice.
+- **Status:** Plan 2.1.
+- **Decision:** A template of the API holds documents, as an envelope does. A
+  native `.sxl.json` template (Plan 2.2) is filled and rendered before it is
+  uploaded. The contract has no field for the values of its variables; the
+  nearest, `docGenFormFields`, belongs to document generation.
+- **Rationale:** Taking native templates needs a design of its own.
+- **Sources:** Plan 2.1 design §8; Plan 2.2 design.
 
 ## D-0220: Native templates have a layout of our own, not Typst
 
