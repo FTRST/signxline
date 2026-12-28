@@ -835,6 +835,7 @@ pub async fn add_recipients(
         target.stamp();
         let version = placed.version;
         let write = |fresh: &Fresh, held: &Held| -> Result<_, ApiError> {
+            fresh.check_rules(&placed.rules)?;
             let mut used = 0;
             let change = add(&items, fresh, target.now, &mut |i, _, holder, takes| {
                 used += 1;
@@ -1062,6 +1063,8 @@ struct Recorded {
 /// item that failed before its tabs were looked at.
 struct PlacedItems {
     version: u64,
+    /// The account's rules that they were decided under.
+    rules: Rules,
     items: Vec<Option<Recorded>>,
 }
 
@@ -1121,8 +1124,7 @@ async fn place_items<I: CallItem>(
     let state = target.state;
     let viewer = target.viewer();
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    let mut fresh = Fresh::read(&mut *tx, target).await?;
-    fresh.rules = Some(rules(&mut *tx, state, target.account().id).await?);
+    let fresh = Fresh::read(&mut *tx, target).await?;
     let held = Held::read(&mut *tx, target, &fresh).await?;
     let mut sent = SentEnvelope::read(
         &mut *tx,
@@ -1180,6 +1182,7 @@ async fn place_items<I: CallItem>(
     }
     Ok(PlacedItems {
         version: fresh.envelope.version,
+        rules: fresh.rules()?.clone(),
         items: placed,
     })
 }
@@ -1333,6 +1336,7 @@ pub async fn update_recipients(
         target.stamp();
         let version = placed.version;
         let write = |fresh: &Fresh, held: &Held| -> Result<_, ApiError> {
+            fresh.check_rules(&placed.rules)?;
             let mut used = 0;
             let change = update(&items, fresh, target.now, &mut |i, _, holder, takes| {
                 used += 1;
@@ -1902,8 +1906,6 @@ fn update_one(
     now: OffsetDateTime,
 ) -> Result<Option<ApiError>, ApiError> {
     let decided = decide(item, fresh);
-    // Not in `decide`: the holder of the tabs must not depend on a setting
-    // that may change between the first read and the write.
     let embedded = match &decided {
         Ok(Decided::Add(row)) => check_embedded(fresh, None, row),
         Ok(Decided::Change(row, own)) => check_embedded(fresh, Some(row), &own.applied_to(row)),

@@ -534,6 +534,16 @@ impl Fresh {
         self.rules.as_ref().ok_or_else(missing)
     }
 
+    /// For a write that rests on what `first`, the rules of an earlier read,
+    /// allowed: with others now it loses, as when the envelope has changed.
+    pub(crate) fn check_rules(&self, first: &Rules) -> Result<(), ApiError> {
+        if self.rules()? == first {
+            Ok(())
+        } else {
+            Err(ApiError::EnvelopeInvalidStatus)
+        }
+    }
+
     pub fn policy(&self) -> Result<Option<signxline_store::WorkflowRow>, ApiError> {
         if let Some(row) = &self.workflow {
             if row.account_id != self.envelope.account_id || row.envelope_id != self.envelope.id {
@@ -639,7 +649,12 @@ impl Fresh {
                 &"a signer's session is not checked",
             ));
         }
-        Fresh::read_held(tx, target).await
+        let mut fresh = Fresh::read_held(&mut *tx, target).await?;
+        // A signer and a job do nothing that the settings are about.
+        if target.is_caller() || target.writer.bulk {
+            fresh.rules = Some(rules(tx, target.state, target.account().id).await?);
+        }
+        Ok(fresh)
     }
 
     /// [`Fresh::read`] for a signer too, without checking anything: only for a
@@ -1894,7 +1909,7 @@ where
     } else {
         None
     };
-    let mut fresh = match &target.writer.signer {
+    let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
@@ -1937,10 +1952,6 @@ where
     }
     if version.is_some_and(|v| v != fresh.envelope.version) {
         return Err(WriteError::Lost);
-    }
-    // A signer and a job do nothing that the settings are about.
-    if target.is_caller() || target.writer.bulk {
-        fresh.rules = Some(rules(&mut *tx, target.state, account).await?);
     }
     let held = if read_held {
         Held::read(&mut *tx, target, &fresh).await?

@@ -953,9 +953,28 @@ impl Env {
         after: Duration,
         body: &Value,
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let path = format!("/envelopes/{id}{rest}");
+        self.later_call(method, &path, token, after, body)
+    }
+
+    /// As [`Env::later_request`]: an admin of account A changes its settings.
+    #[allow(dead_code)]
+    pub async fn later_settings(&self, body: &Value) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let token = self.token_a(&self.admin_a).await;
+        self.later_call(Method::PUT, "/settings", &token, Duration::ZERO, body)
+    }
+
+    fn later_call(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        after: Duration,
+        body: &Value,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let request = Request::builder()
             .method(method)
-            .uri(account_path(self.a.id, &format!("/envelopes/{id}{rest}")))
+            .uri(account_path(self.a.id, path))
             .header(header::HOST, REST_HOST)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")

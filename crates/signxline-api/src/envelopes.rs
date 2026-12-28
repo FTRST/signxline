@@ -1823,8 +1823,7 @@ impl Gathered {
         let viewer = target.viewer();
         let envelope_id = target.envelope_id;
 
-        let mut fresh = Fresh::read(tx, target).await?;
-        fresh.rules = Some(crate::account_settings::rules(tx, target.state, account).await?);
+        let fresh = Fresh::read(tx, target).await?;
         let mut metas = Vec::with_capacity(fresh.documents.len());
         for doc in &fresh.documents {
             metas.push(

@@ -8,6 +8,7 @@
 //! (`env_pdf()`), or answer with a `ScriptedRenderer`.
 
 mod common;
+use common::on_postgres;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -42,6 +43,10 @@ const NOT_HELD: &str = "TAB_DOES_NOT_EXIST";
 const INVALID_STATUS: &str = "ENVELOPE_INVALID_STATUS";
 /// A `tabId` no tab has.
 const UNKNOWN_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+common::on_both_databases! {
+    embedded_signing_changes_meanwhile,
+}
 
 // ----------------------------------------------------------------- helpers
 
@@ -2998,4 +3003,61 @@ async fn callers_item_of_a_shared_value_stays() {
     assert_eq!(status, StatusCode::OK, "{got}");
     all_ok(&e.run_jobs().await);
     assert_eq!(selected(&tabs_of(&e, id).await[0]), [false, true]);
+}
+
+// ------------------------------------------------- the account's settings
+
+/// `inSessionEnabled` changes while a call on a sent envelope opens a
+/// document: who is next would be decided otherwise by the write, so the call
+/// loses, as when the envelope changes.
+async fn embedded_signing_changes_meanwhile() {
+    for on in [true, false] {
+        common::apart(async {
+            let renderer = ScriptedRenderer::by_call(ok_reply);
+            let e = scripted_env(&renderer).await;
+            let token = e.token_a(&e.sender_a).await;
+            let mut body = later("sent", vec![inline_doc(1, &letter_hello())], json!({}));
+            let signers = body["recipients"]["signers"].as_array_mut().unwrap();
+            signers.push(person(3, 3));
+            let id = e.create_envelope(&token, &body).await;
+            forget_pages(&e, id, 1).await;
+            e.set_settings(&json!({"inSessionEnabled": on})).await;
+            let before = e.read_envelope(id).await;
+
+            let change = e.later_settings(&json!({"inSessionEnabled": !on})).await;
+            renderer.before_next(change);
+            // Without the first item the second signer waits, and takes fields.
+            let call = json!({"signers": [
+                {"recipientId": "1", "clientUserId": "c1", "routingOrder": "9"},
+                {"recipientId": "2", "tabs": {"textTabs": [fixed("10", "20")]}},
+                {"recipientId": "3", "tabs": {"textTabs": [fixed("10", "40")]}},
+            ]});
+            let put = ("Recipients_PutRecipients", Method::PUT);
+            let got = e
+                .on_envelope(put.clone(), id, "/recipients", &token, Some(&call))
+                .await;
+            assert_code(&got, INVALID_STATUS);
+            assert_eq!(e.read_envelope(id).await, before, "on: {on}");
+            assert!(tabs_of(&e, id).await.is_empty());
+
+            // Again, with the settings as they are now.
+            let (status, v) = e
+                .on_envelope(put, id, "/recipients", &token, Some(&call))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            let codes: Vec<_> = v["recipientUpdateResults"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(common::item_code)
+                .collect();
+            let expected = if on {
+                ["ACCOUNT_LACKS_PERMISSIONS", "", ""]
+            } else {
+                ["", INVALID_STATUS, ""]
+            };
+            assert_eq!(codes, expected);
+        })
+        .await;
+    }
 }

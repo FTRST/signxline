@@ -339,7 +339,7 @@ const ROWS: &[Property] = &[
 
 /// What the settings mean for envelopes. Whoever acts on a setting reads this in
 /// the transaction that uses it ([`rules`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rules {
     pub(crate) notification: NotificationDefaults,
     /// `envelopeIdStamping` of an envelope that doesn't say.
