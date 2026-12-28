@@ -152,12 +152,10 @@ pub async fn create_envelope(
     let (raw, parts) = read_definition(req).await?;
     // With `templateId` or `compositeTemplates`, the templates and the
     // request make one plain definition first (Plan 2.1 spec §2.2).
-    let multipart = parts.is_some();
-    let (raw, used) =
-        match crate::from_templates::resolve_request(&state, &caller, &raw, multipart).await? {
-            Some((plain, used)) => (Bytes::from(plain), Some(used)),
-            None => (raw, None),
-        };
+    let (raw, used) = match crate::from_templates::resolve_request(&state, &caller, &raw).await? {
+        Some((plain, used)) => (Bytes::from(plain), Some(used)),
+        None => (raw, None),
+    };
     let definition = parse_definition(&state, &caller, &raw)?;
     drop(raw);
     let summary = create_from(&state, &caller, client_ip, definition, parts, None, used).await?;
@@ -277,7 +275,8 @@ pub(crate) async fn create_from(
         transform_pdf_fields,
         envelope_id_stamping,
     } = checked;
-    let mut received = intake::receive(&state.config, documents, parts.as_mut()).await?;
+    let names = used.as_ref().map(|u| &u.parts);
+    let mut received = intake::receive(&state.config, documents, parts.as_mut(), names).await?;
     drop(parts);
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {

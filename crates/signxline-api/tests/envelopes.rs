@@ -855,16 +855,11 @@ async fn refused_fields_name_the_field() {
         )
         .await;
     }
-    // In a multipart definition, before any part is read.
+    // A multipart definition is read as one made from templates too (Plan
+    // 2.1 spec §6): its template is looked for before any part is read.
     let definition = json!({"templateId": "x", "documents": [listed(1)]});
     let got = create_multipart(&e, &token, multipart(&definition, &[(&part(1), &pdf(100))])).await;
-    assert_refused(
-        &e,
-        &got,
-        StatusCode::BAD_REQUEST,
-        "NOT_IMPLEMENTED_IN_THIS_RELEASE",
-    )
-    .await;
+    assert_refused(&e, &got, StatusCode::NOT_FOUND, "TEMPLATE_DOES_NOT_EXIST").await;
 }
 
 /// Fields refused only when their value asks for something: named, and

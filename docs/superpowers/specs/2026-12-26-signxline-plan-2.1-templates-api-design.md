@@ -537,9 +537,18 @@ silent:
 - `INVALID_USERNAME_FOR_RECIPIENT` and `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`
   name the `recipientId` of the template recipient with the role, never the
   role's name, as the other recipient errors name an ID.
-- A multipart body with templates is `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming
-  `compositeTemplates` for now: matching its parts to the items' documents
-  (by `compositeTemplateId` and `documentId`) isn't built yet.
+- In a multipart body, a part names a composite item's document by the
+  `documentId` it was sent with and, as a parameter of its own
+  `Content-Disposition` beside `documentId`, the item's
+  `compositeTemplateId` (its name in any case). With it, the part is that
+  item's document with that ID; without it, the `documentId` must fit
+  exactly one document sent in the request. A part that fits none or more
+  than one, an empty or twice-given `compositeTemplateId`, a document named
+  twice, or a part naming a stored template's document (whose content the
+  server already has) is `INVALID_REQUEST_PARAMETER`; a document no part or
+  `documentBase64` gives is `NO_DOCUMENT_RECEIVED` with its new ID. The
+  request's template is looked for before any part is read
+  (`intake::PartNames`).
 - A document converted when the template was made is handed in as its PDF, so
   the envelope keeps no original of it.
 - The paths of tab items left out (§5.2) are logged at debug level, not counted

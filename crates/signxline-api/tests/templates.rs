@@ -44,6 +44,8 @@ on_both_databases! {
     made_from_templates_refused,
     template_access_code_kept,
     made_from_composite_templates,
+    composite_documents_sent_as_parts,
+    template_of_another_account_not_used,
     template_envelope_sent_and_signed,
 }
 
@@ -1858,18 +1860,163 @@ async fn made_from_composite_templates() {
     let signers = envelope_signers(&e, &token, id).await;
     let cy = signers.iter().find(|s| s["name"] == "Cy").unwrap();
     assert_eq!(cy["tabs"]["signHereTabs"][0]["documentId"], "2", "{cy}");
-    // Parts of a multipart body aren't matched to composite templates yet.
-    let got = post_multipart(&e, &token, &request).await;
-    assert_eq!(error_code(&got.1), REFUSED, "{}", got.1);
 }
 
-/// `POST /envelopes` as a multipart body with `definition` as its only part.
-async fn post_multipart(e: &Env, token: &str, definition: &Value) -> (StatusCode, Value) {
-    let boundary = "templates-boundary";
-    let body = format!(
-        "--{boundary}\r\nContent-Type: application/json\r\nContent-Disposition: form-data; \
-         name=\"definition\"\r\n\r\n{definition}\r\n--{boundary}--\r\n"
+/// Two composite items whose documents are both sent as `documentId` 1,
+/// each by its item's `compositeTemplateId` (`a`, `b`), as parts.
+fn composite_by_parts() -> Value {
+    let item = |id: &str, role: &str, order: &str| {
+        json!({
+            "compositeTemplateId": id,
+            "document": {"documentId": "1", "name": format!("{id}.pdf")},
+            "inlineTemplates": [{"sequence": "1", "recipients": {"signers": [{
+                "recipientId": "1", "roleName": role, "routingOrder": order,
+                "name": role, "email": format!("{role}@example.test"),
+                "tabs": {"signHereTabs": [{
+                    "documentId": "1", "pageNumber": "1",
+                    "xPosition": "10", "yPosition": "10",
+                }]},
+            }]}}],
+        })
+    };
+    json!({
+        "status": "created",
+        "compositeTemplates": [item("a", "first", "1"), item("b", "second", "2")],
+    })
+}
+
+async fn composite_documents_sent_as_parts() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let part = |params: &str, len: usize| (format!("form-data; name=\"f\"; {params}"), pdf(len));
+    // Each part by its item and the ID it was sent with.
+    let parts = [
+        part("documentId=1; compositeTemplateId=b", 140),
+        part("documentid=\"1\"; CompositeTemplateId=\"a\"", 130),
+    ];
+    let (status, summary) = post_multipart(&e, &token, &composite_by_parts(), &parts).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    let docs = e.read_documents(id).await;
+    let ids: Vec<u32> = docs.iter().map(|d| d.document_id).collect();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!(e.read_content(&docs[0]).await, pdf(130));
+    assert_eq!(e.read_content(&docs[1]).await, pdf(140));
+    let signers = envelope_signers(&e, &token, id).await;
+    let second = signers.iter().find(|s| s["name"] == "second").unwrap();
+    assert_eq!(
+        second["tabs"]["signHereTabs"][0]["documentId"], "2",
+        "{second}"
     );
+    // Without the item, an ID that two items share names no document; nor
+    // does an item that isn't there, nor an empty or twice-given item.
+    for bad in [
+        "documentId=1",
+        "documentId=1; compositeTemplateId=c",
+        "documentId=1; compositeTemplateId=\"\"",
+        "documentId=1; compositeTemplateId=a; compositeTemplateId=b",
+        "documentId=2; compositeTemplateId=a",
+    ] {
+        let parts = [
+            part(bad, 130),
+            part("documentId=1; compositeTemplateId=b", 140),
+        ];
+        let got = post_multipart(&e, &token, &composite_by_parts(), &parts).await;
+        assert_eq!(got.0, StatusCode::BAD_REQUEST, "{bad}: {}", got.1);
+        assert_eq!(error_code(&got.1), BAD, "{bad}: {}", got.1);
+    }
+    // One item's document sent twice.
+    let parts = [
+        part("documentId=1; compositeTemplateId=a", 130),
+        part("documentId=1; compositeTemplateId=a", 140),
+    ];
+    let got = post_multipart(&e, &token, &composite_by_parts(), &parts).await;
+    assert_eq!(error_code(&got.1), BAD, "{}", got.1);
+    // A document no part gives, by its new ID.
+    let parts = [part("documentId=1; compositeTemplateId=a", 130)];
+    let got = post_multipart(&e, &token, &composite_by_parts(), &parts).await;
+    assert_eq!(error_code(&got.1), "NO_DOCUMENT_RECEIVED", "{}", got.1);
+    // IDs that differ need no item.
+    let mut request = composite_by_parts();
+    request["compositeTemplates"][1]["document"]["documentId"] = json!("6");
+    request["compositeTemplates"][1]["inlineTemplates"][0]["recipients"]["signers"][0]["tabs"]["signHereTabs"]
+        [0]["documentId"] = json!("6");
+    let parts = [part("documentId=6", 160), part("documentId=1", 150)];
+    let (status, summary) = post_multipart(&e, &token, &request, &parts).await;
+    assert_eq!(status, StatusCode::CREATED, "{summary}");
+    let id: EnvelopeId = summary["envelopeId"].as_str().unwrap().parse().unwrap();
+    let docs = e.read_documents(id).await;
+    assert_eq!(e.read_content(&docs[0]).await, pdf(150));
+    assert_eq!(e.read_content(&docs[1]).await, pdf(160));
+    // A stored template's document has its content: a part can't name it.
+    let template = create(&e, &token, &definition()).await;
+    let request = json!({
+        "templateId": template.to_string(),
+        "templateRoles": [{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}],
+    });
+    let got = post_multipart(&e, &token, &request, &[part("documentId=1", 100)]).await;
+    assert_eq!(error_code(&got.1), BAD, "{}", got.1);
+    let (status, got) = post_multipart(&e, &token, &request, &[]).await;
+    assert_eq!(status, StatusCode::CREATED, "{got}");
+    assert_eq!(e.envelope_count().await, 3);
+}
+
+async fn template_of_another_account_not_used() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let user = e.add_user("Bo", "bo@example.test").await;
+    e.add_member(user.id, e.b.id, signxline_store::Role::Admin)
+        .await;
+    let other = e.token(&user, e.b.id, &["signature"]).await;
+    let filled = json!([{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}]);
+    let path = account_path(e.b.id, "/envelopes");
+    for body in [
+        json!({"templateId": template.to_string(), "templateRoles": filled}),
+        json!({"compositeTemplates": [{
+            "serverTemplates": [{"sequence": "1", "templateId": template.to_string()}],
+        }]}),
+    ] {
+        let (status, _, got) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &path,
+                Some(&other),
+                Some(&body),
+            )
+            .await;
+        assert_missing(&(status, got));
+    }
+    assert_eq!(e.envelope_count().await, 0);
+}
+
+/// `POST /envelopes` as a multipart body: `definition` first, then each of
+/// `parts` with its `Content-Disposition` and content.
+async fn post_multipart(
+    e: &Env,
+    token: &str,
+    definition: &Value,
+    parts: &[(String, Vec<u8>)],
+) -> (StatusCode, Value) {
+    let boundary = "templates-boundary";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Type: application/json\r\nContent-Disposition: form-data; \
+         name=\"definition\"\r\n\r\n{definition}\r\n"
+    )
+    .into_bytes();
+    for (disposition, content) in parts {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Type: application/pdf\r\nContent-Disposition: \
+                 {disposition}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     let path = account_path(e.a.id, "/envelopes");
     let (status, _, answer) = e
         .call_bytes(
@@ -1877,10 +2024,7 @@ async fn post_multipart(e: &Env, token: &str, definition: &Value) -> (StatusCode
             Method::POST,
             &path,
             Some(token),
-            Some((
-                format!("multipart/form-data; boundary={boundary}"),
-                body.into_bytes(),
-            )),
+            Some((format!("multipart/form-data; boundary={boundary}"), body)),
         )
         .await;
     (status, answer)

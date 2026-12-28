@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use serde_json::{Map, Value};
 use signxline_core::envelope::Folder;
+use signxline_core::envelope::caller_id;
 use signxline_core::from_template::{self, DocumentFrom, FromTemplateError, RECIPIENT_LISTS};
 use signxline_core::{EnvelopeId, Secret};
 use signxline_store::EnvelopeKind;
@@ -22,6 +23,7 @@ use signxline_store::EnvelopeKind;
 use crate::envelopes::store_error;
 use crate::error::ApiError;
 use crate::guard::Caller;
+use crate::intake::{PartName, PartNames};
 use crate::model::Includes;
 use crate::state::ApiState;
 
@@ -64,6 +66,9 @@ pub(crate) struct Used {
     pub(crate) roles_left_out: Vec<String>,
     /// A template's access code hash by the token that stands for it.
     pub(crate) codes: BTreeMap<String, Secret>,
+    /// The documents sent in composite items, as the parts of a multipart
+    /// request name them (spec §6).
+    pub(crate) parts: PartNames,
 }
 
 impl Used {
@@ -80,7 +85,6 @@ pub(crate) async fn resolve_request(
     state: &ApiState,
     caller: &Caller,
     raw: &[u8],
-    multipart: bool,
 ) -> Result<Option<(Vec<u8>, Used)>, ApiError> {
     // A body that is not JSON is the ordinary create's to refuse.
     let Ok(request) = serde_json::from_slice::<Value>(raw) else {
@@ -88,13 +92,6 @@ pub(crate) async fn resolve_request(
     };
     if !from_template::uses_templates(&request) {
         return Ok(None);
-    }
-    if multipart {
-        // Documents of composite templates sent as parts aren't matched
-        // yet: refused by name before any part is read, rather than lost.
-        return Err(ApiError::NotImplementedInThisRelease {
-            field: "compositeTemplates",
-        });
     }
     let ids = from_template::template_ids(&request).map_err(error)?;
     let mut used = Used::default();
@@ -215,12 +212,29 @@ pub(crate) async fn resolve_request(
     }
     // The content of the templates' documents, as if it had been sent.
     for source in &resolved.documents {
-        let DocumentFrom::Template {
-            template_id,
-            document_id,
-        } = &source.from
-        else {
-            continue;
+        let (template_id, document_id) = match &source.from {
+            DocumentFrom::Template {
+                template_id,
+                document_id,
+            } => (template_id, document_id),
+            DocumentFrom::Request {
+                composite_template_id,
+                document_id: sent,
+                ..
+            } => {
+                // A document of the request whose ID can't be a part's is
+                // refused by the create's own check of its new ID's content.
+                if let (Ok(sent), Ok(document_id)) =
+                    (caller_id(sent), caller_id(&source.document_id))
+                {
+                    used.parts.0.push(PartName {
+                        composite_template_id: composite_template_id.clone(),
+                        sent,
+                        document_id,
+                    });
+                }
+                continue;
+            }
         };
         let blob = blobs
             .get(&(template_id.clone(), document_id.clone()))
