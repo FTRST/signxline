@@ -5,28 +5,49 @@ mod commands;
 mod log;
 mod settings;
 mod update;
+#[doc(hidden)]
+pub mod worker;
+mod worker_limits;
+#[doc(hidden)]
+pub mod worker_protocol;
+#[doc(hidden)]
+pub mod workers;
 
 use commands::{PageLog, UrlOpener};
 use settings::SettingsStore;
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Builder, Config, Manager, Runtime, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
+use workers::{Deadlines, WorkerCommand, Workers};
 
 /// Opens the window and returns when the app is closed.
 pub fn run() -> tauri::Result<()> {
-    configure(Builder::default(), |app, url| {
-        app.opener().open_url(url, None::<&str>).is_ok()
-    })
+    configure_with_workers(
+        Builder::default(),
+        |app, url| app.opener().open_url(url, None::<&str>).is_ok(),
+        WorkerCommand::app(),
+    )
     .run(tauri::generate_context!())
 }
 
-/// Everything the app registers. The tests call it too, with Tauri's mock
-/// runtime and an `open_url` that opens nothing. `open_url` returns whether it
-/// worked.
+/// [`configure_with_workers`] with the app itself as the worker. The tests
+/// that call it start no worker.
 #[doc(hidden)]
 pub fn configure<R: Runtime>(
     builder: Builder<R>,
     open_url: impl Fn(&AppHandle<R>, &str) -> bool + Send + Sync + 'static,
+) -> Builder<R> {
+    configure_with_workers(builder, open_url, WorkerCommand::app())
+}
+
+/// Everything the app registers. The tests call it too, with Tauri's mock
+/// runtime, an `open_url` that opens nothing and a worker of their own.
+/// `open_url` returns whether it worked.
+#[doc(hidden)]
+pub fn configure_with_workers<R: Runtime>(
+    builder: Builder<R>,
+    open_url: impl Fn(&AppHandle<R>, &str) -> bool + Send + Sync + 'static,
+    worker: WorkerCommand,
 ) -> Builder<R> {
     builder
         // Without its script for links: the page has none that leave the app.
@@ -37,6 +58,7 @@ pub fn configure<R: Runtime>(
         )
         .manage(PageLog::default())
         .manage(UrlOpener(Box::new(open_url)))
+        .manage(Workers::new(worker, Deadlines::APP))
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::check_for_update,
