@@ -281,8 +281,9 @@ One key at a time. It can be replaced, exported as PKCS#12, and deleted.
 - The passphrase is asked for at each seal and is never stored.
 - `p12-keystore` holds the decrypted key in a plain `Vec<u8>`, which isn't wiped, and so does
   `SealIdentity::from_pem` for the key of a PEM file while it reads that. The app keeps its own copies
-  (the passphrase, the PKCS#8 bytes) in `Zeroizing` buffers, and drops the keystore and the identity
-  as soon as the seal is made. The seal crate's `PrivateKey` is wiped when dropped. The spec claims no
+  (the passphrase, the PKCS#8 bytes) in `Zeroizing` buffers. It drops the keystore once the key is
+  read, the identity once the `Sealer` is made, and that as soon as the seal is made, before the
+  copy is checked. The seal crate's `PrivateKey` is wiped when dropped. The spec claims no
   more than this.
 - The file is written to a temporary file and renamed, with mode `0600` on Linux and macOS.
 - `p12-keystore` encrypts the certificates in the file too. So the app writes the key's
@@ -305,8 +306,9 @@ The app loads the identity, checks its validity, makes a `Sealer` without a time
 field, like the server's seal (Plan 1.6). `seal` is async, so the app runs it on its Tauri
 runtime. It works on bytes and parses no PDF: it checks the space by bytes (`check`)
 and signs the hash. There is no timestamp. `/M` is the computer's clock, and the app says
-so. `TooSmall` makes the app ask for a new `build` with twice the space, up to the
-crate's maximum. Then the result is checked as step 4 of §4.1 says.
+so. `TooSmall` says how many bytes the seal needs. Then the app asks for a new `build` with
+twice the space, or with what is needed if that is more, up to the crate's maximum.
+Then the result is checked as step 4 of §4.1 says.
 
 The seal is invisible, as the server's is. The visible mark on the page is the signature
 image the person placed.
@@ -390,10 +392,13 @@ itself (4.1 §4.3).
 ### 7.3 Opening from outside
 
 - **File type.** The packages register the app for `application/pdf` (`.pdf`) as an
-  alternative handler, not the default (Tauri's `fileAssociations`, role `Viewer`).
-- **Second start.** `tauri-plugin-single-instance`: a second start hands its arguments to the
-  first window and ends. The first window takes only a single path to a file from them, and
-  comes to the front. On macOS, files arrive as `RunEvent::Opened`.
+  alternative handler, not the default (Tauri's `fileAssociations`, role `Viewer`). On Windows,
+  Tauri's installer would make it the default, so the app's installer hook gives that back.
+- **Second start.** `tauri-plugin-single-instance` on Linux and Windows: a second start hands its
+  arguments to the first window and ends. The first window takes only a single path to a file
+  from them, and comes to the front. On macOS the system does that itself, and files arrive as
+  `RunEvent::Opened`. The plugin isn't used there: its socket has a fixed place in `/tmp`, which
+  another user of the computer could take first.
 - **Drop.** Tauri's drag-and-drop event carries the path to Rust. The app keeps the
   path and gives the page an opaque token over the `watch` channel, which `open_dropped` takes.
   A file from the file manager or a second start gets a token the same way.

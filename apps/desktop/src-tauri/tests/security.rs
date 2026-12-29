@@ -674,6 +674,96 @@ fn sealed_copy_answers() {
     }
 }
 
+/// The other reasons for a refusal come first, as with a passphrase.
+#[test]
+fn seal_without_passphrase_is_refused() {
+    let app = TestApp::start();
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let assert_refused = |document: u32, expected: Value, shown: usize| {
+        let args = json!({ "document": document, "seal": true, "passphrase": null });
+        let error = app.call("save_copy", args).unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(error, expected);
+        // Only for the file to open.
+        assert_eq!(app.dialogs.shown.load(Ordering::Relaxed), shown);
+        assert!(!copy.exists());
+    };
+    assert_refused(1, json!({ "kind": "noDocument" }), 0);
+
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    assert_refused(2, json!({ "kind": "noDocument" }), 1);
+
+    let set = |values: Value| {
+        let args = json!({ "document": 1, "values": values });
+        app.call("set_values", args)
+    };
+    let refused = Err(r#"{"kind":"refused"}"#.to_owned());
+    let bad = json!({ "fields": { "a": "unreadable" }, "placed": [] });
+    assert_eq!(set(bad), refused);
+    assert_refused(1, json!({ "kind": "refused" }), 1);
+
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let good = json!({ "fields": {}, "placed": [check] });
+    assert_eq!(set(good), Ok(Value::Null));
+    let expected = json!({ "kind": "sealKey", "error": { "kind": "wrongPassphrase" } });
+    assert_refused(1, expected, 1);
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["unsaved"], json!(true));
+}
+
+/// Whoever wants no seal gets none, and the key isn't even opened.
+#[test]
+fn a_passphrase_without_seal_is_not_used() {
+    const PASSPHRASE: &str = "unneeded-words-1";
+    const SEAL: &[u8] = b"/ByteRange";
+
+    let app = TestApp::start();
+    let args = json!({ "name": "Seal Name 4", "email": null, "passphrase": PASSPHRASE });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    // Opening the key writes the certificates again if they are missing.
+    let folder = app.app.path().app_data_dir().unwrap();
+    let certificates = folder.join("seal-key.pem");
+    fs::remove_file(&certificates).unwrap();
+    let key = || fs::read(folder.join("seal-key.p12")).unwrap();
+    let before = key();
+
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    let save = |seal: bool| {
+        let args = json!({ "document": 1, "seal": seal, "passphrase": PASSPHRASE });
+        app.call("save_copy", args)
+    };
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let has_seal = || {
+        let bytes = fs::read(&copy).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        bytes.windows(SEAL.len()).any(|part| part == SEAL)
+    };
+
+    assert_eq!(save(false), Ok(json!("saved")));
+    assert!(!has_seal());
+    assert!(!certificates.exists(), "the key was opened");
+    assert!(key() == before, "the key file changed");
+
+    // The same passphrase does open the key, so the checks above can fail.
+    assert_eq!(save(true), Ok(json!("saved")));
+    assert!(has_seal());
+    assert!(certificates.is_file());
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    assert!(!log.contains(PASSPHRASE), "the passphrase is in the log");
+}
+
 #[test]
 fn seal_key_commands_answer() {
     let app = TestApp::start();

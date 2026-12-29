@@ -64,8 +64,7 @@ plan's commit makes in the spec too.
 - `CLEAN_ROOM.md` applies to every Rust and npm package. A licence that isn't
   in its list stops the task.
 - Nothing outside `apps/desktop` changes, except `crates/signxline-seal`
-  (Task 1), the root `Makefile` (Task 1: one test and one clippy run; Task 9:
-  `desktop-start-test`), `CHANGELOG.md`, `README.md` and `docs/` (Task 13). `signxline-pdf`, `signxline-fonts` and
+  (Task 1), the root `Makefile` (Task 1: one test and one clippy run), `CHANGELOG.md`, `README.md` and `docs/` (Task 13). `signxline-pdf`, `signxline-fonts` and
   `signxline-core` don't change. No change in `.github/`, `scripts/`, any
   `deny.toml` or `rust-toolchain.toml`.
 - `make lint`, `make deny` and `make test` behave as before, plus the test
@@ -749,8 +748,9 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
 **Interfaces:**
 - `save_copy(document, seal: bool, passphrase: Option<Passphrase>)`: this task adds
   the last two, also in `api.ts`. `seal` without a passphrase is an error
-  (`WrongPassphrase`), never a copy without a seal; a passphrase without `seal` is
-  dropped unused. A call that lacks `seal` is an error too, never `false`.
+  (`WrongPassphrase`), never a copy without a seal. It comes where a wrong passphrase
+  is found, so after the checks of `begin_copy`, which have their own answers. A
+  passphrase without `seal` is dropped unused. A call that lacks `seal` is an error too, never `false`.
 - With `seal`, `unlock` comes first, after the checks of `begin_copy` and before
   any build. It runs with `spawn_blocking`: it hashes 600,000 times for each of
   three uses, reads the disk and waits for the lock of `SealKeys`.
@@ -772,13 +772,14 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
   limit), then fail as `SealKey` with `Unusable`.
 - `fn sealed_matches(built: &[u8], sealed: &[u8], space: &Space) -> bool`:
   same length, equal outside `space.contents`, and inside it `<`, hex
-  digits, `>`.
+  digits, `>`. With zeros only, nothing was sealed, so that doesn't match either.
 - Then `verify` in a fresh worker with a copy of `sealed` whose
   `/Contents` digits are `0`. Only if both checks pass is the file written. If one
   fails, or the sealer gives `BadSpace` or an error that the app doesn't know, the
   answer is the new `SaveError::BadSeal` (`badSeal`). A verify worker that crashes is
   `Crashed`. Every one of these writes nothing.
-- The identity and the sealer are dropped before the save dialog opens.
+- The identity is dropped once the sealer is made, and the sealer as soon as the seal
+  is made: before the checks, and so before the save dialog opens (spec §6.2).
 
 - [ ] **Step 1: Write failing tests.**
   - `sealed_copy_verifies`: the CMS in `/Contents` parses (`cms`:
@@ -792,7 +793,11 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
   - `wrong_passphrase_builds_nothing`: no worker is started (the count of
     Task 3).
   - `expired_key_is_refused_at_seal`.
-  - `seal_without_passphrase_is_refused`: no worker, no dialog, no file.
+  - `seal_without_passphrase_is_refused` (`tests/security.rs`): no dialog, no file, and
+    `noDocument` and `refused` come first. That no worker starts is shown by
+    `wrong_passphrase_builds_nothing`: both answers come from the same place.
+  - `a_passphrase_without_seal_is_not_used` (`tests/security.rs`): the copy has no seal,
+    and the key's files aren't touched.
   - The names of the new errors, in the test of the others.
   - `too_small_space_is_retried`: with real workers and a first space that is too
     small. The copy is sealed and still has every value and signature.
@@ -807,32 +812,57 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
 Spec §7.3, §8 points 1 and 2.
 
 **Files:**
-- Create: `src-tauri/src/arrivals.rs`
+- Create: `src-tauri/src/arrivals.rs`, `src-tauri/installer.nsh`
 - Modify: `lib.rs`, `commands.rs`, `notice.rs`, `build.rs`, `main.json`,
-  `tauri.conf.json` (`bundle.fileAssociations`), `Cargo.toml`
-  (`tauri-plugin-single-instance`), `src/api.ts`,
-  `release/start-test.mjs`, `start-test.test.mjs`, `Makefile`
-  (`desktop-start-test` passes a sample PDF)
-- Create: `apps/desktop/release/sample.pdf` (a one-page PDF with one text
-  field, made by the test builder once and committed, with the command that
-  made it in `release/README` or the file's own comment)
+  `tauri.conf.json` (`bundle.fileAssociations`, `installerHooks`), `Cargo.toml`
+  (`tauri-plugin-single-instance`), `document.rs` (`OpenOutcome::Gone`), `src/api.ts`
+  (`openDropped`, the outcome `gone`, the notice `arrived`), `tests/security.rs`
+  (`args()` gets an entry for `open_dropped`; new tests), `release/start-test.mjs` and
+  `start-test.test.mjs` (the start without a session bus)
+
+The start test gets its sample PDF in Task 10: only the page fetches page images, and
+it doesn't do that before.
 
 **Interfaces:**
-- `fileAssociations`: `[{ "ext": ["pdf"], "mimeType": "application/pdf",
-  "role": "Viewer", "rank": "Alternate", "name": "PDF" }]`. The keys are
+- `fileAssociations`: `[{ "ext": ["pdf"], "contentTypes": ["com.adobe.pdf"],
+  "mimeType": "application/pdf", "role": "Viewer", "rank": "Alternate",
+  "name": "signxline.pdf", "description": "PDF" }]`. The keys are
   checked against Tauri's configuration schema of the version in the lock
   file before use; a key the schema lacks is left out and named in the
-  pull request.
-- `tauri-plugin-single-instance` is registered in `run()` only, first,
+  pull request. On Windows, `name` is the key of the file type in the registry, so it
+  must be the app's own.
+- **Not the default on Windows** (spec §7.3). `rank` is for macOS only, and the template of
+  Tauri's installer (`FileAssociation.nsh`) makes the app the user's default for `.pdf`.
+  So `src-tauri/installer.nsh` (`bundle.windows.nsis.installerHooks` in the base
+  configuration, which `check-config.mjs` allows) gives that back:
+  - after the installation, the default value of `Software\Classes\.pdf` is what the
+    template found there (its value `signxline.pdf_backup`), or is deleted if there was
+    none, or only `signxline.pdf` from an installation that broke off; that backup is deleted; and `OpenWithProgids` gets `signxline.pdf`, so that
+    the app is offered under "Open with";
+  - before the uninstallation, the backup is written from the current default value, so
+    that the template restores what is there now, and not something old;
+  - after it, the backup, the entry in `OpenWithProgids` and a default value that is
+    empty or `signxline.pdf` are deleted.
+
+  Only the Windows job of `desktop.yml` can build it, and nothing tests the registry. The
+  pull request says so.
+- `tauri-plugin-single-instance` (Linux and Windows) is registered in `run()` only, first,
   never in `configure()`: a second test app must not exit the test process
   or reach a running app. Its callback takes the arguments: exactly one
   after the program, not starting with `-`, a path (or a `file://` URL, as
   file managers pass for `%u`/`%U`) that is an existing regular file → it is
   handed on; a relative path is resolved against the `cwd` the plugin
-  forwards. Anything else is ignored. The window is shown and focused
-  either way. `start-test.mjs` starts the app once more with
-  `DBUS_SESSION_BUS_ADDRESS` removed from its environment, with a test of
-  its own in `start-test.test.mjs`, and expects the same `document ready`.
+  forwards, and ignored if that isn't absolute. Anything else is ignored. The window is
+  shown and focused either way. The file is looked at on a thread of its own, because
+  the callback can run on the window's thread.
+- **Not on macOS.** The system itself brings the running app to the front, and hands files
+  over as below. The plugin would use a socket at a fixed place in `/tmp`, which
+  another user of the computer could take first: the app would then give that user
+  its arguments, and end.
+- On Linux, `start-test.mjs` starts the app once more without a session bus, and expects
+  the same `page ready`. `DBUS_SESSION_BUS_ADDRESS` is then a socket that isn't there: with
+  the variable only removed, `zbus` looks in `XDG_RUNTIME_DIR`. No other test reaches the
+  plugin, because it is registered in `run()` only.
 - The first start's own arguments are handled the same way.
 - macOS: `RunEvent::Opened { urls }`: the first `file:` URL that converts
   to a path is handed on.
@@ -841,11 +871,19 @@ Spec §7.3, §8 points 1 and 2.
 - `Arrivals` (Tauri state): a map from an opaque token (32 hex digits,
   `rand`) to a path, at most 8 entries, oldest dropped first. Handing on a
   path stores it and sends `Notice::Arrived { token }`.
-- `open_dropped(token)`: takes the path out of the map (a token works once),
-  and opens it as `open_document` does after its dialog. An unknown token,
-  or one the bound has dropped, answers `Ok(Gone)`, a "nothing to do"
-  outcome (Task 5), so `every_listed_command_is_allowed` holds.
-- The page, on `Arrived`, asks first if unsaved, then calls `open_dropped`.
+- `open_dropped(token)`: with unsaved work it answers `Ok(Unsaved)`, and during an
+  update `Updating`, as `open_document` does, and the token still works after that.
+  Else it takes the path out of the map (a token works once), and opens it as
+  `open_document` does after its dialog. That looks again once the file is prepared,
+  and can still answer `Unsaved` or `Updating`: then the token goes back into the map,
+  because the page asks and calls again. An unknown token, or one the bound has
+  dropped, answers `Ok(Gone)`, a new "nothing to do" outcome (Task 5), so
+  `every_listed_command_is_allowed` holds. That also comes before `Unsaved`: else the
+  person could give up work for a file that can't be opened any more.
+- The app logs `document ready` once per start, when the first page image has been made
+  for the page (no name, no content). The start test of Task 10 waits for that line.
+- The page's side comes with Tasks 10 and 11. Until then nothing calls `watch`, and
+  the app keeps the notices.
 
 - [ ] **Step 1: Write failing tests.**
   - `capability_is_exactly_the_commands` covers `open_dropped`.
@@ -853,14 +891,24 @@ Spec §7.3, §8 points 1 and 2.
     `file://` URL → handed on; two files, a flag, a folder, a missing
     file → ignored); `token_works_once`;
     `unknown_token_is_gone`; `tokens_are_bounded`;
-    `notice_carries_no_path` (the JSON of `Arrived` has only `token`).
-  - `start-test.test.mjs`: the start test passes the sample PDF and waits
-    for the log line `document ready`, which the app writes once the first
-    page image has been sent (no name, no content).
+    `notice_carries_no_path` (the JSON of `Arrived` has only its kind and `token`).
+  - Unit, with the mock runtime, a channel and a worker: `open_dropped` with the token of
+    the notice opens the file, once; with unsaved work it answers `Unsaved`, and the
+    token works after `close(true)`, also if the work came while the file was being
+    prepared; an unknown one is `Gone` also with unsaved
+    work; during an update it is `Updating`, and works after that. No name, path or
+    token is in the log. `document ready` is logged once.
+  - `tests/security.rs`: `open_dropped` answers `gone`, and the log has `document ready`
+    after a page image.
+  - `start-test.test.mjs`: on Linux there is a second start with a dead bus address, and a
+    second start that fails is a failure.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. All checks, and
-  `make desktop-package` then `make desktop-start-test`. On Linux, the
+  `make desktop-package` (it needs `cargo-about`; where that isn't installed,
+  `tauri build --bundles deb` without the licence texts, and the pull request says so),
+  then `make desktop-start-test`.
+  On Linux, the
   `.deb`'s desktop file lists `application/pdf` in `MimeType`, and its
   `Exec` line ends in `%f`, `%F`, `%u` or `%U`; if it doesn't, stop and look
   at Tauri's bundler template before going on.
@@ -874,9 +922,24 @@ Spec §3 steps 2 and 3, §7.2.
 - Create: `src/document/DocumentView.vue`, `PageCanvas.vue`,
   `FieldInput.vue`, `PlacedItem.vue`, `Toolbar.vue`, `geometry.ts`,
   `values.ts`, and a test file beside each `.vue` and `.ts`
-- Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`
+- Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`,
+  `release/start-test.mjs`, `start-test.test.mjs`
+- Create: `apps/desktop/release/sample.pdf` (a one-page PDF with one text
+  field, made by the test builder once and committed, with the command that
+  made it in `release/README` or the file's own comment)
 
 **Interfaces:**
+- `App.vue` calls `watch` once, after it is mounted. On `arrived` it calls
+  `open_dropped(token)` and then shows the document as after `open_document`. If the
+  answer is `unsaved`, the document stays, and `strings.unsaved` says that it has to be
+  saved or closed first; the question is in Task 11. `gone` changes nothing. On
+  `closeAsked` the same message is shown, because the window stays open; Task 11 makes a
+  question of it too.
+- The start test gives the app the sample PDF, and waits for `document ready` after
+  `page ready`. So a file given at the start, the notice, `open_dropped`, a worker and
+  the page all work in the built app. The script finds the sample beside itself, so the
+  root `Makefile` doesn't change. The second start without a bus (Task 9) expects the same.
+- Saving calls `saveCopy(id, false, null)`. The choice to seal comes with Task 11.
 - `geometry.ts`: `toPixels(rect, pageWidthPt, canvasWidthPx)` and back; one
   scale per page, no rotation (the worker's sizes include it).
 - `PageCanvas`: fetches `page_image(document, page, round(viewWidth * devicePixelRatio))`
@@ -929,14 +992,20 @@ Spec §3 steps 2 and 3, §7.2.
     message is shown, until the values are accepted; the required prompt
     before saving; the `unusable` block before saving; `refused`, `noImage` and `unusable` (a
     field, a placed item) each show their text, and `unusable` its mark;
-    after `saved`, a document that is still unsaved is shown as such.
+    after `saved`, a document that is still unsaved is shown as such; saving asks
+    for no seal.
+  - `App.test.ts`: `arrived` opens the file; with the answer `unsaved` the document
+    stays and the message is shown; `gone` changes nothing; `closeAsked` shows the
+    message.
+  - `start-test.test.mjs`: the sample PDF is passed on, also to the second start; without
+    `document ready` the test fails.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement. Components that the signing page has
   (`apps/signing-ui/src/fields/FieldControl.vue`, `layout.ts`) are copied
   and adapted, with a comment naming their source file (spec §7.2,
   question 5).
-- [ ] **Step 4:** Run again. Expected: PASS. `make desktop-lint`,
-  `make desktop-test`. Then by hand with `tauri build --no-bundle`: open the
+- [ ] **Step 4:** Run again. Expected: PASS. All checks, and
+  `make desktop-start-test`. Then by hand with `tauri build --no-bundle`: open the
   sample PDF and a form with each kind, fill, place, save; keyboard only.
 - [ ] **Step 5: Commit** `feat(desktop): show, fill and place on the page`
 
@@ -965,7 +1034,10 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   way); the message of spec §6.3 that `/M` is the computer's clock. The errors of
   `sealKey` have messages of their own, because the same kind says something else
   here: `unusable` is a key that can't seal, `wrongPassphrase` asks to type it again,
-  and `io` isn't a wrong passphrase. The choice to seal is also there when
+  and `io` isn't a wrong passphrase. `noKey` says that the key is gone, `expired` and
+  `notYetValid` name the certificate and the computer's clock, and `rsaNotSupported`
+  says that only ECDSA keys work. `badSeal` says that the sealed copy failed its check
+  and that nothing was written. The choice to seal is also there when
   `seal_key()` calls the key `unusable`.
 - `SealKey`: shows `seal_key()`; make (name, email, passphrase twice, at
   least 10 characters, the warning about unknown signers of spec §6.1),
@@ -984,8 +1056,8 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   - After `wrongPassphrase` from an import, the person chooses the file again: the
     app keeps no path. The message says so.
 - `Confirm`: the one dialog for unsaved work, close, delete and replacing a key.
-- On `Notice::CloseAsked` and `Notice::Arrived` with unsaved work, `Confirm`
-  asks; yes → `close_document(true)` (and `open_dropped(token)`).
+- On `Notice::CloseAsked`, and when `open_dropped(token)` answers `unsaved`, `Confirm`
+  asks; yes → `close_document(true)` (and `open_dropped(token)` again).
 
 - [ ] **Step 1: Write failing tests:**
   - `SignatureEditor.test.ts`: typed name gives a PNG call (the canvas is
@@ -995,7 +1067,8 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     failed, and nothing is saved before that.
   - `SaveDialog.test.ts`: without a key no seal choice; with one, also an
     `unusable` one, the passphrase is sent once and cleared; an error keeps the
-    dialog open; `unusable`, `wrongPassphrase` and `io` have the texts for sealing;
+    dialog open; `unusable`, `wrongPassphrase`, `io`, `noKey`, `expired`, `notYetValid`
+    and `rsaNotSupported` have the texts for sealing, and `badSeal` has its own;
     it saves only after the last `set_values` and `set_signature` answered.
   - `SealKey.test.ts`: passphrase under 10 characters and two that differ
     are refused before the call; the warning is shown when making;

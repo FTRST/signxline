@@ -393,28 +393,27 @@ pub(crate) async fn save_copy<R: Runtime>(
     seal: bool,
     passphrase: Option<Passphrase>,
 ) -> Result<SaveOutcome, SaveError> {
-    // Dropped unused if the copy gets no seal.
-    let passphrase = passphrase.filter(|_| seal);
-    let result = if seal && passphrase.is_none() {
-        // Never a copy without the seal that the person wanted.
-        Err(KeyError::WrongPassphrase.into())
-    } else {
-        pick_and_save(&app, document, passphrase).await
-    };
+    let result = pick_and_save(&app, document, seal, passphrase).await;
     logged(&app.state::<PageLog>(), "save_copy", result)
 }
 
-/// With a passphrase, the copy is sealed.
+/// With `seal`, the copy is sealed. If there is no passphrase then, that is a wrong
+/// one, but the other reasons not to begin a copy come first.
 async fn pick_and_save<R: Runtime>(
     app: &AppHandle<R>,
     document: u32,
+    seal: bool,
     passphrase: Option<Passphrase>,
 ) -> Result<SaveOutcome, SaveError> {
     let documents = app.state::<Documents>();
     let workers = app.state::<Workers>();
-    let unlock = passphrase.map(|passphrase| -> Unlock {
+    // Dropped unused if the copy gets no seal.
+    let passphrase = passphrase.filter(|_| seal);
+    let unlock = seal.then(|| -> Unlock {
         let handle = app.clone();
         Box::new(move || {
+            // Never a copy without the seal that the person wanted.
+            let passphrase = passphrase.ok_or(KeyError::WrongPassphrase)?;
             let keys = handle.state::<SealKeys>();
             keys.unlock(&passphrase, OffsetDateTime::now_utc())
         })

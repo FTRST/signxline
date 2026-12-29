@@ -297,8 +297,8 @@ async fn unlock_and_seal(
 }
 
 /// Builds a copy with `size` bytes for a seal, or with more if they are too few, and
-/// gives it back sealed and checked. The key is dropped here, before the person is
-/// asked for anything.
+/// gives it back sealed and checked. The key is dropped as soon as the seal is made,
+/// so before the check, and before the person is asked for anything.
 async fn seal_copy(
     workers: &Workers,
     copying: &Copying<'_>,
@@ -310,6 +310,8 @@ async fn seal_copy(
     }
     let sealer = identity.sealer_without_timestamp();
     let sealer = sealer.map_err(|error| seal_failed(&error))?;
+    // The sealer has its own copy of the key, and a build can take long.
+    drop(identity);
     loop {
         // Copies, because there can be another build.
         let (items, images) = (copying.items.clone(), copying.images.clone());
@@ -323,6 +325,8 @@ async fn seal_copy(
         let result = sealer.seal(&mut sealed, &place).await;
         match result {
             Ok(()) => {
+                // The check waits for a worker, and needs no key.
+                drop(sealer);
                 check_seal(workers, &built, &sealed, space).await?;
                 return Ok(sealed);
             }
