@@ -4918,3 +4918,4 @@ impl Tx for PgTx {
         Ok(())
     }
 }
+crate::directory::directory_tx!(PgTx, Postgres, |at| at);

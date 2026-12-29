@@ -14,6 +14,7 @@ on_both_databases! {
     the_last_admin_keeps_it,
     a_change_counts_at_once,
     foreign_profiles_are_absent,
+    invitation_profiles,
     counts_and_audit,
     invalid_values_and_names,
 }
@@ -431,4 +432,75 @@ async fn invalid_values_and_names() {
     .await;
     assert_eq!(v["errorCode"], "NOT_IMPLEMENTED_IN_THIS_RELEASE");
     assert!(v["message"].as_str().unwrap().contains("allowTransactions"));
+}
+
+async fn invitation_profiles() {
+    let e = env().await;
+    let id = create(&e, json!({})).await;
+    for key in ["open", "closed", "accepted"] {
+        let statement = "INSERT INTO invitation
+            (id,account_id,name,email,profile_id,added_at,closed_at,user_id)
+            SELECT $1,account_id,'Guest',$2,id,CURRENT_TIMESTAMP,
+                   CASE WHEN $1='closed' THEN CURRENT_TIMESTAMP END,
+                   CASE WHEN $1='accepted' THEN $4 END
+            FROM permission_profile WHERE id=$3";
+        if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            sqlx::query(statement)
+                .bind(key)
+                .bind(format!("{key}@example.org"))
+                .bind(id)
+                .bind(e.sender_a.id.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        } else {
+            let url = format!(
+                "sqlite://{}",
+                e.blob_dir.parent().unwrap().join("db.sqlite").display()
+            );
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            sqlx::query(statement)
+                .bind(key)
+                .bind(format!("{key}@example.org"))
+                .bind(id)
+                .bind(e.sender_a.id.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+    }
+    for (include, count) in [("user_count", "1"), ("user_count,closed_users", "2")] {
+        let list = call(
+            &e,
+            Method::GET,
+            &format!("?include={include}"),
+            Value::Null,
+            200,
+        )
+        .await;
+        let v = list["permissionProfiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["permissionProfileName"] == "Team")
+            .unwrap();
+        assert_eq!(v["userCount"], count);
+    }
+    call(&e, Method::DELETE, &format!("/{id}"), Value::Null, 400).await;
+    let to = builtin(&e, "DS Viewer").await;
+    call(
+        &e,
+        Method::DELETE,
+        &format!("/{id}?move_users_to={to}"),
+        Value::Null,
+        200,
+    )
+    .await;
+    let mut tx = e.store.begin().await.unwrap();
+    let rows = tx.profiles(e.a.id).await.unwrap();
+    let p = rows.iter().find(|p| p.id == to).unwrap();
+    assert_eq!((p.users, p.closed), (2, 1));
 }

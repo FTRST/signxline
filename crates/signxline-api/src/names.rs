@@ -150,6 +150,26 @@ impl RequestBody for PasswordRules {
     const CONTRACT: ContractType = ContractType::AccountPasswordRules;
 }
 #[derive(serde::Deserialize)]
+pub(crate) struct UserInformation(pub serde_json::Value);
+impl RequestBody for UserInformation {
+    const CONTRACT: ContractType = ContractType::UserInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInformationList(pub serde_json::Value);
+impl RequestBody for UserInformationList {
+    const CONTRACT: ContractType = ContractType::UserInformationList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInfoList(pub serde_json::Value);
+impl RequestBody for UserInfoList {
+    const CONTRACT: ContractType = ContractType::UserInfoList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct GroupInformation(pub serde_json::Value);
+impl RequestBody for GroupInformation {
+    const CONTRACT: ContractType = ContractType::GroupInformation;
+}
+#[derive(serde::Deserialize)]
 pub(crate) struct PermissionProfile(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for PermissionProfile {
     const CONTRACT: ContractType = ContractType::PermissionProfile;
@@ -846,6 +866,14 @@ mod tests {
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
             of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::UserInformationList>("Users_PutUsers", &mut unknown),
+            of::<super::UserInfoList>("Users_DeleteUsers", &mut unknown),
+            of::<super::UserInformation>("User_PutUser", &mut unknown),
+            of::<super::GroupInformation>("Groups_PostGroups", &mut unknown),
+            of::<super::GroupInformation>("Groups_PutGroups", &mut unknown),
+            of::<super::GroupInformation>("Groups_DeleteGroups", &mut unknown),
+            of::<super::UserInfoList>("Groups_PutGroupUsers", &mut unknown),
+            of::<super::UserInfoList>("Groups_DeleteGroupUsers", &mut unknown),
             of::<super::PermissionProfile>(
                 "PermissionProfiles_PostPermissionProfiles",
                 &mut unknown,

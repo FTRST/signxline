@@ -45,8 +45,12 @@ pub trait ProfileTx: Send {
 
 pub(crate) const PROFILES:&str="
  SELECT p.*, u.name AS username,
- (SELECT count(*) FROM membership m WHERE m.account_id=p.account_id AND m.profile_id=p.id) AS users,
- (SELECT count(*) FROM membership m WHERE m.account_id=p.account_id AND m.profile_id=p.id AND m.status='closed') AS closed,
+ (SELECT count(*) FROM membership m WHERE m.account_id=p.account_id AND m.profile_id=p.id)
+ + (SELECT count(*) FROM invitation i WHERE i.account_id=p.account_id AND i.profile_id=p.id
+    AND i.user_id IS NULL) AS users,
+ (SELECT count(*) FROM membership m WHERE m.account_id=p.account_id AND m.profile_id=p.id AND m.status='closed')
+ + (SELECT count(*) FROM invitation i WHERE i.account_id=p.account_id AND i.profile_id=p.id
+    AND i.user_id IS NULL AND i.closed_at IS NOT NULL) AS closed,
  (SELECT count(*) FROM membership m JOIN app_user a ON a.id=m.user_id
   WHERE m.account_id=p.account_id AND m.profile_id=p.id AND m.status='active' AND a.status='active') AS active,
  EXISTS(SELECT 1 FROM user_group g WHERE g.account_id=p.account_id AND g.profile_id=p.id) AS grouped
@@ -143,6 +147,7 @@ macro_rules! profile_tx {
                         return Ok(false);
                     }
                     for sql in [
+                        "UPDATE invitation SET profile_id=$1 WHERE account_id=$2 AND profile_id=$3",
                         "UPDATE membership SET profile_id=$1 WHERE account_id=$2 AND profile_id=$3",
                         "UPDATE user_group SET profile_id=$1 WHERE account_id=$2 AND profile_id=$3",
                     ] {
@@ -156,6 +161,16 @@ macro_rules! profile_tx {
                 } else if old.users > 0 || old.grouped {
                     return Ok(false);
                 }
+                // Accepted aliases follow the member when the old profile goes away.
+                sqlx::query(
+                    "UPDATE invitation SET profile_id=(SELECT profile_id FROM membership m
+                     WHERE m.account_id=invitation.account_id AND m.user_id=invitation.user_id)
+                     WHERE account_id=$1 AND profile_id=$2 AND user_id IS NOT NULL",
+                )
+                .bind(&account)
+                .bind(id)
+                .execute(&mut *self.tx)
+                .await?;
                 sqlx::query(
                     "DELETE FROM permission_profile WHERE account_id=$1 AND id=$2 AND builtin IS NULL",
                 )

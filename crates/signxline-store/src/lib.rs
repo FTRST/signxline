@@ -6,12 +6,14 @@ mod blobs;
 mod bulk;
 mod completion;
 mod connect;
+mod directory;
 mod envelopes;
 mod error;
 mod jobs;
 mod migrate;
 mod model;
 mod profiles;
+pub use directory::{DirectoryGroup, DirectoryTx, DirectoryUser};
 pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;
 pub use rights::{Builtin, Held, MemberStatus, Profile, RightsLock, RightsTx, Scope};
@@ -189,6 +191,7 @@ pub trait Store: Send + Sync {
 #[async_trait]
 pub trait Tx:
     ProfileTx
+    + DirectoryTx
     + RightsTx
     + ConnectTx
     + SigningTx

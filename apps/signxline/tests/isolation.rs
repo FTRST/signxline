@@ -1371,6 +1371,7 @@ enum Kind {
     AccountRead,
     /// The disclosure and settings writes and everything of Connect: an admin
     /// only, others get `USER_LACKS_PERMISSIONS`.
+    SelfOnly,
     AdminOnly,
     /// The create: no envelope in the path or the body.
     Create,
@@ -1401,6 +1402,8 @@ enum Payload {
 
 /// How the suite calls one operation.
 struct Case {
+    user_id: String,
+    group_id: String,
     profile_id: i64,
     method: Method,
     /// The path under `ACCOUNT_PREFIX`, as the operation's row of `ROUTES`
@@ -1422,6 +1425,8 @@ struct Case {
 impl Case {
     fn new(method: Method, template: &'static str, kind: Kind) -> Case {
         Case {
+            user_id: String::new(),
+            group_id: String::new(),
             profile_id: 0,
             method,
             template,
@@ -1518,7 +1523,7 @@ fn workflow_definition() -> Value {
 /// The case of each operation. No `_` arm: an operation without a case does
 /// not compile.
 fn case(op: Operation) -> Case {
-    use Kind::{AccountRead, AdminOnly, Create, Envelope, Filtered, Move};
+    use Kind::{AccountRead, AdminOnly, Create, Envelope, Filtered, Move, SelfOnly};
     match op {
         Operation::BulkSendV2BatchGetBulkSendBatches => {
             Case::new(Method::GET, "/bulk_send_batch", Kind::Refused)
@@ -1963,6 +1968,33 @@ fn case(op: Operation) -> Case {
         Operation::TabSettingsGetTabSettings => {
             Case::new(Method::GET, "/settings/tabs", AccountRead)
         }
+        Operation::UsersGetUsers => Case::new(Method::GET, "/users", AccountRead),
+        Operation::UsersPutUsers => {
+            Case::new(Method::PUT, "/users", AdminOnly).body(|id| json!({"users":[{"userId":id}]}))
+        }
+        Operation::UsersDeleteUsers => Case::new(Method::DELETE, "/users", AdminOnly)
+            .body(|id| json!({"users":[{"userId":id}]})),
+        Operation::UserGetUser => Case::new(Method::GET, "/users/{userId}", SelfOnly),
+        Operation::UserPutUser => Case::new(Method::PUT, "/users/{userId}", SelfOnly)
+            .body(|_| json!({"userName":"Renamed"})),
+        Operation::GroupsGetGroups => Case::new(Method::GET, "/groups", AccountRead),
+        Operation::GroupsPostGroups => Case::new(Method::POST, "/groups", AdminOnly)
+            .body(|_| json!({"groups":[{"groupName":"Created"}]})),
+        Operation::GroupsPutGroups => Case::new(Method::PUT, "/groups", AdminOnly)
+            .body(|id| json!({"groups":[{"groupName":"Test","groupId":id}]})),
+        Operation::GroupsDeleteGroups => Case::new(Method::DELETE, "/groups", AdminOnly)
+            .body(|id| json!({"groups":[{"groupName":"Test","groupId":id}]})),
+        Operation::GroupsGetGroupUsers => {
+            Case::new(Method::GET, "/groups/{groupId}/users", AccountRead)
+        }
+        Operation::GroupsPutGroupUsers => {
+            Case::new(Method::PUT, "/groups/{groupId}/users", AdminOnly)
+                .body(|id| json!({"users":[{"userId":id}]}))
+        }
+        Operation::GroupsDeleteGroupUsers => {
+            Case::new(Method::DELETE, "/groups/{groupId}/users", AdminOnly)
+                .body(|id| json!({"users":[{"userId":id}]}))
+        }
         Operation::PermissionProfilesGetPermissionProfiles => {
             Case::new(Method::GET, "/permission_profiles", AccountRead)
         }
@@ -2016,6 +2048,8 @@ fn fill(c: &Case, envelope: &str) -> String {
     let path = c
         .template
         .replace("{envelopeId}", envelope)
+        .replace("{userId}", &c.user_id)
+        .replace("{groupId}", &c.group_id)
         .replace("{permissionProfileId}", &c.profile_id.to_string())
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
@@ -2043,7 +2077,12 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
         Payload::Empty => None,
         Payload::Json(make) => Some((
             "application/json",
-            serde_json::to_vec(&make(envelope)).unwrap(),
+            serde_json::to_vec(&make(match c.template {
+                "/users" | "/groups/{groupId}/users" => &c.user_id,
+                "/groups" => &c.group_id,
+                _ => envelope,
+            }))
+            .unwrap(),
         )),
         Payload::Pdf => Some(("application/pdf", real_pdf())),
         Payload::Tabs(make) => {
@@ -2370,7 +2409,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 );
             }
         }
-        Kind::AdminOnly => {
+        Kind::SelfOnly | Kind::AdminOnly => {
             let res = call(e, c, e.a, &ea, &t.a2).await;
             let what = format!("{name}: a2, not an admin");
             assert_api_error(&res, &ApiError::UserLacksPermissions, &what);
@@ -2414,6 +2453,11 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 }
             }
         }
+        Kind::SelfOnly => {
+            for token in [&t.a1, &t.admin_a] {
+                assert_success(&call(e, c, e.a, &ea, token).await, name);
+            }
+        }
         Kind::AccountRead => {
             for (token, who) in [(&t.a1, "a1"), (&t.a2, "a2"), (&t.admin_a, "admin_a")] {
                 let res = call(e, c, e.a, &ea, token).await;
@@ -2451,6 +2495,27 @@ async fn every_api_operation_isolated() {
     for (method, template, op) in ROUTES {
         let name = op.operation_id();
         let mut c = case(*op);
+        c.user_id = x.e.a1.id.to_string();
+        if *template == "/users" && *method == Method::DELETE {
+            c.user_id = add_person(&x.e._app, "close@example.org", &[(x.e.a, true)])
+                .await
+                .id
+                .to_string();
+        }
+        if template.starts_with("/groups") {
+            let mut tx = x.e._app.store.begin().await.unwrap();
+            let lock = tx.change_rights(x.e.a).await.unwrap();
+            let g = signxline_store::DirectoryGroup {
+                id: 0,
+                name: name.into(),
+                profile: None,
+                builtin: None,
+            };
+            c.group_id = tx.save_groups(&lock, &[g], &[]).await.unwrap()[0]
+                .1
+                .to_string();
+            tx.commit().await.unwrap();
+        }
         if template.contains("{permissionProfileId}") {
             let mut tx = x.e._app.store.begin().await.unwrap();
             let lock = tx.change_rights(x.e.a).await.unwrap();

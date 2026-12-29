@@ -2163,3 +2163,10 @@ pub async fn link(e: &Env, row: &RecipientRow) -> String {
     tx.commit().await.unwrap();
     token
 }
+forward_tx! {DirectoryTx,
+directory_any_status(account:AccountId)->Result<Vec<signxline_store::DirectoryUser>,StoreError>;
+directory_groups(account:AccountId)->Result<Vec<signxline_store::DirectoryGroup>,StoreError>;
+save_users(lock:&RightsLock,rows:&[signxline_store::DirectoryUser],renamed:&[String],at:OffsetDateTime)->Result<(),StoreError>;
+save_groups(lock:&RightsLock,rows:&[signxline_store::DirectoryGroup],deleted:&[i64])->Result<Vec<(String,i64)>,StoreError>;
+audit_directory(lock:&RightsLock,changes:&[signxline_store::AccountChange])->Result<(),StoreError>;
+}

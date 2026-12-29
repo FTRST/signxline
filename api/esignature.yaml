@@ -10212,6 +10212,67 @@ definitions:
       usersCount:
         type: string
     type: object
+  groupInformation:
+    properties:
+      endPosition:
+        type: string
+      groups:
+        items:
+          $ref: '#/definitions/group'
+        type: array
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
+  groupUserInfo:
+    properties:
+      activationAccessCode:
+        type: string
+      email:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      loginStatus:
+        type: string
+      sendActivationEmail:
+        type: string
+      uri:
+        type: string
+      userId:
+        type: string
+      userName:
+        type: string
+      userStatus:
+        type: string
+      userType:
+        type: string
+    type: object
+  groupUsersResponse:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/groupUserInfo'
+        type: array
+    type: object
   idCheckConfiguration:
     properties:
       authSteps:
@@ -17397,6 +17458,13 @@ definitions:
       userType:
         type: string
     type: object
+  userInfoList:
+    properties:
+      users:
+        items:
+          $ref: '#/definitions/userInfo'
+        type: array
+    type: object
   userInformation:
     properties:
       activationAccessCode:
@@ -17501,6 +17569,25 @@ definitions:
         type: string
       workAddress:
         $ref: '#/definitions/addressInformation'
+    type: object
+  userInformationList:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/userInformation'
+        type: array
     type: object
   userSettingsInformation:
     properties:
@@ -17804,6 +17891,25 @@ definitions:
         type: string
       webFormsMetadata:
         $ref: '#/definitions/settingsMetadata'
+    type: object
+  usersResponse:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/userInfo'
+        type: array
     type: object
   view:
     properties:
@@ -21310,6 +21416,213 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/groups:
+    delete:
+      operationId: Groups_DeleteGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: groupInformation
+        required: false
+        schema:
+          $ref: '#/definitions/groupInformation'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Groups_GetGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: group_type
+        required: false
+        type: string
+      - in: query
+        name: include_usercount
+        required: false
+        type: string
+      - in: query
+        name: search_text
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Groups_PostGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: groupInformation
+        required: false
+        schema:
+          $ref: '#/definitions/groupInformation'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Groups_PutGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: groupInformation
+        required: false
+        schema:
+          $ref: '#/definitions/groupInformation'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/groups/{groupId}/users:
+    delete:
+      operationId: Groups_DeleteGroupUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: body
+        name: userInfoList
+        required: false
+        schema:
+          $ref: '#/definitions/userInfoList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/usersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Groups_GetGroupUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupUsersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Groups_PutGroupUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: body
+        name: userInfoList
+        required: false
+        schema:
+          $ref: '#/definitions/userInfoList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/usersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/permission_profiles:
     get:
       operationId: PermissionProfiles_GetPermissionProfiles
@@ -21630,6 +21943,211 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accounttabsettings/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users:
+    delete:
+      operationId: Users_DeleteUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: delete
+        required: false
+        type: string
+      - in: body
+        name: userInfoList
+        required: false
+        schema:
+          $ref: '#/definitions/userInfoList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/usersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Users_GetUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: additional_info
+        required: false
+        type: string
+      - in: query
+        name: alternate_admins_only
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: domain_users_only
+        required: false
+        type: string
+      - in: query
+        name: email
+        required: false
+        type: string
+      - in: query
+        name: email_substring
+        required: false
+        type: string
+      - in: query
+        name: group_id
+        required: false
+        type: string
+      - in: query
+        name: include_license
+        required: false
+        type: string
+      - in: query
+        name: include_usersettings_for_csv
+        required: false
+        type: string
+      - in: query
+        name: login_status
+        required: false
+        type: string
+      - in: query
+        name: not_group_id
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: status
+        required: false
+        type: string
+      - in: query
+        name: user_name_substring
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformationList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Users_PutUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: allow_all_languages
+        required: false
+        type: string
+      - in: body
+        name: userInformationList
+        required: false
+        schema:
+          $ref: '#/definitions/userInformationList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformationList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}:
+    get:
+      operationId: User_GetUser
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: additional_info
+        required: false
+        type: string
+      - in: query
+        name: email
+        required: false
+        type: string
+      - in: query
+        name: include_license
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: User_PutUser
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: allow_all_languages
+        required: false
+        type: string
+      - in: body
+        name: userInformation
+        required: false
+        schema:
+          $ref: '#/definitions/userInformation'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/update/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

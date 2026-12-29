@@ -49,6 +49,11 @@ pub(crate) fn least(op: Operation) -> Need {
         | FormDataGetFormData
         | SettingsGetSettings
         | AccountPasswordRulesGetAccountPasswordRules
+        | UsersGetUsers
+        | UserGetUser
+        | UserPutUser
+        | GroupsGetGroups
+        | GroupsGetGroupUsers
         | PermissionProfilesGetPermissionProfiles
         | PermissionProfilesGetPermissionProfile
         | TabSettingsGetTabSettings
@@ -102,6 +107,13 @@ pub(crate) fn least(op: Operation) -> Need {
         | ConnectHmacDeleteConnectSecret
         | SettingsPutSettings
         | AccountPasswordRulesPutAccountPasswordRules
+        | UsersPutUsers
+        | UsersDeleteUsers
+        | GroupsPostGroups
+        | GroupsPutGroups
+        | GroupsDeleteGroups
+        | GroupsPutGroupUsers
+        | GroupsDeleteGroupUsers
         | PermissionProfilesPostPermissionProfiles
         | PermissionProfilesPutPermissionProfiles
         | PermissionProfilesDeletePermissionProfiles

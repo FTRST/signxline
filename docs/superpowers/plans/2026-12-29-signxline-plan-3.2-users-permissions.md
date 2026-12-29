@@ -146,7 +146,7 @@ GET (list with the published filters, one user), PUT and DELETE. POST comes with
 `other_accounts_stay_open`, `the_name_of_someone_elsewhere`, `each_entry_alone`,
 `two_admins_close_each_other`, `ids_of_another_account`.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 6: Groups
 
@@ -157,7 +157,7 @@ contract as above.
 `deleting_a_group_takes_its_rights`, `members_each_alone` with both published codes,
 `limits_by_count`.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 7: Invitations
 

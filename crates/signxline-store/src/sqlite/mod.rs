@@ -4845,3 +4845,4 @@ mod tests {
         }
     }
 }
+crate::directory::directory_tx!(SqliteTx, Sqlite, millis);
