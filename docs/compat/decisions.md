@@ -3196,7 +3196,10 @@ explicit opt-out.
   Combinations with document bytes are not described.
 - **Status:** Built in Plan 2.4.
 - **Decision:** Read `source` (HTML), `maxScreenWidth`,
-  `showMobileOptimizedToggle`, `headerLabel` and `removeEmptyTags`. Ignore
+  `showMobileOptimizedToggle`, `headerLabel` and `removeEmptyTags`:
+  `maxScreenWidth` 1 to 10000, `headerLabel` at most 200 characters, a
+  `documentId` other than the document's own refused; blank text in any of
+  them, `showMobileOptimizedToggle` included, asks for nothing. Ignore
   and log `displayOrder`, `displayPageNumber` and `documentGuid`. Ignore
   `source: "document"`, or no `source`, beside document bytes, as before,
   and refuse it without them. The PDF that HTML lays out counts against the

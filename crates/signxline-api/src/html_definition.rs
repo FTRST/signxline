@@ -17,10 +17,12 @@
 //!   fields asks for nothing.
 //! - `displayAnchors` and `displayAnchorPrefix` (smart sections) are
 //!   `NOT_IMPLEMENTED_IN_THIS_RELEASE` for an HTML source when they ask for
-//!   something; `displayOrder`, `displayPageNumber` and `documentGuid` are
-//!   ignored and logged.
+//!   something, naming the field alone (that error carries no path);
+//!   `displayOrder`, `displayPageNumber` and `documentGuid` are ignored and
+//!   logged.
 //!
-//! Every refusal names the field's path in the request, never its value.
+//! Every other refusal names the field's path in the request, never its
+//! value.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -31,7 +33,7 @@ use serde_json::Value;
 use signxline_core::envelope::caller_id;
 
 use crate::error::ApiError;
-use crate::model::{opt_str_or_bool, opt_str_or_num};
+use crate::model::opt_str_or_num;
 
 /// The longest `headerLabel`, in characters.
 pub const MAX_HEADER_LABEL: usize = 200;
@@ -47,7 +49,7 @@ pub struct HtmlDefinitionInput {
     pub source: Option<String>,
     #[serde(default, deserialize_with = "opt_str_or_num")]
     pub max_screen_width: Option<String>,
-    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    #[serde(default, deserialize_with = "opt_blank_or_bool")]
     pub show_mobile_optimized_toggle: Option<bool>,
     #[serde(default)]
     pub header_label: Option<String>,
@@ -77,6 +79,24 @@ impl fmt::Debug for HtmlDefinitionInput {
                 &self.show_mobile_optimized_toggle,
             )
             .finish_non_exhaustive()
+    }
+}
+
+/// `showMobileOptimizedToggle`: a boolean, or `"true"` / `"false"` in any
+/// case; absent, `null` or blank text asks for nothing, like the other
+/// optional fields of the definition. Anything else is refused without
+/// repeating the value.
+fn opt_blank_or_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        // A fixed text: the value is not repeated.
+        Some(_) => Err(serde::de::Error::custom("expected \"true\" or \"false\"")),
     }
 }
 
@@ -396,6 +416,23 @@ mod tests {
         assert_eq!(bare.header_label, None);
         assert_eq!(bare.toggle, None);
         assert_eq!(bare.stored_tags(), None);
+        for (raw, want) in [
+            (json!(""), None),
+            (json!("  "), None),
+            (Value::Null, None),
+            (json!("TRUE"), Some(true)),
+            (json!(false), Some(false)),
+        ] {
+            let got = spec(json!({"source": P, "showMobileOptimizedToggle": raw}));
+            assert_eq!(got.toggle, want, "{raw}");
+        }
+        for raw in [json!("yes"), json!(1), json!([])] {
+            let body = json!({"source": P, "showMobileOptimizedToggle": raw});
+            assert!(
+                serde_json::from_value::<HtmlDefinitionInput>(body).is_err(),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
