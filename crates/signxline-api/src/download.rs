@@ -310,6 +310,13 @@ async fn serve(
             name,
             mime,
         } = part;
+        // The signing pages offer both, so a person must tell them apart once
+        // they are saved. The API's `combined` keeps its name.
+        let name = match download {
+            Some((_, "own-copy")) => "filename=\"my-copy.pdf\"".into(),
+            Some((_, "combined")) => "filename=\"combined-with-certificate.pdf\"".into(),
+            _ => name,
+        };
         let bytes = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
             let mut bytes = if let Some(names) = archive {
                 zip(names, files)?
