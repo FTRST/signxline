@@ -30,3 +30,11 @@ test("only the finished new invitation for this address counts", async (t) => {
   assert.equal(await mailCount(dir, since, to), 3);
   await assert.rejects(waitForInvitation(dir, since, to), /two invitations/);
 });
+
+test("activation reads only the new account invitation and keeps the fragment", async t => {
+  const dir = folder(t);
+  const link = "https://account-d.docusign.com/oauth/activate#" + "a".repeat(43);
+  writeFileSync(join(dir, "sign.eml"), mail(url));
+  writeFileSync(join(dir, "join.eml"), mail(link.replace("aaaa", "aa=\r\naa")));
+  assert.equal(await waitForInvitation(dir, [], to, () => assert.fail("no activation link"), true), link);
+});

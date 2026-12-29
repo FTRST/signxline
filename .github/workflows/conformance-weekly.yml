@@ -31,11 +31,11 @@ jobs:
           import { execFileSync } from "node:child_process";
 
           function validate(cells) {
-            if (!Array.isArray(cells) || cells.length > 23) throw Error("invalid list");
+            if (!Array.isArray(cells) || cells.length > 28) throw Error("invalid list");
             for (const c of cells) {
               if (Object.keys(c).sort().join() !== "language,result,scenario" ||
                   !["node","python","java","csharp"].includes(c.language) ||
-                  !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > 23 ||
+                  !Number.isInteger(c.scenario) || c.scenario < 1 || c.scenario > 28 ||
                   !["pass","fail","not_run","faulty"].includes(c.result)) throw Error("invalid cell");
             }
           }
@@ -53,7 +53,7 @@ jobs:
               lines.push("- " + language + " invalid report");
               continue;
             }
-            if (new Set(cells.map(c => c.scenario)).size !== 23) lines.push("- " + language + " incomplete");
+            if (new Set(cells.map(c => c.scenario)).size !== 28) lines.push("- " + language + " incomplete");
             for (const c of cells) {
               if (!["pass","faulty"].includes(c.result)) lines.push("- " + language + " " + c.scenario + " " + c.result);
             }

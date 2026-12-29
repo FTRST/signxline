@@ -19,6 +19,8 @@ log:
 hosts:
   oauth: [localhost, 127.0.0.1]
   rest: [localhost, 127.0.0.1]
+# Public sign-in address for invitation links
+oauth_url: http://localhost:8080
 # The address recipients sign at; the links in the mails hold it. `serve` needs
 # it. Outside dev mode it must be https.
 signing:

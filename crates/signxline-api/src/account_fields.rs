@@ -310,6 +310,7 @@ fn recorded(row: &AccountFieldRow) -> Value {
 
 /// A write of one field: under the lock of the account, with its record.
 struct Write<'a> {
+    held: signxline_store::Held,
     state: &'a ApiState,
     caller: &'a Caller,
     client_ip: Option<String>,
@@ -325,11 +326,13 @@ impl<'a> Write<'a> {
     ) -> Result<Self, ApiError> {
         let account = caller.account.id;
         let mut tx = state.store.begin().await.map_err(store_error)?;
+        let held = caller.hold(&mut *tx).await?;
         // Before anything is read: the names and the count have to hold.
         let locked = tx.lock_account_settings(account).await;
         locked.map_err(store_error)?;
         let fields = tx.account_fields(account).await.map_err(store_error)?;
         Ok(Write {
+            held,
             state,
             caller,
             client_ip,
@@ -371,7 +374,7 @@ impl<'a> Write<'a> {
         };
         let appended = self.tx.append_account_change(&change).await;
         appended.map_err(store_error)?;
-        self.tx.commit().await.map_err(store_error)?;
+        self.tx.commit_for(self.held).await.map_err(store_error)?;
         tracing::info!(%account, user = %user.id, action, field_id, "account custom fields changed");
         Ok(())
     }

@@ -519,6 +519,163 @@ definitions:
       url:
         type: string
     type: object
+  TemplateDocumentTabs:
+    properties:
+      approveTabs:
+        items:
+          $ref: '#/definitions/approve'
+        type: array
+      checkboxTabs:
+        items:
+          $ref: '#/definitions/checkbox'
+        type: array
+      commentThreadTabs:
+        items:
+          $ref: '#/definitions/commentThread'
+        type: array
+      commissionCountyTabs:
+        items:
+          $ref: '#/definitions/commissionCounty'
+        type: array
+      commissionExpirationTabs:
+        items:
+          $ref: '#/definitions/commissionExpiration'
+        type: array
+      commissionNumberTabs:
+        items:
+          $ref: '#/definitions/commissionNumber'
+        type: array
+      commissionStateTabs:
+        items:
+          $ref: '#/definitions/commissionState'
+        type: array
+      companyTabs:
+        items:
+          $ref: '#/definitions/company'
+        type: array
+      dateSignedTabs:
+        items:
+          $ref: '#/definitions/dateSigned'
+        type: array
+      dateTabs:
+        items:
+          $ref: '#/definitions/date'
+        type: array
+      declineTabs:
+        items:
+          $ref: '#/definitions/decline'
+        type: array
+      drawTabs:
+        items:
+          $ref: '#/definitions/draw'
+        type: array
+      emailAddressTabs:
+        items:
+          $ref: '#/definitions/emailAddress'
+        type: array
+      emailTabs:
+        items:
+          $ref: '#/definitions/email'
+        type: array
+      envelopeIdTabs:
+        items:
+          $ref: '#/definitions/envelopeId'
+        type: array
+      firstNameTabs:
+        items:
+          $ref: '#/definitions/firstName'
+        type: array
+      formulaTabs:
+        items:
+          $ref: '#/definitions/formulaTab'
+        type: array
+      fullNameTabs:
+        items:
+          $ref: '#/definitions/fullName'
+        type: array
+      initialHereTabs:
+        items:
+          $ref: '#/definitions/initialHere'
+        type: array
+      lastNameTabs:
+        items:
+          $ref: '#/definitions/lastName'
+        type: array
+      listTabs:
+        items:
+          $ref: '#/definitions/list'
+        type: array
+      notarizeTabs:
+        items:
+          $ref: '#/definitions/notarize'
+        type: array
+      notarySealTabs:
+        items:
+          $ref: '#/definitions/notarySeal'
+        type: array
+      noteTabs:
+        items:
+          $ref: '#/definitions/note'
+        type: array
+      numberTabs:
+        items:
+          $ref: '#/definitions/number'
+        type: array
+      numericalTabs:
+        items:
+          $ref: '#/definitions/numerical'
+        type: array
+      phoneNumberTabs:
+        items:
+          $ref: '#/definitions/phoneNumber'
+        type: array
+      polyLineOverlayTabs:
+        items:
+          $ref: '#/definitions/polyLineOverlay'
+        type: array
+      prefillTabs:
+        $ref: '#/definitions/prefillTabs'
+      radioGroupTabs:
+        items:
+          $ref: '#/definitions/radioGroup'
+        type: array
+      signHereTabs:
+        items:
+          $ref: '#/definitions/signHere'
+        type: array
+      signerAttachmentTabs:
+        items:
+          $ref: '#/definitions/signerAttachment'
+        type: array
+      smartSectionTabs:
+        items:
+          $ref: '#/definitions/smartSection'
+        type: array
+      ssnTabs:
+        items:
+          $ref: '#/definitions/ssn'
+        type: array
+      tabGroups:
+        items:
+          $ref: '#/definitions/tabGroup'
+        type: array
+      textTabs:
+        items:
+          $ref: '#/definitions/text'
+        type: array
+      titleTabs:
+        items:
+          $ref: '#/definitions/title'
+        type: array
+      viewTabs:
+        items:
+          $ref: '#/definitions/view'
+        type: array
+      zipTabs:
+        items:
+          $ref: '#/definitions/zip'
+        type: array
+    type: object
   accessCodeFormat:
     properties:
       formatRequired:
@@ -665,6 +822,63 @@ definitions:
       useDisplayAppliance:
         type: boolean
     type: object
+  accountManagementGranular:
+    properties:
+      allowManageAccountSecuritySettings:
+        type: string
+      allowManageAccountSecuritySettingsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageAccountSettings:
+        type: string
+      allowManageAccountSettingsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageAdmins:
+        type: string
+      allowManageAdminsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageConnect:
+        type: string
+      allowManageConnectMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageDocumentRetention:
+        type: string
+      allowManageDocumentRetentionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageEnvelopeTransfer:
+        type: string
+      allowManageEnvelopeTransferMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageGroupsButNotUsers:
+        type: string
+      allowManageGroupsButNotUsersMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageJointAgreements:
+        type: string
+      allowManageJointAgreementsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageReporting:
+        type: string
+      allowManageReportingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageSharing:
+        type: string
+      allowManageSharingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageSigningGroups:
+        type: string
+      allowManageSigningGroupsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageStamps:
+        type: string
+      allowManageStampsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowManageUsers:
+        type: string
+      allowManageUsersMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowViewUsers:
+        type: string
+    type: object
   accountMinimumPasswordLength:
     properties:
       maximumLength:
@@ -782,6 +996,213 @@ definitions:
         type: string
       passwordIncludeUpperCase:
         type: string
+    type: object
+  accountRoleSettings:
+    properties:
+      accountAgreementsAccessType:
+        type: string
+      accountAgreementsAccessTypeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      accountManagementGranular:
+        $ref: '#/definitions/accountManagementGranular'
+      allowAccountManagement:
+        type: string
+      allowAccountManagementMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowApiAccess:
+        type: string
+      allowApiAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowApiAccessToAccount:
+        type: string
+      allowApiAccessToAccountMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowApiSendingOnBehalfOfOthers:
+        type: string
+      allowApiSendingOnBehalfOfOthersMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowApiSequentialSigning:
+        type: string
+      allowApiSequentialSigningMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowAutoTagging:
+        type: string
+      allowAutoTaggingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowBulkSending:
+        type: string
+      allowBulkSendingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowDocuSignDesktopClient:
+        type: string
+      allowDocuSignDesktopClientMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowESealRecipients:
+        type: string
+      allowESealRecipientsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowEnvelopeSending:
+        type: string
+      allowEnvelopeSendingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowPowerFormsAdminToAccessAllPowerFormEnvelopes:
+        type: string
+      allowPowerFormsAdminToAccessAllPowerFormEnvelopesMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowSendersToSetRecipientEmailLanguage:
+        type: string
+      allowSendersToSetRecipientEmailLanguageMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowSignerAttachments:
+        type: string
+      allowSignerAttachmentsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowSupplementalDocuments:
+        type: string
+      allowSupplementalDocumentsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowTaggingInSendAndCorrect:
+        type: string
+      allowTaggingInSendAndCorrectMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowTransactions:
+        type: string
+      allowTransactionsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowVaulting:
+        type: string
+      allowVaultingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowWetSigningOverride:
+        type: string
+      allowWetSigningOverrideMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedAddressBookAccess:
+        type: string
+      allowedAddressBookAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedClickwrapsAccess:
+        type: string
+      allowedClickwrapsAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedDocumentTemplateLibraryAccess:
+        type: string
+      allowedDocumentTemplateLibraryAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedOrchestrationAccess:
+        type: string
+      allowedOrchestrationAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedTemplateAccess:
+        type: string
+      allowedTemplateAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedToBeEnvelopeTransferRecipient:
+        type: string
+      allowedToBeEnvelopeTransferRecipientMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canBulkUploadAgreements:
+        type: string
+      canBulkUploadAgreementsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canCreateTransaction:
+        type: string
+      canCreateTransactionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canCreateWorkspaces:
+        type: string
+      canCreateWorkspacesMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canDeleteDocumentsInTransaction:
+        type: string
+      canDeleteDocumentsInTransactionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canDeleteTransaction:
+        type: string
+      canDeleteTransactionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageAgreementDeskRequest:
+        type: string
+      canManageAgreementDeskRequestMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageAgreementDeskRequestSetting:
+        type: string
+      canManageAgreementDeskRequestSettingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canSendEnvelopesViaSMS:
+        type: string
+      canSendEnvelopesViaSMSMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      disableDocumentUpload:
+        type: string
+      disableDocumentUploadMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      disableOtherActions:
+        type: string
+      disableOtherActionsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableApiRequestLogging:
+        type: string
+      enableApiRequestLoggingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableKeyTermsSuggestionsByDocumentType:
+        type: string
+      enableKeyTermsSuggestionsByDocumentTypeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableRecipientViewingNotifications:
+        type: string
+      enableRecipientViewingNotificationsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableSequentialSigningInterface:
+        type: string
+      enableSequentialSigningInterfaceMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableTransactionPointIntegration:
+        type: string
+      enableTransactionPointIntegrationMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      playbookAccess:
+        type: string
+      playbookAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      powerFormRole:
+        type: string
+      powerFormRoleMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      receiveCompletedSelfSignedDocumentsAsEmailLinks:
+        type: string
+      receiveCompletedSelfSignedDocumentsAsEmailLinksMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      signingUiVersionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      supplementalDocumentsMustAccept:
+        type: string
+      supplementalDocumentsMustAcceptMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      supplementalDocumentsMustRead:
+        type: string
+      supplementalDocumentsMustReadMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      supplementalDocumentsMustView:
+        type: string
+      supplementalDocumentsMustViewMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      useNewDocuSignExperienceInterface:
+        type: string
+      useNewDocuSignExperienceInterfaceMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      useNewSendingInterface:
+        type: string
+      useNewSendingInterfaceMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      vaultingMode:
+        type: string
+      vaultingModeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      webForms:
+        type: string
+      webFormsMetadata:
+        $ref: '#/definitions/settingsMetadata'
     type: object
   accountSettingsInformation:
     properties:
@@ -3121,6 +3542,17 @@ definitions:
         $ref: '#/definitions/eventResult'
       yahooResult:
         $ref: '#/definitions/eventResult'
+    type: object
+  authorizationUser:
+    properties:
+      accountId:
+        type: string
+      email:
+        type: string
+      name:
+        type: string
+      userId:
+        type: string
     type: object
   authorizedSignatory:
     properties:
@@ -6048,6 +6480,21 @@ definitions:
           $ref: '#/definitions/connectSalesforceField'
         type: array
     type: object
+  connectUserObject:
+    properties:
+      configurationtype:
+        type: string
+      connectId:
+        type: string
+      enabled:
+        type: string
+      hasAccess:
+        type: string
+      senderSearchableItems:
+        items:
+          type: string
+        type: array
+    type: object
   connectedData:
     properties:
       propertyName:
@@ -6176,6 +6623,17 @@ definitions:
         type: string
       value:
         type: string
+    type: object
+  customFields:
+    properties:
+      listCustomFields:
+        items:
+          $ref: '#/definitions/listCustomField'
+        type: array
+      textCustomFields:
+        items:
+          $ref: '#/definitions/textCustomField'
+        type: array
     type: object
   customFieldsEnvelope:
     properties:
@@ -8726,6 +9184,252 @@ definitions:
       uri:
         type: string
     type: object
+  envelopeTemplate:
+    properties:
+      accessControlListBase64:
+        type: string
+      allowComments:
+        type: string
+      allowMarkup:
+        type: string
+      allowReassign:
+        type: string
+      allowViewHistory:
+        type: string
+      anySigner:
+        type: string
+      asynchronous:
+        type: string
+      attachmentsUri:
+        type: string
+      authoritativeCopy:
+        type: string
+      authoritativeCopyDefault:
+        type: string
+      autoMatch:
+        type: string
+      autoMatchSpecifiedByUser:
+        type: string
+      autoNavigation:
+        type: string
+      brandId:
+        type: string
+      brandLock:
+        type: string
+      burnDefaultTabData:
+        type: string
+      certificateUri:
+        type: string
+      completedDateTime:
+        type: string
+      copyRecipientData:
+        type: string
+      created:
+        type: string
+      createdDateTime:
+        type: string
+      customFields:
+        $ref: '#/definitions/AccountCustomFields'
+      customFieldsUri:
+        type: string
+      declinedDateTime:
+        type: string
+      deletedDateTime:
+        type: string
+      deliveredDateTime:
+        type: string
+      description:
+        type: string
+      disableResponsiveDocument:
+        type: string
+      documentBase64:
+        type: string
+      documents:
+        items:
+          $ref: '#/definitions/document'
+        type: array
+      documentsCombinedUri:
+        type: string
+      documentsUri:
+        type: string
+      emailBlurb:
+        type: string
+      emailSettings:
+        $ref: '#/definitions/emailSettings'
+      emailSubject:
+        type: string
+      enableWetSign:
+        type: string
+      enforceSignerVisibility:
+        type: string
+      envelopeAttachments:
+        items:
+          $ref: '#/definitions/attachment'
+        type: array
+      envelopeCustomMetadata:
+        $ref: '#/definitions/envelopeCustomMetadata'
+      envelopeDocuments:
+        items:
+          $ref: '#/definitions/envelopeDocument'
+        type: array
+      envelopeId:
+        type: string
+      envelopeIdStamping:
+        type: string
+      envelopeLocation:
+        type: string
+      envelopeMetadata:
+        $ref: '#/definitions/envelopeMetadata'
+      envelopeUri:
+        type: string
+      expireAfter:
+        type: string
+      expireDateTime:
+        type: string
+      expireEnabled:
+        type: string
+      externalEnvelopeId:
+        type: string
+      favoritedByMe:
+        type: string
+      folderId:
+        type: string
+      folderIds:
+        items:
+          type: string
+        type: array
+      folderName:
+        type: string
+      folders:
+        items:
+          $ref: '#/definitions/folder'
+        type: array
+      hasComments:
+        type: string
+      hasFormDataChanged:
+        type: string
+      hasWavFile:
+        type: string
+      holder:
+        type: string
+      initialSentDateTime:
+        type: string
+      is21CFRPart11:
+        type: string
+      isAceGenTemplate:
+        type: string
+      isDocGenTemplate:
+        type: string
+      isDynamicEnvelope:
+        type: string
+      isSignatureProviderEnvelope:
+        type: string
+      isTicketRelatedEnvelope:
+        type: string
+      lastModified:
+        type: string
+      lastModifiedBy:
+        $ref: '#/definitions/userInfo'
+      lastModifiedDateTime:
+        type: string
+      lastUsed:
+        type: string
+      location:
+        type: string
+      lockInformation:
+        $ref: '#/definitions/EnvelopeLocks'
+      messageLock:
+        type: string
+      name:
+        type: string
+      newPassword:
+        type: string
+      notification:
+        $ref: '#/definitions/notification'
+      notificationUri:
+        type: string
+      owner:
+        $ref: '#/definitions/userInfo'
+      pageCount:
+        type: string
+      password:
+        type: string
+      passwordProtected:
+        type: string
+      powerForm:
+        $ref: '#/definitions/powerForm'
+      powerForms:
+        items:
+          $ref: '#/definitions/powerForm'
+        type: array
+      purgeCompletedDate:
+        type: string
+      purgeRequestDate:
+        type: string
+      purgeState:
+        type: string
+      recipients:
+        $ref: '#/definitions/EnvelopeRecipients'
+      recipientsLock:
+        type: string
+      recipientsUri:
+        type: string
+      sender:
+        $ref: '#/definitions/userInfo'
+      sentDateTime:
+        type: string
+      shared:
+        type: string
+      signerCanSignOnMobile:
+        type: string
+      signingLocation:
+        type: string
+      status:
+        type: string
+      statusChangedDateTime:
+        type: string
+      templateId:
+        type: string
+      templatesUri:
+        type: string
+      transactionId:
+        type: string
+      uSigState:
+        type: string
+      uri:
+        type: string
+      useDisclosure:
+        type: string
+      voidedDateTime:
+        type: string
+      voidedReason:
+        type: string
+      workflow:
+        $ref: '#/definitions/workflow'
+    type: object
+  envelopeTemplateResults:
+    properties:
+      endPosition:
+        type: string
+      envelopeTemplates:
+        items:
+          $ref: '#/definitions/envelopeTemplate'
+        type: array
+      folders:
+        items:
+          $ref: '#/definitions/folder'
+        type: array
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
   envelopeTransactionStatus:
     properties:
       envelopeId:
@@ -9393,6 +10097,25 @@ definitions:
       totalSetSize:
         type: string
     type: object
+  forgottenPasswordInformation:
+    properties:
+      forgottenPasswordAnswer1:
+        type: string
+      forgottenPasswordAnswer2:
+        type: string
+      forgottenPasswordAnswer3:
+        type: string
+      forgottenPasswordAnswer4:
+        type: string
+      forgottenPasswordQuestion1:
+        type: string
+      forgottenPasswordQuestion2:
+        type: string
+      forgottenPasswordQuestion3:
+        type: string
+      forgottenPasswordQuestion4:
+        type: string
+    type: object
   formDataItem:
     properties:
       errorDetails:
@@ -9884,6 +10607,96 @@ definitions:
         type: string
       lineWeight:
         type: string
+    type: object
+  group:
+    properties:
+      accessType:
+        type: string
+      dsGroupId:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      groupId:
+        type: string
+      groupName:
+        type: string
+      groupType:
+        type: string
+      isManagedByScim:
+        type: boolean
+      lastModifiedOn:
+        type: string
+      permissionProfileId:
+        type: string
+      userGroupType:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/userInfo'
+        type: array
+      usersCount:
+        type: string
+    type: object
+  groupInformation:
+    properties:
+      endPosition:
+        type: string
+      groups:
+        items:
+          $ref: '#/definitions/group'
+        type: array
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
+  groupUserInfo:
+    properties:
+      activationAccessCode:
+        type: string
+      email:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      loginStatus:
+        type: string
+      sendActivationEmail:
+        type: string
+      uri:
+        type: string
+      userId:
+        type: string
+      userName:
+        type: string
+      userStatus:
+        type: string
+      userType:
+        type: string
+    type: object
+  groupUsersResponse:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/groupUserInfo'
+        type: array
     type: object
   idCheckConfiguration:
     properties:
@@ -10995,6 +11808,95 @@ definitions:
       valueMetadata:
         $ref: '#/definitions/propertyMetadata'
     type: object
+  localePolicy:
+    properties:
+      addressFormat:
+        type: string
+      addressFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowRegion:
+        type: string
+      calendarType:
+        type: string
+      calendarTypeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      cultureName:
+        type: string
+      cultureNameMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      currencyCode:
+        type: string
+      currencyCodeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      currencyNegativeFormat:
+        type: string
+      currencyNegativeFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      currencyPositiveFormat:
+        type: string
+      currencyPositiveFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      customDateFormat:
+        type: string
+      customSignDateFormat:
+        type: string
+      customSignTimeFormat:
+        type: string
+      customTimeFormat:
+        type: string
+      dateFormat:
+        type: string
+      dateFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      effectiveAddressFormat:
+        type: string
+      effectiveCalendarType:
+        type: string
+      effectiveCurrencyCode:
+        type: string
+      effectiveCurrencyNegativeFormat:
+        type: string
+      effectiveCurrencyPositiveFormat:
+        type: string
+      effectiveCustomDateFormat:
+        type: string
+      effectiveCustomTimeFormat:
+        type: string
+      effectiveDateFormat:
+        type: string
+      effectiveInitialFormat:
+        type: string
+      effectiveNameFormat:
+        type: string
+      effectiveTimeFormat:
+        type: string
+      effectiveTimeZone:
+        type: string
+      initialFormat:
+        type: string
+      initialFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      nameFormat:
+        type: string
+      nameFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      signDateFormat:
+        type: string
+      signDateFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      signTimeFormat:
+        type: string
+      signTimeFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timeFormat:
+        type: string
+      timeFormatMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timeZone:
+        type: string
+      timeZoneMetadata:
+        $ref: '#/definitions/settingsMetadata'
+    type: object
   localePolicyTab:
     properties:
       addressFormat:
@@ -11087,6 +11989,49 @@ definitions:
         type: string
       value:
         type: string
+    type: object
+  newUser:
+    properties:
+      apiPassword:
+        type: string
+      createdDateTime:
+        type: string
+      email:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      licenseStatus:
+        type: string
+      licenseType:
+        type: string
+      membershipId:
+        type: string
+      permissionProfileId:
+        type: string
+      permissionProfileName:
+        type: string
+      uri:
+        type: string
+      userId:
+        type: string
+      userName:
+        type: string
+      userStatus:
+        type: string
+    type: object
+  newUsersDefinition:
+    properties:
+      newUsers:
+        items:
+          $ref: '#/definitions/userInformation'
+        type: array
+    type: object
+  newUsersSummary:
+    properties:
+      newUsers:
+        items:
+          $ref: '#/definitions/newUser'
+        type: array
     type: object
   notarize:
     properties:
@@ -13109,6 +14054,32 @@ definitions:
       paymentOption:
         type: string
     type: object
+  permissionProfile:
+    properties:
+      modifiedByUsername:
+        type: string
+      modifiedDateTime:
+        type: string
+      permissionProfileId:
+        type: string
+      permissionProfileName:
+        type: string
+      settings:
+        $ref: '#/definitions/accountRoleSettings'
+      userCount:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/userInformation'
+        type: array
+    type: object
+  permissionProfileInformation:
+    properties:
+      permissionProfiles:
+        items:
+          $ref: '#/definitions/permissionProfile'
+        type: array
+    type: object
   phoneNumber:
     properties:
       agreementAttribute:
@@ -14202,6 +15173,67 @@ definitions:
       xFrameOptionsAllowFromUrl:
         type: string
     type: object
+  recipients:
+    properties:
+      agents:
+        items:
+          $ref: '#/definitions/agent'
+        type: array
+      authorizedSignatories:
+        items:
+          $ref: '#/definitions/authorizedSignatory'
+        type: array
+      carbonCopies:
+        items:
+          $ref: '#/definitions/carbonCopy'
+        type: array
+      certifiedDeliveries:
+        items:
+          $ref: '#/definitions/certifiedDelivery'
+        type: array
+      currentRoutingOrder:
+        type: string
+      editors:
+        items:
+          $ref: '#/definitions/editor'
+        type: array
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      inPersonSigners:
+        items:
+          $ref: '#/definitions/inPersonSigner'
+        type: array
+      intermediaries:
+        items:
+          $ref: '#/definitions/intermediary'
+        type: array
+      notaries:
+        items:
+          $ref: '#/definitions/notaryRecipient'
+        type: array
+      notaryWitnesses:
+        items:
+          $ref: '#/definitions/notaryWitness'
+        type: array
+      participants:
+        items:
+          $ref: '#/definitions/participant'
+        type: array
+      recipientCount:
+        type: string
+      seals:
+        items:
+          $ref: '#/definitions/sealSign'
+        type: array
+      signers:
+        items:
+          $ref: '#/definitions/signer'
+        type: array
+      witnesses:
+        items:
+          $ref: '#/definitions/witness'
+        type: array
+    type: object
   recipientsUpdateSummary:
     properties:
       recipientUpdateResults:
@@ -14233,6 +15265,13 @@ definitions:
           $ref: '#/definitions/envelopeDelayRule'
         type: array
       status:
+        type: string
+    type: object
+  sealIdentifier:
+    properties:
+      sealDisplayName:
+        type: string
+      sealName:
         type: string
     type: object
   sealSign:
@@ -16318,6 +17357,253 @@ definitions:
       yPositionMetadata:
         $ref: '#/definitions/propertyMetadata'
     type: object
+  tabs:
+    properties:
+      approveTabs:
+        items:
+          $ref: '#/definitions/approve'
+        type: array
+      checkboxTabs:
+        items:
+          $ref: '#/definitions/checkbox'
+        type: array
+      commentThreadTabs:
+        items:
+          $ref: '#/definitions/commentThread'
+        type: array
+      commissionCountyTabs:
+        items:
+          $ref: '#/definitions/commissionCounty'
+        type: array
+      commissionExpirationTabs:
+        items:
+          $ref: '#/definitions/commissionExpiration'
+        type: array
+      commissionNumberTabs:
+        items:
+          $ref: '#/definitions/commissionNumber'
+        type: array
+      commissionStateTabs:
+        items:
+          $ref: '#/definitions/commissionState'
+        type: array
+      companyTabs:
+        items:
+          $ref: '#/definitions/company'
+        type: array
+      dateSignedTabs:
+        items:
+          $ref: '#/definitions/dateSigned'
+        type: array
+      dateTabs:
+        items:
+          $ref: '#/definitions/date'
+        type: array
+      declineTabs:
+        items:
+          $ref: '#/definitions/decline'
+        type: array
+      drawTabs:
+        items:
+          $ref: '#/definitions/draw'
+        type: array
+      emailAddressTabs:
+        items:
+          $ref: '#/definitions/emailAddress'
+        type: array
+      emailTabs:
+        items:
+          $ref: '#/definitions/email'
+        type: array
+      envelopeIdTabs:
+        items:
+          $ref: '#/definitions/envelopeId'
+        type: array
+      firstNameTabs:
+        items:
+          $ref: '#/definitions/firstName'
+        type: array
+      formulaTabs:
+        items:
+          $ref: '#/definitions/formulaTab'
+        type: array
+      fullNameTabs:
+        items:
+          $ref: '#/definitions/fullName'
+        type: array
+      initialHereTabs:
+        items:
+          $ref: '#/definitions/initialHere'
+        type: array
+      lastNameTabs:
+        items:
+          $ref: '#/definitions/lastName'
+        type: array
+      listTabs:
+        items:
+          $ref: '#/definitions/list'
+        type: array
+      notarizeTabs:
+        items:
+          $ref: '#/definitions/notarize'
+        type: array
+      notarySealTabs:
+        items:
+          $ref: '#/definitions/notarySeal'
+        type: array
+      noteTabs:
+        items:
+          $ref: '#/definitions/note'
+        type: array
+      numberTabs:
+        items:
+          $ref: '#/definitions/number'
+        type: array
+      numericalTabs:
+        items:
+          $ref: '#/definitions/numerical'
+        type: array
+      phoneNumberTabs:
+        items:
+          $ref: '#/definitions/phoneNumber'
+        type: array
+      polyLineOverlayTabs:
+        items:
+          $ref: '#/definitions/polyLineOverlay'
+        type: array
+      prefillTabs:
+        $ref: '#/definitions/prefillTabs'
+      radioGroupTabs:
+        items:
+          $ref: '#/definitions/radioGroup'
+        type: array
+      signHereTabs:
+        items:
+          $ref: '#/definitions/signHere'
+        type: array
+      signerAttachmentTabs:
+        items:
+          $ref: '#/definitions/signerAttachment'
+        type: array
+      smartSectionTabs:
+        items:
+          $ref: '#/definitions/smartSection'
+        type: array
+      ssnTabs:
+        items:
+          $ref: '#/definitions/ssn'
+        type: array
+      tabGroups:
+        items:
+          $ref: '#/definitions/tabGroup'
+        type: array
+      textTabs:
+        items:
+          $ref: '#/definitions/text'
+        type: array
+      titleTabs:
+        items:
+          $ref: '#/definitions/title'
+        type: array
+      viewTabs:
+        items:
+          $ref: '#/definitions/view'
+        type: array
+      zipTabs:
+        items:
+          $ref: '#/definitions/zip'
+        type: array
+    type: object
+  templateCustomFields:
+    properties:
+      listCustomFields:
+        items:
+          $ref: '#/definitions/listCustomField'
+        type: array
+      textCustomFields:
+        items:
+          $ref: '#/definitions/textCustomField'
+        type: array
+    type: object
+  templateDocumentsResult:
+    properties:
+      templateDocuments:
+        items:
+          $ref: '#/definitions/envelopeDocument'
+        type: array
+      templateId:
+        type: string
+    type: object
+  templateMatch:
+    properties:
+      documentEndPage:
+        type: string
+      documentStartPage:
+        type: string
+      matchPercentage:
+        type: string
+    type: object
+  templateRecipients:
+    properties:
+      agents:
+        items:
+          $ref: '#/definitions/agent'
+        type: array
+      authorizedSignatories:
+        items:
+          $ref: '#/definitions/authorizedSignatory'
+        type: array
+      carbonCopies:
+        items:
+          $ref: '#/definitions/carbonCopy'
+        type: array
+      certifiedDeliveries:
+        items:
+          $ref: '#/definitions/certifiedDelivery'
+        type: array
+      currentRoutingOrder:
+        type: string
+      editors:
+        items:
+          $ref: '#/definitions/editor'
+        type: array
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      inPersonSigners:
+        items:
+          $ref: '#/definitions/inPersonSigner'
+        type: array
+      intermediaries:
+        items:
+          $ref: '#/definitions/intermediary'
+        type: array
+      notaries:
+        items:
+          $ref: '#/definitions/notaryRecipient'
+        type: array
+      notaryWitnesses:
+        items:
+          $ref: '#/definitions/notaryWitness'
+        type: array
+      participants:
+        items:
+          $ref: '#/definitions/participant'
+        type: array
+      recipientCount:
+        type: string
+      seals:
+        items:
+          $ref: '#/definitions/sealSign'
+        type: array
+      signers:
+        items:
+          $ref: '#/definitions/signer'
+        type: array
+      witnesses:
+        items:
+          $ref: '#/definitions/witness'
+        type: array
+    type: object
   templateRole:
     properties:
       accessCode:
@@ -16364,6 +17650,209 @@ definitions:
         type: array
       tabs:
         $ref: '#/definitions/EnvelopeRecipientTabs'
+    type: object
+  templateSummary:
+    properties:
+      applied:
+        type: string
+      documentId:
+        type: string
+      documentName:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      name:
+        type: string
+      templateId:
+        type: string
+      templateMatch:
+        $ref: '#/definitions/templateMatch'
+      uri:
+        type: string
+    type: object
+  templateTabs:
+    properties:
+      approveTabs:
+        items:
+          $ref: '#/definitions/approve'
+        type: array
+      checkboxTabs:
+        items:
+          $ref: '#/definitions/checkbox'
+        type: array
+      commentThreadTabs:
+        items:
+          $ref: '#/definitions/commentThread'
+        type: array
+      commissionCountyTabs:
+        items:
+          $ref: '#/definitions/commissionCounty'
+        type: array
+      commissionExpirationTabs:
+        items:
+          $ref: '#/definitions/commissionExpiration'
+        type: array
+      commissionNumberTabs:
+        items:
+          $ref: '#/definitions/commissionNumber'
+        type: array
+      commissionStateTabs:
+        items:
+          $ref: '#/definitions/commissionState'
+        type: array
+      companyTabs:
+        items:
+          $ref: '#/definitions/company'
+        type: array
+      dateSignedTabs:
+        items:
+          $ref: '#/definitions/dateSigned'
+        type: array
+      dateTabs:
+        items:
+          $ref: '#/definitions/date'
+        type: array
+      declineTabs:
+        items:
+          $ref: '#/definitions/decline'
+        type: array
+      drawTabs:
+        items:
+          $ref: '#/definitions/draw'
+        type: array
+      emailAddressTabs:
+        items:
+          $ref: '#/definitions/emailAddress'
+        type: array
+      emailTabs:
+        items:
+          $ref: '#/definitions/email'
+        type: array
+      envelopeIdTabs:
+        items:
+          $ref: '#/definitions/envelopeId'
+        type: array
+      firstNameTabs:
+        items:
+          $ref: '#/definitions/firstName'
+        type: array
+      formulaTabs:
+        items:
+          $ref: '#/definitions/formulaTab'
+        type: array
+      fullNameTabs:
+        items:
+          $ref: '#/definitions/fullName'
+        type: array
+      initialHereTabs:
+        items:
+          $ref: '#/definitions/initialHere'
+        type: array
+      lastNameTabs:
+        items:
+          $ref: '#/definitions/lastName'
+        type: array
+      listTabs:
+        items:
+          $ref: '#/definitions/list'
+        type: array
+      notarizeTabs:
+        items:
+          $ref: '#/definitions/notarize'
+        type: array
+      notarySealTabs:
+        items:
+          $ref: '#/definitions/notarySeal'
+        type: array
+      noteTabs:
+        items:
+          $ref: '#/definitions/note'
+        type: array
+      numberTabs:
+        items:
+          $ref: '#/definitions/number'
+        type: array
+      numericalTabs:
+        items:
+          $ref: '#/definitions/numerical'
+        type: array
+      phoneNumberTabs:
+        items:
+          $ref: '#/definitions/phoneNumber'
+        type: array
+      polyLineOverlayTabs:
+        items:
+          $ref: '#/definitions/polyLineOverlay'
+        type: array
+      prefillTabs:
+        $ref: '#/definitions/prefillTabs'
+      radioGroupTabs:
+        items:
+          $ref: '#/definitions/radioGroup'
+        type: array
+      signHereTabs:
+        items:
+          $ref: '#/definitions/signHere'
+        type: array
+      signerAttachmentTabs:
+        items:
+          $ref: '#/definitions/signerAttachment'
+        type: array
+      smartSectionTabs:
+        items:
+          $ref: '#/definitions/smartSection'
+        type: array
+      ssnTabs:
+        items:
+          $ref: '#/definitions/ssn'
+        type: array
+      tabGroups:
+        items:
+          $ref: '#/definitions/tabGroup'
+        type: array
+      textTabs:
+        items:
+          $ref: '#/definitions/text'
+        type: array
+      titleTabs:
+        items:
+          $ref: '#/definitions/title'
+        type: array
+      viewTabs:
+        items:
+          $ref: '#/definitions/view'
+        type: array
+      zipTabs:
+        items:
+          $ref: '#/definitions/zip'
+        type: array
+    type: object
+  templateUpdateSummary:
+    properties:
+      bulkEnvelopeStatus:
+        $ref: '#/definitions/bulkEnvelopeStatus'
+      envelopeId:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      listCustomFieldUpdateResults:
+        items:
+          $ref: '#/definitions/listCustomField'
+        type: array
+      lockInformation:
+        $ref: '#/definitions/EnvelopeLocks'
+      purgeState:
+        type: string
+      recipientUpdateResults:
+        items:
+          $ref: '#/definitions/recipientUpdateResponse'
+        type: array
+      tabUpdateResults:
+        $ref: '#/definitions/EnvelopeRecipientTabs'
+      textCustomFieldUpdateResults:
+        items:
+          $ref: '#/definitions/textCustomField'
+        type: array
     type: object
   text:
     properties:
@@ -16860,6 +18349,194 @@ definitions:
       yPositionMetadata:
         $ref: '#/definitions/propertyMetadata'
     type: object
+  userAccountManagementGranularInformation:
+    properties:
+      canManageAccountSecuritySettings:
+        type: string
+      canManageAccountSecuritySettingsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageAccountSettings:
+        type: string
+      canManageAccountSettingsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageAdmins:
+        type: string
+      canManageAdminsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageConnect:
+        type: string
+      canManageConnectMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageDocumentRetention:
+        type: string
+      canManageDocumentRetentionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageEnvelopeTransfer:
+        type: string
+      canManageEnvelopeTransferMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageGroupsButNotUsers:
+        type: string
+      canManageGroupsButNotUsersMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageJointAgreements:
+        type: string
+      canManageJointAgreementsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageReporting:
+        type: string
+      canManageReportingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageSharing:
+        type: string
+      canManageSharingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageSigningGroups:
+        type: string
+      canManageSigningGroupsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageStamps:
+        type: string
+      canManageStampsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageUsers:
+        type: string
+      canManageUsersMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canViewUsers:
+        type: string
+    type: object
+  userAuthorization:
+    properties:
+      agentUser:
+        $ref: '#/definitions/authorizationUser'
+      authorizationId:
+        type: string
+      created:
+        type: string
+      createdBy:
+        type: string
+      endDate:
+        type: string
+      modified:
+        type: string
+      modifiedBy:
+        type: string
+      permission:
+        type: string
+      principalUser:
+        $ref: '#/definitions/authorizationUser'
+      startDate:
+        type: string
+      taskSource:
+        type: string
+      taskType:
+        type: string
+    type: object
+  userAuthorizationCreateRequest:
+    properties:
+      agentUser:
+        $ref: '#/definitions/authorizationUser'
+      endDate:
+        type: string
+      permission:
+        type: string
+      startDate:
+        type: string
+      taskSource:
+        type: string
+      taskType:
+        type: string
+    type: object
+  userAuthorizationCreateRequestWithId:
+    properties:
+      agentUser:
+        $ref: '#/definitions/authorizationUser'
+      authorizationId:
+        type: string
+      endDate:
+        type: string
+      permission:
+        type: string
+      startDate:
+        type: string
+      taskSource:
+        type: string
+      taskType:
+        type: string
+    type: object
+  userAuthorizationIdWithStatus:
+    properties:
+      authorizationId:
+        type: string
+      errorMessage:
+        type: string
+      success:
+        type: string
+    type: object
+  userAuthorizationUpdateRequest:
+    properties:
+      endDate:
+        type: string
+      startDate:
+        type: string
+    type: object
+  userAuthorizationWithStatus:
+    properties:
+      authorization:
+        $ref: '#/definitions/userAuthorization'
+      errorMessage:
+        type: string
+      success:
+        type: string
+    type: object
+  userAuthorizations:
+    properties:
+      authorizations:
+        items:
+          $ref: '#/definitions/userAuthorization'
+        type: array
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
+  userAuthorizationsDeleteRequest:
+    properties:
+      authorizations:
+        items:
+          type: string
+        type: array
+    type: object
+  userAuthorizationsDeleteResponse:
+    properties:
+      results:
+        items:
+          $ref: '#/definitions/userAuthorizationIdWithStatus'
+        type: array
+    type: object
+  userAuthorizationsRequest:
+    properties:
+      authorizations:
+        items:
+          $ref: '#/definitions/userAuthorizationCreateRequestWithId'
+        type: array
+    type: object
+  userAuthorizationsResponse:
+    properties:
+      results:
+        items:
+          $ref: '#/definitions/userAuthorizationWithStatus'
+        type: array
+    type: object
   userInfo:
     properties:
       accountId:
@@ -16890,6 +18567,459 @@ definitions:
         type: string
       userType:
         type: string
+    type: object
+  userInfoList:
+    properties:
+      users:
+        items:
+          $ref: '#/definitions/userInfo'
+        type: array
+    type: object
+  userInformation:
+    properties:
+      activationAccessCode:
+        type: string
+      company:
+        type: string
+      connectConfigurations:
+        items:
+          $ref: '#/definitions/connectUserObject'
+        type: array
+      countryCode:
+        type: string
+      createdDateTime:
+        type: string
+      customSettings:
+        items:
+          $ref: '#/definitions/nameValue'
+        type: array
+      defaultAccountId:
+        type: string
+      email:
+        type: string
+      enableConnectForUser:
+        type: string
+      errorDetails:
+        $ref: '#/definitions/errorDetails'
+      firstName:
+        type: string
+      forgottenPasswordInfo:
+        $ref: '#/definitions/forgottenPasswordInformation'
+      groupList:
+        items:
+          $ref: '#/definitions/group'
+        type: array
+      hasRemoteNotary:
+        type: boolean
+      homeAddress:
+        $ref: '#/definitions/addressInformation'
+      initialsImageUri:
+        type: string
+      isAdmin:
+        type: string
+      isAlternateAdmin:
+        type: string
+      isManagedByScim:
+        type: string
+      isMembershipManagedByScim:
+        type: string
+      isNAREnabled:
+        type: string
+      jobTitle:
+        type: string
+      lastLogin:
+        type: string
+      lastName:
+        type: string
+      licenseStatus:
+        type: string
+      licenseType:
+        type: string
+      loginStatus:
+        type: string
+      middleName:
+        type: string
+      password:
+        type: string
+      passwordExpiration:
+        type: string
+      permissionProfileId:
+        type: string
+      permissionProfileName:
+        type: string
+      profileImageUri:
+        type: string
+      sendActivationEmail:
+        type: string
+      sendActivationOnInvalidLogin:
+        type: string
+      signatureImageUri:
+        type: string
+      subscribe:
+        type: string
+      suffixName:
+        type: string
+      title:
+        type: string
+      uri:
+        type: string
+      userAddedToAccountDateTime:
+        type: string
+      userId:
+        type: string
+      userName:
+        type: string
+      userProfileLastModifiedDate:
+        type: string
+      userSettings:
+        $ref: '#/definitions/userSettingsInformation'
+      userStatus:
+        type: string
+      userType:
+        type: string
+      workAddress:
+        $ref: '#/definitions/addressInformation'
+    type: object
+  userInformationList:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/userInformation'
+        type: array
+    type: object
+  userSettingsInformation:
+    properties:
+      accountAgreementsAccessType:
+        type: string
+      accountAgreementsAccessTypeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      accountManagementGranular:
+        $ref: '#/definitions/userAccountManagementGranularInformation'
+      adminOnly:
+        type: string
+      adminOnlyMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowAccessToAllAccountAgreements:
+        type: string
+      allowAccessToAllAccountAgreementsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowAutoTagging:
+        type: string
+      allowEnvelopeTransferTo:
+        type: string
+      allowEnvelopeTransferToMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowEsealRecipients:
+        type: string
+      allowEsealRecipientsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowPowerFormsAdminToAccessAllPowerFormEnvelope:
+        type: string
+      allowPowerFormsAdminToAccessAllPowerFormEnvelopeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowRecipientLanguageSelection:
+        type: string
+      allowRecipientLanguageSelectionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowSendOnBehalfOf:
+        type: string
+      allowSendOnBehalfOfMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowSupplementalDocuments:
+        type: string
+      allowSupplementalDocumentsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowTransactions:
+        type: string
+      allowTransactionsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedDocumentTemplateLibraryAccess:
+        type: string
+      allowedDocumentTemplateLibraryAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      allowedOrchestrationAccess:
+        type: string
+      allowedOrchestrationAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      anchorTagVersionedPlacementEnabled:
+        type: string
+      apiAccountWideAccess:
+        type: string
+      apiAccountWideAccessMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      apiCanExportAC:
+        type: string
+      apiCanExportACMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      bulkSend:
+        type: string
+      bulkSendMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canBulkUploadAgreements:
+        type: string
+      canBulkUploadAgreementsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canChargeAccount:
+        type: string
+      canChargeAccountMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canCreateTransaction:
+        type: string
+      canCreateTransactionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canDeleteDocumentsInTransaction:
+        type: string
+      canDeleteDocumentsInTransactionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canDeleteTransaction:
+        type: string
+      canDeleteTransactionMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canEditSharedAddressbook:
+        type: string
+      canEditSharedAddressbookMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canLockEnvelopes:
+        type: string
+      canLockEnvelopesMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageAccount:
+        type: string
+      canManageAccountMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageAgreementParties:
+        type: string
+      canManageAgreementPartiesMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageDistributor:
+        type: string
+      canManageDistributorMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canManageTemplates:
+        type: string
+      canManageTemplatesMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canSendAPIRequests:
+        type: string
+      canSendAPIRequestsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canSendEnvelope:
+        type: string
+      canSendEnvelopeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canSendEnvelopesViaSMS:
+        type: string
+      canSendEnvelopesViaSMSMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canSignEnvelope:
+        type: string
+      canSignEnvelopeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canUseScratchpad:
+        type: string
+      canUseScratchpadMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      canUseSmartContracts:
+        type: string
+      canUseSmartContractsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      disableDocumentUpload:
+        type: string
+      disableDocumentUploadMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      disableOtherActions:
+        type: string
+      disableOtherActionsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableDSPro:
+        type: string
+      enableDSProMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableKeyTermsSuggestionsByDocumentType:
+        type: string
+      enableKeyTermsSuggestionsByDocumentTypeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableSequentialSigningAPI:
+        type: string
+      enableSequentialSigningAPIMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableSequentialSigningUI:
+        type: string
+      enableSequentialSigningUIMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableSignOnPaperOverride:
+        type: string
+      enableSignOnPaperOverrideMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableSignerAttachments:
+        type: string
+      enableSignerAttachmentsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableTransactionPoint:
+        type: string
+      enableTransactionPointMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      enableVaulting:
+        type: string
+      enableVaultingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      expressSendOnly:
+        type: string
+      isManagedByScim:
+        type: string
+      isManagedByScimMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      isMembershipManagedByScim:
+        type: string
+      isMembershipManagedByScimMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      locale:
+        type: string
+      localeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      localePolicy:
+        $ref: '#/definitions/localePolicy'
+      manageClickwrapsMode:
+        type: string
+      manageClickwrapsModeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      modifiedBy:
+        type: string
+      modifiedByMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      modifiedDate:
+        type: string
+      modifiedDateMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      modifiedPage:
+        type: string
+      modifiedPageMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      newSendUI:
+        type: string
+      newSendUIMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      powerFormMode:
+        type: string
+      powerFormModeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      recipientViewedNotification:
+        type: string
+      recipientViewedNotificationMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      sealIdentifiers:
+        items:
+          $ref: '#/definitions/sealIdentifier'
+        type: array
+      selfSignedRecipientEmailDocument:
+        type: string
+      selfSignedRecipientEmailDocumentMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      senderEmailNotifications:
+        $ref: '#/definitions/senderEmailNotifications'
+      signerEmailNotifications:
+        $ref: '#/definitions/signerEmailNotifications'
+      supplementalDocumentIncludeInDownload:
+        type: string
+      supplementalDocumentsMustAccept:
+        type: string
+      supplementalDocumentsMustAcceptMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      supplementalDocumentsMustRead:
+        type: string
+      supplementalDocumentsMustReadMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      supplementalDocumentsMustView:
+        type: string
+      supplementalDocumentsMustViewMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      templateActiveCreation:
+        type: string
+      templateActiveCreationMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      templateApplyNotify:
+        type: string
+      templateApplyNotifyMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      templateAutoMatching:
+        type: string
+      templateAutoMatchingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      templateMatchingSensitivity:
+        type: string
+      templateMatchingSensitivityMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      templatePageLevelMatching:
+        type: string
+      templatePageLevelMatchingMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timezoneDST:
+        type: string
+      timezoneDSTMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timezoneMask:
+        type: string
+      timezoneMaskMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timezoneOffset:
+        type: string
+      timezoneOffsetMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timezoneSendingPref:
+        type: string
+      timezoneSendingPrefMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      timezoneSigningPref:
+        type: string
+      timezoneSigningPrefMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      transactionPointSiteNameURL:
+        type: string
+      transactionPointSiteNameURLMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      transactionPointUserName:
+        type: string
+      transactionPointUserNameMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      vaultingMode:
+        type: string
+      vaultingModeMetadata:
+        $ref: '#/definitions/settingsMetadata'
+      webForms:
+        type: string
+      webFormsMetadata:
+        $ref: '#/definitions/settingsMetadata'
+    type: object
+  usersResponse:
+    properties:
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+      users:
+        items:
+          $ref: '#/definitions/userInfo'
+        type: array
     type: object
   view:
     properties:
@@ -20396,6 +22526,355 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/groups:
+    delete:
+      operationId: Groups_DeleteGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: groupInformation
+        required: false
+        schema:
+          $ref: '#/definitions/groupInformation'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Groups_GetGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: group_type
+        required: false
+        type: string
+      - in: query
+        name: include_usercount
+        required: false
+        type: string
+      - in: query
+        name: search_text
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Groups_PostGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: groupInformation
+        required: false
+        schema:
+          $ref: '#/definitions/groupInformation'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Groups_PutGroups
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: groupInformation
+        required: false
+        schema:
+          $ref: '#/definitions/groupInformation'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/groups/{groupId}/users:
+    delete:
+      operationId: Groups_DeleteGroupUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: body
+        name: userInfoList
+        required: false
+        schema:
+          $ref: '#/definitions/userInfoList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/usersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Groups_GetGroupUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/groupUsersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Groups_PutGroupUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: body
+        name: userInfoList
+        required: false
+        schema:
+          $ref: '#/definitions/userInfoList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/usersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/permission_profiles:
+    get:
+      operationId: PermissionProfiles_GetPermissionProfiles
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/permissionProfileInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: PermissionProfiles_PostPermissionProfiles
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      - in: body
+        name: permissionProfile
+        required: false
+        schema:
+          $ref: '#/definitions/permissionProfile'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/permissionProfile'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/permission_profiles/{permissionProfileId}:
+    delete:
+      operationId: PermissionProfiles_DeletePermissionProfiles
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: permissionProfileId
+        required: true
+        type: string
+      - in: query
+        name: move_users_to
+        required: false
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: PermissionProfiles_GetPermissionProfile
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: permissionProfileId
+        required: true
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/permissionProfile'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: PermissionProfiles_PutPermissionProfiles
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: permissionProfileId
+        required: true
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      - in: body
+        name: permissionProfile
+        required: false
+        schema:
+          $ref: '#/definitions/permissionProfile'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/permissionProfile'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/settings:
     get:
       operationId: Settings_GetSettings
@@ -20574,6 +23053,1460 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accounttabsettings/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates:
+    get:
+      operationId: Templates_GetTemplates
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: created_from_date
+        required: false
+        type: string
+      - in: query
+        name: created_to_date
+        required: false
+        type: string
+      - in: query
+        name: folder_ids
+        required: false
+        type: string
+      - in: query
+        name: folder_types
+        required: false
+        type: string
+      - in: query
+        name: from_date
+        required: false
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      - in: query
+        name: is_deleted_template_only
+        required: false
+        type: string
+      - in: query
+        name: is_download
+        required: false
+        type: string
+      - in: query
+        name: link_configuration_id
+        required: false
+        type: string
+      - in: query
+        name: modified_from_date
+        required: false
+        type: string
+      - in: query
+        name: modified_to_date
+        required: false
+        type: string
+      - in: query
+        name: order
+        required: false
+        type: string
+      - in: query
+        name: order_by
+        required: false
+        type: string
+      - in: query
+        name: search_fields
+        required: false
+        type: string
+      - in: query
+        name: search_text
+        required: false
+        type: string
+      - in: query
+        name: shared_by_me
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: template_ids
+        required: false
+        type: string
+      - in: query
+        name: to_date
+        required: false
+        type: string
+      - in: query
+        name: used_from_date
+        required: false
+        type: string
+      - in: query
+        name: used_to_date
+        required: false
+        type: string
+      - in: query
+        name: user_filter
+        required: false
+        type: string
+      - in: query
+        name: user_id
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/envelopeTemplateResults'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templates/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Templates_PostTemplates
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: envelopeTemplate
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeTemplate'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/templateSummary'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templates/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}:
+    get:
+      operationId: Templates_GetTemplate
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: include
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/envelopeTemplate'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templates/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Templates_PutTemplate
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: envelopeTemplate
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeTemplate'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/templateUpdateSummary'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templates/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/custom_fields:
+    delete:
+      operationId: CustomFields_DeleteTemplateCustomFields
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateCustomFields
+        required: false
+        schema:
+          $ref: '#/definitions/templateCustomFields'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/customFields'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatecustomfields/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: CustomFields_GetTemplateCustomFields
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/customFields'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatecustomfields/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: CustomFields_PostTemplateCustomFields
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateCustomFields
+        required: false
+        schema:
+          $ref: '#/definitions/templateCustomFields'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/customFields'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatecustomfields/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: CustomFields_PutTemplateCustomFields
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateCustomFields
+        required: false
+        schema:
+          $ref: '#/definitions/templateCustomFields'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/customFields'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatecustomfields/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/documents:
+    delete:
+      operationId: Documents_DeleteTemplateDocuments
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: envelopeDefinition
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeDefinition'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/templateDocumentsResult'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatedocuments/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Documents_GetTemplateDocuments
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: include_agreement_type
+        required: false
+        type: string
+      - in: query
+        name: include_is_edited
+        required: false
+        type: string
+      - in: query
+        name: include_tabs
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/templateDocumentsResult'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatedocuments/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Documents_PutTemplateDocuments
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: envelopeDefinition
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeDefinition'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/templateDocumentsResult'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatedocuments/updatelist/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}:
+    get:
+      operationId: Documents_GetTemplateDocument
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: encrypt
+        required: false
+        type: string
+      - in: query
+        name: file_type
+        required: false
+        type: string
+      - in: query
+        name: show_changes
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            type: file
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatedocuments/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Documents_PutTemplateDocument
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: is_envelope_definition
+        required: false
+        type: string
+      - in: body
+        name: envelopeDefinition
+        required: false
+        schema:
+          $ref: '#/definitions/envelopeDefinition'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/envelopeDocument'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatedocuments/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}/pages:
+    get:
+      operationId: Pages_GetTemplatePageImages
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: dpi
+        required: false
+        type: string
+      - in: query
+        name: max_height
+        required: false
+        type: string
+      - in: query
+        name: max_width
+        required: false
+        type: string
+      - in: query
+        name: nocache
+        required: false
+        type: string
+      - in: query
+        name: show_changes
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/pageImages'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templates/getpageimages/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image:
+    get:
+      operationId: Pages_GetTemplatePageImage
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: pageNumber
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: dpi
+        required: false
+        type: string
+      - in: query
+        name: max_height
+        required: false
+        type: string
+      - in: query
+        name: max_width
+        required: false
+        type: string
+      - in: query
+        name: show_changes
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            type: file
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templates/getpageimage/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/documents/{documentId}/tabs:
+    get:
+      operationId: Tabs_GetTemplateDocumentTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: documentId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: page_numbers
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/TemplateDocumentTabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templatedocumenttabs/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/recipients:
+    delete:
+      operationId: Recipients_DeleteTemplateRecipients
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateRecipients
+        required: false
+        schema:
+          $ref: '#/definitions/templateRecipients'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/recipients'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipients/deletelist/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Recipients_GetTemplateRecipients
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: include_anchor_tab_locations
+        required: false
+        type: string
+      - in: query
+        name: include_extended
+        required: false
+        type: string
+      - in: query
+        name: include_tabs
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/recipients'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipients/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Recipients_PostTemplateRecipients
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: resend_envelope
+        required: false
+        type: string
+      - in: body
+        name: templateRecipients
+        required: false
+        schema:
+          $ref: '#/definitions/templateRecipients'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/recipients'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipients/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Recipients_PutTemplateRecipients
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: resend_envelope
+        required: false
+        type: string
+      - in: body
+        name: templateRecipients
+        required: false
+        schema:
+          $ref: '#/definitions/templateRecipients'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/recipientsUpdateSummary'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipients/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}:
+    delete:
+      operationId: Recipients_DeleteTemplateRecipient
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateRecipients
+        required: false
+        schema:
+          $ref: '#/definitions/templateRecipients'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/recipients'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipients/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/templates/{templateId}/recipients/{recipientId}/tabs:
+    delete:
+      operationId: Recipients_DeleteTemplateRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateTabs
+        required: false
+        schema:
+          $ref: '#/definitions/templateTabs'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/tabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipienttabs/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Recipients_GetTemplateRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: query
+        name: include_anchor_tab_locations
+        required: false
+        type: string
+      - in: query
+        name: include_metadata
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/tabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipienttabs/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Recipients_PostTemplateRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateTabs
+        required: false
+        schema:
+          $ref: '#/definitions/templateTabs'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/tabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipienttabs/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Recipients_PutTemplateRecipientTabs
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: recipientId
+        required: true
+        type: string
+      - in: path
+        name: templateId
+        required: true
+        type: string
+      - in: body
+        name: templateTabs
+        required: false
+        schema:
+          $ref: '#/definitions/templateTabs'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/tabs'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/templates/templaterecipienttabs/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users:
+    delete:
+      operationId: Users_DeleteUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: delete
+        required: false
+        type: string
+      - in: body
+        name: userInfoList
+        required: false
+        schema:
+          $ref: '#/definitions/userInfoList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/usersResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Users_GetUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: additional_info
+        required: false
+        type: string
+      - in: query
+        name: alternate_admins_only
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: domain_users_only
+        required: false
+        type: string
+      - in: query
+        name: email
+        required: false
+        type: string
+      - in: query
+        name: email_substring
+        required: false
+        type: string
+      - in: query
+        name: group_id
+        required: false
+        type: string
+      - in: query
+        name: include_license
+        required: false
+        type: string
+      - in: query
+        name: include_usersettings_for_csv
+        required: false
+        type: string
+      - in: query
+        name: login_status
+        required: false
+        type: string
+      - in: query
+        name: not_group_id
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: status
+        required: false
+        type: string
+      - in: query
+        name: user_name_substring
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformationList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Users_PostUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: newUsersDefinition
+        required: false
+        schema:
+          $ref: '#/definitions/newUsersDefinition'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/newUsersSummary'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Users_PutUsers
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: allow_all_languages
+        required: false
+        type: string
+      - in: body
+        name: userInformationList
+        required: false
+        schema:
+          $ref: '#/definitions/userInformationList'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformationList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}:
+    get:
+      operationId: User_GetUser
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: additional_info
+        required: false
+        type: string
+      - in: query
+        name: email
+        required: false
+        type: string
+      - in: query
+        name: include_license
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: User_PutUser
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: allow_all_languages
+        required: false
+        type: string
+      - in: body
+        name: userInformation
+        required: false
+        schema:
+          $ref: '#/definitions/userInformation'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userInformation'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorization:
+    post:
+      operationId: UserAuthorization_CreateUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationCreateRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationCreateRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/userAuthorization'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorization/{authorizationId}:
+    delete:
+      operationId: UserAuthorization_DeleteUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: authorizationId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: UserAuthorization_GetUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: authorizationId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorization'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: UserAuthorization_UpdateUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: authorizationId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationUpdateRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationUpdateRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorization'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorizations:
+    delete:
+      operationId: UserAuthorizations_DeleteUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationsDeleteRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationsDeleteRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorizationsDeleteResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: UserAuthorizations_GetPrincipalUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: active_only
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: email_substring
+        required: false
+        type: string
+      - in: query
+        name: include_closed_users
+        required: false
+        type: string
+      - in: query
+        name: permissions
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: task_source
+        required: false
+        type: string
+      - in: query
+        name: task_type
+        required: false
+        type: string
+      - in: query
+        name: user_name_substring
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorizations'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: UserAuthorizations_PostUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationsRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationsRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/userAuthorizationsResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorizations/agent:
+    get:
+      operationId: UserAgentAuthorizations_GetAgentUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: active_only
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: email_substring
+        required: false
+        type: string
+      - in: query
+        name: include_closed_users
+        required: false
+        type: string
+      - in: query
+        name: permissions
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: task_source
+        required: false
+        type: string
+      - in: query
+        name: task_type
+        required: false
+        type: string
+      - in: query
+        name: user_name_substring
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorizations'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

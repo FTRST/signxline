@@ -121,7 +121,13 @@ fn by_id(id: impl ToString, fields: Value) -> Value {
 async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .tabs(e.a.id, &e.admin_viewer(), id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -131,7 +137,12 @@ async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
 async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .anchor_sources(e.a.id, &e.admin_viewer(), id)
+        .anchor_sources(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -141,7 +152,13 @@ async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
 async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .pages(e.a.id, &e.admin_viewer(), id, document_id)
+        .pages(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -151,7 +168,12 @@ async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
 async fn prep_of(e: &Env, id: EnvelopeId, document_id: u32) -> DocumentPrepRow {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -423,10 +445,24 @@ async fn forget_pages(e: &Env, id: EnvelopeId, document_id: u32) {
     prep.prepared_build = None;
     prep.page_count = None;
     let mut tx = e.store.begin().await.unwrap();
-    let set = tx.set_document_prep(e.a.id, &viewer, id, &prep).await;
+    let set = tx
+        .set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(set.unwrap());
     let deleted = tx
-        .delete_pages(e.a.id, &viewer, id, document_id)
+        .delete_pages(
+            e.a.id,
+            &viewer,
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     assert!(deleted > 0);
@@ -2859,7 +2895,12 @@ async fn field_value_fits_every_placed_list() {
     all_ok(&e.run_jobs().await);
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();

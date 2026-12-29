@@ -1,15 +1,16 @@
 //! Manual holds: before the dispatch, and before a routing order.
 mod common;
+#[path = "common/gates.rs"]
+mod gates;
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{Value, json};
-use signxline_api::write::{Fresh, Target, Writer};
 use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
-use signxline_store::{UserStatus, WorkflowRow};
+use signxline_store::WorkflowRow;
 use std::sync::atomic::Ordering;
 use time::Duration;
 
-on_both_databases! {first_pause, whole_reset, resume_conflict, next_hold, next_send, bin_armed, define_and_send, step_routes, refused_edits, included, sender_gone, restricted_pause,}
+on_both_databases! {first_gate_of_a_disabled_sender, first_gate_without_the_right, first_pause, whole_reset, resume_conflict, next_hold, next_send, bin_armed, define_and_send, step_routes, refused_edits, included, sender_gone, restricted_pause,}
 
 const PUT: (&str, Method) = ("Envelopes_PutEnvelope", Method::PUT);
 const WORKFLOW: &str = "/workflow";
@@ -53,7 +54,15 @@ async fn policy(e: &Env, id: EnvelopeId) -> WorkflowRow {
 }
 async fn statuses(e: &Env, id: EnvelopeId) -> Vec<String> {
     let mut tx = e.store.begin().await.unwrap();
-    let mut rows = tx.recipients(e.a.id, &e.admin_viewer(), id).await.unwrap();
+    let mut rows = tx
+        .recipients(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     rows.sort_by_key(|r| r.recipient_id);
     rows.iter().map(|r| r.status.as_str().to_owned()).collect()
 }
@@ -445,27 +454,56 @@ async fn included() {
     );
 }
 
-/// It goes out in the sender's name, so not once they have left.
-async fn sender_gone() {
+async fn first_gate_of_a_disabled_sender() {
+    first_gate(true).await;
+}
+
+async fn first_gate_without_the_right() {
+    first_gate(false).await;
+}
+
+async fn first_gate(disabled: bool) {
     let e = env().await;
     let t = e.token_a(&e.sender_a).await;
     let id = e
         .create_envelope(&t, &body("sent", json!({"workflowSteps":[step(1)]})))
         .await;
-    let writer = Writer::user(e.a.clone(), e.admin_viewer(), "Admin".into());
-    let target = Target::new(&e.api, &writer, id, None);
-    let sender = Fresh::load(&target).await.unwrap().envelope.sender_user_id;
+    gates::sender(&e, disabled, false).await;
     let admin = e.token_a(&e.admin_a).await;
-    for (status, want) in [(UserStatus::Disabled, 400), (UserStatus::Active, 200)] {
-        let mut tx = e.store.begin().await.unwrap();
-        let mut user = tx.get_user(sender).await.unwrap().unwrap();
-        user.status = status;
-        tx.upsert_user(&user).await.unwrap();
-        tx.commit().await.unwrap();
-        let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
-        assert_eq!(got.0, want, "{got:?}");
-    }
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
+    assert_eq!(got.0, 200, "{got:?}");
+    gates::cancelled(&e, id, disabled).await;
+    // Nor can an admin send the draft in their name.
+    let admin = e.token_a(&e.admin_a).await;
+    let send = json!({"status":"sent"});
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&send)).await;
+    assert_eq!(got.0, 403, "{got:?}");
+    assert_eq!(policy(&e, id).await.phase, "draft");
+    gates::sender(&e, disabled, true).await;
+    let sent = put(&e, id, "", &json!({"status":"sent"})).await;
+    assert_eq!(sent.0, 200, "{sent:?}");
+    assert_eq!(policy(&e, id).await.phase, "waiting");
+    let admin = e.token_a(&e.admin_a).await;
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
+    assert_eq!(got.0, 200, "{got:?}");
     assert_eq!(invitations(&e), 1);
+}
+
+/// An admin can release a routing step after the sender leaves.
+async fn sender_gone() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&t, &body("sent", json!({"workflowSteps":[step(2)]})))
+        .await;
+    gates::finish_first(&e, id).await;
+    assert_eq!(policy(&e, id).await.phase, "waiting");
+    gates::sender(&e, true, false).await;
+    let admin = e.token_a(&e.admin_a).await;
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
+    assert_eq!(got.0, 200, "{got:?}");
+    assert_eq!(policy(&e, id).await.phase, "routing");
+    assert_eq!(invitations(&e), 2);
 }
 
 /// With restricted documents, through a hold, a reset and a new send.

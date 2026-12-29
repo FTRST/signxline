@@ -3,7 +3,7 @@ use super::*;
 use crate::jobs::JobFailure;
 use crate::write::{Target, WriteError, Writer, audit_effect, audit_rows, write_audit_rows};
 use signxline_core::{BlobId, PageId, RecipientIdGuid, TabId};
-use signxline_store::{BlobMeta, TabOrigin, Viewer};
+use signxline_store::{BlobMeta, BulkCopy, Held, RightsLock, TabOrigin, Viewer};
 use std::collections::{BTreeMap, HashMap};
 
 pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(), JobFailure> {
@@ -25,9 +25,39 @@ pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(
         .map_err(|_| JobFailure::Retry("Cannot settle bulk copy".into()))
 }
 
+pub(crate) async fn claim_copy(
+    tx: &mut dyn Tx,
+    child: EnvelopeId,
+) -> Result<Option<(BulkBatch, BulkCopy, RightsLock)>, ApiError> {
+    let Some(account) = tx.copy_account(child).await.map_err(store_error)? else {
+        return Ok(None);
+    };
+    let lock = tx.share_rights(account).await.map_err(store_error)?;
+    Ok(tx
+        .hold_copy(&lock, child)
+        .await
+        .map_err(store_error)?
+        .map(|(batch, row)| (batch, row, lock)))
+}
+
+pub(crate) async fn copy_authority(
+    tx: &mut dyn Tx,
+    lock: &RightsLock,
+    owner: Owner,
+) -> Result<Held, ApiError> {
+    use signxline_core::rights::Right;
+    tx.rights_of(lock, owner.user, owner.user)
+        .await
+        .map_err(store_error)?
+        .filter(|h| {
+            h.account() == owner.account && h.rights.has(Right::Send) && h.rights.has(Right::Bulk)
+        })
+        .ok_or(ApiError::UserLacksPermissions)
+}
+
 async fn settle(state: &ApiState, child: EnvelopeId, error: Option<&str>) -> Result<(), ApiError> {
     let mut tx = begin(state).await?;
-    let Some((batch, _)) = tx.hold_copy(child).await.map_err(store_error)? else {
+    let Some((batch, _, _)) = claim_copy(&mut *tx, child).await? else {
         return Ok(());
     };
     finish_copy(&mut *tx, state, &batch, child, error).await?;
@@ -42,15 +72,17 @@ pub(crate) async fn finish_copy(
     error: Option<&str>,
 ) -> Result<(), ApiError> {
     let owner = batch.owner;
-    let viewer = Viewer {
-        user: owner.user,
-        admin: false,
-    };
+    let viewer = Viewer::new(owner.user, false);
     let account = owner.account;
     let source = batch.source;
     // Serialize the last-copy check with other settlements and new batches.
     if !tx
-        .lock_envelope(account, &viewer, source)
+        .lock_envelope(
+            account,
+            &viewer,
+            source,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
     {
@@ -61,12 +93,22 @@ pub(crate) async fn finish_copy(
         .map_err(store_error)?;
     if !tx.bulk_frozen(account, source).await.map_err(store_error)? {
         let row = tx
-            .get_envelope(account, source, &viewer)
+            .get_envelope(
+                account,
+                source,
+                &viewer,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
         let prep = tx
-            .envelope_prep(account, &viewer, source)
+            .envelope_prep(
+                account,
+                &viewer,
+                source,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -77,16 +119,18 @@ pub(crate) async fn finish_copy(
 
 async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
     let mut tx = begin(state).await?;
-    let Some((batch, row)) = tx.hold_copy(child).await.map_err(store_error)? else {
+    let Some((batch, row, lock)) = claim_copy(&mut *tx, child).await? else {
         return Ok(());
     };
     let owner = batch.owner;
-    let viewer = Viewer {
-        user: owner.user,
-        admin: false,
-    };
+    let viewer = Viewer::new(owner.user, false);
     let existing = tx
-        .get_envelope(owner.account, child, &viewer)
+        .get_envelope(
+            owner.account,
+            child,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     if existing
@@ -108,13 +152,7 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         .ok_or(ApiError::UserLacksPermissions)?;
     let mut writer = Writer::user(account, viewer, user.name);
     writer.bulk = true;
-    if !tx
-        .hold_member(owner.account, owner.user)
-        .await
-        .map_err(store_error)?
-    {
-        return Err(ApiError::UserLacksPermissions);
-    }
+    copy_authority(&mut *tx, &lock, owner).await?;
     if existing.is_none() {
         let source = Target::new(state, &writer, batch.source, None);
         let mut rows = Gathered::read_in(&mut *tx, &source)
@@ -255,18 +293,20 @@ async fn stage_and_insert(
         staged.insert(meta.id, new);
     }
     let mut tx = begin(state).await?;
-    if tx.hold_copy(id).await.map_err(store_error)?.is_none()
+    let Some((current, _, lock)) = claim_copy(&mut *tx, id).await? else {
+        return Ok(false);
+    };
+    if current.id != batch.id
+        || current.owner != batch.owner
         || tx
-            .get_envelope(a, id, &v)
+            .get_envelope(a, id, &v, signxline_store::EnvelopeKind::Envelope)
             .await
             .map_err(store_error)?
             .is_some()
     {
         return Ok(false);
     }
-    if !tx.hold_member(a, v.user).await.map_err(store_error)? {
-        return Err(ApiError::UserLacksPermissions.into());
-    }
+    let held = copy_authority(&mut *tx, &lock, batch.owner).await?;
     let f = &mut rows.fresh;
     f.envelope.id = id;
     f.envelope.created_at = target.now;
@@ -277,7 +317,7 @@ async fn stage_and_insert(
         .map_err(store_error)?;
     let written = |ok: bool| if ok { Ok(()) } else { Err(ApiError::Internal) };
     written(
-        tx.set_envelope_prep(a, &v, id, &f.prep)
+        tx.set_envelope_prep(a, &v, id, &f.prep, signxline_store::EnvelopeKind::Envelope)
             .await
             .map_err(store_error)?,
     )?;
@@ -291,7 +331,7 @@ async fn stage_and_insert(
             s.blob_id = staged[&s.blob_id].id;
         }
         written(
-            tx.insert_document(a, &v, id, d)
+            tx.insert_document(a, &v, id, d, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
@@ -299,7 +339,7 @@ async fn stage_and_insert(
     for p in &mut rows.preps {
         p.working_blob_id = p.working_blob_id.map(|b| staged[&b].id);
         written(
-            tx.set_document_prep(a, &v, id, p)
+            tx.set_document_prep(a, &v, id, p, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
@@ -312,31 +352,42 @@ async fn stage_and_insert(
             page.page_id = PageId::new();
         }
         written(
-            tx.keep_or_replace_pages(a, &v, id, *doc, pages)
-                .await
-                .map_err(store_error)?,
+            tx.keep_or_replace_pages(
+                a,
+                &v,
+                id,
+                *doc,
+                pages,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     for r in &f.recipients {
         written(
-            tx.insert_recipient(a, &v, id, r)
+            tx.insert_recipient(a, &v, id, r, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
     }
     for t in &rows.tabs {
-        written(tx.insert_tab(a, &v, id, t).await.map_err(store_error)?)?;
+        written(
+            tx.insert_tab(a, &v, id, t, signxline_store::EnvelopeKind::Envelope)
+                .await
+                .map_err(store_error)?,
+        )?;
     }
     for s in &rows.sources {
         written(
-            tx.insert_anchor_source(a, &v, id, s)
+            tx.insert_anchor_source(a, &v, id, s, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
     }
     for field in &f.custom_fields {
         written(
-            tx.insert_custom_field(a, &v, id, field)
+            tx.insert_custom_field(a, &v, id, field, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
@@ -378,7 +429,7 @@ async fn stage_and_insert(
     );
     let audit = audit_rows(target, None, vec![(event, EnvelopeStatus::Created)])?;
     write_audit_rows(&mut *tx, target, &audit).await?;
-    tx.commit()
+    tx.commit_for(held)
         .await
         .map_err(|e| WriteError::AtCommit(store_error(e)))?;
     Ok(true)

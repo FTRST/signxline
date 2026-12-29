@@ -316,7 +316,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `VOIDED_REASON_REQUIRED`, `DUPLICATE_DOCUMENT_ID`,
     `ENVELOPE_IS_INCOMPLETE`, `FOLDER_DOES_NOT_EXIST`,
     `CUSTOM_FIELD_DOES_NOT_EXIST`, `UNSUPPORTED_FILE_TYPE`,
-    `REQUEST_TOO_LARGE` and `NOT_IMPLEMENTED_IN_THIS_RELEASE`. The matrix
+    `REQUEST_TOO_LARGE`, `NOT_IMPLEMENTED_IN_THIS_RELEASE` and
+    `TEMPLATE_DOES_NOT_EXIST` (D-0217). The matrix
     says when each is sent.
   - **Messages** are signxline's own. They hold no value of the request
     except an ID, or the path of a field in the body.
@@ -732,15 +733,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   read the same day, do not say which users of an account see an envelope,
   or what an administrator sees.
 - **Decision:** An envelope is visible to its sender and to the account's
-  admins. For every other caller it does not exist: a read or a write by ID
+  admins. D-0326 adds authorized agents. For other callers it does not exist: a read or a write by ID
   is `ENVELOPE_DOES_NOT_EXIST`, and a list leaves the envelope out without
   a trace, also in its count. A caller who names an account they do not
   belong to gets `401` `USER_AUTHENTICATION_FAILED` before any envelope is
   looked up. The filter is
   part of the SQL query. A recipient has no access through the REST API.
 - **Rationale:** The narrowest reading of the documentation that still lets
-  an account manage its envelopes. Sharing can widen it later; narrowing it
-  later would break clients.
+  an account manage its envelopes. D-0326 widens this rule for shared access.
 
 ## D-0131: The REST API needs the `signature` scope
 
@@ -1251,7 +1251,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       (`$1,234,567.89`, `($1,234,567.89)`, `USD`), built from the page's
       default U.S. value; the spec file's example puts a space after the
       symbol, and the row follows the page. `en` also stands in for the
-      sender's own locale policy, as signxline has no user settings.
+      sender's own locale policy, as signxline has no per-user locale choice.
     - The currency symbol of `USD`, `EUR`, `GBP` and `JPY` is `$`, `€`, `£`
       and `¥`; any other code the spec file lists is written as its three
       letters, and a code it does not list is refused.
@@ -1324,11 +1324,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     - Answered in every state in which `GET /envelopes/{envelopeId}`
       answers the envelope, a draft before its preparation included, as
       the spec file lists `created` among the statuses. Every caller whom
-      D-0130 lets see the envelope may read it, its sender or any admin of
-      the account. The reference page names the sender, callers the
+      D-0130 lets see the envelope may read it, including an authorized agent (D-0326). The reference page names the sender, callers the
       envelope is shared with and full admins who are its recipients, and
-      asks for an account setting for downloading form data; signxline has
-      neither the setting nor sharing.
+      asks for an account setting for downloading form data; see the current [matrix](matrix.md) for the setting.
     - `recipientFormData` holds one item per recipient, in the order
       `GET …/recipients` answers them. Its `formData` holds one item per
       tab as `GET …/recipients/{recipientId}/tabs` answers it, in the order
@@ -2670,6 +2668,281 @@ explicit opt-out.
   check would be wrong for whoever changes `server.listen` or runs in dev
   mode.
 
+## D-0210: A template is an envelope of another kind
+
+- **Basis:** signxline's own choice. The contract gives templates the same
+  bodies and answers as drafts (`envelopeDefinition`, `templateRecipients`,
+  `templateTabs`, `envelopeDocument`) but says nothing of how they are kept.
+- **Status:** Built in Plan 2.1. Agreed by the maintainer on #11
+  (2026-12-27), with the three conditions below.
+- **Decision:** A template is a row of `envelope` with `kind = 'template'`. Its
+  documents, recipients, tabs and custom fields are rows of the same tables,
+  written through the same write path as a draft's, with the same checks,
+  errors and audit chain. A table `template` holds its name, description, who
+  changed it last and when, and when it was last used. The kind is a required
+  argument of every visibility check of the store, so an envelope operation
+  given a template's ID finds nothing, and the reverse. Every query that reads
+  `envelope` without that check (signing, completion, Connect, the workflow,
+  notice and bulk jobs, lists and purging) names the kind it means. The core
+  refuses every action on a template but adding, changing and removing
+  recipients and moving it to and from the recycle bin, and a `CHECK` on both
+  databases keeps a template's status at `created`.
+- **Rationale:** The rules of a draft are most of the work and are right
+  already; a second set of tables would drift from them. What later plans build
+  for drafts comes to templates with a route.
+- **Sources:** Plan 2.1 design §2.1, §7 and §11; the pinned
+  `esignature.rest.swagger-v2.1.json`.
+
+## D-0211: The template operations, and the list of templates
+
+- **Basis:** The contract names the operations. The list's defaults and its
+  search are signxline's own choice; 2,000 is the reference's default limit.
+- **Status:** Built in Plan 2.1.
+- **Decision:** 25 operations on templates: create, list, read and change a
+  template, and its documents, recipients, tabs of a recipient, tabs of a
+  document, custom fields and page images. Each does what its twin does on a
+  draft, with the same body, answer and errors, unless the design says
+  otherwise. `Templates_GetTemplates` reads `search_text` (at most 48
+  characters; ASCII letters in any case, other letters as written, `%` and `_`
+  literal), `count` (2,000 when absent and at most), `start_position` (from
+  0), `order` (`asc`, `desc`), `order_by` (`name`, `modified`, `used`),
+  `folder_types` (`recyclebin`, also spelt `recylebin` as in the reference;
+  other values ignored) and `include` (`recipients`, `documents`,
+  `custom_fields`). It is by name, byte by byte, ascending by default, then by
+  ID; a template never used comes last whichever way `used` runs. Other
+  filters are ignored. A value it can't read is `INVALID_REQUEST_PARAMETER`.
+  `Templates_GetTemplate` always answers recipients and custom fields;
+  `include=documents` and `include=tabs` add the rest. `owner` carries the
+  `userId` only, and `pageCount` is left out. Sharing, locks, notification,
+  workflow, HTML definitions, favourites and automatic matching have no route.
+- **Rationale:** A twin that behaves as on a draft needs no rules of its own.
+  Searching only ASCII letters in any case gives the same result on SQLite and
+  PostgreSQL.
+- **Sources:** Plan 2.1 design §3 and §4; the Templates reference
+  (`/docs/esign-rest-api/reference/templates/templates/`), read 2026-12-26.
+
+## D-0212: Deleting a template is a move to the recycle bin
+
+- **Basis:** The Templates reference speaks of deleted templates and a bin they
+  stay in, and says that a saved template can be purged with the update method,
+  without explaining how. No operation of the contract deletes a template. The
+  rest is signxline's own choice.
+- **Status:** Built in Plan 2.1. Agreed by the maintainer on #11
+  (2026-12-27), with the refusal of `purgeState`.
+- **Decision:** `PUT /folders/recyclebin` with a template's ID in
+  `envelopeIds` deletes it, and a move to `inbox` or `sentitems` brings it
+  back. One call may name envelopes and templates. In the bin a template
+  follows a draft's rules (D-0004): it can't be changed or used, only
+  `folder_types=recyclebin` lists it, and it is purged after
+  `api.draft_retention_days`. An ID that is neither an envelope nor a template
+  the caller may see is `ENVELOPE_DOES_NOT_EXIST`, as the body names envelopes.
+  `GET /folders/{folderId}` lists envelopes only. `purgeState` on
+  `Templates_PutTemplate` is refused by name with
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, so that nobody believes a template was
+  purged.
+- **Rationale:** The folder move already does what a delete of a draft needs.
+- **Sources:** Plan 2.1 design §4; the Templates reference, read 2026-12-26.
+
+## D-0213: Roles when an envelope is made from a template
+
+- **Basis:** The troubleshooting page: a role without a name and an address
+  "will be dropped if it is not set as required", and a role whose name doesn't
+  fit the template is `INVALID_USERNAME_FOR_RECIPIENT`. The rest is signxline's
+  own choice.
+- **Status:** Built in Plan 2.1. The documented part was agreed by the
+  maintainer on #11 (2026-12-27).
+- **Decision:** A role of `templateRoles` goes to the template recipient with
+  the same `roleName`, byte for byte. A role the template doesn't have, or one
+  named twice, is `INVALID_REQUEST_PARAMETER` with its path. Name and email
+  come from the role where the template has none; where both differ, the
+  request is refused with `INVALID_USERNAME_FOR_RECIPIENT` (an email compares
+  without the case of its ASCII letters). A recipient left without a name and
+  an email is left out with its tabs, unless the template marks it
+  `templateRequired` (then `INVALID_USERNAME_FOR_RECIPIENT`); one with an email
+  but no name is `INVALID_USERNAME_FOR_RECIPIENT`, one with a name but no email
+  `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`. These errors name the template
+  recipient's `recipientId`. The audit event of the create names the roles left
+  out and the templates used. Within a template, each recipient needs a
+  `roleName` that isn't blank and that no other recipient has, byte for byte.
+  On an in-person signer the role's name and email are the host's. A template
+  recipient's access code is stored hashed, so the envelope keeps its hash; a
+  role's own `accessCode` replaces it. An access code format set for the
+  account (D-0351) holds for a role's own `accessCode`; the
+  template's stored code was checked when it was set and isn't checked again.
+  `merge_roles_on_draft` is ignored.
+- **Rationale:** What remains after the roles are filled passes the ordinary
+  checks of a create, so a template can't bring in what a create refuses.
+- **Sources:** Plan 2.1 design §5.1, §5.3 and §6.2;
+  `/docs/esign-rest-api/esign101/error-codes/troubleshooting-common-errors/`,
+  read 2026-12-26.
+
+## D-0214: Tabs sent with a role
+
+- **Basis:** The composite templates page and the how-to on setting template
+  tab values: tabs are matched by label, type and document, case-sensitively,
+  and a tab that matches none can be added. The rest is signxline's own
+  choice.
+- **Status:** Built in Plan 2.1. Agreed by the maintainer on #11
+  (2026-12-27): the item without label and place is ignored and logged, and the
+  published Node example works.
+- **Decision:** A tab sent with a role changes every tab of that recipient in
+  the same list with the same `tabLabel` (and on its `documentId`, if it names
+  one); a radio group matches by `groupName` and its radios by `value`.
+  `signHereTabs`, `initialHereTabs`, `companyTabs`, `envelopeIdTabs` and
+  `fullNameTabs` match only a tab at the same page and position. An item that
+  matches nothing and has a place (a position or an anchor) is added; one with
+  a label but no place is `INVALID_REQUEST_PARAMETER` with its path; one with
+  neither is left out and logged. A label with `*` is compared as written.
+- **Rationale:** A mistyped label must not lose its value without a word. The
+  Node example sends a tab whose label and place its SDK drops, and it must
+  still work.
+- **Sources:** Plan 2.1 design §5.2 and §5.3;
+  `/docs/esign-rest-api/esign101/concepts/templates/composite/` and
+  `/docs/esign-rest-api/how-to/set-template-tab-values/`, read 2026-12-26; the
+  example programs at the commits of `tests/conformance/pins.toml`.
+
+## D-0215: Composite templates
+
+- **Basis:** The composite templates page: templates are applied by
+  `sequence`, later ones change earlier ones, an item's `document` replaces a
+  server template's, IDs of documents and recipients change, and equal
+  recipients become one. The order of equal sequences, the conflicts and which
+  subject wins are signxline's own choice.
+- **Status:** Built in Plan 2.1.
+- **Decision:** Each item is put together on its own, by `sequence` (a whole
+  number from 1, as a number or digits; a server template first when two are
+  equal, then the order sent). An item's `document` is its only document and
+  takes the place of a server template's, which may then have one document at
+  most. A later template's recipient with a known `roleName` changes it; a
+  role in another recipient list is `INVALID_REQUEST_PARAMETER`. Then documents
+  are numbered from 1 in item order and recipients from 1 in the order they
+  first appear. Recipients of one type with the same name, email and routing
+  order (1 when absent) become one. In-person signers must also agree on
+  `signerName` and `signerEmail`. Two different values of `clientUserId`,
+  `accessCode`, `note` or `emailNotification` are `INVALID_REQUEST_PARAMETER`.
+  A non-empty subject or blurb at the top wins, else the last one applied.
+  `customFields` at the top are ignored and logged. `documents`, `recipients`,
+  `templateId` or `templateRoles` beside `compositeTemplates` are
+  `INVALID_REQUEST_PARAMETER`. In a multipart request a part names its document
+  with `documentId` and, beside it in its `Content-Disposition`,
+  `compositeTemplateId`; without it the `documentId` must fit exactly one
+  document of the request. At most 1,000 items. Documents, recipients and
+  tabs count against the create limits as they are applied, before joining.
+  Document IDs must be unique within an item. Stored tabs follow a replacement
+  document before later overlays. Stored custom fields get fresh IDs.
+  A document's `assignTabsToRecipientId` follows its recipient through role
+  changes and joining. An unknown or ambiguous ID is `INVALID_REQUEST_PARAMETER`
+  at that field. With or without composites, an omitted role loses its assignment unless `transformPdfFields`
+  is true and another signer remains. Then the request is refused because
+  preparation would give the fields to signer 1 or the first signer by routing
+  order and ID. A joined recipient's `excludedDocuments` are united after
+  renumbering. Different items own disjoint documents, so each hides only
+  what it asked for. Within an item the sets must agree, including an absent
+  list as empty, or the request is `INVALID_REQUEST_PARAMETER`.
+- **Rationale:** Each rule follows the documented one; the conflicts are
+  refused rather than settled silently, since either value would change what a
+  signer gets.
+- **Sources:** Plan 2.1 design §6, §6.1 and §6.2;
+  `/docs/esign-rest-api/esign101/concepts/templates/composite/`, read
+  2026-12-26.
+
+## D-0216: Template fields that are refused or ignored
+
+- **Basis:** signxline's own choice, by the rules of D-0005.
+- **Status:** Built in Plan 2.1.
+- **Decision:** Refused by name with `NOT_IMPLEMENTED_IN_THIS_RELEASE`:
+  `shared` true (until sharing is built), `workflow`, `notification`,
+  `eventNotification` and `enforceSignerVisibility` true on a template, and on
+  a template's change `purgeState`, `recipients`, `documents` and
+  `customFields`, which change through their own operations. On a template's
+  create and change, `allowRecipientRecursion` true, `passwordProtected` true
+  and a `newPassword` that isn't blank; on its recipients (create and
+  recipient operations) `templateLocked` and `defaultRecipient` true. A role
+  of `templateRoles` and a recipient of an inline template get the checks of
+  a create's recipient before the template is filled (so `signingGroupId`,
+  `recipientSignatureProviders` and `deliveryMethod` other than `email` are
+  refused by name, as on a create, even on a role that is then left out), and
+  `defaultRecipient` true is refused there too. An inline template's
+  `envelope` gives only `emailSubject` and `emailBlurb`: it gets a create's
+  checks, and `status`, `documents`, `recipients`, `customFields`,
+  `notification`, `eventNotification`, `workflow`,
+  `enforceSignerVisibility`, `allowReassign` and `envelopeIdStamping` with
+  any value but `null` are refused by name there, since the create would read
+  them at the top of the request and the template would drop them. Refused with
+  `INVALID_REQUEST_PARAMETER`: a template `status` other than `created`, and
+  `pdfMetaDataTemplateSequence` on a composite item. Ignored: the query
+  parameter `merge_roles_on_draft`, and `templateLocked` and
+  `templateRequired` on tabs, as before, and the template's own fields that
+  change nothing an envelope made from it does: `autoMatch`, `folderId`,
+  `folderIds`, `folderName`, `isDocGenTemplate`, `isAceGenTemplate`,
+  `powerForms`, and those the server sets (`created`, `lastModified`,
+  `lastModifiedBy`, `lastUsed`, `owner`, `pageCount`, `uri`,
+  `favoritedByMe`, `autoMatchSpecifiedByUser`). The other fields of
+  `envelopeTemplate` are read as on an envelope's create or change
+  (D-0005). Labels with `*` aren't patterns. A
+  create reads JSON or multipart only, so a zip of several templates isn't
+  taken.
+- **Rationale:** Ignoring any of the refused fields would change what the
+  envelopes made from a template do, who signs them, or who may use the
+  template. A role is checked before the template is filled because a role
+  without a name and an email is left out, and its fields with it.
+- **Sources:** Plan 2.1 design §4, §5.2, §6.1.
+
+## D-0217: `TEMPLATE_DOES_NOT_EXIST`
+
+- **Basis:** signxline's own code (D-0006): the public pages list none for a
+  missing template.
+- **Status:** Built in Plan 2.1.
+- **Decision:** `TEMPLATE_DOES_NOT_EXIST`, `404`, "The template does not
+  exist.", for a template that doesn't exist, that the caller may not see,
+  that is in the recycle bin when it is used, or whose ID is an envelope's. A
+  template ID that isn't a GUID gets the same. In a create the answer is the
+  same and doesn't say which of the request's templates is missing.
+- **Rationale:** One answer for missing and hidden templates says nothing about
+  another account's templates.
+- **Sources:** Plan 2.1 design §2.1 and §6.2.
+
+## D-0218: A template isn't prepared
+
+- **Basis:** signxline's own choice.
+- **Status:** Built in Plan 2.1.
+- **Decision:** A template's anchors aren't looked for and its form fields
+  don't become tabs: the document an anchor is looked for in may only come
+  with the request that uses it. Its tabs are checked as a draft's before its
+  preparation, so a tab on a page its document lacks is found when an envelope
+  is made. An envelope gets copies of the template's documents, as they were
+  stored (a converted document as its PDF), and never depends on the template
+  afterwards. The create reads all templates in one consistent snapshot.
+  A later move or purge does not prevent use of a copy already read. If a
+  blob row or object has disappeared, the create reads the request and all
+  templates again, at most twice. A missing template or a blob still missing
+  after both retries gives `TEMPLATE_DOES_NOT_EXIST`. A template gets no copies of the account's custom
+  fields; an envelope made from it gets them in the ordinary create, and a
+  template field with an account field's name gives it its value. A type of
+  field the account turned off after a template got one stays on the
+  template, and a create from it is refused with `ACCOUNT_LACKS_PERMISSIONS`,
+  as any create that adds that type. A template's documents are read one by
+  one: `combined`, `archive` and `certificate` are refused by name. Its page
+  images are rendered when asked, as a draft's before preparation, and its
+  documents answer no `pages`. A request may name 1,000 composite items and
+  100 different stored templates.
+- **Rationale:** Preparing a template would look for anchors in documents that
+  are replaced when it is used. Locking a template for the length of a create
+  would make every edit of a busy template wait, and a copy of the account's
+  custom fields would keep that day's names and IDs in every later envelope.
+- **Sources:** Plan 2.1 design §4, §6.2 and §7.
+
+## D-0219: No native templates through the API yet
+
+- **Basis:** signxline's own choice.
+- **Status:** Plan 2.1.
+- **Decision:** A template of the API holds documents, as an envelope does. A
+  native `.sxl.json` template (Plan 2.2) is filled and rendered before it is
+  uploaded. The contract has no field for the values of its variables; the
+  nearest, `docGenFormFields`, belongs to document generation.
+- **Rationale:** Taking native templates needs a design of its own.
+- **Sources:** Plan 2.1 design §8; Plan 2.2 design.
+
 ## D-0220: Native templates have a layout of our own, not Typst
 
 - **Basis:** signxline's own choice.
@@ -2940,7 +3213,7 @@ works in a draft only and otherwise gets `WORKFLOW_UPDATE_NOT_ALLOWED`; PUT or
 DELETE of the whole workflow takes the send back, as in D-0254. With a pause as
 well, the envelope goes out once both are over, in either order.
 
-If the sender's user is disabled or has left the account at the planned time,
+If the sender is inactive or lacks Send at the planned time,
 nothing is sent. The envelope becomes a draft again, its audit trail says why,
 and the sender gets a mail. The documentation we read doesn't cover this.
 
@@ -2964,9 +3237,10 @@ takes the send back: the envelope is a draft again, without a sent date, and
 needs a new send. The documentation we read doesn't say what happens to
 `envelope-sent`; we fire it again with the new send.
 
-The next recipients are invited in the sender's name. If the sender's user is
-disabled or has left the account, a pause can't be ended until they are back. An
-admin can void the envelope.
+The next recipients are invited in the sender's name. Before first
+dispatch, releasing a pause checks the sender's right to send. If it is
+missing the envelope returns to draft. After dispatch an admin can end
+a pause even if the sender has left.
 
 A step with `delayedRouting` waits for the clock instead, and a request can't
 end it. Its one rule is written as in D-0253, but a date needs a time and a time
@@ -2977,10 +3251,8 @@ the first order. The envelope's deadline runs on, and wins if both end at once.
 While the envelope is out, PUT of a step or of its delay changes a step that is
 still to come, and PUT of a running delay starts it again from now. DELETE of a
 delay leaves a pause. It is refused once the delay runs, as are changes of a
-step that was reached. If the sender's user is disabled or has left the account
-when a delay ends, the order stays closed. We look again every hour, and an
-admin can void the envelope. An order without a step follows the one before it
-even then, as in an envelope without a workflow.
+step that was reached. After first dispatch the order opens when the delay
+ends even if the sender has left (D-0323).
 
 A void or a decline ends every step that is left: they read as `completed`,
 without a `completedDate`.
@@ -3013,7 +3285,8 @@ guide doesn't cover this case.
 
 The choice is made once, when the routing order is reached and before a delay
 starts. The audit trail has the result without the address. The people who were
-not chosen show up only in the workflow that senders and admins read. Connect
+not chosen show up only in the workflow that senders, admins and
+authorized agents can read. Connect
 messages and certificates leave the placeholder out until somebody is chosen.
 
 If nobody qualifies, the signer is skipped for good and the sender gets a mail.
@@ -3025,8 +3298,7 @@ Before the send we try the completion with each person and without any. If one
 of these can't be printed, the send fails. While the choice is open, the
 placeholder, the rules and the fields they use can't be changed.
 
-If the sender's user is disabled or has left the account when the choice is
-made, the invitation waits for them as at the end of a delay (D-0254).
+After first dispatch the choice proceeds even if the sender has left (D-0323).
 
 ## D-0256 In-person signing
 
@@ -3121,9 +3393,8 @@ Whoever is chosen for a conditional signer, and a guest who signs in person, see
 the documents meant for that signer. A host sees none, and has no way in before
 the guest's turn. Reminders go to the host until the guest has signed.
 
-Only the sender and the admins of the account manage an envelope's workflow, and
-only its sender sends it in bulk. Work in the background checks the sender again.
-A sender who has left holds up what still waits for them, never a deadline.
+The sender, admins and authorized agents can manage workflow within their
+rights (D-0326). Only the sender sends in bulk. The first dispatch checks the sender again (D-0323).
 
 ## D-0350 Classes of account settings
 
@@ -3229,3 +3500,178 @@ A sender who has left holds up what still waits for them, never a deadline.
 - **Basis:** signxline's own choice.
 - **Decision:** `AuditEvents_GetAuditEvents` is complete since Plan 1.3 (D-0137). Its
   `locale` is ignored: the messages are signxline's own and in English.
+
+## D-0320 Rights from profiles
+
+- **Basis** The published permissions guide and `accountRoleSettings` describe
+  personal and group profiles. They do not settle conflicts. See the
+  [sources and operation names](../superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md#2-contract-and-evidence)
+  for D-0320 through D-0328.
+- **Decision** We compute rights for each profile first, then take their
+  union. Adding a group cannot take a right away. Bulk needs both bulk
+  and sending enabled in one profile. API access needs both API flags in
+  one profile. An admin profile grants all rights. We reject conflicting
+  settings except for `allowApiSendingOnBehalfOfOthers`. We accept false
+  there for example 24 and return true.
+
+## D-0321 Profile settings
+
+- **Basis** The published schema names the fields. The published profile
+  example sends settings for features we do not have.
+- **Decision** We enforce seven settings. We check, store and return the
+  [kept settings](profiles.md) so that clients can send that example.
+  They have no effect. We omit unavailable settings and refuse requests
+  to enable them. New profiles start with DS Sender settings. Updates
+  keep omitted fields. Turning on account management supplies admin rights.
+
+## D-0322 Built-in profiles and IDs
+
+- **Basis** The permissions guide describes DS Admin, DS Sender and DS
+  Viewer as fixed profiles. Examples use numeric profile and group IDs.
+- **Decision** We allocate profile and group IDs in separate server-wide
+  sequences. Use them only in their account. We limit each kind of name
+  to 100 characters and require it to be unique within its kind and account,
+  ignoring case. We keep bulk sending for DS Sender so existing senders
+  retain it. DS Viewer has API access alone. To delete a custom profile
+  in use, supply `move_users_to` to move its users and groups together.
+  `modifiedByUsername` is the editor's name at the time of the change. A
+  later name may belong to another account.
+
+## D-0323 Invitations and closure
+
+- **Basis** The Users operations define the status names and batch results.
+  The published contract does not let PUT change the email address.
+- **Decision** We start every invitation at `ActivationSent`, with DS Sender
+  unless a profile is given. We refuse passwords. In `userSettings` we
+  accept only `locale` set to `en` and `canSendEnvelope` matching the
+  personal profile. Neither changes rights. A link works once for
+  seven days. Five wrong access codes invalidate it. Resending replaces it.
+  DELETE closes the membership and removes grants in both directions.
+  The delete options `Groups` and `PermissionSet` also clear custom group
+  membership and select DS Viewer respectively. PUT of `Active` restores
+  a former member but sends a new invitation
+  to someone who never accepted. Closing ends console visits. A still-valid
+  OAuth token can be used again if membership reopens. We protect the last active admin.
+- **Limits** We allow 1,000 invitation mails per account in a rolling hour,
+  including resends. We count mail when queued. User names may have
+  100 characters. An optional
+  `activationAccessCode` takes 1 to 100 bytes. User, group, group member
+  and authorization batches take 1 to 500 entries. We limit user answers
+  and paged lists to 1 MiB of JSON. Pages have at most 100 entries.
+  A page can end early. A single row
+  too large for a page fails the request.
+- **Queries** We ignore `login_status`, `additional_info`, `include_license`,
+  `include_usersettings_for_csv`, `allow_all_languages` and the single-user
+  GET's `email`. List `email` filters by address. Either `alternate_admins_only`
+  or `domain_users_only` set to true gives an empty list. The delete option
+  `SigningGroupsEmail` does nothing.
+- **Dispatch** We check the sender at first dispatch. A scheduled send
+  goes back to draft if the sender is inactive or lacks Send. Closing
+  the membership does not stop routing after first dispatch.
+
+## D-0324 Addresses already known
+
+- **Basis** The published create example uses the returned `userId` again.
+- **Decision** We refuse a duplicate in this account, even if closed.
+  Otherwise the invitation shows a fresh ID and the supplied contact
+  details. It does not reveal accounts elsewhere. A disabled user cannot
+  accept while disabled. Someone with a password
+  signs in to accept. Someone without one sets it. After acceptance we
+  return the user's ID and accept the invitation ID as an alias here.
+  The same goes for a member whom the operator adds with `user create` or
+  the seed: an open invitation to that address ends. Its groups are dropped,
+  as the operator's choice of profile counts. A new address that the seed
+  gives a member ends its invitations too. The audit log tells it.
+
+## D-0325 Groups
+
+- **Basis** The Groups and GroupUsers operations describe system groups,
+  custom groups and membership changes.
+- **Decision** We derive Everyone from active members and Administrators
+  from active admins. Neither list can be edited directly. Everyone can
+  have a profile. No group can confer admin rights. We allow 1,000 custom
+  groups per account. Removing a group removes its contribution to rights.
+
+## D-0326 Acting for another member
+
+- **Basis** The cached eSignature specification for the user authorization
+  operations, the published shared access guide and example 43. They
+  describe Manage, Edit, Send and the `X-DocuSign-Act-On-Behalf` header.
+- **Decision** A grant is direct, in one account, from its start up to
+  but excluding its end. A missing start means now. A missing end leaves
+  the grant open. Batch POST and DELETE report success or an error for each entry. A request for Sign fails only that entry with NOT_IMPLEMENTED_IN_THIS_RELEASE. Task source and type are
+  labels for filtering and confer no rights.
+- **Unavailable users** We answer `400 USER_NOT_FOUND` when a user ID
+  in an authorization path or an agent ID in a create request has no active
+  member here. This covers unknown and other-account IDs, closed memberships
+  and invitations awaiting acceptance. Batch entries keep their own errors.
+  A missing grant still gets `404`. Acting without a grant still gets `403`.
+  The invitation ID resolves to the member after acceptance.
+- **Client evidence** The pinned MIT examples below informed these choices.
+  Node and Python's authorization pages handle `USER_NOT_FOUND` before
+  activation. Their initial agent lookups also handle `USER_LACKS_MEMBERSHIP`.
+  Java and C# catch the SDK exception. We accept the examples' envelope
+  list dates as UTC when there is no offset, including Python's timestamps
+  without a suffix, Java's `yyyy/MM/dd` and C#'s minute precision with `Z`.
+  For the kept profile field `useNewDocuSignExperienceInterface` we also
+  accept the string digits for false and true and preserve `optional`.
+  These are signxline choices, without observation of a DocuSign account.
+  - `code-examples-node` at `079c5eb22f931932bc4480d14843071d3a3f2d01`,
+    `lib/eSignature/controllers/eg043SharedAccess.js` and
+    `lib/eSignature/examples/{createPermission,sharedAccess}.js`.
+  - `code-examples-python` at `1795aa630c9159c6138f67cdf9a4405a5547aea1`,
+    `app/consts.py` and `app/eSignature/{examples,views}/eg043_shared_access.py`.
+  - `code-examples-java` at `e9aa39ed167cc743486cf0138a1270b884a0cbc5`,
+    under `src/main/java/com/docusign/`, `core/utils/DateUtils.java` and
+    `controller/eSignature/{examples/DsModelUtils,examples/EG043ControllerSharedAccess,services/SharedAccessService}.java`.
+  - `code-examples-csharp` at `523695c846123b74ba4deefbef1715c5022414ff`,
+    `launcher-csharp/eSignature/Controllers/{CreatePermissionProfile,Eg043SharedAccess}.cs`
+    and `launcher-csharp/eSignature/Examples/SharedAccess.cs`.
+- **Lists** The principal and admins read the principal list. For an
+  agent's list the published operation gives admins all rows and other
+  members only the grants they issued. This filter precedes paging.
+- **Jobs** Once accepted, a scheduled send checks its sender's current
+  right to send. Preparation continues as system work. Neither depends
+  on the agent retaining access.
+  A grant can expire or be revoked before the scheduled time.
+- **Scope** We allow up to 100 agents per principal. Send the principal's
+  user ID in the header. Even an admin then sees only that sender's
+  envelopes. Creating a grant queues mail for the agent.
+  Manage permits reading and ordinary moves. Edit adds changes
+  to sent envelopes. Send adds draft changes and sending. A move that
+  voids an envelope needs Edit. One that deletes a draft needs Send.
+  Both parties need the operation's rights.
+  We also require the agent's own Send right for Edit and Send, and
+  ActForOthers for Send. Bulk, views and account administration refuse
+  the header. We validate `include_closed_users`. Closing either
+  membership deletes the grant, so this option adds no rows. Lists default
+  to active grants. Use `active_only=false` to include other dates.
+
+## D-0327 Other forms of sharing
+
+- **Basis** The contract names `Sign`, individual envelope shares and
+  `SharedAccess_*`. The reference marks the older operations as reserved.
+- **Decision** We refuse `Sign` with `NOT_IMPLEMENTED_IN_THIS_RELEASE`.
+  Authority to manage envelopes does not confer authority to sign.
+  We omit individual shares and the older operations.
+
+## D-0328 Upgrading memberships
+
+- **Basis** The published API describes membership states. It does not
+  specify how to upgrade a signxline database.
+- **Decision** We migrate existing memberships to Active and map admin
+  and sender to DS Admin and DS Sender. We leave unknown join dates
+  empty. Stop all servers and workers before migration. Old processes
+  cannot enforce closed memberships or viewer restrictions.
+
+## D-0329 Template access
+
+- **Basis** signxline's choice for Plans 2.1 and 3.2.
+- **Decision** Active API members read their own templates and admins read all.
+  Writes require Send, including folder moves. Document uploads also require
+  Upload. Check creation rights before reading stored templates. Copying their
+  documents needs no Upload right. Recheck writes under the account lock.
+  Shared access and the console exclude templates: to a delegate a template is
+  an unknown ID, and an envelope's audit events leave out which template and
+  empty roles it came from. `allowedTemplateAccess`
+  is stored and returned without effect.

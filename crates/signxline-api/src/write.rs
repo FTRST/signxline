@@ -245,6 +245,7 @@ struct JobScope {
 /// Who writes: a user, the system, or a recipient who signs.
 #[derive(Clone)]
 pub struct Writer {
+    pub(crate) check: Option<crate::access::Check>,
     pub(crate) account: Account,
     /// What SQL limits every read and write to.
     pub(crate) viewer: Viewer,
@@ -263,13 +264,24 @@ impl Writer {
             account,
             viewer,
             actor: Actor::User {
-                id: viewer.user,
+                id: viewer.actor,
                 name,
             },
+            check: Some(crate::access::Check::console(crate::access::Need::Right(
+                signxline_core::rights::Right::Send,
+            ))),
             bulk: false,
             job: None,
             signer: None,
             guard: None,
+        }
+    }
+
+    /// The sender who came by the link in a mail: no right to send is needed.
+    pub fn by_link(account: Account, sender: UserId, name: String) -> Self {
+        Self {
+            check: Some(crate::access::Check::console(crate::access::Need::Member)),
+            ..Self::user(account, Viewer::new(sender, false), name)
         }
     }
 
@@ -295,14 +307,12 @@ impl Writer {
     pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: sender,
-                admin: false,
-            },
+            viewer: Viewer::new(sender, false),
             actor: Actor::Recipient {
                 guid: grant.at.guid,
                 name: name.to_owned(),
             },
+            check: None,
             bulk: false,
             job: None,
             signer: Some(grant),
@@ -319,11 +329,9 @@ impl Writer {
     ) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: sender,
-                admin: false,
-            },
+            viewer: Viewer::new(sender, false),
             actor: Actor::System,
+            check: None,
             bulk: false,
             job: Some(JobScope { id, version }),
             signer: None,
@@ -335,11 +343,9 @@ impl Writer {
     pub(crate) fn system(account: Account) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: UserId::new(),
-                admin: true,
-            },
+            viewer: Viewer::new(UserId::new(), true),
             actor: Actor::System,
+            check: None,
             bulk: false,
             job: None,
             signer: None,
@@ -353,6 +359,10 @@ pub struct Target<'a> {
     pub state: &'a ApiState,
     pub writer: &'a Writer,
     pub envelope_id: EnvelopeId,
+    /// Whether `envelope_id` names an envelope or a template (Plan 2.1 spec
+    /// §2.1): every read and write names it, so a template's ID given to an
+    /// envelope operation finds nothing, and the other way round.
+    pub kind: signxline_store::EnvelopeKind,
     /// The time the write records, in whole milliseconds: that of the
     /// request, or the one after its slow work ([`Target::stamp`], and for a
     /// send the one after its preparation).
@@ -372,8 +382,46 @@ impl<'a> Target<'a> {
             state,
             writer,
             envelope_id,
+            kind: signxline_store::EnvelopeKind::Envelope,
             now: now_millis(&*state.oauth.clock),
             client_ip,
+        }
+    }
+
+    /// The target of a request on the template `template_id`.
+    pub fn template(
+        state: &'a ApiState,
+        writer: &'a Writer,
+        template_id: EnvelopeId,
+        client_ip: Option<String>,
+    ) -> Target<'a> {
+        Target {
+            kind: signxline_store::EnvelopeKind::Template,
+            ..Target::new(state, writer, template_id, client_ip)
+        }
+    }
+
+    /// [`Target::new`] or [`Target::template`], as `kind` says.
+    pub fn of(
+        kind: signxline_store::EnvelopeKind,
+        state: &'a ApiState,
+        writer: &'a Writer,
+        envelope_id: EnvelopeId,
+        client_ip: Option<String>,
+    ) -> Target<'a> {
+        Target {
+            kind,
+            ..Target::new(state, writer, envelope_id, client_ip)
+        }
+    }
+
+    /// What a target that isn't there, or that the caller may not see,
+    /// answers (D-0130): `TEMPLATE_DOES_NOT_EXIST` for a template,
+    /// `ENVELOPE_DOES_NOT_EXIST` for an envelope.
+    pub fn missing(&self) -> ApiError {
+        match self.kind {
+            signxline_store::EnvelopeKind::Envelope => ApiError::EnvelopeDoesNotExist,
+            signxline_store::EnvelopeKind::Template => ApiError::TemplateDoesNotExist,
         }
     }
 
@@ -403,6 +451,7 @@ impl<'a> Target<'a> {
 /// An envelope as it is now, read in one transaction.
 #[derive(Clone)]
 pub struct Fresh {
+    pub(crate) template: Option<signxline_store::TemplateRow>,
     pub(crate) steps: Vec<StepRow>,
     pub(crate) access: Vec<signxline_core::visibility::AccessPair>,
     pub(crate) workflow: Option<signxline_store::WorkflowRow>,
@@ -718,30 +767,30 @@ impl Fresh {
         let viewer = target.viewer();
         for _ in 0..ATTEMPTS {
             let (envelope, marker) = tx
-                .versioned_envelope(account, target.envelope_id, &viewer)
+                .versioned_envelope(account, target.envelope_id, &viewer, target.kind)
                 .await
                 .map_err(store_error)?
-                .ok_or(ApiError::EnvelopeDoesNotExist)?;
+                .ok_or_else(|| target.missing())?;
             let recipients = tx
-                .recipients(account, &viewer, target.envelope_id)
+                .recipients(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?;
             let documents = tx
-                .documents(account, &viewer, target.envelope_id)
+                .documents(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?;
             let custom_fields = tx
-                .custom_fields(account, &viewer, target.envelope_id)
+                .custom_fields(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?;
             // Every envelope row holds its preparation state, but under READ
             // COMMITTED a purge may commit after the envelope was read: then
             // it is gone, as one the caller may not see is.
             let prep = tx
-                .envelope_prep(account, &viewer, target.envelope_id)
+                .envelope_prep(account, &viewer, target.envelope_id, target.kind)
                 .await
                 .map_err(store_error)?
-                .ok_or(ApiError::EnvelopeDoesNotExist)?;
+                .ok_or_else(|| target.missing())?;
             let (tabs, signing_values, adopted) = match &target.writer.signer {
                 Some(grant) => (
                     own_tabs(&mut *tx, target, grant.at.recipient).await?,
@@ -766,12 +815,21 @@ impl Fresh {
                     .await
                     .map_err(store_error)?
             };
-            let workflow = match tx
-                .workflow_at(account, target.envelope_id, Some(marker))
-                .await
-            {
-                Err(signxline_store::StoreError::Conflict(_)) => continue,
-                result => result.map_err(store_error)?,
+            // A template has no workflow (Plan 2.1 spec §3.2), and the
+            // store reads workflows of envelopes only.
+            let workflow = if target.kind == signxline_store::EnvelopeKind::Template {
+                if marker != 0 {
+                    return Err(ApiError::internal("read", &"a template with a workflow"));
+                }
+                None
+            } else {
+                match tx
+                    .workflow_at(account, target.envelope_id, Some(marker))
+                    .await
+                {
+                    Err(signxline_store::StoreError::Conflict(_)) => continue,
+                    result => result.map_err(store_error)?,
+                }
             };
             if target.writer.signer.is_some()
                 && workflow.as_ref().is_some_and(|p| p.failure_code.is_some())
@@ -793,7 +851,7 @@ impl Fresh {
             let mut working_hashes = BTreeMap::new();
             if target.writer.signer.is_some() {
                 for doc in tx
-                    .document_preps(account, &viewer, target.envelope_id)
+                    .document_preps(account, &viewer, target.envelope_id, target.kind)
                     .await
                     .map_err(store_error)?
                 {
@@ -827,12 +885,24 @@ impl Fresh {
             let mut areas = crate::complete::Areas::new();
             if target.writer.signer.is_some() && !tabs.is_empty() {
                 let all = tx
-                    .tabs(account, &viewer, target.envelope_id, &Default::default())
+                    .tabs(
+                        account,
+                        &viewer,
+                        target.envelope_id,
+                        target.kind,
+                        &Default::default(),
+                    )
                     .await
                     .map_err(store_error)?;
                 for doc in documents.iter().filter(|d| visible(d.document_id)) {
                     let pages = tx
-                        .pages(account, &viewer, target.envelope_id, doc.document_id)
+                        .pages(
+                            account,
+                            &viewer,
+                            target.envelope_id,
+                            doc.document_id,
+                            target.kind,
+                        )
                         .await
                         .map_err(store_error)?;
                     areas.extend(crate::complete::areas(&all, &pages));
@@ -855,7 +925,18 @@ impl Fresh {
                 }
             }
             validate_steps(workflow.as_ref(), &steps, &recipients)?;
+            let template = if target.kind == signxline_store::EnvelopeKind::Template {
+                Some(
+                    tx.template_row(account, &viewer, target.envelope_id, target.kind)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| target.missing())?,
+                )
+            } else {
+                None
+            };
             return Ok(Fresh {
+                template,
                 steps,
                 workflow,
                 access,
@@ -917,6 +998,7 @@ impl Fresh {
     pub fn state(&self) -> EnvelopeState {
         let row = &self.envelope;
         EnvelopeState {
+            kind: row.kind,
             route_plan: route_plan(self.workflow.as_ref(), &self.steps, &self.recipients),
             status: row.status,
             folder: row.folder,
@@ -937,6 +1019,8 @@ impl Fresh {
                         completed: r.completed_at,
                         declined: r.declined_at,
                     },
+                    role_name: r.role_name.clone(),
+                    template_required: r.template_required,
                 })
                 .collect(),
             status_times: StatusTimes {
@@ -973,17 +1057,23 @@ impl Held {
         let viewer = target.viewer();
         let envelope_id = target.envelope_id;
         let tabs = tx
-            .tabs(account, &viewer, envelope_id, &TabFilter::default())
+            .tabs(
+                account,
+                &viewer,
+                envelope_id,
+                target.kind,
+                &TabFilter::default(),
+            )
             .await
             .map_err(store_error)?;
         let sources = tx
-            .anchor_sources(account, &viewer, envelope_id)
+            .anchor_sources(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?;
         let mut pages = BTreeMap::new();
         for doc in &fresh.documents {
             let rows = tx
-                .pages(account, &viewer, envelope_id, doc.document_id)
+                .pages(account, &viewer, envelope_id, doc.document_id, target.kind)
                 .await
                 .map_err(store_error)?;
             if rows.is_empty() {
@@ -1095,6 +1185,10 @@ pub struct Change<T> {
     pub(crate) transform_pdf_fields: bool,
     /// The new `envelopeIdStamping`, when it changes (spec §4).
     pub(crate) envelope_id_stamping: Option<bool>,
+    /// The new name and description of a template, when they change
+    /// (Plan 2.1 spec §4). Every written change of a template moves its
+    /// `lastModified`, with or without this.
+    pub(crate) template: Option<TemplateEdit>,
     /// New recipients.
     pub(crate) recipients_added: Vec<RecipientRow>,
     /// Recipients whose own fields (name, email, ...) change, as they will
@@ -1218,6 +1312,7 @@ impl<T> Change<T> {
             email_blurb: None,
             transform_pdf_fields: false,
             envelope_id_stamping: None,
+            template: None,
             recipients_added: Vec::new(),
             recipients_changed: Vec::new(),
             recipients_removed: Vec::new(),
@@ -1250,6 +1345,7 @@ impl<T> Change<T> {
             email_blurb: self.email_blurb,
             transform_pdf_fields: self.transform_pdf_fields,
             envelope_id_stamping: self.envelope_id_stamping,
+            template: self.template,
             recipients_added: self.recipients_added,
             recipients_changed: self.recipients_changed,
             recipients_removed: self.recipients_removed,
@@ -1437,6 +1533,7 @@ impl<T> Change<T> {
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
             || self.envelope_id_stamping.is_some()
+            || self.template.is_some()
             || !self.recipients_added.is_empty()
             || !self.recipients_changed.is_empty()
             || !self.recipients_removed.is_empty()
@@ -1456,7 +1553,7 @@ impl<T> Change<T> {
                 return false;
             };
             if (job.id, job.version) != (fresh.envelope.id, fresh.envelope.version)
-                || target.writer.viewer.user != fresh.envelope.sender_user_id
+                || target.writer.viewer.owner != fresh.envelope.sender_user_id
             {
                 return false;
             }
@@ -1493,6 +1590,7 @@ impl<T> Change<T> {
                     && signing.session == SessionChange::Keep
                     && *r
                         == (RecipientRow {
+                            template_required: None,
                             disclosure: r.disclosure.clone(),
                             ..row.clone()
                         })
@@ -1500,6 +1598,7 @@ impl<T> Change<T> {
                     && self.events == [(expected, old.status)];
             }
             let allowed = RecipientRow {
+                template_required: None,
                 delivery_ip: r.delivery_ip.clone(),
                 signing_ip: r.signing_ip.clone(),
                 user_agent: r.user_agent.clone(),
@@ -1691,6 +1790,44 @@ where
     write_envelope_with(target, retry, false, |fresh: &Fresh, _: &Held| f(fresh)).await
 }
 
+/// What a change of a template sets of its own row (Plan 2.1 spec §4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TemplateEdit {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+/// Writes the template row of a written change of a template: who changed
+/// it and when (its `lastModified`), and the name and description the change
+/// sets. A template without its row is a fault: both are written together.
+async fn write_template_row(
+    tx: &mut (dyn signxline_store::Tx + Send),
+    target: &Target<'_>,
+    viewer: &signxline_store::Viewer,
+    mut row: signxline_store::TemplateRow,
+    edit: Option<&TemplateEdit>,
+) -> Result<(), WriteError> {
+    let account = target.writer.account.id;
+    let kind = signxline_store::EnvelopeKind::Template;
+    let envelope_id = row.envelope_id;
+    if let Some(edit) = edit {
+        if let Some(name) = &edit.name {
+            row.name.clone_from(name);
+        }
+        if let Some(description) = &edit.description {
+            row.description.clone_from(description);
+        }
+    }
+    row.changed_by = viewer.actor;
+    row.changed_at = target.now;
+    let written = tx
+        .update_template_row(account, viewer, envelope_id, kind, &row)
+        .await
+        .map_err(store_error)?;
+    done(written, "the template row was not written")?;
+    Ok(())
+}
+
 /// [`write_envelope`], whose `f` also sees what the envelope holds of tabs
 /// ([`Held`]), read in the same transaction when `read_held` is set (else
 /// empty).
@@ -1811,13 +1948,24 @@ where
     }
 }
 
-/// Whether `user` may still act for the account, until `tx` ends.
-async fn still_member(
+async fn send_refusal(
     tx: &mut dyn Tx,
-    account: signxline_core::AccountId,
-    user: signxline_core::UserId,
-) -> Result<bool, ApiError> {
-    tx.hold_member(account, user).await.map_err(store_error)
+    lock: &signxline_store::RightsLock,
+    sender: UserId,
+) -> Result<Option<&'static str>, ApiError> {
+    Ok(
+        match tx
+            .rights_of(lock, sender, sender)
+            .await
+            .map_err(store_error)?
+        {
+            None => Some("sender_inactive"),
+            Some(h) if !h.rights.has(signxline_core::rights::Right::Send) => {
+                Some("sender_lacks_send")
+            }
+            Some(_) => None,
+        },
+    )
 }
 
 /// What the answers made of the conditional signer.
@@ -1826,8 +1974,6 @@ struct Decision {
     slot: u32,
     /// None: no condition held, and the signer is skipped.
     chosen: Option<(signxline_core::conditions::OptionKey, String, String)>,
-    /// Their turn has come, but the sender is gone.
-    blocked: bool,
 }
 
 impl Decision {
@@ -1839,6 +1985,7 @@ impl Decision {
             .iter()
             .find(|r| r.recipient_id == self.slot)?;
         Some(RecipientRow {
+            template_required: None,
             name: name.clone(),
             email: email.clone(),
             ..row.clone()
@@ -1856,15 +2003,6 @@ impl Decision {
             step.selected_label = Some(key.label.clone());
         }
         Ok(())
-    }
-
-    /// The timer looks for the sender again, as at the end of a delay.
-    fn block(&self, steps: &mut [StepRow], now: OffsetDateTime) {
-        if self.blocked
-            && let Some(step) = self.step(steps)
-        {
-            step.resume_at = Some(millis(now));
-        }
     }
 
     fn audit(&self, status: EnvelopeStatus) -> (Effect, EnvelopeStatus) {
@@ -1906,7 +2044,13 @@ async fn decide<T>(
     let rules = routing.bound().ok_or(ApiError::Internal)?;
     let (account, viewer) = (target.account().id, target.viewer());
     let mut tabs = tx
-        .tabs(account, &viewer, target.envelope_id, &TabFilter::default())
+        .tabs(
+            account,
+            &viewer,
+            target.envelope_id,
+            target.kind,
+            &TabFilter::default(),
+        )
         .await
         .map_err(store_error)?;
     if let Some(values) = change.signing.as_ref().and_then(|s| s.values.as_ref()) {
@@ -1940,23 +2084,18 @@ async fn decide<T>(
             && r.routing_order == order
             && !state.route_plan.skipped.contains(&r.recipient_id)
     });
-    let mut blocked = false;
+
     if alone {
         signxline_core::workflow::enter_order(state, target.now);
     } else if step.rule.get("delay").is_none() {
-        // They would be invited in the sender's name.
-        blocked = !still_member(tx, account, fresh.envelope.sender_user_id).await?;
-        if !blocked {
-            signxline_core::workflow::release_order(state, order, target.now)
-                .map_err(|_| ApiError::Internal)?;
-        }
+        signxline_core::workflow::release_order(state, order, target.now)
+            .map_err(|_| ApiError::Internal)?;
     }
     change.several = true;
     Ok(Some(Decision {
         step_id: step.step_id.clone(),
         slot: routing.slot,
         chosen,
-        blocked,
     }))
 }
 
@@ -1976,6 +2115,14 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    let mut authority = match target.writer.check {
+        Some(check) if !target.writer.bulk => Some(
+            check
+                .hold(&mut *tx, account, viewer, Some(&*target.state.oauth.clock))
+                .await?,
+        ),
+        _ => None,
+    };
     if let Some(guard) = &target.writer.guard {
         guard.first(&mut *tx, target).await?;
     }
@@ -1984,30 +2131,32 @@ where
     }
     // Settlement and dispatch take the copy lock before the child lock.
     let bulk_batch = if target.writer.bulk {
-        let batch = tx
-            .hold_copy(envelope_id)
-            .await
-            .map_err(store_error)?
-            .ok_or(ApiError::EnvelopeInvalidStatus)?
-            .0;
-        if !tx
-            .hold_member(account, viewer.user)
-            .await
-            .map_err(store_error)?
-        {
-            return Err(ApiError::UserLacksPermissions.into());
+        let (batch, _, lock) = crate::bulk::claim_copy(&mut *tx, envelope_id)
+            .await?
+            .ok_or(ApiError::EnvelopeInvalidStatus)?;
+        if batch.owner.account != account || batch.owner.user != viewer.actor {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
         }
+        authority = Some(crate::bulk::copy_authority(&mut *tx, &lock, batch.owner).await?);
         Some(batch)
     } else {
         None
     };
+    if viewer.actor != viewer.owner
+        && !tx
+            .lock_envelope(account, &viewer, envelope_id, target.kind)
+            .await
+            .map_err(store_error)?
+    {
+        return Err(ApiError::EnvelopeDoesNotExist.into());
+    }
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
     };
     if fresh.envelope.status == EnvelopeStatus::Created || target.writer.guard.is_some() {
         if !tx
-            .lock_envelope(account, &viewer, envelope_id)
+            .lock_envelope(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?
         {
@@ -2029,7 +2178,7 @@ where
             .is_some_and(|p| p.expires_at.is_some())
     {
         if !tx
-            .lock_envelope(account, &viewer, envelope_id)
+            .lock_envelope(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?
         {
@@ -2054,6 +2203,23 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    if let Some(permission) = authority.as_ref().and_then(|h| h.permission) {
+        use signxline_store::Permission;
+        let needed = if target
+            .writer
+            .check
+            .is_some_and(crate::access::Check::folder_move)
+        {
+            crate::folders::move_permission(&fresh.envelope, change.state.folder)
+        } else if fresh.envelope.status == EnvelopeStatus::Created {
+            Permission::Send
+        } else {
+            Permission::Edit
+        };
+        if permission < needed {
+            return Err(ApiError::UserLacksPermissions.into());
+        }
+    }
     if let Some(guard) = &target.writer.guard {
         guard.seal().check(&fresh, &change)?;
     }
@@ -2080,9 +2246,30 @@ where
     if target.is_caller() {
         crate::workflow::check_edit(&fresh, &change)?;
     }
-    if change.resume && !still_member(&mut *tx, account, fresh.envelope.sender_user_id).await? {
-        // It goes out in the sender's name. The hold stays.
-        return Err(ApiError::WorkflowUpdateNotAllowed.into());
+    if change.resume
+        && let Some(policy) = fresh.workflow.as_ref()
+        && signxline_core::workflow::undispatched(&fresh.state())
+    {
+        let held = authority.as_ref().ok_or(ApiError::Internal)?;
+        if let Some(reason) =
+            send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id).await?
+        {
+            cancel_send(&mut *tx, target, &fresh, policy.clone(), reason).await?;
+            tx.commit_for(authority.ok_or(ApiError::Internal)?)
+                .await
+                .map_err(|e| WriteError::AtCommit(store_error(e)))?;
+            return Ok(Pass::Done(change.value));
+        }
+    }
+    // Somebody else may send the draft, but it goes out in its sender's name.
+    if let Some(held) = &authority
+        && fresh.envelope.status == EnvelopeStatus::Created
+        && change.state.status.is_open()
+        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id)
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::UserLacksPermissions.into());
     }
     let trial = change.trial_mode(fresh.envelope.status);
     let decision = decide(&mut *tx, target, &fresh, &mut change).await?;
@@ -2142,6 +2329,7 @@ where
             || !change.recipients_removed.is_empty()
             || change.writes_items()
             || change.signing.is_some()
+            || change.template.is_some()
         {
             return Err(ApiError::internal("write", &"a change without an audit event").into());
         }
@@ -2226,7 +2414,6 @@ where
         route_events = advance_steps(&mut steps, &change.state, target.now)?;
         if let Some(d) = &decision {
             route_events.insert(0, d.audit(change.state.status));
-            d.block(&mut steps, target.now);
         }
         set_phase(p, &steps, &change.state)?;
     }
@@ -2258,6 +2445,16 @@ where
         })?;
     if !won {
         return Err(WriteError::Lost);
+    }
+    if let Some(row) = &fresh.template {
+        write_template_row(
+            &mut *tx,
+            target,
+            &viewer,
+            row.clone(),
+            change.template.as_ref(),
+        )
+        .await?;
     }
     if let Some(p) = &policy
         && p.expires_at.is_some()
@@ -2442,9 +2639,16 @@ where
     if let Some(batch) = bulk_batch {
         crate::bulk::finish_copy(&mut *tx, target.state, &batch, envelope_id, None).await?;
     }
-    tx.commit()
-        .await
-        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
+    if authority.as_ref().is_some_and(|h| {
+        h.permission.is_some() && h.current_rights(target.state.oauth.clock.now()).is_none()
+    }) {
+        return Err(ApiError::UserLacksPermissions.into());
+    }
+    match authority {
+        Some(held) => tx.commit_for(held).await,
+        None => tx.commit().await,
+    }
+    .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
     Ok(Pass::Done(change.value))
 }
@@ -2708,6 +2912,19 @@ async fn apply_locked(
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     let mut steps = fresh.steps.clone();
+    if envelope.status == EnvelopeStatus::Created {
+        for step in &mut steps {
+            step.status = GateState::Pending;
+            step.triggered_at = None;
+            step.resume_at = None;
+            step.completed_at = None;
+            step.selected_rule_order = None;
+            step.selected_label = None;
+            if let Some(rule) = step.rule.as_object_mut() {
+                rule.remove("skippedRecipientId");
+            }
+        }
+    }
     let route_events = advance_steps(&mut steps, &change.state, target.now)?;
     let dispatched = envelope.status.is_open()
         && crate::workflow::held(&policy)
@@ -2785,12 +3002,15 @@ pub(crate) async fn dispatch_due(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     mut policy: WorkflowRow,
+    lock: &signxline_store::RightsLock,
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
     let status = fresh.envelope.status;
     let sender = fresh.envelope.sender_user_id;
-    let member = still_member(tx, target.account().id, sender).await?;
-    if policy.manual_hold && member {
+    if let Some(reason) = send_refusal(tx, lock, sender).await? {
+        return cancel_send(tx, target, &fresh, policy, reason).await;
+    }
+    if policy.manual_hold {
         // The pause goes on. Its end dispatches at once.
         policy.schedule_ready = true;
         policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
@@ -2798,27 +3018,45 @@ pub(crate) async fn dispatch_due(
         let event = audit_effect("workflow_ready", BTreeMap::new());
         return append_audit(tx, target, vec![(event, status)]).await;
     }
+    let next = signxline_core::workflow::resume(&fresh.state(), target.now)
+        .map_err(|_| ApiError::Internal)?;
+    let mut change = Change::new(next, ());
+    change.events.insert(
+        0,
+        (
+            audit_effect(
+                "workflow_dispatch",
+                BTreeMap::from([("reason".into(), "scheduled".into())]),
+            ),
+            change.state.status,
+        ),
+    );
+    apply_locked(tx, target, &fresh, policy, change).await
+}
+
+async fn cancel_send(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    fresh: &Fresh,
+    policy: WorkflowRow,
+    reason: &str,
+) -> Result<(), ApiError> {
     let mut change = fresh.unchanged();
-    let (action, reason) = if member {
-        let next = signxline_core::workflow::resume(&change.state, target.now)
-            .map_err(|_| ApiError::Internal)?;
-        change = Change::new(next, ());
-        ("workflow_dispatch", "scheduled")
-    } else {
-        signxline_core::workflow::reset_intent(&mut change.state)
-            .map_err(|_| ApiError::Internal)?;
-        ("workflow_cancel", "sender_inactive")
-    };
-    let details = BTreeMap::from([("reason".to_owned(), reason.to_owned())]);
-    let event = (audit_effect(action, details), change.state.status);
-    change.events.insert(0, event);
+    signxline_core::workflow::reset_intent(&mut change.state).map_err(|_| ApiError::Internal)?;
+    change.events.insert(
+        0,
+        (
+            audit_effect(
+                "workflow_cancel",
+                BTreeMap::from([("reason".into(), reason.into())]),
+            ),
+            change.state.status,
+        ),
+    );
     let enforced = policy.visibility_enabled;
-    apply_locked(tx, target, &fresh, policy, change).await?;
-    if member {
-        return Ok(());
-    }
+    apply_locked(tx, target, fresh, policy, change).await?;
     if enforced {
-        crate::visibility::after_edit(tx, target, &fresh, true).await?;
+        crate::visibility::after_edit(tx, target, fresh, true).await?;
     }
     tell_sender(tx, target, mail::MailKind::NotSent).await
 }
@@ -2840,36 +3078,23 @@ async fn tell_sender(
 }
 
 /// The delay of the current step is over: `tx` holds the envelope's lock and has
-/// consumed the timer `row`.
+/// consumed the timer.
 pub(crate) async fn release_due(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     policy: WorkflowRow,
-    row: &signxline_store::DueRow,
+    lock: &signxline_store::RightsLock,
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
-    let sender = fresh.envelope.sender_user_id;
-    if !still_member(tx, target.account().id, sender).await? {
-        // It would go out in the sender's name. The order stays closed until
-        // they are back, or somebody voids the envelope.
-        let next = millis(target.now) + BLOCKED_RETRY_MS;
-        crate::timers::replace_due(tx, &row.key, Some((next, row.occurrence + 1)))
-            .await
-            .map_err(store_error)?;
-        if row.occurrence > 0 {
-            return Ok(());
-        }
-        let details = BTreeMap::from([("reason".to_owned(), "sender_inactive".to_owned())]);
-        let event = audit_effect("workflow_blocked", details);
-        return append_audit(tx, target, vec![(event, fresh.envelope.status)]).await;
+    if signxline_core::workflow::undispatched(&fresh.state())
+        && let Some(reason) = send_refusal(tx, lock, fresh.envelope.sender_user_id).await?
+    {
+        return cancel_send(tx, target, &fresh, policy, reason).await;
     }
     let next = signxline_core::workflow::resume(&fresh.state(), target.now)
         .map_err(|_| ApiError::Internal)?;
     apply_locked(tx, target, &fresh, policy, Change::new(next, ())).await
 }
-
-/// How often an order looks for its sender again.
-const BLOCKED_RETRY_MS: i64 = 3_600_000;
 
 pub(crate) async fn commit_route(
     tx: &mut dyn Tx,
@@ -2948,7 +3173,7 @@ pub(crate) async fn append_audit(
 ) -> Result<(), ApiError> {
     let (account, viewer) = (target.account().id, target.viewer());
     let last = tx
-        .last_audit_event(account, &viewer, target.envelope_id)
+        .last_audit_event(account, &viewer, target.envelope_id, target.kind)
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
@@ -2963,7 +3188,7 @@ pub(crate) async fn write_audit_rows(
     let (account, viewer) = (target.account().id, target.viewer());
     for event in events {
         let written = tx
-            .append_audit_event(account, &viewer, event)
+            .append_audit_event(account, &viewer, event, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "an audit event was not written")?;
@@ -2985,6 +3210,7 @@ async fn own_tabs(
         target.account().id,
         &target.viewer(),
         target.envelope_id,
+        target.kind,
         &own,
     )
     .await
@@ -3069,7 +3295,7 @@ pub(crate) async fn caused_mails(
     let account = target.account().id;
     let envelope_id = target.envelope_id;
     let rows = tx
-        .recipients(account, &target.viewer(), envelope_id)
+        .recipients(account, &target.viewer(), envelope_id, target.kind)
         .await
         .map_err(store_error)?;
     let invited = tx
@@ -3234,7 +3460,7 @@ async fn clear_transforms(
     let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     let preps = tx
-        .document_preps(account, &viewer, envelope_id)
+        .document_preps(account, &viewer, envelope_id, target.kind)
         .await
         .map_err(store_error)?;
     let mut taken = Vec::new();
@@ -3244,15 +3470,23 @@ async fn clear_transforms(
         if routing {
             // The lock of the document row first (Task 6's order).
             taken.extend(
-                tx.take_derived_blobs(account, &viewer, envelope_id, document_id, Derived::All)
-                    .await
-                    .map_err(store_error)?,
+                tx.take_derived_blobs(
+                    account,
+                    &viewer,
+                    envelope_id,
+                    document_id,
+                    Derived::All,
+                    target.kind,
+                )
+                .await
+                .map_err(store_error)?,
             );
             tx.delete_placed_tabs(
                 account,
                 &viewer,
                 envelope_id,
                 Placed::Transform(document_id),
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3263,7 +3497,7 @@ async fn clear_transforms(
         next.prepared_build = None;
         if next != *stored {
             let written = tx
-                .set_document_prep(account, &viewer, envelope_id, &next)
+                .set_document_prep(account, &viewer, envelope_id, &next, target.kind)
                 .await
                 .map_err(store_error)?;
             done(written, "a document's preparation state was not written")?;
@@ -3282,12 +3516,18 @@ async fn of_fields(
     let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     let mut tabs = tx
-        .tabs(account, &viewer, envelope_id, &TabFilter::default())
+        .tabs(
+            account,
+            &viewer,
+            envelope_id,
+            target.kind,
+            &TabFilter::default(),
+        )
         .await
         .map_err(store_error)?;
     tabs.retain(|t| t.props.from_field);
     let mut sources = tx
-        .anchor_sources(account, &viewer, envelope_id)
+        .anchor_sources(account, &viewer, envelope_id, target.kind)
         .await
         .map_err(store_error)?;
     sources.retain(|s| {
@@ -3316,7 +3556,7 @@ async fn take_back_field_values(
     for mut tab in tabs {
         take_back_value(&mut tab.value, &mut tab.props);
         let written = tx
-            .update_tab(account, &viewer, envelope_id, &tab, Detach::No)
+            .update_tab(account, &viewer, envelope_id, &tab, Detach::No, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a field's value was not taken back")?;
@@ -3330,7 +3570,14 @@ async fn take_back_field_values(
             source.fields.meets_field = false;
         }
         let written = tx
-            .update_anchor_source(account, &viewer, envelope_id, source.source_id, &source)
+            .update_anchor_source(
+                account,
+                &viewer,
+                envelope_id,
+                source.source_id,
+                &source,
+                target.kind,
+            )
             .await
             .map_err(store_error)?;
         done(written, "a field's value was not taken back")?;
@@ -3342,7 +3589,8 @@ async fn take_back_field_values(
 /// when the draft `envelope`, as written, is not in the recycle bin, its
 /// preparation state `prep` holds no error and no block, and work is left
 /// unprepared: a document whose working copy can't be used, or a `pending` source.
-/// Read after every other write of the change.
+/// Read after every other write of the change. A template is never prepared
+/// (Plan 2.1 spec §4, D-0218): nothing is enqueued for one.
 pub(crate) async fn enqueue_if_unprepared(
     tx: &mut (dyn Tx + '_),
     state: &ApiState,
@@ -3351,7 +3599,8 @@ pub(crate) async fn enqueue_if_unprepared(
     prep: &EnvelopePrepRow,
     advancing: bool,
 ) -> Result<(), ApiError> {
-    if envelope.status != EnvelopeStatus::Created
+    if envelope.kind == signxline_store::EnvelopeKind::Template
+        || envelope.status != EnvelopeStatus::Created
         || envelope.folder == Folder::RecycleBin
         || prep.preparation_error.is_some()
         || prep.preparation_blocked
@@ -3361,15 +3610,30 @@ pub(crate) async fn enqueue_if_unprepared(
     let account = envelope.account_id;
     let envelope_id = envelope.id;
     let documents = tx
-        .documents(account, &viewer, envelope_id)
+        .documents(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     let preps = tx
-        .document_preps(account, &viewer, envelope_id)
+        .document_preps(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     let sources = tx
-        .anchor_sources(account, &viewer, envelope_id)
+        .anchor_sources(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     let mut unprepared = sources.iter().any(|s| s.state == SourceState::Pending);
@@ -3421,21 +3685,21 @@ async fn write_recipients(
     let envelope_id = target.envelope_id;
     for &recipient_id in removed {
         let written = tx
-            .delete_recipient(account, &viewer, envelope_id, recipient_id)
+            .delete_recipient(account, &viewer, envelope_id, recipient_id, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a recipient was not deleted")?;
     }
     for recipient in &writes.updated {
         let written = tx
-            .update_recipient(account, &viewer, envelope_id, recipient)
+            .update_recipient(account, &viewer, envelope_id, recipient, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a recipient was not written")?;
     }
     for recipient in &writes.inserted {
         let written = tx
-            .insert_recipient(account, &viewer, envelope_id, recipient)
+            .insert_recipient(account, &viewer, envelope_id, recipient, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a recipient was not added")?;
@@ -3486,19 +3750,20 @@ async fn write_documents(
                             envelope_id,
                             row.document_id,
                             Derived::All,
+                            target.kind,
                         )
                         .await
                         .map_err(store_error)?,
                     );
                     let old = tx
-                        .replace_document(account, &viewer, envelope_id, row)
+                        .replace_document(account, &viewer, envelope_id, row, target.kind)
                         .await
                         .map_err(store_error)?;
                     done(old.is_some(), "a document was not replaced")?;
                     replaced.extend(old);
                 } else {
                     let written = tx
-                        .insert_document(account, &viewer, envelope_id, row)
+                        .insert_document(account, &viewer, envelope_id, row, target.kind)
                         .await
                         .map_err(store_error)?;
                     done(written, "a document was not added")?;
@@ -3510,7 +3775,14 @@ async fn write_documents(
             }
             DocumentWrite::Order { document_id, order } => {
                 let written = tx
-                    .order_document(account, &viewer, envelope_id, *document_id, *order)
+                    .order_document(
+                        account,
+                        &viewer,
+                        envelope_id,
+                        *document_id,
+                        *order,
+                        target.kind,
+                    )
                     .await
                     .map_err(store_error)?;
                 done(written, "a document was not moved")?;
@@ -3518,7 +3790,7 @@ async fn write_documents(
             DocumentWrite::Convert { row, meta } => {
                 tx.insert_blob_meta(meta).await.map_err(store_error)?;
                 let written = tx
-                    .store_converted_document(account, &viewer, envelope_id, row)
+                    .store_converted_document(account, &viewer, envelope_id, row, target.kind)
                     .await
                     .map_err(store_error)?;
                 done(written, "a converted document was not written")?;
@@ -3535,12 +3807,13 @@ async fn write_documents(
                         envelope_id,
                         *document_id,
                         Derived::All,
+                        target.kind,
                     )
                     .await
                     .map_err(store_error)?,
                 );
                 let old = tx
-                    .delete_document(account, &viewer, envelope_id, *document_id)
+                    .delete_document(account, &viewer, envelope_id, *document_id, target.kind)
                     .await
                     .map_err(store_error)?;
                 done(old.is_some(), "a document was not deleted")?;
@@ -3554,7 +3827,7 @@ async fn write_documents(
     }
     if !put.is_empty() {
         let preps = tx
-            .document_preps(account, &viewer, envelope_id)
+            .document_preps(account, &viewer, envelope_id, target.kind)
             .await
             .map_err(store_error)?;
         for (document_id, flags) in put {
@@ -3575,12 +3848,12 @@ async fn write_documents(
             prep.page_count = None;
             if prep != *stored {
                 let written = tx
-                    .set_document_prep(account, &viewer, envelope_id, &prep)
+                    .set_document_prep(account, &viewer, envelope_id, &prep, target.kind)
                     .await
                     .map_err(store_error)?;
                 done(written, "a document's preparation state was not written")?;
             }
-            tx.delete_pages(account, &viewer, envelope_id, document_id)
+            tx.delete_pages(account, &viewer, envelope_id, document_id, target.kind)
                 .await
                 .map_err(store_error)?;
             tx.delete_placed_tabs(
@@ -3588,6 +3861,7 @@ async fn write_documents(
                 &viewer,
                 envelope_id,
                 Placed::Transform(document_id),
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3595,7 +3869,7 @@ async fn write_documents(
     }
     // Every anchor placement, once: a source may match on the documents
     // that changed (spec §9.2).
-    tx.delete_placed_tabs(account, &viewer, envelope_id, Placed::Anchors)
+    tx.delete_placed_tabs(account, &viewer, envelope_id, Placed::Anchors, target.kind)
         .await
         .map_err(store_error)?;
     Ok(replaced)
@@ -3614,15 +3888,15 @@ async fn write_custom_fields(
     for write in writes {
         let written = match write {
             CustomFieldWrite::Insert(row) => {
-                tx.insert_custom_field(account, &viewer, envelope_id, row)
+                tx.insert_custom_field(account, &viewer, envelope_id, row, target.kind)
                     .await
             }
             CustomFieldWrite::Update(row) => {
-                tx.update_custom_field(account, &viewer, envelope_id, row)
+                tx.update_custom_field(account, &viewer, envelope_id, row, target.kind)
                     .await
             }
             CustomFieldWrite::Delete(field_id) => {
-                tx.delete_custom_field(account, &viewer, envelope_id, *field_id)
+                tx.delete_custom_field(account, &viewer, envelope_id, *field_id, target.kind)
                     .await
             }
         }
@@ -3662,6 +3936,7 @@ async fn write_pages(
                 write.document_id,
                 write.opened_blob,
                 &write.pages,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3669,7 +3944,13 @@ async fn write_pages(
             InsertPages::Inserted => {}
             InsertPages::ListExists => {
                 let stored = tx
-                    .pages(account, &viewer, envelope_id, write.document_id)
+                    .pages(
+                        account,
+                        &viewer,
+                        envelope_id,
+                        write.document_id,
+                        target.kind,
+                    )
                     .await
                     .map_err(store_error)?;
                 let stored = page_boxes(&stored);
@@ -3702,14 +3983,14 @@ pub(crate) async fn write_tabs(
     let envelope_id = target.envelope_id;
     for tab in &writes.tabs {
         let written = tx
-            .insert_tab(account, &viewer, envelope_id, tab)
+            .insert_tab(account, &viewer, envelope_id, tab, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a tab was not added")?;
     }
     for source in &writes.sources {
         let written = tx
-            .insert_anchor_source(account, &viewer, envelope_id, source)
+            .insert_anchor_source(account, &viewer, envelope_id, source, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not added")?;
@@ -3734,28 +4015,35 @@ async fn write_tab_edits(
     // The sources first: a detached tab may give its source a new ID.
     for source in &edits.sources_updated {
         let written = tx
-            .update_anchor_source(account, &viewer, envelope_id, source.source_id, source)
+            .update_anchor_source(
+                account,
+                &viewer,
+                envelope_id,
+                source.source_id,
+                source,
+                target.kind,
+            )
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not changed")?;
     }
     for (tab, detach) in &edits.updated {
         let written = tx
-            .update_tab(account, &viewer, envelope_id, tab, *detach)
+            .update_tab(account, &viewer, envelope_id, tab, *detach, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a tab was not changed")?;
     }
     for tab_id in &edits.deleted {
         let written = tx
-            .delete_tab(account, &viewer, envelope_id, *tab_id)
+            .delete_tab(account, &viewer, envelope_id, *tab_id, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "a tab was not deleted")?;
     }
     for source_id in &edits.sources_deleted {
         let written = tx
-            .delete_anchor_source(account, &viewer, envelope_id, *source_id)
+            .delete_anchor_source(account, &viewer, envelope_id, *source_id, target.kind)
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not deleted")?;
@@ -3862,33 +4150,65 @@ pub(crate) async fn write_preparation(
         let document_id = doc.prep.document_id;
         if let Some(derived) = doc.derived {
             taken.extend(
-                tx.take_derived_blobs(account, viewer, envelope_id, document_id, derived)
-                    .await
-                    .map_err(store_error)?,
+                tx.take_derived_blobs(
+                    account,
+                    viewer,
+                    envelope_id,
+                    document_id,
+                    derived,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
+                .await
+                .map_err(store_error)?,
             );
         }
         if let Some(meta) = &doc.working {
             tx.insert_blob_meta(meta).await.map_err(store_error)?;
         }
         let written = tx
-            .set_document_prep(account, viewer, envelope_id, &doc.prep)
+            .set_document_prep(
+                account,
+                viewer,
+                envelope_id,
+                &doc.prep,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         done(written, "a document's preparation state was not written")?;
         if let Some(pages) = &doc.pages {
             // True when it replaced the stored list, false when it kept it.
-            tx.keep_or_replace_pages(account, viewer, envelope_id, document_id, pages)
-                .await
-                .map_err(store_error)?;
+            tx.keep_or_replace_pages(
+                account,
+                viewer,
+                envelope_id,
+                document_id,
+                pages,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?;
         }
         if doc.transformed {
-            tx.delete_placed_tabs(account, viewer, envelope_id, Placed::Transform(document_id))
-                .await
-                .map_err(store_error)?;
+            tx.delete_placed_tabs(
+                account,
+                viewer,
+                envelope_id,
+                Placed::Transform(document_id),
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?;
         }
         for tab in &doc.tabs {
             let written = tx
-                .insert_tab(account, viewer, envelope_id, tab)
+                .insert_tab(
+                    account,
+                    viewer,
+                    envelope_id,
+                    tab,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .map_err(store_error)?;
             done(written, "a transformed tab was not added")?;
@@ -3896,14 +4216,27 @@ pub(crate) async fn write_preparation(
     }
     for source in &write.source_updates {
         let written = tx
-            .update_anchor_source(account, viewer, envelope_id, source.source_id, source)
+            .update_anchor_source(
+                account,
+                viewer,
+                envelope_id,
+                source.source_id,
+                source,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         done(written, "an anchor source was not written")?;
     }
     for tab in &write.placed {
         let written = tx
-            .insert_tab(account, viewer, envelope_id, tab)
+            .insert_tab(
+                account,
+                viewer,
+                envelope_id,
+                tab,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         done(written, "a placed tab was not added")?;
@@ -3914,7 +4247,14 @@ pub(crate) async fn write_preparation(
     ] {
         for source_id in ids {
             let written = tx
-                .set_anchor_source_state(account, viewer, envelope_id, *source_id, state)
+                .set_anchor_source_state(
+                    account,
+                    viewer,
+                    envelope_id,
+                    *source_id,
+                    state,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .map_err(store_error)?;
             done(written, "an anchor source's state was not written")?;
@@ -3922,7 +4262,14 @@ pub(crate) async fn write_preparation(
     }
     for tab in &write.tab_updates {
         let written = tx
-            .update_tab(account, viewer, envelope_id, tab, Detach::No)
+            .update_tab(
+                account,
+                viewer,
+                envelope_id,
+                tab,
+                Detach::No,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?;
         done(written, "a sender tab's value was not written")?;
@@ -3947,6 +4294,7 @@ async fn save_prep(
                 &target.viewer(),
                 target.envelope_id,
                 prep,
+                target.kind,
             )
             .await
             .map_err(store_error)?;
@@ -3966,7 +4314,7 @@ pub(crate) fn audit_rows(
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
-        let (action, details) = match effect {
+        let (action, mut details) = match effect {
             Effect::Audit { action, details } => (action, details),
             // `attempt` enqueues it as a job and passes only audit effects;
             // anywhere else it would commit a deletion with no purge.
@@ -3985,6 +4333,12 @@ pub(crate) fn audit_rows(
                 ));
             }
         };
+        if target.writer.viewer.actor != target.writer.viewer.owner && target.is_caller() {
+            details.insert(
+                "principal_id".into(),
+                target.writer.viewer.owner.to_string(),
+            );
+        }
         let record = next_record(
             prev.as_ref().map(|(record, hash)| (record, *hash)),
             AuditEvent {
@@ -4065,7 +4419,14 @@ pub(crate) async fn save_draft(
     save_prep(tx, target, prep.as_ref()).await?;
     for (tab, holder) in &change.tab_edits.moved {
         let written = tx
-            .move_tab(account, &viewer, target.envelope_id, *tab, *holder)
+            .move_tab(
+                account,
+                &viewer,
+                target.envelope_id,
+                *tab,
+                *holder,
+                target.kind,
+            )
             .await
             .map_err(store_error)?;
         done(written, "a tab was not moved")?;
@@ -4161,6 +4522,7 @@ mod tests {
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
+            template_required: None,
             envelope_id: EnvelopeId::new(),
             recipient_id,
             recipient_id_guid: RecipientIdGuid::new(),
@@ -4233,6 +4595,7 @@ mod tests {
         c.recipients_removed = vec![2];
         c.recipients_added = vec![row(4, "D")];
         let renamed = RecipientRow {
+            template_required: None,
             name: "New".to_owned(),
             ..old[0].clone()
         };
@@ -4241,6 +4604,7 @@ mod tests {
         c.state.recipients[0].routing_order = 7;
         c.state.recipients[0].status = RecipientStatus::Sent;
         let added = RecipientRow {
+            template_required: None,
             routing_order: 7,
             status: RecipientStatus::Sent,
             ..c.recipients_added[0].clone()

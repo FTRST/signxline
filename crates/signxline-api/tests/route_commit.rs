@@ -275,12 +275,17 @@ async fn race(change: TrialChange) {
             .is_none()
     );
     assert!(
-        tx.envelope_prep(e.a.id, &e.admin_viewer(), id)
-            .await
-            .unwrap()
-            .unwrap()
-            .completion_budget
-            .is_none()
+        tx.envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .completion_budget
+        .is_none()
     );
     tx.rollback().await.unwrap();
     assert!(e.faults.mails().is_empty());

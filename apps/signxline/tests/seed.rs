@@ -6,11 +6,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use assert_cmd::Command;
-use signxline::admin::{hash_password, verify_password};
+use signxline::admin::{create_user_with_password, hash_password, verify_password};
 use signxline::seed::{SeedReport, apply_seed, parse_seed};
 use signxline::{App, Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
-use signxline_store::Role;
+use signxline_store::Builtin;
 
 const A1: &str = "11111111-1111-4111-8111-111111111111";
 const A2: &str = "22222222-2222-4222-8222-222222222222";
@@ -77,11 +77,11 @@ async fn seed_creates_everything() {
     let ms = tx.memberships_for_user(user.id).await.unwrap();
     assert_eq!(
         ms.iter()
-            .map(|m| (m.account_id.to_string(), m.is_default, m.role))
+            .map(|m| (m.account_id.to_string(), m.is_default, m.profile))
             .collect::<Vec<_>>(),
         vec![
-            (A1.to_owned(), true, Role::Admin),
-            (A2.to_owned(), false, Role::Sender)
+            (A1.to_owned(), true, Builtin::Admin.into()),
+            (A2.to_owned(), false, Builtin::Sender.into())
         ]
     );
     let account = tx.get_account(A1.parse().unwrap()).await.unwrap().unwrap();
@@ -161,6 +161,12 @@ async fn seed_keeps_account_key() {
         .unwrap();
     assert_eq!(after.name, "Renamed Co");
     assert_eq!(after.wrapped_key, before.wrapped_key);
+
+    let mut tx = app.store.begin().await.unwrap();
+    let mut competing = before;
+    competing.wrapped_key = app.keys.new_account_key().1;
+    assert!(!tx.insert_account(&competing).await.unwrap());
+    assert_eq!(tx.get_account(id).await.unwrap().unwrap(), after);
 }
 
 #[tokio::test]
@@ -547,9 +553,29 @@ async fn user_create_reads_password_from_stdin() {
         ],
         "s3cret-from-stdin\n",
     );
+    let viewer = run(
+        &[
+            "user",
+            "create",
+            "--email",
+            "reader@example.test",
+            "--name",
+            "Reader",
+            "--account",
+            account,
+            "--role",
+            "viewer",
+        ],
+        "",
+    );
     let user: UserId = user.trim().parse().expect("prints the user id");
     let app = bootstrap(cfg, Boot::Use).await.unwrap();
     let mut tx = app.store.begin().await.unwrap();
+    let reader = tx
+        .memberships_for_user(viewer.trim().parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reader[0].profile, Builtin::Viewer.into());
     let stored = tx.get_user(user).await.unwrap().unwrap();
     assert!(verify_password(
         stored.password_hash.as_ref().unwrap(),
@@ -557,8 +583,8 @@ async fn user_create_reads_password_from_stdin() {
     ));
     let ms = tx.memberships_for_user(user).await.unwrap();
     assert_eq!(
-        (ms.len(), ms[0].is_default, ms[0].role),
-        (1, true, Role::Admin)
+        (ms.len(), ms[0].is_default, ms[0].profile),
+        (1, true, Builtin::Admin.into())
     );
 }
 
@@ -815,7 +841,7 @@ async fn new_passwords_pass_the_rules_of_every_account() {
     let app = common::app(dir.path()).await;
     let create = async |email: &str, password: &str, account: Option<AccountId>| {
         let password = Some(Secret(password.into()));
-        let role = account.map(|account| (account, Role::Sender));
+        let role = account.map(|account| (account, Builtin::Sender));
         create_user_with_password(&app, email, "U", password, role).await
     };
     let strict = create_account(&app, "Strict", None).await.unwrap();
@@ -890,4 +916,378 @@ async fn an_old_password_stays() {
     drop(tx);
     let new = parse_seed(&seed_yaml("Renamed Co", "new")).unwrap();
     assert!(apply_seed(&app, &new).await.is_err());
+}
+
+#[tokio::test]
+async fn seed_again_changes_no_member() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_again(common::config(dir.path())).await;
+}
+
+#[tokio::test]
+async fn postgres_seed_keeps_existing_membership() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    seed_again(config).await;
+    schema.drop().await;
+}
+
+async fn seed_again(config: signxline::config::Config) {
+    use sqlx::Connection;
+    let url = config.store.url.clone();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let mut seed = parse_seed(&seed_yaml("Example Co", "change-me-now")).unwrap();
+    apply_seed(&app, &seed).await.unwrap();
+    const OWN: &str = "INSERT INTO permission_profile (account_id, name, settings)
+                    SELECT account_id, 'Local', settings FROM permission_profile
+                    WHERE account_id = $1 AND builtin = 'admin' RETURNING id";
+    let id: i64 = if url.starts_with("sqlite:") {
+        let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query_scalar(OWN)
+            .bind(A1)
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+    } else {
+        let mut c = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query_scalar(OWN)
+            .bind(A1)
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+    };
+    let user = U1.parse().unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    let mut member = tx.memberships_for_user(user).await.unwrap().remove(0);
+    member.status = signxline_store::MemberStatus::Closed;
+    use signxline_core::rights::{ProfileSettings, Rights};
+    member.profile = signxline_store::Profile::Own {
+        id,
+        rights: Rights::of(&ProfileSettings::builtin(Builtin::Admin)),
+    };
+    tx.upsert_membership(&member).await.unwrap();
+    tx.commit().await.unwrap();
+    // Only the destination is listed. The old default must be locked too.
+    seed.accounts.clear();
+    seed.memberships.remove(0);
+    seed.memberships[0].default = true;
+    seed.users[0].name = "Renamed".into();
+    seed.users[0].password = None;
+    if url.starts_with("sqlite:") {
+        let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER preserve_member BEFORE UPDATE OF profile_id,status,added_at,closed_at
+             ON membership BEGIN SELECT RAISE(ABORT,'rewrote membership'); END",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        apply_seed(&app, &seed).await.unwrap();
+    } else {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM account_rights WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(A2)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let mut run = std::pin::pin!(apply_seed(&app, &seed));
+        let blocked = async {
+            let waiting = "SELECT EXISTS(SELECT FROM pg_stat_activity
+                           WHERE $1 = ANY(pg_blocking_pids(pid)))";
+            while !sqlx::query_scalar::<_, bool>(waiting)
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {}
+        };
+        tokio::select! {
+            result = &mut run => panic!("seed did not wait for rights: {result:?}"),
+            () = blocked => {}
+        }
+        // A1 precedes A2, and both must precede the user's name change.
+        let first: Option<String> = sqlx::query_scalar(
+            "SELECT account_id FROM account_rights WHERE account_id=$1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(A1)
+        .fetch_optional(&mut *blocker)
+        .await
+        .unwrap();
+        assert!(first.is_none());
+        sqlx::query("SELECT id FROM app_user WHERE id=$1 FOR SHARE NOWAIT")
+            .bind(U1)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        blocker.commit().await.unwrap();
+        run.await.unwrap();
+        pool.close().await;
+    }
+    let mut tx = app.store.begin().await.unwrap();
+    member.is_default = false;
+    assert!(
+        tx.memberships_any_status(user)
+            .await
+            .unwrap()
+            .contains(&member)
+    );
+    let active = tx.memberships_for_user(user).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(active[0].is_default);
+}
+
+#[tokio::test]
+async fn passwords_follow_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let mut yaml = String::from("users:\n");
+    for password in [
+        "first-password",
+        "first-password",
+        "second-password",
+        "first-password",
+    ] {
+        yaml.push_str(&format!(
+            "  - id: {U1}\n    name: One\n    email: one@example.test\n    password: {password}\n"
+        ));
+    }
+    let seed = parse_seed(&yaml).unwrap();
+    assert_eq!(apply_seed(&app, &seed).await.unwrap(), report(1, 2, 1));
+    let mut tx = app.store.begin().await.unwrap();
+    let user = tx.get_user(U1.parse().unwrap()).await.unwrap().unwrap();
+    assert!(verify_password(
+        &user.password_hash.unwrap(),
+        "first-password"
+    ));
+}
+
+async fn waiter(pool: &sqlx::PgPool, pid: i32) -> (i32, String) {
+    loop {
+        if let Some(row) = sqlx::query_as(
+            "SELECT pid, locktype FROM pg_locks
+             WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(pid)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        {
+            return row;
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_seed_keeps_concurrent_creators_key() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let pool = sqlx::PgPool::connect(&schema.url()).await.unwrap();
+    let mut creator = app.store.begin().await.unwrap();
+    let id = A1.parse().unwrap();
+    let key = app.keys.new_account_key().1;
+    creator
+        .insert_account(&signxline_store::Account {
+            id,
+            name: "Original".into(),
+            wrapped_key: key.clone(),
+            settings: serde_json::json!({}),
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let pid=sqlx::query_scalar("SELECT pid FROM pg_locks WHERE relation='account_rights'::regclass AND mode='RowExclusiveLock'").fetch_one(&pool).await.unwrap();
+    let seed = parse_seed(&format!("accounts:\n  - id: {A1}\n    name: Renamed")).unwrap();
+    let mut run = std::pin::pin!(apply_seed(&app, &seed));
+    tokio::select! {
+        result = &mut run => panic!("seed missed creator: {result:?}"),
+        _ = waiter(&pool, pid) => {}
+    }
+    creator.commit().await.unwrap();
+    assert_eq!(run.await.unwrap(), report(0, 1, 0));
+    let account = app
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .get_account(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.wrapped_key, key);
+    assert_eq!(account.name, "Renamed");
+    pool.close().await;
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn postgres_seeds_wait_in_order_and_recheck_passwords() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let pool = sqlx::PgPool::connect(&schema.url()).await.unwrap();
+    let mut seed = parse_seed(&seed_yaml("Example", "first-password")).unwrap();
+    seed.accounts.clear();
+    seed.memberships.clear();
+    seed.users[0].password = None;
+    apply_seed(&app, &seed).await.unwrap();
+    let mut other = parse_seed(&seed_yaml("Example", "first-password")).unwrap();
+    other.accounts.clear();
+    other.memberships.clear();
+    other.users[0].password = None;
+    other.users[0].name = "Second seed".into();
+    seed.users.reverse();
+    seed.users[0].name = "New name".into();
+    let password = Secret("second-password".into());
+    let hash = hash_password(&password).unwrap();
+    seed.users[0].password = Some(password);
+    let mut blocker = pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "UPDATE app_user SET password_hash=$1 WHERE id=$2 RETURNING pg_backend_pid()",
+    )
+    .bind(hash.expose())
+    .bind(U2)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let mut first = std::pin::pin!(apply_seed(&app, &seed));
+    let (waiting, _) = tokio::select! {
+        result = &mut first => panic!("seed missed password writer: {result:?}"),
+        row = waiter(&pool, pid) => row
+    };
+    // U1 comes last in the file, but must already be locked.
+    let free: Option<String> =
+        sqlx::query_scalar("SELECT id FROM app_user WHERE id=$1 FOR UPDATE SKIP LOCKED")
+            .bind(U1)
+            .fetch_optional(&mut *blocker)
+            .await
+            .unwrap();
+    assert!(free.is_none());
+    let mut second = std::pin::pin!(apply_seed(&app, &other));
+    tokio::select! {
+        result = &mut second => panic!("second seed did not wait: {result:?}"),
+        (_, kind) = waiter(&pool, waiting) => assert_eq!(kind, "advisory")
+    }
+    blocker.commit().await.unwrap();
+    let (a, b) = tokio::join!(first, second);
+    a.unwrap();
+    b.unwrap();
+    let user = app
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .get_user(U2.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(user.password_hash, Some(hash));
+    pool.close().await;
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn members_of_the_operator_end_invitations() {
+    let dir = tempfile::tempdir().unwrap();
+    operator_members(common::config(dir.path())).await;
+}
+
+#[tokio::test]
+async fn postgres_members_of_the_operator_end_invitations() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    operator_members(config).await;
+    schema.drop().await;
+}
+
+async fn operator_members(config: signxline::config::Config) {
+    let url = config.store.url.clone();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let mut seed = parse_seed(&seed_yaml("Example Co", "change-me-now")).unwrap();
+    let account: AccountId = A1.parse().unwrap();
+    let count = async |app: &App| {
+        let mut tx = app.store.begin().await.unwrap();
+        tx.account_changes(account).await.unwrap()
+    };
+    apply_seed(&app, &seed).await.unwrap();
+    let before = count(&app).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].1.action, "user.add");
+    assert_eq!(before[0].1.details["new"]["profile"], "admin");
+    assert!(before[0].1.actor.is_none());
+    apply_seed(&app, &seed).await.unwrap();
+    assert_eq!(count(&app).await.len(), 1);
+
+    let (first, second) = (UserId::new(), UserId::new());
+    const INVITE: &str = "INSERT INTO invitation(id,account_id,name,email,profile_id,added_at)
+        SELECT $1,account_id,'Guest',$2,id,$3 FROM permission_profile
+        WHERE account_id=$4 AND builtin='sender'";
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    for (id, email) in [(first, "Guest@example.test"), (second, "two@example.test")] {
+        let id = id.to_string();
+        if url.starts_with("sqlite:") {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let q = sqlx::query(INVITE).bind(id).bind(email).bind(now);
+            q.bind(A1).execute(&pool).await.unwrap();
+        } else {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let q = sqlx::query(INVITE).bind(id).bind(email).bind(now);
+            q.bind(A1).execute(&pool).await.unwrap();
+        }
+    }
+    let role = Some((account, Builtin::Viewer));
+    let made = create_user_with_password(&app, "guest@example.test", "Guest", None, role)
+        .await
+        .unwrap();
+    // A member whom the seed gives the address of an invitation.
+    // This account isn't in the file.
+    seed.users[0].email = "two@example.test".into();
+    seed.memberships.remove(0);
+    seed.accounts.remove(0);
+    apply_seed(&app, &seed).await.unwrap();
+    let seeded: UserId = U1.parse().unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    for (id, user) in [(first, made), (second, seeded)] {
+        assert_eq!(tx.resolve_user(account, id).await.unwrap(), Some(user));
+        let old = id.to_string();
+        let changes = tx.account_changes(account).await.unwrap();
+        let (_, change) = changes
+            .iter()
+            .find(|(_, c)| c.details["invitationId"] == old)
+            .unwrap();
+        assert_eq!(change.details["old"], "ActivationSent");
+        let expected = if user == made {
+            "user.add"
+        } else {
+            "user.invitation_end"
+        };
+        assert_eq!(change.action, expected);
+    }
+    let query = signxline_store::DirectoryQuery {
+        page: Some((0, 100)),
+        statuses: vec!["active".into(), "activationsent".into(), "closed".into()],
+        ..Default::default()
+    };
+    let page = tx.directory_any_status(account, &query).await.unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page.rows.iter().all(|u| !u.invited));
 }

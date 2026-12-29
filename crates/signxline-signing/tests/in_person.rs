@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_core::audit::Actor;
 use signxline_oauth::Clock;
-use signxline_store::{Role, User, UserStatus};
+use signxline_store::{Builtin, User, UserStatus};
 use time::Duration;
 
 on_both_databases! {
@@ -22,7 +22,7 @@ const HOST: &str = "hedda@example.test";
 async fn host(s: &Signing) -> User {
     s.advance(Duration::days(-1000));
     let user = s.env.add_user("Hedda Host", HOST).await;
-    s.env.add_member(user.id, s.env.a.id, Role::Sender).await;
+    s.env.add_member(user.id, s.env.a.id, Builtin::Sender).await;
     user
 }
 fn guest(id: u32, more: Value) -> Value {

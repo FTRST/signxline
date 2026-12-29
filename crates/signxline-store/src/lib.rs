@@ -6,11 +6,21 @@ mod blobs;
 mod bulk;
 mod completion;
 mod connect;
+mod directory;
 mod envelopes;
 mod error;
 mod jobs;
 mod migrate;
 mod model;
+mod profiles;
+pub use directory::{
+    AUTHORIZATION_KIND, Authorization, AuthorizationQuery, DirectoryGroup, DirectoryPage,
+    DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser, INVITATION_KIND, Invitation,
+    InvitationMail,
+};
+pub use profiles::{PermissionProfile, ProfileTx};
+mod rights;
+pub use rights::{Builtin, Held, MemberStatus, Permission, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
 pub mod postgres;
 mod seal;
@@ -47,13 +57,14 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Host,
-    Purge, RecipientRow, SourceDocument, Viewer,
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeKind,
+    EnvelopeRow, Host, Purge, RecipientRow, SourceDocument, TemplateFilter, TemplateOrder,
+    TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
-pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User, UserStatus};
+pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, User, UserStatus};
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
@@ -184,8 +195,25 @@ pub trait Store: Send + Sync {
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
 pub trait Tx:
-    ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx + AccountSettingsTx
+    ProfileTx
+    + DirectoryTx
+    + RightsTx
+    + ConnectTx
+    + SigningTx
+    + SealTx
+    + CompletionTx
+    + WorkflowTx
+    + BulkTx
+    + AccountSettingsTx
 {
+    /// One seed at a time.
+    async fn lock_seed(&mut self) -> Result<(), StoreError>;
+    /// Keeps the user as they are read next, until this transaction ends.
+    async fn lock_seed_user(&mut self, id: UserId) -> Result<(), StoreError>;
+    /// `false` if the account exists. It keeps its key: another one couldn't
+    /// open what is stored.
+    async fn insert_account(&mut self, account: &Account) -> Result<bool, StoreError>;
+
     /// The `settings` count for a new account only. Those of an account that exists
     /// stay, so that a rename from an older copy can't undo an admin's change.
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
@@ -213,10 +241,17 @@ pub trait Tx:
         &mut self,
         user: UserId,
     ) -> Result<Vec<(Membership, String)>, StoreError>;
-    /// Whether `user` is active and a member of `account`. If so, neither can
-    /// end before this transaction does.
-    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
-
+    /// Discover only the account IDs for ordered rights locking.
+    async fn membership_accounts_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<AccountId>, StoreError>;
+    async fn set_membership_default(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+        value: bool,
+    ) -> Result<(), StoreError>;
     async fn insert_blob_meta(&mut self, meta: &BlobMeta) -> Result<(), StoreError>;
     async fn get_blob_meta(
         &mut self,
@@ -480,6 +515,7 @@ pub trait Tx:
         &mut self,
         secret: [u8; 32],
         now: OffsetDateTime,
+        lock: bool,
     ) -> Result<Option<ConsoleGrant>, StoreError>;
 
     /// Stores a validated authorization request, bound to the session whose
@@ -631,9 +667,10 @@ pub trait Tx:
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopeRow>, StoreError> {
         Ok(self
-            .versioned_envelope(account, id, viewer)
+            .versioned_envelope(account, id, viewer, kind)
             .await?
             .map(|(row, _)| row))
     }
@@ -645,6 +682,7 @@ pub trait Tx:
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<(EnvelopeRow, u64)>, StoreError>;
     /// Writes every mutable column of `envelope` and adds one to `version`,
     /// only if the envelope is visible and its version is `expected`.
@@ -696,6 +734,7 @@ pub trait Tx:
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<u64>, StoreError>;
 
     /// The envelope's recipients by routing order, then recipient ID.
@@ -704,6 +743,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError>;
     /// False if the envelope is not visible. `Conflict` on a repeated
     /// recipient ID in the envelope or a repeated GUID anywhere.
@@ -713,6 +753,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Updates the recipient with the row's recipient ID; its GUID stays. A
     /// new name, address, client user ID or access code hash raises
@@ -728,6 +769,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the recipient with everything of theirs, and the `blob` rows of
     /// their adopted signatures that nothing else refers to. False if there is
@@ -738,6 +780,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// The envelope's documents by order, then document ID.
@@ -746,6 +789,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentRow>, StoreError>;
     /// False if the envelope is not visible, or the row's blob or its
     /// source's is not the account's. `Conflict` on a repeated document ID, or on a blob that
@@ -756,6 +800,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Moves a document to another place in the envelope's order.
     async fn order_document(
@@ -765,6 +810,7 @@ pub trait Tx:
         envelope: EnvelopeId,
         document_id: u32,
         order: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Points the document with the row's ID at the row's blob and metadata,
     /// deletes the old `blob` row and returns its meta, in this transaction.
@@ -777,6 +823,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError>;
     /// Points the document at the PDF it was converted to, the row's blob
     /// and metadata, and keeps the blob and extension it had as its source,
@@ -790,6 +837,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the document and its `blob` row and returns the blob's meta,
     /// in this transaction. `None` if there is no such document or the
@@ -800,6 +848,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError>;
 
     /// The envelope's custom fields by field ID.
@@ -808,6 +857,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<CustomFieldRow>, StoreError>;
     /// False if the envelope is not visible. `Conflict` on a repeated field
     /// ID or name in the envelope.
@@ -817,6 +867,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         field: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Updates the field with the row's field ID. False if there is none or
     /// the envelope is not visible. `Conflict` on a name taken in the
@@ -827,6 +878,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         field: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// False if there is no such field or the envelope is not visible.
     async fn delete_custom_field(
@@ -835,6 +887,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         field_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Appends the event to its envelope's chain. False if the envelope is
@@ -844,6 +897,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         event: &AuditEventRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// The envelope's event with the highest `seq`.
     async fn last_audit_event(
@@ -851,6 +905,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<AuditEventRow>, StoreError>;
     /// The envelope's events by `seq`.
     async fn audit_events(
@@ -858,8 +913,46 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError>;
 
+    /// The template's row, if the template is visible to `viewer`.
+    async fn template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+    ) -> Result<Option<TemplateRow>, StoreError>;
+    /// Writes the template's row on create: `name`, `description`, who changed
+    /// it and when. False if the template is not visible.
+    async fn insert_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes the row's `name`, `description`, who changed it and when; never
+    /// `last_used_at`. False if the template is not visible.
+    async fn update_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    /// Writes only `last_used_at` on use, and never an earlier time than it has. False if hidden or in the recycle bin.
+    async fn use_template(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
     /// People still expected to act at the current routing order.
     async fn next_people(
         &mut self,
@@ -879,6 +972,15 @@ pub trait Tx:
         viewer: &Viewer,
         filter: &EnvelopeFilter,
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    /// The account's templates visible to `viewer` that match `filter`, with
+    /// their `template` rows, sorted as `filter` says and then by ID, from
+    /// `filter.start`, at most `filter.count`; and how many match in all.
+    async fn list_templates(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &TemplateFilter,
+    ) -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError>;
 
     // ---------------------------------------------------- consumer disclosure
 
@@ -916,6 +1018,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopePrepRow>, StoreError>;
     /// Writes the envelope's preparation state. False if it is not visible.
     async fn set_envelope_prep(
@@ -924,6 +1027,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// The preparation state of the envelope's documents, by order, then
     /// document ID.
@@ -932,6 +1036,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentPrepRow>, StoreError>;
     /// Writes the preparation state of the document with the row's ID, in
     /// one `UPDATE` of its row (which locks it on PostgreSQL). False if
@@ -945,6 +1050,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &DocumentPrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// The document's stored pages, by page number.
@@ -954,6 +1060,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Vec<PageRow>, StoreError>;
     /// Inside a preparation's transaction (spec §8.2, §9.1): keeps the
     /// stored pages, and their `pageId`s, when their count and sizes (as
@@ -971,6 +1078,7 @@ pub trait Tx:
         envelope: EnvelopeId,
         document_id: u32,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Stores the page list a read derived from `opened_blob` (spec §8.2),
     /// only if that blob is still the document's current one (its working
@@ -985,6 +1093,7 @@ pub trait Tx:
     /// [`InsertPages::BlobNotCurrent`]. Some rows but not all (a list mixed
     /// with one committed meanwhile) is a `Db` error: the caller rolls
     /// back, and no list is stored in part.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_pages_if_none(
         &mut self,
         account: AccountId,
@@ -993,6 +1102,7 @@ pub trait Tx:
         document_id: u32,
         opened_blob: BlobId,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError>;
     /// Deletes the document's page list; call it after the `UPDATE` of the
     /// document row. Returns how many pages it deleted.
@@ -1002,6 +1112,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError>;
 
     /// The envelope's tabs that match `filter`, by `seq`.
@@ -1010,11 +1121,13 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
         filter: &TabFilter,
     ) -> Result<Vec<TabRow>, StoreError>;
     /// The recipient's radio group on `document_id` named `group_name`,
     /// compared byte for byte (SQL `=` under the default collation, never a
     /// case fold).
+    #[allow(clippy::too_many_arguments)]
     async fn find_radio_group(
         &mut self,
         account: AccountId,
@@ -1023,6 +1136,7 @@ pub trait Tx:
         recipient_id: u32,
         group_name: &str,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError>;
     /// Inserts the tab with the next `seq` of the envelope, whatever the
     /// row says. False if the envelope is not visible, or the row names a
@@ -1035,6 +1149,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab: &TabRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Writes the document, position, label, value, flags, order and props
     /// of the tab with the row's `tab_id`; its type, recipient, group,
@@ -1052,6 +1167,7 @@ pub trait Tx:
         envelope: EnvelopeId,
         tab: &TabRow,
         detach: Detach,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Gives a fixed tab another holder. A group's radios are moved one by
     /// one with it.
@@ -1062,6 +1178,7 @@ pub trait Tx:
         envelope: EnvelopeId,
         tab_id: TabId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the tab (a group with its radios). A tab placed from a
     /// source that leaves no tab placed from it sets the source `deleted`;
@@ -1074,6 +1191,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Deletes the placed tabs `placed` names (see [`Placed`]) and returns
     /// how many.
@@ -1083,6 +1201,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         placed: Placed,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError>;
 
     /// The envelope's anchor sources, by source ID.
@@ -1091,6 +1210,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AnchorSourceRow>, StoreError>;
     /// False if the envelope is not visible, or the row names a group that
     /// is not a radio group of the envelope. `Conflict` on a repeated
@@ -1101,6 +1221,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         source: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Writes the sent fields (not the anchor) of the source `source_id`
     /// unless it is `deleted`. False otherwise. The tabs placed from it
@@ -1112,6 +1233,7 @@ pub trait Tx:
         envelope: EnvelopeId,
         source_id: TabId,
         source: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Sets the `pending` source `source_id` `deleted`; for an anchored
     /// radio, its group goes as `delete_tab` of its last radio would take
@@ -1122,6 +1244,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Sets the source's state. A `deleted` source stays deleted: false.
     /// An anchored radio set `absent` takes its group, and with it the
@@ -1134,6 +1257,7 @@ pub trait Tx:
         envelope: EnvelopeId,
         source_id: TabId,
         state: SourceState,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// First locks the document row (`FOR UPDATE` on PostgreSQL), then
@@ -1150,8 +1274,10 @@ pub trait Tx:
         envelope: EnvelopeId,
         document_id: u32,
         derived: Derived,
+        kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError>;
     /// The cached image of `page` of `rendered_blob` at `width` pixels.
+    #[allow(clippy::too_many_arguments)]
     async fn page_image(
         &mut self,
         account: AccountId,
@@ -1160,6 +1286,7 @@ pub trait Tx:
         rendered_blob: BlobId,
         page: u32,
         width: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError>;
     /// One conditional insert, `ON CONFLICT DO NOTHING`: only if the
     /// row's `rendered_blob_id` is the document's current blob (its
@@ -1173,6 +1300,7 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         image: &PageImageRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
 
     /// Purges the draft `envelope` of the account deleted at `deleted_at`
@@ -1211,6 +1339,10 @@ pub trait Tx:
         blobs: &[(AccountId, BlobId)],
     ) -> Result<HashSet<BlobId>, StoreError>;
 
+    async fn commit_for(self: Box<Self>, held: Held) -> Result<(), StoreError> {
+        self.check_lock(&held.lock)?;
+        self.commit().await
+    }
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
 }

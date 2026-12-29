@@ -8,7 +8,7 @@ use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
 use signxline_store::{DueRow, UserStatus, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {date_variants, dispatch, two_constraints, texts_are_settled, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
+on_both_databases! {scheduled_send_of_a_closed_user_is_a_draft_again,send_lost_before_the_hold_is_released,date_variants, dispatch, two_constraints, texts_are_settled, replaced_when_ready, cancelled, sender_loss, loss_in_a_pause, restricted_loss, draft_schedule, passed_date, voided, late_dispatch_edit,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -310,6 +310,77 @@ async fn cancelled() {
     assert_eq!(whole(&e, id, Method::DELETE, None).await.0, 200);
     assert_eq!(whole(&e, id, Method::GET, None).await.0, 404);
     assert!(e.faults.mails().is_empty());
+}
+
+async fn revoke(e: &Env, close: bool) {
+    let mut tx = e.store.begin().await.unwrap();
+    tx.change_rights(e.a.id).await.unwrap();
+    let mut m = tx
+        .memberships_for_user(e.sender_a.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.account_id == e.a.id)
+        .unwrap();
+    if close {
+        m.status = signxline_store::MemberStatus::Closed;
+    } else {
+        m.profile = signxline_store::Builtin::Viewer.into();
+    }
+    tx.upsert_membership(&m).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn scheduled_send_of_a_closed_user_is_a_draft_again() {
+    let e = env().await;
+    let id = armed(&e, hour()).await;
+    revoke(&e, true).await;
+    e.clock.advance(Duration::hours(1));
+    let row = timers(&e).await.remove(0);
+    during_rights_change(&e, run(&e, &row)).await;
+    assert!(
+        e.faults
+            .order
+            .lock()
+            .unwrap()
+            .starts_with(&["share_rights", "lock_due", "rights_of"])
+    );
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
+    let audit = e.audit_records(id).await;
+    let cancel = audit
+        .iter()
+        .find(|r| r.action == "workflow_cancel")
+        .unwrap();
+    assert_eq!(cancel.details["reason"], "sender_inactive");
+}
+
+async fn send_lost_before_the_hold_is_released() {
+    let e = env().await;
+    let mut both = hour();
+    both["workflowStatus"] = json!("paused");
+    let id = armed(&e, both).await;
+    e.clock.advance(Duration::hours(1));
+    run(&e, &timers(&e).await[0]).await;
+    revoke(&e, false).await;
+    let admin = e.token_a(&e.admin_a).await;
+    let got = e
+        .on_envelope(
+            ("Envelopes_PutEnvelope", Method::PUT),
+            id,
+            "",
+            &admin,
+            Some(&json!({"workflow":{"workflowStatus":"in_progress"}})),
+        )
+        .await;
+    assert_eq!(got.0, 200, "{got:?}");
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
+    assert_eq!(e.faults.mails()[0].kind, MailKind::NotSent);
+    let audit = e.audit_records(id).await;
+    let cancel = audit
+        .iter()
+        .find(|r| r.action == "workflow_cancel")
+        .unwrap();
+    assert_eq!(cancel.details["reason"], "sender_lacks_send");
 }
 
 async fn disable_sender(e: &Env) {

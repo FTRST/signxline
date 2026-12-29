@@ -34,7 +34,7 @@ use crate::write::millis;
 
 mod worker;
 pub use worker::bulk_job;
-pub(crate) use worker::finish_copy;
+pub(crate) use worker::{claim_copy, copy_authority, finish_copy};
 
 /// The most copies in a list.
 pub const MAX_COPIES: usize = 1000;
@@ -295,7 +295,7 @@ fn check_list(input: ListInput) -> Result<(String, String), ApiError> {
 pub(crate) fn owner(caller: &Caller) -> Owner {
     Owner {
         account: caller.account.id,
-        user: caller.viewer.user,
+        user: caller.viewer.owner,
     }
 }
 
@@ -367,13 +367,14 @@ pub(crate) async fn post_list(
         created_at: now,
     };
     let mut tx = begin(&state).await?;
+    let held = caller.hold(&mut *tx).await?;
     tx.insert_bulk_list(owner, &list)
         .await
         .map_err(store_error)?;
     tx.audit_bulk(owner, list.id, "list_created", now)
         .await
         .map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok((StatusCode::CREATED, list_view(&list)?))
 }
 
@@ -402,6 +403,7 @@ pub(crate) async fn put_list(
     let (name, copies) = check_list(input)?;
     let now = millis(now_millis(&*state.oauth.clock));
     let mut tx = begin(&state).await?;
+    let held = caller.hold(&mut *tx).await?;
     let found = tx.replace_bulk_list(owner, id, &name, &copies).await;
     if !found.map_err(store_error)? {
         return Err(ApiError::BulkSendListNotFound);
@@ -410,7 +412,7 @@ pub(crate) async fn put_list(
         .await
         .map_err(store_error)?;
     let list = tx.bulk_list(owner, id).await.map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     list_view(&list.ok_or(ApiError::BulkSendListNotFound)?)
 }
 
@@ -423,6 +425,7 @@ pub(crate) async fn delete_list(
     let (owner, id) = (owner(&caller), list_id(&params)?);
     let now = millis(now_millis(&*state.oauth.clock));
     let mut tx = begin(&state).await?;
+    let held = caller.hold(&mut *tx).await?;
     if !tx.delete_bulk_list(owner, id).await.map_err(store_error)? {
         return Err(ApiError::BulkSendListNotFound);
     }
@@ -430,7 +433,7 @@ pub(crate) async fn delete_list(
         .await
         .map_err(store_error)?;
     let lists = tx.bulk_lists(owner).await.map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     summaries(owner, lists)
 }
 
@@ -622,6 +625,7 @@ async fn submit(
     let id = list_id(&params)?;
     let owner = owner(caller);
     let mut tx = begin(state).await?;
+    let held = caller.hold(&mut *tx).await?;
     let list = tx
         .bulk_list(owner, id)
         .await
@@ -650,7 +654,12 @@ async fn submit(
                 .await
                 .map_err(store_error)?;
             if !tx
-                .lock_envelope(owner.account, &caller.viewer, envelope)
+                .lock_envelope(
+                    owner.account,
+                    &caller.viewer,
+                    envelope,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .map_err(store_error)?
             {
@@ -719,7 +728,7 @@ async fn submit(
             tx.audit_bulk(owner, batch.id, "send", batch.submitted_at)
                 .await
                 .map_err(store_error)?;
-            tx.commit().await.map_err(store_error)?;
+            tx.commit_for(held).await.map_err(store_error)?;
             return Ok((
                 StatusCode::CREATED,
                 Json(
@@ -803,10 +812,15 @@ pub(crate) async fn get_batch_envelopes(
     }
     let page = crate::list::common_filter(None, None, None, count.as_deref(), start.as_deref())?;
     let filter = signxline_store::EnvelopeFilter {
+        kind: signxline_store::EnvelopeKind::Envelope,
+        newest_first: false,
+        from: None,
+        to: None,
+        statuses: None,
         ids: Some(copies.iter().map(|c| c.child).collect()),
         folders: Some(crate::folders::FOLDERS.to_vec()),
+        start: 0,
         count: MAX_COPIES as u32,
-        ..Default::default()
     };
     let (rows, total) = tx
         .list_envelopes(caller.account.id, &caller.viewer, &filter)

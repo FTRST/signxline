@@ -793,7 +793,7 @@ pub(crate) async fn read(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let current = Current::read(&mut *tx, state, caller.account.id).await?;
     tx.rollback().await.map_err(store_error)?;
-    Ok(current.answer(caller.viewer.admin))
+    Ok(current.answer(caller.viewer.is_admin()))
 }
 
 /// `Settings_GetSettings`.
@@ -853,7 +853,7 @@ pub(crate) async fn body_of(req: Request) -> Result<Bytes, ApiError> {
 }
 
 pub(crate) fn admin_only(caller: &Caller) -> Result<(), ApiError> {
-    if caller.viewer.admin {
+    if caller.viewer.is_admin() {
         Ok(())
     } else {
         Err(ApiError::UserLacksPermissions)
@@ -870,6 +870,7 @@ async fn write(
 ) -> Result<Map<String, Value>, ApiError> {
     let account = caller.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     // Before anything is read, so that no other admin's change is lost.
     let locked = tx.lock_account_settings(account).await;
     locked.map_err(store_error)?;
@@ -898,7 +899,7 @@ async fn write(
     };
     let recorded = tx.append_account_change(&change).await;
     recorded.map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     tracing::info!(%account, user = %user.id, properties = %names, "account settings changed");
     Ok(current.answer(true))
 }

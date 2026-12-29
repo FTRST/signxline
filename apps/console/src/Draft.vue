@@ -58,7 +58,7 @@ function store() {
   <template v-else>
   <Review v-if="reviewing" :work="work" @close="close" @show="show" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" @sent="emit('sent', $event)" />
   <div v-show="!reviewing">
-  <Documents v-if="work.base && allowed(work.base.rights, 'files')" :work="work" @lost="emit('lost')" />
+  <Documents v-if="work.base && (allowed(work.base.rights, 'files') || allowed(work.base.rights, 'organize'))" :work="work" @lost="emit('lost')" />
   <People v-if="work.base && allowed(work.base.rights, 'people')" :work="work" @lost="emit('lost')" />
   <Pages v-if="work.base?.documents.length" ref="pages" :snapshot="work.base" :work="work" @lost="emit('lost')" @unavailable="emit('unavailable')" @stale="emit('stale')" />
   <p v-for="edit in removed" :key="edit.id" role="alert">

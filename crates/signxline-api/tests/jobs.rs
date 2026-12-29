@@ -33,7 +33,7 @@ use signxline_api::{ApiConfig, BuildId};
 use signxline_core::envelope::Folder;
 use signxline_core::geometry::PageBox;
 use signxline_core::{AccountId, EnvelopeId, JobId};
-use signxline_store::{Account, JobStatus, NewJob, Role};
+use signxline_store::{Account, Builtin, JobStatus, NewJob};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
@@ -78,7 +78,12 @@ fn payload(e: &Env, id: EnvelopeId, deleted_at: OffsetDateTime) -> Value {
 async fn exists(e: &Env, id: EnvelopeId) -> bool {
     let mut tx = e.store.begin().await.unwrap();
     let row = tx
-        .get_envelope(e.a.id, id, &e.admin_viewer())
+        .get_envelope(
+            e.a.id,
+            id,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -406,7 +411,12 @@ fn prepare_payloads(e: &Env) -> Vec<Value> {
 async fn stored_error(e: &Env, id: EnvelopeId) -> Option<(String, u32)> {
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -418,7 +428,12 @@ async fn stored_error(e: &Env, id: EnvelopeId) -> Option<(String, u32)> {
 async fn mark(e: &Env, id: EnvelopeId) -> Option<String> {
     let mut tx = e.store.begin().await.unwrap();
     let preps = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -673,9 +688,9 @@ async fn job_trusts_payload_only_as_the_sender() {
     assert_eq!(truth["senderUserId"], e.sender_a.id.to_string());
 
     let other = e.add_user("Other", "other-sender@example.test").await;
-    e.add_member(other.id, e.a.id, Role::Sender).await;
+    e.add_member(other.id, e.a.id, Builtin::Sender).await;
     let user_b = e.add_user("User B", "user-b@example.test").await;
-    e.add_member(user_b.id, e.b.id, Role::Sender).await;
+    e.add_member(user_b.id, e.b.id, Builtin::Sender).await;
     let with = |key: &str, value: String| {
         let mut payload = truth.clone();
         payload[key] = json!(value);
@@ -708,16 +723,22 @@ async fn set_prep(e: &Env, id: EnvelopeId, error: Option<(String, u32)>, blocked
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
     let mut prep = tx
-        .envelope_prep(e.a.id, &viewer, id)
+        .envelope_prep(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .unwrap();
     prep.preparation_error = error;
     prep.preparation_blocked = blocked;
     assert!(
-        tx.set_envelope_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_envelope_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }

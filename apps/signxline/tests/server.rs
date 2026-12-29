@@ -13,7 +13,7 @@ use signxline::server::{metrics_router, router};
 use signxline::{Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, UserId};
 use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
-use signxline_store::{Account, KeyPurpose, Membership, Role, User, UserStatus};
+use signxline_store::{Account, Builtin, KeyPurpose, Membership, User, UserStatus};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
 
@@ -180,7 +180,10 @@ async fn serve_merges_restapi() {
         user_id: user.id,
         account_id: account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

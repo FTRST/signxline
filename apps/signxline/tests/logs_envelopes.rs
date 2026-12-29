@@ -49,7 +49,9 @@ use signxline::server::router;
 use signxline_api::ApiError;
 use signxline_core::{AccountId, IntegrationKeyId, UserId};
 use signxline_oauth::{SystemClock, TokenKeys, random};
-use signxline_store::{Account, IntegrationKey, Membership, Role, RsaPublicKey, User, UserStatus};
+use signxline_store::{
+    Account, Builtin, IntegrationKey, Membership, RsaPublicKey, User, UserStatus,
+};
 use time::OffsetDateTime;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -329,7 +331,10 @@ async fn create_logs_no_document_or_code() {
         user_id: user.id,
         account_id: account,
         is_default: true,
-        role: Role::Admin,
+        profile: Builtin::Admin.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -548,7 +553,10 @@ async fn api() -> Api {
         user_id: user.id,
         account_id: account,
         is_default: true,
-        role: Role::Admin,
+        profile: Builtin::Admin.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

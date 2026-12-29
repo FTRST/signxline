@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 23, or settings>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <1 to 28, or settings>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -311,17 +311,20 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
   keep(...keySecrets(app.privateKey));
   const [account, user, key] = [randomUUID(), randomUUID(), randomUUID()];
   const observer = randomUUID();
+  const viewer = randomUUID();
   const scopes = ["signature", "impersonation"];
   // JSON is YAML too.
   const seed = {
     accounts: [{ id: account, name: "Conformance" }],
     users: [{ id: user, ...HOST },
-      { id: observer, email: "observer@example.test", name: "Other Admin" }],
-    memberships: [{ user, account, default: true, role: "admin" }, { user: observer, account, default: true, role: "admin" }],
+      { id: observer, email: "observer@example.test", name: "Other Admin" },
+      { id: viewer, email: "viewer@example.test", name: "Group Member" }],
+    memberships: [{ user, account, default: true, role: "admin" }, { user: observer, account, default: true, role: "admin" },
+      { user: viewer, account, default: true, role: "viewer" }],
     integration_keys: [
-      { id: key, account, name: "Conformance", scopes, rsa_keys: [{ kid: randomUUID(), pem: app.publicKey }] },
+      { id: key, account, name: "Conformance", scopes, redirect_uris: ["https://return.example.test/agent"], rsa_keys: [{ kid: randomUUID(), pem: app.publicKey }] },
     ],
-    consents: [{ user, key, scopes }, { user: observer, key, scopes }],
+    consents: [{ user, key, scopes }, { user: observer, key, scopes }, { user: viewer, key, scopes }],
   };
   await writeFile(join(server, "seed.json"), JSON.stringify(seed));
   let config = await readFile(join(here, "server.yaml"), "utf8");
@@ -333,7 +336,7 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
   }
   await writeFile(join(server, "config.yaml"), config);
   await writeFile(join(trust, "app.key"), app.privateKey);
-  await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, observer, integrationKey: key }));
+  await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, observer, viewer, integrationKey: key }));
   // The containers' users are others than the one who runs this. The folder
   // above is closed to everybody else on this machine.
   for (const folder of [server, trust]) {
@@ -447,6 +450,7 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
   const entry = { part, level, tests: [], log: `logs/${scenario}-${language}-${part}${level ? "-" + level : ""}.txt` };
   const lines = [];
   const log = (line) => lines.push(line.trimEnd());
+  if (scenario === 28) log("Example 43: web app not run.");
   const start = Date.now();
   const call = driverOf(container, scenario, { returnUrl, account: app.account, token: api.token, log });
   let result = "pass";
@@ -747,8 +751,8 @@ function parse(args) {
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[0-3])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 23, and there is ${Object.keys(OWN).join(", ")}`);
+  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[0-8])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 28, and there is ${Object.keys(OWN).join(", ")}`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");

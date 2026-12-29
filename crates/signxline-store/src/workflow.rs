@@ -146,7 +146,14 @@ pub trait WorkflowTx: Send {
         guid: signxline_core::RecipientIdGuid,
         cursor: Option<&NoticeCursor>,
     ) -> Result<(), StoreError>;
-    async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError>;
+    async fn lock_due(
+        &mut self,
+        lock: &crate::RightsLock,
+        key: &DueKey,
+    ) -> Result<Option<DueRow>, StoreError>;
+    /// Replacing a deadline already holds the envelope.
+    async fn due_under_envelope_lock(&mut self, key: &DueKey)
+    -> Result<Option<DueRow>, StoreError>;
     async fn allocate_due(&mut self, key: &DueKey) -> Result<i64, StoreError>;
     async fn save_due(&mut self, row: &DueRow) -> Result<(), StoreError>;
     async fn take_due(&mut self, row: &DueRow) -> Result<bool, StoreError>;

@@ -21,6 +21,8 @@ hosts:
   rest: [localhost]
 convert:
   gotenberg_url: http://gotenberg:3000
+# Public sign-in address for invitation links
+oauth_url: https://localhost:8443
 # Where recipients sign. In use, give it a host of its own.
 signing:
   url: https://localhost:8443

@@ -17,8 +17,8 @@ test("weekly issue accepts only known cells", () => {
   const body = script.match(/function validate\(cells\) \{[\s\S]*?\n          \}/)[0];
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
-  validate([cell]);
-  for (const change of [{ scenario: 24 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
+  validate([cell, { ...cell, scenario: 28 }]);
+  for (const change of [{ scenario: 29 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
     assert.throws(() => validate([{ ...cell, ...change }]));
   }
 });
@@ -60,10 +60,10 @@ test("weekly recipes use the selected SDK and commit for every language", async 
   assert.ok(java.includes("docusign-rooms-java"));
 });
 
-test("all eight faults still apply to the current harness", async t => {
+test("all nine faults still apply to the current harness", async t => {
   const { cases, inject } = await import("../selftest.mjs");
   const { cpSync, mkdtempSync, rmSync } = await import("node:fs");
-  assert.equal(cases.length, 8);
+  assert.equal(cases.length, 9);
   for (const fault of cases) {
     const dir = mkdtempSync("fault-test-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));

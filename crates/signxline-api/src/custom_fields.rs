@@ -30,7 +30,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::caller_id;
-use signxline_store::{AccountFields, CustomFieldRow};
+use signxline_store::{AccountFields, CustomFieldRow, EnvelopeKind};
 
 use crate::account_fields::{highest_own, keep_filled, next_own};
 use crate::envelopes::{client_ip, optional_json_body, path_envelope_id};
@@ -74,7 +74,7 @@ impl<F: DeserializeOwned + Default> RequestBody for CustomFieldsInput<F> {
     const CONTRACT: ContractType = ContractType::EnvelopeCustomFields;
 }
 
-fn read_fields<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
+pub(crate) fn read_fields<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
     let body = Body::new(bytes, T::CONTRACT)?;
 
     body.parse()
@@ -280,8 +280,17 @@ pub async fn get_custom_fields(
     params: Result<RawPathParams, RawPathParamsRejection>,
 ) -> Result<Json<CustomFieldsResponse>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
+    get_custom_fields_of(&state, &caller, (envelope_id, EnvelopeKind::Envelope)).await
+}
+
+/// The custom fields of the envelope or template `subject` names.
+pub(crate) async fn get_custom_fields_of(
+    state: &ApiState,
+    caller: &Caller,
+    (id, kind): (EnvelopeId, EnvelopeKind),
+) -> Result<Json<CustomFieldsResponse>, ApiError> {
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, None);
+    let target = Target::of(kind, state, &writer, id, None);
     let fresh = Fresh::load(&target).await?;
     Ok(Json(response(&fresh.custom_fields)))
 }
@@ -297,10 +306,23 @@ pub async fn add_custom_fields(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let input: CustomFieldsInput = read_fields(&optional_json_body(req).await?)?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    add_custom_fields_to(&state, &caller, subject, client_ip, input).await
+}
+
+/// Adds the custom fields of `input` to the envelope or template `subject`
+/// names, as [`add_custom_fields`] does.
+pub(crate) async fn add_custom_fields_to(
+    state: &ApiState,
+    caller: &Caller,
+    (id, kind): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    input: CustomFieldsInput,
+) -> Result<(StatusCode, Json<CustomFieldsResponse<CustomFieldItem>>), ApiError> {
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip);
+    let target = Target::of(kind, state, &writer, id, client_ip);
     let answer = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| add(&items, fresh)).await?;
     Ok((StatusCode::CREATED, Json(answer)))
 }
@@ -316,10 +338,23 @@ pub async fn update_custom_fields(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let input: CustomFieldsInput = read_fields(&optional_json_body(req).await?)?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    update_custom_fields_of(&state, &caller, subject, client_ip, input).await
+}
+
+/// Changes the custom fields of the envelope or template `subject` names, as
+/// [`update_custom_fields`] does.
+pub(crate) async fn update_custom_fields_of(
+    state: &ApiState,
+    caller: &Caller,
+    (id, kind): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    input: CustomFieldsInput,
+) -> Result<Json<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip);
+    let target = Target::of(kind, state, &writer, id, client_ip);
     let answer =
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| update(&items, fresh)).await?;
     Ok(Json(answer))
@@ -336,10 +371,23 @@ pub async fn delete_custom_fields(
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
     let input: CustomFieldsInput<CustomFieldRef> = read_fields(&optional_json_body(req).await?)?;
+    let subject = (envelope_id, EnvelopeKind::Envelope);
+    delete_custom_fields_of(&state, &caller, subject, client_ip, input).await
+}
+
+/// Deletes the custom fields `input` lists from the envelope or template
+/// `subject` names, as [`delete_custom_fields`] does.
+pub(crate) async fn delete_custom_fields_of(
+    state: &ApiState,
+    caller: &Caller,
+    (id, kind): (EnvelopeId, EnvelopeKind),
+    client_ip: Option<String>,
+    input: CustomFieldsInput<CustomFieldRef>,
+) -> Result<Json<CustomFieldsResponse<CustomFieldItem>>, ApiError> {
     let items = named(input, |f| f.field_id.as_deref());
     check_count(&items)?;
     let writer = caller.writer();
-    let target = Target::new(&state, &writer, envelope_id, client_ip);
+    let target = Target::of(kind, state, &writer, id, client_ip);
     let answer =
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| delete(&items, fresh)).await?;
     Ok(Json(answer))

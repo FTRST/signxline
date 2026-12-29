@@ -20,11 +20,12 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use signxline_core::{
-    AccountId,
+    AccountId, EnvelopeId,
     envelope::{EnvelopeStatus, caller_id},
 };
 use signxline_store::{
-    DocumentRow, DownloadKind, DownloadSession, DownloadTarget, SealedKind as Kind, Tx,
+    DocumentRow, DownloadKind, DownloadSession, DownloadTarget, EnvelopeKind, SealedKind as Kind,
+    Tx,
 };
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -126,19 +127,51 @@ pub async fn get_document(
         crate::routes::Operation::DocumentsGetDocument,
     )?;
     let id = path_envelope_id(&params)?;
+    get_document_of(
+        &state,
+        &caller,
+        (id, EnvelopeKind::Envelope),
+        &params,
+        query,
+        req,
+    )
+    .await
+}
+
+/// `Documents_GetDocument` on the envelope or template `subject`. A template
+/// isn't prepared (D-0218): only its documents one by one can be read, as
+/// they were stored; `combined`, `archive` and `certificate` are refused by
+/// name.
+pub(crate) async fn get_document_of(
+    state: &ApiState,
+    caller: &Caller,
+    (id, kind): (EnvelopeId, EnvelopeKind),
+    params: &Result<RawPathParams, RawPathParamsRejection>,
+    query: Result<Query<DocumentQuery>, QueryRejection>,
+    req: Request,
+) -> Result<Response, ApiError> {
     let writer = caller.writer();
-    let t = Target::new(&state, &writer, id, client_ip(&req));
+    let t = Target::of(kind, state, &writer, id, client_ip(&req));
     let base64 = req
         .headers()
         .get("content-transfer-encoding")
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"base64"));
     serve(t, base64, None, || {
         let asked = Asked::parse(
-            path_param(&params, "documentId")?,
+            path_param(params, "documentId")?,
             query
                 .as_ref()
                 .map_err(|_| ApiError::InvalidRequestParameter)?,
         )?;
+        if kind == EnvelopeKind::Template {
+            let field = match asked {
+                Asked::Single(_) => return Ok(asked),
+                Asked::Combined(_) => "combined",
+                Asked::Archive => "archive",
+                Asked::Certificate => "certificate",
+            };
+            return Err(ApiError::NotImplementedInThisRelease { field });
+        }
         Ok(asked)
     })
     .await
@@ -237,8 +270,12 @@ async fn serve(
     let mut previous = None;
     loop {
         let mut tx = state.store.begin().await.map_err(store_error)?;
-        if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
-            return Err(ApiError::EnvelopeDoesNotExist);
+        if !tx
+            .lock_envelope(a, v, id, t.kind)
+            .await
+            .map_err(store_error)?
+        {
+            return Err(t.missing());
         }
         match crate::timers::expire_if_due(&mut *tx, state, a, id).await? {
             crate::timers::Gate::Expired => {
@@ -331,24 +368,51 @@ async fn serve(
         .await
         .map_err(|_| ApiError::Internal)??;
 
-        // Only a committed, completed envelope can reach this write. In particular
-        // a preview cannot change the head being signed by a completion worker.
-        if sealed {
+        // Preparation can outlive a grant, even for a preview.
+        if sealed || t.writer.check.is_some() {
             let mut tx = state.store.begin().await.map_err(store_error)?;
-            if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
-                return Err(ApiError::EnvelopeDoesNotExist);
+            let mut current = *v;
+            let held = if let Some(check) = t.writer.check {
+                let h = check
+                    .hold_current(&mut *tx, a, *v, Some(&*state.oauth.clock))
+                    .await?;
+                if download.is_none() {
+                    current.scope = h.scope;
+                }
+                Some(h)
+            } else {
+                None
+            };
+            if !tx
+                .lock_envelope(a, &current, id, t.kind)
+                .await
+                .map_err(store_error)?
+            {
+                return Err(t.missing());
             }
-            t.stamp();
-            append_audit(
-                &mut *tx,
-                &t,
-                vec![(
-                    audit_effect("downloaded", Default::default()),
-                    EnvelopeStatus::Completed,
-                )],
-            )
-            .await?;
-            tx.commit().await.map_err(store_error)?;
+            // A preview must leave the head being signed alone.
+            if sealed {
+                t.stamp();
+                append_audit(
+                    &mut *tx,
+                    &t,
+                    vec![(
+                        audit_effect("downloaded", Default::default()),
+                        EnvelopeStatus::Completed,
+                    )],
+                )
+                .await?;
+            }
+            if held.as_ref().is_some_and(|h| {
+                h.permission.is_some() && h.current_rights(state.oauth.clock.now()).is_none()
+            }) {
+                return Err(ApiError::UserLacksPermissions);
+            }
+            match held {
+                Some(h) => tx.commit_for(h).await,
+                None => tx.commit().await,
+            }
+            .map_err(store_error)?;
         }
         return Ok(attachment(name, mime, bytes));
     }
@@ -545,7 +609,7 @@ pub(crate) async fn console_copies(
         return Ok(());
     }
     let preps = tx
-        .document_preps(t.account().id, &t.viewer(), t.envelope_id)
+        .document_preps(t.account().id, &t.viewer(), t.envelope_id, t.kind)
         .await
         .map_err(store_error)?;
     let envelope = &fresh.envelope;

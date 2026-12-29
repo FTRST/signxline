@@ -10,7 +10,7 @@ async fn copy_mail() {
         "status":"created","emailSubject":"Draft","documents":[inline_doc(1,&pdf::letter_hello())],
         "recipients":{"certifiedDeliveries":[{
             "recipientId":1,"roleName":"Reader","note":"Personal",
-            "emailNotification":{"emailSubject":"Role","emailBody":"Body"}
+            "emailNotification":{"emailSubject":"Builtin","emailBody":"Body"}
         }]}
     });
     let source = s.rest(Method::POST, "/envelopes", &draft).await;

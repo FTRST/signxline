@@ -6,7 +6,7 @@ use common::{Answer, Browser, Signing, signer, signing, token_in};
 use serde_json::{Value, json};
 use signxline_core::{EnvelopeId, envelope::EnvelopeStatus};
 use signxline_oauth::Clock;
-use signxline_store::Role;
+use signxline_store::Builtin;
 use time::Duration;
 
 on_both_databases! {
@@ -126,7 +126,7 @@ async fn embedded_decides() {
 async fn host(s: &Signing) {
     s.advance(Duration::days(-1000));
     let user = s.env.add_user("Hedda Host", HOST).await;
-    s.env.add_member(user.id, s.env.a.id, Role::Sender).await;
+    s.env.add_member(user.id, s.env.a.id, Builtin::Sender).await;
 }
 fn guest(id: u32, order: u32) -> Value {
     json!({"recipientId":id.to_string(),"routingOrder":order.to_string(),

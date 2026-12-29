@@ -129,20 +129,47 @@ pub async fn checked_grant(
     tx: &mut dyn Tx,
     secret: &Secret,
     now: OffsetDateTime,
-) -> Result<Option<ConsoleGrant>, StoreError> {
+    switch: Option<signxline_core::AccountId>,
+) -> Result<Option<(ConsoleGrant, Option<signxline_store::RightsLock>)>, StoreError> {
     let hash = random::hash(secret.expose());
-    // Logout deletes the login first and cascades to the grant.
-    let Some(binding) = tx.console_binding(hash).await? else {
+    // Discover both accounts before locking the login, then verify the grant.
+    let Some(candidate) = tx.console_grant(hash, now, false).await? else {
         return Ok(None);
     };
+    let binding = candidate.session_hash;
+    let mut accounts: Vec<_> = candidate.account_id.into_iter().collect();
+    if let Some(id) = switch
+        && tx
+            .memberships_for_user(candidate.user_id)
+            .await?
+            .iter()
+            .any(|m| m.account_id == id)
+    {
+        accounts.push(id);
+    }
+    accounts.sort_unstable();
+    accounts.dedup();
+    let mut destination = None;
+    for id in accounts {
+        let lock = tx.share_rights(id).await?;
+        if Some(id) == switch {
+            destination = Some(lock);
+        }
+    }
     let Some(login) = checked_login(tx, binding, now).await? else {
         return Ok(None);
     };
-    Ok(tx.console_grant(hash, now).await?.filter(|grant| {
-        grant.session_hash == binding
-            && grant.user_id == login.user_id
-            && grant.expires_at == login.expires_at
-    }))
+    Ok(tx
+        .console_grant(hash, now, true)
+        .await?
+        .filter(|grant| {
+            grant.account_id == candidate.account_id
+                && grant.user_id == candidate.user_id
+                && grant.session_hash == binding
+                && grant.user_id == login.user_id
+                && grant.expires_at == login.expires_at
+        })
+        .map(|grant| (grant, destination)))
 }
 
 async fn checked_login(
@@ -195,6 +222,19 @@ pub(crate) async fn issue(
     }
 }
 
+async fn default_account(
+    tx: &mut dyn Tx,
+    user: signxline_core::UserId,
+) -> Result<Option<signxline_core::AccountId>, StoreError> {
+    let account_id = tx
+        .memberships_for_user(user)
+        .await?
+        .into_iter()
+        .min_by_key(|m| (!m.is_default, m.account_id))
+        .map(|m| m.account_id);
+    Ok(account_id)
+}
+
 async fn grant(
     state: &OAuthState,
     request: [u8; 32],
@@ -205,6 +245,11 @@ async fn grant(
     let now = state.clock.now();
     let user = session.user_id;
     let binding = session.session_hash;
+    let account_id = default_account(&mut *tx, user).await?;
+    let lock = match account_id {
+        Some(id) => Some(tx.share_rights(id).await?),
+        None => None,
+    };
     let Some(login) = checked_login(&mut *tx, binding, now).await? else {
         return Ok(false);
     };
@@ -214,17 +259,17 @@ async fn grant(
     let Some(deadline) = tx.take_console_pending(request, binding, now).await? else {
         return Ok(false);
     };
-    let account_id = tx
-        .memberships_for_user(user)
-        .await?
-        .into_iter()
-        .min_by_key(|m| (!m.is_default, m.account_id))
-        .map(|m| m.account_id);
-    if let Some(id) = account_id
-        && !tx.hold_member(id, user).await?
-    {
+    if default_account(&mut *tx, user).await? != account_id {
         return Ok(false);
     }
+    let held = if let Some(lock) = lock {
+        let Some(h) = tx.rights_of(&lock, user, user).await? else {
+            return Ok(false);
+        };
+        Some(h)
+    } else {
+        None
+    };
     tx.insert_console_grant(
         random::hash(secret.expose()),
         &ConsoleGrant {
@@ -242,7 +287,10 @@ async fn grant(
         tx.rollback().await?;
         return Ok(false);
     }
-    tx.commit().await?;
+    match held {
+        Some(h) => tx.commit_for(h).await?,
+        None => tx.commit().await?,
+    }
     Ok(true)
 }
 
