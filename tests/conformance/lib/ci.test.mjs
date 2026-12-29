@@ -48,13 +48,16 @@ test("weekly recipes use the selected SDK and commit for every language", async 
   process.chdir(dir);
   for (const [index, language] of LANGUAGES.entries()) {
     const commit = String(index).repeat(40);
-    update(language, commit, "99.1.2");
+    update(language, commit, "99.1.2", "98.7.6");
     const pin = parsePins(readFileSync("pins.toml", "utf8")).sources[language];
     assert.equal(pin.commit, commit);
     assert.ok(pin.sdk.endsWith(" 99.1.2"));
     assert.ok(readFileSync(language + "/Dockerfile", "utf8").includes("99.1.2"));
   }
   assert.ok(readFileSync("csharp/Driver/Driver.csproj", "utf8").includes("[99.1.2]"));
+  const java = readFileSync("java/Dockerfile", "utf8");
+  assert.ok(java.includes("<jersey.version>98.7.6<"));
+  assert.ok(java.includes("docusign-rooms-java"));
 });
 
 test("all nine faults still apply to the current harness", async t => {
