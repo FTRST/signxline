@@ -245,16 +245,17 @@ fn html_inlines(out: &mut String, f: &Filled, inlines: &[FilledInline]) {
 }
 
 /// The signing app's tree of the resolved document (spec §6): the blocks as
-/// JSON nodes, each spot replaced by `{"field": <ID>}` with the ID `field`
-/// gives it. `None` when a spot has no field or the document is malformed:
-/// the caller then shows the document's pages.
-pub fn reflow_tree(filled: &Filled, field: impl Fn(&Spot) -> Option<String>) -> Option<Value> {
+/// JSON nodes, each spot replaced by the inline node `field` gives it
+/// (`{"field": <ID>}` for one of the signer's fields). `None` when `field`
+/// gives no node for a spot or the document is malformed: the caller then
+/// shows the document's pages.
+pub fn reflow_tree(filled: &Filled, field: impl Fn(&Spot) -> Option<Value>) -> Option<Value> {
     tree_blocks(&filled.body, &field).map(Value::Array)
 }
 
 fn tree_blocks(
     blocks: &[FilledBlock],
-    field: &impl Fn(&Spot) -> Option<String>,
+    field: &impl Fn(&Spot) -> Option<Value>,
 ) -> Option<Vec<Value>> {
     use Block::*;
     let mut out = vec![];
@@ -313,7 +314,7 @@ fn tree_blocks(
 
 fn tree_inlines(
     inlines: &[FilledInline],
-    field: &impl Fn(&Spot) -> Option<String>,
+    field: &impl Fn(&Spot) -> Option<Value>,
 ) -> Option<Value> {
     let mut out = vec![];
     for i in inlines {
@@ -327,7 +328,7 @@ fn tree_inlines(
                 }
             }
             FilledInline::HardBreak => json!({ "break": true }),
-            FilledInline::Spot { attrs } => json!({ "field": field(attrs)? }),
+            FilledInline::Spot { attrs } => field(attrs)?,
         });
     }
     Some(Value::Array(out))

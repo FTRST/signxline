@@ -180,11 +180,33 @@ struct StoredDocument<'a> {
 struct ReadDocument {
     version: u8,
     filled: signxline_templates::Filled,
+    #[serde(default)]
+    spots: Vec<LaidSpot>,
 }
 
-/// The resolved document of a stored `reflow_document`. A row the server
-/// can't read is an internal error: it wrote every one.
-pub fn stored_filled(bytes: &[u8]) -> Result<signxline_templates::Filled, ApiError> {
+/// Where the layout put a spot, and the tab it became (spec §13.1).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaidSpot {
+    pub id: String,
+    pub tab_label: String,
+    pub recipient_id: String,
+    pub page: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A stored `reflow_document`: the resolved document and its laid spots.
+pub struct ReadReflow {
+    pub filled: signxline_templates::Filled,
+    pub spots: Vec<LaidSpot>,
+}
+
+/// The resolved document and spots of a stored `reflow_document`. A row the
+/// server can't read is an internal error: it wrote every one.
+pub fn stored_reflow(bytes: &[u8]) -> Result<ReadReflow, ApiError> {
     let read: ReadDocument =
         serde_json::from_slice(bytes).map_err(|e| ApiError::internal("reflow document", &e))?;
     if read.version != REFLOW_VERSION {
@@ -193,7 +215,16 @@ pub fn stored_filled(bytes: &[u8]) -> Result<signxline_templates::Filled, ApiErr
             &"an unknown version of the resolved document",
         ));
     }
-    Ok(read.filled)
+    Ok(ReadReflow {
+        filled: read.filled,
+        spots: read.spots,
+    })
+}
+
+/// The resolved document of a stored `reflow_document`. A row the server
+/// can't read is an internal error: it wrote every one.
+pub fn stored_filled(bytes: &[u8]) -> Result<signxline_templates::Filled, ApiError> {
+    stored_reflow(bytes).map(|r| r.filled)
 }
 
 /// The settings of a row from a checked `htmlDefinition`.

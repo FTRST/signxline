@@ -2965,10 +2965,12 @@ explicit opt-out.
 ## D-0244: The phone-friendly view
 
 - **Basis:** signxline's own signing page.
-- **Status:** Planned in Plan 2.4, not built yet.
+- **Status:** Server side built in Plan 2.4; the app's view is planned.
 - **Decision:** The signing app fetches a JSON tree for each document when it
   is opened and draws it with its own components, never the sender's markup.
-  It honours `maxScreenWidth` and the toggle.
+  It honours `maxScreenWidth` and the toggle. Another recipient's field shows
+  only its kind. When a field of the signer was moved or added after the
+  layout, the document has no tree and shows its pages.
 - **Rationale:** Sender HTML must never run in the signing page.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §6.
 

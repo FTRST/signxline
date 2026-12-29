@@ -188,7 +188,7 @@ pub(crate) struct VisibleContent<'a> {
 }
 
 impl VisibleContent<'_> {
-    fn require_visible(&self, id: u32) -> Result<(), Error> {
+    pub(crate) fn require_visible(&self, id: u32) -> Result<(), Error> {
         if self.documents.iter().any(|d| d.document_id == id) {
             Ok(())
         } else {
@@ -258,7 +258,7 @@ pub(crate) async fn pages(
         });
     Ok((pages, text))
 }
-fn readable(s: &Signer) -> Result<(), Error> {
+pub(crate) fn readable(s: &Signer) -> Result<(), Error> {
     if matches!(s.step, Step::Fields | Step::ReadOnly) {
         Ok(())
     } else {
@@ -323,7 +323,12 @@ pub(crate) async fn content(
             .zip(texts)
             .map(|(p, t)| json!({"width":p.width,"height":p.height,"hasText":t.chars().any(|c| !c.is_whitespace() && c != char::REPLACEMENT_CHARACTER)}))
             .collect::<Vec<_>>();
-        documents.push(json!({"id":d.document_id,"name":d.name,"pages":list}));
+        let mut item = json!({"id":d.document_id,"name":d.name,"pages":list});
+        // Its tree is fetched when the document opens (Plan 2.4, spec §6).
+        if let Some(reflow) = &d.reflow {
+            item["reflow"] = crate::reflow::settings(&reflow.settings);
+        }
+        documents.push(item);
     }
     let signed = s.recipient.signed_hash.is_some();
     let VisibleContent {

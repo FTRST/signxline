@@ -438,6 +438,27 @@ outside `1 a A i I` gives no tree, and the document shows its pages.
 data-ds-role="<role name>" data-tab-label="<spot ID>">label</span>`. Every
 text, label, name and ID is escaped; the same document gives the same bytes.
 
+**Settled in Task 8 (the signing API).** The content answer gives each
+document that has a reflow `"reflow": {"maxScreenWidth", "toggle",
+"headerLabel"}` (`maxScreenWidth` `null` when unset, `toggle` `true` when
+unset) and nothing for the others. `GET
+/signing/api/sessions/{id}/documents/{doc}/reflow`, at the fields and
+read-only steps only, answers `{"reflow": {<the same settings>, "blocks":
+[…]}}`. A spot of the signer becomes `{"field": <ID>}` when a tab of theirs
+sits exactly at the layout's place for it (page, x, y, width and height),
+with the stored tab label, and `fields` carries that tab. A spot of another
+recipient becomes `{"other": "<kind>"}` with the template format's kind name
+(`sign`, `text`, …): the session holds only the signer's own tabs, so it
+shows what kind of field another person fills and nothing of theirs, even
+after they signed (the pages show their values). The answer is 404 for a
+document the signer can't see, one without a reflow, one whose stored
+resolved document is gone, and one where a spot of the signer has no tab at
+its place or a field of the signer on that document is at no spot (a tab
+moved or added after the layout): the app then shows the pages. The content
+answer still marks such a document, because it doesn't read the resolved
+documents; the app falls back to the pages when the fetch is 404. Our
+choices (D-0244).
+
 **The screen.** `ReflowView.vue`, a lazy part like `SimpleMode.vue` (within
 the 150 KB budget; it loads when the first document with a reflow opens).
 The reflowed text is the page: the document's name as its heading, blocks in

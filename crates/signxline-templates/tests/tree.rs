@@ -8,7 +8,7 @@ use support::every_node;
 #[test]
 fn every_block_mark_and_spot() {
     let f = every_node();
-    let tree = reflow_tree(&f, |s| Some(format!("field-{}", s.id))).unwrap();
+    let tree = reflow_tree(&f, |s| Some(json!({ "field": format!("field-{}", s.id) }))).unwrap();
     let p = |t: &str| json!({"type":"paragraph","content":[{"text":t}]});
     let fields: Vec<_> = [
         "sign", "initial", "date", "name", "title", "company", "email", "text", "number",
@@ -59,5 +59,10 @@ fn every_block_mark_and_spot() {
 #[test]
 fn spot_without_field_shows_pages() {
     let f = every_node();
-    assert!(reflow_tree(&f, |s| (s.kind != SpotKind::Number).then(|| s.id.clone())).is_none());
+    assert!(
+        reflow_tree(&f, |s| {
+            (s.kind != SpotKind::Number).then(|| json!({ "field": s.id }))
+        })
+        .is_none()
+    );
 }

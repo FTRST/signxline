@@ -83,7 +83,10 @@ fn malformed_document_refused() {
         let mut f = every_node();
         f.body = vec![serde_json::from_value(bad.clone()).unwrap()];
         assert!(matches!(html(&f), Err(RenderError::Invalid)), "{bad}");
-        assert!(reflow_tree(&f, |s| Some(s.id.clone())).is_none(), "{bad}");
+        assert!(
+            reflow_tree(&f, |s| Some(serde_json::json!({ "field": s.id }))).is_none(),
+            "{bad}"
+        );
     }
 }
 

@@ -153,8 +153,8 @@
 - the content answer marks each document that has a reflow, with `maxScreenWidth`, `toggle` and `headerLabel`
 - `GET /signing/api/sessions/{id}/documents/{doc}/reflow` → `{"reflow": {"blocks": …}}` with the field IDs `fields` carries; a document whose tabs moved from their spots has no reflow
 
-- [ ] **Step 1: Failing tests.** The tree's field IDs match `fields`; another signer's spots come as their read-only fields as on the page view; a document the signer can't see → 404; a moved tab → no reflow; a document without one → 404.
-- [ ] **Step 2:** FAIL; implement; PASS. Commit: `feat(signing): serve a document's reflow tree (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** The tree's field IDs match `fields`; another signer's spots come as `{"other": "<kind>"}` (the session holds only the signer's own tabs, spec §6 "Settled in Task 8"); a document the signer can't see → 404; a moved or added tab → 404; a document without one → 404; before the fields step → `wrong_step`.
+- [x] **Step 2:** FAIL; implement; PASS. Commit: `feat(signing): serve a document's reflow tree (Plan 2.4)`. Built in `crates/signxline-signing/src/reflow.rs` and `tests/reflow.rs` (both databases); `signxline_templates::reflow_tree` now takes a closure that gives the inline node.
 
 ### Task 9: The signing app — the reflowed view
 
