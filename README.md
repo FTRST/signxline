@@ -97,6 +97,9 @@ can't open or sign documents yet, and there is no release of it.
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
 
+To try the latest preview with real email on your own machine, follow
+[`e2e-test`](e2e-test/README.md). It needs Docker and Node.
+
 **Releases** of the server are made from the branch `release`
 ([how](docs/server-release.md)). [CHANGELOG.md](CHANGELOG.md) says what works in
 each and what doesn't yet. A version with a hyphen, such as `0.1.0-rc.1`, is a

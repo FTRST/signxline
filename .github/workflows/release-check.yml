@@ -24,5 +24,6 @@ jobs:
           bash scripts/release-tags_test.sh
           bash scripts/test-image_test.sh
           node --test scripts/notices.test.mjs
+          (cd e2e-test && node --test)
       - name: Check the version
         run: ./scripts/check-release.sh
