@@ -156,7 +156,7 @@ impl PageLog {
     }
 
     /// The first image of a page was made. Once per start, and without a word about
-    /// the document. `release/open-test.mjs` will wait for this line.
+    /// the document. `release/open-test.mjs` waits for this line.
     fn document_ready(&self) {
         if !self.document_ready.swap(true, Ordering::Relaxed) {
             tracing::info!("document ready");

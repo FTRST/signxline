@@ -1,3 +1,6 @@
+const updating =
+  "An update is being installed, so nothing can be changed, opened or saved now. The app will restart when it is done.";
+
 // Every text the page shows is here, so that it can be translated later.
 export const strings = {
   productName: "signxline",
@@ -52,4 +55,106 @@ export const strings = {
     none: "This build comes without the licence texts.",
     failed: "The licence texts could not be loaded.",
   },
+
+  openPdf: "Open PDF…",
+  updating,
+  unsaved: "There is unsaved work. This document has to be saved or closed first.",
+  loadedAgain:
+    "This page was loaded again. Your last entries may be missing, so please check them before you save.",
+  refused:
+    "The app could not take your last changes, so nothing can be saved. Change or clear what you entered last, for example a text that is too long.",
+  documentFailed: "The open document could not be shown. Please open a file again.",
+  openFailed: "The file could not be opened. Please try again.",
+  closeFailed: "The document could not be closed. Please try again.",
+
+  // One for each kind of DocumentError.
+  documentErrors: {
+    password: "This file is protected with a password, so it can't be opened here.",
+    signed: "This file is already signed. A new signature would make that one invalid.",
+    damaged: "This file is damaged, or it is not a PDF.",
+    tooLarge: "This file is too large.",
+    tooComplex: "This file is too complex to be opened here.",
+    layers: "This file has layers that can be switched on and off, which can't be opened here.",
+    cannotDraw: "This file has a field or a note that can't be shown here.",
+    unreadable:
+      "The file could not be read. Make sure that it is still there and that you may open it.",
+    crashed: "The file could not be read to its end. It may be damaged.",
+    noDocument: "No document is open any more.",
+    refused: "The app refused to open this file.",
+    updating,
+  },
+
+  saved: "The signed copy is saved.",
+  savedNotAll:
+    "The signed copy is saved, but it doesn't have your last changes. Save again to have them in a copy.",
+  unusable:
+    "Nothing was saved, because what is marked can't be drawn. Change or clear it: it may be too long for its place, or have characters that the app doesn't know.",
+  changedMeanwhile:
+    "Nothing was saved, because something could not be drawn. You have changed it since, so please save again.",
+  noImage: {
+    signature: "Nothing was saved, because there is no signature yet.",
+    initials: "Nothing was saved, because there are no initials yet.",
+  },
+  // One for each kind of SaveError that has no text above.
+  saveErrors: {
+    noDocument: "Nothing was saved, because the document is not open any more.",
+    saving: "A copy is still being saved. Wait until that is done.",
+    tooLarge: "Nothing was saved, because the copy would be too large.",
+    tooComplex: "Nothing was saved, because the copy would be too complex.",
+    crashed: "Nothing was saved, because the copy could not be made. Please try again.",
+    isOriginal: "Nothing was saved. The original is never replaced, so choose another name.",
+    unwritable:
+      "The copy could not be written there. Choose another folder, or make sure that there is enough space.",
+    other: "Nothing was saved, because something went wrong. Please try again.",
+  },
+
+  toolbar: {
+    label: "Document",
+    save: "Save signed copy…",
+    close: "Close",
+    place: "Add to the page",
+    unsaved: "There are unsaved changes.",
+    saved: "There are no unsaved changes.",
+  },
+
+  // An empty required field, asked before saving.
+  missing: {
+    question: "A field that must be filled in is still empty. Save the copy anyway?",
+    save: "Save anyway",
+    back: "Go back",
+  },
+
+  pages: "Pages",
+  page: (page: number, count: number) => `Page ${page} of ${count}`,
+  pageTooLarge: "This page is too large to be shown. It is still part of the copy.",
+  pageFailed: "This page could not be shown.",
+  tryAgain: "Try again",
+
+  requiredMark: "*",
+  requiredNote: "Fields with * must be filled in.",
+  required: "Must be filled in.",
+  unusableMark: "!",
+  unusableHint: "This can't be drawn. Change or clear it.",
+  unnamedField: (number: number) => `Field ${number}`,
+  radio: (field: string, option: string) => `${field}: ${option}`,
+  noChoice: "Nothing chosen",
+  firstValueOnly:
+    "Only one value can be chosen here. If the file had several, the first one is kept.",
+  signHere: "Signature",
+  signField: (field: string) => `Signature: ${field}`,
+  checked: "✓",
+
+  // Items that the user places.
+  items: {
+    text: "Text",
+    date: "Date",
+    check: "Check mark",
+    signature: "Signature",
+    initials: "Initials",
+  },
+  itemOn: (item: string, page: number) => `${item} on page ${page}`,
+  itemKeys:
+    "Arrow keys move it, and faster with Shift. Shift, Alt and arrow keys change its size. Delete removes it.",
+  removeItem: (item: string) => `Remove: ${item}`,
+  removeMark: "×",
 } as const;

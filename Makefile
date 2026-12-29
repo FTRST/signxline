@@ -302,7 +302,8 @@ DESKTOP_SCREEN := env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a
 endif
 
 # Start the built app and check that its page works. Then start it twice, and check that
-# the second start ends by itself and the first one goes on.
+# the second start ends by itself and the first one opens its file. Then start it with a
+# file. On macOS it isn't started twice.
 desktop-start-test:
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/start-test.mjs "$(DESKTOP_EXECUTABLE)"
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/open-test.mjs "$(DESKTOP_EXECUTABLE)"

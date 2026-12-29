@@ -357,6 +357,18 @@ export function watch(onNotice: (notice: Notice) => void): Promise<void> {
   return invoke("watch", { channel: new Channel<Notice>(onNotice) });
 }
 
+// The error of a command as one of its kinds, which the app has logged. Undefined for
+// anything else, which is a bug. Only the name of the command is logged then, because
+// the error itself could quote something of the document.
+export function knownError<E extends { kind: string }>(
+  error: unknown,
+  command: string,
+): E | undefined {
+  if (typeof error === "object" && error !== null && "kind" in error) return error as E;
+  void logError(`${command} failed without a known error`);
+  return undefined;
+}
+
 // Writes an error to the app's log. Never fails: an error in here would be
 // reported too, and so on without end.
 export async function logError(error: unknown): Promise<void> {

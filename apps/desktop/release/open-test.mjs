@@ -1,28 +1,67 @@
-// Starts the built app twice and checks that there is only one of it.
+// Checks that the built app opens a file that it is started with, and that there is only one
+// of it.
 //
 //   node release/open-test.mjs <executable>
 //
-// Starts the app as `start-test.mjs` does. Once that has logged `page ready`, it starts the
-// same program again. The second start must end by itself within 60 s, with exit code 0, and
-// the first app must go on for 5 s more. Exit code 0, or 1 with one line per problem. What
-// the two print goes to stderr and isn't judged.
+// Makes two runs, each with a new app that is started as `start-test.mjs` does. They are two
+// because the app logs `document ready` only once per start. If the first run fails, there is
+// no second one. The file is `sample.pdf` beside this script.
 //
-// - Linux: both starts get a session bus of this test's own, so a signxline that is running
-//   already has nothing to do with them. It needs /usr/bin/dbus-daemon. Each start has new
-//   folders of its own. The second one ends only once the first has its arguments.
-// - Windows: signxline must not be running, because it would take both starts. The second
-//   start ends in the same way if its arguments didn't arrive.
-// - macOS: the system itself keeps to one app, so there is nothing to test yet.
+// 1. Not on macOS, where the system itself keeps to one app. The app is started without a
+//    file. Once it has logged `page ready`, the same program is started again, with the file.
+//    The second start must end by itself within 60 s, with exit code 0. Then the first app
+//    must log `document ready` within 60 s, and go on for 5 s more.
+// 2. The app is started once, with the file. After `page ready` it must log `document ready`
+//    within 60 s, and go on for 5 s more.
+//
+// Exit code 0, or 1 with one line per problem. What the app prints goes to stderr and isn't
+// judged.
+//
+// - Linux: each run gets a session bus of its own, so a signxline that is running already has
+//   nothing to do with it. It needs /usr/bin/dbus-daemon. Each start has new folders of its
+//   own. The second start ends only once the first app has its arguments.
+// - Windows: signxline must not be running, because it would take the starts. The second
+//   start ends in the same way if its arguments didn't arrive, and then `document ready` is
+//   missing.
+// - macOS: signxline must not be running, because it writes to the same log.
 
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { end, endBus, launch, startBus, stopOnSignals, waitFor, xdgFolders } from "./lib/app.mjs";
+import {
+  end,
+  endBus,
+  launch,
+  startBus,
+  stopOnSignals,
+  TIME,
+  waitFor,
+  xdgFolders,
+} from "./lib/app.mjs";
 import { isMain, readOptions, report } from "./lib/cli.mjs";
 import { prepareStart, startTest, TIMES as START_TIMES } from "./start-test.mjs";
 
-// In milliseconds. `second` is the most until the second start has ended.
-const TIMES = { ...START_TIMES, second: 60_000 };
+// In milliseconds. `second` is the most until the second start has ended, and `document` the
+// most until `document ready`, from when the test begins to wait for it.
+const TIMES = { ...START_TIMES, second: 60_000, document: 60_000 };
+
+const SAMPLE = fileURLToPath(new URL("sample.pdf", import.meta.url));
+
+const DOCUMENT_LINE = new RegExp(`${TIME}  INFO signxline_desktop_lib(::\\w+)*: document ready$`);
+
+const HAS_FIRST_RUN = process.platform !== "darwin";
+
+// Waits until the app has logged that it shows a document. `which` says in the problem which
+// file that is. Returns the problems.
+async function waitForDocument({ readLines, times, stop, which }) {
+  const isReady = () => readLines().some((line) => DOCUMENT_LINE.test(line));
+  // `startTest` says that the test was stopped.
+  if (await waitFor(() => isReady() || stop?.aborted, times.document)) {
+    return [];
+  }
+  return [`no "document ready" in ${times.document / 1000} s for ${which}`];
+}
 
 // Starts the program again and waits for its end. Returns the problems.
 async function startAgain({ executable, args, env, times, stop }) {
@@ -50,12 +89,39 @@ async function startAgain({ executable, args, env, times, stop }) {
   return problems;
 }
 
-// Starts the app twice, and ends everything in any case. `own` is a folder for the bus and
-// for the second start, or null where there is no bus. `busProgram` is only for the tests,
-// and the rest is as in `startTest`. Returns the problems, none if all is fine.
-export async function openTest({
+// Calls `run` with the environment for the app, and returns its problems. Meanwhile there is
+// a session bus in the folder `own`, which is ended in any case. `own` is null where there is
+// no bus.
+async function withBus({ own, env, busProgram, stop }, run) {
+  if (own === null) {
+    return run(env);
+  }
+  let bus;
+  try {
+    bus = await startBus(own, { program: busProgram, stop });
+  } catch (error) {
+    return [error.message];
+  }
+  const problems = [];
+  try {
+    problems.push(...(await run({ ...env, ...bus.env })));
+  } catch (error) {
+    problems.push(error.message);
+  }
+  if (!(await endBus(bus.daemon))) {
+    problems.push("the session bus can't be ended");
+  }
+  return problems;
+}
+
+// The first run: starts the app, and then again with the path `sample` as its last argument.
+// Ends everything in any case. `own` is a folder for the bus and for the second start, or
+// null where there is no bus. `busProgram` is only for the tests, and the rest is as in
+// `startTest`. Returns the problems, none if all is fine.
+export function openTest({
   executable,
   args = [],
+  sample,
   logs,
   env,
   own,
@@ -63,38 +129,65 @@ export async function openTest({
   stop,
   busProgram,
 }) {
-  const run = (first, second) =>
+  return withBus({ own, env, busProgram, stop }, (first) => {
+    let second = first;
+    if (own !== null) {
+      const folder = join(own, "second");
+      mkdirSync(folder);
+      second = { ...first, ...xdgFolders(folder) };
+    }
+    const whenReady = async ({ readLines }) => {
+      const again = { executable, args: [...args, sample], env: second, times, stop };
+      const problems = await startAgain(again);
+      if (problems.length > 0) {
+        return problems;
+      }
+      return waitForDocument({ readLines, times, stop, which: "the second start's file" });
+    };
+    return startTest({ executable, args, logs, env: first, times, stop, whenReady });
+  });
+}
+
+// The second run: starts the app once, with the path `sample` as its last argument. The rest
+// is as in `openTest`.
+export function openAtStart({
+  executable,
+  args = [],
+  sample,
+  logs,
+  env,
+  own,
+  times = TIMES,
+  stop,
+  busProgram,
+}) {
+  return withBus({ own, env, busProgram, stop }, (only) =>
     startTest({
       executable,
-      args,
+      args: [...args, sample],
       logs,
-      env: first,
+      env: only,
       times,
       stop,
-      whenReady: () => startAgain({ executable, args, env: second, times, stop }),
-    });
-  if (own === null) {
-    return run(env, env);
-  }
+      whenReady: ({ readLines }) =>
+        waitForDocument({ readLines, times, stop, which: "the file given at the start" }),
+    }),
+  );
+}
 
-  const folder = join(own, "second");
-  let bus;
-  try {
-    mkdirSync(folder);
-    bus = await startBus(own, { program: busProgram, stop });
-  } catch (error) {
-    return [error.message];
-  }
-  const problems = [];
-  try {
-    const first = { ...env, ...bus.env };
-    problems.push(...(await run(first, { ...first, ...xdgFolders(folder) })));
-  } finally {
-    if (!(await endBus(bus.daemon))) {
-      problems.push("the session bus can't be ended");
+// Makes the runs that this system has, until one fails. Returns its problems.
+export async function openRuns({ executable, times = TIMES, stop }) {
+  for (const run of HAS_FIRST_RUN ? [openTest, openAtStart] : [openAtStart]) {
+    const problems = [];
+    const start = prepareStart(problems, "open-test");
+    if (start !== undefined) {
+      problems.push(...(await run({ executable, sample: SAMPLE, ...start, times, stop })));
+    }
+    if (problems.length > 0) {
+      return problems;
     }
   }
-  return problems;
+  return [];
 }
 
 async function main(args) {
@@ -103,21 +196,13 @@ async function main(args) {
     console.error("usage: node release/open-test.mjs <executable>");
     return 1;
   }
-  if (process.platform === "darwin") {
-    console.log("open: there is nothing to test on macOS yet");
-    return 0;
-  }
-  // First, so that a signal never leaves the folder or the bus behind.
+  // First, so that a signal never leaves a folder or a bus behind.
   const stop = stopOnSignals();
-  const problems = [];
-  const start = prepareStart(problems, "open-test");
-  if (start === undefined) {
-    return report(problems);
-  }
-
-  problems.push(...(await openTest({ executable: files[0], ...start, stop })));
+  const problems = await openRuns({ executable: files[0], stop });
   if (problems.length === 0) {
-    console.log("open ok: the second start ended by itself, and the first app went on");
+    const first =
+      "the second start ended by itself, the first app went on and opened its file, and ";
+    console.log(`open ok: ${HAS_FIRST_RUN ? first : ""}a file given at the start was opened`);
   }
   return report(problems);
 }

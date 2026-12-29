@@ -29,8 +29,10 @@ pub(crate) struct Arrivals {
 
 impl Arrivals {
     /// Keeps the path as the newest and returns its token. One that still waits isn't
-    /// kept twice, and its token stays: macOS can name the same file in two ways, and
-    /// the page then opens it once.
+    /// kept twice, and its token stays: macOS can hand on the same path in two ways, and
+    /// the page then opens it once. Paths are compared as they are, so a file with two
+    /// spellings, as through a link, counts as two. It then opens twice, which loses
+    /// nothing: the page asks if there is unsaved work.
     fn keep(&self, path: PathBuf) -> String {
         let mut kept = self.lock();
         let index = kept.iter().position(|(_, waiting)| *waiting == path);

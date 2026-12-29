@@ -1,6 +1,9 @@
 //! Builds the PDFs the unit tests use: copies of the functions they need from
 //! `crates/signxline-pdf/tests/common/mod.rs` at commit 4737cb8.
 
+use std::fs;
+use std::path::PathBuf;
+
 use lopdf::xref::XrefType;
 use lopdf::{
     Dictionary, Document, EncryptionState, EncryptionVersion, Object, ObjectId, Permissions,
@@ -164,4 +167,50 @@ pub fn save_classic(mut doc: Document) -> Vec<u8> {
     let mut bytes = Vec::new();
     doc.save_to(&mut bytes).expect("save");
     bytes
+}
+
+/// The file that `release/open-test.mjs` opens with the built app.
+fn sample_path() -> PathBuf {
+    [env!("CARGO_MANIFEST_DIR"), "..", "release", "sample.pdf"]
+        .iter()
+        .collect()
+}
+
+/// A page with one text field. The zero byte, which counts as a space in a PDF, is there
+/// for Git: without it, Git on Windows would take the file for text and change the ends of
+/// its lines, and with them the places that its cross-reference table names.
+fn sample() -> Vec<u8> {
+    let page = Page {
+        content: b"BT /F1 12 Tf 72 720 Td\0(Sample for the start test. Name:) Tj ET".to_vec(),
+        ..Page::default()
+    };
+    let mut doc = document(&[page]);
+    let entries = dictionary! {
+        "FT" => "Tx",
+        "T" => Object::string_literal("name"),
+        "Rect" => numbers(&[72.0, 680.0, 272.0, 704.0]),
+    };
+    add_field(&mut doc, 1, entries);
+    save_classic(doc)
+}
+
+/// `cargo test --lib write_sample -- --ignored` writes the file again.
+#[test]
+#[ignore = "writes release/sample.pdf: run by hand"]
+fn write_sample() {
+    fs::write(sample_path(), sample()).unwrap();
+}
+
+#[test]
+fn sample_is_a_page_with_a_text_field() {
+    let bytes = fs::read(sample_path()).unwrap();
+    assert!(bytes.contains(&0), "Git could take it for text");
+    let doc = Document::load_mem(&bytes).unwrap();
+    let pages = doc.get_pages();
+    assert_eq!(pages.len(), 1);
+    let annotations = doc.get_page_annotations(pages[&1]).unwrap();
+    let [field] = annotations.as_slice() else {
+        panic!("{} annotations", annotations.len());
+    };
+    assert_eq!(field.get(b"FT").unwrap().as_name().unwrap(), b"Tx");
 }

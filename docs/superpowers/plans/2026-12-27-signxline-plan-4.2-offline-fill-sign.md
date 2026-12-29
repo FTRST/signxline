@@ -65,7 +65,8 @@ plan's commit makes in the spec too.
   in its list stops the task.
 - Nothing outside `apps/desktop` changes, except `crates/signxline-seal`
   (Task 1), the root `Makefile` (Task 1: one test and one clippy run; Task 9: a second
-  line in `desktop-start-test`), `CHANGELOG.md`, `README.md` and `docs/` (Task 13).
+  line in `desktop-start-test`; Task 10: the comment above it), `CHANGELOG.md`,
+  `README.md` and `docs/` (Task 13).
   `signxline-pdf`, `signxline-fonts` and `signxline-core` don't change. No change in `.github/`, `scripts/`, any
   `deny.toml` or `rust-toolchain.toml`.
 - `make lint`, `make deny` and `make test` behave as before, plus the test
@@ -1021,6 +1022,15 @@ Spec §3 steps 2 and 3, §7.2.
   answers with `close_document(false)`: the app goes on, or ends if the work was saved in
   that moment. Task 11 makes a question of it too. Whenever `close_document` answers
   `closed`, the page shows no document any more, because the app has none.
+- Two cases in which `closeAsked` isn't answered. After a copy that failed, a `closeAsked`
+  that came during it is dropped: else the app would end at once, and nobody could read that
+  there is no copy. And while the last `set_values` failed in a way that isn't one of its
+  errors, the app may not know that there is work. So nothing is opened or closed then, and
+  the page says that there is unsaved work. In both cases the app goes on remembering that the
+  person wanted to end it, until it accepts values, refuses to close over unsaved work, or
+  opens a document. If the document is closed before that, the app ends.
+- If a file waited for the end of a copy that failed, the reason stays on the page beside
+  what is said about the file.
 - One file from outside at a time. `App.vue` keeps at most one token that waits: while a
   file is being opened, a copy is being saved, or an update is being installed, a newer token
   takes the place of the one that waits, because only the last file would stay open. A
@@ -1053,7 +1063,7 @@ Spec §3 steps 2 and 3, §7.2.
   two runs because the app logs that line only once per start. So both ways to hand a file
   over, the notice, `open_dropped`, a worker and the page all work in the built app. On
   Linux, each run has folders and a session bus of its own. The script finds
-  the sample beside itself, so the root `Makefile` doesn't change. `start-test.mjs` and its
+  the sample beside itself, so only a comment in the root `Makefile` changes. `start-test.mjs` and its
   tests stay as they are.
 - Saving calls `saveCopy(id, false, null)`. The choice to seal comes with Task 11.
 - `geometry.ts`: `toPixels(rect, pageWidthPt, canvasWidthPx)` and back; one
@@ -1211,6 +1221,8 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     unsaved work, that question is dropped: they went on working. The page then calls
     `close_document(false)`, because the app itself forgets the wish to end only when it
     accepts values. Else a later yes to a file would end the app.
+    The same goes for the two cases of Task 10 in which `closeAsked` isn't answered: a
+    question takes their place here.
   - There is one question at a time. A second `arrived` with the token that it is about asks
     nothing new, and one with another token makes it about that file. `CloseAsked` goes
     first, whichever comes first: it takes the place of a question about a file, and a file
