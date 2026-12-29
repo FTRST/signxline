@@ -74,6 +74,7 @@ In scope:
 
 - the signxline server (`apps/signxline`, `crates/...`): the eSignature REST
   API, OAuth login and token issuance, account and user isolation,
+  invitation links and access codes, group and profile rights, shared access,
   envelopes, documents and recipients, signing pages and their links,
   access codes, Connect webhooks, and secret and key storage;
 - signatures and seals: forging, altering or stripping a signature, a seal

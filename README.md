@@ -82,6 +82,8 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
   example. The pages for filling in, sending and editing them are Plans 2.3 and 4.3.
 
+- Plan 3.2 adds users, groups, permission profiles and shared access to
+  the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
 - Plan 3.5 (account settings) is built, for the API: signing dates, expiry, access
   codes, types of fields, password rules, and custom fields of the account. There
   is no page for it yet.
@@ -214,6 +216,47 @@ mount your own over it. `docker run --rm signxline <command>` runs any other
 command. The health check is `signxline healthcheck`, which asks for `/readyz`;
 a server with the role `worker` listens on nothing, so switch the check off for
 it.
+
+## Account access
+
+For a new membership, `user create --account ID --role ROLE` and the
+seed file's `role` accept `admin`, `sender` and `viewer`. These select
+DS Admin, DS Sender and DS Viewer. A sender can upload and send, including
+in bulk. A viewer can read their own envelopes through the API. Group
+profiles can add rights. Check Everyone as well as custom groups.
+Seeding again can change the default account. It leaves existing profiles
+and membership states alone, including closed memberships. A membership
+made here ends an open invitation to the same address and has an entry in
+the account's audit log.
+
+An admin can see the account's envelopes, invite and close members,
+assign profiles, manage groups and grant shared access through the API.
+An admin cannot set another person's password, change their email address,
+or rename a person who also belongs to another account. The API protects
+the last active admin against closure and loss of admin rights.
+
+If no admin can sign in, use the server CLI with the affected account ID
+and a new address you control. Supply a fresh password on standard input.
+
+```sh
+signxline user create --account "$account" --role admin --name "Recovery Admin" \
+  --email recovery@example.org --password-stdin < recovery-password
+```
+
+This creates an active admin immediately. Sign in with that user through
+your OAuth client. Restore access for a permanent admin before closing
+the recovery membership.
+
+For an open invitation without working mail, use the `userId` returned
+when inviting the person.
+
+```sh
+signxline user activate --account "$account" --user "$invitation_id"
+```
+
+This replaces the link and prints a new one. Deliver it privately. Keep
+it out of logs. The recipient still has to accept within seven days.
+An access code set on the invitation still applies.
 
 ## Operations notes
 
@@ -477,7 +520,12 @@ it.
   authority gets a hash of the signature and nothing else. This is recommended: without a timestamp a
   seal can't be judged with confidence once its certificate has expired. While
   the authority doesn't answer, no envelope is completed.
-- **Upgrades.** Back up the database and the blobs. Run the new version's
+- **Upgrading to permission profiles.** Allow a short outage. Back up the
+  database and blobs. Stop all servers, schedulers and workers before
+  running the new `signxline migrate` once. Start only the new binaries.
+  Older processes cannot enforce closure or viewer restrictions. Existing
+  memberships start active. Admins become DS Admin and senders DS Sender.
+- **Upgrades in general.** Back up the database and the blobs. Run the new version's
   `signxline migrate` once, then replace the servers one after the other. Old
   servers go on working meanwhile, and may restart, unless the changelog says
   that all of them must be stopped. Then stop them before `migrate`, those with

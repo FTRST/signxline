@@ -732,15 +732,14 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   read the same day, do not say which users of an account see an envelope,
   or what an administrator sees.
 - **Decision:** An envelope is visible to its sender and to the account's
-  admins. For every other caller it does not exist: a read or a write by ID
+  admins. D-0326 adds authorized agents. For other callers it does not exist: a read or a write by ID
   is `ENVELOPE_DOES_NOT_EXIST`, and a list leaves the envelope out without
   a trace, also in its count. A caller who names an account they do not
   belong to gets `401` `USER_AUTHENTICATION_FAILED` before any envelope is
   looked up. The filter is
   part of the SQL query. A recipient has no access through the REST API.
 - **Rationale:** The narrowest reading of the documentation that still lets
-  an account manage its envelopes. Sharing can widen it later; narrowing it
-  later would break clients.
+  an account manage its envelopes. D-0326 widens this rule for shared access.
 
 ## D-0131: The REST API needs the `signature` scope
 
@@ -1251,7 +1250,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       (`$1,234,567.89`, `($1,234,567.89)`, `USD`), built from the page's
       default U.S. value; the spec file's example puts a space after the
       symbol, and the row follows the page. `en` also stands in for the
-      sender's own locale policy, as signxline has no user settings.
+      sender's own locale policy, as signxline has no per-user locale choice.
     - The currency symbol of `USD`, `EUR`, `GBP` and `JPY` is `$`, `€`, `£`
       and `¥`; any other code the spec file lists is written as its three
       letters, and a code it does not list is refused.
@@ -1324,11 +1323,9 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     - Answered in every state in which `GET /envelopes/{envelopeId}`
       answers the envelope, a draft before its preparation included, as
       the spec file lists `created` among the statuses. Every caller whom
-      D-0130 lets see the envelope may read it, its sender or any admin of
-      the account. The reference page names the sender, callers the
+      D-0130 lets see the envelope may read it, including an authorized agent (D-0326). The reference page names the sender, callers the
       envelope is shared with and full admins who are its recipients, and
-      asks for an account setting for downloading form data; signxline has
-      neither the setting nor sharing.
+      asks for an account setting for downloading form data; see the current [matrix](matrix.md) for the setting.
     - `recipientFormData` holds one item per recipient, in the order
       `GET …/recipients` answers them. Its `formData` holds one item per
       tab as `GET …/recipients/{recipientId}/tabs` answers it, in the order
@@ -2940,7 +2937,7 @@ works in a draft only and otherwise gets `WORKFLOW_UPDATE_NOT_ALLOWED`; PUT or
 DELETE of the whole workflow takes the send back, as in D-0254. With a pause as
 well, the envelope goes out once both are over, in either order.
 
-If the sender's user is disabled or has left the account at the planned time,
+If the sender is inactive or lacks Send at the planned time,
 nothing is sent. The envelope becomes a draft again, its audit trail says why,
 and the sender gets a mail. The documentation we read doesn't cover this.
 
@@ -2964,9 +2961,10 @@ takes the send back: the envelope is a draft again, without a sent date, and
 needs a new send. The documentation we read doesn't say what happens to
 `envelope-sent`; we fire it again with the new send.
 
-The next recipients are invited in the sender's name. If the sender's user is
-disabled or has left the account, a pause can't be ended until they are back. An
-admin can void the envelope.
+The next recipients are invited in the sender's name. Before first
+dispatch, releasing a pause checks the sender's right to send. If it is
+missing the envelope returns to draft. After dispatch an admin can end
+a pause even if the sender has left.
 
 A step with `delayedRouting` waits for the clock instead, and a request can't
 end it. Its one rule is written as in D-0253, but a date needs a time and a time
@@ -2977,10 +2975,8 @@ the first order. The envelope's deadline runs on, and wins if both end at once.
 While the envelope is out, PUT of a step or of its delay changes a step that is
 still to come, and PUT of a running delay starts it again from now. DELETE of a
 delay leaves a pause. It is refused once the delay runs, as are changes of a
-step that was reached. If the sender's user is disabled or has left the account
-when a delay ends, the order stays closed. We look again every hour, and an
-admin can void the envelope. An order without a step follows the one before it
-even then, as in an envelope without a workflow.
+step that was reached. After first dispatch the order opens when the delay
+ends even if the sender has left (D-0323).
 
 A void or a decline ends every step that is left: they read as `completed`,
 without a `completedDate`.
@@ -3013,7 +3009,8 @@ guide doesn't cover this case.
 
 The choice is made once, when the routing order is reached and before a delay
 starts. The audit trail has the result without the address. The people who were
-not chosen show up only in the workflow that senders and admins read. Connect
+not chosen show up only in the workflow that senders, admins and
+authorized agents can read. Connect
 messages and certificates leave the placeholder out until somebody is chosen.
 
 If nobody qualifies, the signer is skipped for good and the sender gets a mail.
@@ -3025,8 +3022,7 @@ Before the send we try the completion with each person and without any. If one
 of these can't be printed, the send fails. While the choice is open, the
 placeholder, the rules and the fields they use can't be changed.
 
-If the sender's user is disabled or has left the account when the choice is
-made, the invitation waits for them as at the end of a delay (D-0254).
+After first dispatch the choice proceeds even if the sender has left (D-0323).
 
 ## D-0256 In-person signing
 
@@ -3121,9 +3117,8 @@ Whoever is chosen for a conditional signer, and a guest who signs in person, see
 the documents meant for that signer. A host sees none, and has no way in before
 the guest's turn. Reminders go to the host until the guest has signed.
 
-Only the sender and the admins of the account manage an envelope's workflow, and
-only its sender sends it in bulk. Work in the background checks the sender again.
-A sender who has left holds up what still waits for them, never a deadline.
+The sender, admins and authorized agents can manage workflow within their
+rights (D-0326). Only the sender sends in bulk. The first dispatch checks the sender again (D-0323).
 
 ## D-0350 Classes of account settings
 
@@ -3230,10 +3225,101 @@ A sender who has left holds up what still waits for them, never a deadline.
 - **Decision:** `AuditEvents_GetAuditEvents` is complete since Plan 1.3 (D-0137). Its
   `locale` is ignored: the messages are signxline's own and in English.
 
+## D-0320 Rights from profiles
+
+- **Basis** The published permissions guide and `accountRoleSettings` describe
+  personal and group profiles. They do not settle conflicts. See the
+  [sources and operation names](../superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md#2-contract-and-evidence)
+  for D-0320 through D-0328.
+- **Decision** We compute rights for each profile first, then take their
+  union. Adding a group cannot take a right away. Bulk needs both bulk
+  and sending enabled in one profile. API access needs both API flags in
+  one profile. An admin profile grants all rights. We reject conflicting
+  settings except for `allowApiSendingOnBehalfOfOthers`. We accept false
+  there for example 24 and return true.
+
+## D-0321 Profile settings
+
+- **Basis** The published schema names the fields. The published profile
+  example sends settings for features we do not have.
+- **Decision** We enforce seven settings. We check, store and return the
+  [kept settings](profiles.md) so that clients can send that example.
+  They have no effect. We omit unavailable settings and refuse requests
+  to enable them. New profiles start with DS Sender settings. Updates
+  keep omitted fields. Turning on account management supplies admin rights.
+
+## D-0322 Built-in profiles and IDs
+
+- **Basis** The permissions guide describes DS Admin, DS Sender and DS
+  Viewer as fixed profiles. Examples use numeric profile and group IDs.
+- **Decision** We allocate profile and group IDs in separate server-wide
+  sequences. Use them only in their account. We limit each kind of name
+  to 100 characters and require it to be unique within its kind and account,
+  ignoring case. We keep bulk sending for DS Sender so existing senders
+  retain it. DS Viewer has API access alone. To delete a custom profile
+  in use, supply `move_users_to` to move its users and groups together.
+  `modifiedByUsername` is the editor's name at the time of the change. A
+  later name may belong to another account.
+
+## D-0323 Invitations and closure
+
+- **Basis** The Users operations define the status names and batch results.
+  The published contract does not let PUT change the email address.
+- **Decision** We start every invitation at `ActivationSent`, with DS Sender
+  unless a profile is given. We refuse passwords. In `userSettings` we
+  accept only `locale` set to `en` and `canSendEnvelope` matching the
+  personal profile. Neither changes rights. A link works once for
+  seven days. Five wrong access codes invalidate it. Resending replaces it.
+  DELETE closes the membership and removes grants in both directions.
+  The delete options `Groups` and `PermissionSet` also clear custom group
+  membership and select DS Viewer respectively. PUT of `Active` restores
+  a former member but sends a new invitation
+  to someone who never accepted. Closing ends console visits. A still-valid
+  OAuth token can be used again if membership reopens. We protect the last active admin.
+- **Limits** We allow 1,000 invitation mails per account in a rolling hour,
+  including resends. We count mail when queued. User names may have
+  100 characters. An optional
+  `activationAccessCode` takes 1 to 100 bytes. User, group, group member
+  and authorization batches take 1 to 500 entries. We limit user answers
+  and paged lists to 1 MiB of JSON. Pages have at most 100 entries.
+  A page can end early. A single row
+  too large for a page fails the request.
+- **Queries** We ignore `login_status`, `additional_info`, `include_license`,
+  `include_usersettings_for_csv`, `allow_all_languages` and the single-user
+  GET's `email`. List `email` filters by address. Either `alternate_admins_only`
+  or `domain_users_only` set to true gives an empty list. The delete option
+  `SigningGroupsEmail` does nothing.
+- **Dispatch** We check the sender at first dispatch. A scheduled send
+  goes back to draft if the sender is inactive or lacks Send. Closing
+  the membership does not stop routing after first dispatch.
+
+## D-0324 Addresses already known
+
+- **Basis** The published create example uses the returned `userId` again.
+- **Decision** We refuse a duplicate in this account, even if closed.
+  Otherwise the invitation shows a fresh ID and the supplied contact
+  details. It does not reveal accounts elsewhere. A disabled user cannot
+  accept while disabled. Someone with a password
+  signs in to accept. Someone without one sets it. After acceptance we
+  return the user's ID and accept the invitation ID as an alias here.
+  The same goes for a member whom the operator adds with `user create` or
+  the seed: an open invitation to that address ends. Its groups are dropped,
+  as the operator's choice of profile counts. The audit log tells it.
+
+## D-0325 Groups
+
+- **Basis** The Groups and GroupUsers operations describe system groups,
+  custom groups and membership changes.
+- **Decision** We derive Everyone from active members and Administrators
+  from active admins. Neither list can be edited directly. Everyone can
+  have a profile. No group can confer admin rights. We allow 1,000 custom
+  groups per account. Removing a group removes its contribution to rights.
+
 ## D-0326 Acting for another member
 
 - **Basis** The cached eSignature specification for the user authorization
-  operations and Plan 3.2 §5.
+  operations, the published shared access guide and example 43. They
+  describe Manage, Edit, Send and the `X-DocuSign-Act-On-Behalf` header.
 - **Decision** A grant is direct, in one account, from its start up to
   but excluding its end. A missing start means now. A missing end leaves
   the grant open. Batch POST and DELETE report success or an error for each entry. A request for Sign fails only that entry with NOT_IMPLEMENTED_IN_THIS_RELEASE. Task source and type are
@@ -3270,3 +3356,33 @@ A sender who has left holds up what still waits for them, never a deadline.
 - **Jobs** Once accepted, a scheduled send checks its sender's current
   right to send. Preparation continues as system work. Neither depends
   on the agent retaining access.
+  A grant can expire or be revoked before the scheduled time.
+- **Scope** We allow up to 100 agents per principal. Send the principal's
+  user ID in the header. Even an admin then sees only that sender's
+  envelopes. Creating a grant queues mail for the agent.
+  Manage permits reading and ordinary moves. Edit adds changes
+  to sent envelopes. Send adds draft changes and sending. A move that
+  voids an envelope needs Edit. One that deletes a draft needs Send.
+  Both parties need the operation's rights.
+  We also require the agent's own Send right for Edit and Send, and
+  ActForOthers for Send. Bulk, views and account administration refuse
+  the header. We validate `include_closed_users`. Closing either
+  membership deletes the grant, so this option adds no rows. Lists default
+  to active grants. Use `active_only=false` to include other dates.
+
+## D-0327 Other forms of sharing
+
+- **Basis** The contract names `Sign`, individual envelope shares and
+  `SharedAccess_*`. The reference marks the older operations as reserved.
+- **Decision** We refuse `Sign` with `NOT_IMPLEMENTED_IN_THIS_RELEASE`.
+  Authority to manage envelopes does not confer authority to sign.
+  We omit individual shares and the older operations.
+
+## D-0328 Upgrading memberships
+
+- **Basis** The published API describes membership states. It does not
+  specify how to upgrade a signxline database.
+- **Decision** We migrate existing memberships to Active and map admin
+  and sender to DS Admin and DS Sender. We leave unknown join dates
+  empty. Stop all servers and workers before migration. Old processes
+  cannot enforce closed memberships or viewer restrictions.
