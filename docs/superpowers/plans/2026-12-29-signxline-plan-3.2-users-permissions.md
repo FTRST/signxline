@@ -210,6 +210,6 @@ opens the web app isn't run, and the results say so.
 kept settings by name, the operator's guide (upgrade stop, `user activate`, roles),
 `CHANGELOG.md`, `README.md`.
 
-- [ ] Documents, commit
-- [ ] Review of the whole branch by someone who didn't build it, then one round of fixes
-- [ ] Follow-up tickets: shares of single envelopes, `Sign`, users in the console
+- [x] Documents, commit
+- [x] Review of the whole branch by someone who didn't build it, then one round of fixes
+- [x] Follow-up tickets: shares of single envelopes, `Sign`, users in the console

@@ -157,7 +157,7 @@ below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:a904e71513a4977200db6fdd388fffb24ac343c41016605d92aed3086be051a5`, in dev mode.
+From a full run of the image `sha256:362207eab3a7776d36eada094140eb4591ab24342ae79b8dbb3d69352149432b`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
@@ -183,8 +183,20 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 19 | Delayed routing | pass | pass | pass | pass |
 | 20 | Signing in person | pass | pass | pass | pass |
 | 21 | Document visibility | pass | pass | pass | pass |
+| 22 | Embedded sending | pass | pass | pass | pass |
+| 23 | Embedded console | pass | pass | pass | pass |
+| 24 | Create a permission profile | pass | pass | pass | pass |
+| 25 | Give a group a profile | pass | pass | pass | pass |
+| 26 | Change one profile setting | faulty example | faulty example | faulty example | faulty example |
+| 27 | Delete a permission profile | pass | pass | pass | pass |
+| 28 | Shared access (example 43, web app not run) | pass | pass | pass | faulty example |
 
 - 16, Node: faulty example: the example gives the workflow under a name that its SDK ignores, so the request has no body
+- 26, Node: faulty example: the form supplies no profile name and the example ignores every checkbox
+- 26, Python: faulty example: the worker unpacks the returned profile as a triple after updating it
+- 26, Java: faulty example: the example changes ten fields at random
+- 26, C#: faulty example: the example writes back the profile without changing a setting
+- 28, C#: faulty example: the lookup parses the optional rate limit reset before checking for null. Web app not run
 <!-- conformance:end -->
 
 ## Workflow inputs and client evidence

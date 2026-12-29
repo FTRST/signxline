@@ -3304,7 +3304,8 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   return the user's ID and accept the invitation ID as an alias here.
   The same goes for a member whom the operator adds with `user create` or
   the seed: an open invitation to that address ends. Its groups are dropped,
-  as the operator's choice of profile counts. The audit log tells it.
+  as the operator's choice of profile counts. A new address that the seed
+  gives a member ends its invitations too. The audit log tells it.
 
 ## D-0325 Groups
 
