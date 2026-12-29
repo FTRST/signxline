@@ -191,6 +191,41 @@ impl<'a> Body<'a> {
         Ok(Body { text, contract })
     }
 
+    pub(crate) fn value(&self) -> Result<serde_json::Value, ApiError> {
+        typed(self.text.as_ref().map_err(|_| refused(None))?)
+    }
+
+    /// Ordinary envelopes ignore templateRequired, including values that
+    /// would be invalid on a template. Keep the typed read for all other fields.
+    pub(crate) fn parse_ordinary<T: RequestBody>(&self) -> Result<T, ApiError> {
+        match self.parse() {
+            Err(ApiError::InvalidRequestBody { path: Some(path) })
+                if path.ends_with(".templateRequired") => {}
+            result => return result,
+        }
+        let mut value = self.value()?;
+        let recipients = if self.contract == ContractType::EnvelopeDefinition {
+            value.get_mut("recipients")
+        } else {
+            Some(&mut value)
+        };
+        if let Some(recipients) = recipients {
+            for list in signxline_core::from_template::RECIPIENT_LISTS {
+                for r in recipients
+                    .get_mut(list)
+                    .and_then(serde_json::Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(r) = r.as_object_mut() {
+                        r.remove("templateRequired");
+                    }
+                }
+            }
+        }
+        typed(&serde_json::to_vec(&value).map_err(|e| ApiError::internal("definition", &e))?)
+    }
+
     pub(crate) fn parse<T: RequestBody>(&self) -> Result<T, ApiError> {
         // A template's definition and its envelope twin have the same fields
         // (`templateRecipients` and `envelopeRecipients`), so one is read as

@@ -18,6 +18,16 @@ const BAD: &str = "INVALID_REQUEST_PARAMETER";
 const REFUSED: &str = "NOT_IMPLEMENTED_IN_THIS_RELEASE";
 
 on_both_databases! {
+    template_reads_use_a_snapshot,
+    missing_template_blob_restarts_resolution,
+    template_updates_follow_id_order,
+    template_document_preparation_kept,
+    template_names_ignore_case,
+    conflicting_role_emails_refused,
+    roles_alone_refused,
+    draft_ignores_template_required,
+    stored_field_ids_do_not_collide,
+    inline_signer_can_exclude_documents,
     created_and_read,
     roles_are_required_and_unique,
     refused_by_name,
@@ -2561,4 +2571,170 @@ async fn template_and_role_fields_refused() {
     // `email` delivery is what the server does anyway.
     let got = post_envelope(&e, &token, &with_role(json!({"deliveryMethod": "email"}))).await;
     assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+}
+
+async fn template_document_preparation_kept() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut t = definition();
+    t["documents"][0]["transformPdfFields"] = json!("true");
+    t["documents"][0]["assignTabsToRecipientId"] = json!("1");
+    let id = create(&e, &token, &t).await;
+    let request = json!({"templateId":id.to_string(),"templateRoles":[{"roleName":"signer","name":"A","email":"a@example.test"}]});
+    let (_, body) = post_envelope(&e, &token, &request).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let preps = tx
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            body["envelopeId"].as_str().unwrap().parse().unwrap(),
+            EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
+    assert!(preps[0].transform_pdf_fields);
+    assert_eq!(preps[0].assign_tabs_to_recipient_id, Some(1));
+    tx.rollback().await.unwrap();
+}
+
+async fn template_names_ignore_case() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &definition()).await;
+    let request = json!({"TemplateID":id.to_string(),"TemplateRoles":[{"RoleName":"signer","name":"A","email":"a@example.test"}]});
+    let (s, b) = post_envelope(&e, &token, &request).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+}
+
+async fn conflicting_role_emails_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &definition()).await;
+    let raw=r#"{"templateId":"ID","templateRoles":[{"roleName":"signer","name":"A","email":"b@example.test","email":"a@example.test"}]}"#.replace("ID",&id.to_string());
+    let (_, _, bytes) = e
+        .send_bytes(
+            REST_HOST,
+            Method::POST,
+            &account_path(e.a.id, "/envelopes"),
+            Some(&token),
+            Some(("application/json".into(), raw.into_bytes())),
+        )
+        .await;
+    assert_eq!(
+        error_code(&serde_json::from_slice(&bytes).unwrap()),
+        "INVALID_REQUEST_BODY"
+    );
+}
+
+async fn roles_alone_refused() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    assert_eq!(
+        error_code(
+            &post_envelope(&e, &token, &json!({"templateRoles":[{"roleName":"x"}]}))
+                .await
+                .1
+        ),
+        BAD
+    );
+}
+
+async fn draft_ignores_template_required() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let request = json!({"status":"created","recipients":{"signers":[{"recipientId":"1","name":"A","email":"a@example.test","templateRequired":""}]}});
+    let (s, b) = post_envelope(&e, &token, &request).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+}
+
+async fn stored_field_ids_do_not_collide() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let item =
+        |id: EnvelopeId| json!({"serverTemplates":[{"sequence":1,"templateId":id.to_string()}]});
+    let mut t = json!({"name":"Fields","customFields":{"textCustomFields":[{"fieldId":"5","name":"A","value":"a"}]}});
+    let a = create(&e, &token, &t).await;
+    t["customFields"]["textCustomFields"][0]["name"] = json!("B");
+    let b = create(&e, &token, &t).await;
+    let (s, r) = post_envelope(&e, &token, &json!({"compositeTemplates":[item(a),item(b)]})).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+}
+
+async fn inline_signer_can_exclude_documents() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let request = json!({
+        "status":"created", "enforceSignerVisibility":"true",
+        "compositeTemplates":[{
+            "document":inline_doc(7,&pdf(120)),
+            "inlineTemplates":[{"sequence":1,"recipients":{"signers":[{
+                "recipientId":"1","name":"A","email":"a@example.test","excludedDocuments":["7"]
+            }]}}]
+        }]
+    });
+    let (s, b) = post_envelope(&e, &token, &request).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+}
+
+async fn template_reads_use_a_snapshot() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &json!({"name":"Snapshot"})).await;
+    let before = e.faults.snapshots.load(std::sync::atomic::Ordering::SeqCst);
+    let (s, b) = post_envelope(&e, &token, &json!({"templateId":id.to_string()})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert!(e.faults.snapshots.load(std::sync::atomic::Ordering::SeqCst) > before);
+}
+
+async fn missing_template_blob_restarts_resolution() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(
+        &e,
+        &token,
+        &json!({"name":"Retry","documents":[inline_doc(1,&pdf(100))]}),
+    )
+    .await;
+    e.faults
+        .missing_metas
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let (s, b) = post_envelope(&e, &token, &json!({"templateId":id.to_string()})).await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    // A missing object also restarts resolution, with a bounded retry count.
+    let mut tx = e.store.begin().await.unwrap();
+    let docs = tx
+        .documents(e.a.id, &e.admin_viewer(), id, EnvelopeKind::Template)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    let meta = e.read_blob_meta(docs[0].blob_id).await.unwrap();
+    e.api.blobs.delete(&meta).await.unwrap();
+    let before = e.faults.snapshots.load(std::sync::atomic::Ordering::SeqCst);
+    let request = json!({"templateId":id.to_string()});
+    let (_, body) = post_envelope(&e, &token, &request).await;
+    assert_eq!(error_code(&body), "TEMPLATE_DOES_NOT_EXIST");
+    assert_eq!(
+        e.faults.snapshots.load(std::sync::atomic::Ordering::SeqCst) - before,
+        3
+    );
+}
+
+async fn template_updates_follow_id_order() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut ids = [
+        create(&e, &token, &json!({"name":"A"})).await,
+        create(&e, &token, &json!({"name":"B"})).await,
+    ];
+    ids.sort();
+    let item =
+        |id: EnvelopeId| json!({"serverTemplates":[{"sequence":1,"templateId":id.to_string()}]});
+    let (s, b) = post_envelope(
+        &e,
+        &token,
+        &json!({"compositeTemplates":[item(ids[1]),item(ids[0]),item(ids[1])]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    assert_eq!(*e.faults.used_templates.lock().unwrap(), ids);
 }

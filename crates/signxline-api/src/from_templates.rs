@@ -107,12 +107,13 @@ fn check_role_fields(request: &Value) -> Result<(), ApiError> {
         }
     }
     for recipients in &objects {
-        let bytes = serde_json::to_vec(recipients).map_err(|e| ApiError::internal("roles", &e))?;
+        let bytes = serde_json::to_vec(&serde_json::json!({"recipients":recipients}))
+            .map_err(|e| ApiError::internal("roles", &e))?;
         let body = crate::json::Body::new(
             &bytes,
-            crate::contract_names::ContractType::EnvelopeRecipients,
+            crate::contract_names::ContractType::EnvelopeDefinition,
         )?;
-        crate::fields::check_recipients_fields_of(&body)?;
+        crate::fields::check_fields_of(&body)?;
         if let Some(field) =
             crate::templates::refused_on_recipients(recipients, &["defaultRecipient"])
         {
@@ -184,23 +185,46 @@ pub(crate) async fn resolve_request(
     caller: &Caller,
     raw: &[u8],
 ) -> Result<Option<(Vec<u8>, Used)>, ApiError> {
-    // A body that is not JSON is the ordinary create's to refuse.
-    let Ok(request) = serde_json::from_slice::<Value>(raw) else {
+    let body =
+        crate::json::Body::new(raw, crate::contract_names::ContractType::EnvelopeDefinition)?;
+    // Leave malformed bodies to the ordinary typed read for its error path.
+    let Ok(request) = body.value() else {
         return Ok(None);
     };
     if !from_template::uses_templates(&request) {
         return Ok(None);
     }
+    if request["templateId"].is_null() && request["compositeTemplates"].is_null() {
+        return Err(ApiError::InvalidParameterAt {
+            path: "templateRoles".into(),
+        });
+    }
+    let ids = from_template::template_ids(&request).map_err(error)?;
     check_role_fields(&request)?;
     check_inline_envelopes(&request)?;
-    let ids = from_template::template_ids(&request).map_err(error)?;
+    // A replacement or purge may remove a blob after the snapshot.
+    for _ in 0..=2 {
+        if let Some(resolved) = resolve_once(state, caller, &request, &ids).await? {
+            return Ok(Some(resolved));
+        }
+    }
+    Err(ApiError::TemplateDoesNotExist)
+}
+
+async fn resolve_once(
+    state: &ApiState,
+    caller: &Caller,
+    request: &Value,
+    ids: &[String],
+) -> Result<Option<(Vec<u8>, Used)>, ApiError> {
     let mut used = Used::default();
     let mut templates = BTreeMap::new();
     let mut blobs = BTreeMap::new();
     let account = caller.account.id;
     let kind = EnvelopeKind::Template;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    for raw_id in &ids {
+    tx.consistent_list().await.map_err(store_error)?;
+    for raw_id in ids {
         let id: EnvelopeId = raw_id.parse().map_err(|_| ApiError::TemplateDoesNotExist)?;
         let row = tx
             .get_envelope(account, id, &caller.viewer, kind)
@@ -217,18 +241,23 @@ pub(crate) async fn resolve_request(
             .map_err(store_error)?
             .ok_or(ApiError::TemplateDoesNotExist)?;
         let includes = Includes {
-            recipients: true,
+            recipients: false,
             documents: false,
             custom_fields: true,
         };
-        let answer =
-            crate::templates::template_answer(&mut *tx, caller, &row, own, includes, true).await?;
-        let answer = serde_json::to_value(answer)
-            .map_err(|e| ApiError::internal("template definition", &e))?;
         let rows = tx
             .recipients(account, &caller.viewer, id, kind)
             .await
             .map_err(store_error)?;
+        // The public fields, tabs and private settings all refer to these rows.
+        let mut answer =
+            crate::templates::template_answer(&mut *tx, caller, &row, own, includes, false).await?;
+        let mut people = crate::recipients::response(&rows, row.current_routing_order)?;
+        let (tabs, sources) = crate::tabs::read_all(&mut *tx, caller, id, kind).await?;
+        crate::tabs::embed(&mut people, &rows, &tabs, &sources)?;
+        answer.recipients = Some(people);
+        let answer = serde_json::to_value(answer)
+            .map_err(|e| ApiError::internal("template definition", &e))?;
         let documents = tx
             .documents(account, &caller.viewer, id, kind)
             .await
@@ -239,6 +268,10 @@ pub(crate) async fn resolve_request(
                 definition.insert(field.to_owned(), v.clone());
             }
         }
+        let preps = tx
+            .document_preps(account, &caller.viewer, id, kind)
+            .await
+            .map_err(store_error)?;
         let mut docs = Vec::new();
         for doc in &documents {
             let mut d = Map::new();
@@ -246,6 +279,15 @@ pub(crate) async fn resolve_request(
             d.insert("name".into(), doc.name.clone().into());
             d.insert("fileExtension".into(), doc.file_extension.clone().into());
             d.insert("order".into(), doc.order.to_string().into());
+            if let Some(prep) = preps.iter().find(|p| p.document_id == doc.document_id) {
+                d.insert(
+                    "transformPdfFields".into(),
+                    prep.transform_pdf_fields.into(),
+                );
+                if let Some(id) = prep.assign_tabs_to_recipient_id {
+                    d.insert("assignTabsToRecipientId".into(), id.to_string().into());
+                }
+            }
             docs.push(Value::Object(d));
             blobs.insert((raw_id.clone(), doc.document_id.to_string()), doc.blob_id);
         }
@@ -284,7 +326,20 @@ pub(crate) async fn resolve_request(
         }
         definition.insert("recipients".into(), Value::Object(recipients));
         if let Some(fields) = answer.get("customFields").filter(|v| v.is_object()) {
-            definition.insert("customFields".into(), fields.clone());
+            let mut fields = fields.clone();
+            for list in ["textCustomFields", "listCustomFields"] {
+                for field in fields
+                    .get_mut(list)
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(field) = field.as_object_mut() {
+                        field.remove("fieldId");
+                    }
+                }
+            }
+            definition.insert("customFields".into(), fields);
         }
         templates.insert(raw_id.clone(), Value::Object(definition));
         used.templates.push(id);
@@ -292,7 +347,7 @@ pub(crate) async fn resolve_request(
     tx.rollback().await.map_err(store_error)?;
 
     let resolved =
-        from_template::resolve(&request, &templates).map_err(|e| role_error(e, &templates))?;
+        from_template::resolve(request, &templates).map_err(|e| role_error(e, &templates))?;
     for path in &resolved.ignored {
         tracing::debug!(path = %path, "tab item left out: neither a label nor a place");
     }
@@ -312,7 +367,9 @@ pub(crate) async fn resolve_request(
     }
     // The templates' documents count against the limits before any is read:
     // a short request can name one large template a thousand times.
-    let metas = template_blobs(state, caller, &resolved.documents, &blobs).await?;
+    let Some(metas) = template_blobs(state, caller, &resolved.documents, &blobs).await? else {
+        return Ok(None);
+    };
     // The content of the templates' documents, as if it had been sent.
     for (source, meta) in resolved.documents.iter().zip(metas) {
         match &source.from {
@@ -337,11 +394,11 @@ pub(crate) async fn resolve_request(
             }
         }
         let meta = meta.ok_or_else(|| ApiError::internal("template document", &"no blob"))?;
-        let bytes = state
-            .blobs
-            .get(&caller.account, &meta)
-            .await
-            .map_err(|e| ApiError::internal("template blob", &e))?;
+        let bytes = match state.blobs.get(&caller.account, &meta).await {
+            Ok(bytes) => bytes,
+            Err(signxline_store::BlobError::NotFound) => return Ok(None),
+            Err(e) => return Err(ApiError::internal("template blob", &e)),
+        };
         let doc = definition["documents"]
             .as_array_mut()
             .and_then(|docs| {
@@ -398,7 +455,7 @@ async fn template_blobs(
     caller: &Caller,
     sources: &[from_template::DocumentSource],
     blobs: &BTreeMap<(String, String), signxline_core::BlobId>,
-) -> Result<Vec<Option<signxline_store::BlobMeta>>, ApiError> {
+) -> Result<Option<Vec<Option<signxline_store::BlobMeta>>>, ApiError> {
     let mut metas = Vec::with_capacity(sources.len());
     let mut total: u64 = 0;
     let mut tx = state.store.begin().await.map_err(store_error)?;
@@ -415,11 +472,13 @@ async fn template_blobs(
             .get(&(template_id.clone(), document_id.clone()))
             .copied()
             .ok_or_else(|| ApiError::internal("template document", &"no blob"))?;
-        let meta = tx
+        let Some(meta) = tx
             .get_blob_meta(caller.account.id, blob)
             .await
             .map_err(store_error)?
-            .ok_or(ApiError::TemplateDoesNotExist)?;
+        else {
+            return Ok(None);
+        };
         total = total.saturating_add(meta.size);
         if meta.size > state.config.document_max_bytes || total > state.config.envelope_max_bytes {
             return Err(ApiError::RequestTooLarge);
@@ -427,7 +486,7 @@ async fn template_blobs(
         metas.push(Some(meta));
     }
     tx.rollback().await.map_err(store_error)?;
-    Ok(metas)
+    Ok(Some(metas))
 }
 
 /// The answer to a request the core refused before it read a template.

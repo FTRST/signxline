@@ -394,3 +394,138 @@ fn composite_items_are_limited() {
         invalid("compositeTemplates")
     );
 }
+
+fn inline_item(id: &str) -> Value {
+    json!({"document":{"documentId":"7","assignTabsToRecipientId":id,"transformPdfFields":"true"},
+ "inlineTemplates":[{"sequence":"1","recipients":{"signers":[{"recipientId":id,"name":"A","email":"a@example.test","excludedDocuments":["7"]}]}}]})
+}
+
+fn compose(items: Vec<Value>) -> Result<Value, FromTemplateError> {
+    resolve(&json!({"compositeTemplates":items}), &templates()).map(|r| r.definition)
+}
+
+#[test]
+fn assignments_follow_join() {
+    let d = compose(vec![inline_item("9"), inline_item("3")]).unwrap();
+    assert_eq!(d["documents"][1]["assignTabsToRecipientId"], "1");
+}
+
+#[test]
+fn unknown_or_dropped_assignment() {
+    let mut item = inline_item("9");
+    item["document"]["assignTabsToRecipientId"] = json!("8");
+    assert!(compose(vec![item.clone()]).is_err());
+    item["inlineTemplates"][0]["recipients"]["signers"][0] =
+        json!({"recipientId":"8","roleName":"absent"});
+    assert!(compose(vec![item.clone(), inline_item("2")]).is_err());
+    item["document"]["transformPdfFields"] = json!("false");
+    assert!(
+        compose(vec![item]).unwrap()["documents"][0]
+            .get("assignTabsToRecipientId")
+            .is_none()
+    );
+}
+
+#[test]
+fn distinct_guests() {
+    let item = |guest: &str| json!({"inlineTemplates":[{"sequence":1,"recipients":{"inPersonSigners":[{"hostName":"H","hostEmail":"h@example.test","signerName":guest}]}}]});
+    assert_eq!(
+        compose(vec![item("A"), item("B")]).unwrap()["recipients"]["inPersonSigners"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn duplicate_local_document() {
+    let err=compose(vec![json!({"inlineTemplates":[{"sequence":1,"documents":[{"documentId":"7"},{"documentId":7}]}]})]).unwrap_err();
+    assert!(
+        matches!(err,FromTemplateError::InvalidRequestParameter{path} if path.ends_with("documents[1].documentId"))
+    );
+}
+
+#[test]
+fn replacement_overlay() {
+    let item = json!({
+        "document":{"documentId":"8"},
+        "serverTemplates":[server("1",T2)],
+        "inlineTemplates":[{"sequence":2,"recipients":{"signers":[{
+            "roleName":"Client","name":"A","email":"a@example.test",
+            "tabs":{"textTabs":[{"documentId":"8","tabLabel":"qty","value":"4"}]}
+        }]}}]
+    });
+    let d = compose(vec![item]).unwrap();
+    assert_eq!(
+        d["recipients"]["signers"][0]["tabs"]["textTabs"][0]["value"],
+        "4"
+    );
+}
+
+#[test]
+fn joined_visibility() {
+    let d = compose(vec![inline_item("9"), inline_item("3")]).unwrap();
+    assert_eq!(
+        d["recipients"]["signers"][0]["excludedDocuments"],
+        json!(["1", "2"])
+    );
+    let mut item = inline_item("9");
+    item["inlineTemplates"][0]["recipients"]["signers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"recipientId":"2","name":"A","email":"a@example.test"}));
+    assert!(compose(vec![item]).is_err());
+}
+
+#[test]
+fn expansion_stops_at_request_limit() {
+    let mut ts = templates();
+    ts.get_mut(T1).unwrap()["recipients"]["signers"][0]["tabs"] = json!({});
+    ts.get_mut(T1).unwrap()["recipients"]["signers"][0]["tabs"]["textTabs"] = json!(vec![
+            json!({"tabLabel":"x"});
+            signxline_core::tabs::MAX_TABS_PER_REQUEST
+        ]);
+    let item = json!({"serverTemplates":[{"sequence":1,"templateId":T1}]});
+    assert!(resolve(&json!({"compositeTemplates":[item,item]}), &ts).is_err());
+}
+
+#[test]
+fn stored_limit_precedes_later_invalid_id() {
+    use signxline_core::from_template::{MAX_STORED_TEMPLATES, template_ids};
+    let mut servers: Vec<_> = (0..=MAX_STORED_TEMPLATES)
+        .map(|i| json!({"templateId":i.to_string()}))
+        .collect();
+    servers.push(json!({}));
+    assert!(
+        matches!(template_ids(&json!({"compositeTemplates":[{"serverTemplates":servers}]})),Err(FromTemplateError::InvalidRequestParameter{path}) if path=="compositeTemplates")
+    );
+}
+
+#[test]
+fn stored_assignment_follows_role_overlay() {
+    let mut ts = templates();
+    ts.get_mut(T1).unwrap()["documents"][0]["assignTabsToRecipientId"] = json!("9");
+    let request = json!({"compositeTemplates":[{
+        "serverTemplates":[server("1", T1)],
+        "inlineTemplates":[{"sequence":"2","recipients":{"signers":[{
+            "roleName":"Client","recipientId":"5","name":"A","email":"a@example.test"
+        }]}}]
+    }]});
+    let resolved = resolve(&request, &ts).unwrap();
+    assert_eq!(
+        resolved.definition["documents"][0]["assignTabsToRecipientId"],
+        "1"
+    );
+}
+
+#[test]
+fn composite_documents_and_recipients_are_bounded() {
+    use signxline_core::envelope::MAX_ITEMS;
+    let documents: Vec<_> = (1..=MAX_ITEMS).map(|i| json!({"documentId":i})).collect();
+    let docs = json!({"inlineTemplates":[{"sequence":1,"documents":documents}]});
+    assert!(compose(vec![docs, inline_item("1")]).is_err());
+    let people = vec![json!({"name":"A","email":"a@example.test"}); MAX_ITEMS];
+    let item = json!({"inlineTemplates":[{"sequence":1,"recipients":{"signers":people}}]});
+    assert!(compose(vec![item, inline_item("1")]).is_err());
+}

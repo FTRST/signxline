@@ -2820,7 +2820,8 @@ explicit opt-out.
   role in another recipient list is `INVALID_REQUEST_PARAMETER`. Then documents
   are numbered from 1 in item order and recipients from 1 in the order they
   first appear. Recipients of one type with the same name, email and routing
-  order (1 when absent) become one; two different values of `clientUserId`,
+  order (1 when absent) become one. In-person signers must also agree on
+  `signerName` and `signerEmail`. Two different values of `clientUserId`,
   `accessCode`, `note` or `emailNotification` are `INVALID_REQUEST_PARAMETER`.
   A non-empty subject or blurb at the top wins, else the last one applied.
   `customFields` at the top are ignored and logged. `documents`, `recipients`,
@@ -2828,7 +2829,19 @@ explicit opt-out.
   `INVALID_REQUEST_PARAMETER`. In a multipart request a part names its document
   with `documentId` and, beside it in its `Content-Disposition`,
   `compositeTemplateId`; without it the `documentId` must fit exactly one
-  document of the request. At most 1,000 items.
+  document of the request. At most 1,000 items. Documents, recipients and
+  tabs count against the create limits as they are applied, before joining.
+  Document IDs must be unique within an item. Stored tabs follow a replacement
+  document before later overlays. Stored custom fields get fresh IDs.
+  A document's `assignTabsToRecipientId` follows its recipient through role
+  changes and joining. An unknown or ambiguous ID is `INVALID_REQUEST_PARAMETER`
+  at that field. An omitted role loses its assignment unless `transformPdfFields`
+  is true and another signer remains. Then the request is refused because
+  preparation would give the fields to signer 1 or the first signer by routing
+  order and ID. A joined recipient's `excludedDocuments` are united after
+  renumbering. Different items own disjoint documents, so each hides only
+  what it asked for. Within an item the sets must agree, including an absent
+  list as empty, or the request is `INVALID_REQUEST_PARAMETER`.
 - **Rationale:** Each rule follows the documented one; the conflicts are
   refused rather than settled silently, since either value would change what a
   signer gets.
@@ -2902,9 +2915,11 @@ explicit opt-out.
   preparation, so a tab on a page its document lacks is found when an envelope
   is made. An envelope gets copies of the template's documents, as they were
   stored (a converted document as its PDF), and never depends on the template
-  afterwards. A template is read in a transaction of its own before the
-  create's: one moved to the recycle bin or purged after that read is still
-  used by that create. A template gets no copies of the account's custom
+  afterwards. The create reads all templates in one consistent snapshot.
+  A later move or purge does not prevent use of a copy already read. If a
+  blob row or object has disappeared, the create reads the request and all
+  templates again, at most twice. A missing template or a blob still missing
+  after both retries gives `TEMPLATE_DOES_NOT_EXIST`. A template gets no copies of the account's custom
   fields; an envelope made from it gets them in the ordinary create, and a
   template field with an account field's name gives it its value. A type of
   field the account turned off after a template got one stays on the

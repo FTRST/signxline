@@ -1188,6 +1188,9 @@ pub struct Faults {
     after_rollback: Mutex<Option<AfterRollback>>,
     after_account_read: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     blob_dir: PathBuf,
+    pub snapshots: AtomicUsize,
+    pub missing_metas: AtomicUsize,
+    pub used_templates: Mutex<Vec<EnvelopeId>>,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
     pub fail_insert_envelope: AtomicBool,
     /// How many of the next `update_envelope_if_version` calls lose: they
@@ -1265,6 +1268,9 @@ impl Faults {
             after_rollback: Mutex::new(None),
             after_account_read: Mutex::new(None),
             blob_dir,
+            snapshots: AtomicUsize::new(0),
+            missing_metas: AtomicUsize::new(0),
+            used_templates: Mutex::new(Vec::new()),
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
             pause_retry: AtomicBool::new(false),
@@ -1433,9 +1439,10 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if stringify!($name) == "consistent_list" { self.faults.snapshots.fetch_add(1, Ordering::SeqCst); }
                     if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
                     if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
-                    if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
+                    if matches!(stringify!($name),"get_connect_snapshot"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     let read = self.inner.$name($($arg),*).await;
                     self.faults.read_account(stringify!($name)).await;
@@ -1443,6 +1450,15 @@ macro_rules! fault_tx {
                 }
             )*
 
+            async fn get_blob_meta(&mut self, account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError> {
+                assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));
+                if self.faults.missing_metas.fetch_update(Ordering::SeqCst,Ordering::SeqCst,|n|n.checked_sub(1)).is_ok(){return Ok(None);}
+                self.inner.get_blob_meta(account,id).await
+            }
+            async fn use_template(&mut self,account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, at: OffsetDateTime) -> Result<bool,StoreError>{
+                self.faults.used_templates.lock().unwrap().push(envelope);
+                self.inner.use_template(account,viewer,envelope,kind,at).await
+            }
             async fn hold_console_login(
                 &mut self,
                 binding: [u8; 32],
@@ -1858,7 +1874,7 @@ fault_tx! {
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
     hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
-    get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
+
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
     set_totp_secret(user: UserId, secret: Option<&SealedSecret>) -> Result<bool, StoreError>;
     get_totp(user: UserId) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError>;
@@ -2003,8 +2019,7 @@ fault_tx! {
         kind: EnvelopeKind,
         row: &TemplateRow,
     ) -> Result<bool, StoreError>;
-    use_template(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, at: OffsetDateTime)
-        -> Result<bool, StoreError>;
+
     append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
     last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)

@@ -447,7 +447,7 @@ are joined in their order.
 - **Documents.** If the item has `document`, that is its only document. Else
   the documents are those of the first template in sequence that has any. A
   `document` takes the place of a server template's document: its tabs go onto
-  it. So with `document`, a server template of the item may have one document
+  it before later overlays. So with `document`, a server template of the item may have one document
   at most; more is `INVALID_REQUEST_PARAMETER`, since the tabs of the others
   would be lost.
 - **Recipients.** A recipient of a later template with the `roleName` of one
@@ -461,11 +461,18 @@ are joined in their order.
 
 - Documents get new `documentId`s from 1, in the order of the items, and
   recipients new `recipientId`s from 1 in the order they first appear. The
-  documentation says that these IDs change. Tabs follow their document.
+  documentation says that these IDs change. Document IDs may repeat only
+  between items. Tabs follow their document. The document keeps its
+  `transformPdfFields` and its assignment follows the joined recipient.
+  D-0215 covers missing, ambiguous and omitted recipients. Stored custom
+  fields get new IDs. Count documents, recipients and tabs against create
+  limits during composition, before joining.
 - The rule of §5.1 for names and addresses is applied.
 - Recipients of the same type with the same `name`, `email` and
   `routingOrder` become one, with all their tabs, as the composite page says.
-  For any other field, the one that has a value gives it. Two different values
+  In-person signers must also match on `signerName` and `signerEmail`.
+  Renumbered `excludedDocuments` are united across items and must agree
+  within one item (D-0215). For other fields, the one that has a value gives it. Two different values
   of `clientUserId`, `accessCode`, `note` or `emailNotification` are
   `INVALID_REQUEST_PARAMETER`.
 - An `emailSubject` and `emailBlurb` at the top of the request, if not empty,
@@ -558,12 +565,11 @@ silent:
   the envelope keeps no original of it.
 - The paths of tab items left out (§5.2) are logged at debug level, not counted
   with the ignored fields, whose names are fixed.
-- A template is read in a transaction of its own, before the create's. A
-  template moved to the recycle bin, or purged, after that read is still used
-  by that one create: the envelope is a copy, the caller could see the
-  template when the request arrived, and holding the template's row for the
-  length of a create would make every edit of a busy template wait. Its
-  `lastUsed` is then not written (the row is gone or in the bin either way).
+- The create reads all templates in one consistent snapshot. A later move
+  to the bin or purge leaves the copy usable if its blobs are available.
+  A missing blob row or object restarts resolution up to twice (D-0218).
+  The create updates `lastUsed` once per template in ID order, skipping
+  purged templates and those now in the bin.
 
 With the account settings of Plan 3.5 (merged in at `fa39aea`), all our
 choice, since the documentation is silent:

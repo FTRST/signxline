@@ -108,7 +108,9 @@ pub enum DocumentFrom {
 
 /// Whether the request is made from templates.
 pub fn uses_templates(request: &Value) -> bool {
-    present(request, "templateId") || present(request, "compositeTemplates")
+    present(request, "templateId")
+        || present(request, "templateRoles")
+        || present(request, "compositeTemplates")
 }
 
 /// A field that is there and not `null`.
@@ -130,6 +132,9 @@ pub fn template_ids(request: &Value) -> Result<Vec<String>, FromTemplateError> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid(path))?;
         if !ids.iter().any(|x| x == id) {
+            if ids.len() == MAX_STORED_TEMPLATES {
+                return Err(invalid("compositeTemplates"));
+            }
             ids.push(id.to_owned());
         }
         Ok(())
@@ -149,9 +154,7 @@ pub fn template_ids(request: &Value) -> Result<Vec<String>, FromTemplateError> {
             }
         }
     }
-    if ids.len() > MAX_STORED_TEMPLATES {
-        return Err(invalid("compositeTemplates"));
-    }
+
     Ok(ids)
 }
 
@@ -253,6 +256,9 @@ fn documents_of(v: &Value) -> &[Value] {
 
 #[derive(Default)]
 struct Out {
+    documents: usize,
+    recipients: usize,
+    tabs: usize,
     left_out: Vec<String>,
     ignored: Vec<String>,
 }
@@ -668,6 +674,9 @@ fn sequence(v: &Value, path: &str) -> Result<u64, FromTemplateError> {
 
 /// One item of `compositeTemplates` put together on its own.
 struct Item {
+    // All IDs a role had before later overlays replaced its recipientId.
+    role_ids: BTreeMap<String, BTreeSet<String>>,
+    document_path: String,
     documents: Vec<(Value, DocumentFrom)>,
     /// Whether the item sent `document`: every tab of the item goes onto it.
     one_document: bool,
@@ -698,6 +707,7 @@ fn resolve_composite(
     let mut out = Out::default();
     let mut joined = Map::new();
     let mut next_recipient: u64 = 1;
+    let mut dropped_transform = None;
     let mut documents: Vec<Value> = Vec::new();
     let mut sources: Vec<DocumentSource> = Vec::new();
     let (mut subject, mut blurb, mut custom_fields) = (None, None, None);
@@ -712,6 +722,7 @@ fn resolve_composite(
         let built = build_item(i, item, &at, templates, &mut out)?;
         let mut map: BTreeMap<String, String> = BTreeMap::new();
         let mut ids = Vec::new();
+        let first_doc = documents.len();
         for (mut d, from) in built.documents {
             let new_id = (documents.len() + 1).to_string();
             if let Some(old) = text(d.get("documentId")) {
@@ -734,6 +745,25 @@ fn resolve_composite(
         };
         let sole = (ids.len() == 1).then(|| ids[0].clone());
         let mut recipients = built.recipients;
+        let mut visibility = BTreeMap::new();
+        let local_ids = |r: &Value| {
+            r.get("roleName")
+                .and_then(Value::as_str)
+                .and_then(|role| built.role_ids.get(role))
+                .cloned()
+                .unwrap_or_else(|| text(r.get("recipientId")).into_iter().collect())
+        };
+        let mut local = BTreeMap::<String, BTreeSet<Option<String>>>::new();
+        for list in RECIPIENT_LISTS {
+            let (name, email) = person_fields(list);
+            for r in recipients[list].as_array().into_iter().flatten() {
+                if !non_empty(r.get(name)) && !non_empty(r.get(email)) {
+                    for old in local_ids(r) {
+                        local.entry(old).or_default().insert(None);
+                    }
+                }
+            }
+        }
         leave_out_unfilled(&mut recipients, &mut out)?;
         let Value::Object(recipients) = recipients else {
             return Err(invalid(at));
@@ -749,7 +779,47 @@ fn resolve_composite(
             };
             for mut r in people {
                 place_documents(&mut r, &map, all_to.as_deref(), sole.as_deref(), &at)?;
-                join(&mut joined, &list, r, &mut next_recipient, &at)?;
+                let old_ids = local_ids(&r);
+                let new = join(
+                    &mut joined,
+                    &list,
+                    r,
+                    &mut next_recipient,
+                    &at,
+                    &mut visibility,
+                )?;
+                for old in old_ids {
+                    local.entry(old).or_default().insert(Some(new.clone()));
+                }
+            }
+        }
+        for (j, d) in documents[first_doc..].iter_mut().enumerate() {
+            let field = "assignTabsToRecipientId";
+            if !present(d, field) || d[field] == "" {
+                continue;
+            }
+            let path = if built.one_document {
+                format!("{at}.document.{field}")
+            } else {
+                format!("{}.documents[{j}].{field}", built.document_path)
+            };
+            let old = text(d.get(field)).ok_or_else(|| invalid(&path))?;
+            // An ambiguous local ID cannot safely assign fields either.
+            match local
+                .get(&old)
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| ids.first())
+            {
+                Some(Some(new)) => d[field] = Value::String(new.clone()),
+                Some(None) => {
+                    if is_true(d.get("transformPdfFields")) {
+                        dropped_transform = Some(path);
+                    }
+                    if let Some(doc) = d.as_object_mut() {
+                        doc.remove(field);
+                    }
+                }
+                None => return Err(invalid(path)),
             }
         }
         if built.subject.is_some() {
@@ -759,6 +829,17 @@ fn resolve_composite(
             blurb = built.blurb;
         }
         custom_fields = merge_custom_fields(custom_fields.as_ref(), built.custom_fields.as_ref());
+    }
+    // Without an assignment, preparation would pick a different signer.
+    if let Some(path) = dropped_transform
+        && ["signers", "inPersonSigners"].iter().any(|key| {
+            joined
+                .get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|v| !v.is_empty())
+        })
+    {
+        return Err(invalid(path));
     }
     // A role left out of several items is named once.
     let mut seen = BTreeSet::new();
@@ -851,6 +932,7 @@ fn build_item(
         composite_template_id: composite_template_id.clone(),
         document_id: text(d.get("documentId")).unwrap_or_default(),
     };
+    let mut document_path = String::new();
     let (documents, one_document) = match item.get("document").filter(|v| !v.is_null()) {
         Some(doc) => {
             if !doc.is_object() {
@@ -864,10 +946,29 @@ fn build_item(
             {
                 return Err(invalid(p.path.clone()));
             }
+            out.documents += 1;
+            if out.documents > crate::envelope::MAX_ITEMS {
+                return Err(invalid(at));
+            }
             (vec![(doc.clone(), from_request(doc))], true)
         }
         None => {
             let first = parts.iter().find(|p| !documents_of(p.value).is_empty());
+            if let Some(p) = first {
+                document_path = p.path.clone();
+                out.documents += documents_of(p.value).len();
+                if out.documents > crate::envelope::MAX_ITEMS {
+                    return Err(invalid(at));
+                }
+                let mut seen = BTreeSet::new();
+                for (j, d) in documents_of(p.value).iter().enumerate() {
+                    if let Some(old) = text(d.get("documentId"))
+                        && !seen.insert(old)
+                    {
+                        return Err(invalid(format!("{}.documents[{j}].documentId", p.path)));
+                    }
+                }
+            }
             let docs = first.map_or_else(Vec::new, |p| {
                 documents_of(p.value)
                     .iter()
@@ -887,6 +988,7 @@ fn build_item(
         }
     };
 
+    let mut role_ids = BTreeMap::<String, BTreeSet<String>>::new();
     let mut recipients = Value::Object(Map::new());
     let (mut subject, mut blurb, mut custom_fields) = (None, None, None);
     for p in &parts {
@@ -909,7 +1011,39 @@ fn build_item(
                     .ok_or_else(|| invalid(format!("{}.recipients.{list}", p.path)))?;
                 for (k, r) in people.iter().enumerate() {
                     let path = format!("{}.recipients.{list}[{k}]", p.path);
-                    apply_recipient(&mut recipients, list, r, &path, out)?;
+                    if let Some(role) = r
+                        .get("roleName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        && let Some(id) = text(r.get("recipientId"))
+                    {
+                        role_ids.entry(role.to_owned()).or_default().insert(id);
+                    }
+                    // Charge each expansion before copying it, even for roles later omitted or joined.
+                    out.recipients += 1;
+                    out.tabs += r
+                        .get("tabs")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flat_map(|t| t.values())
+                        .filter_map(Value::as_array)
+                        .map(Vec::len)
+                        .sum::<usize>();
+                    if out.recipients > crate::envelope::MAX_ITEMS
+                        || out.tabs > crate::tabs::MAX_TABS_PER_REQUEST
+                    {
+                        return Err(invalid(path));
+                    }
+                    if p.rank == 0
+                        && let Some(id) =
+                            text(item.get("document").and_then(|d| d.get("documentId")))
+                    {
+                        let mut normalized = r.clone();
+                        place_documents(&mut normalized, &BTreeMap::new(), Some(&id), None, at)?;
+                        apply_recipient(&mut recipients, list, &normalized, &path, out)?;
+                    } else {
+                        apply_recipient(&mut recipients, list, r, &path, out)?;
+                    }
                 }
             }
         }
@@ -929,6 +1063,8 @@ fn build_item(
         custom_fields = merge_custom_fields(custom_fields.as_ref(), p.value.get("customFields"));
     }
     Ok(Item {
+        role_ids,
+        document_path,
         documents,
         one_document,
         recipients,
@@ -1070,6 +1206,9 @@ fn same_person(list: &str, a: &Value, b: &Value) -> bool {
             _ => false,
         }
         && order(a) == order(b)
+        && (list != "inPersonSigners"
+            || (a.get("signerName") == b.get("signerName")
+                && a.get("signerEmail") == b.get("signerEmail")))
 }
 
 /// Spec §6, "Joined": a recipient becomes one with an earlier equal one,
@@ -1080,25 +1219,57 @@ fn join(
     r: Value,
     next: &mut u64,
     at: &str,
-) -> Result<(), FromTemplateError> {
+    visibility: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<String, FromTemplateError> {
     let Value::Object(mut r) = r else {
         return Err(invalid(format!("{at}.recipients.{list}")));
     };
     let people = list_in(joined, list, list)?;
+    let excluded = r
+        .get("excludedDocuments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| text(Some(v)))
+        .collect::<BTreeSet<_>>();
     let r_value = Value::Object(r.clone());
     let Some(existing) = people.iter_mut().find(|p| same_person(list, p, &r_value)) else {
-        set_recipient_id(&mut r, &next.to_string());
+        let id = next.to_string();
+        set_recipient_id(&mut r, &id);
+        visibility.insert(id.clone(), excluded);
         *next += 1;
         people.push(Value::Object(r));
-        return Ok(());
+        return Ok(id);
     };
     let existing = existing
         .as_object_mut()
         .ok_or_else(|| invalid(format!("{at}.recipients.{list}")))?;
     let id = text(existing.get("recipientId")).unwrap_or_default();
+    if let Some(previous) = visibility.insert(id.clone(), excluded.clone())
+        && previous != excluded
+    {
+        return Err(invalid(format!("{at}.recipients.{list}.excludedDocuments")));
+    }
     set_recipient_id(&mut r, &id);
     for (k, v) in r {
         if k == "recipientId" || v.is_null() {
+            continue;
+        }
+        if k == "excludedDocuments" && v.is_array() {
+            let have = existing
+                .entry(k)
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if have.is_null() {
+                *have = Value::Array(Vec::new());
+            }
+            let have = have
+                .as_array_mut()
+                .ok_or_else(|| invalid(format!("{at}.excludedDocuments")))?;
+            for d in v.as_array().into_iter().flatten() {
+                if !have.contains(d) {
+                    have.push(d.clone());
+                }
+            }
             continue;
         }
         if k == "tabs" {
@@ -1128,5 +1299,5 @@ fn join(
             Some(_) => {}
         }
     }
-    Ok(())
+    Ok(id)
 }

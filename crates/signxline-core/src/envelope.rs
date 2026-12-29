@@ -11,6 +11,12 @@ use time::OffsetDateTime;
 
 use crate::connect::{self, ConnectEvent};
 
+/// The most recipients, documents or custom fields one request may name in an
+/// operation on an existing envelope; the most recipients and the most custom
+/// fields one envelope may have; and the most documents an operation on an
+/// existing envelope lets it have.
+pub const MAX_ITEMS: usize = 1000;
+
 /// The largest caller-supplied ID (`documentId`, `recipientId`, a
 /// caller's `fieldId`): the largest signed 32-bit integer.
 pub const CALLER_ID_MAX: u32 = 2_147_483_647;

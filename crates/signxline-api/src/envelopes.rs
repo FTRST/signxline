@@ -159,7 +159,7 @@ pub async fn create_envelope(
         Some((plain, used)) => (Bytes::from(plain), Some(used)),
         None => (raw, None),
     };
-    let definition = parse_definition(&state, &caller, &raw)?;
+    let definition = checked_definition(&state, &caller, &raw)?.parse_ordinary()?;
     drop(raw);
     let summary = create_from(&state, &caller, client_ip, definition, parts, None, used).await?;
     Ok((StatusCode::CREATED, Json(summary)))
@@ -172,10 +172,18 @@ pub(crate) fn parse_definition(
     caller: &Caller,
     raw: &[u8],
 ) -> Result<EnvelopeDefinition, ApiError> {
+    checked_definition(state, caller, raw)?.parse()
+}
+
+fn checked_definition<'a>(
+    state: &ApiState,
+    caller: &Caller,
+    raw: &'a [u8],
+) -> Result<Body<'a>, ApiError> {
     let body = Body::new(raw, EnvelopeDefinition::CONTRACT)?;
     let ignored = crate::fields::check_fields_of(&body)?;
     state.ignored.note_all(caller.account.id, &ignored);
-    body.parse()
+    Ok(body)
 }
 
 /// What a template has beside a draft's fields (Plan 2.1 spec §4).
@@ -1402,13 +1410,20 @@ async fn write_rows(
                 .map_err(store_error)?,
         )?;
     }
-    for template in new.used.iter().flat_map(|u| &u.templates) {
+    // Acquire template row locks in the same order for every create.
+    let templates: std::collections::BTreeSet<_> = new
+        .used
+        .iter()
+        .flat_map(|u| &u.templates)
+        .copied()
+        .collect();
+    for template in templates {
         // A template purged meanwhile is not written: the envelope holds
         // copies (Plan 2.1 spec §2.2).
         tx.use_template(
             account,
             &viewer,
-            *template,
+            template,
             signxline_store::EnvelopeKind::Template,
             rows.envelope.created_at,
         )

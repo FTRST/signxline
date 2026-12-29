@@ -820,7 +820,7 @@ async fn refused_fields_name_the_field() {
                 _ => body["recipients"]["signers"][0][field] = value,
             }
             let got = create(&e, &token, &body).await;
-            if matches!(field, "templateId" | "compositeTemplates")
+            if matches!(field, "templateId" | "templateRoles" | "compositeTemplates")
                 && i <= 3
                 && !body[field].is_null()
             {

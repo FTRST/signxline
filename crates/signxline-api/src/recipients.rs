@@ -1515,7 +1515,7 @@ pub(crate) async fn read_recipients<T: RequestBody>(req: Request) -> Result<T, A
     let raw = optional_json_body(req).await?;
     let body = Body::new(&raw, T::CONTRACT)?;
     check_recipients_fields_of(&body)?;
-    body.parse()
+    body.parse_ordinary()
 }
 
 /// An error of one item, or a fault, which is the whole call's.
