@@ -90,7 +90,13 @@ async fn tabs_of(e: &Env, id: EnvelopeId) -> (Vec<TabRow>, Vec<AnchorSourceRow>)
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
     let tabs = tx
-        .tabs(e.a.id, &viewer, id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
     let sources = tx

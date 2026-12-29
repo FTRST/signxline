@@ -141,7 +141,13 @@ async fn move_to(e: &Env, token: &str, folder: &str, id: EnvelopeId) {
 async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .tabs(e.a.id, &e.admin_viewer(), id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();

@@ -5354,7 +5354,16 @@ async fn put_sources(store: &Arc<dyn Store>, (a, v, e): Ids, sources: &[&AnchorS
 
 async fn read_tabs(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<TabRow> {
     let mut tx = store.begin().await.unwrap();
-    let tabs = tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap();
+    let tabs = tx
+        .tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     tabs
 }
@@ -5915,7 +5924,15 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
         );
     }
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         stored
     );
     let filter = |recipient, document, pages| TabFilter {
@@ -5924,41 +5941,77 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
         pages,
     };
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(Some(2), None, None))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(Some(2), None, None)
+        )
+        .await
+        .unwrap(),
         [stored[0].clone()]
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(Some(1), Some(1), None))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(Some(1), Some(1), None)
+        )
+        .await
+        .unwrap(),
         &stored[1..]
     );
     assert!(
-        tx.tabs(a, &v, e, &filter(None, Some(2), None))
-            .await
-            .unwrap()
-            .is_empty()
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, Some(2), None)
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     // A tab on one of the pages, and a group with a radio on one.
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(None, None, Some(vec![3])))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, None, Some(vec![3]))
+        )
+        .await
+        .unwrap(),
         &stored[3..]
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(None, None, Some(vec![1, 2])))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, None, Some(vec![1, 2]))
+        )
+        .await
+        .unwrap(),
         &stored[..3]
     );
     assert!(
-        tx.tabs(a, &v, e, &filter(None, None, Some(Vec::new())))
-            .await
-            .unwrap()
-            .is_empty()
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, None, Some(Vec::new()))
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert_eq!(
         tx.find_radio_group(a, &v, e, 1, "Choice", 1, crate::EnvelopeKind::Envelope)
@@ -6055,7 +6108,15 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
             .unwrap()
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [moved, kept, stored[3].clone(), stored[4].clone()]
     );
     tx.commit().await.unwrap();
@@ -6084,7 +6145,15 @@ async fn tabs_filter_by_viewer(store: Arc<dyn Store>) {
     for viewer in [c.team.sender(), c.team.admin()] {
         let mut tx = store.begin().await.unwrap();
         assert_eq!(
-            tx.tabs(a, &viewer, e, &TabFilter::default()).await.unwrap(),
+            tx.tabs(
+                a,
+                &viewer,
+                e,
+                crate::EnvelopeKind::Envelope,
+                &TabFilter::default()
+            )
+            .await
+            .unwrap(),
             stored
         );
         assert_eq!(
@@ -6118,10 +6187,16 @@ async fn tabs_filter_by_viewer(store: Arc<dyn Store>) {
     for (account, viewer) in hidden {
         let mut tx = store.begin().await.unwrap();
         assert!(
-            tx.tabs(account, &viewer, e, &TabFilter::default())
-                .await
-                .unwrap()
-                .is_empty()
+            tx.tabs(
+                account,
+                &viewer,
+                e,
+                crate::EnvelopeKind::Envelope,
+                &TabFilter::default()
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         assert_eq!(
             tx.find_radio_group(
@@ -6473,7 +6548,15 @@ async fn delete_placed_anchors_and_transform(store: Arc<dyn Store>) {
         1
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [fixed.clone(), placed.clone(), t2]
     );
     assert_eq!(
@@ -6489,7 +6572,15 @@ async fn delete_placed_anchors_and_transform(store: Arc<dyn Store>) {
         1
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [fixed.clone(), placed]
     );
     assert_eq!(
@@ -6505,7 +6596,15 @@ async fn delete_placed_anchors_and_transform(store: Arc<dyn Store>) {
         1
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [fixed]
     );
     assert_eq!(
@@ -7246,7 +7345,15 @@ async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
         Some(env)
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         tabs
     );
     tx.commit().await.unwrap();
@@ -8442,16 +8549,58 @@ async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(t.account.id, &draft).await.unwrap();
     tx.insert_envelope(t.account.id, &tpl).await.unwrap();
+    let (a, v, e, k) = (t.account.id, t.sender(), tpl.id, tpl.kind);
+    let blob = blob_meta(&t.account);
+    tx.insert_blob_meta(&blob).await.unwrap();
+    assert!(
+        tx.insert_recipient(a, &v, e, &recipient(e, 1, 1), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 1, 1, &blob), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_custom_field(a, &v, e, &custom_field(e, 1, "Field"), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_tab(a, &v, e, &fixed_tab(e, TabType::Text, 1, 1), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.append_audit_event(a, &v, &system_event(a, e, None), k)
+            .await
+            .unwrap()
+    );
+    let own = TemplateRow {
+        envelope_id: e,
+        name: "Contract".into(),
+        description: String::new(),
+        changed_by: v.user,
+        changed_at: at,
+        last_used_at: None,
+    };
+    assert!(tx.insert_template_row(a, &v, e, k, &own).await.unwrap());
     tx.commit().await.unwrap();
 
     // The CHECK refuses a template with any status but created.
     let mut sent = tpl.clone();
+    sent.id = EnvelopeId::new();
+    assert_ne!(sent.id, tpl.id);
     sent.status = EnvelopeStatus::Sent;
     let mut tx = store.begin().await.unwrap();
-    assert!(matches!(
-        tx.insert_envelope(t.account.id, &sent).await,
-        Err(StoreError::Db(_))
-    ));
+    let Err(StoreError::Db(message)) = tx.insert_envelope(t.account.id, &sent).await else {
+        panic!("expected a CHECK violation")
+    };
+    assert!(
+        message.to_lowercase().contains("check constraint"),
+        "{message}"
+    );
     tx.rollback().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
@@ -8488,6 +8637,32 @@ async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
         .await
         .unwrap()
         .is_none()
+    );
+    let wrong = crate::EnvelopeKind::Envelope;
+    assert_eq!(tx.recipients(a, &v, e, k).await.unwrap().len(), 1);
+    assert_eq!(tx.documents(a, &v, e, k).await.unwrap().len(), 1);
+    assert_eq!(tx.custom_fields(a, &v, e, k).await.unwrap().len(), 1);
+    assert_eq!(tx.audit_events(a, &v, e, k).await.unwrap().len(), 1);
+    assert!(tx.last_audit_event(a, &v, e, k).await.unwrap().is_some());
+    assert_eq!(
+        tx.tabs(a, &v, e, k, &TabFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(tx.custom_fields(a, &v, e, wrong).await.unwrap().is_empty());
+    assert!(
+        tx.last_audit_event(a, &v, e, wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tx.tabs(a, &v, e, wrong, &TabFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
     );
     // Child reads and locks find nothing under the wrong kind.
     assert!(
@@ -8587,6 +8762,15 @@ async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
 
     // A template in the bin is purged as a draft (D-0212).
     let mut tx = store.begin().await.unwrap();
+    assert!(!tx.use_template(a, &v, e, k, at + ms(3)).await.unwrap());
+    assert!(
+        tx.template_row(a, &v, e, k)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_none()
+    );
     let purged = tx
         .purge_draft(t.account.id, tpl.id, at + ms(2), Duration::ZERO, at + ms(3))
         .await

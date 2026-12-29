@@ -2239,19 +2239,23 @@ async fn signer_tabs(e: &Env, envelope: &str) -> Value {
     ];
     for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
         let viewer = Viewer { user, admin: true };
-        let mut found = false;
+        let mut found = None;
         for kind in kinds {
-            found |= tx
+            if tx
                 .get_envelope(account, id, &viewer, kind)
                 .await
                 .unwrap()
-                .is_some();
+                .is_some()
+            {
+                found = Some(kind);
+                break;
+            }
         }
-        if !found {
+        let Some(kind) = found else {
             continue;
-        }
+        };
         let rows = tx
-            .tabs(account, &viewer, id, &TabFilter::default())
+            .tabs(account, &viewer, id, kind, &TabFilter::default())
             .await
             .unwrap();
         tx.rollback().await.unwrap();

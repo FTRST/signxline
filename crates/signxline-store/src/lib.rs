@@ -909,7 +909,7 @@ pub trait Tx:
         kind: EnvelopeKind,
         row: &TemplateRow,
     ) -> Result<bool, StoreError>;
-    /// Writes only `last_used_at` on use. False if the template is not visible.
+    /// Writes only `last_used_at` on use. False if hidden or in the recycle bin.
     async fn use_template(
         &mut self,
         account: AccountId,
@@ -1086,6 +1086,7 @@ pub trait Tx:
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
         filter: &TabFilter,
     ) -> Result<Vec<TabRow>, StoreError>;
     /// The recipient's radio group on `document_id` named `group_name`,

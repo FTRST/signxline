@@ -2063,7 +2063,7 @@ fault_tx! {
     ) -> Result<InsertPages, StoreError>;
     delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
         -> Result<u64, StoreError>;
-    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, filter: &TabFilter)
+    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, filter: &TabFilter)
         -> Result<Vec<TabRow>, StoreError>;
     find_radio_group(
         account: AccountId,

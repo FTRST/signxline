@@ -445,6 +445,7 @@ impl<'a> Target<'a> {
 /// An envelope as it is now, read in one transaction.
 #[derive(Clone)]
 pub struct Fresh {
+    pub(crate) template: Option<signxline_store::TemplateRow>,
     pub(crate) steps: Vec<StepRow>,
     pub(crate) access: Vec<signxline_core::visibility::AccessPair>,
     pub(crate) workflow: Option<signxline_store::WorkflowRow>,
@@ -878,7 +879,13 @@ impl Fresh {
             let mut areas = crate::complete::Areas::new();
             if target.writer.signer.is_some() && !tabs.is_empty() {
                 let all = tx
-                    .tabs(account, &viewer, target.envelope_id, &Default::default())
+                    .tabs(
+                        account,
+                        &viewer,
+                        target.envelope_id,
+                        target.kind,
+                        &Default::default(),
+                    )
                     .await
                     .map_err(store_error)?;
                 for doc in documents.iter().filter(|d| visible(d.document_id)) {
@@ -912,7 +919,18 @@ impl Fresh {
                 }
             }
             validate_steps(workflow.as_ref(), &steps, &recipients)?;
+            let template = if target.kind == signxline_store::EnvelopeKind::Template {
+                Some(
+                    tx.template_row(account, &viewer, target.envelope_id, target.kind)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(|| target.missing())?,
+                )
+            } else {
+                None
+            };
             return Ok(Fresh {
+                template,
                 steps,
                 workflow,
                 access,
@@ -1033,7 +1051,13 @@ impl Held {
         let viewer = target.viewer();
         let envelope_id = target.envelope_id;
         let tabs = tx
-            .tabs(account, &viewer, envelope_id, &TabFilter::default())
+            .tabs(
+                account,
+                &viewer,
+                envelope_id,
+                target.kind,
+                &TabFilter::default(),
+            )
             .await
             .map_err(store_error)?;
         let sources = tx
@@ -1774,16 +1798,12 @@ async fn write_template_row(
     tx: &mut (dyn signxline_store::Tx + Send),
     target: &Target<'_>,
     viewer: &signxline_store::Viewer,
-    envelope_id: EnvelopeId,
+    mut row: signxline_store::TemplateRow,
     edit: Option<&TemplateEdit>,
 ) -> Result<(), WriteError> {
     let account = target.writer.account.id;
     let kind = signxline_store::EnvelopeKind::Template;
-    let mut row = tx
-        .template_row(account, viewer, envelope_id, kind)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(|| ApiError::internal("write", &"a template without its row"))?;
+    let envelope_id = row.envelope_id;
     if let Some(edit) = edit {
         if let Some(name) = &edit.name {
             row.name.clone_from(name);
@@ -2018,7 +2038,13 @@ async fn decide<T>(
     let rules = routing.bound().ok_or(ApiError::Internal)?;
     let (account, viewer) = (target.account().id, target.viewer());
     let mut tabs = tx
-        .tabs(account, &viewer, target.envelope_id, &TabFilter::default())
+        .tabs(
+            account,
+            &viewer,
+            target.envelope_id,
+            target.kind,
+            &TabFilter::default(),
+        )
         .await
         .map_err(store_error)?;
     if let Some(values) = change.signing.as_ref().and_then(|s| s.values.as_ref()) {
@@ -2372,12 +2398,12 @@ where
     if !won {
         return Err(WriteError::Lost);
     }
-    if target.kind == signxline_store::EnvelopeKind::Template {
+    if let Some(row) = &fresh.template {
         write_template_row(
             &mut *tx,
             target,
             &viewer,
-            envelope_id,
+            row.clone(),
             change.template.as_ref(),
         )
         .await?;
@@ -3108,6 +3134,7 @@ async fn own_tabs(
         target.account().id,
         &target.viewer(),
         target.envelope_id,
+        target.kind,
         &own,
     )
     .await
@@ -3413,7 +3440,13 @@ async fn of_fields(
     let viewer = target.viewer();
     let envelope_id = target.envelope_id;
     let mut tabs = tx
-        .tabs(account, &viewer, envelope_id, &TabFilter::default())
+        .tabs(
+            account,
+            &viewer,
+            envelope_id,
+            target.kind,
+            &TabFilter::default(),
+        )
         .await
         .map_err(store_error)?;
     tabs.retain(|t| t.props.from_field);

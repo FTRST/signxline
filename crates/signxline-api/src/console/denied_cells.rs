@@ -95,6 +95,7 @@ use signxline_store::{Detach, EnvelopeRow, TabKind, TabOrigin, TabPosition, TabR
 fn draft() -> Fresh {
     let now = time::OffsetDateTime::UNIX_EPOCH;
     Fresh {
+        template: None,
         steps: vec![],
         access: vec![],
         workflow: None,

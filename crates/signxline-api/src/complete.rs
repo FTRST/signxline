@@ -166,7 +166,15 @@ pub(crate) async fn inputs(
         .into_iter()
         .next_back()
         .context("empty audit chain")?;
-    fresh.tabs = tx.tabs(a, &v, id, &Default::default()).await?;
+    fresh.tabs = tx
+        .tabs(
+            a,
+            &v,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
+        .await?;
     fresh.tabs.retain(|tab| {
         trial
             || fresh
@@ -1310,6 +1318,7 @@ pub(crate) async fn keep_values(
             t.account().id,
             &t.viewer(),
             t.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
             &Default::default(),
         )
         .await
@@ -1463,7 +1472,13 @@ async fn charge(
     };
     let mut budget = Budget { left: left as u64 };
     let all = tx
-        .tabs(a, &v, id, &Default::default())
+        .tabs(
+            a,
+            &v,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
         .await
         .map_err(store_error)?;
     let mut used = std::collections::BTreeSet::new();

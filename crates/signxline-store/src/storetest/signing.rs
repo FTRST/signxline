@@ -259,7 +259,7 @@ impl Signing {
     /// The tab as stored.
     async fn tab(&self, tab_id: TabId) -> TabRow {
         let v = self.team.sender();
-        tx!(self, tx => tx.tabs(self.account(), &v, self.envelope.id, &TabFilter::default()))
+        tx!(self, tx => tx.tabs(self.account(), &v, self.envelope.id, crate::EnvelopeKind::Envelope, &TabFilter::default()))
             .into_iter()
             .find(|t| t.tab_id == tab_id)
             .unwrap()

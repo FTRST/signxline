@@ -137,6 +137,7 @@ pub(crate) async fn freeze(
             policy.account_id,
             &target.viewer(),
             policy.envelope_id,
+            target.kind,
             &Default::default(),
         )
         .await
@@ -178,7 +179,7 @@ pub(crate) async fn after_edit(
         .await
         .map_err(store_error)?;
     let tabs = tx
-        .tabs(a, &v, id, &Default::default())
+        .tabs(a, &v, id, target.kind, &Default::default())
         .await
         .map_err(store_error)?;
     let stored = tx.read_access(a, id).await.map_err(store_error)?;
@@ -290,6 +291,7 @@ pub(crate) async fn initialize(
             policy.account_id,
             &target.viewer(),
             policy.envelope_id,
+            target.kind,
             &Default::default(),
         )
         .await

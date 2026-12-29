@@ -3666,7 +3666,7 @@ impl Tx for SqliteTx {
                 "UPDATE template SET last_used_at = ?
                  WHERE envelope_id = ?
                    AND EXISTS (SELECT 1 FROM envelope e
-                               WHERE e.id = template.envelope_id AND {VISIBLE})"
+                               WHERE e.id = template.envelope_id AND e.folder <> 'recyclebin' AND {VISIBLE})"
             )))
             .bind(millis(at))
             .bind(envelope.to_string()),
@@ -4097,6 +4097,7 @@ impl Tx for SqliteTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
         filter: &TabFilter,
     ) -> Result<Vec<TabRow>, StoreError> {
         let mut q = QueryBuilder::<Sqlite>::new(format!(
@@ -4106,6 +4107,8 @@ impl Tx for SqliteTx {
         q.push_bind(account.to_string())
             .push(" AND e.id = ")
             .push_bind(envelope.to_string())
+            .push(" AND e.kind = ")
+            .push_bind(kind.as_str())
             .push(" AND (")
             .push_bind(viewer.admin)
             .push(" OR e.sender_user_id = ")

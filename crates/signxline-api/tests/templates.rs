@@ -34,6 +34,7 @@ on_both_databases! {
     template_is_not_an_envelope,
     others_do_not_see_it,
     changed_by_put,
+    rename_before_retry,
     put_refuses_by_name,
     put_needs_a_template,
     listed,
@@ -346,6 +347,30 @@ async fn others_do_not_see_it() {
         )
         .await;
     assert_ne!(status, StatusCode::OK);
+}
+
+async fn rename_before_retry() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let template = create(&e, &token, &definition()).await;
+    let id = template.to_string();
+    use std::sync::atomic::Ordering;
+    // The description forces a write even though the name initially matches.
+    let change = json!({"name":"NDA","description":"Updated"});
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    e.faults.pause_retry.store(true, Ordering::SeqCst);
+    let ((status, answer), ()) = tokio::join!(put(&e, &token, &id, &change), async {
+        e.faults.reached.notified().await;
+        let (status, answer) = put(&e, &token, &id, &json!({"name":"Concurrent"})).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        e.faults.release.notify_one();
+    });
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA");
+    assert_eq!(
+        audited(&e, template).await.last().unwrap(),
+        &("update".into(), Some("name,description".into()))
+    );
 }
 
 async fn changed_by_put() {

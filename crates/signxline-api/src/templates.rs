@@ -383,21 +383,15 @@ pub async fn put_template(
     }
     check_blurb(update.email_blurb.as_deref())?;
 
-    let kind = EnvelopeKind::Template;
-    let account = caller.account.id;
-    let mut tx = state.store.begin().await.map_err(store_error)?;
-    let own = tx
-        .template_row(account, &caller.viewer, template_id, kind)
-        .await
-        .map_err(store_error)?
-        .ok_or(ApiError::TemplateDoesNotExist)?;
-    tx.rollback().await.map_err(store_error)?;
-
     let writer = caller.writer();
     let target = Target::template(&state, &writer, template_id, client_ip);
     let summary = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
         let row = &fresh.envelope;
         let differs = |new: &Option<String>, old: &String| new.clone().filter(|n| n != old);
+        let own = fresh
+            .template
+            .as_ref()
+            .ok_or(ApiError::TemplateDoesNotExist)?;
         let name = differs(&update.name, &own.name);
         let description = differs(&update.description, &own.description);
         let email_subject = differs(&update.email_subject, &row.email_subject);

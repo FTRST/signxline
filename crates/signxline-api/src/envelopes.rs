@@ -2140,7 +2140,13 @@ impl Gathered {
             );
         }
         let tabs = tx
-            .tabs(account, &viewer, envelope_id, &TabFilter::default())
+            .tabs(
+                account,
+                &viewer,
+                envelope_id,
+                target.kind,
+                &TabFilter::default(),
+            )
             .await
             .map_err(store_error)?;
         let sources = tx

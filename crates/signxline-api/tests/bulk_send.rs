@@ -215,6 +215,7 @@ async fn independent_children() {
                     admin: false,
                 },
                 id,
+                signxline_store::EnvelopeKind::Envelope,
                 &Default::default(),
             )
             .await

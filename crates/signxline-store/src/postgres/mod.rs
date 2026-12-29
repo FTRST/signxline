@@ -3697,7 +3697,7 @@ impl Tx for PgTx {
                 "UPDATE template SET last_used_at = $6
              WHERE envelope_id = $7
                AND EXISTS (SELECT 1 FROM envelope e
-                           WHERE e.id = template.envelope_id AND {VISIBLE})"
+                           WHERE e.id = template.envelope_id AND e.folder <> 'recyclebin' AND {VISIBLE})"
             ),
             account,
             envelope,
@@ -4175,6 +4175,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
         filter: &TabFilter,
     ) -> Result<Vec<TabRow>, StoreError> {
         let mut q = QueryBuilder::<Postgres>::new(format!(
@@ -4184,6 +4185,8 @@ impl Tx for PgTx {
         q.push_bind(account.to_string())
             .push(" AND e.id = ")
             .push_bind(envelope.to_string())
+            .push(" AND e.kind = ")
+            .push_bind(kind.as_str())
             .push(" AND (")
             .push_bind(viewer.admin)
             .push(" OR e.sender_user_id = ")

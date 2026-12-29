@@ -317,7 +317,15 @@ pub(crate) async fn bind(
     }
     for step in &mut *steps {
         if let Some(mut routing) = Routing::of(step)? {
-            let tabs = tx.tabs(a, &v, id, &Default::default()).await;
+            let tabs = tx
+                .tabs(
+                    a,
+                    &v,
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                    &Default::default(),
+                )
+                .await;
             routing.bind(step.routing_order, &rows, &tabs.map_err(store_error)?)?;
             routing.store(step)?;
             tx.save_steps(a, id, generation, steps)

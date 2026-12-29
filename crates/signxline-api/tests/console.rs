@@ -3697,7 +3697,13 @@ async fn field_box() {
             admin: false,
         };
         let rows = tx
-            .tabs(e.a.id, &viewer, id, &Default::default())
+            .tabs(
+                e.a.id,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &Default::default(),
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -4765,7 +4771,13 @@ async fn correct_mail() {
             admin: false,
         };
         let tabs = tx
-            .tabs(e.a.id, &viewer, id, &Default::default())
+            .tabs(
+                e.a.id,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(tabs[0].value, "Mine");

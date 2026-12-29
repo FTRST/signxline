@@ -319,7 +319,13 @@ async fn the_adoption_shown_is_the_one_signed() {
     assert_eq!(s.count(id, "signature_adopted").await, 1);
     let mut tx = s.env.store.begin().await.unwrap();
     let rows = tx
-        .tabs(s.env.a.id, &s.env.admin_viewer(), id, &Default::default())
+        .tabs(
+            s.env.a.id,
+            &s.env.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(rows[0].value, a.body["id"]);
@@ -370,7 +376,13 @@ async fn finish_writes_everything_or_nothing() {
         assert!(s.jobs().await.is_empty());
         let mut tx = s.env.store.begin().await.unwrap();
         let tabs = tx
-            .tabs(s.env.a.id, &s.env.admin_viewer(), id, &Default::default())
+            .tabs(
+                s.env.a.id,
+                &s.env.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(tabs[0].original_value, None);
@@ -392,7 +404,13 @@ async fn another_revision_is_not_signed() {
             let mut tx = s.env.store.begin().await.unwrap();
             let viewer = s.env.admin_viewer();
             let mut tab = tx
-                .tabs(s.env.a.id, &viewer, id, &Default::default())
+                .tabs(
+                    s.env.a.id,
+                    &viewer,
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                    &Default::default(),
+                )
                 .await
                 .unwrap()
                 .remove(0);

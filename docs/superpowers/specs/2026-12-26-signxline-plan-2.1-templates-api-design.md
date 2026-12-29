@@ -247,8 +247,9 @@ their own operations. A change of a template never changes an envelope that was
 made from it.
 
 **Changing (as built, Task 4).** `Templates_PutTemplate` answers `200` with
-`templateUpdateSummary`, whose `envelopeId` is the template's ID. A value equal
-to the stored one is no change; a change is audited as `update` with the names
+`templateUpdateSummary`, whose `envelopeId` is the template's ID. Each write attempt compares
+the requested values with the row read in its transaction. Equal values are
+unchanged. A change is audited as `update` with the names
 of the fields (never their values), as a draft's is. Refused by name with
 `NOT_IMPLEMENTED_IN_THIS_RELEASE`: `purgeState` (any non-empty value),
 `shared: true`, `recipients`, `documents` and `customFields` (they change
@@ -533,7 +534,8 @@ large template in a thousand composite items. Then the content of each
 template document is read from its blob and put into the definition as
 `documentBase64`, and the ordinary create runs on the result. The create's
 audit event gets `template_ids` (comma-separated) and `roles_left_out` (a JSON
-list), and each template's `lastUsed` is written in the create's transaction.
+list). The create writes `lastUsed` in its transaction only for templates still
+outside the bin.
 `INVALID_USERNAME_FOR_RECIPIENT` (listed on the troubleshooting page) joins
 `ALL_CODES`. Choices made while building it, ours where the documentation is
 silent:
@@ -690,7 +692,7 @@ migration number at merge time.
   | Connect | `connect.rs` | the sender subquery of `config_row`, `insert_event_notification`, `get_event_notification`, `insert_connect_snapshot`, `get_connect_snapshot`, `append_delivery` |
   | Workflow and notice jobs | `workflow.rs` | `notice_cursor`, `save_notice` (two statements), `lock_due`, `allocate_due`, `save_due`, `take_due`, `scan_due`, `load_steps`, `save_steps`, `workflow_at`, `put_workflow`, `read_access` |
   | Lists | `mod.rs` | `push_list_where` (used by `list_envelopes`, its count and search): templates are left out of envelope lists and lists of templates filter by kind |
-  | Purging | `mod.rs` | `purge_draft` (four statements) and the status, folder and deleted time it reads |
+  | Purging | `mod.rs` | `purge_draft` for both kinds of draft in the bin (D-0212) |
   | Envelope writes | `mod.rs` | `insert_envelope` writes the kind; `versioned_envelope` takes the kind beside the account and viewer check; `update_with_policy` refuses a status change on a template |
   | Bulk send | `bulk.rs` | writes envelopes through the envelope methods above; its calls pass the kind |
 - Each operation: fields read, refused and ignored, compared with the

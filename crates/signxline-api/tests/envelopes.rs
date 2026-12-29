@@ -3362,7 +3362,16 @@ async fn final_values_go_into_the_signers_tabs() {
     let tabs = async || {
         let mut tx = e.store.begin().await.unwrap();
         let all = TabFilter::default();
-        let tabs = tx.tabs(e.a.id, &e.admin_viewer(), id, &all).await.unwrap();
+        let tabs = tx
+            .tabs(
+                e.a.id,
+                &e.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &all,
+            )
+            .await
+            .unwrap();
         tx.rollback().await.unwrap();
         tabs
     };

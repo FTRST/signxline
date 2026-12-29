@@ -1644,11 +1644,8 @@ pub(crate) async fn read_all_as(
     envelope_id: EnvelopeId,
     kind: signxline_store::EnvelopeKind,
 ) -> Result<(Vec<TabRow>, Vec<AnchorSourceRow>), ApiError> {
-    // READING: the store's `tabs` does not check the kind; every caller has
-    // read the envelope with `kind` in this transaction first, and the
-    // sources below are read with it.
     let tabs = tx
-        .tabs(account, viewer, envelope_id, &TabFilter::default())
+        .tabs(account, viewer, envelope_id, kind, &TabFilter::default())
         .await
         .map_err(store_error)?;
     let sources = tx
