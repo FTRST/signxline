@@ -1,0 +1,55 @@
+// Draws the text view's tree with elements, never as markup: a sender's text
+// is always text here. Headings start below the document's own heading.
+
+import { h, type FunctionalComponent, type Slot, type VNode } from "vue";
+import type { Block, Inline } from "../api.ts";
+import { isBlock, otherKind } from "./tree.ts";
+
+const TAGS: Record<string, string> = {
+  paragraph: "p",
+  bulletList: "ul",
+  orderedList: "ol",
+  listItem: "li",
+  tableRow: "tr",
+  tableHeader: "th",
+  tableCell: "td",
+};
+
+function inline(node: Inline, field: Slot | undefined): VNode | string {
+  if ("text" in node) {
+    let out: VNode | string = node.text;
+    for (const mark of node.marks ?? []) {
+      out = h(mark === "bold" ? "b" : mark === "italic" ? "i" : "u", [out]);
+    }
+    return out;
+  }
+  if ("break" in node) return h("br");
+  if ("field" in node) return h("span", { class: "spot", "data-field": node.field }, field?.({ id: node.field }));
+  return h("span", { class: "other" }, otherKind(node.other));
+}
+
+function block(node: Block, field: Slot | undefined): VNode {
+  const style = node.align ? { textAlign: node.align } : undefined;
+  const children = () => (node.content ?? []).map(child =>
+    isBlock(child) ? block(child, field) : inline(child, field));
+  switch (node.type) {
+    case "heading":
+      return h(`h${(node.level ?? 1) + 2}`, { style }, children());
+    case "horizontalRule":
+      return h("hr");
+    case "table":
+      return h("div", { class: "table" }, [h("table", [h("tbody", children())])]);
+    case "tableHeader":
+      return h("th", { scope: "col" }, children());
+    case "orderedList":
+      return h("ol", { start: node.start, type: node.style }, children());
+    default:
+      return h(TAGS[node.type], { style }, children());
+  }
+}
+
+/** The blocks; the slot `field` draws a field of the signer by its ID. */
+const Blocks: FunctionalComponent<{ blocks: Block[] }> = (props, { slots }) =>
+  props.blocks.map(node => block(node, slots.field));
+Blocks.props = ["blocks"];
+export default Blocks;

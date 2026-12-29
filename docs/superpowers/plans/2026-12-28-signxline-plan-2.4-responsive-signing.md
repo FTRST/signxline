@@ -165,6 +165,7 @@
 **Interfaces — Produces:**
 - `ReflowView`, a lazy part; the view chosen by width and `maxScreenWidth`; the mode switch shows the other view when `toggle` is true; one field store across views
 
+- Progress: part 1 built (spec §6, "Settled in Task 9, part 1"): `ReflowView.vue`, `src/reflow/{Blocks.ts,tree.ts}`, `api.ts` (`reflowTree`, `ReflowSettings`), `PageView.vue` draws the text in place of a document's pages with a switch per document; `ReflowView.test.ts` 14 cases, 12 breaks caught. Left: the e2e (HTML envelope signed at 390×844, one value across views), axe at 320 px en/de/he light/dark, `make signing-ui-speed` with a reflowed sample.
 - [ ] **Step 1: Failing tests.** Unit: each block and inline component, text never as markup, the choice of view, the toggle hidden when false, Next and Finish. E2E: an HTML envelope signed to the end at 390×844; one value across views; axe at 320 px in English, German and Hebrew, light and dark.
 - [ ] **Step 2:** FAIL; implement; PASS; `make signing-ui-lint signing-ui-test signing-ui-size`, the e2e and `make signing-ui-speed` with a reflowed sample. Commit: `feat(signing-ui): the reflowed view (Plan 2.4)`.
 

@@ -29,11 +29,79 @@ const arranged = computed(() => pages.map(page => layout(page, width.value)));
 const pixels = computed(() => imageWidth(width.value, ratio.value));
 const blocked = computed(() => busy.value || fields.waiting);
 
+// Documents made from HTML can be shown as text that fits the screen (Plan 2.4).
+const ReflowView = shallowRef<typeof import("./ReflowView.vue").default>();
+const withText = props.content.documents.filter(doc => doc.reflow);
+/** The documents shown as text; the others show their pages. */
+const asText = ref(new Set<number>());
+/** The documents whose text couldn't be shown: only their pages are left. */
+const noText = ref(new Set<number>());
+const fieldsOn = (document: number) =>
+  new Set(props.content.fields.filter(f => f.places.some(p => p.document === document)).map(f => f.id));
+const canSwitch = (document: number) =>
+  !!withText.find(doc => doc.id === document)?.reflow?.toggle && !noText.value.has(document);
+
 const SimpleMode = shallowRef<typeof import("./SimpleMode.vue").default>();
 const card = ref<{ focus(): void }>();
 const simple = ref(false);
 const loading = ref(false);
 const sessionId = location.pathname.match(/^\/signing\/s\/([^/]+)$/)?.[1];
+
+const TEXT = "textView";
+function chooseViews() {
+  let chosen: Record<string, boolean> = {};
+  try {
+    const kept = JSON.parse(sessionStorage.getItem(TEXT) ?? "null");
+    if (kept?.session === sessionId && !props.changed) chosen = kept.documents ?? {};
+  } catch {
+    // Choose by the width.
+  }
+  const width = window.innerWidth;
+  for (const { id, reflow } of withText) {
+    const fits = reflow!.maxScreenWidth === null || width <= reflow!.maxScreenWidth;
+    if (reflow!.toggle && typeof chosen[id] === "boolean" ? chosen[id] : fits) asText.value.add(id);
+  }
+  if (asText.value.size) void loadText();
+}
+
+async function loadText() {
+  try {
+    ReflowView.value ??= (await import("./ReflowView.vue")).default;
+  } catch {
+    // Without the part, the pages.
+    for (const id of asText.value) noText.value.add(id);
+    asText.value = new Set();
+    await afterChange();
+  }
+}
+
+async function afterChange() {
+  await nextTick();
+  if (!root.value || simple.value) return;
+  measure();
+  observePages();
+}
+
+function fallBack(document: number) {
+  noText.value.add(document);
+  asText.value.delete(document);
+  void afterChange();
+}
+
+async function switchText(document: number) {
+  if (asText.value.has(document)) asText.value.delete(document);
+  else asText.value.add(document);
+  try {
+    const documents = Object.fromEntries(withText.filter(doc => !noText.value.has(doc.id))
+      .map(doc => [doc.id, asText.value.has(doc.id)]));
+    if (sessionId) sessionStorage.setItem(TEXT, JSON.stringify({ session: sessionId, documents }));
+  } catch {
+    // Storage can be unavailable in an embedded view.
+  }
+  if (asText.value.has(document)) await loadText();
+  await afterChange();
+  root.value?.querySelector<HTMLElement>(`[data-view="${document}"]`)?.focus();
+}
 
 function remember() {
   try {
@@ -94,6 +162,7 @@ function measure() {
 const visible = new Set<number>();
 let observer: IntersectionObserver;
 let size: ResizeObserver;
+chooseViews();
 onMounted(() => {
   measure();
   size = new ResizeObserver(measure);
@@ -196,13 +265,22 @@ function onFocus(event: FocusEvent, field: Field) {
       target.addEventListener("focusout", () => target.classList.remove("up"), { once: true });
     }
   });
+  center(target);
+}
+
+function onTextFocus(event: FocusEvent, field: Field) {
+  current.value = field.id;
+  center(event.currentTarget as HTMLElement);
+}
+
+function center(target: HTMLElement) {
   // Moving a button before its click can cancel that. A finger brings the focus
   // after `pointerup` and still before the click, so wait for the whole gesture.
-  const center = () => setTimeout(() => {
+  const middle = () => setTimeout(() => {
     if (target.contains(document.activeElement)) target.scrollIntoView({ block: "center" });
   });
-  if (pressed) released = center;
-  else center();
+  if (pressed) released = middle;
+  else middle();
 }
 
 let pressed = false;
@@ -298,7 +376,26 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
     <SimpleMode v-if="simple" ref="card" :field="selected" :fields="fields" :content="content" :readonly="readonly"
       :busy="blocked" @back="move(fields.fields[index - 1])" @show="switchMode" @adopt="adopt" />
     <div v-else>
-      <section v-for="(page, i) in arranged" :key="i" :data-page="i">
+      <template v-for="(page, i) in arranged" :key="i">
+      <div v-if="asText.has(page.document) && page.page === 1">
+        <button v-if="canSwitch(page.document)" type="button" :data-view="page.document" :aria-disabled="blocked"
+          @click="!blocked && switchText(page.document)">{{ t("reflow.pages", { document: page.name }) }}</button>
+        <component :is="ReflowView" v-if="ReflowView" :document="page.document" :name="page.name"
+          :fields="fieldsOn(page.document)" @fallback="fallBack(page.document)">
+          <template #field="{ id }">
+            <span v-for="field in fields.fields.filter(f => f.id === id)" :key="id" @focusin="onTextFocus($event, field)">
+              <FieldControl placement="card" :field="field" :document-name="page.name"
+                :readonly="readonly || fields.waiting" :invalid="fields.status[field.id] === 'invalid'"
+                :model-value="fields.values[field.id]" @update:model-value="fields.set(field.id, $event)"
+                @incomplete="fields.set(field.id, null, true)" @save="fields.save(field.id)" @adopt="adopt" />
+            </span>
+          </template>
+        </component>
+        <p v-else>{{ t("wait") }}</p>
+      </div>
+      <section v-else-if="!asText.has(page.document)" :data-page="i">
+        <button v-if="page.page === 1 && canSwitch(page.document)" type="button" :data-view="page.document"
+          :aria-disabled="blocked" @click="!blocked && switchText(page.document)">{{ t("reflow.textOf", { document: page.name }) }}</button>
         <h2>{{ pageName(page, page.name) }}</h2>
         <PageText :document="page.document" :page="page.page" :has-text="page.hasText" />
         <div v-if="failed.has(i)">
@@ -318,6 +415,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
           </label>
         </div>
       </section>
+      </template>
     </div>
     <p v-if="readonly && fields.warning" role="alert" class="error">{{ fields.warning }}</p>
     <Adopt v-if="adopting" :count="affected.length" :which="which(adopting)" :existing="existing(adopting)"

@@ -119,10 +119,42 @@ export interface Content {
     id: number;
     name: string;
     pages: { width: number; height: number; hasText: boolean }[];
+    /** A document made from HTML: it can be shown as text that fits the screen. */
+    reflow?: ReflowSettings;
   }[];
   fields: Field[];
   values: Record<string, { value: Value | null; seq: number }>;
   adopted: { signature?: string; initials?: string };
+}
+
+/** How the sender wants a document's text view shown. */
+export interface ReflowSettings {
+  /** Wider screens open the pages; none means every screen opens the text. */
+  maxScreenWidth: number | null;
+  /** Whether the signer may switch between the text and the pages. */
+  toggle: boolean;
+  headerLabel: string | null;
+}
+
+export type Inline =
+  | { text: string; marks?: ("bold" | "italic" | "underline")[] }
+  | { break: true }
+  /** A field of this signer, by the ID that `fields` carries. */
+  | { field: string }
+  /** A field that someone else fills: only its kind. */
+  | { other: string };
+
+export interface Block {
+  type: string;
+  level?: number;
+  align?: string;
+  start?: number;
+  style?: string;
+  content?: (Block | Inline)[];
+}
+
+export interface Reflow extends ReflowSettings {
+  blocks: Block[];
 }
 
 /**
@@ -341,6 +373,10 @@ export const handOver = (): Promise<{ id: string; state: State }> => post(HANDOF
 export const confirmGuest = (): Promise<State> => post("/confirm");
 export const later = (): Promise<State> => post("/later");
 export const decline = (reason: string): Promise<State> => post("/decline", { reason });
+
+/** A document's text view. It fails if the document has none for this signer. */
+export const reflowTree = (document: number): Promise<{ reflow: Reflow }> =>
+  get(`/documents/${document}/reflow`);
 
 function pagePath(document: number, page: number) {
   return `/documents/${document}/pages/${page}`;

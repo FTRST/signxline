@@ -467,6 +467,31 @@ Next, which scrolls to the next required empty field and focuses it; Finish
 when none is left. Focus and the keyboard work as on the page view: a field
 near the bottom scrolls into view.
 
+**Settled in Task 9, part 1 (the app).** `ReflowView.vue` is a lazy part
+(3.5 kB, 1.6 kB gzipped; the whole app is 57.9 kB gzipped of the 150 kB
+budget) that `PageView.vue` draws in place of a document's pages, so the
+field store, saves, Next, Finish and signature adoption stay the page view's.
+Each of the signer's fields is the same `FieldControl` as on a simple-mode
+card, in its line. Blocks are drawn by a render function from elements and
+text nodes only (`src/reflow/Blocks.ts`), never `v-html`; the tree's headings
+1–3 become `h3`–`h5`, below the document's name (`h2`). `headerLabel`, when
+set, is a bold line under the name. Another signer's field reads "Field for
+another signer: <kind>". Our choices:
+- The page checks the tree before drawing it (`src/reflow/tree.ts`): only the
+  node types, marks, alignments, list styles and nesting of this section,
+  every field one of the signer's that `fields` carries, and every field of
+  the signer placed on the document present in the text. Anything else, and
+  any failed fetch (the signing API's 404 carries no code, so it can't be
+  told from other faults), shows the pages and hides the switch for that
+  document.
+- The switch is a button beside each document ("Page view of <name>" /
+  "Text view of <name>"), not Plan 1.5's mode switch, which stays simple
+  mode: an envelope can hold documents with and without a reflow, each kept
+  its own way. It is hidden when `toggle` is false. The choice is kept per
+  document in `sessionStorage` for the session, and dropped when the
+  documents changed (a revised envelope opens by the width rule).
+- The tree is fetched again each time a document is switched to text.
+
 **Which view opens.** A document with a reflow opens reflowed when
 `maxScreenWidth` is absent or the viewport is at most it; wider screens open
 the page view. Plan 1.5's mode switch adds the other view of the same document
