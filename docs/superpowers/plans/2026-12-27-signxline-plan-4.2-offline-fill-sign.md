@@ -556,13 +556,15 @@ Spec §3 step 6, §4.1 step 2.
 
 **Files:**
 - Create: `src-tauri/src/save.rs`
-- Modify: `commands.rs`, `document.rs`, `build.rs`, `main.json`,
+- Modify: `commands.rs`, `dialogs.rs`, `document.rs`, `lib.rs`, `build.rs`,
+  `main.json`, `tests/security.rs`,
   `src/api.ts`, `Cargo.toml` (`same-file`, already in the desktop lock;
-  `tempfile` to the normal dependencies). Risk review at the end.
+  `tempfile` to the normal dependencies; `rand`, for the copy's ID). Risk
+  review at the end.
 
 **Interfaces:**
-- `save_copy(seal: bool, passphrase: Option<String>)`. Task 6 handles
-  `seal: false`; `seal: true` is refused with `NoSealYet` until Task 8.
+- `save_copy(document: u32)`: `document` is the `id` in the view, as for
+  `set_values`, and another one is `NoDocument`. Task 8 adds the seal.
 - It builds the items from `Values` (fields by their widgets' bounds, then
   placed items), asks for `build`, then shows the save dialog from Rust with
   the default name `<stem>-signed.pdf`. A cancelled dialog writes nothing
@@ -574,12 +576,10 @@ Spec §3 step 6, §4.1 step 2.
   are unstable). A link to the original is refused too, which errs on the
   safe side.
 - `fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()>`: a
-  temporary file in the target's folder (`tempfile::NamedTempFile::new_in`;
-  `sync_all`, then `persist`. On failure the temporary file is removed.
-  It takes a `mode`: `Mode::Private` (`0600`, for the key files and the
-  exported key) or `Mode::Normal` (the copy: `tempfile::Builder` with
+  temporary file in the target's folder (`tempfile::Builder` with
   `permissions(0o666)`, so the kernel applies the umask as for any new
-  file). On Windows the mode is ignored.
+  file; on Windows there are no permissions to set), `sync_all`, then
+  `persist`. On failure the temporary file is removed. Task 7 adds a `Mode`.
 - The save target is checked with `open_regular` first where it exists.
 - After a write, `unsaved` is false, unless the person went on working since
   the build began. `saving` is true from the build to the end of the write.
@@ -601,6 +601,11 @@ Spec §3 step 6, §4.1 step 2.
   - `default_name` (unit): `a.pdf` → `a-signed.pdf`, `a` → `a-signed.pdf`,
     `a.PDF` → `a-signed.pdf`.
   - `each_copy_gets_a_new_id`.
+  - `work_during_a_save_stays_unsaved`: values, refused values or a signature
+    that come between the start of the build and the end of the write leave
+    `unsaved` true.
+  - `refused_values_are_not_left_out`: after refused values, saving answers
+    `Refused` without a worker or a dialog; after accepted ones it saves.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. All checks.
@@ -612,9 +617,9 @@ Spec §6.1, §6.2. Safety-critical: keys.
 
 **Files:**
 - Create: `src-tauri/src/seal_key.rs`
-- Modify: `commands.rs`, `lib.rs`, `build.rs`, `main.json`, `src/api.ts`,
+- Modify: `commands.rs`, `save.rs`, `lib.rs`, `build.rs`, `main.json`, `src/api.ts`,
   `Cargo.toml` (`p12-keystore`, `x509-cert` with `builder`, `p256`, `der`,
-  `p384`, `zeroize`, `rand`, `rustls-pki-types` (PEM); `rcgen` as a
+  `p384`, `zeroize`, `rustls-pki-types` (PEM); `rcgen` as a
   dev-dependency; `[profile.dev.package]` `opt-level = 3` for `sha2`, `hmac`
   `pbkdf2`, `pkcs5`, `pkcs12` and `p12-keystore`, as the root does for
   `sha2`, so that 600,000 iterations don't make debug tests crawl; one write
@@ -623,8 +628,10 @@ Spec §6.1, §6.2. Safety-critical: keys.
 **Interfaces:**
 - Files in the app's data folder (`app.path().app_data_dir()`):
   `seal-key.p12` and `seal-key.pem`. Both are written with
-  `write_atomically(.., Mode::Private)` (Task 6), so the temporary file has
-  mode `0600` from its creation. The `.p12` is written
+  `write_atomically(.., Mode::Private)`, so the temporary file has
+  mode `0600` from its creation. This task adds the `mode` to the function of
+  Task 6: `Mode::Private` (`0600`, for the key files and the exported key) or
+  `Mode::Normal` (the copy, as before). On Windows the mode is ignored. The `.p12` is written
   first, then the `.pem`; deleting removes the `.p12` first.
 - `const MIN_PASSPHRASE: usize = 10` (characters, not bytes);
   `const ITERATIONS: u32 = 600_000` (the crate reads at most 1,000,000).
@@ -697,11 +704,12 @@ Spec §6.1, §6.2. Safety-critical: keys.
 Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
 
 **Files:**
-- Modify: `save.rs`, `seal_key.rs`, `commands.rs`, `Cargo.toml` (`cms`,
+- Modify: `save.rs`, `seal_key.rs`, `commands.rs`, `src/api.ts`, `Cargo.toml` (`cms`,
   the version already in the lock, as a dev-dependency)
 
 **Interfaces:**
-- `save_copy(true, Some(passphrase))`: `unlock` first (before any build), then
+- `save_copy(document, seal: bool, passphrase: Option<String>)`: this task adds
+  the last two, also in `api.ts`. With `seal`, `unlock` first (before any build), then
   `build` with `space = 16 * 1024 + sum of the chain's lengths` (as
   `complete.rs`; a size over `128 * 1024` is refused before any build), then
   `sealer_without_timestamp()?.seal(&mut bytes,

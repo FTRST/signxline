@@ -7,6 +7,7 @@
 //! The page can call a command without end. So whatever a command logs needs a
 //! limit, or it could push everything else out of the log.
 
+use std::fmt::Display;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -21,6 +22,7 @@ use tauri::{AppHandle, Manager, Runtime, State};
 use crate::dialogs::Dialogs;
 use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, Values, View, Which};
 use crate::notice::{Notice, Notices};
+use crate::save::{self, SaveError, SaveOutcome};
 use crate::settings::SettingsStore;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
 use crate::workers::Workers;
@@ -286,12 +288,9 @@ fn read_licences(dir: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Logs the name of the error, which says nothing about the document.
-fn logged<T>(
-    log: &PageLog,
-    command: &str,
-    result: Result<T, DocumentError>,
-) -> Result<T, DocumentError> {
+/// Logs the error. Only for errors whose display form is a name, which says
+/// nothing about the document.
+fn logged<T, E: Display>(log: &PageLog, command: &str, result: Result<T, E>) -> Result<T, E> {
     if let Err(error) = &result {
         log.warning(&format!("{command} failed: {error}"));
     }
@@ -369,6 +368,22 @@ pub(crate) fn set_signature(
 ) -> Result<(), DocumentError> {
     let result = documents.set_signature(which, png);
     logged(&log, "set_signature", result)
+}
+
+/// Builds a copy, asks the person where to save it and writes it. The page gets
+/// no path. `document` is the ID in the view.
+#[tauri::command]
+pub(crate) async fn save_copy<R: Runtime>(
+    app: AppHandle<R>,
+    document: u32,
+) -> Result<SaveOutcome, SaveError> {
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
+    let handle = app.clone();
+    let pick = move |name: String| dialogs.save_target(&handle, &name);
+    let result = save::save_copy(&documents, &workers, document, pick).await;
+    logged(&app.state::<PageLog>(), "save_copy", result)
 }
 
 /// Also ends the app if that is what the person wanted when the page asked

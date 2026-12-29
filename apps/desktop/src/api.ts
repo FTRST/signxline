@@ -135,6 +135,32 @@ export interface DocumentError {
     | "updating";
 }
 
+// What save_copy throws.
+export type SaveError =
+  | {
+      kind:
+        | "noDocument"
+        // An update is replacing the app, which then starts again.
+        | "updating"
+        // A copy is being written already.
+        | "saving"
+        // The app refused the last values, so the copy would lack them.
+        | "refused"
+        | "tooLarge"
+        | "tooComplex"
+        | "crashed"
+        // The user chose the original, which is never replaced.
+        | "isOriginal"
+        | "unwritable";
+    }
+  // It is used, but was never made.
+  | { kind: "noImage"; which: "signature" | "initials" }
+  // This can't be drawn: the group of a field, or an index in `Values.placed`.
+  | { kind: "unusable"; field: string }
+  | { kind: "unusable"; placed: number };
+
+export type SaveOutcome = "saved" | "cancelled";
+
 export type OpenOutcome = "opened" | "cancelled" | "unsaved";
 
 export type CloseOutcome = "closed" | "unsaved" | "saving";
@@ -209,9 +235,18 @@ export function setValues(document: number, values: Values): Promise<void> {
   return invoke("set_values", { document, values });
 }
 
-// The app keeps the image until it ends. At most 4 MiB.
+// The app keeps the image until it ends. At most 4 MiB. One that is refused isn't
+// kept, and the one before is still drawn.
 export function setSignature(which: "signature" | "initials", png: Uint8Array): Promise<void> {
   return invoke("set_signature", { which, png: Array.from(png) });
+}
+
+// Builds a copy and shows the system's dialog. `document` is the id of the view.
+// Only called once the last setValues and setSignature have answered: the copy has
+// what the app has.
+// What the user does meanwhile isn't in the copy, and stays unsaved.
+export function saveCopy(document: number): Promise<SaveOutcome> {
+  return invoke("save_copy", { document });
 }
 
 // Without `force`, unsaved work stays. After "closeAsked", this is also the

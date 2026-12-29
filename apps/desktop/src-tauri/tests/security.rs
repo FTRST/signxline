@@ -269,6 +269,12 @@ impl<R: Runtime> Dialogs<R> for TestDialogs {
         self.shown.fetch_add(1, Ordering::Relaxed);
         Some(self.pdf.clone())
     }
+
+    /// Beside the file, with the name that is offered.
+    fn save_target(&self, _app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        Some(self.pdf.with_file_name(name))
+    }
 }
 
 /// The built app as the worker, with deadlines that are long enough for any
@@ -434,6 +440,7 @@ fn args(command: &str) -> Value {
         "close_document" => json!({ "force": false }),
         "page_error" => json!({ "text": "from a test" }),
         "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
+        "save_copy" => json!({ "document": 1 }),
         "set_auto_check" => json!({ "enabled": true }),
         "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
         "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),
@@ -527,6 +534,40 @@ fn document_commands_answer() {
         assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
     }
     for content in ["test-form", "secret-value-1"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+#[test]
+fn save_copy_answers() {
+    let app = TestApp::start();
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    let is_unsaved = || app.call("document", json!({})).unwrap()["unsaved"].clone();
+    assert_eq!(is_unsaved(), json!(true));
+
+    let save = |document: u32| app.call("save_copy", json!({ "document": document }));
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    let no_document = Err(r#"{"kind":"noDocument"}"#.to_owned());
+    assert_eq!(save(2), no_document);
+    assert_eq!(shown(), 1, "only for the file to open");
+    assert_eq!(is_unsaved(), json!(true));
+    assert_eq!(save(1), Ok(json!("saved")));
+    assert_eq!(shown(), 2);
+    assert_eq!(is_unsaved(), json!(false));
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    assert!(fs::read(copy).unwrap().starts_with(b"%PDF-"));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    let end = "save_copy failed: NoDocument";
+    assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    for content in ["test-form", "-signed", "%PDF-"] {
         assert!(!log.contains(content), "{content} is in the log");
     }
 }

@@ -18,6 +18,7 @@
     "allow-page-error",
     "allow-page-image",
     "allow-page-ready",
+    "allow-save-copy",
     "allow-set-auto-check",
     "allow-set-signature",
     "allow-set-values",

@@ -4732,6 +4732,7 @@ dependencies = [
  "lopdf",
  "nix",
  "png",
+ "rand",
  "rustix",
  "same-file",
  "semver",

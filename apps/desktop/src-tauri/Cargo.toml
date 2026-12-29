@@ -21,6 +21,8 @@ update-test = []
 
 [dependencies]
 png = "0.18"
+# The ID of a copy.
+rand = "0.10"
 # Whether two paths are one file, so that a copy never replaces its original.
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
@@ -39,6 +41,8 @@ tauri-plugin-opener = "2"
 # own HTTP client. Without the default feature `zip`: it only unpacks zipped
 # installers on Windows and compressed AppImages, and the app has neither.
 tauri-plugin-updater = { version = "~2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
+# A copy is written beside its place, then renamed.
+tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 tokio = { version = "1", features = ["io-util", "process", "rt", "sync", "time"] }
@@ -59,7 +63,6 @@ winapi-util = "0.1"
 [dev-dependencies]
 lopdf = { version = "0.47", default-features = false }
 tauri = { version = "2.13", features = ["test"] }
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [build-dependencies]

@@ -352,7 +352,7 @@ Each is listed in `build.rs`, in `generate_handler!` and in the capability file;
 | `set_values(document, values)` | The current field values and placed items; marks the document unsaved, also when it refuses them |
 | `set_signature(which, png)` | The signature or initials PNG for this run (decoded by the worker at build) |
 | `close_document(force)` | Closes; refused while unsaved unless `force` |
-| `save_copy(seal, passphrase?)` | Builds the copy (§4), shows the save dialog, checks the target (§3), writes it |
+| `save_copy(document, seal, passphrase?)` | Builds the copy (§4), shows the save dialog, checks the target (§3), writes it. `document` is the ID that `document()` gives. The document then counts as saved, unless the person went on working since the build began. While the page has values that `set_values` refused, nothing is saved |
 | `seal_key()` | Whether a key exists, its subject, issuer and expiry |
 | `make_seal_key(name, email?, passphrase)` | §6.1 |
 | `import_seal_key(file_password, passphrase)` | Shows the open dialog; §6.1 |

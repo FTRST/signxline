@@ -9,6 +9,7 @@ mod document;
 pub mod items;
 mod log;
 mod notice;
+mod save;
 mod settings;
 #[cfg(test)]
 mod test_pdfs;
@@ -160,6 +161,7 @@ pub fn configure<R: Runtime>(
             commands::page_error,
             commands::page_image,
             commands::page_ready,
+            commands::save_copy,
             commands::set_auto_check,
             commands::set_signature,
             commands::set_values,

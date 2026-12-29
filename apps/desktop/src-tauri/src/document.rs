@@ -17,7 +17,8 @@ use same_file::Handle;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::one_line;
-use crate::items::{Field, Kind, PageSize, Rect};
+use crate::items::{Field, Item, ItemKind, Kind, PageSize, Rect};
+use crate::save::{self, Place, SaveError};
 use crate::worker_protocol::{Answer, CAP, Reason, Reply, Request, WorkerFailure};
 use crate::workers::{Deadline, Workers};
 
@@ -117,7 +118,7 @@ pub(crate) enum CloseOutcome {
 }
 
 /// The two images that the person makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Which {
     Signature,
@@ -326,11 +327,8 @@ struct Open {
     id: u32,
     /// Without its folder. The path isn't kept.
     name: String,
-    /// Tells later whether another path is the same file.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a copy is never written over the original")
-    )]
+    /// Tells later whether another path is the same file: a copy is never
+    /// written over the original.
     original: Handle,
     prepared: Arc<Vec<u8>>,
     pages: Vec<PageSize>,
@@ -341,6 +339,10 @@ struct Open {
     first: BTreeMap<String, FieldValue>,
     values: Values,
     unsaved: bool,
+    /// How often [`Self::note_change`] was called.
+    changes: u64,
+    /// The last values were refused, so the page has work that isn't here.
+    refused: bool,
 }
 
 impl fmt::Debug for Open {
@@ -401,7 +403,16 @@ impl Open {
             first,
             values,
             unsaved: false,
+            changes: 0,
+            refused: false,
         })
+    }
+
+    /// There is work that no copy has. It is counted, so that a copy that is
+    /// being written meanwhile doesn't pass for one that has it.
+    fn note_change(&mut self) {
+        self.unsaved = true;
+        self.changes = self.changes.wrapping_add(1);
     }
 
     fn page(&self, number: u32) -> Option<&PageSize> {
@@ -485,6 +496,50 @@ impl State {
     }
 }
 
+/// What a copy is built from, as it was when the person asked for it. Until this
+/// is dropped, the document can't be closed or replaced, and no other copy can
+/// begin.
+pub(crate) struct Copying<'a> {
+    documents: &'a Documents,
+    /// How many changes the document had.
+    changes: u64,
+    /// The name of the original.
+    pub(crate) name: String,
+    pub(crate) prepared: Arc<Vec<u8>>,
+    pub(crate) items: Vec<Item>,
+    /// Where each of the items comes from.
+    pub(crate) places: Vec<Place>,
+    /// The PNG of the signature and that of the initials, each only if an item
+    /// uses it.
+    pub(crate) images: Vec<Vec<u8>>,
+}
+
+impl Copying<'_> {
+    pub(crate) fn is_original(&self, file: &Handle) -> bool {
+        let state = self.documents.lock();
+        // There is always a document. If not, better no copy than a lost original.
+        let open = state.open.as_ref();
+        open.is_none_or(|open| open.original == *file)
+    }
+
+    /// The copy was written. The document counts as saved unless the person went
+    /// on working meanwhile.
+    pub(crate) fn mark_saved(&self) {
+        let mut state = self.documents.lock();
+        if let Some(open) = &mut state.open
+            && open.changes == self.changes
+        {
+            open.unsaved = false;
+        }
+    }
+}
+
+impl Drop for Copying<'_> {
+    fn drop(&mut self) {
+        self.documents.lock().saving = false;
+    }
+}
+
 /// The one document that can be open, and the person's signature and initials.
 #[derive(Debug, Default)]
 pub(crate) struct Documents {
@@ -549,9 +604,10 @@ impl Documents {
 
     /// Keeps what the person filled in and placed. If any of it can't be, or it
     /// couldn't be read (`None`), the values stay as they are. But then the page
-    /// has work that isn't here, so the document counts as unsaved. `document` is
-    /// the ID that the page has: what was meant for another document, a signature
-    /// perhaps, must not get on this one.
+    /// has work that isn't here, so the document counts as unsaved, and no copy
+    /// can be made until values are accepted. `document` is the ID that the page
+    /// has: what was meant for another document, a signature perhaps, must not get
+    /// on this one.
     pub(crate) fn set_values(
         &self,
         document: u32,
@@ -562,12 +618,15 @@ impl Documents {
         let open = state.open.as_mut().filter(|open| open.id == document);
         let open = open.ok_or(DocumentError::NoDocument)?;
         let Some(values) = values.filter(|values| open.accepts(values)) else {
-            open.unsaved = true;
+            open.refused = true;
+            open.note_change();
             return Err(DocumentError::Refused);
         };
+        // The page always sends all values, so nothing is missing now.
+        open.refused = false;
         if open.values != values {
             open.values = values;
-            open.unsaved = true;
+            open.note_change();
         }
         // The person went on working.
         state.close_asked = false;
@@ -593,9 +652,49 @@ impl Documents {
         if let Some(open) = &mut state.open
             && open.uses(which)
         {
-            open.unsaved = true;
+            open.note_change();
         }
         Ok(())
+    }
+
+    /// Takes out what a copy of the document is built from. The person can go on
+    /// working while it is written.
+    pub(crate) fn begin_copy(&self, document: u32) -> Result<Copying<'_>, SaveError> {
+        let mut state = self.lock();
+        let state = &mut *state;
+        if state.held {
+            return Err(SaveError::Updating);
+        }
+        let open = state.open.as_ref().filter(|open| open.id == document);
+        let open = open.ok_or(SaveError::NoDocument)?;
+        if state.saving {
+            return Err(SaveError::Saving);
+        }
+        if open.refused {
+            return Err(SaveError::Refused);
+        }
+        let (items, places) = save::items(&open.fields, &open.values);
+        let mut images = Vec::new();
+        // In the order in which the worker takes them.
+        for (which, kind, png) in [
+            (Which::Signature, ItemKind::Signature, &state.signature),
+            (Which::Initials, ItemKind::Initials, &state.initials),
+        ] {
+            if items.iter().any(|item| item.kind == kind) {
+                images.push(png.clone().ok_or(SaveError::NoImage { which })?);
+            }
+        }
+        // From here on nothing fails, so dropping the result always ends this.
+        state.saving = true;
+        Ok(Copying {
+            documents: self,
+            changes: open.changes,
+            name: open.name.clone(),
+            prepared: Arc::clone(&open.prepared),
+            items,
+            places,
+            images,
+        })
     }
 
     /// A page as a PNG, this many pixels wide. `document` is the ID that the page
@@ -703,7 +802,7 @@ impl Documents {
 
 /// Opens a file only if it is a regular one. Anything else, such as a pipe or a
 /// device, could have no end or let the app wait for ever.
-fn open_regular(path: &Path) -> Result<File, DocumentError> {
+pub(crate) fn open_regular(path: &Path) -> Result<File, DocumentError> {
     // Looking at a pipe doesn't wait, but opening it does.
     if !fs::metadata(path)?.is_file() {
         return Err(DocumentError::Damaged);
@@ -874,16 +973,16 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------- the files
 
-    fn one_page() -> lopdf::Document {
+    pub(crate) fn one_page() -> lopdf::Document {
         document(&[Page::default()])
     }
 
-    fn string(text: &str) -> Object {
+    pub(crate) fn string(text: &str) -> Object {
         Object::string_literal(text)
     }
 
     /// The value of a field flag. The lowest bit is 1.
-    fn bit(number: u32) -> u32 {
+    pub(crate) fn bit(number: u32) -> u32 {
         1 << (number - 1)
     }
 
@@ -898,7 +997,7 @@ pub(crate) mod tests {
     }
 
     /// Two buttons of one name, with the states `A` and `B`. `B` is on.
-    fn add_buttons(doc: &mut lopdf::Document, name: &str, flags: u32) {
+    pub(crate) fn add_buttons(doc: &mut lopdf::Document, name: &str, flags: u32) {
         let group = doc.add_object(dictionary! {
             "FT" => "Btn", "Ff" => flags, "T" => string(name), "V" => "B",
         });
@@ -915,7 +1014,7 @@ pub(crate) mod tests {
     }
 
     /// A file in a folder of its own.
-    fn saved(bytes: &[u8]) -> (TempDir, PathBuf) {
+    pub(crate) fn saved(bytes: &[u8]) -> (TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("form.pdf");
         fs::write(&path, bytes).unwrap();
@@ -948,7 +1047,7 @@ pub(crate) mod tests {
 
     // ------------------------------------------- documents without a worker
 
-    fn field(group: &str, kind: Kind, value: Option<&str>) -> Field {
+    pub(crate) fn field(group: &str, kind: Kind, value: Option<&str>) -> Field {
         Field {
             index: 0,
             name: group.into(),
@@ -969,21 +1068,21 @@ pub(crate) mod tests {
         }
     }
 
-    fn line(max_length: Option<u32>) -> Kind {
+    pub(crate) fn line(max_length: Option<u32>) -> Kind {
         Kind::Text {
             multiline: false,
             max_length,
         }
     }
 
-    fn check_box(on_state: &str, checked: bool) -> Kind {
+    pub(crate) fn check_box(on_state: &str, checked: bool) -> Kind {
         Kind::CheckBox {
             on_state: on_state.into(),
             checked,
         }
     }
 
-    fn list(exports: &[&str]) -> Kind {
+    pub(crate) fn list(exports: &[&str]) -> Kind {
         let option = |export: &&str| Choice {
             export: (*export).into(),
             display: format!("shown {export}"),
@@ -1008,7 +1107,7 @@ pub(crate) mod tests {
     }
 
     /// A field of each kind.
-    fn form() -> Documents {
+    pub(crate) fn form() -> Documents {
         with(vec![
             field("name", line(Some(5)), None),
             read_only(field("number", line(None), Some("17"))),
@@ -1029,7 +1128,7 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------ the values
 
-    const fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+    pub(crate) const fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
         Rect {
             x,
             y,
@@ -1038,41 +1137,49 @@ pub(crate) mod tests {
         }
     }
 
-    fn text(value: &str) -> FieldValue {
+    pub(crate) fn text(value: &str) -> FieldValue {
         FieldValue::Text(value.into())
     }
 
-    fn button(state: Option<&str>) -> FieldValue {
+    pub(crate) fn button(state: Option<&str>) -> FieldValue {
         FieldValue::Button(state.map(str::to_owned))
     }
 
-    fn choice(export: Option<&str>) -> FieldValue {
+    pub(crate) fn choice(export: Option<&str>) -> FieldValue {
         FieldValue::Choice(export.map(str::to_owned))
     }
 
-    fn kept(documents: &Documents) -> Values {
+    /// The ID of the document that is open.
+    pub(crate) fn id(documents: &Documents) -> u32 {
+        documents.view().unwrap().id
+    }
+
+    pub(crate) fn kept(documents: &Documents) -> Values {
         documents.view().unwrap().values
     }
 
     /// The values that are kept, with another one for this group.
-    fn changed(documents: &Documents, group: &str, value: FieldValue) -> Values {
+    pub(crate) fn changed(documents: &Documents, group: &str, value: FieldValue) -> Values {
         let mut values = kept(documents);
         values.fields.insert(group.into(), value);
         values
     }
 
     /// As the page does for the document that is open.
-    fn set(documents: &Documents, values: Values) -> Result<(), DocumentError> {
-        let id = documents.view().unwrap().id;
-        documents.set_values(id, Some(values))
+    pub(crate) fn set(documents: &Documents, values: Values) -> Result<(), DocumentError> {
+        documents.set_values(id(documents), Some(values))
     }
 
-    fn change(documents: &Documents, group: &str, value: FieldValue) -> Result<(), DocumentError> {
+    pub(crate) fn change(
+        documents: &Documents,
+        group: &str,
+        value: FieldValue,
+    ) -> Result<(), DocumentError> {
         set(documents, changed(documents, group, value))
     }
 
     /// The values that are kept, with one item more.
-    fn placed(documents: &Documents, page: u32, rect: Rect, kind: PlacedKind) -> Values {
+    pub(crate) fn placed(documents: &Documents, page: u32, rect: Rect, kind: PlacedKind) -> Values {
         let mut values = kept(documents);
         values.placed.push(Placed { page, rect, kind });
         values
@@ -1086,8 +1193,12 @@ pub(crate) mod tests {
         assert!(kept(documents) == before, "{why}: the values changed");
     }
 
-    fn is_unsaved(documents: &Documents) -> bool {
+    pub(crate) fn is_unsaved(documents: &Documents) -> bool {
         documents.lock().is_unsaved()
+    }
+
+    pub(crate) fn is_saving(documents: &Documents) -> bool {
+        documents.lock().saving
     }
 
     /// As after a copy was written.
