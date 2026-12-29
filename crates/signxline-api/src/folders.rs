@@ -353,7 +353,14 @@ async fn check_moves(
     let count = u32::try_from(ids.len()).map_err(|_| ApiError::InvalidRequestParameter)?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut rows = Vec::with_capacity(ids.len());
-    for kind in [EnvelopeKind::Envelope, EnvelopeKind::Template] {
+    // To somebody who acts for the owner, a template looks like no envelope
+    // at all (D-0329).
+    let kinds: &[EnvelopeKind] = if caller.permission().is_some() {
+        &[EnvelopeKind::Envelope]
+    } else {
+        &[EnvelopeKind::Envelope, EnvelopeKind::Template]
+    };
+    for &kind in kinds {
         let filter = EnvelopeFilter {
             ids: Some(ids.to_vec()),
             // Every folder, so that the recycle bin is listed too (D-0004).
@@ -389,9 +396,6 @@ async fn check_moves(
             return Err(ApiError::UserLacksPermissions);
         }
         let template = row.kind == EnvelopeKind::Template;
-        if template && caller.permission().is_some() {
-            return Err(ApiError::UserLacksPermissions);
-        }
         if !template
             && row.status == EnvelopeStatus::Created
             && tx

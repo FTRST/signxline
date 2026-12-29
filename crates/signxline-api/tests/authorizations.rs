@@ -675,18 +675,68 @@ async fn templates_are_personal() {
         assert_eq!(s, 403, "{v}");
         assert_eq!(v["errorCode"], "USER_LACKS_PERMISSIONS");
     }
-    for (item, want) in [(id, 403), (draft, 200)] {
-        assert_eq!(
+    // A template looks like an ID that nothing has.
+    let unknown = signxline_core::EnvelopeId::new().to_string();
+    let mut answers = Vec::new();
+    for item in [id, &unknown, draft] {
+        answers.push(
             write(
                 &e,
                 &agent,
                 Method::PUT,
                 "/folders/recyclebin",
-                json!({"envelopeIds":[item]})
+                json!({"envelopeIds":[item]}),
             )
-            .await
-            .0,
-            want
+            .await,
         );
     }
+    assert_eq!(answers[0].0, 400);
+    assert_eq!(answers[0].1["errorCode"], "ENVELOPE_DOES_NOT_EXIST");
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[2].0, 200);
+
+    // The history names the template and its empty roles to the owner only.
+    let (s, _, v) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&owner),
+            Some(&json!({"name":"Private too","recipients":{"signers":[
+                {"recipientId":"1","roleName":"SecretRole"}]}})),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 201, "{v}");
+    let id = v["templateId"].as_str().unwrap();
+    let (s, _, v) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &account_path(e.a.id, "/envelopes"),
+            Some(&owner),
+            Some(&json!({"templateId":id})),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 201, "{v}");
+    let path = format!(
+        "/envelopes/{}/audit_events",
+        v["envelopeId"].as_str().unwrap()
+    );
+    let (s, _, seen) = e
+        .call(
+            "AuditEvents_GetAuditEvents",
+            Method::GET,
+            &account_path(e.a.id, &path),
+            Some(&owner),
+            None,
+        )
+        .await;
+    assert_eq!(s.as_u16(), 200);
+    let seen = seen.to_string();
+    assert!(seen.contains(id) && seen.contains("SecretRole"), "{seen}");
+    let (s, seen) = act(&e, &agent, &[e.sender_a.id.to_string()], &path).await;
+    let seen = String::from_utf8(seen).unwrap();
+    assert_eq!(s, 200, "{seen}");
+    assert!(seen.contains("Envelope created"));
+    assert!(!seen.contains(id) && !seen.contains("SecretRole"), "{seen}");
 }

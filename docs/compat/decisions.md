@@ -3671,5 +3671,7 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   Writes require Send, including folder moves. Document uploads also require
   Upload. Check creation rights before reading stored templates. Copying their
   documents needs no Upload right. Recheck writes under the account lock.
-  Shared access and the console exclude templates. `allowedTemplateAccess`
+  Shared access and the console exclude templates: to a delegate a template is
+  an unknown ID, and an envelope's audit events leave out which template and
+  empty roles it came from. `allowedTemplateAccess`
   is stored and returned without effect.
