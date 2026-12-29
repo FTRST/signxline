@@ -121,7 +121,8 @@ The operator's `signxline user create` makes an active member without a mail, as
   out of the groups and set *DS Viewer*.
 - **Access ends at once.** Every query that grants access asks for `Active`, including the
   joins in the hosted signing SQL. Listing users, seeding and the command line use a second
-  query with a name of its own that returns every status. Console visits and their sessions are deleted, as the
+  query with a name of its own that returns every status. Console visits and their
+  sessions are deleted, as the
   foreign key does today, so opening the membership again doesn't bring them back. Access
   and refresh tokens belong to the user in all accounts (D-0129). They stop working for
   this account only, and work again if the membership is opened while they are valid.
