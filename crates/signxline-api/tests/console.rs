@@ -1467,10 +1467,16 @@ async fn edit_counter() {
             .await
             .unwrap()
     );
-    let fresh = tx.get_envelope(e.a.id, id, &viewer).await.unwrap().unwrap();
+    let fresh = tx
+        .get_envelope(e.a.id, id, &viewer, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(fresh.version > version);
     assert_eq!(
-        tx.edit_revision(e.a.id, id, &viewer).await.unwrap(),
+        tx.edit_revision(e.a.id, id, &viewer, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(2)
     );
     assert!(
@@ -1479,14 +1485,22 @@ async fn edit_counter() {
             .unwrap()
     );
     assert_eq!(
-        tx.edit_revision(e.a.id, id, &viewer).await.unwrap(),
+        tx.edit_revision(e.a.id, id, &viewer, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(3)
     );
     // That update names the older time of the status. The edit's time stays.
     let newest = signxline_store::EnvelopeFilter {
+        kind: signxline_store::EnvelopeKind::Envelope,
         newest_first: true,
+        from: None,
+        to: None,
+        statuses: None,
+        ids: None,
+        folders: None,
+        start: 0,
         count: 10,
-        ..Default::default()
     };
     let (rows, _) = tx.list_envelopes(e.a.id, &viewer, &newest).await.unwrap();
     assert!(fresh.last_status_at < e.clock.now());
@@ -1519,7 +1533,15 @@ async fn edit_counter() {
         .await;
     let place = async || {
         let mut tx = e.store.begin().await.unwrap();
-        let n = tx.edit_revision(e.a.id, routed, &viewer).await.unwrap();
+        let n = tx
+            .edit_revision(
+                e.a.id,
+                routed,
+                &viewer,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap();
         tx.rollback().await.unwrap();
         (
             e.read_envelope(routed).await.current_routing_order,
@@ -1561,15 +1583,27 @@ async fn edit_counter() {
         .unwrap();
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.envelope_prep(e.a.id, &viewer, failed)
-            .await
-            .unwrap()
-            .unwrap()
-            .preparation_error
-            .is_some()
+        tx.envelope_prep(
+            e.a.id,
+            &viewer,
+            failed,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .preparation_error
+        .is_some()
     );
     assert_eq!(
-        tx.edit_revision(e.a.id, failed, &viewer).await.unwrap(),
+        tx.edit_revision(
+            e.a.id,
+            failed,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(1)
     );
     tx.rollback().await.unwrap();
@@ -2100,7 +2134,12 @@ async fn staging(revoke: bool) {
     assert_eq!(fields[0].name, "Order ID");
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), created)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            created,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -3028,7 +3067,16 @@ async fn bulk_lock() {
         user: e.sender_a.id,
         admin: false,
     };
-    assert!(tx.lock_envelope(e.a.id, &viewer, source).await.unwrap());
+    assert!(
+        tx.lock_envelope(
+            e.a.id,
+            &viewer,
+            source,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
     tx.insert_batch(&batch).await.unwrap();
     tx.insert_copy(&batch, 1, copy, "{}").await.unwrap();
     let path = format!("envelopes/{source}");
@@ -3117,6 +3165,7 @@ async fn workflow_kept() {
                     admin: false,
                 },
                 id,
+                signxline_store::EnvelopeKind::Envelope,
             )
             .await
             .unwrap();
@@ -3648,7 +3697,13 @@ async fn field_box() {
             admin: false,
         };
         let rows = tx
-            .tabs(e.a.id, &viewer, id, &Default::default())
+            .tabs(
+                e.a.id,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &Default::default(),
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -4716,7 +4771,13 @@ async fn correct_mail() {
             admin: false,
         };
         let tabs = tx
-            .tabs(e.a.id, &viewer, id, &Default::default())
+            .tabs(
+                e.a.id,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(tabs[0].value, "Mine");
@@ -4844,9 +4905,15 @@ async fn bin_race() {
                     .unwrap()
             );
             assert!(
-                tx.update_recipient(e.a.id, &e.admin_viewer(), id, &recipient)
-                    .await
-                    .unwrap()
+                tx.update_recipient(
+                    e.a.id,
+                    &e.admin_viewer(),
+                    id,
+                    &recipient,
+                    signxline_store::EnvelopeKind::Envelope
+                )
+                .await
+                .unwrap()
             );
             tx.commit().await.unwrap();
         }

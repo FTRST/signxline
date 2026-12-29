@@ -68,10 +68,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 92);
+    assert_eq!(ROUTES.len(), 117);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 92);
+    assert_eq!(ops.len(), 117);
 }
 
 #[tokio::test]
@@ -99,11 +99,24 @@ async fn every_route_is_served() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    // A missing template is `404` too (D-0217): the template routes name a
+    // real one.
+    let (status, _, made) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&token),
+            Some(&json!({"name": "T"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let template = made["templateId"].as_str().unwrap();
     for (method, path, op) in ROUTES {
-        let uri = account_path(
-            e.a.id,
-            &fill(&path.replace("{bulkSendBatchId}", &batch.id.to_string())),
-        );
+        let path = path
+            .replace("{bulkSendBatchId}", &batch.id.to_string())
+            .replace("{templateId}", template);
+        let uri = account_path(e.a.id, &fill(&path));
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e
             .call(
@@ -355,12 +368,14 @@ async fn caller_viewer_admin_from_role() {
 fn listed(e: &ApiError) {
     match e {
         ApiError::EnvelopeDoesNotExist
+        | ApiError::TemplateDoesNotExist
         | ApiError::EnvelopeInvalidStatus
         | ApiError::EnvelopeCannotVoidInvalidState
         | ApiError::InvalidRequestParameter
         | ApiError::InvalidSetting(_)
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
+        | ApiError::InvalidUserNameForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
         | ApiError::ValueOfOtherViewers { .. }
         | ApiError::DocumentDoesNotExist { .. }
@@ -426,6 +441,11 @@ async fn error_codes_listed() {
             bad,
         ),
         (
+            ApiError::TemplateDoesNotExist,
+            "TEMPLATE_DOES_NOT_EXIST",
+            StatusCode::NOT_FOUND,
+        ),
+        (
             ApiError::EnvelopeInvalidStatus,
             "ENVELOPE_INVALID_STATUS",
             bad,
@@ -457,6 +477,13 @@ async fn error_codes_listed() {
                 recipient_id: "2".to_owned(),
             },
             "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT",
+            bad,
+        ),
+        (
+            ApiError::InvalidUserNameForRecipient {
+                recipient_id: "3".to_owned(),
+            },
+            "INVALID_USERNAME_FOR_RECIPIENT",
             bad,
         ),
         (
@@ -684,8 +711,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 44);
-    assert_eq!(distinct.len(), 44);
+    assert_eq!(ALL_CODES.len(), 46);
+    assert_eq!(distinct.len(), 46);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

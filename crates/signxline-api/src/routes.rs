@@ -142,6 +142,32 @@ pub enum Operation {
     ConnectHmacGetConnectSecret,
     ConnectHmacCreateConnectSecret,
     ConnectHmacDeleteConnectSecret,
+
+    TemplatesPostTemplates,
+    TemplatesGetTemplates,
+    TemplatesGetTemplate,
+    TemplatesPutTemplate,
+    DocumentsGetTemplateDocuments,
+    DocumentsPutTemplateDocuments,
+    DocumentsDeleteTemplateDocuments,
+    DocumentsGetTemplateDocument,
+    DocumentsPutTemplateDocument,
+    RecipientsGetTemplateRecipients,
+    RecipientsPostTemplateRecipients,
+    RecipientsPutTemplateRecipients,
+    RecipientsDeleteTemplateRecipients,
+    RecipientsDeleteTemplateRecipient,
+    RecipientsGetTemplateRecipientTabs,
+    RecipientsPostTemplateRecipientTabs,
+    RecipientsPutTemplateRecipientTabs,
+    RecipientsDeleteTemplateRecipientTabs,
+    TabsGetTemplateDocumentTabs,
+    CustomFieldsGetTemplateCustomFields,
+    CustomFieldsPostTemplateCustomFields,
+    CustomFieldsPutTemplateCustomFields,
+    CustomFieldsDeleteTemplateCustomFields,
+    PagesGetTemplatePageImages,
+    PagesGetTemplatePageImage,
     SettingsGetSettings,
     SettingsPutSettings,
     AccountPasswordRulesGetAccountPasswordRules,
@@ -301,6 +327,43 @@ impl Operation {
             Operation::ConnectHmacGetConnectSecret => "ConnectHMAC_GetConnectSecret",
             Operation::ConnectHmacCreateConnectSecret => "ConnectHMAC_CreateConnectSecret",
             Operation::ConnectHmacDeleteConnectSecret => "ConnectHMAC_DeleteConnectSecret",
+            Operation::TemplatesPostTemplates => "Templates_PostTemplates",
+            Operation::TemplatesGetTemplates => "Templates_GetTemplates",
+            Operation::TemplatesGetTemplate => "Templates_GetTemplate",
+            Operation::TemplatesPutTemplate => "Templates_PutTemplate",
+            Operation::DocumentsGetTemplateDocuments => "Documents_GetTemplateDocuments",
+            Operation::DocumentsPutTemplateDocuments => "Documents_PutTemplateDocuments",
+            Operation::DocumentsDeleteTemplateDocuments => "Documents_DeleteTemplateDocuments",
+            Operation::DocumentsGetTemplateDocument => "Documents_GetTemplateDocument",
+            Operation::DocumentsPutTemplateDocument => "Documents_PutTemplateDocument",
+            Operation::RecipientsGetTemplateRecipients => "Recipients_GetTemplateRecipients",
+            Operation::RecipientsPostTemplateRecipients => "Recipients_PostTemplateRecipients",
+            Operation::RecipientsPutTemplateRecipients => "Recipients_PutTemplateRecipients",
+            Operation::RecipientsDeleteTemplateRecipients => "Recipients_DeleteTemplateRecipients",
+            Operation::RecipientsDeleteTemplateRecipient => "Recipients_DeleteTemplateRecipient",
+            Operation::RecipientsGetTemplateRecipientTabs => "Recipients_GetTemplateRecipientTabs",
+            Operation::RecipientsPostTemplateRecipientTabs => {
+                "Recipients_PostTemplateRecipientTabs"
+            }
+            Operation::RecipientsPutTemplateRecipientTabs => "Recipients_PutTemplateRecipientTabs",
+            Operation::RecipientsDeleteTemplateRecipientTabs => {
+                "Recipients_DeleteTemplateRecipientTabs"
+            }
+            Operation::TabsGetTemplateDocumentTabs => "Tabs_GetTemplateDocumentTabs",
+            Operation::CustomFieldsGetTemplateCustomFields => {
+                "CustomFields_GetTemplateCustomFields"
+            }
+            Operation::CustomFieldsPostTemplateCustomFields => {
+                "CustomFields_PostTemplateCustomFields"
+            }
+            Operation::CustomFieldsPutTemplateCustomFields => {
+                "CustomFields_PutTemplateCustomFields"
+            }
+            Operation::CustomFieldsDeleteTemplateCustomFields => {
+                "CustomFields_DeleteTemplateCustomFields"
+            }
+            Operation::PagesGetTemplatePageImages => "Pages_GetTemplatePageImages",
+            Operation::PagesGetTemplatePageImage => "Pages_GetTemplatePageImage",
             Operation::SettingsGetSettings => "Settings_GetSettings",
             Operation::SettingsPutSettings => "Settings_PutSettings",
             Operation::AccountPasswordRulesGetAccountPasswordRules => {
@@ -725,6 +788,127 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/connect/secret/{keyId}",
         Operation::ConnectHmacDeleteConnectSecret,
     ),
+    (
+        Method::POST,
+        "/templates",
+        Operation::TemplatesPostTemplates,
+    ),
+    (Method::GET, "/templates", Operation::TemplatesGetTemplates),
+    (
+        Method::GET,
+        "/templates/{templateId}",
+        Operation::TemplatesGetTemplate,
+    ),
+    (
+        Method::PUT,
+        "/templates/{templateId}",
+        Operation::TemplatesPutTemplate,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/documents",
+        Operation::DocumentsGetTemplateDocuments,
+    ),
+    (
+        Method::PUT,
+        "/templates/{templateId}/documents",
+        Operation::DocumentsPutTemplateDocuments,
+    ),
+    (
+        Method::DELETE,
+        "/templates/{templateId}/documents",
+        Operation::DocumentsDeleteTemplateDocuments,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/documents/{documentId}",
+        Operation::DocumentsGetTemplateDocument,
+    ),
+    (
+        Method::PUT,
+        "/templates/{templateId}/documents/{documentId}",
+        Operation::DocumentsPutTemplateDocument,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/recipients",
+        Operation::RecipientsGetTemplateRecipients,
+    ),
+    (
+        Method::POST,
+        "/templates/{templateId}/recipients",
+        Operation::RecipientsPostTemplateRecipients,
+    ),
+    (
+        Method::PUT,
+        "/templates/{templateId}/recipients",
+        Operation::RecipientsPutTemplateRecipients,
+    ),
+    (
+        Method::DELETE,
+        "/templates/{templateId}/recipients",
+        Operation::RecipientsDeleteTemplateRecipients,
+    ),
+    (
+        Method::DELETE,
+        "/templates/{templateId}/recipients/{recipientId}",
+        Operation::RecipientsDeleteTemplateRecipient,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsGetTemplateRecipientTabs,
+    ),
+    (
+        Method::POST,
+        "/templates/{templateId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsPostTemplateRecipientTabs,
+    ),
+    (
+        Method::PUT,
+        "/templates/{templateId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsPutTemplateRecipientTabs,
+    ),
+    (
+        Method::DELETE,
+        "/templates/{templateId}/recipients/{recipientId}/tabs",
+        Operation::RecipientsDeleteTemplateRecipientTabs,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/documents/{documentId}/tabs",
+        Operation::TabsGetTemplateDocumentTabs,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/custom_fields",
+        Operation::CustomFieldsGetTemplateCustomFields,
+    ),
+    (
+        Method::POST,
+        "/templates/{templateId}/custom_fields",
+        Operation::CustomFieldsPostTemplateCustomFields,
+    ),
+    (
+        Method::PUT,
+        "/templates/{templateId}/custom_fields",
+        Operation::CustomFieldsPutTemplateCustomFields,
+    ),
+    (
+        Method::DELETE,
+        "/templates/{templateId}/custom_fields",
+        Operation::CustomFieldsDeleteTemplateCustomFields,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/documents/{documentId}/pages",
+        Operation::PagesGetTemplatePageImages,
+    ),
+    (
+        Method::GET,
+        "/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image",
+        Operation::PagesGetTemplatePageImage,
+    ),
     (Method::GET, "/settings", Operation::SettingsGetSettings),
     (Method::PUT, "/settings", Operation::SettingsPutSettings),
     (
@@ -980,6 +1164,59 @@ fn handler_for(
         Operation::ConnectHmacGetConnectSecret => get(connect::list_secrets),
         Operation::ConnectHmacCreateConnectSecret => post(connect::create_secret),
         Operation::ConnectHmacDeleteConnectSecret => delete(connect::delete_secret),
+        Operation::TemplatesPostTemplates => post(crate::templates::create_template),
+        Operation::TemplatesGetTemplates => get(crate::templates::list_templates),
+        Operation::TemplatesGetTemplate => get(crate::templates::get_template),
+        Operation::TemplatesPutTemplate => put(crate::templates::put_template).route_layer(small),
+        Operation::DocumentsGetTemplateDocuments => get(crate::templates::get_template_documents),
+        Operation::DocumentsPutTemplateDocuments => put(crate::templates::put_template_documents),
+        Operation::DocumentsDeleteTemplateDocuments => {
+            delete(crate::templates::delete_template_documents).layer(small)
+        }
+        Operation::DocumentsGetTemplateDocument => get(crate::templates::get_template_document),
+        Operation::DocumentsPutTemplateDocument => put(crate::templates::put_template_document),
+        Operation::RecipientsGetTemplateRecipients => {
+            get(crate::templates::get_template_recipients)
+        }
+        Operation::RecipientsPostTemplateRecipients => {
+            post(crate::templates::add_template_recipients).layer(small)
+        }
+        Operation::RecipientsPutTemplateRecipients => {
+            put(crate::templates::update_template_recipients).layer(small)
+        }
+        Operation::RecipientsDeleteTemplateRecipients => {
+            delete(crate::templates::remove_template_recipients).layer(small)
+        }
+        Operation::RecipientsDeleteTemplateRecipient => {
+            delete(crate::templates::remove_template_recipient)
+        }
+        Operation::RecipientsGetTemplateRecipientTabs => {
+            get(crate::templates::get_template_recipient_tabs)
+        }
+        Operation::RecipientsPostTemplateRecipientTabs => {
+            post(crate::templates::add_template_recipient_tabs).layer(tab_rows)
+        }
+        Operation::RecipientsPutTemplateRecipientTabs => {
+            put(crate::templates::update_template_recipient_tabs).layer(tab_rows)
+        }
+        Operation::RecipientsDeleteTemplateRecipientTabs => {
+            delete(crate::templates::remove_template_recipient_tabs).layer(tab_rows)
+        }
+        Operation::TabsGetTemplateDocumentTabs => get(crate::templates::get_template_document_tabs),
+        Operation::CustomFieldsGetTemplateCustomFields => {
+            get(crate::templates::get_template_custom_fields)
+        }
+        Operation::CustomFieldsPostTemplateCustomFields => {
+            post(crate::templates::add_template_custom_fields).layer(small)
+        }
+        Operation::CustomFieldsPutTemplateCustomFields => {
+            put(crate::templates::update_template_custom_fields).layer(small)
+        }
+        Operation::CustomFieldsDeleteTemplateCustomFields => {
+            delete(crate::templates::remove_template_custom_fields).layer(small)
+        }
+        Operation::PagesGetTemplatePageImages => get(crate::templates::get_template_page_images),
+        Operation::PagesGetTemplatePageImage => get(crate::templates::get_template_page_image),
         Operation::SettingsGetSettings => get(account_settings::get_settings),
         Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
         Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),

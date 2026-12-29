@@ -53,7 +53,15 @@ async fn policy(e: &Env, id: EnvelopeId) -> WorkflowRow {
 }
 async fn statuses(e: &Env, id: EnvelopeId) -> Vec<String> {
     let mut tx = e.store.begin().await.unwrap();
-    let mut rows = tx.recipients(e.a.id, &e.admin_viewer(), id).await.unwrap();
+    let mut rows = tx
+        .recipients(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     rows.sort_by_key(|r| r.recipient_id);
     rows.iter().map(|r| r.status.as_str().to_owned()).collect()
 }

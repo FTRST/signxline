@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod email;
 pub mod envelope;
 pub mod fields;
+pub mod from_template;
 pub mod geometry;
 pub mod ids;
 pub mod layout;

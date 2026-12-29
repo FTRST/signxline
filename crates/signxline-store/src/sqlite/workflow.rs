@@ -18,7 +18,7 @@ impl WorkflowTx for SqliteTx {
         guid: signxline_core::RecipientIdGuid,
     ) -> Result<Option<crate::NoticeCursor>, StoreError> {
         let row = sqlx::query(
-            "SELECT c.* FROM notice_cursor c JOIN envelope e ON e.id=c.envelope_id
+            "SELECT c.* FROM notice_cursor c JOIN envelope e ON e.id=c.envelope_id AND e.kind = 'envelope'
              WHERE e.account_id=?1 AND e.id=?2 AND c.recipient_guid=?3",
         )
         .bind(account.to_string())
@@ -52,7 +52,7 @@ impl WorkflowTx for SqliteTx {
                     (envelope_id,recipient_guid,activated_at,next_index,warned_at,address_version,generation,
                      reminder_generation,warning_generation)
                  SELECT id,?3,?4,?5,?6,?7,?8,?9,?10 FROM envelope
-                 WHERE account_id=?1 AND id=?2 AND policy_version >= ?8
+                 WHERE account_id=?1 AND id=?2 AND kind = 'envelope' AND policy_version >= ?8
                  ON CONFLICT(envelope_id,recipient_guid) DO UPDATE SET
                     activated_at=excluded.activated_at, next_index=excluded.next_index,
                     warned_at=excluded.warned_at, address_version=excluded.address_version,
@@ -78,7 +78,7 @@ impl WorkflowTx for SqliteTx {
         } else {
             sqlx::query(
                 "DELETE FROM notice_cursor WHERE envelope_id=?2 AND recipient_guid=?3
-                 AND EXISTS (SELECT 1 FROM envelope WHERE account_id=?1 AND id=?2)",
+                 AND EXISTS (SELECT 1 FROM envelope WHERE account_id=?1 AND id=?2 AND kind = 'envelope')",
             )
             .bind(account.to_string())
             .bind(id.to_string())
@@ -89,11 +89,13 @@ impl WorkflowTx for SqliteTx {
         Ok(())
     }
     async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError> {
-        let owner = sqlx::query("SELECT id FROM envelope WHERE account_id=?1 AND id=?2")
-            .bind(key.account.to_string())
-            .bind(key.envelope.to_string())
-            .fetch_optional(&mut *self.tx)
-            .await?;
+        let owner = sqlx::query(
+            "SELECT id FROM envelope WHERE account_id=?1 AND id=?2 AND kind = 'envelope'",
+        )
+        .bind(key.account.to_string())
+        .bind(key.envelope.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
         if owner.is_none() {
             return Ok(None);
         }
@@ -119,7 +121,7 @@ impl WorkflowTx for SqliteTx {
     async fn allocate_due(&mut self, key: &DueKey) -> Result<i64, StoreError> {
         Ok(sqlx::query_scalar(
             "UPDATE envelope SET timer_generation=timer_generation+1
-             WHERE account_id=?1 AND id=?2 AND policy_version>0
+             WHERE account_id=?1 AND id=?2 AND kind = 'envelope' AND policy_version>0
                AND timer_generation<9223372036854775807 RETURNING timer_generation",
         )
         .bind(key.account.to_string())
@@ -132,7 +134,7 @@ impl WorkflowTx for SqliteTx {
         let result = sqlx::query(
             "INSERT INTO workflow_due
                 (envelope_id,kind,subject,generation,occurrence,due_at,retry_at)
-             SELECT id,?3,?4,?5,?6,?7,?8 FROM envelope WHERE account_id=?1 AND id=?2 AND timer_generation>=?5
+             SELECT id,?3,?4,?5,?6,?7,?8 FROM envelope WHERE account_id=?1 AND id=?2 AND kind = 'envelope' AND timer_generation>=?5
              ON CONFLICT(envelope_id,kind,subject) DO UPDATE SET
                 generation=excluded.generation, occurrence=excluded.occurrence,
                 due_at=excluded.due_at,retry_at=excluded.retry_at
@@ -158,7 +160,7 @@ impl WorkflowTx for SqliteTx {
         Ok(sqlx::query(
             "DELETE FROM workflow_due WHERE envelope_id=?2 AND kind=?3 AND subject=?4
                AND generation=?5 AND occurrence=?6 AND due_at=?7
-               AND EXISTS(SELECT 1 FROM envelope WHERE account_id=?1 AND id=?2)",
+               AND EXISTS(SELECT 1 FROM envelope WHERE account_id=?1 AND id=?2 AND kind = 'envelope')",
         )
         .bind(k.account.to_string())
         .bind(k.envelope.to_string())
@@ -179,9 +181,9 @@ impl WorkflowTx for SqliteTx {
         limit: u32,
     ) -> Result<Vec<DueRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT d.*,e.account_id FROM workflow_due d JOIN envelope e ON e.id=d.envelope_id
-             WHERE retry_at<=?1 AND (retry_at,d.envelope_id,kind,subject)>(?2,?3,?4,?5)
-             ORDER BY retry_at,d.envelope_id,kind,subject LIMIT ?6",
+            "SELECT d.*,e.account_id FROM workflow_due d JOIN envelope e ON e.id=d.envelope_id AND e.kind = 'envelope'
+             WHERE retry_at<=?1 AND (retry_at,d.envelope_id,d.kind,subject)>(?2,?3,?4,?5)
+             ORDER BY retry_at,d.envelope_id,d.kind,subject LIMIT ?6",
         )
         .bind(now)
         .bind(cursor.map_or(i64::MIN, |r| r.retry_at))
@@ -221,7 +223,7 @@ impl WorkflowTx for SqliteTx {
         id: EnvelopeId,
     ) -> Result<Vec<StepRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT s.* FROM workflow_step s JOIN envelope e ON e.id=s.envelope_id
+            "SELECT s.* FROM workflow_step s JOIN envelope e ON e.id=s.envelope_id AND e.kind = 'envelope'
             WHERE e.account_id=?1 AND e.id=?2 ORDER BY s.routing_order",
         )
         .bind(account.to_string())
@@ -277,7 +279,7 @@ impl WorkflowTx for SqliteTx {
         }
         sqlx::query(
             "DELETE FROM workflow_step WHERE envelope_id=?1 AND EXISTS
-            (SELECT 1 FROM envelope WHERE id=?1 AND account_id=?2 AND policy_version=?3)",
+            (SELECT 1 FROM envelope WHERE id=?1 AND account_id=?2 AND policy_version=?3 AND kind = 'envelope')",
         )
         .bind(id.to_string())
         .bind(account.to_string())
@@ -322,7 +324,7 @@ impl WorkflowTx for SqliteTx {
         let Some(r) = sqlx::query(
             "SELECT e.policy_version, (e.sent_at IS NOT NULL) AS sent, w.* FROM envelope e
              LEFT JOIN workflow w ON w.envelope_id=e.id
-             WHERE e.account_id=? AND e.id=?",
+             WHERE e.account_id=? AND e.id=? AND e.kind = 'envelope'",
         )
         .bind(account.to_string())
         .bind(id.to_string())
@@ -374,7 +376,7 @@ impl WorkflowTx for SqliteTx {
         let generation = u64_to_db(row.generation)?;
         let changed = sqlx::query(
             "UPDATE envelope SET policy_version=?
-             WHERE account_id=? AND id=? AND policy_version=?
+             WHERE account_id=? AND id=? AND policy_version=? AND kind = 'envelope'
              AND (sent_at IS NOT NULL)=?
              AND policy_version=COALESCE((SELECT generation FROM workflow
                  WHERE envelope_id=envelope.id),0)",
@@ -434,7 +436,7 @@ impl WorkflowTx for SqliteTx {
         id: EnvelopeId,
     ) -> Result<Vec<AccessPair>, StoreError> {
         sqlx::query(
-            "SELECT a.* FROM document_access a JOIN envelope e ON e.id=a.envelope_id
+            "SELECT a.* FROM document_access a JOIN envelope e ON e.id=a.envelope_id AND e.kind = 'envelope'
              WHERE e.account_id=? AND e.id=? ORDER BY recipient_guid,document_id",
         )
         .bind(account.to_string())

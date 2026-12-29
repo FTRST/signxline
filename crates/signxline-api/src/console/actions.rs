@@ -188,6 +188,7 @@ impl Guard for Confirm {
                 target.writer.account.id,
                 target.envelope_id,
                 &target.writer.viewer,
+                target.kind,
             )
             .await
             .map_err(store_error)?;

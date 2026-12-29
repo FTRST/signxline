@@ -119,7 +119,13 @@ fn fixed(x: &str, y: &str) -> Value {
 async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .tabs(e.a.id, &e.admin_viewer(), id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -129,7 +135,12 @@ async fn tabs_of(e: &Env, id: EnvelopeId) -> Vec<TabRow> {
 async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .anchor_sources(e.a.id, &e.admin_viewer(), id)
+        .anchor_sources(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -139,7 +150,12 @@ async fn sources_of(e: &Env, id: EnvelopeId) -> Vec<AnchorSourceRow> {
 async fn preps_of(e: &Env, id: EnvelopeId) -> Vec<DocumentPrepRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -149,7 +165,13 @@ async fn preps_of(e: &Env, id: EnvelopeId) -> Vec<DocumentPrepRow> {
 async fn pages_of(e: &Env, id: EnvelopeId, document_id: u32) -> Vec<PageRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .pages(e.a.id, &e.admin_viewer(), id, document_id)
+        .pages(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -782,7 +804,7 @@ async fn prepared_then_unmarked(e: &Env, id: EnvelopeId) -> BlobMeta {
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_blob_meta(&meta).await.unwrap();
     let mut prep = tx
-        .document_preps(e.a.id, &viewer, id)
+        .document_preps(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .remove(0);
@@ -790,17 +812,29 @@ async fn prepared_then_unmarked(e: &Env, id: EnvelopeId) -> BlobMeta {
     prep.prepared_build = Some(TEST_BUILD.to_owned());
     prep.page_count = Some(1);
     assert!(
-        tx.set_document_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     // The mark cleared, as a change of the draft would.
     prep.prepared_build = None;
     prep.page_count = None;
     assert!(
-        tx.set_document_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     meta
@@ -867,9 +901,15 @@ async fn prepared_with_image(e: &Env, id: EnvelopeId) -> (BlobMeta, BlobMeta) {
         blob_id: image.id,
     };
     assert!(
-        tx.insert_page_image_if_current(e.a.id, &e.admin_viewer(), id, &row)
-            .await
-            .unwrap()
+        tx.insert_page_image_if_current(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     (first, image)
@@ -917,7 +957,12 @@ async fn retransform_with_cached_image() {
         .unwrap();
     let mut tx = e.store.begin().await.unwrap();
     let gone = tx
-        .get_envelope(e.a.id, id, &e.admin_viewer())
+        .get_envelope(
+            e.a.id,
+            id,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -1904,7 +1949,7 @@ async fn forget_pages(e: &Env, id: EnvelopeId, document_id: u32) {
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
     let mut prep = tx
-        .document_preps(e.a.id, &viewer, id)
+        .document_preps(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .into_iter()
@@ -1912,10 +1957,24 @@ async fn forget_pages(e: &Env, id: EnvelopeId, document_id: u32) {
         .unwrap();
     prep.prepared_build = None;
     prep.page_count = None;
-    let set = tx.set_document_prep(e.a.id, &viewer, id, &prep).await;
+    let set = tx
+        .set_document_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(set.unwrap());
     let deleted = tx
-        .delete_pages(e.a.id, &viewer, id, document_id)
+        .delete_pages(
+            e.a.id,
+            &viewer,
+            id,
+            document_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     assert!(deleted > 0);
@@ -2275,7 +2334,15 @@ fn store_meanwhile(
     renderer.before_next(async move {
         let mut tx = store.begin().await.unwrap();
         let got = tx
-            .insert_pages_if_none(account, &viewer, id, 1, blob, &list)
+            .insert_pages_if_none(
+                account,
+                &viewer,
+                id,
+                1,
+                blob,
+                &list,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await;
         assert!(matches!(got, Ok(InsertPages::Inserted)));
         tx.commit().await.unwrap();
@@ -2747,7 +2814,14 @@ async fn a_type_turned_on_during_the_job() {
     let records = e.audit_records(draft).await.len();
     let error = async || {
         let mut tx = e.store.begin().await.unwrap();
-        let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), draft).await;
+        let prep = tx
+            .envelope_prep(
+                e.a.id,
+                &e.admin_viewer(),
+                draft,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await;
         tx.rollback().await.unwrap();
         prep.unwrap().unwrap().preparation_error
     };

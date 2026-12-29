@@ -358,7 +358,14 @@ async fn a_finished_link_says_only_done() {
             "declined" => {
                 let viewer = s.env.admin_viewer();
                 let mut tx = s.env.store.begin().await.unwrap();
-                let row = tx.get_envelope(s.env.a.id, envelope, &viewer).await;
+                let row = tx
+                    .get_envelope(
+                        s.env.a.id,
+                        envelope,
+                        &viewer,
+                        signxline_store::EnvelopeKind::Envelope,
+                    )
+                    .await;
                 let mut row = row.unwrap().unwrap();
                 row.status = EnvelopeStatus::Declined;
                 let version = row.version;

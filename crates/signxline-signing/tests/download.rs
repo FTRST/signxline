@@ -74,7 +74,11 @@ async fn protected_download() {
     // Stand in for the completion job. Use the fixture PDF for each sealed blob.
     let a = s.env.a.id;
     let v = s.env.admin_viewer();
-    let mut e = tx.get_envelope(a, envelope, &v).await.unwrap().unwrap();
+    let mut e = tx
+        .get_envelope(a, envelope, &v, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap()
+        .unwrap();
     e.status = signxline_core::envelope::EnvelopeStatus::Completed;
     e.completed_at = Some(now);
     assert!(
@@ -82,7 +86,11 @@ async fn protected_download() {
             .await
             .unwrap()
     );
-    let d = tx.documents(a, &v, envelope).await.unwrap().remove(0);
+    let d = tx
+        .documents(a, &v, envelope, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap()
+        .remove(0);
     let m = tx.get_blob_meta(a, d.blob_id).await.unwrap().unwrap();
     use signxline_store::{SealedFile, SealedKind::*};
     let files = [(Document, 1), (CombinedCertificate, 0)].map(|(kind, document)| SealedFile {

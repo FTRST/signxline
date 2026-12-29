@@ -57,7 +57,12 @@ async fn update(e: &Env, token: &str, id: EnvelopeId, body: Value) {
 async fn stored(e: &Env, id: EnvelopeId) -> Vec<AuditEventRow> {
     let mut tx = e.store.begin().await.unwrap();
     let rows = tx
-        .audit_events(e.a.id, &e.admin_viewer(), id)
+        .audit_events(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();

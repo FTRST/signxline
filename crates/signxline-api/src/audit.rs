@@ -199,12 +199,22 @@ async fn read_events(
     let account = caller.account.id;
     let viewer = caller.viewer;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    tx.get_envelope(account, envelope_id, &viewer)
-        .await
-        .map_err(store_error)?
-        .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    tx.get_envelope(
+        account,
+        envelope_id,
+        &viewer,
+        signxline_store::EnvelopeKind::Envelope,
+    )
+    .await
+    .map_err(store_error)?
+    .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let rows = tx
-        .audit_events(account, &viewer, envelope_id)
+        .audit_events(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;

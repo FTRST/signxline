@@ -121,6 +121,7 @@ pub async fn open(
     };
     let writer = signer(&mut *tx, grant, session.host).await?;
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &writer,
         envelope_id: at.envelope,
@@ -325,6 +326,7 @@ async fn settle_lost(
     let account = tx.get_account(at.account).await.map_err(store_error)?;
     let writer = Writer::system(account.ok_or_else(gone)?);
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &writer,
         envelope_id: at.envelope,
@@ -349,6 +351,7 @@ pub(crate) async fn settle_removed(
     let open = tx.settle_open_codes(at).await.map_err(store_error)?;
     // The address is of whoever removes them.
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         client_ip: None,
         ..*target
     };
@@ -555,7 +558,14 @@ fn anyone() -> Viewer {
 }
 
 async fn recipient(tx: &mut (dyn Tx + '_), at: &RecipientAt) -> Result<RecipientRow, ApiError> {
-    let rows = tx.recipients(at.account, &anyone(), at.envelope).await;
+    let rows = tx
+        .recipients(
+            at.account,
+            &anyone(),
+            at.envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     let mut rows = rows.map_err(store_error)?.into_iter();
     rows.find(|r| r.recipient_id_guid == at.guid)
         .ok_or_else(gone)
@@ -571,7 +581,14 @@ async fn signer(
     let at = grant.at;
     let anyone = anyone();
     let account = tx.get_account(at.account).await.map_err(store_error)?;
-    let envelope = tx.get_envelope(at.account, at.envelope, &anyone).await;
+    let envelope = tx
+        .get_envelope(
+            at.account,
+            at.envelope,
+            &anyone,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     let row = recipient(&mut *tx, &at).await?;
     let writer = Writer::recipient(
         account.ok_or_else(gone)?,
@@ -602,7 +619,12 @@ async fn record<const N: usize>(
     more: [(&str, String); N],
 ) -> Result<(), ApiError> {
     let status = tx
-        .get_envelope(at.account, at.envelope, &target.writer.viewer)
+        .get_envelope(
+            at.account,
+            at.envelope,
+            &target.writer.viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?
@@ -624,6 +646,7 @@ async fn record_as<const N: usize>(
 ) -> Result<(), ApiError> {
     let writer = target.writer.for_audit(by);
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state: target.state,
         writer: &writer,
         envelope_id: target.envelope_id,

@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use signxline_core::audit::{Actor, AuditRecord};
+pub use signxline_core::envelope::EnvelopeKind;
 use signxline_core::envelope::{EnvelopeStatus, Folder, RecipientKind, RecipientStatus};
 use signxline_core::{AccountId, BlobId, EnvelopeId, RecipientIdGuid, Secret, UserId};
 use time::OffsetDateTime;
@@ -31,6 +32,7 @@ pub struct EnvelopeRow {
     pub account_id: AccountId,
     pub sender_user_id: UserId,
     pub status: EnvelopeStatus,
+    pub kind: EnvelopeKind,
     pub version: u64,
     pub folder: Folder,
     /// When it was moved to the recycle bin.
@@ -107,6 +109,8 @@ pub struct RecipientRow {
     pub note: Option<String>,
     pub email_subject: Option<String>,
     pub role_name: Option<String>,
+    /// Whether the role of a template must be filled when it is used (Plan 2.1 §5.1).
+    pub template_required: Option<bool>,
     pub email_body: Option<String>,
     pub status: RecipientStatus,
     pub sent_at: Option<OffsetDateTime>,
@@ -208,8 +212,10 @@ pub struct DisclosureRow {
 /// `folders` names `recyclebin` (D-0004). The list starts at `start` (from
 /// 0) and holds at most `count` rows; a `count` of 0 lists none, but the
 /// total is still counted.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeFilter {
+    /// Envelopes or templates; a list never mixes them.
+    pub kind: EnvelopeKind,
     /// Console lists order, filter and display by last change, including edits.
     pub newest_first: bool,
     pub from: Option<OffsetDateTime>,
@@ -217,6 +223,30 @@ pub struct EnvelopeFilter {
     pub statuses: Option<Vec<EnvelopeStatus>>,
     pub ids: Option<Vec<EnvelopeId>>,
     pub folders: Option<Vec<Folder>>,
+    pub start: u32,
+    pub count: u32,
+}
+
+/// What `list_templates` sorts by (spec §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TemplateOrder {
+    /// The name, byte by byte.
+    Name,
+    /// When the template was last changed.
+    Modified,
+    /// When it was last used; a template never used comes last.
+    Used,
+}
+
+/// The filters of `list_templates` (spec §3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateFilter {
+    /// Part of the name, ASCII letters in any case; `None` matches all.
+    pub search: Option<String>,
+    /// The recycle bin instead of the templates outside it.
+    pub recycle_bin: bool,
+    pub order: TemplateOrder,
+    pub descending: bool,
     pub start: u32,
     pub count: u32,
 }
@@ -245,6 +275,18 @@ pub enum Purge {
     /// Nothing to do: purged already, restored, sent, never there, or
     /// deleted again later (that deletion has its own job).
     Gone,
+}
+
+/// The `template` row of a template: what a list shows, who changed it last
+/// and when, and when it was last used (spec §4, §7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemplateRow {
+    pub envelope_id: EnvelopeId,
+    pub name: String,
+    pub description: String,
+    pub changed_by: UserId,
+    pub changed_at: OffsetDateTime,
+    pub last_used_at: Option<OffsetDateTime>,
 }
 
 // ------------------------------------------------------- column conversions
@@ -289,6 +331,10 @@ pub(crate) fn purge_miss(found: Option<PurgeState>, payload: OffsetDateTime) -> 
 
 pub(crate) fn envelope_status(s: &str) -> Result<EnvelopeStatus, StoreError> {
     EnvelopeStatus::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope status {s:?}")))
+}
+
+pub(crate) fn envelope_kind(s: &str) -> Result<EnvelopeKind, StoreError> {
+    EnvelopeKind::parse(s).ok_or_else(|| StoreError::Db(format!("unknown envelope kind {s:?}")))
 }
 
 pub(crate) fn recipient_status(s: &str) -> Result<RecipientStatus, StoreError> {
@@ -451,6 +497,7 @@ mod tests {
     fn recipient_debug_hides_personal_data() {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
+            template_required: None,
             envelope_id: EnvelopeId(Uuid::nil()),
             recipient_id: 1,
             recipient_id_guid: RecipientIdGuid(Uuid::nil()),

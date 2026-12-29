@@ -235,9 +235,15 @@ async fn of_two_that_match_the_one_who_can_act() {
         let mut row = rows[n].clone();
         row.status = status;
         assert!(
-            tx.update_recipient(e.a.id, &viewer, id, &row)
-                .await
-                .unwrap()
+            tx.update_recipient(
+                e.a.id,
+                &viewer,
+                id,
+                &row,
+                signxline_store::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
     }
     tx.commit().await.unwrap();

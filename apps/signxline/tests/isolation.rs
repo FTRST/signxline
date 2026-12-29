@@ -1323,6 +1323,24 @@ async fn create(e: &Env, account: AccountId, token: &str, definition: &Value) ->
         .to_owned()
 }
 
+/// A template in `account` by the holder of `token`, made from the draft's
+/// definition with a role for its signer: its ID.
+async fn create_template(e: &Env, account: AccountId, token: &str) -> String {
+    let mut definition = draft_definition();
+    definition["name"] = json!("Isolation");
+    definition["recipients"]["signers"][0]["roleName"] = json!("signer");
+    let body = serde_json::to_vec(&definition).unwrap();
+    let uri = rest_path(account, "/templates");
+    let req = rest_req(Method::POST, &uri, token, Some(("application/json", body)));
+    let res = send(e, req).await;
+    assert_eq!(res.status, StatusCode::CREATED, "a template in {account}");
+    let v: Value = serde_json::from_str(&res.body).expect("the summary is JSON");
+    v["templateId"]
+        .as_str()
+        .expect("the summary has a templateId")
+        .to_owned()
+}
+
 /// `GET rest` on `account`'s path with `token`, which must answer `200`: the
 /// body.
 async fn read_ok(e: &Env, account: AccountId, rest: &str, token: &str) -> String {
@@ -1379,6 +1397,13 @@ enum Kind {
     /// The move, which names its envelopes in its body: one the caller may
     /// not see does not exist, and nothing moves.
     Move,
+    /// An operation on the one template its path names (Plan 2.1): another
+    /// account's, or another sender's for a non-admin, does not exist
+    /// (`TEMPLATE_DOES_NOT_EXIST`, D-0217).
+    Template,
+    /// The list of templates (Plan 2.1): it answers `200` and leaves out a
+    /// template the caller may not see.
+    TemplateList,
 }
 
 /// What an operation's request carries beyond its path.
@@ -1949,6 +1974,163 @@ fn case(op: Operation) -> Case {
         Operation::ConnectHmacDeleteConnectSecret => {
             Case::new(Method::DELETE, "/connect/secret/{keyId}", AdminOnly)
         }
+        Operation::TemplatesPostTemplates => {
+            Case::new(Method::POST, "/templates", Kind::Create).body(|_| json!({"name": "T"}))
+        }
+        Operation::TemplatesGetTemplates => {
+            Case::new(Method::GET, "/templates", Kind::TemplateList)
+        }
+        Operation::TemplatesGetTemplate => {
+            Case::new(Method::GET, "/templates/{templateId}", Kind::Template)
+        }
+        Operation::TemplatesPutTemplate => {
+            Case::new(Method::PUT, "/templates/{templateId}", Kind::Template)
+                .body(|_| json!({"name": "changed"}))
+        }
+        Operation::DocumentsGetTemplateDocuments => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents",
+            Kind::Template,
+        ),
+        Operation::DocumentsPutTemplateDocuments => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/documents",
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"documents": [inline_doc(2, &real_pdf())]})),
+        Operation::DocumentsDeleteTemplateDocuments => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/documents",
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"documents": [{"documentId": "1"}]})),
+        Operation::DocumentsGetTemplateDocument => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}",
+            Kind::Template,
+        ),
+        Operation::DocumentsPutTemplateDocument => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/documents/{documentId}",
+            Kind::Template,
+        )
+        .pdf(),
+        Operation::RecipientsGetTemplateRecipients => Case::new(
+            Method::GET,
+            "/templates/{templateId}/recipients",
+            Kind::Template,
+        ),
+        Operation::RecipientsPostTemplateRecipients => Case::new(
+            Method::POST,
+            "/templates/{templateId}/recipients",
+            Kind::Template,
+        )
+        .body(|_| json!({"signers": [{"recipientId": "9", "roleName": "extra"}]})),
+        Operation::RecipientsPutTemplateRecipients => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/recipients",
+            Kind::Template,
+        )
+        .body(|_| json!({"signers": [{"recipientId": "9", "roleName": "extra"}]})),
+        Operation::RecipientsDeleteTemplateRecipients => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/recipients",
+            Kind::Template,
+        )
+        // The one the POST above added; the path's recipient 1 goes next.
+        .body(|_| json!({"signers": [{"recipientId": "9"}]})),
+        Operation::RecipientsDeleteTemplateRecipient => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/recipients/{recipientId}",
+            Kind::Template,
+        ),
+        Operation::RecipientsGetTemplateRecipientTabs => Case::new(
+            Method::GET,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Template,
+        ),
+        Operation::RecipientsPostTemplateRecipientTabs => Case::new(
+            Method::POST,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Template,
+        )
+        .body(|_: &str| {
+            json!({"textTabs": [{
+                "documentId": "1", "pageNumber": "1", "xPosition": "200", "yPosition": "200",
+            }]})
+        })
+        .whole(),
+        Operation::RecipientsPutTemplateRecipientTabs => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Template,
+        )
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"], "tabLabel": "changed"}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{
+                        "tabId": tabs["radioGroupTabs"][0]["radios"][1]["tabId"],
+                        "selected": "true",
+                    }],
+                }],
+            })
+        })
+        .whole(),
+        Operation::RecipientsDeleteTemplateRecipientTabs => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/recipients/{recipientId}/tabs",
+            Kind::Template,
+        )
+        .tabs(|_: &str, tabs: &Value| {
+            json!({
+                "textTabs": [{"tabId": tabs["textTabs"][0]["tabId"]}],
+                "radioGroupTabs": [{
+                    "groupName": "iso", "documentId": "1",
+                    "radios": [{"tabId": tabs["radioGroupTabs"][0]["radios"][0]["tabId"]}],
+                }],
+            })
+        })
+        .whole(),
+        Operation::TabsGetTemplateDocumentTabs => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}/tabs",
+            Kind::Template,
+        ),
+        Operation::CustomFieldsGetTemplateCustomFields => Case::new(
+            Method::GET,
+            "/templates/{templateId}/custom_fields",
+            Kind::Template,
+        ),
+        Operation::CustomFieldsPostTemplateCustomFields => Case::new(
+            Method::POST,
+            "/templates/{templateId}/custom_fields",
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"textCustomFields": [{"name": "B"}]})),
+        Operation::CustomFieldsPutTemplateCustomFields => Case::new(
+            Method::PUT,
+            "/templates/{templateId}/custom_fields",
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"textCustomFields": [{"fieldId": "5", "value": "new"}]})),
+        Operation::CustomFieldsDeleteTemplateCustomFields => Case::new(
+            Method::DELETE,
+            "/templates/{templateId}/custom_fields",
+            Kind::Template,
+        )
+        .body(|_: &str| json!({"textCustomFields": [{"fieldId": "5"}]})),
+        Operation::PagesGetTemplatePageImages => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}/pages",
+            Kind::Template,
+        ),
+        Operation::PagesGetTemplatePageImage => Case::new(
+            Method::GET,
+            "/templates/{templateId}/documents/{documentId}/pages/{pageNumber}/page_image",
+            Kind::Template,
+        ),
         Operation::SettingsGetSettings => Case::new(Method::GET, "/settings", AccountRead),
         Operation::SettingsPutSettings => Case::new(Method::PUT, "/settings", AdminOnly)
             .body(|_| json!({"signDateFormat": "yyyy-MM-dd"})),
@@ -1985,6 +2167,7 @@ fn fill(c: &Case, envelope: &str) -> String {
     let path = c
         .template
         .replace("{envelopeId}", envelope)
+        .replace("{templateId}", envelope)
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
@@ -2050,18 +2233,29 @@ async fn first_step(e: &Env, envelope: &str) -> String {
 async fn signer_tabs(e: &Env, envelope: &str) -> Value {
     let id: EnvelopeId = envelope.parse().expect("an envelope ID");
     let mut tx = e._app.store.begin().await.unwrap();
+    let kinds = [
+        signxline_store::EnvelopeKind::Envelope,
+        signxline_store::EnvelopeKind::Template,
+    ];
     for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
         let viewer = Viewer { user, admin: true };
-        if tx
-            .get_envelope(account, id, &viewer)
-            .await
-            .unwrap()
-            .is_none()
-        {
-            continue;
+        let mut found = None;
+        for kind in kinds {
+            if tx
+                .get_envelope(account, id, &viewer, kind)
+                .await
+                .unwrap()
+                .is_some()
+            {
+                found = Some(kind);
+                break;
+            }
         }
+        let Some(kind) = found else {
+            continue;
+        };
         let rows = tx
-            .tabs(account, &viewer, id, &TabFilter::default())
+            .tabs(account, &viewer, id, kind, &TabFilter::default())
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -2265,16 +2459,29 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     for (account, id, user) in [(e.a, &ea, e.a1.id), (e.b, &eb, e.b1.id)] {
         seed_list(e, account, id, user).await;
     }
-    let before = snapshot(e, t, &ea, &eb).await;
+    // A template operation is called on templates `ta` and `tb`, made the
+    // same way; every other on `ea` and `eb`.
+    let (ta, tb) = if matches!(c.kind, Kind::Template | Kind::TemplateList) {
+        (
+            create_template(e, e.a, &t.a1).await,
+            create_template(e, e.b, &t.b1).await,
+        )
+    } else {
+        (ea.clone(), eb.clone())
+    };
+    let mut before = snapshot(e, t, &ea, &eb).await;
+    if matches!(c.kind, Kind::Template | Kind::TemplateList) {
+        before.extend(template_snapshot(e, t, &ta, &tb).await);
+    }
 
     // Refusals. Another account's path, with that account's envelope.
     for (token, who) in [(&t.a1, "a1"), (&t.admin_a, "admin_a")] {
-        let res = call(e, c, e.b, &eb, token).await;
+        let res = call(e, c, e.b, &tb, token).await;
         let what = format!("{name}: {who} on B's path");
         assert_api_error(&res, &ApiError::UserAuthenticationFailed, &what);
     }
     // A token without `signature`, as `token_without_signature_is_401`.
-    let res = call(e, c, e.a, &ea, &t.no_signature).await;
+    let res = call(e, c, e.a, &ta, &t.no_signature).await;
     let what = format!("{name}: a token without signature on A's path");
     assert_api_error(&res, &ApiError::UserAuthenticationFailed, &what);
     assert!(
@@ -2284,9 +2491,9 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     // The caller's own path with an envelope it may not see.
     // An admin of A sees every envelope of A, and still none of B's.
     let hidden = [
-        (&t.a1, &eb, "a1 on eb"),
-        (&t.admin_a, &eb, "admin_a on eb"),
-        (&t.a2, &ea, "a2 on ea"),
+        (&t.a1, &tb, "a1 on eb"),
+        (&t.admin_a, &tb, "admin_a on eb"),
+        (&t.a2, &ta, "a2 on ea"),
     ];
     match c.kind {
         Kind::Envelope | Kind::Move => {
@@ -2308,6 +2515,13 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 }
             }
         }
+        Kind::Template => {
+            for (token, template, who) in hidden {
+                let res = call(e, c, e.a, template, token).await;
+                let what = format!("{name}: {who}");
+                assert_api_error(&res, &ApiError::TemplateDoesNotExist, &what);
+            }
+        }
         Kind::Private => {
             for (token, list, who) in hidden
                 .into_iter()
@@ -2327,7 +2541,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                 );
             }
         }
-        Kind::Filtered => {
+        Kind::Filtered | Kind::TemplateList => {
             for (token, envelope, who) in hidden {
                 let res = call(e, c, e.a, envelope, token).await;
                 let what = format!("{name}: {who}");
@@ -2355,16 +2569,24 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         }
         Kind::AccountRead | Kind::Create => {}
     }
-    let after = snapshot(e, t, &ea, &eb).await;
+    let mut after = snapshot(e, t, &ea, &eb).await;
+    if matches!(c.kind, Kind::Template | Kind::TemplateList) {
+        after.extend(template_snapshot(e, t, &ta, &tb).await);
+    }
     for ((what, was), (_, now)) in before.iter().zip(&after) {
         assert!(was == now, "{name}: the refusals changed {what}");
     }
 
     // The same calls with the right tokens.
     match c.kind {
-        Kind::Envelope | Kind::Private | Kind::Filtered | Kind::Move => {
+        Kind::Envelope
+        | Kind::Private
+        | Kind::Filtered
+        | Kind::Move
+        | Kind::Template
+        | Kind::TemplateList => {
             for (account, envelope, token, who) in
-                [(e.a, &ea, &t.a1, "a1 on ea"), (e.b, &eb, &t.b1, "b1 on eb")]
+                [(e.a, &ta, &t.a1, "a1 on ea"), (e.b, &tb, &t.b1, "b1 on eb")]
             {
                 let res = call(e, c, account, envelope, token).await;
                 let what = format!("{name}: {who}");
@@ -2374,7 +2596,7 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
                         .unwrap_or_else(|_| panic!("{what}: not JSON"));
                     assert!(!has_error_details(&answer), "{what}: an item failed");
                 }
-                if !matches!(c.kind, Kind::Envelope | Kind::Private) {
+                if !matches!(c.kind, Kind::Envelope | Kind::Private | Kind::Template) {
                     assert!(
                         res.body.contains(envelope.as_str()),
                         "{what}: the envelope is not in the answer"
@@ -2405,6 +2627,27 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
             assert_success(&res, &format!("{name}: a1 on A"));
         }
     }
+}
+
+/// The templates `ta` and `tb` as their owners read them, for a template
+/// operation's comparison before and after its refusals.
+async fn template_snapshot(
+    e: &Env,
+    t: &ApiTokens,
+    ta: &str,
+    tb: &str,
+) -> Vec<(&'static str, String)> {
+    let all = "?include=documents,tabs";
+    vec![
+        (
+            "ta",
+            read_ok(e, e.a, &format!("/templates/{ta}{all}"), &t.a1).await,
+        ),
+        (
+            "tb",
+            read_ok(e, e.b, &format!("/templates/{tb}{all}"), &t.b1).await,
+        ),
+    ]
 }
 
 #[tokio::test]
@@ -2503,11 +2746,22 @@ async fn cached_image_not_served_across_accounts() {
         admin: true,
     };
     let mut tx = e._app.store.begin().await.unwrap();
-    let documents = tx.documents(e.a, &viewer, id).await.unwrap();
+    let documents = tx
+        .documents(e.a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     assert_eq!(documents.len(), 1, "ea's documents");
     let blob = documents[0].blob_id;
     let cached = tx
-        .page_image(e.a, &viewer, id, blob, 1, DEFAULT_IMAGE_WIDTH)
+        .page_image(
+            e.a,
+            &viewer,
+            id,
+            blob,
+            1,
+            DEFAULT_IMAGE_WIDTH,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();

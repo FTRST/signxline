@@ -90,10 +90,19 @@ async fn tabs_of(e: &Env, id: EnvelopeId) -> (Vec<TabRow>, Vec<AnchorSourceRow>)
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
     let tabs = tx
-        .tabs(e.a.id, &viewer, id, &TabFilter::default())
+        .tabs(
+            e.a.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
         .await
         .unwrap();
-    let sources = tx.anchor_sources(e.a.id, &viewer, id).await.unwrap();
+    let sources = tx
+        .anchor_sources(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     (tabs, sources)
 }
@@ -303,7 +312,10 @@ async fn document_prep_stored_per_document() {
     let id = created_id(&create(&e, &token, &definition).await);
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
-    let preps = tx.document_preps(e.a.id, &viewer, id).await.unwrap();
+    let preps = tx
+        .document_preps(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     let got: Vec<_> = preps
         .iter()

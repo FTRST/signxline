@@ -28,7 +28,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
 use signxline_core::EnvelopeId;
 use signxline_core::envelope::{EnvelopeStatus, Folder};
-use signxline_store::EnvelopeFilter;
+use signxline_store::{EnvelopeFilter, EnvelopeKind};
 use time::format_description::well_known::Rfc3339;
 use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
 
@@ -176,6 +176,7 @@ pub(crate) fn common_filter(
     start: Option<&str>,
 ) -> Result<EnvelopeFilter, ApiError> {
     Ok(EnvelopeFilter {
+        kind: EnvelopeKind::Envelope,
         newest_first: false,
         from: from.map(parse_date).transpose()?,
         to: to.map(parse_date).transpose()?,
@@ -471,9 +472,15 @@ mod tests {
         assert_eq!(
             f,
             EnvelopeFilter {
+                kind: EnvelopeKind::Envelope,
+                newest_first: false,
                 from: Some(day()),
+                to: None,
+                statuses: None,
+                ids: None,
+                folders: None,
+                start: 0,
                 count: 100,
-                ..EnvelopeFilter::default()
             }
         );
         // IDs that name nothing stay a filter.

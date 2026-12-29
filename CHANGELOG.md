@@ -18,6 +18,13 @@ The desktop app has versions and releases of its own.
   The new schema rejects older binaries at startup. To roll back before
   reopening traffic, restore the backup. Once writes resume, fix forward.
   Existing envelopes keep their previous behaviour.
+- **Templates are rows of `envelope` with a kind.** Stop and drain **all HTTP
+  servers, schedulers and workers** before the templates migration. An older
+  server reads no kind: it would take a template for a draft and could send it.
+  The new schema rejects older binaries at startup. Take a backup before
+  migrating. To roll back before reopening traffic, restore the backup. Once
+  writes resume, fix forward. Existing envelopes are of kind `envelope` and
+  keep their previous behaviour.
 - **Sending console: the same goes for its migrations.** Stop all servers and
   workers, take a backup, then migrate. One migration adds two columns to the
   envelope table and reads every row of it once. Older versions refuse to start
@@ -31,6 +38,21 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- **Templates over the API.** These work as in DocuSign's API, unless
+  [the matrix](docs/compat/matrix.md) or the
+  [decisions](docs/compat/decisions.md) (D-0210 to D-0219) say otherwise:
+  - Create, list, read and change a template, with its documents, recipients
+    (each a role with a `roleName`), tabs, custom fields and page images.
+  - Delete a template by moving it to the recycle bin with `PUT
+    /folders/recyclebin`, and bring it back the same way.
+  - Make an envelope from a template with `templateId` and `templateRoles`, or
+    from several with `compositeTemplates`, in JSON or multipart. A role left
+    without a name and an address is left out unless the template requires it.
+  - A new error code, `TEMPLATE_DOES_NOT_EXIST` (404), and
+    `INVALID_USERNAME_FOR_RECIPIENT` for a role sent with an email but no
+    name, with a name other than the template's, or required and left empty.
+  - Sharing templates, and the template settings for locks, notification and
+    workflow, aren't offered yet.
 - **Sending console.** Open `/console/` on the OAuth host. Sign in with
   your password and, when enabled, your second factor. Upload documents,
   prepare a draft, place fields, send, track progress and download files.

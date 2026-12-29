@@ -50,7 +50,12 @@ pub(crate) async fn finish_copy(
     let source = batch.source;
     // Serialize the last-copy check with other settlements and new batches.
     if !tx
-        .lock_envelope(account, &viewer, source)
+        .lock_envelope(
+            account,
+            &viewer,
+            source,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
     {
@@ -61,12 +66,22 @@ pub(crate) async fn finish_copy(
         .map_err(store_error)?;
     if !tx.bulk_frozen(account, source).await.map_err(store_error)? {
         let row = tx
-            .get_envelope(account, source, &viewer)
+            .get_envelope(
+                account,
+                source,
+                &viewer,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
         let prep = tx
-            .envelope_prep(account, &viewer, source)
+            .envelope_prep(
+                account,
+                &viewer,
+                source,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -86,7 +101,12 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         admin: false,
     };
     let existing = tx
-        .get_envelope(owner.account, child, &viewer)
+        .get_envelope(
+            owner.account,
+            child,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     if existing
@@ -257,7 +277,7 @@ async fn stage_and_insert(
     let mut tx = begin(state).await?;
     if tx.hold_copy(id).await.map_err(store_error)?.is_none()
         || tx
-            .get_envelope(a, id, &v)
+            .get_envelope(a, id, &v, signxline_store::EnvelopeKind::Envelope)
             .await
             .map_err(store_error)?
             .is_some()
@@ -277,7 +297,7 @@ async fn stage_and_insert(
         .map_err(store_error)?;
     let written = |ok: bool| if ok { Ok(()) } else { Err(ApiError::Internal) };
     written(
-        tx.set_envelope_prep(a, &v, id, &f.prep)
+        tx.set_envelope_prep(a, &v, id, &f.prep, signxline_store::EnvelopeKind::Envelope)
             .await
             .map_err(store_error)?,
     )?;
@@ -291,7 +311,7 @@ async fn stage_and_insert(
             s.blob_id = staged[&s.blob_id].id;
         }
         written(
-            tx.insert_document(a, &v, id, d)
+            tx.insert_document(a, &v, id, d, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
@@ -299,7 +319,7 @@ async fn stage_and_insert(
     for p in &mut rows.preps {
         p.working_blob_id = p.working_blob_id.map(|b| staged[&b].id);
         written(
-            tx.set_document_prep(a, &v, id, p)
+            tx.set_document_prep(a, &v, id, p, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
@@ -312,31 +332,42 @@ async fn stage_and_insert(
             page.page_id = PageId::new();
         }
         written(
-            tx.keep_or_replace_pages(a, &v, id, *doc, pages)
-                .await
-                .map_err(store_error)?,
+            tx.keep_or_replace_pages(
+                a,
+                &v,
+                id,
+                *doc,
+                pages,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .map_err(store_error)?,
         )?;
     }
     for r in &f.recipients {
         written(
-            tx.insert_recipient(a, &v, id, r)
+            tx.insert_recipient(a, &v, id, r, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
     }
     for t in &rows.tabs {
-        written(tx.insert_tab(a, &v, id, t).await.map_err(store_error)?)?;
+        written(
+            tx.insert_tab(a, &v, id, t, signxline_store::EnvelopeKind::Envelope)
+                .await
+                .map_err(store_error)?,
+        )?;
     }
     for s in &rows.sources {
         written(
-            tx.insert_anchor_source(a, &v, id, s)
+            tx.insert_anchor_source(a, &v, id, s, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;
     }
     for field in &f.custom_fields {
         written(
-            tx.insert_custom_field(a, &v, id, field)
+            tx.insert_custom_field(a, &v, id, field, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(store_error)?,
         )?;

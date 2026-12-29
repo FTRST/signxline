@@ -356,7 +356,12 @@ async fn move_skips_envelope_purged_after_check() {
     // The first is gone.
     let mut tx = e.store.begin().await.unwrap();
     let gone = tx
-        .get_envelope(e.a.id, first, &e.admin_viewer())
+        .get_envelope(
+            e.a.id,
+            first,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();

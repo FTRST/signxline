@@ -66,13 +66,14 @@ use signxline_store::{
     Account, AccountChange, AccountFieldRow, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow,
     AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse,
     ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived,
-    Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow,
-    EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse,
-    LoginSession, LostCodes, MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery,
-    NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow,
-    RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled,
-    SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, SourceState, Store, StoreError,
-    TabFilter, TabRow, Tx, User, UserStatus, ViewUse, Viewer,
+    Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopeKind,
+    EnvelopePrepRow, EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job,
+    KeyPurpose, LinkUse, LoginSession, LostCodes, MailPlace, MailRow, MailStatus, Membership,
+    Migration, NewDelivery, NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt,
+    RecipientRow, RecipientViewRow, RefreshToken, RefreshUse, Role, RsaPublicKey, Save,
+    SchemaState, SessionGrant, Settled, SigningKey, SigningLinkRow, SigningSessionRow, SigningTx,
+    SourceState, Store, StoreError, TabFilter, TabRow, TemplateRow, Tx, User, UserStatus, ViewUse,
+    Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -682,7 +683,21 @@ impl Env {
     pub async fn envelope_count(&self) -> u64 {
         let mut tx = self.store.begin().await.unwrap();
         let (_, total) = tx
-            .list_envelopes(self.a.id, &self.admin_viewer(), &EnvelopeFilter::default())
+            .list_envelopes(
+                self.a.id,
+                &self.admin_viewer(),
+                &EnvelopeFilter {
+                    kind: EnvelopeKind::Envelope,
+                    newest_first: false,
+                    from: None,
+                    to: None,
+                    statuses: None,
+                    ids: None,
+                    folders: None,
+                    start: 0,
+                    count: 0,
+                },
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -791,7 +806,12 @@ pub async fn change_row<F>(
 {
     let mut tx = store.begin().await.unwrap();
     let mut row = tx
-        .get_envelope(account, id, &viewer)
+        .get_envelope(
+            account,
+            id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -877,7 +897,12 @@ impl Env {
     pub async fn read_envelope(&self, id: EnvelopeId) -> EnvelopeRow {
         let mut tx = self.store.begin().await.unwrap();
         let row = tx
-            .get_envelope(self.a.id, id, &self.admin_viewer())
+            .get_envelope(
+                self.a.id,
+                id,
+                &self.admin_viewer(),
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -888,7 +913,12 @@ impl Env {
     pub async fn read_recipients(&self, id: EnvelopeId) -> Vec<RecipientRow> {
         let mut tx = self.store.begin().await.unwrap();
         let rows = tx
-            .recipients(self.a.id, &self.admin_viewer(), id)
+            .recipients(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -898,7 +928,12 @@ impl Env {
     pub async fn read_documents(&self, id: EnvelopeId) -> Vec<DocumentRow> {
         let mut tx = self.store.begin().await.unwrap();
         let rows = tx
-            .documents(self.a.id, &self.admin_viewer(), id)
+            .documents(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -908,7 +943,12 @@ impl Env {
     pub async fn read_custom_fields(&self, id: EnvelopeId) -> Vec<CustomFieldRow> {
         let mut tx = self.store.begin().await.unwrap();
         let rows = tx
-            .custom_fields(self.a.id, &self.admin_viewer(), id)
+            .custom_fields(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -933,7 +973,12 @@ impl Env {
     pub async fn audit_records(&self, id: EnvelopeId) -> Vec<AuditRecord> {
         let mut tx = self.store.begin().await.unwrap();
         let events = tx
-            .audit_events(self.a.id, &self.admin_viewer(), id)
+            .audit_events(
+                self.a.id,
+                &self.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap();
         tx.rollback().await.unwrap();
@@ -1143,6 +1188,9 @@ pub struct Faults {
     after_rollback: Mutex<Option<AfterRollback>>,
     after_account_read: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
     blob_dir: PathBuf,
+    pub snapshots: AtomicUsize,
+    pub missing_metas: AtomicUsize,
+    pub used_templates: Mutex<Vec<EnvelopeId>>,
     /// `insert_envelope` fails with `Conflict`, writing nothing.
     pub fail_insert_envelope: AtomicBool,
     /// How many of the next `update_envelope_if_version` calls lose: they
@@ -1220,6 +1268,9 @@ impl Faults {
             after_rollback: Mutex::new(None),
             after_account_read: Mutex::new(None),
             blob_dir,
+            snapshots: AtomicUsize::new(0),
+            missing_metas: AtomicUsize::new(0),
+            used_templates: Mutex::new(Vec::new()),
             fail_insert_envelope: AtomicBool::new(false),
             lose_updates: AtomicUsize::new(0),
             pause_retry: AtomicBool::new(false),
@@ -1388,9 +1439,10 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if stringify!($name) == "consistent_list" { self.faults.snapshots.fetch_add(1, Ordering::SeqCst); }
                     if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
                     if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
-                    if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
+                    if matches!(stringify!($name),"get_connect_snapshot"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     let read = self.inner.$name($($arg),*).await;
                     self.faults.read_account(stringify!($name)).await;
@@ -1398,6 +1450,15 @@ macro_rules! fault_tx {
                 }
             )*
 
+            async fn get_blob_meta(&mut self, account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError> {
+                assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));
+                if self.faults.missing_metas.fetch_update(Ordering::SeqCst,Ordering::SeqCst,|n|n.checked_sub(1)).is_ok(){return Ok(None);}
+                self.inner.get_blob_meta(account,id).await
+            }
+            async fn use_template(&mut self,account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, at: OffsetDateTime) -> Result<bool,StoreError>{
+                self.faults.used_templates.lock().unwrap().push(envelope);
+                self.inner.use_template(account,viewer,envelope,kind,at).await
+            }
             async fn hold_console_login(
                 &mut self,
                 binding: [u8; 32],
@@ -1415,8 +1476,9 @@ macro_rules! fault_tx {
                 account: AccountId,
                 id: EnvelopeId,
                 viewer: &Viewer,
+                kind: EnvelopeKind,
             ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
-                let mut row = self.inner.versioned_envelope(account, id, viewer).await?;
+                let mut row = self.inner.versioned_envelope(account, id, viewer, kind).await?;
                 if self.read_version && let Some((env, generation)) = &mut row {
                     let changed = |counter: &AtomicUsize| {
                         counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
@@ -1433,8 +1495,9 @@ macro_rules! fault_tx {
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: EnvelopeId,
+                kind: EnvelopeKind,
             ) -> Result<Vec<AuditEventRow>, StoreError> {
-                let mut rows = self.inner.audit_events(account, viewer, envelope).await?;
+                let mut rows = self.inner.audit_events(account, viewer, envelope, kind).await?;
                 if self.faults.change_event.load(Ordering::SeqCst) && !rows.is_empty() {
                     rows[0].record.action.push('x');
                 }
@@ -1494,10 +1557,11 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,edited:Option<OffsetDa
                 viewer: &Viewer,
                 envelope: EnvelopeId,
                 prep: &EnvelopePrepRow,
+                kind: EnvelopeKind,
             ) -> Result<bool, StoreError> {
                 self.prep_writes += 1;
                 self.inner
-                    .set_envelope_prep(account, viewer, envelope, prep)
+                    .set_envelope_prep(account, viewer, envelope, prep, kind)
                     .await
             }
 
@@ -1641,7 +1705,7 @@ macro_rules! fault_signing_tx {
 
 fault_signing_tx! {
 download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), StoreError>;
-    lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId) -> Result<bool, StoreError>;
+    lock_envelope(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind) -> Result<bool, StoreError>;
     insert_signing_link(link: &SigningLinkRow) -> Result<(), StoreError>;
     insert_recipient_view(view: &RecipientViewRow) -> Result<(), StoreError>;
     recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
@@ -1798,8 +1862,8 @@ forward_tx! { SealTx,
 }
 
 fault_tx! {
-    move_tab(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,tab_id:TabId,recipient_id:u32)->Result<bool,StoreError>;
-    order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32)->Result<bool,StoreError>;
+    move_tab(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,tab_id:TabId,recipient_id:u32,kind:EnvelopeKind)->Result<bool,StoreError>;
+    order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32,kind:EnvelopeKind)->Result<bool,StoreError>;
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
     upsert_user(user: &User) -> Result<(), StoreError>;
@@ -1810,7 +1874,7 @@ fault_tx! {
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
     hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
-    get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
+
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
     set_totp_secret(user: UserId, secret: Option<&SealedSecret>) -> Result<bool, StoreError>;
     get_totp(user: UserId) -> Result<Option<(SealedSecret, Option<u64>)>, StoreError>;
@@ -1885,90 +1949,109 @@ fault_tx! {
     count_totp_failure(session: [u8; 32]) -> Result<Option<u32>, StoreError>;
     delete_expired_oauth(now: OffsetDateTime) -> Result<u64, StoreError>;
 
-    recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    recipients(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<RecipientRow>, StoreError>;
     insert_recipient(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        recipient: &RecipientRow,
+        recipient: &RecipientRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     update_recipient(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        recipient: &RecipientRow,
+        recipient: &RecipientRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_recipient(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, recipient_id: u32)
+    delete_recipient(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, recipient_id: u32, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    documents(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    documents(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<DocumentRow>, StoreError>;
     insert_document(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        document: &DocumentRow,
+        document: &DocumentRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     replace_document(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        document: &DocumentRow,
+        document: &DocumentRow, kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError>;
     store_converted_document(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        document: &DocumentRow,
+        document: &DocumentRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+    delete_document(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
         -> Result<Option<BlobMeta>, StoreError>;
-    custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    custom_fields(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<CustomFieldRow>, StoreError>;
     insert_custom_field(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        field: &CustomFieldRow,
+        field: &CustomFieldRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     update_custom_field(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        field: &CustomFieldRow,
+        field: &CustomFieldRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_custom_field(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, field_id: u32)
+    delete_custom_field(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, field_id: u32, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow)
+    template_row(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
+        -> Result<Option<TemplateRow>, StoreError>;
+    insert_template_row(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+    update_template_row(
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError>;
+
+    append_audit_event(account: AccountId, viewer: &Viewer, event: &AuditEventRow, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Option<AuditEventRow>, StoreError>;
 
-    edit_revision(account:AccountId,id:EnvelopeId,viewer:&Viewer)->Result<Option<u64>,StoreError>;
+    edit_revision(account:AccountId,id:EnvelopeId,viewer:&Viewer,kind:EnvelopeKind)->Result<Option<u64>,StoreError>;
     consistent_list()->Result<(),StoreError>;
     next_people(account:AccountId,viewer:&Viewer,ids:&[EnvelopeId])->Result<Vec<(EnvelopeId,String)>,StoreError>;
     list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
+    list_templates(account: AccountId, viewer: &Viewer, filter: &signxline_store::TemplateFilter)
+        -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;
     put_disclosure(account: AccountId, disclosure: &DisclosureRow) -> Result<(), StoreError>;
-    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    envelope_prep(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Option<EnvelopePrepRow>, StoreError>;
-    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    document_preps(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<DocumentPrepRow>, StoreError>;
     set_document_prep(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        prep: &DocumentPrepRow,
+        prep: &DocumentPrepRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+    pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
         -> Result<Vec<PageRow>, StoreError>;
     keep_or_replace_pages(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
-        pages: &[PageRow],
+        pages: &[PageRow], kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     insert_pages_if_none(
         account: AccountId,
@@ -1976,11 +2059,11 @@ fault_tx! {
         envelope: EnvelopeId,
         document_id: u32,
         opened_blob: BlobId,
-        pages: &[PageRow],
+        pages: &[PageRow], kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError>;
-    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32)
+    delete_pages(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, document_id: u32, kind: EnvelopeKind)
         -> Result<u64, StoreError>;
-    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, filter: &TabFilter)
+    tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind, filter: &TabFilter)
         -> Result<Vec<TabRow>, StoreError>;
     find_radio_group(
         account: AccountId,
@@ -1988,51 +2071,51 @@ fault_tx! {
         envelope: EnvelopeId,
         recipient_id: u32,
         group_name: &str,
-        document_id: u32,
+        document_id: u32, kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError>;
-    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow)
+    insert_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab: &TabRow, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
     update_tab(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab: &TabRow,
-        detach: Detach,
+        detach: Detach, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId)
+    delete_tab(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, tab_id: TabId, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
-    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed)
+    delete_placed_tabs(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, placed: Placed, kind: EnvelopeKind)
         -> Result<u64, StoreError>;
-    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
+    anchor_sources(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, kind: EnvelopeKind)
         -> Result<Vec<AnchorSourceRow>, StoreError>;
     insert_anchor_source(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        source: &AnchorSourceRow,
+        source: &AnchorSourceRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     update_anchor_source(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
-        source: &AnchorSourceRow,
+        source: &AnchorSourceRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
-    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId)
+    delete_anchor_source(account: AccountId, viewer: &Viewer, envelope: EnvelopeId, source_id: TabId, kind: EnvelopeKind)
         -> Result<bool, StoreError>;
     set_anchor_source_state(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
-        state: SourceState,
+        state: SourceState, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     take_derived_blobs(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
-        derived: Derived,
+        derived: Derived, kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError>;
     page_image(
         account: AccountId,
@@ -2040,13 +2123,13 @@ fault_tx! {
         envelope: EnvelopeId,
         rendered_blob: BlobId,
         page: u32,
-        width: u32,
+        width: u32, kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError>;
     insert_page_image_if_current(
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
-        image: &PageImageRow,
+        image: &PageImageRow, kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     purge_draft(
         account: AccountId,

@@ -100,9 +100,15 @@ async fn recipient_ids(e: &Env, id: EnvelopeId) -> Vec<u32> {
 async fn set_recipient(e: &Env, id: EnvelopeId, row: &RecipientRow) {
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.update_recipient(e.a.id, &e.admin_viewer(), id, row)
-            .await
-            .unwrap()
+        tx.update_recipient(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }
@@ -159,6 +165,7 @@ async fn recipients_crud_on_draft() {
         json!({"recipientUpdateResults": [{"recipientId": "3", "recipientIdGuid": guid}]})
     );
     let expected = RecipientRow {
+        template_required: None,
         name: "New".to_owned(),
         note: Some("N".to_owned()),
         // The new name ends their sessions, not their links.
@@ -780,6 +787,7 @@ async fn empty_access_code_clears_it() {
     let (_, got) = put(&e, &token, id, body).await;
     assert_eq!(result_codes(&got), vec![""]);
     let expected = RecipientRow {
+        template_required: None,
         access_code_hash: None,
         client_user_id: None,
         auth_version: 2,

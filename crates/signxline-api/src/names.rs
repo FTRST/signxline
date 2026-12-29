@@ -836,6 +836,51 @@ mod tests {
             of::<TabsBody>("Recipients_PostRecipientTabs", &mut unknown),
             of::<TabsBody>("Recipients_PutRecipientTabs", &mut unknown),
             of::<ViewRequest>("Views_PostEnvelopeRecipientView", &mut unknown),
+            of::<crate::templates::EnvelopeTemplateInput>("Templates_PostTemplates", &mut unknown),
+            of::<crate::templates::TemplateUpdate>("Templates_PutTemplate", &mut unknown),
+            of::<DocumentsDefinition>("Documents_PutTemplateDocuments", &mut unknown),
+            of::<DocumentRefs>("Documents_DeleteTemplateDocuments", &mut unknown),
+            of::<DocumentsDefinition>("Documents_PutTemplateDocument", &mut unknown),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_PostTemplateRecipients",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_PutTemplateRecipients",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_DeleteTemplateRecipients",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateRecipientsInput>(
+                "Recipients_DeleteTemplateRecipient",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateTabsInput>(
+                "Recipients_PostTemplateRecipientTabs",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateTabsInput>(
+                "Recipients_PutTemplateRecipientTabs",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateTabsInput>(
+                "Recipients_DeleteTemplateRecipientTabs",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateCustomFieldsInput>(
+                "CustomFields_PostTemplateCustomFields",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateCustomFieldsInput>(
+                "CustomFields_PutTemplateCustomFields",
+                &mut unknown,
+            ),
+            of::<crate::templates::TemplateCustomFieldsInput<CustomFieldRef>>(
+                "CustomFields_DeleteTemplateCustomFields",
+                &mut unknown,
+            ),
             of::<crate::views::ConsoleView>("Views_PostAccountConsoleView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeSenderView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),

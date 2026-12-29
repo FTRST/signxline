@@ -95,7 +95,14 @@ async fn admit(
     };
     let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
     let viewer = crate::guard::viewer(user, account, &memberships);
-    let row = tx.get_envelope(account, target, &viewer).await;
+    let row = tx
+        .get_envelope(
+            account,
+            target,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     let row = row
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -267,7 +274,14 @@ pub(super) async fn reaches(
     }
     let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
     let viewer = crate::guard::viewer(user, account, &memberships);
-    let row = tx.get_envelope(account, target, &viewer).await;
+    let row = tx
+        .get_envelope(
+            account,
+            target,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     Ok(row.map_err(store_error)?.is_some())
 }
 
