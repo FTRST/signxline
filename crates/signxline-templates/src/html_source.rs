@@ -1183,7 +1183,11 @@ impl Reader<'_> {
             };
             let prop = prop.trim().to_ascii_lowercase();
             let value = value.trim().to_ascii_lowercase();
-            let value = value.trim_end_matches("!important").trim();
+            // CSS allows space between `!` and `important`.
+            let value = match value.strip_suffix("important") {
+                Some(v) if v.trim_end().ends_with('!') => v.trim_end().trim_end_matches('!').trim(),
+                _ => value.as_str(),
+            };
             let number = value
                 .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
                 .parse::<f64>();
@@ -1394,6 +1398,16 @@ impl Reader<'_> {
         };
         let width = match attr(attrs, "width").map(|w| w.trim().parse::<u16>()) {
             None => None,
+            // A signature and a checkbox have a size of their own.
+            Some(_) if matches!(kind, SpotKind::Sign | SpotKind::Checkbox) => {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!("width isn't taken by a {} field.", kind.name()),
+                );
+                ok = false;
+                None
+            }
             Some(Ok(w)) if (24..=400).contains(&w) => Some(w),
             Some(_) => {
                 self.problems.add(
@@ -1416,7 +1430,10 @@ impl Reader<'_> {
         let input = TabInput {
             tab_label: Some(label.clone()),
             tooltip: title.map(str::to_owned),
-            required: required.map(|r| r.to_string()),
+            // The tab says what the spot means: required unless it is a
+            // checkbox, as in the template format (spec §4).
+            required: Some(required.unwrap_or(kind != SpotKind::Checkbox).to_string()),
+            width: width.map(|w| w.to_string()),
             value: attr(attrs, "value").map(str::to_owned),
             selected: flag("checked"),
             locked: flag("readonly"),

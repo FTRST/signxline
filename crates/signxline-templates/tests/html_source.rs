@@ -193,6 +193,8 @@ fn merged_cells_and_hidden_text_refused() {
     for style in [
         "display:none",
         "DISPLAY : NONE !important",
+        "display:none ! important",
+        "visibility:hidden!IMPORTANT",
         "display:/* x */none",
         "visibility: hidden",
         "visibility: collapse",

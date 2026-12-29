@@ -10,6 +10,7 @@ on_both_databases! {
     a_template_copy_keeps_its_tree,
     a_left_out_role_shows_as_text,
     composite_signers_see_their_own_fields,
+    sized_fields_keep_their_tree,
 }
 
 use axum::http::{Method, StatusCode};
@@ -463,4 +464,67 @@ async fn composite_signers_see_their_own_fields() {
     }
     seen.sort();
     assert_eq!(seen, [1, 2]);
+}
+
+/// A size the source or a marker's tab names gives way to the layout's, so
+/// each tab sits on its spot and the tree still opens; a tag's text field
+/// is required unless it says otherwise (spec §4, D-0246).
+async fn sized_fields_keep_their_tree() {
+    let s = signing().await;
+    let source = "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+<p>City: <input data-ds-type=\"text\" name=\"city\" width=\"200\" data-ds-recipient-id=\"1\"></p>\
+<p>Note: <input data-ds-type=\"text\" name=\"note\" required=\"false\" data-ds-recipient-id=\"1\"></p>\
+<p>Street: {{\"tabLabel\": \"street\"}}</p><p>Initials: {{\"tabLabel\": \"ini\"}}</p>\
+<p>Agree: {{\"tabLabel\": \"agree\"}}</p>";
+    let mut one = signer(1, 1);
+    one["tabs"] = json!({
+        "textTabs": [{"documentId": "1", "tabLabel": "street", "width": "100",
+            "height": "30", "fontSize": "size14"}],
+        "initialHereTabs": [{"documentId": "1", "tabLabel": "ini", "scaleValue": "1.5"}],
+        "checkboxTabs": [{"documentId": "1", "tabLabel": "agree", "width": "30"}],
+    });
+    let id = draft_with(
+        &s,
+        json!({
+            "documents": [{"documentId": "1", "name": "Terms",
+                "htmlDefinition": {"source": source}}],
+            "recipients": {"signers": [one]},
+        }),
+    )
+    .await;
+    let tabs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/recipients/1/tabs"),
+            &json!({}),
+        )
+        .await;
+    let text = |label: &str| {
+        tabs["textTabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tabLabel"] == label)
+            .unwrap_or_else(|| panic!("{label}: {tabs}"))
+            .clone()
+    };
+    assert_eq!(text("city")["width"], "200", "{tabs}");
+    assert_eq!(text("city")["required"], "true", "{tabs}");
+    assert_eq!(text("note")["required"], "false", "{tabs}");
+    assert_eq!(text("street")["width"], "100", "{tabs}");
+    send(&s, id).await;
+    let b = fields_step(&s).await;
+    let content = call(&s, &b, "/content").await;
+    let own = content.body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["places"][0]["document"] == 1)
+        .count();
+    assert_eq!(own, 6, "{}", content.body);
+    let got = call(&s, &b, "/documents/1/reflow").await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let mut fields = Vec::new();
+    nodes(&got.body["reflow"]["blocks"], "field", &mut fields);
+    assert_eq!(fields.len(), 6, "{}", got.body);
 }

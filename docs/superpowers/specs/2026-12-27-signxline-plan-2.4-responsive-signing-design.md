@@ -353,6 +353,17 @@ choices, to point out to the maintainer:
 - **The two limits after filling** (text 2 MiB, 100,000 inline elements)
   can't be reached once the source and node limits hold; they stay as a
   backstop, untested at the edge.
+- **Sizes (settled in Task 11's review).** A tag's field is stored with the
+  `required` this section gives it (true, false for a checkbox), and with
+  its `width`; `width` on a signature or a checkbox tag is refused, since
+  the layout gives those their own size. A marker's tab may name a `width`
+  of 24 to 400 points (refused by its path otherwise; ignored on `signHere`
+  and `checkbox`); the tab then takes the spot's size: `width` and `height`
+  become the spot's when it names either (or a `fontSize`), and
+  `scaleValue` is dropped and logged. Without this the tab and its spot
+  differed in size, and the signer's text view never opened (the tree
+  matches a spot to its tab by page, place and size).
+- **`!important`** is read with or without space after the `!`.
 
 ## 5. `htmlDefinitions` operations (D-0243)
 

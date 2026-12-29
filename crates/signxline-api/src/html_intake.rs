@@ -297,9 +297,15 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
         Some(r) if r.eq_ignore_ascii_case("false") => Some(false),
         Some(_) => return Err(at("required")),
     };
+    // A signature's and a checkbox's size is their own: their `width` is
+    // left to the tab, which the layout's size then replaces.
     let width = match input.width.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(w) => Some(w.parse::<u16>().map_err(|_| at("width"))?),
+        Some(_) if matches!(kind, SpotKind::Sign | SpotKind::Checkbox) => None,
+        Some(w) => match w.parse::<u16>() {
+            Ok(w) if (24..=400).contains(&w) => Some(w),
+            _ => return Err(at("width")),
+        },
     };
     Ok(MarkerTab {
         kind,
@@ -314,12 +320,27 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
 
 /// The input of a placed tab: its own fields, the document, and the place
 /// the layout gave it. Its anchor fields are cleared: a marker places it.
+/// A size the tab names gives way to the layout's (D-0246), so the tab sits
+/// exactly on its spot: `width` and `height` become the spot's, and
+/// `scaleValue` goes, since the spot was laid out unscaled. A tab that names
+/// no size keeps the defaults, which are the spot's.
 fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> TabInput {
     input.document_id = Some(document_id.to_string());
     input.page_number = Some(spot.page.to_string());
     input.x_position = Some(spot.x.to_string());
     input.y_position = Some(spot.y.to_string());
     input.anchor = Default::default();
+    let named = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if named(&input.width) {
+        input.width = Some(spot.width.to_string());
+    }
+    if named(&input.height) || named(&input.font_size) {
+        input.height = Some(spot.height.to_string());
+    }
+    if named(&input.scale_value) {
+        tracing::info!(spot = %spot.id, "a placed tab's scaleValue gives way to the layout");
+        input.scale_value = None;
+    }
     input
 }
 

@@ -295,6 +295,13 @@ async fn markers_place_request_tabs() {
         json!({"noteTabs": [{"documentId": "1", "tabLabel": "street"}]});
     let got = create(&e, &token, &body).await;
     refused(&got, BAD, "noteTabs[0].documentId");
+    // A width the layout can't give a text field, named by the tab's path.
+    body["documents"][0]["htmlDefinition"]["source"] =
+        json!("<p>Street: {{\"tabLabel\": \"street\"}}</p>");
+    body["recipients"]["signers"][0]["tabs"] =
+        json!({"textTabs": [{"documentId": "1", "tabLabel": "street", "width": "500"}]});
+    let got = create(&e, &token, &body).await;
+    refused(&got, BAD, "textTabs[0].width");
     assert_eq!(e.envelope_count().await, 1);
 }
 
@@ -314,6 +321,10 @@ async fn the_readers_refusals_name_what_is_wrong() {
         (
             "<p><input data-ds-type=\"text\" name=\"n\" maxlength=\"lots\"></p>",
             "htmlDefinition.source field \"n\".maxLength",
+        ),
+        (
+            "<p><ds-signature width=\"200\"></ds-signature></p>",
+            "width isn't taken by a sign field",
         ),
     ] {
         let got = create(&e, &token, &draft(html_doc(json!({"source": source})))).await;

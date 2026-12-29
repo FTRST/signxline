@@ -254,7 +254,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     pairs; after that it logs no new ones.
   - **Looked at and ignored.** Leaving these out changes none of the three:
     `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`,
-    `useDisclosure`, `display`, `htmlDefinition`, `includeInDownload`,
+    `useDisclosure`, `display`, `includeInDownload`,
     `signatureInfo`, `embeddedRecipientStartURL`,
     `additionalNotifications`, `phoneNumber` and `suppressEmails`.
     `signerMustAcknowledgeUseAccountDefault` names an account setting
@@ -3278,7 +3278,14 @@ explicit opt-out.
   generated as `<kind>_<n>`; `<ds-signature>` counts as empty. Accept
   `value`, `checked`, `readonly` and `maxlength` where the tab type has the
   field; refuse `disabled`, `pattern`, conditional and shared attributes and
-  the kinds `list`, `radioGroup` and `note`. Each placed field passes the
+  the kinds `list`, `radioGroup` and `note`. A tag's field is required
+  unless it says `required="false"`, a checkbox optional unless it says
+  `required`. `width` (24 to 400 points) sizes a tag's field or a marker's
+  tab in the layout, except a signature's or a checkbox's, which have their
+  own size (on a tag it is refused, on a marker's tab ignored). A marker's tab
+  takes the size the layout gave its spot: its `width` and `height` become
+  the spot's, a `fontSize` doesn't make it taller, and `scaleValue` is
+  ignored and logged. Each placed field passes the
   same tab rules as a JSON tab, and a refusal names the field in the source.
 - **Rationale:** A field the server can't place where the sender meant must
   fail loudly.
