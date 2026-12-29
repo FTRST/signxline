@@ -433,6 +433,97 @@ fn class(tag: &str) -> Class {
     }
 }
 
+/// The attribute names an ignored attribute is logged by; others are
+/// logged as "other attributes".
+const LOGGED_ATTRS: &[&str] = &[
+    "abbr",
+    "align",
+    "aria-label",
+    "bgcolor",
+    "border",
+    "cellpadding",
+    "cellspacing",
+    "charset",
+    "class",
+    "color",
+    "content",
+    "dir",
+    "face",
+    "headers",
+    "height",
+    "href",
+    "http-equiv",
+    "id",
+    "lang",
+    "media",
+    "name",
+    "nowrap",
+    "rel",
+    "role",
+    "scope",
+    "size",
+    "summary",
+    "tabindex",
+    "target",
+    "title",
+    "translate",
+    "type",
+    "valign",
+    "width",
+];
+
+/// The style properties a dropped declaration is logged by; others are
+/// logged as "style other".
+const LOGGED_STYLES: &[&str] = &[
+    "background",
+    "background-color",
+    "border",
+    "border-collapse",
+    "border-color",
+    "border-style",
+    "border-width",
+    "color",
+    "display",
+    "float",
+    "font",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "height",
+    "letter-spacing",
+    "line-height",
+    "list-style",
+    "list-style-type",
+    "margin",
+    "margin-bottom",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "max-width",
+    "min-width",
+    "opacity",
+    "padding",
+    "padding-bottom",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "text-align",
+    "text-decoration",
+    "text-indent",
+    "text-transform",
+    "vertical-align",
+    "visibility",
+    "white-space",
+    "width",
+    "word-spacing",
+];
+
+/// `name` when it is in `list`, else `other`.
+fn logged(name: &str, list: &[&str], other: &str) -> String {
+    if list.contains(&name) { name } else { other }.to_owned()
+}
+
 const KINDS: [SpotKind; 10] = [
     SpotKind::Sign,
     SpotKind::Initial,
@@ -1147,8 +1238,11 @@ impl Reader<'_> {
                 _ if name.starts_with("data-") => {
                     self.ignored.insert("data-*".into());
                 }
+                // Only names of a fixed list reach the log, never the
+                // sender's own text.
                 _ => {
-                    self.ignored.insert(name.to_owned());
+                    self.ignored
+                        .insert(logged(name, LOGGED_ATTRS, "other attributes"));
                 }
             }
         }
@@ -1191,6 +1285,22 @@ impl Reader<'_> {
             let number = value
                 .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
                 .parse::<f64>();
+            let strikes = match prop.as_str() {
+                "text-decoration" | "text-decoration-line" => value.contains("line-through"),
+                "vertical-align" => matches!(value, "sub" | "super"),
+                _ => false,
+            };
+            if strikes {
+                self.problems.add(
+                    path,
+                    Code::Invalid,
+                    &format!(
+                        "The style {prop}: {value} would change what the text says once its look is dropped."
+                    ),
+                );
+                ok = false;
+                continue;
+            }
             let hides = match prop.as_str() {
                 "display" => value == "none",
                 "visibility" => value == "hidden" || value == "collapse",
@@ -1205,8 +1315,10 @@ impl Reader<'_> {
                     &format!("The style {prop}: {value} would show text the sender hid."),
                 );
                 ok = false
-            } else {
+            } else if LOGGED_STYLES.contains(&prop.as_str()) {
                 self.ignored.insert(format!("style {prop}"));
+            } else {
+                self.ignored.insert("style other".into());
             }
         }
         ok

@@ -2,9 +2,9 @@
 //!
 //! [`check`] reads the object of one listed document into an [`Intake`]:
 //!
-//! - `source: "document"` (any case) keeps today's behaviour when the
-//!   document has bytes: the whole object is ignored and logged and the
-//!   signer sees pages. Without bytes it is `400` naming `source`; whether
+//! - `source: "document"` (any case), or no `source` at all, keeps today's
+//!   behaviour when the document has bytes: the whole object is ignored and
+//!   logged and the signer sees pages. Without bytes it is `400` naming `source`; whether
 //!   bytes came is known only once a multipart body is read, so
 //!   [`Intake::resolve`] decides.
 //! - Any other `source` is HTML code: the document's source. It has no bytes
@@ -194,11 +194,11 @@ pub fn check(
     document_id: u32,
     mut input: HtmlDefinitionInput,
 ) -> Result<Intake, ApiError> {
-    let source = input
-        .source
-        .take()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| at(index, "source"))?;
+    // No source asks for nothing more than `source: "document"`: ignored
+    // beside bytes, as before Plan 2.4; without bytes `400` naming `source`.
+    let Some(source) = input.source.take().filter(|s| !s.trim().is_empty()) else {
+        return Ok(Intake::FromDocument);
+    };
     if source.trim().eq_ignore_ascii_case("document") {
         return Ok(Intake::FromDocument);
     }
@@ -414,10 +414,13 @@ mod tests {
 
     #[test]
     fn each_field_is_refused_by_name() {
+        for body in [json!({}), json!({"source": null}), json!({"source": "  "})] {
+            let intake = read(body.clone()).unwrap();
+            assert_eq!(intake, Intake::FromDocument, "{body}");
+            assert_eq!(intake.clone().resolve(2, true), Ok(None), "{body}");
+            assert_eq!(intake.resolve(2, false), Err(refused("source")), "{body}");
+        }
         for (body, field) in [
-            (json!({}), "source"),
-            (json!({"source": null}), "source"),
-            (json!({"source": "  "}), "source"),
             (json!({"source": "just text, no element"}), "source"),
             (json!({"source": "a < b"}), "source"),
             (json!({"source": P, "documentId": "8"}), "documentId"),

@@ -762,12 +762,22 @@ fn resolve_composite(
         let first_doc = documents.len();
         for (mut d, from) in built.documents {
             let new_id = (documents.len() + 1).to_string();
-            if let Some(old) = text(d.get("documentId")) {
+            let old = text(d.get("documentId"));
+            let doc = d
+                .as_object_mut()
+                .ok_or_else(|| invalid(format!("{at}.document")))?;
+            // `htmlDefinition.documentId` names the document itself (Plan
+            // 2.4 spec §3): it follows the new ID when it named the old one.
+            if let Some(Value::Object(html)) = doc.get_mut("htmlDefinition")
+                && old.is_some()
+                && text(html.get("documentId")) == old
+            {
+                html.insert("documentId".to_owned(), Value::String(new_id.clone()));
+            }
+            doc.insert("documentId".to_owned(), Value::String(new_id.clone()));
+            if let Some(old) = old {
                 map.insert(old, new_id.clone());
             }
-            d.as_object_mut()
-                .ok_or_else(|| invalid(format!("{at}.document")))?
-                .insert("documentId".to_owned(), Value::String(new_id.clone()));
             documents.push(d);
             sources.push(DocumentSource {
                 document_id: new_id.clone(),

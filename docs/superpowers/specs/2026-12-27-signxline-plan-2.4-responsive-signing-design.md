@@ -170,7 +170,7 @@ the family). Its fields, as the swagger gives them:
 
 | Field | Here |
 |---|---|
-| `source` | Required. HTML code: the document's source (§4). `source: "document"` with bytes (`documentBase64` beside it) keeps today's behaviour: the whole `htmlDefinition` is ignored and logged, and the signer sees the document's pages — the converting-PDF how-to sends it that way. `source: "document"` without bytes is 400 naming `source`. HTML together with bytes is 400 naming both. Text with no element in it is 400 naming `source`. |
+| `source` | Required. HTML code: the document's source (§4). `source: "document"` with bytes (`documentBase64` beside it) keeps today's behaviour: the whole `htmlDefinition` is ignored and logged, and the signer sees the document's pages — the converting-PDF how-to sends it that way. `source: "document"` without bytes is 400 naming `source`. *Review round:* no `source` at all (absent, `null` or blank) reads like `source: "document"`, so an empty object beside bytes is ignored as before this plan. HTML together with bytes is 400 naming both. Text with no element in it is 400 naming `source`. |
 | `maxScreenWidth` | Whole pixels, 1 to 10000, optional. Screens wider than this get the page view by default; absent means reflowed at every width. |
 | `showMobileOptimizedToggle` | Optional boolean, default true. False hides the toggle. |
 | `headerLabel` | Optional plain text, 1 to 200 characters, shown above the reflowed text. An HTML tag in it is refused: `headerLabel` must be text. |
@@ -311,7 +311,13 @@ choices, to point out to the maintainer:
   `visibility: hidden`: `visibility: collapse`, `content-visibility: hidden`,
   `opacity: 0`, `font-size: 0` and the `hidden` attribute. A `style` with a
   backslash escape in it is refused, since an escape can spell `display`.
-  CSS comments are removed before reading.
+  CSS comments are removed before reading. *Review round:* the styles that
+  do what the refused tags do are refused too: `text-decoration` or
+  `text-decoration-line` with `line-through`, `vertical-align: sub` or
+  `super`. The log names a dropped attribute or style property only when it
+  is in a fixed list (`other attributes`, `style other` otherwise), so no
+  text the sender wrote reaches the log; a refusal's message cuts the
+  element path, like its text, at 300 characters.
 - **`<link>` and `<base>`** are ignored and logged, like `<style>`: no
   outside stylesheet is applied.
 - **Where blocks can stand.** Headings, rules and tables stand only at the
@@ -992,6 +998,12 @@ Each step names its tests; the plan's tasks follow this order.
    as on any other document. A document without a `name`, or with one that
    can't be a title (control or direction characters), is titled
    `Document <id>`; a longer name is cut to 200 characters.
+   *Review round:* the PDFs that sources lay out keep to
+   `api.document_max_bytes` each and, with the other documents' bytes, to
+   `api.envelope_max_bytes` (`REQUEST_TOO_LARGE`, as for bytes sent), as
+   `PUT …/documents` already did. In `compositeTemplates`, an item's
+   document gets a new ID; an `htmlDefinition.documentId` that named the
+   old ID follows it.
 
    Settled in Task 6, a draft's documents (`crates/signxline-api/src/documents.rs`;
    our choices where the public pages are silent): documents can be changed

@@ -5,7 +5,7 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{Env, account_path, env, env_pdf, error_code, inline_doc, pdf, person};
+use common::{Env, account_path, env, env_pdf, env_with, error_code, inline_doc, pdf, person};
 use serde_json::{Value, json};
 use signxline_api::render::RenderFailure;
 use signxline_core::EnvelopeId;
@@ -61,6 +61,97 @@ async fn source_document_with_bytes_is_ignored() {
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].file_extension, "pdf");
     assert!(docs[0].reflow.is_none(), "the signer sees pages");
+}
+
+#[tokio::test]
+async fn a_definition_without_source_beside_bytes_is_ignored() {
+    // As before Plan 2.4: an SDK that sends the object empty, or with only
+    // settings, still gets its PDF.
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    for definition in [
+        json!({}),
+        json!({"source": null, "maxScreenWidth": "640"}),
+        json!({"source": " ", "headerLabel": "Terms"}),
+    ] {
+        let mut doc = inline_doc(1, &pdf(100));
+        doc["htmlDefinition"] = definition.clone();
+        let got = create(&e, &token, &draft(doc)).await;
+        assert_eq!(got.0, StatusCode::CREATED, "{definition}: {}", got.1);
+        let id = got.1["envelopeId"].as_str().unwrap().parse().unwrap();
+        let docs = e.read_documents(id).await;
+        assert!(
+            docs[0].reflow.is_none(),
+            "{definition}: the signer sees pages"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_composite_document_keeps_its_inner_id() {
+    // compositeTemplates gives the item's document ID 1; the ID inside its
+    // htmlDefinition named the document as sent, and follows it.
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut signer = person(1, 1);
+    signer["roleName"] = json!("Signer");
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [{
+            "document": {"documentId": "42", "name": "Terms",
+                "htmlDefinition": {"source": HTML, "documentId": "42"}},
+            "inlineTemplates": [{"sequence": "1", "recipients": {"signers": [signer]}}],
+        }],
+    });
+    let got = create(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    let id = got.1["envelopeId"].as_str().unwrap().parse().unwrap();
+    let docs = e.read_documents(id).await;
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].document_id, 1);
+    assert!(docs[0].reflow.is_some(), "laid out from its HTML");
+}
+
+#[tokio::test]
+async fn laid_out_pdfs_keep_to_the_limits() {
+    // The PDF a source lays out as counts like bytes sent: alone against
+    // a document's limit, with the other documents against an envelope's.
+    let sized = |document_max_bytes, envelope_max_bytes| signxline_api::ApiConfig {
+        document_max_bytes,
+        envelope_max_bytes,
+        ..signxline_api::ApiConfig::default()
+    };
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = envelope_id(&create(&e, &token, &draft(html_doc(json!({"source": FORM})))).await);
+    let laid = e.read_documents(id).await[0].size;
+    assert!(laid > 1000, "{laid}");
+    let both = |doc_max, env_max| async move {
+        let e = env_with(sized(doc_max, env_max)).await;
+        let token = e.token_a(&e.sender_a).await;
+        let mut body = draft(html_doc(json!({"source": FORM})));
+        let alone = create(&e, &token, &body).await;
+        body["documents"]
+            .as_array_mut()
+            .unwrap()
+            .push(inline_doc(2, &pdf(500)));
+        let with_pdf = create(&e, &token, &body).await;
+        (alone.0, with_pdf.0)
+    };
+    let fits = laid + 100;
+    assert_eq!(
+        both(fits, fits).await,
+        (StatusCode::CREATED, StatusCode::PAYLOAD_TOO_LARGE)
+    );
+    assert_eq!(
+        both(fits, fits + 2000).await,
+        (StatusCode::CREATED, StatusCode::CREATED)
+    );
+    assert_eq!(
+        both(laid - 100, fits + 2000).await,
+        (StatusCode::PAYLOAD_TOO_LARGE, StatusCode::PAYLOAD_TOO_LARGE)
+    );
 }
 
 #[tokio::test]

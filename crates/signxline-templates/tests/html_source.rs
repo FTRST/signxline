@@ -207,6 +207,18 @@ fn merged_cells_and_hidden_text_refused() {
             "would show text the sender hid",
         );
     }
+    for style in [
+        "text-decoration: line-through",
+        "TEXT-DECORATION: underline line-through red",
+        "text-decoration-line: line-through !important",
+        "vertical-align: sub",
+        "vertical-align: SUPER",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">x</p>"),
+            "would change what the text says",
+        );
+    }
     refused("<p style=\"displ\\61y: none\">x</p>", "escapes");
     refused("<p hidden>x</p>", "hidden");
     // Other declarations are dropped, the text kept, and listed.
@@ -216,6 +228,23 @@ fn merged_cells_and_hidden_text_refused() {
         "<div lang=\"en\"><p>x</p></div>"
     );
     assert!(doc.ignored.contains("style color"), "{:?}", doc.ignored);
+    // The log gets names of a fixed list only, never the sender's text.
+    let doc = read(
+        "<p style=\"secret-x: 1; text-decoration: underline; vertical-align: top\" \
+         class=\"c\" token-abc=\"1\">x</p>",
+    )
+    .unwrap();
+    let ignored: Vec<_> = doc.ignored.iter().map(String::as_str).collect();
+    assert_eq!(
+        ignored,
+        [
+            "class",
+            "other attributes",
+            "style other",
+            "style text-decoration",
+            "style vertical-align"
+        ]
+    );
 }
 
 #[test]

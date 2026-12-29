@@ -593,6 +593,9 @@ impl ApiError {
                 format!("A request parameter is missing or not valid: {path}")
             }
             ApiError::SourceRefused { path, text } => {
+                // The path holds the source's tag names, as long as the
+                // sender wrote them.
+                let path: String = path.chars().take(MAX_SOURCE_TEXT).collect();
                 let text: String = text.chars().take(MAX_SOURCE_TEXT).collect();
                 format!("The HTML source can't be used: {path}: {text}")
             }
@@ -686,5 +689,19 @@ mod tests {
         let details = ErrorDetails::of_item(&ApiError::UnsupportedFileType).unwrap();
         assert_eq!(details.error_code, "UNSUPPORTED_FILE_TYPE");
         assert_eq!(details.message, ApiError::UnsupportedFileType.message());
+    }
+
+    /// The path and the text of a refused HTML source are cut alike: both
+    /// can hold what the sender wrote, at any length.
+    #[test]
+    fn a_refused_source_is_cut() {
+        let long = "x".repeat(5000);
+        let message = ApiError::SourceRefused {
+            path: format!("documents[0].htmlDefinition.source /html[1]/{long}"),
+            text: long.clone(),
+        }
+        .message();
+        assert!(message.chars().count() < 700, "{}", message.len());
+        assert!(message.starts_with("The HTML source can't be used: documents[0]"));
     }
 }

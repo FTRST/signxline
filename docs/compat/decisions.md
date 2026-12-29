@@ -3180,9 +3180,10 @@ explicit opt-out.
 - **Status:** Built in Plan 2.4.
 - **Decision:** Map each listed tag to the template format's blocks and
   spots, or refuse it by name. Refuse `<sub>`, `<sup>`, `<s>`, `<strike>`,
-  `<del>`, `<script>`, images, merged cells and text hidden by inline style
-  (`display: none`, `visibility: hidden`, zero size or opacity, the `hidden`
-  attribute). Ignore `<style>`, `<link>` and `<base>` and log their names.
+  `<del>`, `<script>`, images, merged cells, the inline styles that strike
+  text or set it as a subscript or superscript, and text hidden by inline
+  style (`display: none`, `visibility: hidden`, zero size or opacity, the
+  `hidden` attribute). Ignore `<style>`, `<link>` and `<base>` and log their names.
   `number` is a spot kind of the resolved document only.
 - **Rationale:** The signer must see what the sender wrote. Ignoring a tag
   that hides or strikes text would change what is signed.
@@ -3197,8 +3198,9 @@ explicit opt-out.
 - **Decision:** Read `source` (HTML), `maxScreenWidth`,
   `showMobileOptimizedToggle`, `headerLabel` and `removeEmptyTags`. Ignore
   and log `displayOrder`, `displayPageNumber` and `documentGuid`. Ignore
-  `source: "document"` beside document bytes, as before, and refuse it
-  without them. Refuse HTML beside `documentBase64`, a multipart part or a
+  `source: "document"`, or no `source`, beside document bytes, as before,
+  and refuse it without them. The PDF that HTML lays out counts against the
+  document and envelope size limits like bytes sent. Refuse HTML beside `documentBase64`, a multipart part or a
   `fileExtension`, and refuse `displayAnchors` and `displayAnchorPrefix` when
   they ask for something. On `PUT …/documents`, a refused document gets its
   own `errorDetails` and the others are saved; a busy worker fails the call

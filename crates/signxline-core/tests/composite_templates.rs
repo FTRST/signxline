@@ -265,6 +265,22 @@ fn the_document_of_an_item() {
     }]}));
     assert_eq!(r.definition["documents"][0]["documentId"], "1");
     assert_eq!(signers(&r)[0]["tabs"]["signHereTabs"][0]["documentId"], "1");
+    // The ID inside `htmlDefinition` names the document: it follows the new
+    // one when it named the old one, and is left for the check otherwise.
+    for (inner, after) in [
+        (json!("42"), json!("1")),
+        (json!(42), json!("1")),
+        (json!("7"), json!("7")),
+    ] {
+        let r = ok(json!({"compositeTemplates": [{
+            "document": {"documentId": "42", "name": "mine",
+                "htmlDefinition": {"source": "<p>x</p>", "documentId": inner}},
+            "inlineTemplates": [inline("1", json!([john("1")]))]
+        }]}));
+        let doc = &r.definition["documents"][0];
+        assert_eq!(doc["htmlDefinition"]["documentId"], after, "{inner}");
+        assert_eq!(doc["htmlDefinition"]["source"], "<p>x</p>");
+    }
 }
 
 #[test]

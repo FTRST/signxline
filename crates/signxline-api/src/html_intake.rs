@@ -506,6 +506,11 @@ pub fn place_source(
 /// such document's reflow and returns its PDF by index, and the tab rows of
 /// the tabs placed in them, planned after `planned` (the other tabs).
 /// `signers` are the create's signers' IDs, in the order of `signer_tabs`.
+///
+/// Each PDF keeps to `api.document_max_bytes`, and the PDFs together with
+/// the other documents' bytes to `api.envelope_max_bytes`: a few bytes of
+/// HTML can lay out as a large PDF. Over a limit is `REQUEST_TOO_LARGE`, as
+/// for bytes sent.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_sources(
     state: &ApiState,
@@ -526,6 +531,12 @@ pub async fn read_sources(
             .map(|r| (r.recipient_id, r.role_name.as_deref(), r.kind)),
     );
     let no_markers = Vec::new();
+    let given = received
+        .iter()
+        .filter(|doc| doc.html.is_none())
+        .map(|doc| doc.bytes.len() as u64)
+        .fold(0, u64::saturating_add);
+    let mut left = state.config.envelope_max_bytes.saturating_sub(given);
     for (index, doc) in received.iter_mut().enumerate() {
         let Some(spec) = doc.html.take() else {
             continue;
@@ -546,6 +557,11 @@ pub async fn read_sources(
             made_at,
         )
         .await?;
+        let len = pdf.len() as u64;
+        if len > state.config.document_max_bytes {
+            return Err(ApiError::RequestTooLarge);
+        }
+        left = left.checked_sub(len).ok_or(ApiError::RequestTooLarge)?;
         let mut all = planned.clone();
         all.extend(added.clone());
         let (placed, reflow) =
