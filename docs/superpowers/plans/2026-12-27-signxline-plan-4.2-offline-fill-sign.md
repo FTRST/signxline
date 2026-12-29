@@ -914,12 +914,19 @@ it doesn't do that before.
   `rand`) to a path, at most 8 entries, oldest dropped first. Handing on a
   path stores it and sends `Notice::Arrived { token }`. If the same path is still waiting,
   it isn't stored again, and the notice has its token once more. macOS may give the app a
-  path from the command line in both ways, as an argument and as `Opened`: the page then
-  opens it once, and gets `Gone` for the second notice. Paths are compared as they are, so
-  two spellings of one file (through a link, or `/tmp` and `/private/tmp` on macOS) are two
-  files here, and it opens twice. Nothing is lost by that: the second time the page asks if
-  there is unsaved work. Comparing the files themselves would mean opening them again, on a
-  disk that can be slow, for a case that only a start from a terminal can have.
+  path from the command line in both ways, as an argument and as `Opened`. If the second
+  comes while the path still waits, both notices have one token: the page opens the file
+  once, and a call with the token after that gets `Gone`. If it comes after the token was
+  taken, it has a new one, and the file opens again.
+- Paths are compared as they are, so two spellings of one file are two files here, and it
+  opens twice. That isn't only so for a start from a terminal: a file manager or a drop can
+  also bring another spelling, on any system (a folder reached through a link; `/tmp` and
+  `/private/tmp` on macOS; a drive letter and the network name on Windows).
+- No work is lost when a file opens twice: `open_dropped` answers `unsaved` if the app has
+  unsaved work, and the document stays. The page sees to it that the app has it (Task 10:
+  it waits for the last `set_values`, and takes no input while a file opens). Comparing
+  the files themselves would mean opening them again, on a disk that can be slow, for
+  something that is rare and does no harm.
 - `open_dropped(token)`: with unsaved work it answers `Ok(Unsaved)`, and during an
   update `Updating`, as `open_document` does, and the token still works after that.
   Else it takes the path out of the map (a token works once), and opens it as
@@ -981,7 +988,8 @@ Spec §3 steps 2 and 3, §7.2.
 **Files:**
 - Create: `src/document/DocumentView.vue`, `PageCanvas.vue`,
   `FieldInput.vue`, `PlacedItem.vue`, `Toolbar.vue`, `geometry.ts`,
-  `values.ts`, and a test file beside each `.vue` and `.ts`
+  `values.ts`, `update.ts` (the one loop that waits for the end of an update), and a test
+  file beside each `.vue` and `.ts`
 - Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`,
   `release/open-test.mjs`, `open-test.test.mjs`, `src-tauri/src/arrivals.rs` and
   `commands.rs` (comments only: `keep` compares paths as they are, and `open-test.mjs`
@@ -991,6 +999,20 @@ Spec §3 steps 2 and 3, §7.2.
   made it in `release/README` or the file's own comment)
 
 **Interfaces:**
+- When `App.vue` is mounted, it reads `document()` once and shows the document that is
+  there: a page that was loaded again has lost it, but the app hasn't, and it can hold
+  unsaved work. Nothing is opened, and no notice dealt with, before that has answered. If it
+  fails, the page says so, and goes on as without a document.
+- Whenever the app answers `unsaved` and the page shows no document, the page reads
+  `document()` again and shows it. Else the person would be told to save or close something
+  that isn't there, and could never open a file.
+- A document that the page finds in one of these two ways, and that is unsaved, comes with
+  `strings.loadedAgain`: the last entries may be missing, because the app keeps no values
+  that it refused or that came during an update, and `document()` doesn't say so. The page
+  shows what the app has, and that is what a copy gets. `save_copy` would answer `refused`
+  until values were sent again. So the page sends all of them before the first copy of such a
+  document, also if nothing has changed. It doesn't send them when it is mounted: the app
+  would take that for work, and forget that the person wanted to end it.
 - `App.vue` calls `watch` once, after it is mounted. On `arrived` it calls
   `open_dropped(token)` and then shows the document as after `open_document`. If the
   answer is `unsaved`, the document stays, and `strings.unsaved` says that it has to be
@@ -1007,15 +1029,20 @@ Spec §3 steps 2 and 3, §7.2.
   comes with the same token, and must open then. (While a copy is being saved, `open_dropped`
   would answer `unsaved` also without unsaved work.)
 - Before the page calls `open_document`, `open_dropped` or `close_document` itself, it waits
-  for the last `set_values`: else the app wouldn't know yet that there is unsaved work.
+  for the last `set_values`: else the app wouldn't know yet that there is unsaved work. From
+  before that wait until the page shows the new document, or none, or says why the old one
+  stays, all inputs and placed items are locked: what the person changed in that time would
+  come too late, with the document already gone. An answer that changes nothing (`cancelled`,
+  `gone`) or an error ends the lock too. The focus is where it was after that, if the document
+  stays.
 - `open_dropped` can answer `updating`. The token still works then, so the page shows
   `strings.updating`, asks `get_update_state` as below, and calls `open_dropped` again once
   the update has failed. Else the file that the person opened would never come. If the
   page also has values to send again, they go first: then the answer is `unsaved`, and not
   a document that takes the place of theirs. There is one loop that asks for the state, for
-  the values and the token together, beside the one that `UpdateNotice.vue` has for what it
-  shows. If the update succeeds, the app starts again and the file has to be opened again:
-  tokens aren't kept.
+  the values and the token together (`document/update.ts`), beside the one that
+  `UpdateNotice.vue` has for what it shows. If the update succeeds, the app starts again and
+  the file has to be opened again: tokens aren't kept.
 - `Toolbar`: open, save, close (`close_document(false)`; on `unsaved` the message above),
   and the five items to place. While a copy is being saved, open, save and close do nothing.
 - `open-test.mjs` (Task 9) makes two runs, each with a new app. The first run is on Linux
@@ -1071,6 +1098,9 @@ Spec §3 steps 2 and 3, §7.2.
     `maxlength`; required mark; `unusable` mark cleared by a change.
   - `PlacedItem.test.ts`: place, move by keys, resize, delete; stays on the
     page.
+  - `update.test.ts`: it waits a second before it asks, asks once a second and one call at a
+    time, also for two callers; it ends with the first state that is neither `downloading`
+    nor `installing`; a question that fails is asked again.
   - `values.test.ts`: two quick changes send at most two calls, the last
     with both; a save waits for the call in flight and for the one after it;
     after `updating`, nothing is sent and nothing is saved while the state is
@@ -1082,19 +1112,25 @@ Spec §3 steps 2 and 3, §7.2.
     before saving; the `unusable` block before saving; `refused`, `noImage` and `unusable` (a
     field, a placed item) each show their text, and `unusable` its mark;
     after `saved`, a document that is still unsaved is shown as such; saving asks
-    for no seal.
-  - `App.test.ts`: `arrived` opens the file; with the answer `unsaved` the document
-    stays and the message is shown; `gone` changes nothing; `closeAsked` shows the
-    message and answers `close_document(false)`. After `updating`, the message is shown,
-    and `open_dropped` is called again with the same token once the update has failed, not
-    before, and after the values if there are any; a token that comes meanwhile takes the
-    place of the one that waits; one that comes during a save waits for its end; two
-    `arrived` with one token open once; after `unsaved`, the same token works again. Open,
-    close and a file from outside wait for the call of `set_values` in flight. `closed`
-    clears the page.
-    One existing assertion gets the new button (the Director's yes of 2026-12-29): the
-    build that doesn't update itself has exactly the buttons to open a file and for the
-    licences.
+    for no seal; the first copy of a document with `strings.loadedAgain` comes after all
+    values were sent, also without a change, and the next one doesn't send them again.
+  - `App.test.ts`: a document that is open when the page is mounted is shown, with its
+    values and as unsaved if it is, then with `strings.loadedAgain`; a file that arrives, a
+    `closeAsked` and the open button wait until `document()` has answered; if it fails, the
+    page says so, and a file that waits opens then; after `unsaved` without a document on
+    the page, it is read again and shown, with `strings.loadedAgain`. While a file opens or
+    the document closes, the inputs are locked, and not after
+    that, whatever the answer is. `arrived` opens the
+    file; with the answer `unsaved` the document stays and the message is shown; `gone`
+    changes nothing; `closeAsked` shows the message and answers `close_document(false)`.
+    After `updating`, the message is shown, and `open_dropped` is called again with the same
+    token once the update has failed, not before, and after the values if there are any; a
+    token that comes meanwhile takes the place of the one that waits; one that comes during
+    a save waits for its end; two `arrived` with one token open once; after `unsaved`, the
+    same token works again. Open, close and a file from outside wait for the call of
+    `set_values` in flight. `closed` clears the page. One existing assertion gets the new
+    button (the Director's yes of 2026-12-29): the build that doesn't update itself has
+    exactly the buttons to open a file and for the licences.
   - `open-test.test.mjs`: the sample PDF is passed to the second start of the first run and
     to the only start of the second run, and to no other; without `document ready` either
     run fails, also if an older one is in the log; a failed first run ends the test. Two
@@ -1159,10 +1195,12 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   - After `wrongPassphrase` from an import, the person chooses the file again: the
     app keeps no path. The message says so.
 - `Confirm`: the one dialog for unsaved work, close, delete and replacing a key.
-- On `Notice::CloseAsked`, and when `open_dropped(token)` answers `unsaved`, `Confirm`
-  asks; yes → `close_document(true)` (and `open_dropped(token)` again). No, after
-  `CloseAsked` → `close_document(false)`. If `open_dropped` answers `updating` after a yes,
-  the page waits as in Task 10 and asks no second time.
+- On `Notice::CloseAsked`, and when `open_dropped(token)` answers `unsaved`, `Confirm` asks,
+  but never while the page shows no document: it first reads `document()` again (Task 10),
+  so that nobody gives up work that they can't see; yes → `close_document(true)` (and
+  `open_dropped(token)` again). No, after `CloseAsked` → `close_document(false)`. If
+  `open_dropped` answers `updating` after a yes, the page waits as in Task 10 and asks no
+  second time.
   - `Confirm` is modal: while it is open, nothing can be typed, placed or saved. And while
     a copy is being saved, it doesn't open: the question waits until `save_copy` has
     answered. So a yes never meets `saving`, and never gives up work that the person did
@@ -1196,17 +1234,17 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     delete asks first; make and import ask first when there is a key or
     `unusable`, "no" calls nothing, and without a key they don't ask; `unusable`
     still offers the export; `noKey` as outcome and as error shows one message.
-  - `App.test.ts`: `CloseAsked` while unsaved asks, and "no" keeps the
-    document. `arrived` while unsaved asks; the same token again asks only once, also when
-    the person has answered "yes" and the file is being opened; another token is the one
-    that "yes" opens; `updating` after "yes" opens the file once the update has failed,
-    without a second question; after "no", the same token asks again. `CloseAsked` during a
-    question about a file, and a file that comes during the question of `CloseAsked`: the
-    one of `CloseAsked` is there, and the file's comes after a "no". During a save nothing
-    is asked: after `saved` without unsaved work the page closes without a question, and
-    after a cancelled or failed save it asks. A change after `CloseAsked`, a value or a
-    new image, drops its question and calls `close_document(false)`; one about a file is
-    still asked.
+  - `App.test.ts`: `CloseAsked` while unsaved asks, and "no" keeps the document. Without a
+    document on the page, it is read and shown before the question. `arrived` while unsaved
+    asks; the same token again asks only once, also when the person has answered "yes" and
+    the file is being opened; another token is the one that "yes" opens; `updating` after
+    "yes" opens the file once the update has failed, without a second question; after "no",
+    the same token asks again. `CloseAsked` during a question about a file, and a file that
+    comes during the question of `CloseAsked`: the one of `CloseAsked` is there, and the
+    file's comes after a "no". During a save nothing is asked: after `saved` without unsaved
+    work the page closes without a question, and after a cancelled or failed save it asks. A
+    change after `CloseAsked`, a value or a new image, drops its question and calls
+    `close_document(false)`; one about a file is still asked.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. By hand, with the network
