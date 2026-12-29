@@ -62,7 +62,7 @@ pub async fn issue_visit(
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let held = crate::access::Check::rest(crate::Operation::ViewsPostAccountConsoleView)
-        .hold(&mut *tx, input.account, Viewer::new(issuer, false))
+        .hold(&mut *tx, input.account, Viewer::new(issuer, false), None)
         .await?;
     let client = tx.hold_integration_key(input.client).await;
     if client.map_err(store_error)?.is_none_or(|k| k.disabled) {

@@ -20,6 +20,7 @@ pub mod account;
 pub mod account_fields;
 pub mod account_settings;
 pub mod audit;
+mod authorizations;
 mod bulk;
 pub mod complete;
 pub mod config;

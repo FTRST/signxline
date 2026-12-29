@@ -1462,7 +1462,7 @@ impl<T> Change<T> {
                 return false;
             };
             if (job.id, job.version) != (fresh.envelope.id, fresh.envelope.version)
-                || target.writer.viewer.actor != fresh.envelope.sender_user_id
+                || target.writer.viewer.owner != fresh.envelope.sender_user_id
             {
                 return false;
             }
@@ -1978,7 +1978,11 @@ where
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
     let mut authority = match target.writer.check {
-        Some(check) if !target.writer.bulk => Some(check.hold(&mut *tx, account, viewer).await?),
+        Some(check) if !target.writer.bulk => Some(
+            check
+                .hold(&mut *tx, account, viewer, Some(&*target.state.oauth.clock))
+                .await?,
+        ),
         _ => None,
     };
     if let Some(guard) = &target.writer.guard {
@@ -2000,6 +2004,14 @@ where
     } else {
         None
     };
+    if viewer.actor != viewer.owner
+        && !tx
+            .lock_envelope(account, &viewer, envelope_id)
+            .await
+            .map_err(store_error)?
+    {
+        return Err(ApiError::EnvelopeDoesNotExist.into());
+    }
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
@@ -2053,6 +2065,23 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    if let Some(permission) = authority.as_ref().and_then(|h| h.permission) {
+        use signxline_store::Permission;
+        let needed = if target
+            .writer
+            .check
+            .is_some_and(crate::access::Check::folder_move)
+        {
+            crate::folders::move_permission(&fresh.envelope, change.state.folder)
+        } else if fresh.envelope.status == EnvelopeStatus::Created {
+            Permission::Send
+        } else {
+            Permission::Edit
+        };
+        if permission < needed {
+            return Err(ApiError::UserLacksPermissions.into());
+        }
+    }
     if let Some(guard) = &target.writer.guard {
         guard.seal().check(&fresh, &change)?;
     }
@@ -2460,6 +2489,11 @@ where
     }
     if let Some(batch) = bulk_batch {
         crate::bulk::finish_copy(&mut *tx, target.state, &batch, envelope_id, None).await?;
+    }
+    if authority.as_ref().is_some_and(|h| {
+        h.permission.is_some() && h.current_rights(target.state.oauth.clock.now()).is_none()
+    }) {
+        return Err(ApiError::UserLacksPermissions.into());
     }
     match authority {
         Some(held) => tx.commit_for(held).await,
@@ -4008,7 +4042,7 @@ pub(crate) fn audit_rows(
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
-        let (action, details) = match effect {
+        let (action, mut details) = match effect {
             Effect::Audit { action, details } => (action, details),
             // `attempt` enqueues it as a job and passes only audit effects;
             // anywhere else it would commit a deletion with no purge.
@@ -4027,6 +4061,12 @@ pub(crate) fn audit_rows(
                 ));
             }
         };
+        if target.writer.viewer.actor != target.writer.viewer.owner && target.is_caller() {
+            details.insert(
+                "principal_id".into(),
+                target.writer.viewer.owner.to_string(),
+            );
+        }
         let record = next_record(
             prev.as_ref().map(|(record, hash)| (record, *hash)),
             AuditEvent {

@@ -155,6 +155,26 @@ impl RequestBody for UserInformation {
     const CONTRACT: ContractType = ContractType::UserInformation;
 }
 #[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationCreateRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationCreateRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationCreateRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationUpdateRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationUpdateRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationUpdateRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationsRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationsRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationsRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationsDeleteRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationsDeleteRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationsDeleteRequest;
+}
+#[derive(serde::Deserialize)]
 pub(crate) struct NewUsersDefinition(pub serde_json::Value);
 impl RequestBody for NewUsersDefinition {
     const CONTRACT: ContractType = ContractType::NewUsersDefinition;
@@ -871,6 +891,22 @@ mod tests {
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
             of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::UserAuthorizationCreateRequest>(
+                "UserAuthorization_CreateUserAuthorization",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationUpdateRequest>(
+                "UserAuthorization_UpdateUserAuthorization",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationsRequest>(
+                "UserAuthorizations_PostUserAuthorizations",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationsDeleteRequest>(
+                "UserAuthorizations_DeleteUserAuthorizations",
+                &mut unknown,
+            ),
             of::<super::NewUsersDefinition>("Users_PostUsers", &mut unknown),
             of::<super::UserInformationList>("Users_PutUsers", &mut unknown),
             of::<super::UserInfoList>("Users_DeleteUsers", &mut unknown),

@@ -3386,6 +3386,17 @@ definitions:
       yahooResult:
         $ref: '#/definitions/eventResult'
     type: object
+  authorizationUser:
+    properties:
+      accountId:
+        type: string
+      email:
+        type: string
+      name:
+        type: string
+      userId:
+        type: string
+    type: object
   authorizedSignatory:
     properties:
       accessCode:
@@ -17470,6 +17481,137 @@ definitions:
       canViewUsers:
         type: string
     type: object
+  userAuthorization:
+    properties:
+      agentUser:
+        $ref: '#/definitions/authorizationUser'
+      authorizationId:
+        type: string
+      created:
+        type: string
+      createdBy:
+        type: string
+      endDate:
+        type: string
+      modified:
+        type: string
+      modifiedBy:
+        type: string
+      permission:
+        type: string
+      principalUser:
+        $ref: '#/definitions/authorizationUser'
+      startDate:
+        type: string
+      taskSource:
+        type: string
+      taskType:
+        type: string
+    type: object
+  userAuthorizationCreateRequest:
+    properties:
+      agentUser:
+        $ref: '#/definitions/authorizationUser'
+      endDate:
+        type: string
+      permission:
+        type: string
+      startDate:
+        type: string
+      taskSource:
+        type: string
+      taskType:
+        type: string
+    type: object
+  userAuthorizationCreateRequestWithId:
+    properties:
+      agentUser:
+        $ref: '#/definitions/authorizationUser'
+      authorizationId:
+        type: string
+      endDate:
+        type: string
+      permission:
+        type: string
+      startDate:
+        type: string
+      taskSource:
+        type: string
+      taskType:
+        type: string
+    type: object
+  userAuthorizationIdWithStatus:
+    properties:
+      authorizationId:
+        type: string
+      errorMessage:
+        type: string
+      success:
+        type: string
+    type: object
+  userAuthorizationUpdateRequest:
+    properties:
+      endDate:
+        type: string
+      startDate:
+        type: string
+    type: object
+  userAuthorizationWithStatus:
+    properties:
+      authorization:
+        $ref: '#/definitions/userAuthorization'
+      errorMessage:
+        type: string
+      success:
+        type: string
+    type: object
+  userAuthorizations:
+    properties:
+      authorizations:
+        items:
+          $ref: '#/definitions/userAuthorization'
+        type: array
+      endPosition:
+        type: string
+      nextUri:
+        type: string
+      previousUri:
+        type: string
+      resultSetSize:
+        type: string
+      startPosition:
+        type: string
+      totalSetSize:
+        type: string
+    type: object
+  userAuthorizationsDeleteRequest:
+    properties:
+      authorizations:
+        items:
+          type: string
+        type: array
+    type: object
+  userAuthorizationsDeleteResponse:
+    properties:
+      results:
+        items:
+          $ref: '#/definitions/userAuthorizationIdWithStatus'
+        type: array
+    type: object
+  userAuthorizationsRequest:
+    properties:
+      authorizations:
+        items:
+          $ref: '#/definitions/userAuthorizationCreateRequestWithId'
+        type: array
+    type: object
+  userAuthorizationsResponse:
+    properties:
+      results:
+        items:
+          $ref: '#/definitions/userAuthorizationWithStatus'
+        type: array
+    type: object
   userInfo:
     properties:
       accountId:
@@ -22216,6 +22358,304 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorization:
+    post:
+      operationId: UserAuthorization_CreateUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationCreateRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationCreateRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/userAuthorization'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorization/{authorizationId}:
+    delete:
+      operationId: UserAuthorization_DeleteUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: authorizationId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: UserAuthorization_GetUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: authorizationId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorization'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: UserAuthorization_UpdateUserAuthorization
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: authorizationId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationUpdateRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationUpdateRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorization'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorizations:
+    delete:
+      operationId: UserAuthorizations_DeleteUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationsDeleteRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationsDeleteRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorizationsDeleteResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: UserAuthorizations_GetPrincipalUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: active_only
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: email_substring
+        required: false
+        type: string
+      - in: query
+        name: include_closed_users
+        required: false
+        type: string
+      - in: query
+        name: permissions
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: task_source
+        required: false
+        type: string
+      - in: query
+        name: task_type
+        required: false
+        type: string
+      - in: query
+        name: user_name_substring
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorizations'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: UserAuthorizations_PostUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: body
+        name: userAuthorizationsRequest
+        required: false
+        schema:
+          $ref: '#/definitions/userAuthorizationsRequest'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/userAuthorizationsResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/users/{userId}/authorizations/agent:
+    get:
+      operationId: UserAgentAuthorizations_GetAgentUserAuthorizations
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: userId
+        required: true
+        type: string
+      - in: query
+        name: active_only
+        required: false
+        type: string
+      - in: query
+        name: count
+        required: false
+        type: string
+      - in: query
+        name: email_substring
+        required: false
+        type: string
+      - in: query
+        name: include_closed_users
+        required: false
+        type: string
+      - in: query
+        name: permissions
+        required: false
+        type: string
+      - in: query
+        name: start_position
+        required: false
+        type: string
+      - in: query
+        name: task_source
+        required: false
+        type: string
+      - in: query
+        name: task_type
+        required: false
+        type: string
+      - in: query
+        name: user_name_substring
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/userAuthorizations'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/envelopes/shared-access/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

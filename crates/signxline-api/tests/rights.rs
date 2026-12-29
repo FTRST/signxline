@@ -177,6 +177,14 @@ async fn rights_matrix() {
             Some(Right::Admin),
         ),
         (TabSettingsGetTabSettings, None),
+        (UserAuthorizationCreateUserAuthorization, None),
+        (UserAuthorizationGetUserAuthorization, None),
+        (UserAuthorizationUpdateUserAuthorization, None),
+        (UserAuthorizationDeleteUserAuthorization, None),
+        (UserAuthorizationsGetPrincipalUserAuthorizations, None),
+        (UserAuthorizationsPostUserAuthorizations, None),
+        (UserAuthorizationsDeleteUserAuthorizations, None),
+        (UserAgentAuthorizationsGetAgentUserAuthorizations, None),
         (UsersGetUsers, None),
         (UsersPostUsers, Some(Right::Admin)),
         (UsersPutUsers, Some(Right::Admin)),
@@ -214,6 +222,54 @@ async fn rights_matrix() {
         ),
     ];
     assert_eq!(expected.len(), signxline_api::ROUTES.len());
+    let token = e.token_a(&e.admin_a).await;
+    // Derive the test table from the public paths, independently of access::for_others.
+    for level in ["none", "manage", "edit", "send"] {
+        if level != "none" {
+            let mut tx = e.store.begin().await.unwrap();
+            let lock = tx.change_rights(e.a.id).await.unwrap();
+            let row = signxline_store::Authorization {
+                id: "matrix".into(),
+                principal: e.sender_a.id.to_string(),
+                agent: e.admin_a.id.to_string(),
+                permission: level.into(),
+                start: None,
+                end: None,
+                task_source: None,
+                task_type: None,
+            };
+            tx.save_authorization(&lock, &row, false).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        for (method, path, op) in signxline_api::ROUTES {
+            let req = Request::get(account_path(e.a.id, "/probe"))
+                .extension(*op)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("X-DocuSign-Act-On-Behalf", e.sender_a.id.to_string())
+                .body(Body::empty())
+                .unwrap();
+            let eligible = (path.starts_with("/envelopes") || path.starts_with("/folders"))
+                && !path.contains("/consumer_disclosure")
+                && !path.contains("/views/");
+            let read = method == Method::GET || *op == EnvelopesPutStatus;
+            let allowed = eligible
+                && match level {
+                    "manage" => read || *op == FoldersPutFolderById,
+                    "edit" => *op != EnvelopesPostEnvelopes,
+                    "send" => true,
+                    _ => false,
+                };
+            assert_eq!(
+                probe.clone().oneshot(req).await.unwrap().status(),
+                if allowed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                "{level} {op:?}"
+            );
+        }
+    }
     for (i, user) in [&e.admin_a, &e.sender_a, &viewer, &closed, &stranger]
         .into_iter()
         .enumerate()

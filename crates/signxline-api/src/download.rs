@@ -329,7 +329,9 @@ async fn serve(
             let mut tx = state.store.begin().await.map_err(store_error)?;
             let mut current = *v;
             let held = if let Some(check) = t.writer.check {
-                let h = check.hold_current(&mut *tx, a, *v).await?;
+                let h = check
+                    .hold_current(&mut *tx, a, *v, Some(&*state.oauth.clock))
+                    .await?;
                 if download.is_none() {
                     current.scope = h.scope;
                 }
@@ -356,6 +358,11 @@ async fn serve(
                     )],
                 )
                 .await?;
+            }
+            if held.as_ref().is_some_and(|h| {
+                h.permission.is_some() && h.current_rights(state.oauth.clock.now()).is_none()
+            }) {
+                return Err(ApiError::UserLacksPermissions);
             }
             match held {
                 Some(h) => tx.commit_for(h).await,

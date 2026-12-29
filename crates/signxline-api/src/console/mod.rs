@@ -64,6 +64,7 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .route("/console/visit/{visit}/api/exit", get(visit::exit))
         .with_state(state.clone())
         .merge(console::login_router(state.oauth.clone()))
+        .layer(middleware::from_fn(crate::guard::refuse_delegation))
         .layer(middleware::from_fn_with_state(
             state.oauth.clone(),
             require_oauth_host,

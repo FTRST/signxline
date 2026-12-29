@@ -2204,6 +2204,8 @@ wrong_code(lock:&RightsLock,id:&str)->Result<(),StoreError>;
 activate_member(lock:&RightsLock,id:&str,user:UserId,at:OffsetDateTime)->Result<(),StoreError>;
 replace_link(lock:&RightsLock,id:UserId,hash:[u8;32],at:OffsetDateTime)->Result<bool,StoreError>;
 invitation_aliases(account:AccountId,ids:&[String])->Result<Vec<(String,String)>,StoreError>;
+save_authorization(lock:&RightsLock,row:&signxline_store::Authorization,delete:bool)->Result<(),StoreError>;
+authorizations(account:AccountId,filter:&signxline_store::AuthorizationQuery)->Result<(i64,Vec<signxline_store::Authorization>),StoreError>;
 resolve_user(account:AccountId,given:signxline_core::UserId)->Result<Option<signxline_core::UserId>,StoreError>;
 active_admins(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;
 custom_groups(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;

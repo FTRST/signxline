@@ -447,6 +447,58 @@ impl JobHandler for MailHandler {
     async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
         if job.kind == signxline_store::INVITATION_KIND {
             return self.invite(app, job).await;
+        } else if job.kind == signxline_store::AUTHORIZATION_KIND {
+            let bad = || JobError::Permanent("Invalid authorization job".into());
+            let account = job.payload["account"]
+                .as_str()
+                .ok_or_else(bad)?
+                .parse()
+                .map_err(|_| bad())?;
+            let filter = signxline_store::AuthorizationQuery {
+                user: job.payload["principal"].as_str().ok_or_else(bad)?.into(),
+                id: Some(job.payload["id"].as_str().ok_or_else(bad)?.into()),
+                count: 1,
+                ..Default::default()
+            };
+            let mut tx = app.store.begin().await.map_err(store_error)?;
+            let Some(row) = tx
+                .authorizations(account, &filter)
+                .await
+                .map_err(store_error)?
+                .1
+                .pop()
+            else {
+                return Ok(());
+            };
+            let mut users = vec![];
+            for id in [row.agent, row.principal] {
+                let Some(id) = tx
+                    .resolve_user(account, id.parse().map_err(|_| bad())?)
+                    .await
+                    .map_err(store_error)?
+                else {
+                    return Ok(());
+                };
+                users.push(
+                    tx.get_user(id)
+                        .await
+                        .map_err(store_error)?
+                        .ok_or_else(bad)?,
+                );
+            }
+            tx.rollback().await.map_err(store_error)?;
+            let message = signxline_mail::authorization(
+                &users[0].email,
+                &users[0].name,
+                &users[1].name,
+                self.mailer.message_id(job.id.0),
+            );
+            return self.mailer.send(&message).await.map_err(|e| match e {
+                signxline_mail::MailError::Retry(_) => {
+                    JobError::Retry("Authorization delivery failed".into())
+                }
+                _ => JobError::Permanent("Authorization delivery failed".into()),
+            });
         }
         deliver::run(&self.state, &*self.mailer, job, OffsetDateTime::now_utc())
             .await
@@ -454,7 +506,9 @@ impl JobHandler for MailHandler {
     }
 
     async fn failed(&self, _app: &App, job: &Job) {
-        if job.kind == signxline_store::INVITATION_KIND {
+        if job.kind == signxline_store::INVITATION_KIND
+            || job.kind == signxline_store::AUTHORIZATION_KIND
+        {
             return;
         }
         let settled = deliver::settle(&self.state, job, OffsetDateTime::now_utc()).await;
@@ -529,6 +583,7 @@ pub fn mail_handlers(app: &App) -> anyhow::Result<HashMap<&'static str, Arc<dyn 
     });
     Ok(HashMap::from([
         (DELIVER_MAIL_KIND, handler.clone()),
+        (signxline_store::AUTHORIZATION_KIND, handler.clone()),
         (signxline_store::INVITATION_KIND, handler),
     ]))
 }

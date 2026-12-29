@@ -14,12 +14,13 @@ mod migrate;
 mod model;
 mod profiles;
 pub use directory::{
-    DirectoryGroup, DirectoryPage, DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser,
-    INVITATION_KIND, Invitation, InvitationMail,
+    AUTHORIZATION_KIND, Authorization, AuthorizationQuery, DirectoryGroup, DirectoryPage,
+    DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser, INVITATION_KIND, Invitation,
+    InvitationMail,
 };
 pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;
-pub use rights::{Builtin, Held, MemberStatus, Profile, RightsLock, RightsTx, Scope};
+pub use rights::{Builtin, Held, MemberStatus, Permission, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
 pub mod postgres;
 mod seal;

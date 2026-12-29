@@ -3229,3 +3229,18 @@ A sender who has left holds up what still waits for them, never a deadline.
 - **Basis:** signxline's own choice.
 - **Decision:** `AuditEvents_GetAuditEvents` is complete since Plan 1.3 (D-0137). Its
   `locale` is ignored: the messages are signxline's own and in English.
+
+## D-0326 Acting for another member
+
+- **Basis** The cached eSignature specification for the user authorization
+  operations and Plan 3.2 §5.
+- **Decision** A grant is direct, in one account, from its start up to
+  but excluding its end. A missing start means now. A missing end leaves
+  the grant open. A batch commits together. Task source and type are
+  labels for filtering and confer no rights.
+- **Lists** The principal and admins read the principal list. For an
+  agent's list the published operation gives admins all rows and other
+  members only the grants they issued. This filter precedes paging.
+- **Jobs** Once accepted, a scheduled send checks its sender's current
+  right to send. Preparation continues as system work. Neither depends
+  on the agent retaining access.

@@ -66,6 +66,7 @@ pub(crate) struct Input {
     kept: Vec<Vec<u8>>,
     fresh: Fresh,
     head: AuditEventRow,
+    delegated: Vec<String>,
     sender: User,
     documents: Vec<Source>,
     adoptions: Vec<(Uuid, u32, bool, BlobMeta)>,
@@ -134,9 +135,15 @@ pub(crate) async fn inputs(
         .context("missing sender")?;
     let events = tx.audit_events(a, &v, id).await?;
     crate::audit::check_chain(id, &events)?;
+    let mut delegated = vec![];
     let mut views = BTreeMap::new();
     for event in &events {
         let record = &event.record;
+        if record.details.contains_key("principal_id")
+            && let signxline_core::audit::Actor::User { name, .. } = &record.actor
+        {
+            delegated.push(cert::delegated_event(record.at, &record.action, name));
+        }
         if record.action == "view_created"
             && let Some(r) = record.details.get("recipient_id")
             // Whoever has acted can still open a view to read. It says nothing
@@ -251,6 +258,7 @@ pub(crate) async fn inputs(
         kept.push(tx.font(&hash).await?.context("missing saved font")?);
     }
     Ok(Input {
+        delegated,
         laid,
         kept,
         fresh,
@@ -588,6 +596,7 @@ async fn prepare(
         documents: vec![],
         recipients: vec![],
     };
+    facts.times.extend_from_slice(&input.delegated);
     let mut images = Images::new();
     for (id, r, _, meta) in &input.adoptions {
         images.insert((*r, *id), t.state.blobs.get(t.account(), meta).await?);

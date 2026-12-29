@@ -223,7 +223,7 @@ fn charge(left: &mut usize, v: &Value) -> Result<(), ApiError> {
     *left = left.checked_sub(size).ok_or(ApiError::RequestTooLarge)?;
     Ok(())
 }
-fn bounds(q: &Options, default: usize) -> Result<(i64, i64), ApiError> {
+pub(crate) fn bounds(q: &Options, default: usize) -> Result<(i64, i64), ApiError> {
     let index = |key: &str, default: usize| {
         q.get(key)
             .map_or(Ok(default), |s| s.parse().map_err(|_| Invalid))
@@ -270,6 +270,11 @@ pub(crate) fn page(
                 name.as_str(),
                 "email"
                     | "email_substring"
+                    | "active_only"
+                    | "permissions"
+                    | "task_source"
+                    | "task_type"
+                    | "include_closed_users"
                     | "user_name_substring"
                     | "status"
                     | "group_id"

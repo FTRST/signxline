@@ -177,8 +177,7 @@ pub async fn create_envelope(
         None => None,
     };
     let mut checked = check_definition(definition, slot, &*state.converter)?;
-    caller.check = caller.check.body(!checked.documents.is_empty());
-    caller.check.require(caller.rights)?;
+    caller.check_body(!checked.documents.is_empty())?;
     crate::recipients::find_hosts(&state, caller.account.id, &mut checked.recipients).await?;
     let (rules, account_fields) = account_rules(&state, caller.account.id).await?;
     let codes = checked.recipients.iter();
@@ -807,6 +806,9 @@ async fn commit_new(
         &events,
     )
     .await?;
+    if held.permission.is_some() && held.current_rights(state.oauth.clock.now()).is_none() {
+        return Err(ApiError::UserLacksPermissions.into());
+    }
     tx.commit_for(held)
         .await
         .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
@@ -1612,6 +1614,12 @@ pub async fn put_envelope(
     let writer = caller.writer();
     let target = Target::new(&state, &writer, envelope_id, client_ip);
     let summary = if update.action == Some(Action::Send) {
+        if caller
+            .permission()
+            .is_some_and(|p| p < signxline_store::Permission::Send)
+        {
+            return Err(ApiError::UserLacksPermissions);
+        }
         send_draft(&target, &update).await?
     } else {
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {

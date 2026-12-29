@@ -4,6 +4,32 @@ use signxline_core::AccountId;
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
 
+#[derive(Clone)]
+pub struct Authorization {
+    pub task_source: Option<String>,
+    pub task_type: Option<String>,
+    pub id: String,
+    pub principal: String,
+    pub agent: String,
+    pub permission: String,
+    pub start: Option<OffsetDateTime>,
+    pub end: Option<OffsetDateTime>,
+}
+#[derive(Default)]
+pub struct AuthorizationQuery {
+    pub task_source: Option<String>,
+    pub task_type: Option<String>,
+    pub user: String,
+    pub agent: bool,
+    pub principal: Option<String>,
+    pub id: Option<String>,
+    pub active: Option<OffsetDateTime>,
+    pub email: Option<String>,
+    pub name: Option<String>,
+    pub permissions: Vec<String>,
+    pub offset: i64,
+    pub count: i64,
+}
 #[derive(Clone, PartialEq)]
 pub struct DirectoryUser {
     pub id: String,
@@ -43,6 +69,7 @@ pub struct DirectoryQuery {
     pub counts: bool,
 }
 
+pub const AUTHORIZATION_KIND: &str = "authorization_mail";
 pub const INVITATION_KIND: &str = "invite_user";
 pub struct InvitationMail {
     pub user: DirectoryUser,
@@ -119,6 +146,17 @@ pub trait DirectoryTx: Send {
         account: AccountId,
         ids: &[String],
     ) -> Result<Vec<(String, String)>, StoreError>;
+    async fn save_authorization(
+        &mut self,
+        lock: &RightsLock,
+        row: &crate::Authorization,
+        delete: bool,
+    ) -> Result<(), StoreError>;
+    async fn authorizations(
+        &mut self,
+        account: AccountId,
+        filter: &crate::AuthorizationQuery,
+    ) -> Result<(i64, Vec<crate::Authorization>), StoreError>;
     async fn resolve_user(
         &mut self,
         account: AccountId,
@@ -507,6 +545,135 @@ macro_rules! directory_tx {
                 .fetch_all(&mut *self.tx)
                 .await?)
             }
+            async fn save_authorization(
+                &mut self,
+                lock: &crate::RightsLock,
+                row: &crate::Authorization,
+                delete: bool,
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                if delete {
+                    sqlx::query(
+                        "DELETE FROM user_authorization WHERE account_id=$1 AND principal_id=$2 AND id=$3",
+                    )
+                    .bind(lock.account().to_string())
+                    .bind(&row.principal)
+                    .bind(&row.id)
+                    .execute(&mut *self.tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "INSERT INTO user_authorization
+                         (id,account_id,principal_id,agent_id,permission,start_at,end_at,task_source,task_type)
+                         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                         ON CONFLICT(account_id,principal_id,agent_id) DO UPDATE SET
+                         permission=excluded.permission,start_at=excluded.start_at,end_at=excluded.end_at,
+                         task_source=excluded.task_source,task_type=excluded.task_type
+                         WHERE user_authorization.id=excluded.id",
+                    )
+                    .bind(&row.id)
+                    .bind(lock.account().to_string())
+                    .bind(&row.principal)
+                    .bind(&row.agent)
+                    .bind(&row.permission)
+                    .bind(row.start)
+                    .bind(row.end)
+                    .bind(&row.task_source)
+                    .bind(&row.task_type)
+                    .execute(&mut *self.tx)
+                    .await?;
+                }
+                Ok(())
+            }
+            async fn authorizations(
+                &mut self,
+                account: AccountId,
+                filter: &crate::AuthorizationQuery,
+            ) -> Result<(i64, Vec<crate::Authorization>), StoreError> {
+                use sqlx::{QueryBuilder, Row};
+                let (who, other) = if filter.agent {
+                    ("agent_id", "principal_id")
+                } else {
+                    ("principal_id", "agent_id")
+                };
+                let mut q = QueryBuilder::<$db>::new(
+                    "SELECT count(*) OVER () AS total,a.id,a.principal_id,a.agent_id,
+                     a.permission,a.start_at,a.end_at,a.task_source,a.task_type",
+                );
+                q.push(" FROM user_authorization a JOIN app_user u ON u.id=a.")
+                    .push(other)
+                    .push(" WHERE a.account_id=")
+                    .push_bind(account.to_string())
+                    .push(" AND a.")
+                    .push(who)
+                    .push("=")
+                    .push_bind(&filter.user);
+                if let Some(source) = &filter.task_source {
+                    q.push(" AND a.task_source=").push_bind(source);
+                }
+                if let Some(kind) = &filter.task_type {
+                    q.push(" AND a.task_type=").push_bind(kind);
+                }
+                if let Some(principal) = &filter.principal {
+                    q.push(" AND a.principal_id=").push_bind(principal);
+                }
+                if let Some(id) = &filter.id {
+                    q.push(" AND a.id=").push_bind(id);
+                }
+                for (field, value) in [("email", &filter.email), ("name", &filter.name)] {
+                    if let Some(s) = value {
+                        q.push(if $sqlite {
+                            " AND instr(lower(u."
+                        } else {
+                            " AND strpos(lower(u."
+                        })
+                        .push(field)
+                        .push("),lower(")
+                        .push_bind(s)
+                        .push("))>0");
+                    }
+                }
+                if !filter.permissions.is_empty() {
+                    q.push(" AND permission IN (");
+                    let mut list = q.separated(",");
+                    for p in &filter.permissions {
+                        list.push_bind(p);
+                    }
+                    q.push(")");
+                }
+                if let Some(at) = filter.active {
+                    for (col, op) in [("start_at", "<="), ("end_at", ">")] {
+                        q.push(" AND (").push(col).push(" IS NULL OR ");
+                        if $sqlite {
+                            q.push("julianday(").push(col).push(")").push(op)
+                                .push("julianday(").push_bind(at).push("))");
+                        } else {
+                            q.push(col).push(op).push_bind(at).push(")");
+                        }
+                    }
+                }
+                q.push(" ORDER BY a.id LIMIT ")
+                    .push_bind(filter.count)
+                    .push(" OFFSET ")
+                    .push_bind(filter.offset);
+                let rows = q.build().fetch_all(&mut *self.tx).await?;
+                let mut total = 0;
+                let mut out = vec![];
+                for r in rows {
+                    total = r.try_get("total")?;
+                    out.push(crate::Authorization {
+                        id: r.try_get("id")?,
+                        principal: r.try_get("principal_id")?,
+                        agent: r.try_get("agent_id")?,
+                        permission: r.try_get("permission")?,
+                        start: r.try_get("start_at")?,
+                        end: r.try_get("end_at")?,
+                        task_source: r.try_get("task_source")?,
+                        task_type: r.try_get("task_type")?,
+                    });
+                }
+                Ok((total, out))
+            }
             async fn resolve_user(
                 &mut self,
                 account: AccountId,
@@ -704,7 +871,7 @@ macro_rules! directory_tx {
         SELECT account_id,(SELECT COALESCE(MAX(seq),0) FROM account_change WHERE account_id=$1)
         + row_number() OVER (ORDER BY id),$3,$4,$5,$6,'authorization.delete',
         {object}('authorizationId',id,'old',{object}('principalId',principal_id,'agentId',agent_id,
-        'permission',permission,'startAt',start_at,'endAt',end_at),'new',NULL)
+        'permission',permission,'startAt',start_at,'endAt',end_at,'taskSource',task_source,'taskType',task_type),'new',NULL)
         FROM user_authorization WHERE {affected}");
                 sqlx::query(sqlx::AssertSqlSafe(sql))
                     .bind(account.to_string())

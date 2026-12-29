@@ -83,7 +83,7 @@ pub(crate) const PROFILE_SETTINGS: &str = "SELECT p.settings FROM membership m
                    AND gm.user_id = m.user_id))))";
 
 #[async_trait::async_trait]
-pub trait RightsTx: Send {
+pub trait RightsTx: crate::DirectoryTx {
     fn check_lock(&self, lock: &RightsLock) -> Result<(), StoreError>;
     async fn share_rights(&mut self, account: AccountId) -> Result<RightsLock, StoreError>;
     async fn change_rights(&mut self, account: AccountId) -> Result<RightsLock, StoreError>;
@@ -99,16 +99,42 @@ pub trait RightsTx: Send {
         owner: UserId,
     ) -> Result<Option<Held>, StoreError> {
         self.check_lock(lock)?;
-        if actor != owner {
+        let Some(rights) = self.read_rights(lock.0, actor).await? else {
             return Ok(None);
-        }
-        Ok(self.read_rights(lock.0, actor).await?.map(|rights| Held {
+        };
+        let mut held = Held {
             actor,
             owner,
             rights,
             scope: Scope::for_admin(rights.has(Right::Admin)),
+            permission: None,
+            grant: None,
             lock: lock.clone(),
-        }))
+        };
+        if actor != owner {
+            let Some(owner_rights) = self.read_rights(lock.0, owner).await? else {
+                return Ok(None);
+            };
+            let query = crate::AuthorizationQuery {
+                user: actor.to_string(),
+                agent: true,
+                principal: Some(owner.to_string()),
+                count: 1,
+                ..Default::default()
+            };
+            let Some(grant) = self.authorizations(lock.0, &query).await?.1.pop() else {
+                return Ok(None);
+            };
+            held.permission = Some(match grant.permission.as_str() {
+                "manage" => Permission::Manage,
+                "edit" => Permission::Edit,
+                "send" => Permission::Send,
+                _ => return Ok(None),
+            });
+            held.scope = Scope::Own;
+            held.grant = Some((owner_rights, grant));
+        }
+        Ok(Some(held))
     }
     async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError>;
     async fn memberships_any_status(&mut self, user: UserId)
@@ -169,7 +195,15 @@ impl Scope {
         if admin { Self::Account } else { Self::Own }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Permission {
+    Manage,
+    Edit,
+    Send,
+}
 pub struct Held {
+    grant: Option<(Rights, crate::Authorization)>,
+    pub permission: Option<Permission>,
     pub actor: UserId,
     pub owner: UserId,
     pub rights: Rights,
@@ -177,6 +211,19 @@ pub struct Held {
     pub(crate) lock: RightsLock,
 }
 impl Held {
+    /// The lock keeps the row stable, but time still advances during a write.
+    pub fn current_rights(&self, at: time::OffsetDateTime) -> Option<Rights> {
+        match &self.grant {
+            None => Some(self.rights),
+            Some((rights, row))
+                if row.start.is_none_or(|s| s <= at) && row.end.is_none_or(|e| at < e) =>
+            {
+                Some(*rights)
+            }
+            _ => None,
+        }
+    }
+
     pub fn lock(&self) -> &RightsLock {
         &self.lock
     }

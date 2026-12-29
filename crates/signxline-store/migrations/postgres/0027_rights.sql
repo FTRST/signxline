@@ -68,6 +68,8 @@ CREATE TABLE user_authorization (
     account_id TEXT NOT NULL,
     principal_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
+    task_source TEXT,
+    task_type TEXT,
     permission TEXT NOT NULL CHECK (permission IN ('manage','edit','send')),
     start_at TIMESTAMPTZ,
     end_at TIMESTAMPTZ,

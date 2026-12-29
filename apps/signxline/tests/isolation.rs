@@ -1403,6 +1403,8 @@ enum Payload {
 /// How the suite calls one operation.
 struct Case {
     user_id: String,
+    authorization_id: String,
+    agent_id: String,
     group_id: String,
     profile_id: i64,
     method: Method,
@@ -1426,6 +1428,8 @@ impl Case {
     fn new(method: Method, template: &'static str, kind: Kind) -> Case {
         Case {
             user_id: String::new(),
+            authorization_id: String::new(),
+            agent_id: String::new(),
             group_id: String::new(),
             profile_id: 0,
             method,
@@ -1968,6 +1972,38 @@ fn case(op: Operation) -> Case {
         Operation::TabSettingsGetTabSettings => {
             Case::new(Method::GET, "/settings/tabs", AccountRead)
         }
+        Operation::UserAuthorizationCreateUserAuthorization => {
+            Case::new(Method::POST, "/users/{userId}/authorization", SelfOnly)
+        }
+        Operation::UserAuthorizationGetUserAuthorization => Case::new(
+            Method::GET,
+            "/users/{userId}/authorization/{authorizationId}",
+            SelfOnly,
+        ),
+        Operation::UserAuthorizationUpdateUserAuthorization => Case::new(
+            Method::PUT,
+            "/users/{userId}/authorization/{authorizationId}",
+            SelfOnly,
+        ),
+        Operation::UserAuthorizationDeleteUserAuthorization => Case::new(
+            Method::DELETE,
+            "/users/{userId}/authorization/{authorizationId}",
+            SelfOnly,
+        ),
+        Operation::UserAuthorizationsGetPrincipalUserAuthorizations => {
+            Case::new(Method::GET, "/users/{userId}/authorizations", SelfOnly)
+        }
+        Operation::UserAuthorizationsPostUserAuthorizations => {
+            Case::new(Method::POST, "/users/{userId}/authorizations", SelfOnly)
+        }
+        Operation::UserAuthorizationsDeleteUserAuthorizations => {
+            Case::new(Method::DELETE, "/users/{userId}/authorizations", SelfOnly)
+        }
+        Operation::UserAgentAuthorizationsGetAgentUserAuthorizations => Case::new(
+            Method::GET,
+            "/users/{userId}/authorizations/agent",
+            AccountRead,
+        ),
         Operation::UsersGetUsers => Case::new(Method::GET, "/users", AccountRead),
         Operation::UsersPostUsers => Case::new(Method::POST, "/users", AdminOnly).body(
             |id| json!({"newUsers":[{"userName":"Guest","email":format!("{id}@example.org")}]}),
@@ -2052,6 +2088,7 @@ fn fill(c: &Case, envelope: &str) -> String {
         .template
         .replace("{envelopeId}", envelope)
         .replace("{userId}", &c.user_id)
+        .replace("{authorizationId}", &c.authorization_id)
         .replace("{groupId}", &c.group_id)
         .replace("{permissionProfileId}", &c.profile_id.to_string())
         .replace("{documentId}", "1")
@@ -2077,6 +2114,23 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
     }
     let uri = rest_path(account, &path);
     let body = match &c.payload {
+        Payload::Empty
+            if c.template.contains("/authorization")
+                && c.method != Method::GET
+                && !(c.method == Method::DELETE && c.template.contains("{authorizationId}")) =>
+        {
+            let grant = json!({"agentUser":{"userId":c.agent_id},"permission":"Manage"});
+            let value = if c.method == Method::DELETE {
+                json!({"authorizations":[c.authorization_id]})
+            } else if c.method == Method::PUT {
+                json!({"endDate":"2099-01-01T00:00:00Z"})
+            } else if c.template.ends_with("authorizations") {
+                json!({"authorizations":[grant]})
+            } else {
+                grant
+            };
+            Some(("application/json", serde_json::to_vec(&value).unwrap()))
+        }
         Payload::Empty => None,
         Payload::Json(make) => Some((
             "application/json",
@@ -2458,6 +2512,38 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
         }
         Kind::SelfOnly => {
             for token in [&t.a1, &t.admin_a] {
+                if c.template.contains("/authorization") {
+                    // Each successful mutation needs its own starting state.
+                    let mut tx = e._app.store.begin().await.unwrap();
+                    let lock = tx.change_rights(e.a).await.unwrap();
+                    let filter = signxline_store::AuthorizationQuery {
+                        user: c.user_id.clone(),
+                        count: 100,
+                        ..Default::default()
+                    };
+                    for row in tx.authorizations(e.a, &filter).await.unwrap().1 {
+                        tx.save_authorization(&lock, &row, true).await.unwrap();
+                    }
+                    if c.method != Method::POST {
+                        tx.save_authorization(
+                            &lock,
+                            &signxline_store::Authorization {
+                                task_source: None,
+                                task_type: None,
+                                id: c.authorization_id.clone(),
+                                principal: c.user_id.clone(),
+                                agent: c.agent_id.clone(),
+                                permission: "manage".into(),
+                                start: None,
+                                end: None,
+                            },
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    tx.commit().await.unwrap();
+                }
                 assert_success(&call(e, c, e.a, &ea, token).await, name);
             }
         }
@@ -2499,6 +2585,8 @@ async fn every_api_operation_isolated() {
         let name = op.operation_id();
         let mut c = case(*op);
         c.user_id = x.e.a1.id.to_string();
+        c.agent_id = x.a2.id.to_string();
+        c.authorization_id = signxline_core::UserId::new().to_string();
         if *template == "/users" && *method == Method::DELETE {
             c.user_id = add_person(&x.e._app, "close@example.org", &[(x.e.a, true)])
                 .await

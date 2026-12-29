@@ -147,6 +147,14 @@ pub enum Operation {
     AccountPasswordRulesGetAccountPasswordRules,
     AccountPasswordRulesPutAccountPasswordRules,
     TabSettingsGetTabSettings,
+    UserAuthorizationCreateUserAuthorization,
+    UserAuthorizationGetUserAuthorization,
+    UserAuthorizationUpdateUserAuthorization,
+    UserAuthorizationDeleteUserAuthorization,
+    UserAuthorizationsGetPrincipalUserAuthorizations,
+    UserAuthorizationsPostUserAuthorizations,
+    UserAuthorizationsDeleteUserAuthorizations,
+    UserAgentAuthorizationsGetAgentUserAuthorizations,
     UsersGetUsers,
     UsersPostUsers,
     UsersPutUsers,
@@ -328,6 +336,30 @@ impl Operation {
                 "AccountPasswordRules_PutAccountPasswordRules"
             }
             Operation::TabSettingsGetTabSettings => "TabSettings_GetTabSettings",
+            Operation::UserAuthorizationCreateUserAuthorization => {
+                "UserAuthorization_CreateUserAuthorization"
+            }
+            Operation::UserAuthorizationGetUserAuthorization => {
+                "UserAuthorization_GetUserAuthorization"
+            }
+            Operation::UserAuthorizationUpdateUserAuthorization => {
+                "UserAuthorization_UpdateUserAuthorization"
+            }
+            Operation::UserAuthorizationDeleteUserAuthorization => {
+                "UserAuthorization_DeleteUserAuthorization"
+            }
+            Operation::UserAuthorizationsGetPrincipalUserAuthorizations => {
+                "UserAuthorizations_GetPrincipalUserAuthorizations"
+            }
+            Operation::UserAuthorizationsPostUserAuthorizations => {
+                "UserAuthorizations_PostUserAuthorizations"
+            }
+            Operation::UserAuthorizationsDeleteUserAuthorizations => {
+                "UserAuthorizations_DeleteUserAuthorizations"
+            }
+            Operation::UserAgentAuthorizationsGetAgentUserAuthorizations => {
+                "UserAgentAuthorizations_GetAgentUserAuthorizations"
+            }
             Operation::UsersGetUsers => "Users_GetUsers",
             Operation::UsersPostUsers => "Users_PostUsers",
             Operation::UsersPutUsers => "Users_PutUsers",
@@ -788,6 +820,46 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         "/settings/tabs",
         Operation::TabSettingsGetTabSettings,
     ),
+    (
+        Method::POST,
+        "/users/{userId}/authorization",
+        Operation::UserAuthorizationCreateUserAuthorization,
+    ),
+    (
+        Method::GET,
+        "/users/{userId}/authorization/{authorizationId}",
+        Operation::UserAuthorizationGetUserAuthorization,
+    ),
+    (
+        Method::PUT,
+        "/users/{userId}/authorization/{authorizationId}",
+        Operation::UserAuthorizationUpdateUserAuthorization,
+    ),
+    (
+        Method::DELETE,
+        "/users/{userId}/authorization/{authorizationId}",
+        Operation::UserAuthorizationDeleteUserAuthorization,
+    ),
+    (
+        Method::GET,
+        "/users/{userId}/authorizations",
+        Operation::UserAuthorizationsGetPrincipalUserAuthorizations,
+    ),
+    (
+        Method::POST,
+        "/users/{userId}/authorizations",
+        Operation::UserAuthorizationsPostUserAuthorizations,
+    ),
+    (
+        Method::DELETE,
+        "/users/{userId}/authorizations",
+        Operation::UserAuthorizationsDeleteUserAuthorizations,
+    ),
+    (
+        Method::GET,
+        "/users/{userId}/authorizations/agent",
+        Operation::UserAgentAuthorizationsGetAgentUserAuthorizations,
+    ),
     (Method::GET, "/users", Operation::UsersGetUsers),
     (Method::POST, "/users", Operation::UsersPostUsers),
     (Method::PUT, "/users", Operation::UsersPutUsers),
@@ -1079,6 +1151,30 @@ fn handler_for(
         Operation::SettingsGetSettings => get(account_settings::get_settings),
         Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
         Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),
+        Operation::UserAuthorizationCreateUserAuthorization => {
+            post(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationGetUserAuthorization => {
+            get(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationUpdateUserAuthorization => {
+            put(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationDeleteUserAuthorization => {
+            delete(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationsGetPrincipalUserAuthorizations => {
+            get(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationsPostUserAuthorizations => {
+            post(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationsDeleteUserAuthorizations => {
+            delete(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAgentAuthorizationsGetAgentUserAuthorizations => {
+            get(crate::authorizations::handle).layer(small)
+        }
         Operation::UsersGetUsers => get(crate::users::handle).layer(small),
         Operation::UsersPostUsers => post(crate::users::handle).layer(small),
         Operation::UsersPutUsers => put(crate::users::handle).layer(small),

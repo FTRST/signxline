@@ -24,6 +24,7 @@ use crate::write::Writer;
 /// is an admin, never the user's email or the account's wrapped key.
 #[derive(Clone)]
 pub struct Caller {
+    delegated: Option<Delegation>,
     pub guard: AccountGuard,
     pub(crate) check: crate::access::Check,
     pub(crate) rights: signxline_core::rights::Rights,
@@ -32,19 +33,61 @@ pub struct Caller {
     pub account: Account,
 }
 
+#[derive(Clone)]
+struct Delegation {
+    name: String,
+    clock: Arc<dyn signxline_oauth::Clock>,
+    rights: signxline_core::rights::Rights,
+    permission: signxline_store::Permission,
+}
+
+const ACT: &str = "x-docusign-act-on-behalf";
+
+pub async fn refuse_delegation(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.headers().contains_key(ACT) {
+        return ApiError::UserLacksPermissions.into_response();
+    }
+    next.run(req).await
+}
+
 impl Caller {
+    pub(crate) fn permission(&self) -> Option<signxline_store::Permission> {
+        self.delegated.as_ref().map(|d| d.permission)
+    }
+    pub(crate) fn check_body(&mut self, upload: bool) -> Result<(), ApiError> {
+        self.check = self.check.body(upload);
+        self.check.require(self.rights)?;
+        if let Some(d) = &self.delegated {
+            self.check.require(d.rights)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn hold(
         &self,
         tx: &mut dyn signxline_store::Tx,
     ) -> Result<signxline_store::Held, ApiError> {
-        self.check.hold(tx, self.account.id, self.viewer).await
+        self.check
+            .hold(
+                tx,
+                self.account.id,
+                self.viewer,
+                self.delegated.as_ref().map(|d| &*d.clock),
+            )
+            .await
     }
     /// The user as the writer of an envelope.
     pub(crate) fn writer(&self) -> Writer {
         let mut writer = Writer::user(
             self.account.clone(),
             self.viewer,
-            self.guard.principal.user.name.clone(),
+            self.delegated.as_ref().map_or_else(
+                || self.guard.principal.user.name.clone(),
+                |d| format!("{} on behalf of {}", self.guard.principal.user.name, d.name),
+            ),
         );
         writer.check = Some(self.check);
         writer
@@ -124,11 +167,57 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
                 .ok_or(ApiError::Internal)?,
         );
         check.require(rights)?;
-        let viewer = Viewer::new(
+        let mut viewer = Viewer::new(
             guard.principal.user.id,
             rights.has(signxline_core::rights::Right::Admin),
         );
+        let mut delegated = None;
+        if parts.headers.contains_key(ACT) {
+            let op = *parts
+                .extensions
+                .get::<crate::Operation>()
+                .ok_or(ApiError::Internal)?;
+            if !crate::access::for_others(op) || parts.headers.get_all(ACT).iter().count() != 1 {
+                return Err(ApiError::UserLacksPermissions.into());
+            }
+            let given = parts.headers[ACT]
+                .to_str()
+                .ok()
+                .filter(|s| s.len() == 36)
+                .and_then(|s| s.parse().ok())
+                .ok_or(ApiError::UserLacksPermissions)?;
+            let mut tx = state
+                .store
+                .begin()
+                .await
+                .map_err(crate::envelopes::store_error)?;
+            viewer.owner = tx
+                .resolve_user(account.id, given)
+                .await
+                .map_err(crate::envelopes::store_error)?
+                .filter(|id| *id != viewer.actor)
+                .ok_or(ApiError::UserLacksPermissions)?;
+            viewer.scope = signxline_store::Scope::Own;
+            let held = check
+                .hold_current(&mut *tx, account.id, viewer, Some(&*state.oauth.clock))
+                .await?;
+            let owner = tx
+                .get_user(viewer.owner)
+                .await
+                .map_err(crate::envelopes::store_error)?
+                .ok_or(ApiError::UserLacksPermissions)?;
+            delegated = Some(Delegation {
+                name: owner.name,
+                clock: state.oauth.clock.clone(),
+                permission: held.permission.ok_or(ApiError::UserLacksPermissions)?,
+                rights: held
+                    .current_rights(state.oauth.clock.now())
+                    .ok_or(ApiError::UserLacksPermissions)?,
+            });
+            tx.rollback().await.map_err(crate::envelopes::store_error)?;
+        }
         Ok(Caller {
+            delegated,
             check,
             rights,
             guard,
@@ -185,6 +274,7 @@ mod tests {
             created_at: at,
         };
         let caller = Caller {
+            delegated: None,
             check: crate::access::Check::rest(crate::Operation::AccountsGetAccount),
             rights: Default::default(),
             guard: AccountGuard {

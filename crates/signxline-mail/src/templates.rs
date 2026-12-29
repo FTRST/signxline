@@ -335,3 +335,18 @@ Block::Link("Review invitation",link),
         message_id,
     }
 }
+
+pub fn authorization(to: &str, name: &str, principal: &str, message_id: String) -> Message {
+    let blocks = [Block::Paragraph(format!(
+        "{} has granted you access to act on their behalf in signxline.",
+        one_line(principal)
+    ))];
+    Message {
+        to: one_line(to),
+        to_name: one_line(name),
+        subject: "New shared access in signxline".into(),
+        text: text(&blocks),
+        html: html(&blocks),
+        message_id,
+    }
+}

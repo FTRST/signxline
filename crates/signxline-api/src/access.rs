@@ -49,6 +49,14 @@ pub(crate) fn least(op: Operation) -> Need {
         | FormDataGetFormData
         | SettingsGetSettings
         | AccountPasswordRulesGetAccountPasswordRules
+        | UserAuthorizationCreateUserAuthorization
+        | UserAuthorizationGetUserAuthorization
+        | UserAuthorizationUpdateUserAuthorization
+        | UserAuthorizationDeleteUserAuthorization
+        | UserAuthorizationsGetPrincipalUserAuthorizations
+        | UserAuthorizationsPostUserAuthorizations
+        | UserAuthorizationsDeleteUserAuthorizations
+        | UserAgentAuthorizationsGetAgentUserAuthorizations
         | UsersGetUsers
         | UserGetUser
         | UserPutUser
@@ -125,16 +133,144 @@ pub(crate) fn least(op: Operation) -> Need {
         DocumentsPutDocuments | DocumentsPutDocument => Need::Right(Right::Upload),
     }
 }
+pub(crate) fn for_others(op: Operation) -> bool {
+    use Operation::*;
+    match op {
+        NotificationGetEnvelopesEnvelopeIdNotification
+        | RecipientsGetRecipientDocumentVisibility
+        | EnvelopeWorkflowDefinitionV2GetEnvelopeWorkflowDefinition
+        | EnvelopeWorkflowScheduledSendingGetEnvelopeScheduledSendingDefinition
+        | EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition
+        | EnvelopesGetEnvelopes
+        | EnvelopesPutStatus
+        | EnvelopesGetEnvelope
+        | AuditEventsGetAuditEvents
+        | CustomFieldsGetCustomFields
+        | DocumentsGetDocuments
+        | DocumentsGetDocument
+        | RecipientsGetRecipients
+        | FoldersGetFolders
+        | FoldersGetFolderItems
+        | RecipientsGetRecipientTabs
+        | TabsGetDocumentTabs
+        | PagesGetPageImages
+        | PagesGetPageImage
+        | FormDataGetFormData
+        | NotificationPutEnvelopesEnvelopeIdNotification
+        | RecipientsPutRecipientDocumentVisibility
+        | RecipientsPutRecipientsDocumentVisibility
+        | EnvelopeWorkflowDefinitionV2PutEnvelopeWorkflowDefinition
+        | EnvelopeWorkflowDefinitionV2DeleteEnvelopeWorkflowDefinition
+        | EnvelopeWorkflowScheduledSendingPutEnvelopeScheduledSendingDefinition
+        | EnvelopeWorkflowScheduledSendingDeleteEnvelopeScheduledSendingDefinition
+        | EnvelopeWorkflowStepPostEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowStepPutEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowStepDeleteEnvelopeWorkflowStepDefinition
+        | EnvelopeWorkflowDelayedRoutingPutEnvelopeDelayedRoutingDefinition
+        | EnvelopeWorkflowDelayedRoutingDeleteEnvelopeDelayedRoutingDefinition
+        | EnvelopesPostEnvelopes
+        | EnvelopesPutEnvelope
+        | CustomFieldsDeleteCustomFields
+        | CustomFieldsPostCustomFields
+        | CustomFieldsPutCustomFields
+        | DocumentsDeleteDocuments
+        | RecipientsDeleteRecipients
+        | RecipientsPostRecipients
+        | RecipientsPutRecipients
+        | RecipientsDeleteRecipient
+        | FoldersPutFolderById
+        | RecipientsPostRecipientTabs
+        | RecipientsPutRecipientTabs
+        | RecipientsDeleteRecipientTabs
+        | DocumentsPutDocuments
+        | DocumentsPutDocument => true,
+        BulkSendV2BatchGetBulkSendBatches
+        | BulkSendV2BatchGetBulkSendBatchStatus
+        | BulkSendV2EnvelopesGetBulkSendBatchEnvelopes
+        | BulkSendV2CRUDGetBulkSendLists
+        | BulkSendV2CRUDGetBulkSendList
+        | NotificationDefaultsGetNotificationDefaults
+        | NotificationDefaultsPutNotificationDefaults
+        | AccountsGetAccount
+        | ConsumerDisclosureGetConsumerDisclosure
+        | ConsumerDisclosureGetConsumerDisclosureLangCode
+        | ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientId
+        | ConsumerDisclosureGetConsumerDisclosureEnvelopeIdRecipientIdLangCode
+        | SettingsGetSettings
+        | AccountPasswordRulesGetAccountPasswordRules
+        | UsersGetUsers
+        | UserGetUser
+        | UserPutUser
+        | GroupsGetGroups
+        | GroupsGetGroupUsers
+        | PermissionProfilesGetPermissionProfiles
+        | PermissionProfilesGetPermissionProfile
+        | TabSettingsGetTabSettings
+        | AccountCustomFieldsGetAccountCustomFields
+        | BulkSendV2BatchPutBulkSendBatchStatus
+        | BulkSendV2BatchPutBulkSendBatchAction
+        | BulkSendV2CRUDPostBulkSendList
+        | BulkSendV2CRUDPutBulkSendList
+        | BulkSendV2CRUDDeleteBulkSendList
+        | BulkSendV2SendPostBulkSendRequest
+        | BulkSendV2TestPostBulkSendTestRequest
+        | ViewsPostEnvelopeRecipientView
+        | ViewsPostEnvelopeSenderView
+        | ViewsPostEnvelopeEditView
+        | ViewsPostEnvelopeCorrectView
+        | ViewsPostAccountConsoleView
+        | ConsumerDisclosurePutConsumerDisclosure
+        | ConnectGetConnectConfigs
+        | ConnectPostConnectConfiguration
+        | ConnectPutConnectConfiguration
+        | ConnectGetConnectConfig
+        | ConnectDeleteConnectConfig
+        | ConnectHmacGetConnectSecret
+        | ConnectHmacCreateConnectSecret
+        | ConnectHmacDeleteConnectSecret
+        | SettingsPutSettings
+        | AccountPasswordRulesPutAccountPasswordRules
+        | UsersPostUsers
+        | UsersPutUsers
+        | UsersDeleteUsers
+        | GroupsPostGroups
+        | GroupsPutGroups
+        | GroupsDeleteGroups
+        | GroupsPutGroupUsers
+        | GroupsDeleteGroupUsers
+        | PermissionProfilesPostPermissionProfiles
+        | PermissionProfilesPutPermissionProfiles
+        | PermissionProfilesDeletePermissionProfiles
+        | TabSettingsPutSettings
+        | AccountCustomFieldsPostAccountCustomFields
+        | AccountCustomFieldsPutAccountCustomFields
+        | UserAuthorizationCreateUserAuthorization
+        | UserAuthorizationGetUserAuthorization
+        | UserAuthorizationUpdateUserAuthorization
+        | UserAuthorizationDeleteUserAuthorization
+        | UserAuthorizationsGetPrincipalUserAuthorizations
+        | UserAuthorizationsPostUserAuthorizations
+        | UserAuthorizationsDeleteUserAuthorizations
+        | UserAgentAuthorizationsGetAgentUserAuthorizations
+        | AccountCustomFieldsDeleteAccountCustomFields => false,
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) struct Check {
+    op: Option<Operation>,
     need: Need,
     api: bool,
     pub send: bool,
     upload: bool,
 }
 impl Check {
+    pub fn folder_move(self) -> bool {
+        self.op == Some(Operation::FoldersPutFolderById)
+    }
     pub fn rest(op: Operation) -> Self {
         Self {
+            op: Some(op),
             api: true,
             // Documents change an envelope, as every other change does.
             send: matches!(
@@ -147,6 +283,7 @@ impl Check {
     pub fn console(need: Need) -> Self {
         Self {
             need,
+            op: None,
             api: false,
             send: false,
             upload: false,
@@ -173,11 +310,30 @@ impl Check {
             Err(ApiError::UserLacksPermissions)
         }
     }
+    fn delegation(self, held: &Held, clock: &dyn signxline_oauth::Clock) -> Result<(), ApiError> {
+        use signxline_store::Permission::*;
+        let denied = ApiError::UserLacksPermissions;
+        let permission = held.permission.ok_or(ApiError::UserLacksPermissions)?;
+        let r = held.rights;
+        self.require(
+            held.current_rights(clock.now())
+                .ok_or(ApiError::UserLacksPermissions)?,
+        )?;
+        if permission >= Edit && !r.has(Right::Send)
+            || permission == Send && !r.has(Right::ActForOthers)
+            || permission < Send && self.op == Some(Operation::EnvelopesPostEnvelopes)
+            || permission == Manage && self.need != Need::Member && !self.folder_move()
+        {
+            return Err(denied);
+        }
+        Ok(())
+    }
     pub async fn hold_current(
         self,
         tx: &mut dyn Tx,
         account: AccountId,
         v: Viewer,
+        clock: Option<&dyn signxline_oauth::Clock>,
     ) -> Result<Held, ApiError> {
         let lock = tx.share_rights(account).await.map_err(store_error)?;
         let held = tx
@@ -186,6 +342,9 @@ impl Check {
             .map_err(store_error)?
             .ok_or(ApiError::UserLacksPermissions)?;
         self.require(held.rights)?;
+        if v.owner != v.actor {
+            self.delegation(&held, clock.ok_or(ApiError::Internal)?)?;
+        }
         Ok(held)
     }
 
@@ -194,8 +353,9 @@ impl Check {
         tx: &mut dyn Tx,
         account: AccountId,
         v: Viewer,
+        clock: Option<&dyn signxline_oauth::Clock>,
     ) -> Result<Held, ApiError> {
-        let held = self.hold_current(tx, account, v).await?;
+        let held = self.hold_current(tx, account, v, clock).await?;
         if v.is_admin() && held.scope != v.scope {
             return Err(ApiError::UserLacksPermissions);
         }

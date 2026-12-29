@@ -192,7 +192,7 @@ the contract as above.
 `it_ends_before_the_commit`, `history_and_certificate_name_both`, `sign_is_refused`,
 `a_hundred_agents`.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 9: Client scenarios
 
