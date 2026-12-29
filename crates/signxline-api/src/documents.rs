@@ -987,6 +987,11 @@ fn put(
         };
         if let Some((placed, replaced_tabs)) = html_tabs {
             kept_tabs.retain(|t| !replaced_tabs.contains(&t.tab_id));
+            // A sender's tab deleted clears the transformed documents'
+            // marks (it may have stood in a field's place), as the same
+            // tab deleted through the tabs operations would; the source's
+            // own tabs, when it has any, would do it too.
+            change.tab_edits.clears_marks |= !replaced_tabs.is_empty();
             change.tab_edits.deleted.extend(replaced_tabs);
             change.tabs.extend(placed);
         }

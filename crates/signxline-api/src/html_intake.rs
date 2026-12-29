@@ -431,6 +431,11 @@ pub fn place_source(
     planned: &TabWrites,
 ) -> Result<(TabWrites, DocumentReflow), ApiError> {
     let mut added = TabWrites::default();
+    // The rows planned so far, `planned` and then `added`: kept beside
+    // `added` rather than built again for each tab, so placing n tabs copies
+    // n rows rather than n² (this runs inside a document change's
+    // transaction).
+    let mut all = planned.clone();
     let by_id: BTreeMap<&str, &PlacedSpot> = laid
         .rendered
         .spots
@@ -465,14 +470,13 @@ pub fn place_source(
             items: vec![item],
             tooltip: false,
         };
-        let mut all = planned.clone();
-        all.extend(added.clone());
         let writes = crate::tabs::plan(envelope, &all, holder, &parsed, false).map_err(|e| {
             match tab.marker {
                 Some(_) => e,
                 None => tag_error(index, &tab.spot, e),
             }
         })?;
+        all.extend(writes.clone());
         added.extend(writes);
         stored.push((spot, label, tab.recipient_id.clone()));
     }
@@ -537,6 +541,8 @@ pub async fn read_sources(
         .map(|doc| doc.bytes.len() as u64)
         .fold(0, u64::saturating_add);
     let mut left = state.config.envelope_max_bytes.saturating_sub(given);
+    // `planned` and then `added`, kept as `added` grows (see place_source).
+    let mut all = planned.clone();
     for (index, doc) in received.iter_mut().enumerate() {
         let Some(spec) = doc.html.take() else {
             continue;
@@ -562,10 +568,9 @@ pub async fn read_sources(
             return Err(ApiError::RequestTooLarge);
         }
         left = left.checked_sub(len).ok_or(ApiError::RequestTooLarge)?;
-        let mut all = planned.clone();
-        all.extend(added.clone());
         let (placed, reflow) =
             place_source(index, document_id, &spec, &laid, items, envelope, &all)?;
+        all.extend(placed.clone());
         added.extend(placed);
         doc.reflow = Some(reflow);
         pdfs[index] = Some(pdf);

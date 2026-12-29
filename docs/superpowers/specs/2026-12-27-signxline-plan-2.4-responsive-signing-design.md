@@ -279,6 +279,15 @@ A tab of an HTML-source document cannot be given a position: `pageNumber`,
 `xPosition`, `yPosition` and `anchorString` are ignored for a tab that has a
 marker (matrix row), and its type must be one of the ten kinds.
 
+When a draft's document is replaced by an HTML source, the sender's fixed
+tabs on it are deleted (their places were on the old pages). Those deleted
+tabs clear the marks of the documents with `transformPdfFields`, as the same
+tabs deleted through the tabs operations would, even when the source places
+no field of its own (review round, finding 1). The placed tabs are checked
+one by one against the rows planned before them, which are kept as a running
+list rather than copied again for each tab, so placing n fields copies n
+rows, not n² (finding 5).
+
 ### 4.2 Limits (D-0248)
 
 The template format's numbers, where they apply (2.2 §4): source HTML 2 MiB
@@ -422,6 +431,12 @@ Not offered: `ResponsiveHtml_GetTemplateHtmlDefinitions`,
 `…PostTemplateDocumentResponsiveHtmlPreview` — out of scope (§1.2); Plan
 2.1's templates are in pull request #112 and these four are left to a later
 item; the matrix rows say so.
+
+The four operations read the document rows and each document's stored
+reflow by several queries in one snapshot (`Tx::consistent_list`, repeatable
+read on PostgreSQL), so a document replaced meanwhile never pairs one
+version's settings with another's resolved document (review round,
+finding 11).
 
 ## 6. The reflowed view (D-0244)
 

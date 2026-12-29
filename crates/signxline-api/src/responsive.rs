@@ -141,6 +141,10 @@ async fn originals(
     let target = Target::new(state, &writer, envelope_id, None);
     let (account, viewer) = (caller.account.id, &caller.viewer);
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    // The rows and each document's stored reflow are read by several
+    // queries: one snapshot keeps a document change between them from
+    // pairing one version's settings with another's document.
+    tx.consistent_list().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let mut gathered = Vec::new();
     for d in chosen(&fresh, one) {
@@ -271,6 +275,10 @@ async fn previews(
     let target = Target::new(state, &writer, envelope_id, client);
     let (account, viewer) = (caller.account.id, &caller.viewer);
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    // The rows and each document's stored reflow are read by several
+    // queries: one snapshot keeps a document change between them from
+    // pairing one version's settings with another's document.
+    tx.consistent_list().await.map_err(store_error)?;
     let fresh = Fresh::read(&mut *tx, &target).await?;
     let docs = chosen(&fresh, one);
     if let Some(named) = one

@@ -5,10 +5,23 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{Env, account_path, env, env_pdf, env_with, error_code, inline_doc, pdf, person};
+use common::{
+    Env, account_path, env, env_pdf, env_with, error_code, inline_doc, on_both_databases,
+    on_postgres, pdf, person,
+};
 use serde_json::{Value, json};
 use signxline_api::render::RenderFailure;
 use signxline_core::EnvelopeId;
+
+// The reads and writes of a document's reflow, on each database.
+on_both_databases! {
+    reads_take_one_snapshot,
+    replaced_tabs_clear_the_transformed_marks,
+    previews_from_the_resolved_document,
+    html_definitions_answer_the_source_as_sent,
+    put_documents_reads_html_sources,
+    an_html_source_is_laid_out_and_stored,
+}
 
 const CREATE: &str = "Envelopes_PostEnvelopes";
 const BAD: &str = "INVALID_REQUEST_PARAMETER";
@@ -311,7 +324,6 @@ fn envelope_id(got: &(StatusCode, Value)) -> EnvelopeId {
 /// document: the PDF as the document, the HTML as sent as its source, the
 /// settings and the resolved document on the row; its fields are tabs at
 /// the places the layout gave them.
-#[tokio::test]
 async fn an_html_source_is_laid_out_and_stored() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -510,7 +522,6 @@ async fn pdf_draft(e: &Env, token: &str) -> EnvelopeId {
 /// A draft's documents read `htmlDefinition` as the create does: a new
 /// document and a replaced one are laid out and stored as converted, and
 /// the replaced one's fixed tabs give way to the source's.
-#[tokio::test]
 async fn put_documents_reads_html_sources() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -559,6 +570,58 @@ async fn put_documents_reads_html_sources() {
     assert!(one.source.is_none() && one.reflow.is_none(), "{one:?}");
     let tabs = tabs_of(&e, &token, id).await;
     assert_eq!(tabs["textTabs"][0]["tabLabel"], "city", "{tabs}");
+}
+
+/// The `prepared_build` of the envelope's document `document_id`.
+async fn prepared_build(e: &Env, id: EnvelopeId, document_id: u32) -> Option<String> {
+    let mut tx = e.store.begin().await.unwrap();
+    let rows = tx
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    rows.into_iter()
+        .find(|p| p.document_id == document_id)
+        .unwrap()
+        .prepared_build
+}
+
+/// A sender's tab that an HTML source put in its document's place takes
+/// along clears the marks of the transformed documents, as the same tab
+/// deleted would (the tab may have stood in a form field's place), even
+/// when the source places no field of its own.
+async fn replaced_tabs_clear_the_transformed_marks() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut form = inline_doc(1, &common::pdf::form_pdf());
+    form["transformPdfFields"] = json!("true");
+    let mut body = draft(form);
+    body["documents"]
+        .as_array_mut()
+        .unwrap()
+        .push(inline_doc(2, &common::pdf::letter_hello()));
+    body["recipients"]["signers"][0]["tabs"] = json!({"signHereTabs": [{
+        "documentId": "2", "pageNumber": "1", "xPosition": "300", "yPosition": "400",
+    }]});
+    let id = envelope_id(&create(&e, &token, &body).await);
+    assert!(e.run_jobs().await.iter().all(Result::is_ok));
+    assert_eq!(
+        prepared_build(&e, id, 1).await.as_deref(),
+        Some(common::TEST_BUILD)
+    );
+
+    let docs = json!([{"documentId": "2", "name": "Plain",
+        "htmlDefinition": {"source": "<p>No fields here.</p>"}}]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(item_error(&body, 0).0, "", "{body}");
+    assert_eq!(tabs_of(&e, &token, id).await["signHereTabs"], json!(null));
+    assert_eq!(prepared_build(&e, id, 1).await, None);
 }
 
 /// Each document's own refusal is its item's error; the others are
@@ -681,7 +744,6 @@ async fn mixed_draft(e: &Env, token: &str) -> EnvelopeId {
 const STORED_OPEN: &str = "<section data-max-screen-width=\"640\" \
     data-show-mobile-optimized-toggle=\"false\"><header>Read me</header><h1>Terms</h1><div lang=\"en\">";
 
-#[tokio::test]
 async fn html_definitions_answer_the_source_as_sent() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
@@ -720,6 +782,28 @@ async fn html_definitions_answer_the_source_as_sent() {
     }
 }
 
+async fn reads_take_one_snapshot() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = mixed_draft(&e, &token).await;
+    let snapshots = || e.faults.snapshots.load(std::sync::atomic::Ordering::SeqCst);
+    for (op, rest, body) in [
+        (DEFS, "/html_definitions", None),
+        (DOC_DEFS, "/documents/1/html_definitions", None),
+        (PREVIEW, "/responsive_html_preview", Some(json!({}))),
+        (
+            DOC_PREVIEW,
+            "/documents/1/responsive_html_preview",
+            Some(json!({})),
+        ),
+    ] {
+        let before = snapshots();
+        let got = e.on_envelope(op, id, rest, &token, body.as_ref()).await;
+        assert!(got.0.is_success(), "{rest}: {}", got.1);
+        assert!(snapshots() > before, "{rest}");
+    }
+}
+
 async fn preview(
     e: &Env,
     token: &str,
@@ -750,7 +834,6 @@ fn previews(got: &(StatusCode, Value)) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
 async fn previews_from_the_resolved_document() {
     let e = env().await;
     let token = e.token_a(&e.sender_a).await;
