@@ -257,7 +257,7 @@ async fn find_user(store: &dyn Store, email: &str) -> Result<Option<User>, Store
 
 /// The pending request `id_hash`, if it is bound to `session` and live, with
 /// its integration key, in one transaction that ends before this returns.
-async fn read_request(
+pub(crate) async fn read_request(
     store: &dyn Store,
     id_hash: [u8; 32],
     session: [u8; 32],
@@ -292,24 +292,30 @@ async fn start_session(
     old: Option<[u8; 32]>,
 ) -> Result<Option<bool>, StoreError> {
     let mut tx = state.store.begin().await?;
-    tx.insert_login_session(session).await?;
-    if !rebind(
-        &mut *tx,
-        id_hash,
-        pre,
-        session.session_hash,
-        state.clock.now(),
-    )
-    .await?
-    {
+    let started = begin_session(&mut *tx, state, session, id_hash, pre, old).await?;
+    if started.is_some() {
+        tx.commit().await?;
+    } else {
         tx.rollback().await?;
+    }
+    Ok(started)
+}
+pub(crate) async fn begin_session(
+    tx: &mut dyn signxline_store::Tx,
+    state: &OAuthState,
+    session: &LoginSession,
+    id_hash: [u8; 32],
+    pre: [u8; 32],
+    old: Option<[u8; 32]>,
+) -> Result<Option<bool>, StoreError> {
+    tx.insert_login_session(session).await?;
+    if !rebind(tx, id_hash, pre, session.session_hash, state.clock.now()).await? {
         return Ok(None);
     }
     if let Some(old) = old {
         tx.delete_login_session(old).await?;
     }
     let has_totp = tx.get_totp(session.user_id).await?.is_some();
-    tx.commit().await?;
     Ok(Some(has_totp))
 }
 

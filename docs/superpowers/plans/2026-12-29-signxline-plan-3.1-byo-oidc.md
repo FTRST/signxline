@@ -136,7 +136,11 @@ a start on another OAuth host; `iss` missing, wrong and not promised; provider e
 each row of spec §7; two first sign-ins at once; TOTP still asked; closed user;
 `prompt=login` with old, missing and new `auth_time`; limits; 404 without the section.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
+
+**Implementation choices.** With an `oidc` section the pending request's ID is an HMAC of
+its pre-login cookie, so any process can show the form again after a cancelled sign-in.
+The 20 seconds end with the provider's part; the database part always answers.
 
 ### Task 5: Pages, passwords off and invitations
 

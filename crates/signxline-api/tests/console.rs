@@ -6867,3 +6867,7 @@ async fn console_without_api() {
     .await;
     assert!(r.status().is_success());
 }
+
+#[cfg(debug_assertions)]
+#[path = "console/oidc.rs"]
+mod oidc;

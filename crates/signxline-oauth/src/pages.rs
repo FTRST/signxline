@@ -78,6 +78,7 @@ pub(crate) enum PageError {
     /// The form's CSRF token or its cookie is missing or wrong, or the
     /// session may not post this form yet: `403`.
     Forbidden,
+    NoIdentity,
     /// The pending request or the login session is unknown, bound to
     /// another cookie, or expired: `400`.
     Expired,
@@ -96,7 +97,7 @@ impl PageError {
             PageError::BadRequest | PageError::Expired | PageError::TooManyCodes => {
                 StatusCode::BAD_REQUEST
             }
-            PageError::Forbidden => StatusCode::FORBIDDEN,
+            PageError::NoIdentity | PageError::Forbidden => StatusCode::FORBIDDEN,
             PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -105,6 +106,7 @@ impl PageError {
     fn title(self) -> &'static str {
         match self {
             PageError::BadRequest => "Request not valid",
+            PageError::NoIdentity => "Sign-in refused",
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
@@ -118,6 +120,7 @@ impl PageError {
             PageError::BadRequest => {
                 "This sign-in request cannot be used. Go back to the application and try again."
             }
+            PageError::NoIdentity => "This login has no user here. Ask an administrator for help.",
             PageError::Forbidden => {
                 "This form could not be checked. Go back to the application and start again."
             }
@@ -190,10 +193,13 @@ pub(crate) struct LoginPage<'a> {
 impl LoginPage<'_> {
     /// `200` with the form, posting to `/oauth/login`.
     pub fn render(&self) -> Response {
+        self.render_message(LOGIN_FAILED)
+    }
+    pub(crate) fn render_message(&self, message: &str) -> Response {
         let alert = if self.failed {
             format!(
                 "<p class=\"alert\" role=\"alert\">{}</p>\n",
-                escape(LOGIN_FAILED)
+                escape(message)
             )
         } else {
             String::new()
@@ -340,6 +346,15 @@ fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
     html(StatusCode::OK, document(title, main), origin.as_deref())
 }
 
+pub(crate) fn provider_failure(name: &str) -> Response {
+    let title = "Sign-in failed";
+    let main = format!(
+        "<h1>{title}</h1><p>Sign-in with {} did not work. Try again later.</p>",
+        escape(name)
+    );
+    html(StatusCode::BAD_GATEWAY, document(title, &main), None)
+}
+
 /// A whole page around `main`.
 fn document(title: &str, main: &str) -> String {
     format!(
@@ -385,7 +400,7 @@ fn html(status: StatusCode, body: String, origin: Option<&str>) -> Response {
 
 /// The `Content-Security-Policy` value; `form-action` adds `origin` when
 /// given. A value that is not a valid header falls back to `'self'` only.
-fn policy(origin: Option<&str>) -> HeaderValue {
+pub(crate) fn policy(origin: Option<&str>) -> HeaderValue {
     let Some(origin) = origin else {
         return HeaderValue::from_static(CSP_SELF);
     };

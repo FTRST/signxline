@@ -1494,6 +1494,7 @@ macro_rules! fault_tx {
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     if stringify!($name) == "consistent_list" { self.faults.snapshots.fetch_add(1, Ordering::SeqCst); }
                     if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
+                    if matches!(stringify!($name),"rebind_console_pending"|"lock_seed_user"){self.faults.pause(stringify!($name)).await;}
                     if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
                     if matches!(stringify!($name),"get_connect_snapshot"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
@@ -2329,6 +2330,8 @@ active_identity_users() -> Result<Vec<UserId>, StoreError>;
 permit_identity(user:UserId,until:OffsetDateTime) -> Result<(), StoreError>;
 take_identity_permit(user:UserId,now:OffsetDateTime) -> Result<bool, StoreError>;
 revoke_identity_permit(user:UserId) -> Result<(), StoreError>;
+oidc_attempt_matches(state:[u8;32], request:[u8;32], pre:[u8;32]) -> Result<bool, StoreError>;
+console_expiry(request:[u8;32], pre:[u8;32]) -> Result<Option<OffsetDateTime>, StoreError>;
 put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], until:OffsetDateTime) -> Result<(), StoreError>;
 take_oidc_attempt(state:[u8;32], pre:[u8;32], now:OffsetDateTime) -> Result<Option<[u8;32]>, StoreError>;
 }

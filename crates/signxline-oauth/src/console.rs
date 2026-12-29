@@ -26,6 +26,10 @@ const COOKIE: &str = "__Host-signxline_console";
 pub fn login_router(state: Arc<OAuthState>) -> Router {
     Router::new()
         .route("/console/login", get(login))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::oidc::canonical,
+        ))
         .with_state(state)
 }
 
@@ -36,7 +40,7 @@ async fn login(
     let now = state.clock.now();
     let session = CookieKind::Session.read(&headers, state.dev_http);
     let pre = random::token();
-    let request = random::token();
+    let request = crate::oidc::request_id(&state, pre.expose());
     let bind = async {
         let mut tx = state.store.begin().await?;
         let live = match &session {

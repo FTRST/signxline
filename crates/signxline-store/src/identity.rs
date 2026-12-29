@@ -46,6 +46,17 @@ pub trait IdentityTx: Send {
         now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
     async fn revoke_identity_permit(&mut self, user: UserId) -> Result<(), StoreError>;
+    async fn oidc_attempt_matches(
+        &mut self,
+        state: [u8; 32],
+        request: [u8; 32],
+        pre: [u8; 32],
+    ) -> Result<bool, StoreError>;
+    async fn console_expiry(
+        &mut self,
+        request: [u8; 32],
+        pre: [u8; 32],
+    ) -> Result<Option<OffsetDateTime>, StoreError>;
     async fn put_oidc_attempt(
         &mut self,
         state: [u8; 32],
@@ -197,6 +208,39 @@ macro_rules! identity_tx {
                     .execute(&mut *self.tx)
                     .await?;
                 Ok(())
+            }
+            async fn oidc_attempt_matches(
+                &mut self,
+                state: [u8; 32],
+                request: [u8; 32],
+                pre: [u8; 32],
+            ) -> Result<bool, StoreError> {
+                Ok(sqlx::query(
+                    "SELECT 1 FROM oidc_attempt
+                     WHERE state_hash=$1 AND request_hash=$2 AND pre_hash=$3",
+                )
+                .bind(state.to_vec())
+                .bind(request.to_vec())
+                .bind(pre.to_vec())
+                .fetch_optional(&mut *self.tx)
+                .await?
+                .is_some())
+            }
+            async fn console_expiry(
+                &mut self,
+                request: [u8; 32],
+                pre: [u8; 32],
+            ) -> Result<Option<OffsetDateTime>, StoreError> {
+                sqlx::query(
+                    "SELECT expires_at FROM console_pending
+                     WHERE id_hash=$1 AND session_hash=$2 AND destination='console'",
+                )
+                .bind(request.to_vec())
+                .bind(pre.to_vec())
+                .fetch_optional(&mut *self.tx)
+                .await?
+                .map(|r| ($read)(r.try_get("expires_at")?))
+                .transpose()
             }
             async fn put_oidc_attempt(
                 &mut self,

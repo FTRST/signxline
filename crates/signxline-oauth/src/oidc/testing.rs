@@ -35,6 +35,7 @@ pub struct Settings {
     pub corrupt: bool,
     /// Discovery, exchange, JWKS, in that order.
     pub fault: [Fault; 3],
+    pub token_started: Option<Arc<Notify>>,
     pub gate: Option<Arc<Notify>>,
     pub token_response: Option<Value>,
     pub requests: Vec<reqwest::Request>,
@@ -104,6 +105,7 @@ impl Default for Provider {
             delay: std::time::Duration::ZERO,
             corrupt: false,
             fault: [Fault::Good; 3],
+            token_started: None,
             gate: None,
             counts: [0; 3],
             requests: vec![],
@@ -146,6 +148,11 @@ impl Provider {
         };
         let (delay, gate, fault, answer) = self.edit(|s| {
             s.counts[i] += 1;
+            if i == 1
+                && let Some(n) = &s.token_started
+            {
+                n.notify_one();
+            }
             s.requests.push(r);
             (
                 s.delay,

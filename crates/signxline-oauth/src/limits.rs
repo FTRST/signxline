@@ -47,6 +47,8 @@ pub enum Kind {
     LoginDevice,
     /// Sign-in attempts from one client address.
     LoginIp,
+    OidcStart,
+    OidcCallback,
     /// TOTP codes posted for one user.
     TotpUser,
     /// Token requests of one integration key.

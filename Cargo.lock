@@ -4031,6 +4031,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "signxline-core",
+ "signxline-oauth",
  "signxline-store",
  "sqlx",
  "tempfile",
