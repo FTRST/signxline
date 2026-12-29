@@ -75,7 +75,14 @@ CREATE TABLE user_authorization (
     FOREIGN KEY (principal_id, account_id) REFERENCES membership(user_id, account_id) ON DELETE CASCADE,
     FOREIGN KEY (agent_id, account_id) REFERENCES membership(user_id, account_id) ON DELETE CASCADE
 );
+CREATE TABLE invitation_mail (
+    account_id TEXT NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    sent_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX invitation_hour ON invitation_mail(account_id, sent_at);
 CREATE TABLE invitation (
+    access_hash TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
     id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL REFERENCES account(id),
     user_id TEXT,
@@ -88,6 +95,13 @@ CREATE TABLE invitation (
     closed_at TIMESTAMPTZ,
     FOREIGN KEY (account_id, profile_id) REFERENCES permission_profile(account_id, id),
     FOREIGN KEY (user_id, account_id) REFERENCES membership(user_id, account_id) ON DELETE CASCADE
+);
+CREATE TABLE invitation_group (
+    account_id TEXT NOT NULL,
+    invitation_id TEXT NOT NULL REFERENCES invitation(id) ON DELETE CASCADE,
+    group_id BIGINT NOT NULL,
+    PRIMARY KEY (invitation_id,group_id),
+    FOREIGN KEY (account_id,group_id) REFERENCES user_group(account_id,id) ON DELETE CASCADE
 );
 CREATE UNIQUE INDEX invitation_email ON invitation (account_id, lower(email));
 CREATE INDEX group_member_user ON group_member (user_id, account_id);

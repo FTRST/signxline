@@ -1,0 +1,508 @@
+mod common;
+use axum::http::Method;
+use common::{Env, account_path, env, on_both_databases, on_postgres};
+use serde_json::{Value, json};
+on_both_databases! {known_and_new_addresses_look_the_same,the_link_works_once,expired,replaced,five_wrong_codes,passwords_follow_this_account_and_active_ones,someone_with_a_password_signs_in,a_disabled_user, the_old_id_still_works, #[tracing_test::traced_test] no_secret_in_the_logs, works_without_mail, batch_limits,}
+async fn invite(e: &Env, rows: Value) -> Value {
+    let t = e.token_a(&e.admin_a).await;
+    let (s, _, v) = e
+        .call(
+            "Users_PostUsers",
+            Method::POST,
+            &account_path(e.a.id, "/users"),
+            Some(&t),
+            Some(&json!({"newUsers":rows})),
+        )
+        .await;
+    assert_eq!(s.as_u16(), 201, "{v}");
+    v["newUsers"].clone()
+}
+async fn known_and_new_addresses_look_the_same() {
+    let e = env().await;
+    e.add_user("Private", "known@example.org").await;
+    let rows = json!([{"userName":"Guest","email":"known@example.org"},{"userName":"Guest","email":"fresh@example.org"}]);
+    let v = invite(&e, rows.clone()).await;
+    for i in 0..2 {
+        assert_eq!(
+            v[i],
+            json!({"userName":"Guest","email":rows[i]["email"],"userStatus":"ActivationSent","userId":v[i]["userId"]})
+        );
+    }
+    assert_ne!(v[0]["userId"], v[1]["userId"]);
+    let errors = invite(&e, rows).await;
+    assert_eq!(errors[0], errors[1]);
+    assert_eq!(
+        errors[0]["errorDetails"]["errorCode"],
+        "USER_ALREADY_EXISTS_IN_ACCOUNT"
+    );
+}
+
+use axum::{
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Request, header},
+};
+use signxline_core::{Secret, UserId, rights::Builtin};
+use signxline_oauth::{activate, password, random};
+use signxline_store::{LoginSession, UserStatus};
+use time::Duration;
+use tower::ServiceExt;
+
+const EMAIL: &str = "guest@example.org";
+const PASS: &str = "Private2!password";
+async fn issue(e: &Env) -> String {
+    let v = invite(e, json!([{"userName":"Guest","email":EMAIL}])).await;
+    v[0]["userId"].as_str().unwrap().into()
+}
+async fn links(e: &Env) -> Vec<String> {
+    let sql = "SELECT payload FROM job WHERE kind='invite_user'";
+    let rows: Vec<sqlx::types::Json<Value>> =
+        if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let rows = sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap();
+            pool.close().await;
+            rows
+        } else {
+            let url = format!(
+                "sqlite://{}",
+                e.blob_dir.parent().unwrap().join("db.sqlite").display()
+            );
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let rows = sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap();
+            pool.close().await;
+            rows
+        };
+    rows.into_iter()
+        .map(|v| {
+            let link = activate::token(&e.ring, v["nonce"].as_str().unwrap());
+            assert!(!v.to_string().contains(link.expose()));
+            link.expose().into()
+        })
+        .collect()
+}
+
+async fn page(e: &Env, cookie: &str, body: &[(&str, &str)]) -> (String, String) {
+    let data = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(body.iter().copied())
+        .finish();
+    let req = Request::builder()
+        .uri("/oauth/activate")
+        .method(if body.is_empty() { "GET" } else { "POST" })
+        .header(header::HOST, common::OAUTH_HOST)
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(ConnectInfo(
+            "127.0.0.1:2345".parse::<std::net::SocketAddr>().unwrap(),
+        ))
+        .body(Body::from(data))
+        .unwrap();
+    let res = signxline_oauth::router(e.oauth.clone())
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(res.headers()[header::REFERRER_POLICY], "no-referrer");
+    let set = res
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
+        .unwrap_or_default();
+    (
+        set,
+        String::from_utf8(to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap(),
+    )
+}
+fn csrf(html: &str) -> &str {
+    html.split("name=\"csrf\" value=\"")
+        .nth(1)
+        .expect("csrf field")
+        .split('"')
+        .next()
+        .unwrap()
+}
+struct Review {
+    cookie: String,
+    html: String,
+    link: String,
+}
+async fn review(e: &Env, link: &str, session: &str) -> Review {
+    let (mut cookie, start) = page(e, "", &[]).await;
+    cookie.push_str(session);
+    let (_, html) = page(e, &cookie, &[("link", link), ("csrf", csrf(&start))]).await;
+    Review {
+        cookie,
+        html,
+        link: link.into(),
+    }
+}
+impl Review {
+    async fn accept(&self, e: &Env, pass: &str, code: &str) -> String {
+        page(
+            e,
+            &self.cookie,
+            &[
+                ("link", &self.link),
+                ("csrf", csrf(&self.html)),
+                ("accept", "true"),
+                ("password", pass),
+                ("code", code),
+            ],
+        )
+        .await
+        .1
+    }
+}
+async fn the_link_works_once() {
+    let e = env().await;
+    issue(&e).await;
+    let r = review(&e, &links(&e).await[0], "").await;
+    assert!(r.html.contains("Choose a password"));
+    let mut tx = e.store.begin().await.unwrap();
+    tx.change_rights(e.a.id).await.unwrap();
+    let (a, b, _) = tokio::join!(biased;r.accept(&e,PASS,""),r.accept(&e,PASS,""),tx.commit());
+    assert_eq!(
+        [a, b].iter().filter(|v| v.contains("have joined")).count(),
+        1
+    );
+    assert!(
+        review(&e, &r.link, "")
+            .await
+            .html
+            .contains("no longer valid")
+    );
+}
+async fn expired() {
+    let e = env().await;
+    issue(&e).await;
+    let r = review(&e, &links(&e).await[0], "").await;
+    e.clock.advance(Duration::days(7));
+    assert!(r.accept(&e, PASS, "").await.contains("no longer valid"));
+}
+async fn update(e: &Env, id: &str, status: &str) -> Value {
+    let t = e.token_a(&e.admin_a).await;
+    let (op, m) = if status == "Closed" {
+        ("Users_DeleteUsers", Method::DELETE)
+    } else {
+        ("Users_PutUsers", Method::PUT)
+    };
+    let (_, _, v) = e
+        .call(
+            op,
+            m,
+            &account_path(e.a.id, "/users"),
+            Some(&t),
+            Some(&json!({"users":[{"userId":id,"userStatus":status}]})),
+        )
+        .await;
+    v["users"][0].clone()
+}
+async fn replaced() {
+    let e = env().await;
+    let id = issue(&e).await;
+    let old = links(&e).await.remove(0);
+    assert_eq!(
+        update(&e, &id, "ActivationSent").await["userStatus"],
+        "ActivationSent"
+    );
+    assert!(review(&e, &old, "").await.html.contains("no longer valid"));
+    let next = links(&e).await.into_iter().find(|v| v != &old).unwrap();
+    assert!(
+        review(&e, &next, "")
+            .await
+            .html
+            .contains("Choose a password")
+    );
+    assert_eq!(update(&e, &id, "Closed").await["userStatus"], "Closed");
+    assert_eq!(
+        update(&e, &id, "Active").await["userStatus"],
+        "ActivationSent"
+    );
+    assert!(review(&e, &next, "").await.html.contains("no longer valid"));
+    assert_eq!(links(&e).await.len(), 3);
+}
+async fn five_wrong_codes() {
+    let e = env().await;
+    invite(
+        &e,
+        json!([{"userName":"Guest","email":EMAIL,"activationAccessCode":"Secret99"}]),
+    )
+    .await;
+    let r = review(&e, &links(&e).await[0], "").await;
+    assert!(r.html.contains("Access code"));
+    let mut tx = e.store.begin().await.unwrap();
+    tx.change_rights(e.a.id).await.unwrap();
+    let wrong = || r.accept(&e, PASS, "wrong");
+    let (a, b, c, d, f, result) =
+        tokio::join!(biased;wrong(),wrong(),wrong(),wrong(),wrong(),tx.commit());
+    result.unwrap();
+    for page in [a, b, c, d, f] {
+        assert!(page.contains("Check your access code"))
+    }
+    assert!(
+        r.accept(&e, PASS, "Secret99")
+            .await
+            .contains("no longer valid")
+    );
+}
+async fn passwords_follow_this_account_and_active_ones() {
+    let e = env().await;
+    let u = e.add_user("Guest", EMAIL).await;
+    e.add_member(u.id, e.b.id, Builtin::Sender).await;
+    let mut tx = e.store.begin().await.unwrap();
+    for (a, level) in [(e.a.id, "medium"), (e.b.id, "strong")] {
+        tx.lock_account_settings(a).await.unwrap();
+        tx.set_account_settings(
+            a,
+            &json!({"version":1,"password":{"passwordStrengthType":level}}),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    issue(&e).await;
+    let r = review(&e, &links(&e).await[0], "").await;
+    assert!(r.accept(&e, "short", "").await.contains("at least 7"));
+    assert!(
+        r.accept(&e, "LongEnough2", "")
+            .await
+            .contains("special character")
+    );
+    assert!(r.accept(&e, PASS, "").await.contains("have joined"));
+}
+async fn session(e: &Env, user_id: UserId) -> String {
+    let cookie = random::token();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_login_session(&LoginSession {
+        session_hash: random::hash(cookie.expose()),
+        user_id,
+        created_at: common::t0(),
+        expires_at: common::t0() + Duration::hours(1),
+        totp_passed: true,
+        totp_failures: 0,
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    format!("; signxline_session={}", cookie.expose())
+}
+async fn someone_with_a_password_signs_in() {
+    let e = env().await;
+    let mut u = e.add_user("Guest", EMAIL).await;
+    u.password_hash = Some(password::hash_password(&Secret(PASS.into())).unwrap());
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_user(&u).await.unwrap();
+    tx.commit().await.unwrap();
+    issue(&e).await;
+    let link = &links(&e).await[0];
+    assert!(review(&e, link, "").await.html.contains("/console/login"));
+    assert!(
+        review(&e, link, &session(&e, e.admin_a.id).await)
+            .await
+            .html
+            .contains("another address")
+    );
+    let r = review(&e, link, &session(&e, u.id).await).await;
+    assert!(!r.html.contains("Choose a password"));
+    assert!(r.accept(&e, "malicious", "").await.contains("have joined"));
+    assert_eq!(
+        e.store
+            .begin()
+            .await
+            .unwrap()
+            .get_user(u.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash,
+        u.password_hash
+    );
+}
+async fn a_disabled_user() {
+    let e = env().await;
+    let mut u = e.add_user("Guest", EMAIL).await;
+    u.status = UserStatus::Disabled;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_user(&u).await.unwrap();
+    tx.commit().await.unwrap();
+    issue(&e).await;
+    let link = &links(&e).await[0];
+    assert!(review(&e, link, "").await.html.contains("cannot be used"));
+    u.status = UserStatus::Active;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_user(&u).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        review(&e, link, "")
+            .await
+            .accept(&e, PASS, "")
+            .await
+            .contains("have joined")
+    );
+}
+async fn the_old_id_still_works() {
+    let e = env().await;
+    let id = issue(&e).await;
+    assert!(
+        review(&e, &links(&e).await[0], "")
+            .await
+            .accept(&e, PASS, "")
+            .await
+            .contains("have joined")
+    );
+    let actual = e
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .resolve_user(e.a.id, id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(id, actual.to_string());
+    let token = e.token_a(&e.admin_a).await;
+    let (_, _, groups) = e
+        .call(
+            "Groups_PostGroups",
+            Method::POST,
+            &account_path(e.a.id, "/groups"),
+            Some(&token),
+            Some(&json!({"groups":[{"groupName":"New colleagues"}]})),
+        )
+        .await;
+    let group = groups["groups"][0]["groupId"].as_str().unwrap();
+    for (operation, method, path, body) in [
+        ("User_GetUser", Method::GET, format!("/users/{id}"), None),
+        (
+            "User_PutUser",
+            Method::PUT,
+            format!("/users/{actual}"),
+            Some(json!({"userId":id,"userName":"Colleague"})),
+        ),
+        (
+            "Groups_PutGroupUsers",
+            Method::PUT,
+            format!("/groups/{group}/users"),
+            Some(json!({"users":[{"userId":id}]})),
+        ),
+        (
+            "Users_GetUsers",
+            Method::GET,
+            format!("/users?group_id={group}"),
+            None,
+        ),
+        (
+            "Groups_DeleteGroupUsers",
+            Method::DELETE,
+            format!("/groups/{group}/users"),
+            Some(json!({"users":[{"userId":id}]})),
+        ),
+    ] {
+        let (status, _, answer) = e
+            .call(
+                operation,
+                method,
+                &account_path(e.a.id, &path),
+                Some(&token),
+                body.as_ref(),
+            )
+            .await;
+        assert_eq!(status.as_u16(), 200, "{operation}: {answer}");
+        let row = if operation.starts_with("User_") {
+            &answer
+        } else {
+            &answer["users"][0]
+        };
+        assert_eq!(row["userId"], actual.to_string(), "{operation}: {answer}");
+    }
+    assert_eq!(
+        update(&e, &id, "Closed").await["userId"],
+        actual.to_string()
+    );
+}
+async fn works_without_mail() {
+    let e = env().await;
+    let id = issue(&e).await;
+    let token = random::token();
+    let mut tx = e.store.begin().await.unwrap();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    assert!(
+        tx.replace_link(
+            &lock,
+            id.parse().unwrap(),
+            random::hash(token.expose()),
+            common::t0()
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        review(&e, token.expose(), "")
+            .await
+            .accept(&e, PASS, "")
+            .await
+            .contains("have joined")
+    );
+}
+async fn no_secret_in_the_logs() {
+    let e = env().await;
+    invite(
+        &e,
+        json!([{"userName":"Guest","email":EMAIL,"activationAccessCode":"PrivateCode"}]),
+    )
+    .await;
+    let link = &links(&e).await[0];
+    let r = review(&e, link, "").await;
+    assert!(
+        r.accept(&e, PASS, "privatecode")
+            .await
+            .contains("have joined")
+    );
+    let buf = tracing_test::internal::global_buf().lock().unwrap();
+    let log = String::from_utf8_lossy(&buf);
+    for secret in [PASS, link, "PrivateCode", "privatecode"] {
+        assert!(!log.contains(secret))
+    }
+}
+async fn batch_limits() {
+    let e = env().await;
+    let mixed = invite(
+        &e,
+        json!([
+            {"userName":"Guest","email":"bad address"},
+            {"userName":"   ","email":"test@example.org"},
+            {"userName":"Guest","email":"test@example.org"},
+            {"userName":"Guest","email":"Test@example.org"}
+        ]),
+    )
+    .await;
+    for i in [0, 1] {
+        assert!(mixed[i]["errorDetails"].is_object());
+    }
+    assert_eq!(mixed[2]["userStatus"], "ActivationSent");
+    assert_eq!(
+        mixed[3]["errorDetails"]["errorCode"],
+        "USER_ALREADY_EXISTS_IN_ACCOUNT"
+    );
+    e.clock.advance(Duration::hours(1));
+    for batch in 0..2 {
+        let v = invite(
+            &e,
+            Value::Array(
+                (0..500)
+                    .map(
+                        |i| json!({"userName":"Guest","email":format!("g{batch}-{i}@example.org")}),
+                    )
+                    .collect(),
+            ),
+        )
+        .await;
+        assert_eq!(v.as_array().unwrap().len(), 500);
+        assert_eq!(v[499]["userStatus"], "ActivationSent");
+        assert_eq!(v[0]["userStatus"], "ActivationSent");
+    }
+    let v = invite(&e, json!([{"userName":"Guest","email":EMAIL}])).await;
+    assert_eq!(v[0]["errorDetails"]["errorCode"], "RATE_LIMIT_EXCEEDED");
+    e.clock.advance(Duration::hours(1));
+    issue(&e).await;
+}

@@ -50,7 +50,7 @@ impl Directory {
         }
     }
 
-    fn show(&self, u: &User, full: bool) -> Result<Value, ApiError> {
+    pub(crate) fn show(&self, u: &User, full: bool) -> Result<Value, ApiError> {
         let mut v = json!({"userId":u.id,"userName":u.name,"email":u.email,"userStatus":u.status});
         if full && !u.invited {
             let p = &self.profiles[&u.profile];
@@ -125,7 +125,7 @@ impl Directory {
         }
         // A round trip echoes system groups from before the profile change.
         if let Some(groups) = v.get("groupList") {
-            if u.invited {
+            if u.invited && u.status == "Closed" {
                 return Err(BAD);
             }
 
@@ -151,7 +151,9 @@ impl Directory {
         }
         if let Some(s) = v.get("userStatus") {
             let s = s.as_str().ok_or(BAD)?;
-            if !s.eq_ignore_ascii_case(&u.status) {
+            if u.invited && u.status == "Closed" && s.eq_ignore_ascii_case("Active") {
+                u.status = "ActivationSent".into();
+            } else if !s.eq_ignore_ascii_case(&u.status) {
                 if !s.eq_ignore_ascii_case("Active") || u.invited {
                     return Err(BAD);
                 }
@@ -301,7 +303,7 @@ fn bounded(value: Value) -> Result<Value, ApiError> {
     Ok(value)
 }
 
-fn recorded(u: &User) -> Value {
+pub(crate) fn recorded(u: &User) -> Value {
     json!({"userName":u.name,"userStatus":u.status,"permissionProfileId":u.profile,"groups":u.groups})
 }
 
@@ -313,6 +315,7 @@ pub(crate) fn entries<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], ApiErr
     Ok(rows)
 }
 struct Edits {
+    resend: Vec<User>,
     rows: Vec<User>,
     renamed: Vec<String>,
     audit: Vec<Value>,
@@ -326,6 +329,7 @@ impl Directory {
         group: Option<i64>,
         delete: Option<&str>,
         actor: &str,
+        mut quota: i64,
     ) -> Result<Edits, ApiError> {
         let rows = if one.is_some() {
             std::slice::from_ref(input)
@@ -337,6 +341,7 @@ impl Directory {
         let mut budget = ANSWER_BYTES - 16 - rows.len() * 256;
         let mut results = vec![];
         let mut changed = vec![];
+        let mut resend = vec![];
         let mut renamed = vec![];
         let mut audit = vec![];
         for v in rows {
@@ -381,6 +386,15 @@ impl Directory {
                 results.push(failure(change.err().unwrap_or(BAD), "userId", v));
                 continue;
             }
+            let sending =
+                new.invited && new.status == "ActivationSent" && v.get("userStatus").is_some();
+            if sending && quota <= 0 {
+                if one.is_some() {
+                    return Err(Invalid);
+                }
+                results.push(failure("RATE_LIMIT_EXCEEDED", "userId", v));
+                continue;
+            }
             let result = self.show(&new, group.is_none() && delete.is_none())?;
             if charge(&mut budget, &result).is_err() {
                 if one.is_some() {
@@ -391,7 +405,11 @@ impl Directory {
             }
             admins = left;
             results.push(result);
-            if new != *old {
+            if sending {
+                quota -= 1;
+                resend.push(new.clone());
+            }
+            if sending || new != *old {
                 if new.name != old.name && !new.invited {
                     renamed.push(new.id.clone());
                 }
@@ -400,6 +418,7 @@ impl Directory {
             }
         }
         Ok(Edits {
+            resend,
             rows: changed,
             renamed,
             audit,
@@ -457,9 +476,18 @@ pub(crate) async fn handle(
                 parse_json::<names::GroupInformation>(&bytes)?.0
             }
             UserPutUser => parse_json::<names::UserInformation>(&bytes)?.0,
+            UsersPostUsers => parse_json::<names::NewUsersDefinition>(&bytes)?.0,
             UsersPutUsers => parse_json::<names::UserInformationList>(&bytes)?.0,
             _ => parse_json::<names::UserInfoList>(&bytes)?.0,
         })
+    };
+    let creating = matches!(op, UsersPostUsers);
+    let codes = if creating {
+        // Hash outside the transaction, but report invalid batches only after
+        // the writer has rechecked the caller's rights.
+        crate::invitations::codes(input.as_ref().ok_or(Invalid)?).await
+    } else {
+        Ok(vec![])
     };
     let account = caller.account.id;
     let user = &caller.guard.principal.user;
@@ -477,17 +505,28 @@ pub(crate) async fn handle(
         .map_err(store_error)?
         .ok_or(Denied)?;
     caller.check.require(held.rights)?;
+    let codes = codes?;
     let admin = held.rights.has(Right::Admin);
     let rows = match input.as_ref() {
         None => &[][..],
         Some(v) if one.is_some() => std::slice::from_ref(v),
-        Some(v) => entries(v, if groups { "groups" } else { "users" })?,
+        Some(v) => entries(
+            v,
+            if groups {
+                "groups"
+            } else if creating {
+                "newUsers"
+            } else {
+                "users"
+            },
+        )?,
     };
     let mut query = DirectoryQuery::default();
     if q.values().any(|s| s.contains('\0')) {
         return Err(Invalid);
     }
-    if !groups {
+    query.sender = creating;
+    if !groups && !creating {
         query.ids = one
             .into_iter()
             .chain(rows.iter().filter_map(|v| v["userId"].as_str()))
@@ -577,7 +616,7 @@ pub(crate) async fn handle(
         filters(&mut query, &q, group)?;
     }
     let mut d = Directory::default();
-    if !groups {
+    if !groups && !creating {
         query.system = one.is_some() || input.is_some() || (admin && group.is_none());
         query.viewer = method == Method::DELETE
             && q.get("delete").is_some_and(|s| {
@@ -609,7 +648,7 @@ pub(crate) async fn handle(
             d.groups.insert(g.id, g);
         }
     }
-    if !query.profiles.is_empty() || query.viewer {
+    if creating || !query.profiles.is_empty() || query.viewer {
         for p in tx
             .directory_profiles(account, &query)
             .await
@@ -646,7 +685,15 @@ pub(crate) async fn handle(
     };
     let at = now_millis(&*state.oauth.clock);
     let mut closed = vec![];
-    let (answer, action, audit) = if groups {
+    let batch = crate::invitations::Batch {
+        account,
+        lock: &lock,
+        keys: &state.oauth.keyring,
+        at,
+    };
+    let (answer, action, audit) = if creating {
+        batch.create(&mut *tx, &d, &input, codes).await?
+    } else if groups {
         groups::write(&mut *tx, &lock, &d, &method, &input).await?
     } else {
         if let Some(id) = group
@@ -656,7 +703,13 @@ pub(crate) async fn handle(
         }
         let delete = (method == Method::DELETE).then(|| q.get("delete").map_or("", String::as_str));
         d.admins = tx.active_admins(&lock).await.map_err(store_error)?;
-        let edits = d.update(&input, one, group, delete, &actor)?;
+        let quota = if d.users.values().any(|u| u.invited) {
+            tx.invitation_budget(&lock, at).await.map_err(store_error)?
+        } else {
+            0
+        };
+        let edits = d.update(&input, one, group, delete, &actor, quota)?;
+        batch.resend(&mut *tx, edits.resend).await?;
         closed.extend(
             edits
                 .rows

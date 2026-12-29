@@ -84,3 +84,28 @@ test("accessibility: hostile names are shown as text", async ({ page, server }) 
   await button(page, "Review before sending").click();
   await expect(button(page, "Back to editing")).toBeInViewport();
 });
+
+test("accessibility: accepting an account invitation", async ({ page, server }) => {
+  const account = "0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01";
+  const email = `guest-${crypto.randomUUID()}@example.test`;
+  const result = await server.call("POST", "/users", {
+    newUsers: [{ email, userName: "Guest", activationAccessCode: "Orchard" }],
+  });
+  const link = new URL(server.cli("user", "activate", "--account", account,
+    "--user", result.newUsers[0].userId).trim());
+  await page.goto(server.origin + link.pathname + link.hash);
+  const code = page.getByLabel("Access code");
+  await expect(code).toBeFocused();
+  await audit(page);
+  await code.fill("Wrong");
+  await page.getByLabel("Choose a password").fill("SpringDays3!");
+  await button(page, "Accept invitation").click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(code).toBeFocused();
+  await audit(page);
+  await code.fill("Orchard");
+  await page.getByLabel("Choose a password").fill("SpringDays3!");
+  await button(page, "Accept invitation").click();
+  await expect(page.getByText(/You have joined/)).toBeVisible();
+  await audit(page);
+});

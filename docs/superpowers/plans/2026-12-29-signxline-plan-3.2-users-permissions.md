@@ -175,7 +175,7 @@ accepted invitation).
 `a_disabled_user`, `the_old_id_still_works`, `no_secret_in_the_logs`, `works_without_mail`,
 the page in a browser test with axe.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 8: Acting for others
 

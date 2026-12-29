@@ -26,6 +26,7 @@ pub mod config;
 pub mod connect;
 mod console;
 mod groups;
+mod invitations;
 mod profiles;
 mod users;
 pub use console::console_router;

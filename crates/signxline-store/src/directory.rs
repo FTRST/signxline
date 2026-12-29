@@ -30,6 +30,7 @@ pub struct DirectoryQuery {
     pub names: BTreeSet<String>,
     pub profiles: BTreeSet<i64>,
     pub viewer: bool,
+    pub sender: bool,
     pub system: bool,
     pub page: Option<(i64, i64)>,
     pub include: Vec<i64>,
@@ -42,7 +43,24 @@ pub struct DirectoryQuery {
     pub counts: bool,
 }
 
+pub const INVITATION_KIND: &str = "invite_user";
+pub struct InvitationMail {
+    pub user: DirectoryUser,
+    pub nonce: String,
+    pub hash: [u8; 32],
+    pub access: Option<signxline_core::Secret>,
+}
+pub struct Invitation {
+    pub id: String,
+    pub account: AccountId,
+    pub name: String,
+    pub email: String,
+    pub expires: OffsetDateTime,
+    pub access: Option<signxline_core::Secret>,
+}
 pub struct DirectoryProfile {
+    pub sender: bool,
+    pub send: bool,
     pub id: i64,
     pub name: String,
     pub admin: bool,
@@ -55,6 +73,47 @@ pub struct DirectoryPage<T> {
 }
 #[async_trait::async_trait]
 pub trait DirectoryTx: Send {
+    async fn invited_emails_any_status(
+        &mut self,
+        account: AccountId,
+        emails: &[String],
+    ) -> Result<Vec<(String, String, bool)>, StoreError>;
+    async fn invitation_budget(
+        &mut self,
+        lock: &RightsLock,
+        at: OffsetDateTime,
+    ) -> Result<i64, StoreError>;
+    async fn insert_invitation(
+        &mut self,
+        lock: &RightsLock,
+        rows: &[crate::InvitationMail],
+        at: OffsetDateTime,
+        create: bool,
+    ) -> Result<(), StoreError>;
+    async fn invitation(&mut self, hash: [u8; 32])
+    -> Result<Option<crate::Invitation>, StoreError>;
+    async fn use_invitation(
+        &mut self,
+        lock: &RightsLock,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<crate::Invitation>, StoreError>;
+    async fn wrong_code(&mut self, lock: &RightsLock, id: &str) -> Result<(), StoreError>;
+    async fn activate_member(
+        &mut self,
+        lock: &RightsLock,
+        id: &str,
+        user: signxline_core::UserId,
+        at: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn replace_link(
+        &mut self,
+        lock: &RightsLock,
+        id: signxline_core::UserId,
+        hash: [u8; 32],
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+
     async fn invitation_aliases(
         &mut self,
         account: AccountId,
@@ -149,8 +208,13 @@ impl Dialect {
         )
     }
     pub fn profiles(&self) -> String {
-        format!("SELECT id,name,{} AS admin,COALESCE(builtin='viewer',false) AS viewer
-        FROM permission_profile p WHERE account_id=$1 AND (id IN ({}) OR ($3 AND builtin='viewer'))",self.admin(), self.ids("$2"))
+        let send = if self.0 {
+            "json_extract(p.settings,'$.allowEnvelopeSending')=1"
+        } else {
+            "p.settings->>'allowEnvelopeSending'='true'"
+        };
+        format!("SELECT id,name,COALESCE(builtin='sender',false) AS sender,COALESCE({send},false) AS send,{} AS admin,COALESCE(builtin='viewer',false) AS viewer
+        FROM permission_profile p WHERE account_id=$1 AND (id IN ({}) OR ($3 AND builtin='viewer') OR ($4 AND builtin='sender'))",self.admin(), self.ids("$2"))
     }
     pub fn admins(&self) -> String {
         format!(
@@ -162,7 +226,8 @@ impl Dialect {
     }
     pub fn memberships(&self) -> String {
         format!(
-            "SELECT user_id,group_id FROM group_member WHERE account_id=$1 AND user_id IN ({})",
+            "SELECT user_id,group_id FROM group_member WHERE account_id=$1 AND user_id IN ({}) UNION ALL SELECT invitation_id,group_id FROM invitation_group WHERE account_id=$1 AND invitation_id IN ({})",
+            self.values("$2"),
             self.values("$2")
         )
     }
@@ -253,6 +318,182 @@ macro_rules! directory_tx {
     ($tx:ty, $db:ty, $time:expr, $sqlite:expr) => {
         #[async_trait::async_trait]
         impl crate::DirectoryTx for $tx {
+            async fn invited_emails_any_status(
+                &mut self,
+                account: AccountId,
+                emails: &[String],
+            ) -> Result<Vec<(String, String, bool)>, StoreError> {
+                let values = crate::directory::Dialect($sqlite).values("$2");
+                // Match the database's unique index, including its Unicode casing.
+                let sql=format!("WITH wanted AS (SELECT value,lower(value) AS email FROM ({values}) x),
+                    taken AS (
+                        SELECT lower(u.email) AS email FROM membership m JOIN app_user u ON u.id=m.user_id
+                        WHERE m.account_id=$1 AND lower(u.email) IN (SELECT email FROM wanted)
+                        UNION SELECT lower(email) FROM invitation
+                        WHERE account_id=$1 AND lower(email) IN (SELECT email FROM wanted)
+                    )
+                    SELECT w.value,w.email,t.email IS NOT NULL FROM wanted w LEFT JOIN taken t USING(email)");
+                Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                    .bind(account.to_string())
+                    .bind(sqlx::types::Json(emails))
+                    .fetch_all(&mut *self.tx)
+                    .await?)
+            }
+            async fn invitation_budget(
+                &mut self,
+                lock: &crate::RightsLock,
+                at: OffsetDateTime,
+            ) -> Result<i64, StoreError> {
+                self.locks.check_change(lock)?;
+                let a = lock.account().to_string();
+                sqlx::query("DELETE FROM invitation_mail WHERE account_id=$1 AND sent_at<=$2")
+                    .bind(&a)
+                    .bind(at - time::Duration::hours(1))
+                    .execute(&mut *self.tx)
+                    .await?;
+                Ok(
+                    sqlx::query_scalar("SELECT 1000-count(*) FROM invitation_mail WHERE account_id=$1")
+                        .bind(a)
+                        .fetch_one(&mut *self.tx)
+                        .await?,
+                )
+            }
+            async fn insert_invitation(
+                &mut self,
+                lock: &crate::RightsLock,
+                rows: &[crate::InvitationMail],
+                at: OffsetDateTime,
+                create: bool,
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                let a = lock.account().to_string();
+                let end = at + time::Duration::days(7);
+                if create {
+                    let mut q = QueryBuilder::<$db>::new(
+                        "INSERT INTO invitation(id,account_id,name,email,profile_id,added_at,code_hash,expires_at,access_hash) ",
+                    );
+                    q.push_values(rows, |mut b, r| {
+                        let u = &r.user;
+                        b.push_bind(&u.id)
+                            .push_bind(&a)
+                            .push_bind(&u.name)
+                            .push_bind(&u.email)
+                            .push_bind(u.profile)
+                            .push_bind(at)
+                            .push_bind(r.hash.to_vec())
+                            .push_bind(end)
+                            .push_bind(r.access.as_ref().map(|s| s.expose().to_owned()));
+                    });
+                    q.build().execute(&mut *self.tx).await?;
+                } else {
+                    let mut q = QueryBuilder::<$db>::new("WITH v(id,token) AS (");
+                    q.push_values(rows, |mut b, r| {
+                        b.push_bind(&r.user.id).push_bind(r.hash.to_vec());
+                    });
+                    q.push(") UPDATE invitation SET code_hash=v.token,attempts=0,closed_at=NULL,expires_at=")
+                        .push_bind(end)
+                        .push(" FROM v WHERE invitation.id=v.id AND user_id IS NULL AND account_id=")
+                        .push_bind(&a)
+                        .build()
+                        .execute(&mut *self.tx)
+                        .await?;
+                }
+                let mut q = QueryBuilder::<$db>::new("INSERT INTO invitation_mail(account_id,sent_at) ");
+                q.push_values(rows, |mut b, _| {
+                    b.push_bind(&a).push_bind(at);
+                });
+                q.build().execute(&mut *self.tx).await?;
+                // The worker reconstructs the link from a nonce and the server key.
+                let mut q = QueryBuilder::<$db>::new(
+                    "INSERT INTO job(id,kind,payload,status,attempts,max_attempts,run_at,created_at) ",
+                );
+                q.push_values(rows, |mut b, r| {
+                    b.push_bind(JobId::new().to_string())
+                        .push_bind(crate::INVITATION_KIND)
+                        .push_bind(sqlx::types::Json(serde_json::json!({"nonce":r.nonce})))
+                        .push("'queued'")
+                        .push("0")
+                        .push("5")
+                        .push_bind(($time)(at))
+                        .push_bind(($time)(at));
+                });
+                q.build().execute(&mut *self.tx).await?;
+                Ok(())
+            }
+            async fn invitation(&mut self, hash: [u8; 32]) -> Result<Option<crate::Invitation>, StoreError> {
+                let row=sqlx::query("SELECT id,account_id,name,email,expires_at,access_hash FROM invitation WHERE code_hash=$1 AND user_id IS NULL AND closed_at IS NULL").bind(hash.to_vec()).fetch_optional(&mut *self.tx).await?;
+                row.map(|r| {
+                    Ok(crate::Invitation {
+                        id: r.try_get("id")?,
+                        account: r
+                            .try_get::<String, _>("account_id")?
+                            .parse()
+                            .map_err(|_| StoreError::Db("invalid account".into()))?,
+                        name: r.try_get("name")?,
+                        email: r.try_get("email")?,
+                        expires: r.try_get("expires_at")?,
+                        access: r.try_get::<Option<String>, _>("access_hash")?.map(Secret),
+                    })
+                })
+                .transpose()
+            }
+            async fn use_invitation(
+                &mut self,
+                lock: &crate::RightsLock,
+                hash: [u8; 32],
+                now: OffsetDateTime,
+            ) -> Result<Option<crate::Invitation>, StoreError> {
+                self.locks.check_change(lock)?;
+                if !$sqlite {
+                    sqlx::query("SELECT id FROM invitation WHERE account_id=$1 AND code_hash=$2 FOR UPDATE")
+                        .bind(lock.account().to_string())
+                        .bind(hash.to_vec())
+                        .fetch_optional(&mut *self.tx)
+                        .await?;
+                }
+                Ok(crate::DirectoryTx::invitation(self, hash)
+                    .await?
+                    .filter(|r| r.account == lock.account() && r.expires > now))
+            }
+            async fn wrong_code(&mut self, lock: &crate::RightsLock, id: &str) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                sqlx::query("UPDATE invitation SET attempts=attempts+1,code_hash=CASE WHEN attempts>=4 THEN NULL ELSE code_hash END WHERE account_id=$1 AND id=$2").bind(lock.account().to_string()).bind(id).execute(&mut *self.tx).await?;
+                Ok(())
+            }
+            async fn activate_member(
+                &mut self,
+                lock: &crate::RightsLock,
+                id: &str,
+                user: UserId,
+                at: OffsetDateTime,
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                let a = lock.account().to_string();
+                let u = user.to_string();
+                sqlx::query("INSERT INTO membership(account_id,user_id,profile_id,status,added_at,is_default)
+             SELECT account_id,$3,profile_id,'active',$4,NOT EXISTS(SELECT 1 FROM membership WHERE user_id=$3 AND is_default)
+             FROM invitation WHERE account_id=$1 AND id=$2 AND user_id IS NULL").bind(&a).bind(id).bind(&u).bind(at).execute(&mut *self.tx).await?;
+                sqlx::query("INSERT INTO group_member(account_id,user_id,group_id) SELECT account_id,$3,group_id FROM invitation_group WHERE account_id=$1 AND invitation_id=$2").bind(&a).bind(id).bind(&u).execute(&mut *self.tx).await?;
+                sqlx::query("DELETE FROM invitation_group WHERE invitation_id=$1")
+                    .bind(id)
+                    .execute(&mut *self.tx)
+                    .await?;
+                sqlx::query("UPDATE invitation SET code_hash=NULL,access_hash=NULL,user_id=$3 WHERE account_id=$1 AND id=$2").bind(a).bind(id).bind(u).execute(&mut *self.tx).await?;
+                Ok(())
+            }
+            async fn replace_link(
+                &mut self,
+                lock: &crate::RightsLock,
+                id: UserId,
+                hash: [u8; 32],
+                at: OffsetDateTime,
+            ) -> Result<bool, StoreError> {
+                self.locks.check_change(lock)?;
+                Ok(sqlx::query("UPDATE invitation SET code_hash=$3,attempts=0,expires_at=$4 WHERE account_id=$1 AND id=$2 AND user_id IS NULL AND closed_at IS NULL").bind(lock.account().to_string()).bind(id.to_string()).bind(hash.to_vec()).bind(at+time::Duration::days(7)).execute(&mut *self.tx).await?.rows_affected()==1)
+            }
             async fn invitation_aliases(
                 &mut self,
                 account: AccountId,
@@ -408,7 +649,7 @@ macro_rules! directory_tx {
                 ))
                 .bind(account.to_string())
                 .bind(sqlx::types::Json(&query.profiles))
-                .bind(query.viewer)
+                .bind(query.viewer).bind(query.sender)
                 .fetch_all(&mut *self.tx)
                 .await?
                 .into_iter()
@@ -417,7 +658,7 @@ macro_rules! directory_tx {
                         id: r.try_get("id")?,
                         name: r.try_get("name")?,
                         admin: r.try_get("admin")?,
-                        viewer: r.try_get("viewer")?,
+                        sender:r.try_get("sender")?,send:r.try_get("send")?,viewer: r.try_get("viewer")?,
                     })
                 })
                 .collect()
@@ -496,7 +737,7 @@ macro_rules! directory_tx {
                 let invites: Vec<_> = rows.iter().filter(|u| u.invited).collect();
                 if !invites.is_empty() {
                     let mut q = QueryBuilder::<$db>::new("WITH v(id,name,profile,closed) AS (");
-                    q.push_values(invites, |mut b, u| {
+                    q.push_values(&invites, |mut b, u| {
                         b.push_bind(&u.id)
                             .push_bind(&u.name)
                             .push_bind(u.profile)
@@ -509,7 +750,15 @@ macro_rules! directory_tx {
                                 .push_bind(&a)
                                 .build().execute(&mut *self.tx).await?;
                 }
-                if members.is_empty() {
+                if !invites.is_empty(){
+let ids:Vec<_>=invites.iter().map(|u|&u.id).collect();
+let sql=format!("DELETE FROM invitation_group WHERE account_id=$1 AND invitation_id IN ({})",crate::directory::Dialect($sqlite).values("$2"));
+sqlx::query(sqlx::AssertSqlSafe(sql)).bind(&a).bind(sqlx::types::Json(ids)).execute(&mut *self.tx).await?;
+let pairs:Vec<_>=invites.iter().flat_map(|u|u.groups.iter().map(move|g|(&u.id,g))).collect();
+let sql=if $sqlite{"INSERT INTO invitation_group(account_id,invitation_id,group_id) SELECT $1,value->>0,value->>1 FROM json_each($2)"}else{"INSERT INTO invitation_group(account_id,invitation_id,group_id) SELECT $1,value->>0,(value->>1)::bigint FROM jsonb_array_elements($2)"};
+sqlx::query(sql).bind(&a).bind(sqlx::types::Json(pairs)).execute(&mut *self.tx).await?;
+}
+if members.is_empty() {
                     return Ok(());
                 }
                 let mut q = QueryBuilder::<$db>::new("WITH v(id,profile,status) AS (");

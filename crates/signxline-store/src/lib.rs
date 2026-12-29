@@ -15,6 +15,7 @@ mod model;
 mod profiles;
 pub use directory::{
     DirectoryGroup, DirectoryPage, DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser,
+    INVITATION_KIND, Invitation, InvitationMail,
 };
 pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;

@@ -191,6 +191,7 @@ pub enum ContractType {
     MergeField,
     Money,
     NameValue,
+    NewUsersDefinition,
     Notarize,
     NotaryHost,
     NotaryRecipient,
@@ -5449,6 +5450,9 @@ impl ContractType {
                 ("name", Value),
                 ("originalValue", Value),
                 ("value", Value),
+            ],
+            T::NewUsersDefinition => &[
+                ("newUsers", List(T::UserInformation)),
             ],
             T::Notarize => &[
                 ("agreementAttribute", Value),

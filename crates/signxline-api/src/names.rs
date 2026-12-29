@@ -155,6 +155,11 @@ impl RequestBody for UserInformation {
     const CONTRACT: ContractType = ContractType::UserInformation;
 }
 #[derive(serde::Deserialize)]
+pub(crate) struct NewUsersDefinition(pub serde_json::Value);
+impl RequestBody for NewUsersDefinition {
+    const CONTRACT: ContractType = ContractType::NewUsersDefinition;
+}
+#[derive(serde::Deserialize)]
 pub(crate) struct UserInformationList(pub serde_json::Value);
 impl RequestBody for UserInformationList {
     const CONTRACT: ContractType = ContractType::UserInformationList;
@@ -866,6 +871,7 @@ mod tests {
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
             of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::NewUsersDefinition>("Users_PostUsers", &mut unknown),
             of::<super::UserInformationList>("Users_PutUsers", &mut unknown),
             of::<super::UserInfoList>("Users_DeleteUsers", &mut unknown),
             of::<super::UserInformation>("User_PutUser", &mut unknown),

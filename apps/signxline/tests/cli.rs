@@ -1324,3 +1324,39 @@ fn version_prints_crate_version() {
         format!("signxline {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[test]
+fn works_without_mail() {
+    let s = setup();
+    let mut cfg = std::fs::read_to_string(&s.cfg).unwrap();
+    cfg.push_str("hosts:\n  oauth: [auth.example.org]\n");
+    std::fs::write(&s.cfg, cfg).unwrap();
+    let id = UserId::new().to_string();
+    let url = format!("sqlite://{}", s.dir.path().join("db.sqlite").display());
+    tokio::runtime::Runtime::new().unwrap().block_on(async{
+    let pool=sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::query("INSERT INTO invitation(id,account_id,name,email,profile_id,added_at)
+    SELECT $1,account_id,'Guest','guest@example.org',id,$2 FROM permission_profile WHERE account_id=$3 AND builtin='sender'")
+    .bind(&id).bind(OffsetDateTime::now_utc()).bind(&s.account).execute(&pool).await.unwrap();
+    pool.close().await;
+    });
+    let args = ["user", "activate", "--account", &s.account, "--user", &id];
+    let first = ok(&s.cfg, &args);
+    let second = ok(&s.cfg, &args);
+    assert_ne!(first, second);
+    assert!(second.contains("://auth.example.org/oauth/activate#"));
+    s.store(async |store| {
+        let mut tx = store.begin().await.unwrap();
+        for (link, live) in [(first, false), (second, true)] {
+            let token = link.trim().split_once('#').unwrap().1;
+            assert_eq!(token.len(), 43);
+            assert_eq!(
+                tx.invitation(signxline_oauth::random::hash(token))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                live
+            );
+        }
+    });
+}

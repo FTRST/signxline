@@ -319,3 +319,19 @@ fn escape(text: &str) -> String {
 fn one_line(text: &str) -> String {
     text.replace(breaks_line, " ")
 }
+
+pub fn activation(to: &str, name: &str, account: &str, link: &str, message_id: String) -> Message {
+    let blocks=[
+Block::Paragraph(format!("You have been invited to join {} on signxline.",one_line(account))),
+Block::Paragraph("Open this link within seven days. If you were given an access code, have it ready. If you did not expect this invitation, ignore this email.".into()),
+Block::Link("Review invitation",link),
+];
+    Message {
+        to: one_line(to),
+        to_name: one_line(name),
+        subject: "Your invitation to signxline".into(),
+        text: text(&blocks),
+        html: html(&blocks),
+        message_id,
+    }
+}

@@ -2195,6 +2195,14 @@ forward_tx! {DirectoryTx,
         Ok(rows)
     }
 }
+invited_emails_any_status(account:AccountId,emails:&[String])->Result<Vec<(String,String,bool)>,StoreError>;
+invitation_budget(lock:&RightsLock,at:OffsetDateTime)->Result<i64,StoreError>;
+insert_invitation(lock:&RightsLock,rows:&[signxline_store::InvitationMail],at:OffsetDateTime,create:bool)->Result<(),StoreError>;
+invitation(hash:[u8;32])->Result<Option<signxline_store::Invitation>,StoreError>;
+use_invitation(lock:&RightsLock,hash:[u8;32],now:OffsetDateTime)->Result<Option<signxline_store::Invitation>,StoreError>;
+wrong_code(lock:&RightsLock,id:&str)->Result<(),StoreError>;
+activate_member(lock:&RightsLock,id:&str,user:UserId,at:OffsetDateTime)->Result<(),StoreError>;
+replace_link(lock:&RightsLock,id:UserId,hash:[u8;32],at:OffsetDateTime)->Result<bool,StoreError>;
 invitation_aliases(account:AccountId,ids:&[String])->Result<Vec<(String,String)>,StoreError>;
 resolve_user(account:AccountId,given:signxline_core::UserId)->Result<Option<signxline_core::UserId>,StoreError>;
 active_admins(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;

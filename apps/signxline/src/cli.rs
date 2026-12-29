@@ -138,6 +138,13 @@ pub enum AccountCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum UserCommand {
+    /// Replace an open invitation link and print it for private delivery.
+    Activate {
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        account: AccountId,
+    },
     Create {
         #[arg(long)]
         email: String,
@@ -548,6 +555,40 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .await
                 .map_err(Failure::other)?;
                 println!("{id}");
+                Ok(())
+            }
+            Command::User {
+                command: UserCommand::Activate { user, account },
+            } => {
+                use signxline_oauth::{Clock, SystemClock, random};
+                let token = random::token();
+                let link = crate::worker::activation_link(&app, &token)
+                    .ok_or_else(|| Failure::other("No OAuth host"))?;
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let lock = tx.change_rights(account).await.map_err(Failure::other)?;
+                let at = SystemClock.now();
+                if !tx
+                    .replace_link(&lock, user, random::hash(token.expose()), at)
+                    .await
+                    .map_err(Failure::other)?
+                {
+                    return Err(Failure::other("No open invitation"));
+                }
+                tx.audit_directory(
+                    &lock,
+                    &[signxline_store::AccountChange {
+                        account_id: account,
+                        at,
+                        actor: None,
+                        client_ip: None,
+                        action: "user.activation_link".into(),
+                        details: serde_json::json!({"userId":user}),
+                    }],
+                )
+                .await
+                .map_err(Failure::other)?;
+                tx.commit().await.map_err(Failure::other)?;
+                println!("{}", link.expose());
                 Ok(())
             }
             Command::User {

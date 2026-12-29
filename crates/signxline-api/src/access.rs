@@ -107,6 +107,7 @@ pub(crate) fn least(op: Operation) -> Need {
         | ConnectHmacDeleteConnectSecret
         | SettingsPutSettings
         | AccountPasswordRulesPutAccountPasswordRules
+        | UsersPostUsers
         | UsersPutUsers
         | UsersDeleteUsers
         | GroupsPostGroups

@@ -1969,6 +1969,9 @@ fn case(op: Operation) -> Case {
             Case::new(Method::GET, "/settings/tabs", AccountRead)
         }
         Operation::UsersGetUsers => Case::new(Method::GET, "/users", AccountRead),
+        Operation::UsersPostUsers => Case::new(Method::POST, "/users", AdminOnly).body(
+            |id| json!({"newUsers":[{"userName":"Guest","email":format!("{id}@example.org")}]}),
+        ),
         Operation::UsersPutUsers => {
             Case::new(Method::PUT, "/users", AdminOnly).body(|id| json!({"users":[{"userId":id}]}))
         }

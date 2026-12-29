@@ -400,6 +400,10 @@
   method: get
   path: /v2.1/accounts/{accountId}/users
   docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/list/
+- operationId: Users_PostUsers
+  method: post
+  path: /v2.1/accounts/{accountId}/users
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/users/users/create/
 - operationId: Users_PutUsers
   method: put
   path: /v2.1/accounts/{accountId}/users
