@@ -353,8 +353,8 @@ Each is listed in `build.rs`, in `generate_handler!` and in the capability file;
 | `open_dropped(token)` | Opens a file dropped on the window; the page never sees its path (§7.3) |
 | `document()` | What the page shows: name without folder, pages, fields, unsaved or not |
 | `page_image(document, page, width)` | PNG of a page of the prepared file, as `ipc::Response` bytes. `document` is the ID that `document()` gives: a request for another document answers `NoDocument` |
-| `set_values(document, values)` | The current field values and placed items; marks the document unsaved, also when it refuses them |
-| `set_signature(which, png)` | The signature or initials PNG for this run (decoded by the worker at build). One that is refused also drops the one before, so that nothing is signed with an image the person replaced |
+| `set_values(document, values)` | The current field values and placed items; marks the document unsaved, also when it refuses them or when others come during an update, which aren't kept |
+| `set_signature(which, png)` | The signature or initials PNG for this run (decoded by the worker at build). One that is refused, or another one that comes during an update, also drops the one before, so that nothing is signed with an image the person replaced |
 | `close_document(force)` | Closes; refused while unsaved unless `force` |
 | `save_copy(document, seal, passphrase?)` | Builds the copy (§4), shows the save dialog, checks the target (§3), writes it. `document` is the ID that `document()` gives. The document then counts as saved, unless the person went on working since the build began. While the page has values that `set_values` refused, nothing is saved |
 | `seal_key()` | Whether a key exists, its subject, issuer and expiry |

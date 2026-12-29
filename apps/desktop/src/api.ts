@@ -144,7 +144,8 @@ export type SaveError =
         | "updating"
         // A copy is being written already.
         | "saving"
-        // The app refused the last values, so the copy would lack them.
+        // The app refused the last values, or they came during an update. So the
+        // copy would lack them.
         | "refused"
         | "tooLarge"
         | "tooComplex"
@@ -153,7 +154,8 @@ export type SaveError =
         | "isOriginal"
         | "unwritable";
     }
-  // It is used, but there is none: never made, or the last one was refused.
+  // It is used, but there is none: never made, or the last one was refused or
+  // came during an update.
   | { kind: "noImage"; which: "signature" | "initials" }
   // This can't be drawn: the group of a field, or an index in `Values.placed`.
   | { kind: "unusable"; field: string }
@@ -230,13 +232,15 @@ export function pageImage(document: number, page: number, width: number): Promis
 }
 
 // `document` is the id of the view that the values belong to. Values that are
-// refused aren't kept, and the document counts as unsaved.
+// refused aren't kept, and the document counts as unsaved. The same goes for other
+// values than before that come during an update ("updating").
 export function setValues(document: number, values: Values): Promise<void> {
   return invoke("set_values", { document, values });
 }
 
 // The app keeps the image until it ends. At most 4 MiB. One that is refused isn't
-// kept, and neither is the one before.
+// kept, and neither is the one before. The same goes for another image than before
+// that comes during an update ("updating").
 export function setSignature(which: "signature" | "initials", png: Uint8Array): Promise<void> {
   return invoke("set_signature", { which, png: Array.from(png) });
 }

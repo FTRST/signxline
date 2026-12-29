@@ -341,7 +341,8 @@ struct Open {
     unsaved: bool,
     /// How often [`Self::note_change`] was called.
     changes: u64,
-    /// The last values were refused, so the page has work that isn't here.
+    /// The last values were refused or came during an update, so the page has work
+    /// that isn't here.
     refused: bool,
 }
 
@@ -602,10 +603,11 @@ impl Documents {
         Ok(OpenOutcome::Opened)
     }
 
-    /// Keeps what the person filled in and placed. If any of it can't be, or it
-    /// couldn't be read (`None`), the values stay as they are. But then the page
-    /// has work that isn't here, so the document counts as unsaved, and no copy
-    /// can be made until values are accepted. `document` is the ID that the page
+    /// Keeps what the person filled in and placed. If any of it can't be, it
+    /// couldn't be read (`None`) or an update is replacing the app, the values stay
+    /// as they are. But then the page has work that isn't here, so the document
+    /// counts as unsaved, and no copy can be made until values are accepted. The
+    /// same values as before are no work. `document` is the ID that the page
     /// has: what was meant for another document, a signature perhaps, must not get
     /// on this one.
     pub(crate) fn set_values(
@@ -614,8 +616,17 @@ impl Documents {
         values: Option<Values>,
     ) -> Result<(), DocumentError> {
         let mut state = self.lock();
-        state.check_held()?;
+        let held = state.check_held();
         let open = state.open.as_mut().filter(|open| open.id == document);
+        if held.is_err() {
+            if let Some(open) = open
+                && values.as_ref() != Some(&open.values)
+            {
+                open.refused = true;
+                open.note_change();
+            }
+            return held;
+        }
         let open = open.ok_or(DocumentError::NoDocument)?;
         let Some(values) = values.filter(|values| open.accepts(values)) else {
             open.refused = true;
@@ -634,26 +645,27 @@ impl Documents {
     }
 
     /// Keeps an image until the app ends. A worker decodes it, not the app. If it is
-    /// refused, the one before goes too: the person replaced it, so nothing may be
-    /// signed with it any more.
+    /// refused, or comes while an update replaces the app, the one before goes all
+    /// the same: the person replaced it, so nothing may be signed with it any more.
     pub(crate) fn set_signature(&self, which: Which, png: Vec<u8>) -> Result<(), DocumentError> {
         let is_usable = !png.is_empty() && png.len() <= MAX_IMAGE;
         let png = is_usable.then_some(png);
         let mut state = self.lock();
-        state.check_held()?;
+        let held = state.check_held();
         let state = &mut *state;
         let kept = match which {
             Which::Signature => &mut state.signature,
             Which::Initials => &mut state.initials,
         };
         if *kept != png {
-            *kept = png;
+            *kept = png.filter(|_| held.is_ok());
             if let Some(open) = &mut state.open
                 && open.uses(which)
             {
                 open.note_change();
             }
         }
+        held?;
         if is_usable {
             Ok(())
         } else {
@@ -1561,11 +1573,72 @@ pub(crate) mod tests {
         assert_eq!(documents.set_values(id + 1, None), no_document);
         assert!(!is_unsaved(&documents));
 
-        // Nor does anything change while an update replaces the app.
+        // Nor may what comes while an update replaces the app be lost.
         assert!(documents.hold());
         let updating = Err(DocumentError::Updating);
         assert_eq!(documents.set_values(id, None), updating);
+        assert!(is_unsaved(&documents));
+    }
+
+    /// If the update fails, the page sends its work again. Until then no copy may
+    /// be made without it.
+    #[test]
+    fn values_that_come_during_an_update_are_not_left_out() {
+        let updating = Err(DocumentError::Updating);
+        let documents = form();
+        let id = id(&documents);
+        let before = kept(&documents);
+        let later = changed(&documents, "name", text("Ada"));
+
+        // Neither is work on this document.
+        assert!(documents.hold());
+        assert_eq!(set(&documents, before.clone()), updating);
+        assert_eq!(documents.set_values(id + 1, None), updating);
         assert!(!is_unsaved(&documents));
+        documents.release();
+        drop(documents.begin_copy(id).unwrap());
+
+        assert!(documents.hold());
+        assert_eq!(set(&documents, later.clone()), updating);
+        assert!(kept(&documents) == before);
+        assert_eq!(documents.close(false), (CloseOutcome::Unsaved, false));
+        documents.release();
+        let error = documents.begin_copy(id).err();
+        assert_eq!(error, Some(SaveError::Refused));
+        assert!(!documents.hold(), "unsaved work");
+
+        assert_eq!(set(&documents, later), Ok(()));
+        drop(documents.begin_copy(id).unwrap());
+    }
+
+    #[test]
+    fn an_image_that_comes_during_an_update_replaces_the_one_before() {
+        let updating = Err(DocumentError::Updating);
+        let documents = form();
+        change(&documents, "sign", FieldValue::Signature(true)).unwrap();
+        let which = Which::Signature;
+        for which in [which, Which::Initials] {
+            documents.set_signature(which, vec![1]).unwrap();
+        }
+        mark_saved(&documents);
+
+        assert!(documents.hold());
+        assert_eq!(documents.set_signature(which, vec![1]), updating);
+        assert!(documents.view().unwrap().has_signature, "the same image");
+        let result = documents.set_signature(Which::Initials, vec![2]);
+        assert_eq!(result, updating);
+        assert!(!is_unsaved(&documents), "the initials aren't used");
+        assert_eq!(documents.set_signature(which, vec![2]), updating);
+        assert!(is_unsaved(&documents));
+        let view = documents.view().unwrap();
+        assert!(!view.has_signature && !view.has_initials);
+        documents.release();
+
+        let id = id(&documents);
+        let error = documents.begin_copy(id).err();
+        assert_eq!(error, Some(SaveError::NoImage { which }));
+        documents.set_signature(which, vec![2]).unwrap();
+        assert_eq!(documents.begin_copy(id).unwrap().images, [[2]]);
     }
 
     #[test]

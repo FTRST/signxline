@@ -504,8 +504,12 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
 - `may_close` becomes a closure in the updater's options that reads
   `Documents`: `None` while unsaved or `saving`. Otherwise it returns a
   guard, and until that is dropped (the update failed) or the app starts
-  again, opening and changing a document answer `Updating`. The test in
-  `update.rs` that sets it keeps its assertion.
+  again, opening and changing a document answer `Updating`. Values and images
+  that come meanwhile aren't kept, but they are work that the app doesn't have:
+  other values count as refused ones, and another image takes the one before
+  away. So after a failed update no copy is made with what the person replaced.
+  Closing the window asks if there are other values, or another image that the
+  document uses. The test in `update.rs` that sets it keeps its assertion.
 - The window's `CloseRequested`, and `RunEvent::ExitRequested` without a code
   (in `run()`): while unsaved, `prevent_close()` or `prevent_exit()`, and send
   `CloseAsked`. The second is a precaution: with Tauri 2.13 it comes only
@@ -580,8 +584,8 @@ Spec §3 step 6, §4.1 step 2.
 - `fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()>`: a
   temporary file in the target's folder (`tempfile::Builder` with
   `permissions(0o666)`, so the kernel applies the umask as for any new
-  file; on Windows there are no permissions to set), `sync_all`, then
-  `persist`. On failure the temporary file is removed. A target that is
+  file, or `0o600` when it replaces a file; on Windows there are no
+  permissions to set), `sync_all`, then `persist`. On failure the temporary file is removed. A target that is
   replaced hands on its permission bits (Linux, macOS); if the new file has
   another group, that group and the others get only what both had. Task 7 adds
   a `Mode`.
@@ -854,7 +858,9 @@ Spec §3 steps 2 and 3, §7.2.
   didn't take the last values. The page then asks `get_update_state` until it is
   neither `downloading` nor `installing`: the update failed, and only now the
   page sends all values again. Until they are accepted it saves nothing. If the
-  update succeeds, the app restarts instead.
+  update succeeds, the app restarts instead. It asks once a second, one call at
+  a time. From `updating` until the values are accepted, all inputs and placed
+  items are locked and `strings.updating` says why.
 - After `saved`, the page reads `document()` again: the document can still be
   unsaved, because the person went on working.
 - Saving with an empty required field asks first.
@@ -871,10 +877,12 @@ Spec §3 steps 2 and 3, §7.2.
   - `values.test.ts`: two quick changes send at most two calls, the last
     with both; a save waits for the call in flight and for the one after it;
     after `updating`, nothing is sent and nothing is saved while the state is
-    `downloading` or `installing`; once it is `failed`, all values are sent
-    again, and a save waits for their answer.
-  - `DocumentView.test.ts`: the required prompt before saving; the
-    `unusable` block before saving; `refused`, `noImage` and `unusable` (a
+    `downloading` or `installing`; once it is neither, all values are sent
+    again, and a save waits for their answer. The state is asked for once a
+    second (fake timers), and never while a call is in flight.
+  - `DocumentView.test.ts`: after `updating`, the inputs are locked and the
+    message is shown, until the values are accepted; the required prompt
+    before saving; the `unusable` block before saving; `refused`, `noImage` and `unusable` (a
     field, a placed item) each show their text, and `unusable` its mark;
     after `saved`, a document that is still unsaved is shown as such.
 - [ ] **Step 2:** Run them. Expected: FAIL.

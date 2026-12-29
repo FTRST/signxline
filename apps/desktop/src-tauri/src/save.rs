@@ -44,11 +44,12 @@ pub(crate) enum SaveError {
     /// A copy is being written already.
     #[error("Saving")]
     Saving,
-    /// The page has work that the app refused, so a copy would lack it.
+    /// The page has work that the app refused, or that came during an update, so a
+    /// copy would lack it.
     #[error("Refused")]
     Refused,
     /// The signature or the initials are used, but there are none: never made, or
-    /// the last ones were refused.
+    /// the last ones were refused or came during an update.
     #[error("NoImage")]
     NoImage { which: Which },
     /// This can't be drawn.
@@ -588,6 +589,9 @@ mod tests {
             (0o604, 0o600),
             (0o600, 0o600),
             (0o666, 0o666),
+            (0o750, 0o700),
+            (0o755, 0o755),
+            (0o646, 0o644),
         ] {
             let replaced = Rights { mode, group: 7 };
             assert_eq!(replaced.handed_on(7), mode);
@@ -612,6 +616,7 @@ mod tests {
                 .iter()
                 .map(|group| group.as_raw()),
         );
+        let mut others = 0;
         for group in groups {
             fs::write(&target, "old").unwrap();
             if chown(&target, None, Some(group)).is_err() {
@@ -622,7 +627,9 @@ mod tests {
             let found = fs::metadata(&target).unwrap();
             let expected = if group == own { 0o664 } else { 0o644 };
             assert_eq!((found.gid(), found.mode() & 0o7777), (own, expected));
+            others += u32::from(group != own);
         }
+        println!("groups tried other than the file's own: {others}");
     }
 
     #[tokio::test]
