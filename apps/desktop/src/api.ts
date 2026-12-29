@@ -117,7 +117,7 @@ export interface DocumentView {
   hasInitials: boolean;
 }
 
-// What open_document, page_image, set_values and set_signature throw.
+// What open_document, open_dropped, page_image, set_values and set_signature throw.
 export interface DocumentError {
   kind:
     | "password"
@@ -204,12 +204,21 @@ export interface KeyError {
 
 export type KeyOutcome = "done" | "cancelled" | "noKey";
 
-export type OpenOutcome = "opened" | "cancelled" | "unsaved";
+export type OpenOutcome =
+  | "opened"
+  | "cancelled"
+  | "unsaved"
+  // Only from openDropped: the token is of no file any more.
+  | "gone";
 
 export type CloseOutcome = "closed" | "unsaved" | "saving";
 
-// The user wants to end the app, and there is unsaved work.
-export type Notice = { kind: "closeAsked" };
+export type Notice =
+  // The user wants to end the app, and there is unsaved work.
+  | { kind: "closeAsked" }
+  // A file came from the file manager, from a second start of the app, or was dropped
+  // on the window. The page calls openDropped with the token.
+  | { kind: "arrived"; token: string };
 
 export function pageReady(): Promise<void> {
   return invoke("page_ready");
@@ -259,6 +268,15 @@ export function licences(): Promise<string | null> {
 // closeDocument(true) gives up.
 export function openDocument(): Promise<OpenOutcome> {
   return invoke("open_document");
+}
+
+// Opens the file of the notice "arrived". On "unsaved", the page asks the user. The
+// token still works then: after closeDocument(true), the page calls this again. The
+// same goes for the error "updating", once the update has failed. After any other answer
+// the token is used up. "gone" means that it was before, or that too many files came
+// after this one: there is nothing to open, and nothing to ask.
+export function openDropped(token: string): Promise<OpenOutcome> {
+  return invoke("open_dropped", { token });
 }
 
 // null if no document is open.

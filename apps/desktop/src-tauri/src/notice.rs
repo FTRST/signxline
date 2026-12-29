@@ -16,6 +16,9 @@ const MAX_KEPT: usize = 8;
 pub(crate) enum Notice {
     /// The person wants to end the app, and there is unsaved work.
     CloseAsked,
+    /// A file came from outside. The page gets no path: `open_dropped` takes the
+    /// token.
+    Arrived { token: String },
     #[cfg(test)]
     Numbered { number: usize },
 }

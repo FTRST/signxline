@@ -19,6 +19,7 @@
     "allow-make-seal-key",
     "allow-open-document",
     "allow-open-download-page",
+    "allow-open-dropped",
     "allow-page-error",
     "allow-page-image",
     "allow-page-ready",

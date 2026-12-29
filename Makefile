@@ -301,9 +301,11 @@ ifeq ($(shell uname -s),Linux)
 DESKTOP_SCREEN := env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a
 endif
 
-# Start the built app and check that its page works.
+# Start the built app and check that its page works. Then start it twice, and check that
+# the second start ends by itself and the first one goes on.
 desktop-start-test:
 	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/start-test.mjs "$(DESKTOP_EXECUTABLE)"
+	cd $(DESKTOP) && $(DESKTOP_SCREEN) node release/open-test.mjs "$(DESKTOP_EXECUTABLE)"
 
 # Build the app twice, install the first one, and let it update itself. On Linux it only
 # has to find the new version. On Windows this installs signxline for the current user

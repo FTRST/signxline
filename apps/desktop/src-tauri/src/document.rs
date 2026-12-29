@@ -104,6 +104,8 @@ pub(crate) enum OpenOutcome {
     Cancelled,
     /// There is unsaved work, which stays as it is.
     Unsaved,
+    /// The token of a file from outside is of no file any more.
+    Gone,
 }
 
 /// What became of a request to close the document.

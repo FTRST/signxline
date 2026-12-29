@@ -869,6 +869,9 @@ it doesn't do that before.
   forwards, and ignored if that isn't absolute. Anything else is ignored. The window is
   shown and focused either way. The file is looked at on a thread of its own, because
   the callback can run on the window's thread.
+- Known limits of the plugin on Linux, for the pull request: a second start waits without
+  a limit for a first app that is stopped as a whole, and it ends with an error and
+  without a window if the first app ends just then.
 - **Not on macOS.** The system itself brings the running app to the front, and hands files
   over as below. That holds for the Finder, the Dock and `open`. Whoever starts the
   program inside the bundle, or uses `open -n`, gets a second app (spec §8 point 2). The
@@ -905,7 +908,8 @@ it doesn't do that before.
 - macOS: `RunEvent::Opened { urls }`: the first `file:` URL that converts
   to a path is handed on.
 - Drops: `WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. })`: exactly
-  one path, else ignored.
+  one path, and a regular file is there, else ignored: with unsaved work, the page would
+  ask to give it up for something that can't be opened. The same goes for `Opened`.
 - `Arrivals` (Tauri state): a map from an opaque token (32 hex digits,
   `rand`) to a path, at most 8 entries, oldest dropped first. Handing on a
   path stores it and sends `Notice::Arrived { token }`. If the same path is still waiting,

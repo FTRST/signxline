@@ -42,7 +42,16 @@ import { fileURLToPath } from "node:url";
 
 import { cleanDeb } from "./clean-deb.mjs";
 import { hasMarker, MARKER } from "./find-marker.mjs";
-import { end, launch, LOG, stopOnSignals, TIME, waitFor, xdgFolders } from "./lib/app.mjs";
+import {
+  deadBus,
+  end,
+  launch,
+  LOG,
+  stopOnSignals,
+  TIME,
+  waitFor,
+  xdgFolders,
+} from "./lib/app.mjs";
 import { attempt, isMain, oneLine, report } from "./lib/cli.mjs";
 import { decodeUtf8 } from "./lib/data.mjs";
 import { decodePublicKey, decodeSignature, verifySignature } from "./lib/minisign.mjs";
@@ -501,7 +510,7 @@ function linux({ root, home }) {
     configs: [],
     cases: NOTICE_CASES,
     executable: join(folder, "usr", "bin", PROGRAM),
-    env: { ...process.env, ...xdgFolders(home) },
+    env: { ...process.env, ...xdgFolders(home), ...deadBus(home) },
     check() {
       if (process.arch !== "x64") {
         throw new Error("the package for Linux is made on x86-64 only");

@@ -145,7 +145,11 @@ make desktop-start-test \
 ```
 
 Close signxline before this test on macOS and Windows. There the tested app
-writes to the same log as any other one.
+writes to the same log as any other one. On Windows, a running signxline would
+also take the starts of the test, and the tested app would end at once.
+
+On Linux, the test needs `/usr/bin/dbus-daemon`, which is in the package `dbus`.
+It starts a session bus of its own with it, so signxline can stay open.
 
 ### The update test
 
@@ -157,7 +161,8 @@ in a folder of their own, `src-tauri/target/update-test`.
 
 - **On Windows, it installs signxline for the current user, and removes it at
   the end.** There is no other way to test the real installer. It refuses to
-  start if signxline is installed. Don't install signxline while it runs.
+  start if signxline is installed. Don't install signxline while it runs, and close
+  one that you have built yourself: it would take the starts of the test.
 - **On macOS,** it installs into a temporary folder. What the web view keeps
   in `~/Library` stays there.
 - **On Linux,** the app doesn't install updates. The test only checks that

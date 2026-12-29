@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     "make_seal_key",
     "open_document",
     "open_download_page",
+    "open_dropped",
     "page_error",
     "page_image",
     "page_ready",

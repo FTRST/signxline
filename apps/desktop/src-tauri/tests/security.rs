@@ -453,6 +453,8 @@ fn args(command: &str) -> Value {
         "close_document" => json!({ "force": false }),
         "import_seal_key" => json!({ "filePassword": "", "passphrase": "0123456789" }),
         "make_seal_key" => json!({ "name": "A Test", "email": null, "passphrase": "0123456789" }),
+        // No file has this one.
+        "open_dropped" => json!({ "token": "0".repeat(32) }),
         "page_error" => json!({ "text": "from a test" }),
         "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
         "save_copy" => json!({ "document": 1, "seal": false, "passphrase": null }),
@@ -555,6 +557,18 @@ fn document_commands_answer() {
     for content in ["test-form", "secret-value-1"] {
         assert!(!log.contains(content), "{content} is in the log");
     }
+}
+
+/// The page can't open anything with a token that the app didn't give it.
+#[test]
+fn open_dropped_answers() {
+    let app = TestApp::start();
+    let token = json!({ "token": "0123456789abcdef0123456789abcdef" });
+    assert_eq!(app.call("open_dropped", token), Ok(json!("gone")));
+    assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    assert!(!log.contains("0123456789abcdef"), "the token is in the log");
 }
 
 #[test]

@@ -20,6 +20,7 @@ use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, Runtime, State};
 use time::OffsetDateTime;
 
+use crate::arrivals::Arrivals;
 use crate::dialogs::Dialogs;
 use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, Values, View, Which};
 use crate::notice::{Notice, Notices};
@@ -130,6 +131,7 @@ impl Limit {
 /// Everything that the commands in this file log for the page.
 pub(crate) struct PageLog {
     ready: AtomicBool,
+    document_ready: AtomicBool,
     errors: Limit,
     warnings: Limit,
 }
@@ -138,6 +140,7 @@ impl Default for PageLog {
     fn default() -> Self {
         Self {
             ready: AtomicBool::new(false),
+            document_ready: AtomicBool::new(false),
             errors: Limit::new("page errors", MAX_ERRORS),
             warnings: Limit::new("warnings about commands", MAX_WARNINGS),
         }
@@ -149,6 +152,14 @@ impl PageLog {
     fn ready(&self) {
         if !self.ready.swap(true, Ordering::Relaxed) {
             tracing::info!("page ready");
+        }
+    }
+
+    /// The first image of a page was made. Once per start, and without a word about
+    /// the document. `release/open-test.mjs` will wait for this line.
+    fn document_ready(&self) {
+        if !self.document_ready.swap(true, Ordering::Relaxed) {
+            tracing::info!("document ready");
         }
     }
 
@@ -336,6 +347,48 @@ async fn pick_and_open<R: Runtime>(app: &AppHandle<R>) -> Result<OpenOutcome, Do
     }
 }
 
+/// Opens a file that came from outside, by the token in the notice `Arrived`. The page
+/// never gets its path.
+#[tauri::command]
+pub(crate) async fn open_dropped<R: Runtime>(
+    app: AppHandle<R>,
+    token: String,
+) -> Result<OpenOutcome, DocumentError> {
+    let result = take_and_open(&app, token).await;
+    logged(&app.state::<PageLog>(), "open_dropped", result)
+}
+
+async fn take_and_open<R: Runtime>(
+    app: &AppHandle<R>,
+    token: String,
+) -> Result<OpenOutcome, DocumentError> {
+    let arrivals = app.state::<Arrivals>();
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    // Before the question about unsaved work: else the person could give it up for a
+    // file that can't be opened any more.
+    if !arrivals.knows(&token) {
+        return Ok(OpenOutcome::Gone);
+    }
+    if !documents.may_open()? {
+        return Ok(OpenOutcome::Unsaved);
+    }
+    // Out before the file is opened, so that two calls at once don't both open it.
+    let Some(path) = arrivals.take(&token) else {
+        return Ok(OpenOutcome::Gone);
+    };
+    let result = documents.open_file(&workers, path.clone()).await;
+    // Work or an update began while the file was prepared. As above, the page can try
+    // again after that.
+    if matches!(
+        result,
+        Ok(OpenOutcome::Unsaved) | Err(DocumentError::Updating)
+    ) {
+        arrivals.put_back(token, path);
+    }
+    result
+}
+
 /// None if no document is open. Not on the window's thread, because it copies
 /// every field.
 #[tauri::command(async)]
@@ -354,6 +407,9 @@ pub(crate) async fn page_image(
     width: u32,
 ) -> Result<Response, DocumentError> {
     let result = documents.page_image(&workers, document, page, width).await;
+    if result.is_ok() {
+        log.document_ready();
+    }
     logged(&log, "page_image", result).map(Response::new)
 }
 
@@ -534,8 +590,13 @@ pub(crate) fn watch(
 
 #[cfg(test)]
 mod tests {
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+
     use super::*;
+    use crate::document::tests::{id, one_page, saved};
     use crate::log;
+    use crate::test_pdfs::save_classic;
+    use crate::worker::tests::workers;
 
     #[test]
     fn page_errors_are_limited() {
@@ -582,6 +643,60 @@ mod tests {
         // Each has its own limit, so the warnings don't hide an error.
         page.error("an error");
         assert!(log::testing::take().ends_with("page error: an error\n"));
+    }
+
+    #[test]
+    fn document_ready_is_logged_once() {
+        log::testing::install();
+        log::testing::take();
+
+        let page = PageLog::default();
+        for _ in 0..50 {
+            page.document_ready();
+        }
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let end = " INFO signxline_desktop_lib::commands: document ready\n";
+        assert!(text.ends_with(end), "{text}");
+
+        // The other line is still to come.
+        page.ready();
+        assert!(log::testing::take().ends_with(": page ready\n"));
+    }
+
+    /// Here and not in `tests/security.rs`, whose log is that of all its apps.
+    #[tokio::test]
+    async fn only_an_image_makes_the_document_ready() {
+        log::testing::install();
+        let app = mock_builder().build(mock_context(noop_assets())).unwrap();
+        app.manage(PageLog::default());
+        app.manage(Documents::default());
+        app.manage(workers());
+        let documents = app.state::<Documents>();
+        let (_dir, path) = saved(&save_classic(one_page()));
+        let result = documents.open_file(&app.state::<Workers>(), path).await;
+        assert_eq!(result, Ok(OpenOutcome::Opened));
+        let id = id(&documents);
+        log::testing::take();
+
+        let image = |document: u32, page: u32| {
+            page_image(app.state(), app.state(), app.state(), document, page, 100)
+        };
+        // A page that isn't there, and another document.
+        assert_eq!(image(id, 2).await.err(), Some(DocumentError::Refused));
+        let other = image(id + 1, 1).await.err();
+        assert_eq!(other, Some(DocumentError::NoDocument));
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        let is_failure = |line: &str| line.contains(": page_image failed: ");
+        assert!(text.lines().all(is_failure), "{text}");
+
+        for _ in 0..2 {
+            assert!(image(id, 1).await.is_ok());
+        }
+        let text = log::testing::take();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.ends_with(": document ready\n"), "{text}");
     }
 
     #[test]

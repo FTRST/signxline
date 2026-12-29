@@ -1,6 +1,7 @@
 //! The signxline desktop app.
 #![forbid(unsafe_code)]
 
+mod arrivals;
 mod commands;
 #[doc(hidden)]
 pub mod dialogs;
@@ -26,6 +27,7 @@ pub mod workers;
 
 use std::sync::Arc;
 
+use arrivals::Arrivals;
 use commands::{PageLog, UrlOpener};
 use dialogs::{Dialogs, SystemDialogs};
 use document::Documents;
@@ -35,8 +37,8 @@ use settings::SettingsStore;
 use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{
-    AppHandle, Builder, Config, Manager, RunEvent, Runtime, Url, WebviewUrl, WebviewWindowBuilder,
-    WindowEvent,
+    AppHandle, Builder, Config, DragDropEvent, Manager, RunEvent, Runtime, Url, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
 use workers::{Deadlines, WorkerCommand, Workers};
@@ -52,6 +54,16 @@ pub struct Hooks<R: Runtime> {
 /// Opens the window and returns when the app is closed.
 pub fn run() -> tauri::Result<()> {
     let mut builder = Builder::default();
+    // The first plugin, so that a second start ends before it does anything else. Not in
+    // `configure`: an app of the tests must not end because another one runs.
+    //
+    // Not on macOS, where the system itself keeps to one app. The plugin's socket has a
+    // fixed place in `/tmp` there. Another user of the computer could take it first, and
+    // the app would then give that user its arguments and end.
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(arrivals::second_start));
+    }
     // The other systems have no menu.
     if cfg!(target_os = "macos") {
         builder = builder.menu(macos_menu).on_menu_event(|app, event| {
@@ -70,7 +82,12 @@ pub fn run() -> tauri::Result<()> {
         },
     )
     .build(tauri::generate_context!())?;
+    arrivals::first_start(app.handle());
     app.run(|app, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Opened { urls } = &event {
+            arrivals::opened(app, urls);
+        }
         // Only a precaution: today this comes without a code only after the window
         // is gone. One with a code is the app's own, after it asked the person or
         // for an update.
@@ -149,6 +166,7 @@ pub fn configure<R: Runtime>(
         .manage(hooks.dialogs)
         .manage(Documents::default())
         .manage(Notices::default())
+        .manage(Arrivals::default())
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::check_for_update,
@@ -164,6 +182,7 @@ pub fn configure<R: Runtime>(
             commands::make_seal_key,
             commands::open_document,
             commands::open_download_page,
+            commands::open_dropped,
             commands::page_error,
             commands::page_image,
             commands::page_ready,
@@ -175,11 +194,16 @@ pub fn configure<R: Runtime>(
             commands::watch,
         ])
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-                && !may_end(window.app_handle())
-            {
-                api.prevent_close();
+            if window.label() != "main" {
+                return;
+            }
+            let app = window.app_handle();
+            match event {
+                WindowEvent::CloseRequested { api, .. } if !may_end(app) => api.prevent_close(),
+                WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. }) => {
+                    arrivals::dropped(app, paths);
+                }
+                _ => {}
             }
         })
         .setup(|app| {
