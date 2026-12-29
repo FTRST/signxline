@@ -64,25 +64,8 @@ You don't need to change any setting inside Gmail.
 
 ## 2. Get the code
 
-Set where to clone from. **Until the pull request that adds this test is merged**, it's only in
-this fork:
-
 ```bash
-GIT_URL=https://github.com/datalackey/signxline.git
-GIT_BRANCH=e2e-test
-```
-
-**After it's merged**, use the official repository instead:
-
-```bash
-GIT_URL=https://github.com/occupysaas/signxline.git
-GIT_BRANCH=main
-```
-
-Then clone, in the same terminal:
-
-```bash
-git clone --branch "$GIT_BRANCH" "$GIT_URL" ~/signxline-e2e-run
+git clone https://github.com/occupysaas/signxline.git ~/signxline-e2e-run
 cd ~/signxline-e2e-run/e2e-test
 ```
 
