@@ -2,6 +2,7 @@
 
 mod draw;
 mod fill;
+mod html;
 mod line;
 mod model;
 mod page;
@@ -14,6 +15,7 @@ mod values;
 
 pub use draw::{PlacedSpot, Rendered, render, render_draft};
 pub use fill::*;
+pub use html::{html, reflow_tree};
 pub use line::RenderError;
 pub use model::*;
 pub use parse::parse;

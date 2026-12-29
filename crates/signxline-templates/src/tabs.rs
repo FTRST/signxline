@@ -27,7 +27,11 @@ impl Rendered {
             }
             if matches!(
                 s.kind,
-                SpotKind::Text | SpotKind::Title | SpotKind::Company | SpotKind::Checkbox
+                SpotKind::Text
+                    | SpotKind::Number
+                    | SpotKind::Title
+                    | SpotKind::Company
+                    | SpotKind::Checkbox
             ) {
                 tab.required = Some(s.required.to_string());
             }

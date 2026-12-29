@@ -333,6 +333,25 @@ carries. The app renders it with Vue components (headings, paragraphs, lists,
 tables, text with marks, `FieldControl` for a field) and never with `v-html`,
 so no sender text is parsed as markup in the signing page.
 
+The nodes, as built in Task 3 (`signxline_templates::reflow_tree`, which
+answers the `blocks` array; the caller adds the settings): a block is
+`{"type": …, "content": […]}` with the template format's type names
+(`heading` with `level` 1–3, `paragraph`, `bulletList`, `orderedList` with
+`start` and `style` when set, `listItem`, `table`, `tableRow`, `tableHeader`,
+`tableCell`, `horizontalRule` without `content`) and `align` when a heading or
+paragraph has one; an inline node is `{"text": …}` with `marks` (`bold`,
+`italic`, `underline`, in that order, each once) when it has any,
+`{"break": true}`, or `{"field": <ID>}`. Page breaks and keep-together groups
+only matter on pages: a page break is left out, and a group's blocks stand in
+its place. A spot with no field, a heading level outside 1–3 or a list style
+outside `1 a A i I` gives no tree, and the document shows its pages.
+`html(&Filled)` writes the same structure as fixed tags inside
+`<div lang="…">`: `h1`–`h3`, `p`, `ul`, `ol` (`start`, `type`), `li`,
+`table`, `tr`, `th`, `td`, `hr`, `br`, `b`, `i`, `u`, alignment as
+`style="text-align: …"`, and each spot as `<span data-ds-type="…"
+data-ds-role="<role name>" data-tab-label="<spot ID>">label</span>`. Every
+text, label, name and ID is escaped; the same document gives the same bytes.
+
 **The screen.** `ReflowView.vue`, a lazy part like `SimpleMode.vue` (within
 the 150 KB budget; it loads when the first document with a reflow opens).
 The reflowed text is the page: the document's name as its heading, blocks in

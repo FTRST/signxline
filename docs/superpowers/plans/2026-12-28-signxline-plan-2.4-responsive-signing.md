@@ -75,11 +75,11 @@
 
 **Interfaces — Produces:**
 - `pub fn html(filled: &Filled) -> Result<String, RenderError>`: headings, paragraphs, lists, tables, marks, line breaks and rules as fixed tags; each spot as `<span data-ds-type=… data-tab-label=…>` with its label; every text escaped; the same input gives the same bytes
-- `pub fn reflow_tree(filled: &Filled, field: impl Fn(&Spot) -> Option<String>) -> serde_json::Value`: spec §6's tree, spots replaced by `{"field": id}`; a spot without a field makes it `None` (the caller shows pages)
+- `pub fn reflow_tree(filled: &Filled, field: impl Fn(&Spot) -> Option<String>) -> Option<serde_json::Value>`: spec §6's `blocks` array, spots replaced by `{"field": id}`; a spot without a field, or a malformed block, gives `None` (the caller shows pages)
 - `SpotKind::Number` in the resolved document; `parse` and the schema refuse it in a native template
 
-- [ ] **Step 1: Failing tests.** Every block, mark and spot kind in the HTML and the tree; `<`, `&`, quotes in text and labels escaped; a native template with `number` refused; `render` places a `number` spot.
-- [ ] **Step 2:** FAIL; implement; PASS (`cargo test -p signxline-templates`). Commit: `feat(templates): the resolved document as HTML and as a reflow tree (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** Every block, mark and spot kind in the HTML and the tree; `<`, `&`, quotes in text and labels escaped; a native template with `number` refused; `render` places a `number` spot.
+- [x] **Step 2:** FAIL; implement; PASS (`cargo test -p signxline-templates`). Commit: `feat(templates): the resolved document as HTML and as a reflow tree (Plan 2.4)`.
 
 ### Task 4: The HTML reader
 
