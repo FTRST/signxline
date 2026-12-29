@@ -7,6 +7,9 @@ on_both_databases! {
     an_added_field_shows_pages,
     a_moved_field_shows_pages,
     a_hidden_document_has_no_tree,
+    a_template_copy_keeps_its_tree,
+    a_left_out_role_shows_as_text,
+    composite_signers_see_their_own_fields,
 }
 
 use axum::http::{Method, StatusCode};
@@ -74,7 +77,12 @@ async fn sent(s: &Signing) -> EnvelopeId {
 }
 
 async fn fields_step(s: &Signing) -> Browser {
-    let b = s.enter("link", &s.invitation().await).await;
+    let token = s.invitation().await;
+    fields_step_at(s, &token).await
+}
+
+async fn fields_step_at(s: &Signing, token: &str) -> Browser {
+    let b = s.enter("link", token).await;
     let early = call(s, &b, "/documents/1/reflow").await;
     assert_eq!(early.error(), "wrong_step", "{early:?}");
     let went = s
@@ -252,4 +260,207 @@ async fn a_hidden_document_has_no_tree() {
         call(&s, &b, "/documents/1/reflow").await.status,
         StatusCode::OK
     );
+}
+
+/// A template whose document is [`SOURCE`], for the roles `Buyer`
+/// (recipient 1) and `Witness` (recipient 2).
+async fn template(s: &Signing) -> String {
+    let made = s
+        .rest(
+            Method::POST,
+            "/templates",
+            &json!({
+                "name": "Terms",
+                "emailSubject": "Terms",
+                "documents": [{"documentId": "1", "name": "Terms",
+                    "htmlDefinition": {"source": SOURCE, "headerLabel": "Read me"}}],
+                "recipients": {"signers": [
+                    {"recipientId": "1", "roleName": "Buyer", "routingOrder": "1"},
+                    {"recipientId": "2", "roleName": "Witness", "routingOrder": "2"},
+                ]},
+            }),
+        )
+        .await;
+    made["templateId"].as_str().unwrap().to_owned()
+}
+
+/// The IDs of the fields `b` has on `doc`, as `content` carries them.
+async fn own_fields(s: &Signing, b: &Browser, doc: u64) -> Vec<String> {
+    let content = call(s, b, "/content").await;
+    assert_eq!(content.status, StatusCode::OK, "{content:?}");
+    let mut own: Vec<String> = content.body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["places"][0]["document"] == doc)
+        .map(|f| f["id"].as_str().unwrap().to_owned())
+        .collect();
+    own.sort();
+    own
+}
+
+/// The field IDs and the other recipients' spots of `b`'s tree of `doc`.
+async fn tree_of(s: &Signing, b: &Browser, doc: u64) -> (Value, Vec<String>, Vec<Value>) {
+    let got = call(s, b, &format!("/documents/{doc}/reflow")).await;
+    assert_eq!(got.status, StatusCode::OK, "{got:?}");
+    let blocks = got.body["reflow"]["blocks"].clone();
+    let mut fields = vec![];
+    nodes(&blocks, "field", &mut fields);
+    let mut ids: Vec<String> = fields
+        .iter()
+        .map(|f| f["field"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    let mut others = vec![];
+    nodes(&blocks, "other", &mut others);
+    let others = others.into_iter().cloned().collect();
+    (blocks, ids, others)
+}
+
+/// The maintainer's test of §7: a template's HTML document, an envelope made
+/// from it through the API, and the signer's reflowed view.
+async fn a_template_copy_keeps_its_tree() {
+    let s = signing().await;
+    let t = template(&s).await;
+    let made = s
+        .rest(
+            Method::POST,
+            "/envelopes",
+            &json!({
+                "status": "sent",
+                "templateId": t,
+                "templateRoles": [
+                    {"roleName": "Buyer", "name": "Bea", "email": "bea@example.test"},
+                    {"roleName": "Witness", "name": "Wim", "email": "wim@example.test"},
+                ],
+            }),
+        )
+        .await;
+    let id = made["envelopeId"].as_str().unwrap().to_owned();
+    let b = fields_step(&s).await;
+    let own = own_fields(&s, &b, 1).await;
+    assert_eq!(own.len(), 2);
+    let (_, ids, others) = tree_of(&s, &b, 1).await;
+    assert_eq!(ids, own);
+    assert_eq!(others, vec![json!({"other": "sign"})]);
+    // The copy's definition is written from its own resolved document.
+    let defs = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{id}/html_definitions"),
+            &Value::Null,
+        )
+        .await;
+    let def = &defs["htmlDefinitions"][0];
+    assert_eq!(def["documentId"], "1", "{defs}");
+    assert_eq!(def["htmlDefinition"]["headerLabel"], "Read me", "{defs}");
+    let source = def["htmlDefinition"]["source"].as_str().unwrap();
+    assert!(source.contains("Terms"), "{source}");
+    // A template changed afterwards changes nothing the signer sees.
+    s.rest(
+        Method::PUT,
+        &format!("/templates/{t}/documents"),
+        &json!({"documents": [{"documentId": "1", "name": "Terms", "htmlDefinition": {
+            "source": "<p>Other: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>"}}]}),
+    )
+    .await;
+    let (_, again, others) = tree_of(&s, &b, 1).await;
+    assert_eq!(again, own);
+    assert_eq!(others, vec![json!({"other": "sign"})]);
+}
+
+/// A role left out of the copy: its spot is plain text, the rest reflows.
+async fn a_left_out_role_shows_as_text() {
+    let s = signing().await;
+    let t = template(&s).await;
+    s.rest(
+        Method::POST,
+        "/envelopes",
+        &json!({
+            "status": "sent",
+            "templateId": t,
+            "templateRoles": [{"roleName": "Buyer", "name": "Bea", "email": "bea@example.test"}],
+        }),
+    )
+    .await;
+    let b = fields_step(&s).await;
+    let own = own_fields(&s, &b, 1).await;
+    assert_eq!(own.len(), 2);
+    let (blocks, ids, others) = tree_of(&s, &b, 1).await;
+    assert_eq!(ids, own);
+    assert!(others.is_empty(), "{blocks}");
+    let witness = &blocks[3]["content"];
+    assert_eq!(
+        witness,
+        &json!([{"text": "Witness: "}, {"text": ""}]),
+        "{blocks}"
+    );
+}
+
+/// Two composite items from one template, each signer `recipientId` 1:
+/// the copy gives them new IDs, and each signer's tree holds only their own
+/// fields (spec §12.1, item 3).
+async fn composite_signers_see_their_own_fields() {
+    let s = signing().await;
+    let made = s
+        .rest(
+            Method::POST,
+            "/templates",
+            &json!({
+                "name": "One",
+                "emailSubject": "One",
+                "documents": [{"documentId": "1", "name": "One", "htmlDefinition": {"source":
+                    "<p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
+                     <p>City: <input data-ds-type=\"text\" name=\"city\" data-ds-recipient-id=\"1\"></p>"}}],
+                "recipients": {"signers": [
+                    {"recipientId": "1", "roleName": "Buyer", "routingOrder": "1"},
+                ]},
+            }),
+        )
+        .await;
+    let t = made["templateId"].as_str().unwrap();
+    let item = |n: &str, name: &str| {
+        json!({
+            "compositeTemplateId": n,
+            "serverTemplates": [{"sequence": "1", "templateId": t}],
+            "inlineTemplates": [{"sequence": "2", "recipients": {"signers": [{
+                "recipientId": "1", "roleName": "Buyer", "routingOrder": "1",
+                "name": name, "email": format!("{}@example.test", name.to_lowercase()),
+            }]}}],
+        })
+    };
+    s.rest(
+        Method::POST,
+        "/envelopes",
+        &json!({"status": "sent", "compositeTemplates": [item("1", "Bea"), item("2", "Cy")]}),
+    )
+    .await;
+    let mails = s.mails().await;
+    assert_eq!(mails.len(), 2);
+    let mut seen = vec![];
+    for mail in &mails {
+        let b = fields_step_at(&s, &common::token_in(mail)).await;
+        let mut mine = vec![];
+        let mut theirs = vec![];
+        for doc in [1, 2] {
+            let own = own_fields(&s, &b, doc).await;
+            let (_, ids, others) = tree_of(&s, &b, doc).await;
+            assert_eq!(ids, own, "{} on {doc}", mail.to);
+            if own.is_empty() {
+                theirs = others;
+            } else {
+                assert!(others.is_empty(), "{} on {doc}: {others:?}", mail.to);
+                mine.push(doc);
+            }
+        }
+        // One document is the signer's, the other the other signer's.
+        assert_eq!(mine.len(), 1, "{}", mail.to);
+        assert_eq!(
+            theirs,
+            vec![json!({"other": "sign"}), json!({"other": "text"})]
+        );
+        seen.push(mine[0]);
+    }
+    seen.sort();
+    assert_eq!(seen, [1, 2]);
 }

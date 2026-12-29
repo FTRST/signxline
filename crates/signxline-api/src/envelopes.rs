@@ -309,6 +309,14 @@ pub(crate) async fn create_from(
     let names = used.as_ref().map(|u| &u.parts);
     let mut received = intake::receive(&state.config, documents, parts.as_mut(), names).await?;
     drop(parts);
+    // A copied template document keeps its reflow (Plan 2.4 spec §7).
+    if let Some(used) = &used {
+        for doc in &mut received {
+            if let Some(reflow) = used.reflows.get(&doc.document_id) {
+                doc.reflow = Some(reflow.clone());
+            }
+        }
+    }
     let html_pdfs = if html_documents.is_empty() {
         vec![None; received.len()]
     } else {

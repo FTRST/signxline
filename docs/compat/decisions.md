@@ -3250,13 +3250,18 @@ explicit opt-out.
 ## D-0245: Documents from templates
 
 - **Basis:** Plan 2.1 keeps template documents as envelope documents (D-0219).
-- **Status:** Planned in Plan 2.4, after Plan 2.1 merges.
+- **Status:** Built in Plan 2.4.
 - **Decision:** A template's HTML-source document is copied with its
   resolved document, so a later change of the template changes nothing a
   signer saw. The copy's spots get the recipient IDs that Plan 2.1 gives
-  the copied recipients (equal recipients of composite templates become one),
-  and the spots of a role left out are dropped. A field moved after the
-  layout shows the pages instead of the phone-friendly view.
+  the copied recipients (equal recipients of composite templates become one):
+  each spot takes the ID of the recipient that holds the copied tab in its
+  place. The spots of a role left out are dropped and read as plain text.
+  The copy holds the PDF, not the HTML as sent, so it is stored as a
+  `template` reflow, and its `htmlDefinitions` answer is the HTML written
+  from the resolved document. A bulk send copies the resolved document with
+  the envelope's. A field moved after the layout shows the pages instead of
+  the phone-friendly view.
 - **Rationale:** The view must show the fields where the PDF has them.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §7 and §13.1.
 

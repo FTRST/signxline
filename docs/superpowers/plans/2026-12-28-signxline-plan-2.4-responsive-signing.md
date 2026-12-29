@@ -178,8 +178,10 @@
 **Interfaces — Produces:**
 - a template's HTML document copied into an envelope with its own resolved document (spec §7, §13.1)
 
-- [ ] **Step 1: Failing test.** `Templates_PostTemplates` with an `htmlDefinition` document → `Envelopes_PostEnvelopes` with its `templateId` → the signer's reflow tree and a signed finish; the template edited afterwards changes nothing in the envelope. Then two `compositeTemplates` items whose signers both have `recipientId` 1: each signer's tree holds only their own fields (spec §12.1, item 3).
-- [ ] **Step 2:** FAIL; implement; PASS on both databases. Commit: `feat(api): template documents keep their reflow (Plan 2.4)`.
+- [x] **Step 1: Failing test.** `Templates_PostTemplates` with an `htmlDefinition` document → `Envelopes_PostEnvelopes` with its `templateId` → the signer's reflow tree and a signed finish; the template edited afterwards changes nothing in the envelope. Then two `compositeTemplates` items whose signers both have `recipientId` 1: each signer's tree holds only their own fields (spec §12.1, item 3).
+- [x] **Step 2:** FAIL; implement; PASS on both databases. Commit: `feat(api): template documents keep their reflow (Plan 2.4)`.
+
+**Progress:** done. The tests are in `crates/signxline-signing/tests/reflow.rs` (`a_template_copy_keeps_its_tree`, `a_left_out_role_shows_as_text`, `composite_signers_see_their_own_fields`) and `crates/signxline-api/tests/bulk_send.rs` (`an_html_document_is_copied_with_its_reflow`). Spec §7, "Settled in Task 10", gives the choices.
 
 ### Task 11: Docs, follow-up and review rounds
 

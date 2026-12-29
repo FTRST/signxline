@@ -579,6 +579,34 @@ copied tab. Task 10 settles it against the merged Plan 2.1 code. Tests: the
 plain `templateId` case and two composite items whose signers both have
 `recipientId` 1, each signer seeing only their own fields.
 
+**Settled in Task 10 (our choices).** Merged Plan 2.1 doesn't copy document
+rows: it reads each template and sends the create a plain definition whose
+documents are the stored PDFs (`documentBase64`). So the reflow rides
+beside that definition (`from_templates::Used::reflows`, by the copy's
+`documentId`), and the create puts it on the document row.
+
+- The map: each spot takes the `recipientId` of the one recipient of the
+  resolved definition that has a tab with the spot's `tabLabel` on the
+  copy's document, at the spot's page and point. These are the tabs Plan 2.1
+  copied, so the ID follows them through `templateRoles`, composite items
+  and the merging of equal recipients. A spot that no tab, or more than one
+  recipient, matches is dropped. Today a copy never gives two recipients the
+  same tab, so the second case is a safety net that no test reaches.
+- A dropped spot reads as empty text in the signer's tree (`{"text": ""}`),
+  not as another signer's field: no one fills it, and the PDF has no tab
+  there either.
+- The roles in `filled` stay the template's role names. Nothing uses them
+  to decide who signs: the signing tree reads the spots' `recipientId`.
+- The copy has no HTML source blob, only the PDF, so its kind is
+  `template`: `htmlDefinitions` answers the HTML that `signxline-templates`
+  writes from the copy's resolved document. That corrects §13.1, which
+  assumed copied rows keep `html`.
+- Bulk send copies the source envelope's rows. `documents()` leaves out the
+  resolved document, so the bulk worker reads it with `document_reflow` and
+  copies it unchanged: a bulk copy keeps the source's recipient IDs. Before
+  this, a bulk copy of an HTML document failed on every attempt
+  ("Bulk copy unavailable").
+
 ## 8. Storage and upgrade (D-0249)
 
 - One migration (`-- oldest-server: this`): the document table gets nullable
@@ -789,7 +817,9 @@ the 2.1 branch). A reflowed document made from a template is therefore an
 HTML-source document of the template, copied with its reflow columns: its kind
 stays `html`, and the copy keeps its own resolved document, so a template
 edited later changes nothing a signer saw (§7). Nothing in this plan writes
-`template`. The value is in the CHECK so that a later plan that stores a native
+`template`. *Corrected in Task 10 (§7, "Settled in Task 10"):* merged Plan
+2.1 sends the template's PDF, not its row, so a copy has no HTML source and
+is written as `template`. The value is in the CHECK so that a later plan that stores a native
 template's `Filled` (4.3, document generation) adds no new value to a column
 older servers read; this plan reads it (§5's generated HTML) and a store test
 writes it. The test of §7 "from a template through the API to the reflowed

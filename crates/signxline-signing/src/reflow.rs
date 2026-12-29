@@ -112,7 +112,11 @@ pub(crate) fn tree(
     let spots: BTreeMap<&str, &LaidSpot> = read.spots.iter().map(|s| (s.id.as_str(), s)).collect();
     let shown = RefCell::new(BTreeSet::new());
     let blocks = signxline_templates::reflow_tree(&read.filled, |spot| {
-        let laid = spots.get(spot.id.as_str())?;
+        // A spot without a place is one a template's copy dropped: its
+        // role was left out, so no one fills it (spec §7).
+        let Some(laid) = spots.get(spot.id.as_str()) else {
+            return Some(json!({ "text": "" }));
+        };
         let holder: u32 = laid.recipient_id.parse().ok()?;
         if holder != me.recipient_id {
             // The session holds only the signer's own tabs, so another
