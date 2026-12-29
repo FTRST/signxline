@@ -84,6 +84,10 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
 - Plan 2.1 (templates) is built, for the API: templates with documents, roles,
   tabs and custom fields, and envelopes made from one template or from several
   (`compositeTemplates`). Sharing templates isn't offered yet.
+- Plan 2.4 (responsive signing) is built: a document sent as HTML
+  (`documents[].htmlDefinition`) becomes a PDF, and a signer can read and sign it
+  as text that fits a phone's screen, with a switch back to the pages. The
+  signing page draws that text itself and never shows the sender's HTML.
 
 - Plan 3.2 adds users, groups, permission profiles and shared access to
   the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).

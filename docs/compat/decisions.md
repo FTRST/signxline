@@ -3238,7 +3238,7 @@ explicit opt-out.
 ## D-0244: The phone-friendly view
 
 - **Basis:** signxline's own signing page.
-- **Status:** Server side built in Plan 2.4; the app's view is planned.
+- **Status:** Built in Plan 2.4.
 - **Decision:** The signing app fetches a JSON tree for each document when it
   is opened and draws it with its own components, never the sender's markup.
   It honours `maxScreenWidth` and the toggle. Another recipient's field shows
@@ -3287,7 +3287,7 @@ explicit opt-out.
 ## D-0247: Sender HTML stays out of the signing page
 
 - **Basis:** signxline's own security design.
-- **Status:** Built in Plan 2.4 (the reading and layout); the view follows.
+- **Status:** Built in Plan 2.4.
 - **Decision:** Parse and lay out HTML in the render worker child, under its
   CPU, time and memory limits. Stop the parser past 20,000 nodes or 128
   levels. Never serve sender markup to the signing page.

@@ -188,7 +188,7 @@
 **Files:**
 - Modify: `docs/compat/matrix.md`, `docs/compat/decisions.md`, `CHANGELOG.md`, the spec (as built)
 
-- [ ] **Step 1:** Matrix rows and decisions as built; the spec updated where the code settled something.
+- [x] **Step 1:** Matrix rows and decisions as built; the spec updated where the code settled something. Done: matrix, D-0244/D-0247 status, README status line and CHANGELOG "Added" entry.
 - [x] **Step 2:** The follow-up issue (images, merged cells, `list`, `radioGroup`, `note`): posted as #116 on 2026-12-29.
 - [ ] **Step 3:** Review rounds of the workflow skill (security; correctness and concurrency; API behaviour; conversion, operations and docs; the whole change with deliberate breaks). Fix and replay.
 - [ ] **Step 4:** Push the branch for the full CI; the pull request text shown to the user before it is opened.
