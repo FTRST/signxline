@@ -1091,6 +1091,7 @@ impl Rows {
                     size: meta.size,
                     sha256: meta.sha256,
                     source: None,
+                    reflow: None,
                 };
                 match pdf {
                     Some(pdf) => converted_row(row, pdf),

@@ -300,7 +300,7 @@ async fn preparation_error_pair_checked() {
 /// (order 2), a draft with the flag and no document, a draft without the
 /// flag and a sent envelope with it, each but the second with a document.
 /// Only store methods that the schema before Plan 1.4b has are used.
-async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId; 4]) {
+async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [EnvelopeId; 4]) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -375,6 +375,7 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
             size: blob.size,
             sha256: blob.sha256,
             source: None,
+            reflow: None,
         };
     let (a, v) = (account.id, viewer);
     let mut tx = store.begin().await.unwrap();
@@ -389,16 +390,35 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
         (envelopes[2].id, 1, 1),
         (envelopes[3].id, 1, 1),
     ];
+    let mut rows = Vec::new();
     for (e, document_id, order) in docs {
         let b = blob();
         tx.insert_blob_meta(&b).await.unwrap();
-        assert!(
-            tx.insert_document(a, &v, e, &document(e, document_id, order, &b))
-                .await
-                .unwrap()
-        );
+        rows.push(document(e, document_id, order, &b));
     }
     tx.commit().await.unwrap();
+    // The documents as a server of that schema wrote them: `insert_document`
+    // writes columns that later migrations add.
+    let mut raw = SqliteConnection::connect(url).await.unwrap();
+    for d in rows {
+        sqlx::query(
+            "INSERT INTO document (envelope_id, document_id, doc_order, name, file_extension,
+                                   blob_id, size, sha256)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(d.envelope_id.to_string())
+        .bind(i32::try_from(d.document_id).unwrap())
+        .bind(i32::try_from(d.order).unwrap())
+        .bind(&d.name)
+        .bind(&d.file_extension)
+        .bind(d.blob_id.to_string())
+        .bind(i64::try_from(d.size).unwrap())
+        .bind(d.sha256.to_vec())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    }
+    raw.close().await.unwrap();
     (a, v, envelopes.map(|e| e.id))
 }
 
@@ -413,7 +433,7 @@ async fn migration_blocks_transform_drafts() {
     let store = SqliteStore::open(&url).await.unwrap();
     let before = migrations_before(&store, "pdf_server");
     store.migrate_with(before).await.unwrap();
-    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
+    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store, &url).await;
     store.migrate().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
@@ -544,7 +564,7 @@ async fn reflow_columns_checked() {
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("r.db").display());
     let store = SqliteStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
-    let (_, _, envelopes) = transform_drafts(&store).await;
+    let (_, _, envelopes) = transform_drafts(&store, &url).await;
     let e = envelopes[2].to_string();
 
     let mut raw = SqliteConnection::connect(&url).await.unwrap();

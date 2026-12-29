@@ -8,6 +8,7 @@
 mod account_settings;
 pub mod completion;
 mod connect;
+mod reflow;
 mod seal;
 mod signing;
 
@@ -42,6 +43,7 @@ use crate::{
 use account_settings::*;
 use completion::*;
 use connect::*;
+use reflow::*;
 use seal::*;
 use signing::*;
 
@@ -206,6 +208,9 @@ const CASES: &[(&str, Case)] = cases![
     a_name_is_looked_up_and_added_at_once,
     a_backlog_does_not_go_first,
     converted_document_keeps_its_source,
+    reflow_round_trip,
+    reflow_replaced_and_deleted,
+    purge_takes_source_blobs,
     view_opens_once,
     link_follows_the_address,
     a_link_ends_with_its_purpose,
@@ -2900,6 +2905,7 @@ fn document(envelope: EnvelopeId, document_id: u32, order: u32, blob: &BlobMeta)
         size: blob.size,
         sha256: blob.sha256,
         source: None,
+        reflow: None,
     }
 }
 
@@ -3482,7 +3488,7 @@ async fn document_insert_replace_delete(store: Arc<dyn Store>) {
     new1.file_extension = "docx".to_owned();
     assert_eq!(
         tx.replace_document(a, &v, e.id, &new1).await.unwrap(),
-        Some(b1.clone())
+        Some(vec![b1.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, b1.id).await.unwrap(), None);
     assert_eq!(
@@ -3506,7 +3512,7 @@ async fn document_insert_replace_delete(store: Arc<dyn Store>) {
 
     assert_eq!(
         tx.delete_document(a, &v, e.id, 2).await.unwrap(),
-        Some(b2.clone())
+        Some(vec![b2.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, b2.id).await.unwrap(), None);
     assert_eq!(tx.delete_document(a, &v, e.id, 2).await.unwrap(), None);
@@ -5171,7 +5177,7 @@ async fn pages_replace_and_cascade(store: Arc<dyn Store>) {
     // Pages go with their document.
     assert_eq!(
         tx.delete_document(a, &v, e, 1).await.unwrap(),
-        Some(c.blob.clone())
+        Some(vec![c.blob.clone()])
     );
     assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
     assert_eq!(tx.pages(a, &v, e, 2).await.unwrap(), second);
@@ -5548,7 +5554,10 @@ async fn fixed_tabs_cascade_with_document(store: Arc<dyn Store>) {
     .await;
 
     let mut tx = store.begin().await.unwrap();
-    assert_eq!(tx.delete_document(a, &v, e, 2).await.unwrap(), Some(b2));
+    assert_eq!(
+        tx.delete_document(a, &v, e, 2).await.unwrap(),
+        Some(vec![b2])
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&kept, 1)]);
 }
@@ -5770,7 +5779,10 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
     put_sources(&store, ids, &[&s3]).await;
     put_tabs(&store, ids, &[&r5]).await;
     let mut tx = store.begin().await.unwrap();
-    assert_eq!(tx.delete_document(a, &v, e, 2).await.unwrap(), Some(b2));
+    assert_eq!(
+        tx.delete_document(a, &v, e, 2).await.unwrap(),
+        Some(vec![b2])
+    );
     tx.commit().await.unwrap();
     assert!(read_tabs(&store, ids).await.is_empty());
     assert!(read_sources(&store, ids).await.is_empty());
@@ -5895,7 +5907,7 @@ async fn rendered_blob_delete_refused_while_images(store: Arc<dyn Store>) {
         tx.replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
             .await
             .unwrap(),
-        Some(c.blob.clone())
+        Some(vec![c.blob.clone()])
     );
     tx.commit().await.unwrap();
     assert_eq!(read_blob(&store, a, c.blob.id).await, None);
@@ -6311,7 +6323,7 @@ async fn pages_insert_for_old_blob_is_refused(store: Arc<dyn Store>) {
         tx.replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
             .await
             .unwrap(),
-        Some(c.blob.clone())
+        Some(vec![c.blob.clone()])
     );
     tx.commit().await.unwrap();
     let mut tx = store.begin().await.unwrap();
@@ -6372,7 +6384,7 @@ async fn pages_insert_races_document_change(store: Arc<dyn Store>) {
                     tx.replace_document(a, &v, e, &document(e, 1, 1, &spare))
                         .await
                         .unwrap(),
-                    Some(old)
+                    Some(vec![old])
                 );
                 let deleted = tx.delete_pages(a, &v, e, 1).await.unwrap();
                 hold(ready).await;
@@ -6558,7 +6570,7 @@ async fn page_image_insert_races_document_change(store: Arc<dyn Store>) {
             (stored, written)
         };
         let case = format!("replace: {replace}, image first: {image_first}");
-        assert_eq!(old, Some(c.blob.clone()), "{case}");
+        assert_eq!(old, Some(vec![c.blob.clone()]), "{case}");
         assert_eq!(stored, image_first, "{case}");
         assert_eq!(read_image(&store, ids, c.blob.id, 1).await, None, "{case}");
         assert_eq!(taken.contains(&png), stored, "{case}: {taken:?}");

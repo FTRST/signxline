@@ -47,8 +47,9 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentRow, EnvelopeFilter, EnvelopeRow, Host,
-    Purge, RecipientRow, SourceDocument, Viewer,
+    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentReflow, DocumentRow, EnvelopeFilter,
+    EnvelopeRow, Host, Purge, RecipientRow, ReflowKind, ReflowSettings, SourceDocument,
+    StoredReflow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -740,7 +741,9 @@ pub trait Tx:
         recipient_id: u32,
     ) -> Result<bool, StoreError>;
 
-    /// The envelope's documents by order, then document ID.
+    /// The envelope's documents by order, then document ID. A reflow comes
+    /// with its settings only (`document` `None`): see
+    /// [`Tx::document_reflow`].
     async fn documents(
         &mut self,
         account: AccountId,
@@ -749,7 +752,8 @@ pub trait Tx:
     ) -> Result<Vec<DocumentRow>, StoreError>;
     /// False if the envelope is not visible, or the row's blob or its
     /// source's is not the account's. `Conflict` on a repeated document ID, or on a blob that
-    /// already backs a document (a blob backs at most one).
+    /// already backs a document (a blob backs at most one). A row with a
+    /// reflow needs its resolved document (`Db` error otherwise).
     async fn insert_document(
         &mut self,
         account: AccountId,
@@ -766,18 +770,21 @@ pub trait Tx:
         document_id: u32,
         order: u32,
     ) -> Result<bool, StoreError>;
-    /// Points the document with the row's ID at the row's blob and metadata,
-    /// deletes the old `blob` row and returns its meta, in this transaction.
-    /// `None`, and nothing changes, if there is no such document, the
-    /// envelope is not visible or the new blob is not the account's.
-    /// `Conflict` if the new blob already backs a document.
+    /// Points the document with the row's ID at the row's blob, source,
+    /// reflow and metadata: a row without a source or a reflow clears the
+    /// stored one. Deletes the old `blob` row, and the old source's if the
+    /// row doesn't keep it, and returns their metas (the blob's first), in
+    /// this transaction. `None`, and nothing changes, if there is no such
+    /// document, the envelope is not visible or a new blob is not the
+    /// account's. `Conflict` if the new blob already backs a document. A
+    /// row with a reflow needs its resolved document (`Db` error otherwise).
     async fn replace_document(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
-    ) -> Result<Option<BlobMeta>, StoreError>;
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError>;
     /// Points the document at the PDF it was converted to, the row's blob
     /// and metadata, and keeps the blob and extension it had as its source,
     /// whatever the row's `source` says. No blob is deleted. False, and
@@ -791,16 +798,26 @@ pub trait Tx:
         envelope: EnvelopeId,
         document: &DocumentRow,
     ) -> Result<bool, StoreError>;
-    /// Deletes the document and its `blob` row and returns the blob's meta,
-    /// in this transaction. `None` if there is no such document or the
-    /// envelope is not visible.
+    /// Deletes the document and its `blob` row, and its source's, and
+    /// returns their metas (the blob's first), in this transaction. `None`
+    /// if there is no such document or the envelope is not visible.
     async fn delete_document(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
-    ) -> Result<Option<BlobMeta>, StoreError>;
+    ) -> Result<Option<Vec<BlobMeta>>, StoreError>;
+    /// The document's reflow settings and resolved document (Plan 2.4).
+    /// `None` if it has none, there is no such document or the envelope is
+    /// not visible.
+    async fn document_reflow(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+    ) -> Result<Option<StoredReflow>, StoreError>;
 
     /// The envelope's custom fields by field ID.
     async fn custom_fields(

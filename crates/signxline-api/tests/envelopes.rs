@@ -1562,7 +1562,9 @@ impl Replacer {
             .unwrap()
             .unwrap();
         tx.commit().await.unwrap();
-        blobs.delete(&old).await.unwrap();
+        for old in &old {
+            blobs.delete(old).await.unwrap();
+        }
     }
 }
 

@@ -205,7 +205,9 @@ async fn download_follows_a_replaced_document() {
             .unwrap()
             .unwrap();
         tx.commit().await.unwrap();
-        api.blobs.delete(&old).await.unwrap();
+        for old in &old {
+            api.blobs.delete(old).await.unwrap();
+        }
     });
     let path = account_path(e.a.id, &format!("/envelopes/{id}/documents/1"));
     let (status, _, bytes) = e

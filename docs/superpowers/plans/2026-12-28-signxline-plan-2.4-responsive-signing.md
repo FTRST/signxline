@@ -58,13 +58,13 @@
 - Test: `crates/signxline-store/src/storetest/` (new cases)
 
 **Interfaces — Produces:**
-- `DocumentRow.reflow: Option<ReflowSettings>`; `ReflowSettings { kind: ReflowKind, max_screen_width: Option<u16>, toggle: Option<bool>, header_label: Option<String>, remove_empty_tags: Option<String> }`; `enum ReflowKind { Html, Template }`
-- `insert_document` and `replace_document` write the reflow (with the resolved document passed beside the row) or clear it; `documents` reads the settings, never `reflow_document`
+- `DocumentRow.reflow: Option<DocumentReflow>`, `DocumentReflow { settings: ReflowSettings, document: Option<Vec<u8>> }` (`None` when listed, required on writes); `ReflowSettings { kind: ReflowKind, max_screen_width: Option<u16>, toggle: Option<bool>, header_label: Option<String>, remove_empty_tags: Option<String> }`; `enum ReflowKind { Html, Template }`
+- `insert_document` and `replace_document` write the reflow (the resolved document in `DocumentReflow.document`) or clear it; `replace_document` writes the source too; `replace_document` and `delete_document` return `Option<Vec<BlobMeta>>` with the old source's meta after the blob's; `purge_draft` takes the sources' blobs; `documents` reads the settings, never `reflow_document`
 - `Tx::document_reflow(account, viewer, envelope, document) -> Result<Option<StoredReflow>, StoreError>` under `VISIBLE`; `StoredReflow { settings: ReflowSettings, document: Vec<u8> }`
 
-- [ ] **Step 1: Failing tests.** Round trip of each setting; a replace by a row without reflow clears all six columns; another account, a hidden envelope and a missing document read `None`; `store_converted_document` refuses an HTML-source row (its source is set); `documents` doesn't carry the resolved document.
-- [ ] **Step 2:** FAIL; implement both drivers together; the SQL that embeds `{VISIBLE}` built with `format!`.
-- [ ] **Step 3:** PASS on SQLite and PostgreSQL; `cargo check --workspace --all-targets`; `make lint`. Commit: `feat(store): a document's reflow settings and resolved document (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** Round trip of each setting; a replace by a row without reflow clears all six columns; another account, a hidden envelope and a missing document read `None`; `store_converted_document` refuses an HTML-source row (its source is set); `documents` doesn't carry the resolved document.
+- [x] **Step 2:** FAIL; implement both drivers together; the SQL that embeds `{VISIBLE}` built with `format!`. As built, the cases are `reflow_round_trip`, `reflow_replaced_and_deleted` and `purge_takes_source_blobs` in `src/storetest/reflow.rs`; the old-schema test helper `transform_drafts` seeds its documents with raw SQL, as a server of that schema wrote them.
+- [x] **Step 3:** PASS on SQLite and PostgreSQL; `cargo check --workspace --all-targets`; `make lint`. Commit: `feat(store): a document's reflow settings and resolved document (Plan 2.4)`.
 
 ### Task 3: The model and its HTML
 
@@ -182,6 +182,6 @@
 - Modify: `docs/compat/matrix.md`, `docs/compat/decisions.md`, `CHANGELOG.md`, the spec (as built)
 
 - [ ] **Step 1:** Matrix rows and decisions as built; the spec updated where the code settled something.
-- [ ] **Step 2:** The follow-up issue's text (images, merged cells, `list`, `radioGroup`, `note`), shown to the user and posted only with their OK.
+- [x] **Step 2:** The follow-up issue (images, merged cells, `list`, `radioGroup`, `note`): posted as #116 on 2026-12-29.
 - [ ] **Step 3:** Review rounds of the workflow skill (security; correctness and concurrency; API behaviour; conversion, operations and docs; the whole change with deliberate breaks). Fix and replay.
 - [ ] **Step 4:** Push the branch for the full CI; the pull request text shown to the user before it is opened.

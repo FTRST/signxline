@@ -582,13 +582,22 @@ two drivers have the same set.
 
 | Method | Change |
 |---|---|
-| `insert_document` | writes the reflow columns from `DocumentRow.reflow` |
-| `replace_document` | writes them, or clears them when the new row has none (a document replaced by bytes is an ordinary document) |
-| `documents` (`DOCUMENT_COLUMNS`) | reads `reflow_kind` and the four settings, not `reflow_document` |
+| `insert_document` | writes the reflow columns from `DocumentRow.reflow`; a reflow without its resolved document is a `Db` error, so a copy of a row read by `documents` can't drop it |
+| `replace_document` | writes them, or clears them when the new row has none (a document replaced by bytes is an ordinary document); also writes the row's source, and deletes the old source's `blob` row when the row doesn't keep it. Returns `Option<Vec<BlobMeta>>`: the old blob, then the old source's |
+| `delete_document` | also deletes the source's `blob` row and returns its meta after the document's (`Option<Vec<BlobMeta>>`) |
+| `purge_draft` | also collects the sources' `blob` rows, after the documents' and before the working copies' |
+| `documents` (`DOCUMENT_COLUMNS`) | reads `reflow_kind` and the four settings, not `reflow_document` (`DocumentReflow.document` is `None`) |
 | `store_converted_document` | unchanged; its `source_blob_id IS NULL` guard skips an HTML-source row (a store test) |
-| `document_blob`, `document_visible`, `order_document`, `delete_document`, `purge_draft`, `take_derived_blobs`, `set_document_prep`, `document_preps`, `insert_pages_if_none`, `insert_page_image_if_current` | unchanged: they read the PDF, the order or derived blobs; the row's columns go with the row |
+| `document_blob`, `document_visible`, `order_document`, `take_derived_blobs`, `set_document_prep`, `document_preps`, `insert_pages_if_none`, `insert_page_image_if_current` | unchanged: they read the PDF, the order or derived blobs; the row's columns go with the row |
 | `signing.rs` `delete_unused_blobs` | unchanged: the source HTML is held by `source_blob_id`, which it already checks |
 | new `document_reflow(account, viewer, envelope, document)` | reads `reflow_kind`, `reflow_document` and the settings under `VISIBLE`; forwarded in the API tests' `FaultTx`; after Plan 2.1 merges it takes `kind: EnvelopeKind` like every method |
+
+Found while building Task 2: until now a document had a source only after
+the send (conversion), when it can no longer be replaced or deleted, and the
+draft purge never met one, so `replace_document`, `delete_document` and
+`purge_draft` handled the main blob only. An HTML-source draft has its source
+from the create, so the three now handle the source's `blob` row too; without
+it the HTML would stay in storage after a replace, a delete or a purge.
 
 ### 13.3 Contract operations (pinned swagger)
 

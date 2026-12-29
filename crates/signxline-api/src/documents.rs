@@ -744,6 +744,7 @@ fn next_row(
         size: meta.size,
         sha256: meta.sha256,
         source: None,
+        reflow: None,
     })
 }
 

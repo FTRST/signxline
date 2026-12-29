@@ -3495,7 +3495,7 @@ async fn write_documents(
                         .await
                         .map_err(store_error)?;
                     done(old.is_some(), "a document was not replaced")?;
-                    replaced.extend(old);
+                    replaced.extend(old.into_iter().flatten());
                 } else {
                     let written = tx
                         .insert_document(account, &viewer, envelope_id, row)
@@ -3544,7 +3544,7 @@ async fn write_documents(
                     .await
                     .map_err(store_error)?;
                 done(old.is_some(), "a document was not deleted")?;
-                replaced.extend(old);
+                replaced.extend(old.into_iter().flatten());
                 put.remove(document_id);
             }
         }
