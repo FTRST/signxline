@@ -257,10 +257,11 @@ fn one_page() -> Vec<u8> {
     bytes
 }
 
-/// Dialogs that show nothing: the person always chooses this file, and cancels
-/// those for a seal key.
+/// Dialogs that show nothing: the person always chooses these files.
 struct TestDialogs {
     pdf: PathBuf,
+    /// The file for a seal key. Without one, the person cancels.
+    key: Mutex<Option<PathBuf>>,
     /// How often the person was asked for a file.
     shown: AtomicUsize,
 }
@@ -279,12 +280,12 @@ impl<R: Runtime> Dialogs<R> for TestDialogs {
 
     fn pick_key(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
         self.shown.fetch_add(1, Ordering::Relaxed);
-        None
+        self.key.lock().unwrap().clone()
     }
 
     fn key_target(&self, _app: &AppHandle<R>, _name: &str) -> Option<PathBuf> {
         self.shown.fetch_add(1, Ordering::Relaxed);
-        None
+        self.key.lock().unwrap().clone()
     }
 }
 
@@ -375,6 +376,7 @@ impl TestApp {
         fs::write(&pdf, one_page()).unwrap();
         let dialogs = Arc::new(TestDialogs {
             pdf,
+            key: Mutex::new(None),
             shown: AtomicUsize::new(0),
         });
         let hooks = hooks(dialogs.clone());
@@ -652,6 +654,66 @@ fn seal_key_commands_answer() {
         assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
     }
     for content in ["secret-1", "secret-phrase-1", "Seal Name 1", "seal-1@"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+/// With a file that the person chooses. No path, name or passphrase gets into the
+/// log, whether it works or not.
+#[test]
+fn seal_key_files_are_not_logged() {
+    let app = TestApp::start();
+    let folder = app.dialogs.pdf.with_file_name("key-folder-1");
+    fs::create_dir(&folder).unwrap();
+    let choose = |path: PathBuf| *app.dialogs.key.lock().unwrap() = Some(path);
+    let info = || app.call("seal_key", json!({}));
+    let export = || app.call("export_seal_key", json!({}));
+    let import = |file_password: &str| {
+        let args = json!({ "filePassword": file_password, "passphrase": "new-phrase-1" });
+        app.call("import_seal_key", args)
+    };
+    let failed = |kind: &str| Err(format!(r#"{{"kind":"{kind}"}}"#));
+
+    let args = json!({
+        "name": "Seal Name 2",
+        "email": "seal-2@example.com",
+        "passphrase": "first-phrase-1",
+    });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    let made = info().unwrap();
+
+    let file = folder.join("key-file-1.p12");
+    choose(file.clone());
+    assert_eq!(export(), Ok(json!("done")));
+    assert!(file.is_file());
+    choose(folder.join("missing-1").join("key-file-1.p12"));
+    assert_eq!(export(), failed("io"));
+    assert_eq!(import("first-phrase-1"), failed("io"));
+
+    choose(file);
+    assert_eq!(app.call("delete_seal_key", json!({})), Ok(json!("done")));
+    assert_eq!(import("wrong-phrase-1"), failed("wrongPassphrase"));
+    assert_eq!(info(), Ok(Value::Null));
+    assert_eq!(import("first-phrase-1"), Ok(json!("done")));
+    assert_eq!(info(), Ok(made));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "export_seal_key failed: Io",
+        "import_seal_key failed: Io",
+        "import_seal_key failed: WrongPassphrase",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in [
+        "-phrase-1",
+        "Seal Name 2",
+        "seal-2@",
+        "key-folder-1",
+        "key-file-1",
+        "missing-1",
+        "seal-key",
+    ] {
         assert!(!log.contains(content), "{content} is in the log");
     }
 }

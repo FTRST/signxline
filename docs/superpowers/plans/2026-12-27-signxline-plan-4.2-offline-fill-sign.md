@@ -741,23 +741,43 @@ Spec §6.1, §6.2. Safety-critical: keys.
 Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
 
 **Files:**
-- Modify: `save.rs`, `seal_key.rs`, `commands.rs`, `src/api.ts`, `Cargo.toml` (`cms`,
-  the version already in the lock, as a dev-dependency)
+- Modify: `save.rs`, `seal_key.rs`, `commands.rs`, `worker_protocol.rs` (its
+  `MAX_SPACE` becomes visible in the crate), `src/api.ts`, `tests/security.rs` (the calls of
+  `save_copy` get the new arguments, no assertion changes; new tests), `Cargo.toml` (`cms`
+  and `sha2`, the versions already in the lock, as dev-dependencies)
 
 **Interfaces:**
-- `save_copy(document, seal: bool, passphrase: Option<String>)`: this task adds
-  the last two, also in `api.ts`. With `seal`, `unlock` first (before any build), then
-  `build` with `space = 16 * 1024 + sum of the chain's lengths` (as
+- `save_copy(document, seal: bool, passphrase: Option<Passphrase>)`: this task adds
+  the last two, also in `api.ts`. `seal` without a passphrase is an error
+  (`WrongPassphrase`), never a copy without a seal; a passphrase without `seal` is
+  dropped unused. A call that lacks `seal` is an error too, never `false`.
+- With `seal`, `unlock` comes first, after the checks of `begin_copy` and before
+  any build. It runs with `spawn_blocking`: it hashes 600,000 times for each of
+  three uses, reads the disk and waits for the lock of `SealKeys`.
+- `SaveError::SealKey { error: KeyError }`, displayed as `SealKey: <name>`, so that
+  the log has names only. The page gets `{ kind: "sealKey", error: { kind } }`, in
+  `api.ts` `{ kind: "sealKey"; error: KeyError }`. `unlock` can give `noKey`,
+  `wrongPassphrase`, `expired`, `notYetValid`, `unusable`, `rsaNotSupported` (a file
+  put there by hand) and `io`, also for a panic. `io` also comes
+  when the passphrase is right but `seal-key.pem` can't be written again: nothing is
+  sealed while the settings could show another key (spec §6.2). `unusable` is also
+  the answer when the certificates are too large for a seal or the sealer refuses
+  the key.
+- `build` with `space = 16 * 1024 + sum of the chain's lengths` (as
   `complete.rs`; a size over `128 * 1024` is refused before any build), then
   `sealer_without_timestamp()?.seal(&mut bytes,
-  &space)` on Tauri's runtime. `TooSmall { needed }` → `build` again with
+  &space)` on Tauri's runtime. `TooSmall { needed }` → `build` again, with all items
+  and images as the first time (today `build` takes them out of `Copying`), and with
   `space = max(2 * space, needed)`, at most `128 * 1024` (the crate's
-  limit), then fail with `Unusable`.
+  limit), then fail as `SealKey` with `Unusable`.
 - `fn sealed_matches(built: &[u8], sealed: &[u8], space: &Space) -> bool`:
   same length, equal outside `space.contents`, and inside it `<`, hex
   digits, `>`.
 - Then `verify` in a fresh worker with a copy of `sealed` whose
-  `/Contents` digits are `0`. Only if both checks pass is the file written.
+  `/Contents` digits are `0`. Only if both checks pass is the file written. If one
+  fails, or the sealer gives `BadSpace` or an error that the app doesn't know, the
+  answer is the new `SaveError::BadSeal` (`badSeal`). A verify worker that crashes is
+  `Crashed`. Every one of these writes nothing.
 - The identity and the sealer are dropped before the save dialog opens.
 
 - [ ] **Step 1: Write failing tests.**
@@ -772,8 +792,11 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
   - `wrong_passphrase_builds_nothing`: no worker is started (the count of
     Task 3).
   - `expired_key_is_refused_at_seal`.
-  - `too_small_space_is_retried` (unit, with a stand-in for `build` and
-    `seal`): asks again with the larger size and stops at the limit.
+  - `seal_without_passphrase_is_refused`: no worker, no dialog, no file.
+  - The names of the new errors, in the test of the others.
+  - `too_small_space_is_retried`: with real workers and a first space that is too
+    small. The copy is sealed and still has every value and signature.
+  - `next_space` (unit): the size of the next try, and none at the limit.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. All checks.
@@ -939,11 +962,28 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   and nothing is saved before it is accepted.
 - `SaveDialog`: "Save signed copy…"; with a key, a choice to seal and a
   passphrase field (`autocomplete="off"`, cleared after the call either
-  way); the message of spec §6.3 that `/M` is the computer's clock.
+  way); the message of spec §6.3 that `/M` is the computer's clock. The errors of
+  `sealKey` have messages of their own, because the same kind says something else
+  here: `unusable` is a key that can't seal, `wrongPassphrase` asks to type it again,
+  and `io` isn't a wrong passphrase. The choice to seal is also there when
+  `seal_key()` calls the key `unusable`.
 - `SealKey`: shows `seal_key()`; make (name, email, passphrase twice, at
   least 10 characters, the warning about unknown signers of spec §6.1),
   import, export, delete (asks first).
-- `Confirm`: the one dialog for unsaved work, close and delete.
+  - Making and importing also ask first when there is a key, also one that
+    `seal_key()` calls `unusable`: the app replaces it for good, and the
+    question says so and names the export.
+  - The messages are per command, not per kind: `unusable` from an import is a file
+    without a key that can seal.
+  - `unusable` from `seal_key()` says only that the app can't read the
+    certificate beside the key. The key itself can still work, and sealing with it
+    writes the certificate again. So the page says that, still offers export and
+    sealing, and doesn't push the person to delete or replace it.
+  - An export without a key comes as the outcome `noKey`, or as the error of the
+    same name if the key goes while the dialog is open. Both get the same message.
+  - After `wrongPassphrase` from an import, the person chooses the file again: the
+    app keeps no path. The message says so.
+- `Confirm`: the one dialog for unsaved work, close, delete and replacing a key.
 - On `Notice::CloseAsked` and `Notice::Arrived` with unsaved work, `Confirm`
   asks; yes → `close_document(true)` (and `open_dropped(token)`).
 
@@ -953,12 +993,15 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     refused image keeps the editor open, and the one before isn't shown any
     more; after `updating`, the image is sent again only once the update has
     failed, and nothing is saved before that.
-  - `SaveDialog.test.ts`: without a key no seal choice; with one, the
-    passphrase is sent once and cleared; an error keeps the dialog open;
+  - `SaveDialog.test.ts`: without a key no seal choice; with one, also an
+    `unusable` one, the passphrase is sent once and cleared; an error keeps the
+    dialog open; `unusable`, `wrongPassphrase` and `io` have the texts for sealing;
     it saves only after the last `set_values` and `set_signature` answered.
   - `SealKey.test.ts`: passphrase under 10 characters and two that differ
     are refused before the call; the warning is shown when making;
-    delete asks first.
+    delete asks first; make and import ask first when there is a key or
+    `unusable`, "no" calls nothing, and without a key they don't ask; `unusable`
+    still offers the export; `noKey` as outcome and as error shows one message.
   - `App.test.ts`: `CloseAsked` while unsaved asks, and "no" keeps the
     document.
 - [ ] **Step 2:** Run them. Expected: FAIL.

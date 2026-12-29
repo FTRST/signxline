@@ -676,7 +676,7 @@ mod tests {
     use p256::pkcs8::DecodePrivateKey;
     use rcgen::{
         CertificateParams, CustomExtension, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
-        PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, SignatureAlgorithm,
+        PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_RSA_SHA256, SignatureAlgorithm,
     };
     use serde_json::json;
     use tempfile::TempDir;
@@ -819,7 +819,8 @@ mod tests {
         encode_string(label, LineEnding::LF, der).unwrap()
     }
 
-    /// As another program writes it, with fewer iterations.
+    /// With fewer iterations than the app's own. The same crate writes it, so this
+    /// doesn't show that the app reads the files of other programs.
     fn pkcs12(certificate: &rcgen::Certificate, key: &KeyPair, password: &str) -> Vec<u8> {
         let key = p12_keystore::PrivateKey::from_der(&key.serialize_der()).unwrap();
         let certificate = p12_keystore::Certificate::from_der(certificate.der()).unwrap();
@@ -1192,6 +1193,7 @@ mod tests {
         let (expired, expired_key) = issued(p256, |params| params.not_after = now() - hour);
         let (early, early_key) = issued(p256, |params| params.not_before = now() + hour);
         let rsa = good.pem() + &block("RSA PRIVATE KEY", b"not looked at");
+        let (rsa_own, rsa_key) = issued(&PKCS_RSA_SHA256, |_| {});
         let encrypted = good.pem() + &block("ENCRYPTED PRIVATE KEY", b"not looked at");
         let too_large = vec![b'\n'; 1024 * 1024 + 1];
 
@@ -1205,6 +1207,16 @@ mod tests {
             ),
             ("damaged", b"0 junk".to_vec(), KeyError::WrongPassphrase),
             ("RSA", rsa.into_bytes(), KeyError::RsaNotSupported),
+            (
+                "a real RSA key in PKCS#8",
+                (rsa_own.pem() + &rsa_key.serialize_pem()).into_bytes(),
+                KeyError::RsaNotSupported,
+            ),
+            (
+                "a real RSA key in PKCS#12",
+                pkcs12(&rsa_own, &rsa_key, FILE_PASSWORD),
+                KeyError::RsaNotSupported,
+            ),
             (
                 "expired",
                 pkcs12(&expired, &expired_key, FILE_PASSWORD),

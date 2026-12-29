@@ -263,7 +263,7 @@ Whether a viewer trusts that certificate depends on who issued it:
   seal as made by an unknown signer. The app says so where the key is made: such a seal
   shows that the copy is unchanged, not who made it.
 - **Imported.** A PKCS#12 file (`.p12`, `.pfx`) with its password, or a PEM
-  certificate chain with a PKCS#8 key. The loading and checks are those of
+  certificate chain with a PKCS#8 or SEC1 key (`EC PRIVATE KEY`). The loading and checks are those of
   `SealIdentity::from_pkcs12` and `from_pem`: exactly one key, the key matches the
   certificate, and the key usage fits. The app then calls `check_validity(now)`, at import and before each
   seal, because the loaders don't check dates. An RSA key is refused with a
@@ -279,7 +279,8 @@ One key at a time. It can be replaced, exported as PKCS#12, and deleted.
   is written by `p12-keystore` 0.4 (`writer`, `PbeWithHmacSha256AndAes256`), with both iteration
   counts set to 600,000 instead of its default of 10,000.
 - The passphrase is asked for at each seal and is never stored.
-- `p12-keystore` holds the decrypted key in a plain `Vec<u8>`, which isn't wiped. The app keeps its own copies
+- `p12-keystore` holds the decrypted key in a plain `Vec<u8>`, which isn't wiped, and so does
+  `SealIdentity::from_pem` for the key of a PEM file while it reads that. The app keeps its own copies
   (the passphrase, the PKCS#8 bytes) in `Zeroizing` buffers, and drops the keystore and the identity
   as soon as the seal is made. The seal crate's `PrivateKey` is wiped when dropped. The spec claims no
   more than this.
