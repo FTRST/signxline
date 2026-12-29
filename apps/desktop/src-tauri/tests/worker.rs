@@ -119,6 +119,55 @@ fn a_page_that_cannot_be_asked_for_ends_the_worker_without_an_answer() {
     }
 }
 
+/// The PDF engine would answer each of these, with a refusal or with a copy. Only
+/// the worker's own check of the request stops them.
+#[test]
+fn values_out_of_range_end_the_worker_without_an_answer() {
+    let build = |space: usize, seconds: i64| {
+        let id = "offline-0123456789abcdef";
+        json!({ "build": { "items": [], "space": space, "seconds": seconds, "id": id } })
+    };
+    let run = |request: &Value| {
+        let header = json!({ "version": 1, "parent": std::process::id(), "request": request });
+        run_worker(&header, &[one_page()])
+    };
+    // The same request with values that are in range has a copy.
+    let (out, status) = run(&build(0, 0));
+    assert_eq!(status.code(), Some(0));
+    let (tag, answer, rest) = split_frame(&out);
+    assert_eq!(tag, b'J');
+    assert_eq!(answer, br#"{"ok":{"built":{"space":null}}}"#);
+    let (tag, copy, rest) = split_frame(rest);
+    assert_eq!(tag, b'B');
+    assert!(copy.starts_with(b"%PDF-"));
+    assert!(rest.is_empty(), "{} bytes more", rest.len());
+
+    for request in [
+        json!({ "render": { "page": 1, "width": 8193 } }),
+        build(131_073, 0),
+        // The first second of the year 10000. Without a space, nothing writes it.
+        build(0, 253_402_300_800),
+    ] {
+        let (out, status) = run(&request);
+        assert!(out.is_empty(), "{} bytes: {request}", out.len());
+        let expected = Some(i32::from(EXIT_REQUEST));
+        assert_eq!(status.code(), expected, "{request}");
+    }
+}
+
+/// Only the engine knows how many pages there are.
+#[test]
+fn a_page_past_the_end_ends_the_worker_without_an_answer() {
+    let header = json!({
+        "version": 1,
+        "parent": std::process::id(),
+        "request": { "render": { "page": 2, "width": 100 } }
+    });
+    let (out, status) = run_worker(&header, &[one_page()]);
+    assert!(out.is_empty(), "{} bytes", out.len());
+    assert_eq!(status.code(), Some(i32::from(EXIT_REQUEST)));
+}
+
 #[test]
 fn the_built_app_renders_a_page() {
     let header = json!({
