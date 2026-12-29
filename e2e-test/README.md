@@ -12,7 +12,7 @@ on a phone or on anyone else's computer.
 ## You need
 
 - Docker 28 or later, with Compose
-- Node 22.12 or later
+- Git, and Node 22.12 or later
 - a phone for Google's verification codes
 - `tar`, and port 8443 free
 
@@ -62,10 +62,38 @@ Advanced Protection.
 
 You don't need to change any setting inside Gmail.
 
-## 2. Describe your mail server
+## 2. Get the code
+
+Set where to clone from. **Until the pull request that adds this test is merged**, it's only in
+this fork:
 
 ```bash
-cd e2e-test
+GIT_URL=https://github.com/datalackey/signxline.git
+GIT_BRANCH=e2e-test
+```
+
+**After it's merged**, use the official repository instead:
+
+```bash
+GIT_URL=https://github.com/occupysaas/signxline.git
+GIT_BRANCH=main
+```
+
+Then clone, in the same terminal:
+
+```bash
+git clone --branch "$GIT_BRANCH" "$GIT_URL" ~/signxline-e2e-run
+cd ~/signxline-e2e-run/e2e-test
+```
+
+Run all later commands in this folder.
+
+If you've run this test before from another folder, run `node e2e.mjs down` there first. Its old
+data doesn't work with a new copy.
+
+## 3. Describe your mail server
+
+```bash
 cp mail.example.yaml mail.yaml
 ```
 
@@ -80,7 +108,7 @@ tls: starttls
 
 Don't put the password in this file.
 
-## 3. Run it
+## 4. Run it
 
 ```bash
 node e2e.mjs --config mail.yaml
@@ -97,12 +125,12 @@ The script:
 
 The first run downloads the images, which takes a few minutes.
 
-## 4. Sign
+## 5. Sign
 
 Open the email whose subject starts `Please sign:`, on this machine. Your browser warns about the
 certificate, because the test server made its own. Continue past the warning and sign.
 
-The script then saves these in `e2e-test/signed-docs/`:
+The script then saves these in `e2e-test/signed-docs/` and exits:
 
 - the signed contract
 - the certificate of completion
@@ -146,3 +174,11 @@ Docker on this machine can read it until you run `down`.
 | `failed to lookup address information` | You changed networks: run `docker restart signxline-e2e-server-1` |
 | No email | Check spam, then the log: `node e2e.mjs logs` |
 | Link doesn't open | Open it on the machine running the test |
+| Server not ready after switching folders | Remove the old data (below), then run again |
+
+To remove data left by a copy you've deleted:
+
+```bash
+docker rm -f $(docker ps -aq --filter label=com.docker.compose.project=signxline-e2e)
+docker volume rm signxline-e2e_data signxline-e2e_postgres
+```
