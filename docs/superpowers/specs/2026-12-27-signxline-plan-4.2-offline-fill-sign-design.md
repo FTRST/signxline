@@ -225,8 +225,10 @@ request (`apps/signxline/src/render/child.rs`). The app does the same:
   which the app forbids (`#![forbid(unsafe_code)]`), or a new crate, and this plan adds neither.
   The deadline below is the guard there. Question 6 asks whether that is enough.
 - **Deadline.** The app gives each request a deadline: 60 s to prepare, 20 s per page
-  image, 120 s to build or verify. A worker that misses it is killed. The deadline only ends
-  a worker that hangs, and no test depends on how fast anything is (CONTRIBUTING,
+  image, 120 s to build or verify. A worker that misses it is killed. Creating the worker's
+  process has 60 s of its own before that, in which it gets nothing of the document, so a
+  page image can take up to 80 s once it has its turn. Both limits only end
+  what hangs, and no test depends on how fast anything is (CONTRIBUTING,
   "Tests that depend on speed").
 - **Crash.** If a worker ends without an answer, the request fails with "the file can't
   be used". The document stays open if it was open already, and the next request starts a
