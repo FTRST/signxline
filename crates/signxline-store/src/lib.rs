@@ -7,6 +7,8 @@ mod bulk;
 mod completion;
 mod connect;
 mod directory;
+mod identity;
+pub use identity::{Identity, IdentityTx};
 mod envelopes;
 mod error;
 mod jobs;
@@ -197,6 +199,7 @@ pub trait Store: Send + Sync {
 pub trait Tx:
     ProfileTx
     + DirectoryTx
+    + IdentityTx
     + RightsTx
     + ConnectTx
     + SigningTx
@@ -412,6 +415,7 @@ pub trait Tx:
         request: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
     async fn take_console_pending(
         &mut self,
@@ -533,12 +537,13 @@ pub trait Tx:
     /// Binds the request `id_hash` to the session `new` instead of `old`, in
     /// one statement, for when the session ID changes at login. True if the
     /// request was bound to `old`; false, and nothing changes, otherwise.
-    /// Expiry is not checked here: `take_auth_request` checks it.
+    /// Requires a live request and, for a forced login, a sufficiently recent sign-in.
     async fn rebind_auth_request(
         &mut self,
         id_hash: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError>;
     /// Deletes and returns the request `id_hash`, in one statement, only if
     /// it is bound to `session` and has not expired (`expires_at > now`).

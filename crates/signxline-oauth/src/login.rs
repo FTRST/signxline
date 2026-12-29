@@ -168,7 +168,7 @@ pub(crate) async fn login(
     let old = CookieKind::Session
         .read(&headers, dev_http)
         .map(|old| random::hash(old.expose()));
-    let started = start_session(&*state.store, &session, id_hash, pre_hash, old)
+    let started = start_session(&state, &session, id_hash, pre_hash, old)
         .await
         .map_err(|e| server_error("store", &e))?;
     let Some(has_totp) = started else {
@@ -285,20 +285,20 @@ async fn read_request(
 /// transaction (as `continue_request` reads it); `None`, with nothing
 /// written, when the request is no longer bound to `pre`.
 async fn start_session(
-    store: &dyn Store,
+    state: &crate::OAuthState,
     session: &LoginSession,
     id_hash: [u8; 32],
     pre: [u8; 32],
     old: Option<[u8; 32]>,
 ) -> Result<Option<bool>, StoreError> {
-    let mut tx = store.begin().await?;
+    let mut tx = state.store.begin().await?;
     tx.insert_login_session(session).await?;
     if !rebind(
         &mut *tx,
         id_hash,
         pre,
         session.session_hash,
-        session.created_at,
+        state.clock.now(),
     )
     .await?
     {
@@ -321,8 +321,8 @@ pub(crate) async fn rebind(
     now: OffsetDateTime,
 ) -> Result<bool, StoreError> {
     if tx.console_pending(id, old, now).await? {
-        tx.rebind_console_pending(id, old, new).await
+        tx.rebind_console_pending(id, old, new, now).await
     } else {
-        tx.rebind_auth_request(id, old, new).await
+        tx.rebind_auth_request(id, old, new, now).await
     }
 }

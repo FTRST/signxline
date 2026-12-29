@@ -72,7 +72,15 @@ One pull request, `Closes #17`. The migration takes its number at the merge; her
 `an_attempt_is_taken_once`, `no_rebind_after_expiry`, `no_old_session_for_a_forced_login`,
 the upgrade from 0028, the four commands with an unknown user, a taken subject and no `oidc` section.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
+
+**Implementation choices.** Both pending tables have nullable `force_login_at`. Console
+requests leave it unset. Rebind checks the stored session's original `created_at`.
+`invitation_for` returns the account and code hash for `use_invitation`, breaking ties
+by invitation ID. Permits cover active users without a link at any issuer. Manual
+linking clears the permit. Unlink also revokes access when the link is already gone.
+List prints quoted issuer and subject plus link time. Allow prints the eligible count.
+Only link and unlink need the issuer.
 
 ### Task 2: Configuration
 
@@ -85,7 +93,12 @@ the upgrade from 0028, the four commands with an unknown user, a taken subject a
 **Tests:** each refusal of spec §4 with its message, the environment variables, `Debug`
 without the secret, a server that starts while the provider is down.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
+
+**Implementation choices.** Default to Basic and password login on. Keep issuer text
+verbatim, allow localhost alongside loopback IPs in dev, strip trailing CR/LF from
+secret files and validate PEM bundles locally. The app checks OAuth host membership
+and passes the checked settings to the API. Workers need no provider files.
 
 ### Task 3: The provider's client and the ID token
 

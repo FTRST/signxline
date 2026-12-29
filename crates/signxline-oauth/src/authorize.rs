@@ -574,6 +574,7 @@ async fn store_request<'s>(
         None => (random::hash(pre.expose()), Binding::PreLogin),
     };
     tx.insert_auth_request(&AuthRequest {
+        force_login_at: pending.request.force_login.then_some(now),
         id_hash: pending.id_hash,
         session_hash,
         integration_key_id: pending.key.id,

@@ -124,6 +124,7 @@ async fn env_limits(dev_http: bool, limits: LimitsConfig) -> Env {
     tx.commit().await.unwrap();
 
     let state = OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -1709,6 +1710,7 @@ async fn totp_accepted_once() {
     assert_totp_page(&wrong, true, "a wrong code");
     assert!(set_cookies(&wrong).is_empty());
 
+    e.clock.advance(Duration::seconds(5));
     let code = code_at(&e, &secret, 0);
     let res = post_totp(&e, &step, &code).await;
     assert_next_step(&res, "the right code");

@@ -27,6 +27,7 @@ pub mod jwt_grant;
 pub mod limits;
 mod login;
 mod logout;
+pub mod oidc;
 mod pages;
 pub mod password;
 pub mod random;

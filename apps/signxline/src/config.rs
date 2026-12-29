@@ -67,6 +67,8 @@ pub struct Config {
     /// §5). `serve` needs it ([`signing_config`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<signxline_oauth::oidc::OidcConfig>,
     /// Public origin for invitation links.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_url: Option<url::Url>,
@@ -251,6 +253,7 @@ impl Default for Config {
             email: None,
             signing: None,
             oauth_url: None,
+            oidc: None,
             completion: CompletionConfig::default(),
             seal: SealConfig::default(),
         }
@@ -320,7 +323,9 @@ fn check_oauth_url(config: &Config) -> Result<(), ConfigError> {
 /// the ranges of `api` (`check_api`); `server.tls`, which only `dev`
 /// mode on a loopback address may leave out; and what the worker needs too
 /// ([`check_mail_config`]). One name may be in both host lists.
-pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
+pub fn check_serve_config(
+    config: &Config,
+) -> Result<Option<signxline_oauth::oidc::Oidc>, ConfigError> {
     check_hosts("hosts.oauth", &config.hosts.oauth)?;
     check_hosts("hosts.rest", &config.hosts.rest)?;
     check_api(&config.api)?;
@@ -376,7 +381,31 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
         }
         Mode::Dev => {}
     }
-    check_mail_config(config)
+    check_mail_config(config)?;
+    oidc_settings(config)
+}
+
+pub(crate) fn oidc_settings(
+    config: &Config,
+) -> Result<Option<signxline_oauth::oidc::Oidc>, ConfigError> {
+    let Some(section) = &config.oidc else {
+        return Ok(None);
+    };
+    let settings = section
+        .check(config.server.mode == Mode::Dev, config.oauth_url.as_ref())
+        .map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    if !settings.callback.host_str().is_some_and(|host| {
+        config
+            .hosts
+            .oauth
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(host))
+    }) {
+        return Err(ConfigError::Invalid(
+            "oauth_url must name a host in hosts.oauth when oidc is configured".into(),
+        ));
+    }
+    Ok(Some(settings))
 }
 
 /// `email` and `signing`, which every role of `serve` needs: the API opens the

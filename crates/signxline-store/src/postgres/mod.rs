@@ -196,6 +196,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "rights",
         sql: include_str!("../../migrations/postgres/0028_rights.sql"),
     },
+    Migration {
+        version: 29,
+        name: "identity",
+        sql: include_str!("../../migrations/postgres/0029_identity.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -777,7 +782,7 @@ fn signing_key_row(r: &PgRow) -> Result<SigningKey, StoreError> {
 
 const AUTH_REQUEST_COLUMNS: &str =
     "id_hash, session_hash, integration_key_id, redirect_uri, scopes, state, code_challenge,
-     expires_at";
+     expires_at, force_login_at";
 
 const AUTH_CODE_COLUMNS: &str =
     "code_hash, integration_key_id, user_id, redirect_uri, scopes, code_challenge,
@@ -791,6 +796,7 @@ const LOGIN_SESSION_COLUMNS: &str =
 
 fn auth_request_row(r: &PgRow) -> Result<AuthRequest, StoreError> {
     Ok(AuthRequest {
+        force_login_at: r.try_get("force_login_at")?,
         id_hash: hash32(r.try_get("id_hash")?)?,
         session_hash: hash32(r.try_get("session_hash")?)?,
         integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
@@ -2187,14 +2193,18 @@ impl Tx for PgTx {
         request: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let q = sqlx::query(
             "UPDATE console_pending SET session_hash = $1
-             WHERE id_hash = $2 AND session_hash = $3 AND destination = 'console'",
+             WHERE id_hash = $2 AND session_hash = $3 AND destination = 'console' AND expires_at > $4
+             AND (force_login_at IS NULL OR EXISTS (
+                 SELECT 1 FROM login_session WHERE session_hash = $1
+                 AND created_at >= force_login_at))",
         )
         .bind(new.to_vec())
         .bind(request.to_vec())
-        .bind(old.to_vec());
+        .bind(old.to_vec()).bind(now);
         Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
     }
 
@@ -2683,8 +2693,8 @@ impl Tx for PgTx {
     async fn insert_auth_request(&mut self, a: &AuthRequest) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO auth_request (id_hash, session_hash, integration_key_id, redirect_uri,
-                                       scopes, state, code_challenge, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                                       scopes, state, code_challenge, expires_at, force_login_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(a.id_hash.to_vec())
         .bind(a.session_hash.to_vec())
@@ -2694,6 +2704,7 @@ impl Tx for PgTx {
         .bind(a.state.as_deref())
         .bind(a.code_challenge.as_deref())
         .bind(a.expires_at)
+        .bind(a.force_login_at)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -2724,13 +2735,17 @@ impl Tx for PgTx {
         id_hash: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let done = sqlx::query(
-            "UPDATE auth_request SET session_hash = $1 WHERE id_hash = $2 AND session_hash = $3",
+            "UPDATE auth_request SET session_hash = $1 WHERE id_hash = $2 AND session_hash = $3 AND expires_at > $4
+             AND (force_login_at IS NULL OR EXISTS (
+                 SELECT 1 FROM login_session WHERE session_hash = $1
+                 AND created_at >= force_login_at))",
         )
         .bind(new.to_vec())
         .bind(id_hash.to_vec())
-        .bind(old.to_vec())
+        .bind(old.to_vec()).bind(now)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -2981,6 +2996,11 @@ impl Tx for PgTx {
     async fn delete_expired_oauth(&mut self, now: OffsetDateTime) -> Result<u64, StoreError> {
         let cutoff = used_code_cutoff(now)?;
         let mut deleted = 0;
+        deleted += sqlx::query("DELETE FROM oidc_attempt WHERE expires_at <= $1")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
         deleted += sqlx::query("DELETE FROM auth_request WHERE expires_at <= $1")
             .bind(now)
             .execute(&mut *self.tx)
@@ -5251,3 +5271,5 @@ impl Tx for PgTx {
     }
 }
 crate::directory::directory_tx!(PgTx, Postgres, |at| at, false);
+
+crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);

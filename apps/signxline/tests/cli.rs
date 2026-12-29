@@ -1376,3 +1376,73 @@ fn invitation_port_from_config() {
     );
     assert!(link.starts_with("https://auth.example.org:9443/oauth/activate#"));
 }
+
+#[test]
+fn unlink_ends_sessions() {
+    let s = setup();
+    let user: UserId = s.user.parse().unwrap();
+    let run = |verb: &str, id: &str, success: bool| {
+        let mut args = vec!["user", "identity", verb, "--user", id];
+        if verb == "link" {
+            args.extend(["--subject", "caseSensitive"]);
+        }
+        let out = signxline(&s.cfg).args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{}",
+            stderr(&out)
+        );
+        assert!(!stderr(&out).contains("caseSensitive"));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("list", &s.user, true);
+    run("allow", &s.user, true);
+    run("link", &s.user, false);
+    run("unlink", &s.user, false);
+    assert!(ok(&s.cfg, &["user", "identity", "allow", "--all"]).contains('1'));
+    std::fs::write(
+        &s.cfg,
+        format!(
+            "{}oidc:\n  issuer: https://issuer.test/\n  client_secret_file: /missing\n",
+            std::fs::read_to_string(&s.cfg).unwrap()
+        ),
+    )
+    .unwrap();
+    for verb in ["list", "allow", "link", "unlink"] {
+        run(verb, &UserId::new().to_string(), false);
+    }
+    run("link", &s.user, true);
+    assert!(run("list", &s.user, true).contains("caseSensitive"));
+    let other = ok(
+        &s.cfg,
+        &[
+            "user",
+            "create",
+            "--email",
+            "other@example.test",
+            "--name",
+            "Other",
+        ],
+    );
+    run("link", other.trim(), false);
+    s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        tx.insert_login_session(&session(user, 1)).await.unwrap();
+        tx.permit_identity(user, OffsetDateTime::now_utc() + Duration::days(1))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    run("unlink", &s.user, true);
+    assert!(!run("list", &s.user, true).contains("caseSensitive"));
+    s.store(async |store: &dyn Store| {
+        let mut tx = store.begin().await.unwrap();
+        assert!(
+            !tx.take_identity_permit(user, OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+        );
+        assert_eq!(tx.delete_user_sessions(user).await.unwrap(), 0);
+    });
+}
