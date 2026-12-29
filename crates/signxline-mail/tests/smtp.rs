@@ -12,7 +12,7 @@ use signxline_core::mail::MailKind;
 use signxline_mail::{
     EmailConfig, MailError, Mailer, Message, SmtpMailer, SmtpOptions, Tls, Vars, render,
 };
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 
 const LINK: &str = "https://sign.example.test/s/dG9rZW4";
 
@@ -337,9 +337,10 @@ async fn goodbyes_have_a_limit() {
 
 #[tokio::test]
 async fn no_server_is_a_retry() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    // Bound without listening: it refuses connections, and no other test gets its port.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     let server = Server::start(Script::new(Tls::None)).await;
     let config = EmailConfig {
         port: Some(port),
@@ -348,6 +349,7 @@ async fn no_server_is_a_retry() {
     let mailer = SmtpMailer::new(&config, SmtpOptions::default()).unwrap();
     let error = mailer.send(&message()).await.unwrap_err();
     assert!(matches!(error, MailError::Retry(_)), "{error:?}");
+    drop(socket);
 }
 
 #[tokio::test]

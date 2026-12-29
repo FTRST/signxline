@@ -13,7 +13,8 @@ for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
     } else {
       endVisit(server, id, outcome);
     }
-    await button(app, "Refresh").click();
+    // The page may see by itself that the visit is over, before the button is reached.
+    void button(app, "Refresh").click().catch(() => {});
     if (outcome === "revoked") {
       await expect(app.getByText(/This visit has ended/)).toBeVisible();
       await expect(banner(app)).toHaveCount(0);
