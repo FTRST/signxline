@@ -7,6 +7,9 @@ for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
     const id = await server.draft();
     const { app, at, alone } = await embedded(page, server.parent, await server.visit("sender", id));
     await expect(button(app, "Add a person")).toBeVisible();
+    // A page picture still loading would notice the end before the click does.
+    await expect.poll(() => app.locator("img").evaluateAll(all =>
+      all.some(one => (one as HTMLImageElement).naturalWidth > 0))).toBe(true);
     if (outcome === "error") {
       // The resource is denied while the visit itself still works.
       await page.route("**/api/envelopes/" + id, route => route.fulfill({ status: 401, json: {} }));
