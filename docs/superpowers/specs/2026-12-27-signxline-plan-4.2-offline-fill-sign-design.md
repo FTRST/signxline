@@ -404,7 +404,9 @@ itself (4.1 §4.3).
 - **Drop.** Tauri's drag-and-drop event carries the path to Rust. The app keeps the
   path and gives the page an opaque token over the `watch` channel, which `open_dropped` takes.
   A file from the file manager or a second start gets a token the same way.
-- If a document is open and unsaved when another arrives, the page asks first.
+- If a document is open and unsaved when another arrives, the page asks first. If an update
+  is being installed, the file is opened once that has failed. If the update succeeds, the
+  app starts again and the file has to be opened again.
 
 ## 8. The four points of 4.1
 
@@ -474,8 +476,8 @@ itself (4.1 §4.3).
 - **macOS and Windows:** the worker's unit tests, its limits included, run there through the
   `--lib` run of `desktop.yml`'s platform job. No change to `desktop.yml` is needed.
 - **Start tests of the built app:** one starts it as before, on Linux without a session bus. A
-  second one opens a sample PDF given on the command line, on Linux and Windows of a second start,
-  and waits for its first page.
+  second one opens a sample PDF given on the command line, and on Linux and Windows also one
+  given to a second start, and waits for its first page.
 - **`signxline-seal`:** its tests run with the default features as before, plus a build and the
   tests that apply with `--no-default-features`.
 - `make desktop-lint`, `desktop-test` and `desktop-deny` run the app's tests.

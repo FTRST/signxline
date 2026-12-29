@@ -915,7 +915,11 @@ it doesn't do that before.
   path stores it and sends `Notice::Arrived { token }`. If the same path is still waiting,
   it isn't stored again, and the notice has its token once more. macOS may give the app a
   path from the command line in both ways, as an argument and as `Opened`: the page then
-  opens it once, and gets `Gone` for the second notice.
+  opens it once, and gets `Gone` for the second notice. Paths are compared as they are, so
+  two spellings of one file (through a link, or `/tmp` and `/private/tmp` on macOS) are two
+  files here, and it opens twice. Nothing is lost by that: the second time the page asks if
+  there is unsaved work. Comparing the files themselves would mean opening them again, on a
+  disk that can be slow, for a case that only a start from a terminal can have.
 - `open_dropped(token)`: with unsaved work it answers `Ok(Unsaved)`, and during an
   update `Updating`, as `open_document` does, and the token still works after that.
   Else it takes the path out of the map (a token works once), and opens it as
@@ -965,7 +969,9 @@ it doesn't do that before.
   `Exec` line ends in `%f`, `%F`, `%u` or `%U`; if it doesn't, stop and look
   at Tauri's bundler template before going on.
   By hand on Linux, with the built app under `dbus-run-session`: a second start with a
-  PDF ends, and the first window comes to the front.
+  PDF ends, and the first window comes to the front. (Run on a virtual screen: the second
+  start ended with exit code 0 and the first app went on. Without a window manager there,
+  nothing shows which window is in front, so that part wasn't run.)
 - [ ] **Step 5:** Risk review. **Commit** `feat(desktop): open PDFs from the file manager, a second start and drops`
 
 ### Task 10: The page: document, fields and placed items
@@ -977,7 +983,9 @@ Spec §3 steps 2 and 3, §7.2.
   `FieldInput.vue`, `PlacedItem.vue`, `Toolbar.vue`, `geometry.ts`,
   `values.ts`, and a test file beside each `.vue` and `.ts`
 - Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`,
-  `release/open-test.mjs`, `open-test.test.mjs`
+  `release/open-test.mjs`, `open-test.test.mjs`, `src-tauri/src/arrivals.rs` and
+  `commands.rs` (comments only: `keep` compares paths as they are, and `open-test.mjs`
+  waits for `document ready` now)
 - Create: `apps/desktop/release/sample.pdf` (a one-page PDF with one text
   field, made by the test builder once and committed, with the command that
   made it in `release/README` or the file's own comment)
@@ -987,12 +995,37 @@ Spec §3 steps 2 and 3, §7.2.
   `open_dropped(token)` and then shows the document as after `open_document`. If the
   answer is `unsaved`, the document stays, and `strings.unsaved` says that it has to be
   saved or closed first; the question is in Task 11. `gone` changes nothing. On
-  `closeAsked` the same message is shown, because the window stays open; Task 11 makes a
-  question of it too.
-- `open-test.mjs` (Task 9) gives the sample PDF to the second start, and waits for
-  `document ready` of the first app. So a start that hands its file over, the notice,
-  `open_dropped`, a worker and the page all work in the built app. On macOS there is one
-  start, which gets the sample itself, and `document ready` has to follow. The script finds
+  `closeAsked` the same message is shown, because the window stays open, and the page
+  answers with `close_document(false)`: the app goes on, or ends if the work was saved in
+  that moment. Task 11 makes a question of it too. Whenever `close_document` answers
+  `closed`, the page shows no document any more, because the app has none.
+- One file from outside at a time. `App.vue` keeps at most one token that waits: while a
+  file is being opened, a copy is being saved, or an update is being installed, a newer token
+  takes the place of the one that waits, because only the last file would stay open. A
+  second `arrived` with the token that is being dealt with changes nothing. That ends with
+  any answer but `updating`, `unsaved` included: if the person opens the same file later, it
+  comes with the same token, and must open then. (While a copy is being saved, `open_dropped`
+  would answer `unsaved` also without unsaved work.)
+- Before the page calls `open_document`, `open_dropped` or `close_document` itself, it waits
+  for the last `set_values`: else the app wouldn't know yet that there is unsaved work.
+- `open_dropped` can answer `updating`. The token still works then, so the page shows
+  `strings.updating`, asks `get_update_state` as below, and calls `open_dropped` again once
+  the update has failed. Else the file that the person opened would never come. If the
+  page also has values to send again, they go first: then the answer is `unsaved`, and not
+  a document that takes the place of theirs. There is one loop that asks for the state, for
+  the values and the token together, beside the one that `UpdateNotice.vue` has for what it
+  shows. If the update succeeds, the app starts again and the file has to be opened again:
+  tokens aren't kept.
+- `Toolbar`: open, save, close (`close_document(false)`; on `unsaved` the message above),
+  and the five items to place. While a copy is being saved, open, save and close do nothing.
+- `open-test.mjs` (Task 9) makes two runs, each with a new app. The first run is on Linux
+  and Windows, and as in Task 9: the app is started without a file, then again. Now the
+  second start gets the sample PDF, and `document ready` of the first app has to follow. The
+  second run is on all three systems: the app is started once and gets the sample itself, and
+  `document ready` has to follow. If the first run fails, there is no second one. They are
+  two runs because the app logs that line only once per start. So both ways to hand a file
+  over, the notice, `open_dropped`, a worker and the page all work in the built app. On
+  Linux, each run has folders and a session bus of its own. The script finds
   the sample beside itself, so the root `Makefile` doesn't change. `start-test.mjs` and its
   tests stay as they are.
 - Saving calls `saveCopy(id, false, null)`. The choice to seal comes with Task 11.
@@ -1052,10 +1085,22 @@ Spec §3 steps 2 and 3, §7.2.
     for no seal.
   - `App.test.ts`: `arrived` opens the file; with the answer `unsaved` the document
     stays and the message is shown; `gone` changes nothing; `closeAsked` shows the
-    message.
-  - `open-test.test.mjs`: the sample PDF is passed on, to the second start only, on macOS to
-    the only one; without `document ready` the test fails, also if an older one is in the
-    log.
+    message and answers `close_document(false)`. After `updating`, the message is shown,
+    and `open_dropped` is called again with the same token once the update has failed, not
+    before, and after the values if there are any; a token that comes meanwhile takes the
+    place of the one that waits; one that comes during a save waits for its end; two
+    `arrived` with one token open once; after `unsaved`, the same token works again. Open,
+    close and a file from outside wait for the call of `set_values` in flight. `closed`
+    clears the page.
+    One existing assertion gets the new button (the Director's yes of 2026-12-29): the
+    build that doesn't update itself has exactly the buttons to open a file and for the
+    licences.
+  - `open-test.test.mjs`: the sample PDF is passed to the second start of the first run and
+    to the only start of the second run, and to no other; without `document ready` either
+    run fails, also if an older one is in the log; a failed first run ends the test. Two
+    existing tests change (the same yes): `command_does_nothing_on_macos_yet` becomes one
+    that shows that the app gets the sample there and that a missing `document ready` fails,
+    and `command_sets_the_exit_code` expects three starts and the new success line.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement. Components that the signing page has
   (`apps/signing-ui/src/fields/FieldControl.vue`, `layout.ts`) are copied
@@ -1064,7 +1109,8 @@ Spec §3 steps 2 and 3, §7.2.
 - [ ] **Step 4:** Run again. Expected: PASS. All checks, and
   `make desktop-start-test`. Then by hand with `tauri build --no-bundle`: open the
   sample PDF and a form with each kind, fill, place, save; keyboard only.
-- [ ] **Step 5: Commit** `feat(desktop): show, fill and place on the page`
+- [ ] **Step 5:** Risk review (`commands.rs`, though only a comment). **Commit**
+  `feat(desktop): show, fill and place on the page`
 
 ### Task 11: The page: signature, seal and key settings
 
@@ -1114,7 +1160,25 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     app keeps no path. The message says so.
 - `Confirm`: the one dialog for unsaved work, close, delete and replacing a key.
 - On `Notice::CloseAsked`, and when `open_dropped(token)` answers `unsaved`, `Confirm`
-  asks; yes → `close_document(true)` (and `open_dropped(token)` again).
+  asks; yes → `close_document(true)` (and `open_dropped(token)` again). No, after
+  `CloseAsked` → `close_document(false)`. If `open_dropped` answers `updating` after a yes,
+  the page waits as in Task 10 and asks no second time.
+  - `Confirm` is modal: while it is open, nothing can be typed, placed or saved. And while
+    a copy is being saved, it doesn't open: the question waits until `save_copy` has
+    answered. So a yes never meets `saving`, and never gives up work that the person did
+    after it or that a failed save has left. After a save, the page first reads
+    `document()`: without unsaved work, it asks nothing, and calls `close_document(false)`
+    for `CloseAsked`, which ends the app, or `open_dropped(token)`. If the person changed
+    something after a `CloseAsked` that waits, a value or an image, and `document()` shows
+    unsaved work, that question is dropped: they went on working. The page then calls
+    `close_document(false)`, because the app itself forgets the wish to end only when it
+    accepts values. Else a later yes to a file would end the app.
+  - There is one question at a time. A second `arrived` with the token that it is about asks
+    nothing new, and one with another token makes it about that file. `CloseAsked` goes
+    first, whichever comes first: it takes the place of a question about a file, and a file
+    that comes during it waits. The file is dealt with after a no. Else a yes to that file
+    would end the app, because the app remembers that it was asked to close.
+  - A no ends the dealing with a token. After a yes, the rule of Task 10 holds.
 
 - [ ] **Step 1: Write failing tests:**
   - `SignatureEditor.test.ts`: typed name gives a PNG call (the canvas is
@@ -1133,7 +1197,16 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     `unusable`, "no" calls nothing, and without a key they don't ask; `unusable`
     still offers the export; `noKey` as outcome and as error shows one message.
   - `App.test.ts`: `CloseAsked` while unsaved asks, and "no" keeps the
-    document.
+    document. `arrived` while unsaved asks; the same token again asks only once, also when
+    the person has answered "yes" and the file is being opened; another token is the one
+    that "yes" opens; `updating` after "yes" opens the file once the update has failed,
+    without a second question; after "no", the same token asks again. `CloseAsked` during a
+    question about a file, and a file that comes during the question of `CloseAsked`: the
+    one of `CloseAsked` is there, and the file's comes after a "no". During a save nothing
+    is asked: after `saved` without unsaved work the page closes without a question, and
+    after a cancelled or failed save it asks. A change after `CloseAsked`, a value or a
+    new image, drops its question and calls `close_document(false)`; one about a file is
+    still asked.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. By hand, with the network
@@ -1203,13 +1276,14 @@ Spec §8 point 4.
 | Spec §1.1 | Shown by |
 |---|---|
 | Open, fill, sign, save flattened, with or without a key, with no network | Tasks 4 to 8, 10, 11; by hand with the network off (Task 11 Step 4) |
-| Open from the app, a drop, the file manager, the command line | Tasks 5, 9, and 10 for the page's part; the command line by `open-test.mjs` |
+| Open from the app, a drop, the file manager, the command line | Tasks 5, 9, and 10 for the page's part; the command line by `open-test.mjs`, of the first start and of a second one |
 | No form fields left; looks as shown; pyHanko B-B | Tasks 4, 6, 13 |
 | A hostile PDF ends only a worker | Task 3 (`a_panic_is_crashed`, `a_killed_worker_is_crashed_and_the_next_works`), Task 4 |
 | The four points of 4.1 §1.3 | Tasks 5 (`may_close`), 9 (file manager; second start, on Linux and Windows by `open-test.mjs` once Task 10 gives it a file, with the exceptions of spec §8 point 2), 12 (errors) |
 
 The pull request lists what was never run: macOS and Windows outside CI,
-real installation of the file association on macOS and Windows, and any
+real installation of the file association on macOS and Windows, opening from the
+file manager on Linux, a drop on a real window, the window coming to the front, and any
 question of spec §10 still open. It names each new crate with its licence and
 reason, the test of Task 1 added to `make test`, and how the spec and this
 plan were made and reviewed.
