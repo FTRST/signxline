@@ -2883,6 +2883,146 @@ explicit opt-out.
 - **Rationale:** An uploaded document or stale tab must never act as the sender.
 - **Sources:** Sending console design §6 and D-0230 through D-0232.
 
+## D-0240: One resolved document, laid out when it is stored
+
+- **Basis:** The published pages describe what an HTML source may hold, not
+  when or how a server lays it out.
+- **Status:** Built in Plan 2.4.
+- **Decision:** Read an HTML source into the template format's resolved
+  document and lay it out in the render worker when the document is created
+  or replaced, not at send. Store the PDF as the document and the HTML as
+  sent as its source, like a converted document. Lay out on US Letter with
+  one-inch margins in an 11-point serif face, in English unless `<html lang>`
+  says otherwise. Title the PDF with the document's `name`, or `Document <id>`
+  when it has none that can be a title; cut longer names at 200 characters.
+- **Rationale:** The PDF, its fields and the phone-friendly view come from one
+  layout, so they can't disagree. Fields need a page and a place before the
+  send, and a mistake in the HTML is then a 400 on create, not on send.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §2.1 and §13.1; [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/).
+
+## D-0241: What an HTML source may hold
+
+- **Basis:** DocuSign's guide lists the HTML tags a responsive document may
+  use. What happens to the rest is not described.
+- **Status:** Built in Plan 2.4.
+- **Decision:** Map each listed tag to the template format's blocks and
+  spots, or refuse it by name. Refuse `<sub>`, `<sup>`, `<s>`, `<strike>`,
+  `<del>`, `<script>`, images, merged cells and text hidden by inline style
+  (`display: none`, `visibility: hidden`, zero size or opacity, the `hidden`
+  attribute). Ignore `<style>`, `<link>` and `<base>` and log their names.
+  `number` is a spot kind of the resolved document only.
+- **Rationale:** The signer must see what the sender wrote. Ignoring a tag
+  that hides or strikes text would change what is signed.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4 and §4.3; [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/). Images, merged cells and the
+  refused field kinds are the follow-up in issue #116.
+
+## D-0242: The fields of `htmlDefinition`
+
+- **Basis:** The pinned v2.1 schema describes `documentHtmlDefinition`.
+  Combinations with document bytes are not described.
+- **Status:** Built in Plan 2.4.
+- **Decision:** Read `source` (HTML), `maxScreenWidth`,
+  `showMobileOptimizedToggle`, `headerLabel` and `removeEmptyTags`. Ignore
+  and log `displayOrder`, `displayPageNumber` and `documentGuid`. Ignore
+  `source: "document"` beside document bytes, as before, and refuse it
+  without them. Refuse HTML beside `documentBase64`, a multipart part or a
+  `fileExtension`, and refuse `displayAnchors` and `displayAnchorPrefix` when
+  they ask for something. On `PUT …/documents`, a refused document gets its
+  own `errorDetails` and the others are saved; a busy worker fails the call
+  with 503, and so does a change of the recipients during the layout. An HTML
+  source that replaces a document takes the place of the fields placed on
+  the old pages. A document replaced by bytes is an ordinary document again.
+- **Rationale:** Smart sections change what a signer sees, so they are
+  refused rather than ignored. The document errors follow the call's
+  existing per-document errors.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §3 and §13.4 item 6; the pinned
+  `esignature.rest.swagger-v2.1.json`, `documentHtmlDefinition`.
+
+## D-0243: The `htmlDefinitions` operations
+
+- **Basis:** The pinned schema has envelope and template operations.
+- **Status:** Planned in Plan 2.4, not built yet.
+- **Decision:** Offer the four envelope operations; leave out the template
+  ones. Answer an HTML document's original source, and generated HTML for a
+  template document.
+- **Rationale:** The server keeps no native templates (D-0219).
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §5 and §13.3.
+
+## D-0244: The phone-friendly view
+
+- **Basis:** signxline's own signing page.
+- **Status:** Planned in Plan 2.4, not built yet.
+- **Decision:** The signing app fetches a JSON tree for each document when it
+  is opened and draws it with its own components, never the sender's markup.
+  It honours `maxScreenWidth` and the toggle.
+- **Rationale:** Sender HTML must never run in the signing page.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §6.
+
+## D-0245: Documents from templates
+
+- **Basis:** Plan 2.1 keeps template documents as envelope documents (D-0219).
+- **Status:** Planned in Plan 2.4, after Plan 2.1 merges.
+- **Decision:** A template's HTML-source document is copied with its
+  resolved document, so a later change of the template changes nothing a
+  signer saw. A field moved after the layout shows the pages instead of the
+  phone-friendly view.
+- **Rationale:** The view must show the fields where the PDF has them.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §7 and §13.1.
+
+## D-0246: Fields in HTML sources
+
+- **Basis:** DocuSign's guide describes field tags and JSON markers. Many
+  details are not described.
+- **Status:** Built in Plan 2.4.
+- **Decision:** Take fields from `data-ds-type` tags in ten kinds and from
+  `{{"tabLabel": ...}}` markers that a request tab names. A request tab on an
+  HTML document loses its position and anchor fields; without a marker it is
+  refused, with a message that anchors don't work in HTML sources. A tag
+  without a role or recipient takes the only signer; `name` is optional and
+  generated as `<kind>_<n>`; `<ds-signature>` counts as empty. Accept
+  `value`, `checked`, `readonly` and `maxlength` where the tab type has the
+  field; refuse `disabled`, `pattern`, conditional and shared attributes and
+  the kinds `list`, `radioGroup` and `note`. Each placed field passes the
+  same tab rules as a JSON tab, and a refusal names the field in the source.
+- **Rationale:** A field the server can't place where the sender meant must
+  fail loudly.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4.1 and §13.4 item 6; [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/).
+
+## D-0247: Sender HTML stays out of the signing page
+
+- **Basis:** signxline's own security design.
+- **Status:** Built in Plan 2.4 (the reading and layout); the view follows.
+- **Decision:** Parse and lay out HTML in the render worker child, under its
+  CPU, time and memory limits. Stop the parser past 20,000 nodes or 128
+  levels. Never serve sender markup to the signing page.
+- **Rationale:** Untrusted HTML must not run in a signer's browser or tie up
+  the server.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §9.
+
+## D-0248: Limits of HTML sources
+
+- **Basis:** signxline's own limits.
+- **Status:** Built in Plan 2.4.
+- **Decision:** Reuse the template format's limits: at most 2 MiB of HTML,
+  refused before a worker starts. A layout past the worker's limits is
+  `UNABLE_TO_LOAD_DOCUMENT` naming the document.
+- **Rationale:** One set of limits for both sources of a resolved document.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4.2.
+
+## D-0249: Storage of a reflowed document
+
+- **Basis:** signxline's own storage.
+- **Status:** Built in Plan 2.4.
+- **Decision:** One migration adds nullable `reflow_kind`,
+  `reflow_document`, `reflow_max_screen_width`, `reflow_toggle`,
+  `reflow_header_label` and `reflow_remove_empty_tags` to `document`; the
+  HTML as sent is the document's existing source. Replacing, deleting or
+  purging a document also removes its source. Parse with `html5ever`.
+- **Rationale:** Older documents read NULL and behave as before. Servers older
+  than the migration must not replace such a document, so it is marked
+  `oldest-server: this`.
+- **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §8 and §13.1.
+
 ## D-0250 Routing and completion
 
 A held order has no current recipient. Its actors stay created until release.
