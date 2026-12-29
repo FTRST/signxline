@@ -119,7 +119,7 @@ the ID token in spec §6; too large, redirecting and never-ending answers; key r
 unknown `kid` twice in a minute makes one request; ten callbacks at once make one
 fetch, also when it fails, and none starts in the 5 seconds after.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 4: `start` and `callback`
 

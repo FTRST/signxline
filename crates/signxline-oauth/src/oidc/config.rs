@@ -12,7 +12,7 @@ pub enum ClientAuth {
     Post,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OidcConfig {
     pub name: String,
@@ -45,7 +45,6 @@ impl Default for OidcConfig {
 pub struct OidcConfigError(&'static str);
 
 /// Local settings only. The issuer is kept verbatim for identity comparisons.
-#[derive(Debug)]
 pub struct Oidc {
     pub name: String,
     pub issuer: String,
@@ -54,7 +53,20 @@ pub struct Oidc {
     pub client_auth: ClientAuth,
     pub ca: Vec<reqwest::Certificate>,
     pub callback: Url,
+    pub(super) dev: bool,
     password_login: bool,
+}
+
+impl std::fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcConfig").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Oidc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Oidc").finish_non_exhaustive()
+    }
 }
 
 impl Oidc {
@@ -151,6 +163,7 @@ impl OidcConfig {
             client_auth: self.client_auth,
             ca,
             callback,
+            dev,
             password_login: self.password_login,
         })
     }

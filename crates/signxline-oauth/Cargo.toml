@@ -26,6 +26,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "sqlite"] }
 tempfile.workspace = true
 tower.workspace = true
+
+[features]
+oidc-testing = []
