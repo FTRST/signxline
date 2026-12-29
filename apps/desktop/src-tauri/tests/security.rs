@@ -455,7 +455,7 @@ fn args(command: &str) -> Value {
         "make_seal_key" => json!({ "name": "A Test", "email": null, "passphrase": "0123456789" }),
         "page_error" => json!({ "text": "from a test" }),
         "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
-        "save_copy" => json!({ "document": 1 }),
+        "save_copy" => json!({ "document": 1, "seal": false, "passphrase": null }),
         "set_auto_check" => json!({ "enabled": true }),
         "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
         "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),
@@ -571,7 +571,10 @@ fn save_copy_answers() {
     let is_unsaved = || app.call("document", json!({})).unwrap()["unsaved"].clone();
     assert_eq!(is_unsaved(), json!(true));
 
-    let save = |document: u32| app.call("save_copy", json!({ "document": document }));
+    let save = |document: u32| {
+        let args = json!({ "document": document, "seal": false, "passphrase": null });
+        app.call("save_copy", args)
+    };
     let shown = || app.dialogs.shown.load(Ordering::Relaxed);
     let no_document = Err(r#"{"kind":"noDocument"}"#.to_owned());
     assert_eq!(save(2), no_document);
@@ -596,6 +599,77 @@ fn save_copy_answers() {
         assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
     }
     for content in ["test-form", "-signed", "%PDF-"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+#[test]
+fn sealed_copy_answers() {
+    const RIGHT: &str = "sealing-words-1";
+    const WRONG: &str = "mistaken-words-1";
+
+    let app = TestApp::start();
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    let is_unsaved = || app.call("document", json!({})).unwrap()["unsaved"].clone();
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
+    let assert_not_saved = || {
+        assert_eq!(shown(), 1, "only for the file to open");
+        assert!(!copy.exists());
+        assert_eq!(is_unsaved(), json!(true));
+    };
+
+    let save = |passphrase: Value| {
+        let args = json!({ "document": 1, "seal": true, "passphrase": passphrase });
+        app.call("save_copy", args)
+    };
+    let assert_refused = |passphrase: Value, kind: &str| {
+        let error: Value = serde_json::from_str(&save(passphrase).unwrap_err()).unwrap();
+        let expected = json!({ "kind": "sealKey", "error": { "kind": kind } });
+        assert_eq!(error, expected);
+        assert_not_saved();
+    };
+    assert_refused(json!(RIGHT), "noKey");
+    let args = json!({ "name": "Seal Name 3", "email": null, "passphrase": RIGHT });
+    assert_eq!(app.call("make_seal_key", args), Ok(Value::Null));
+    assert_refused(Value::Null, "wrongPassphrase");
+    assert_refused(json!(WRONG), "wrongPassphrase");
+
+    // One that doesn't say whether to seal must not give a copy without a seal.
+    for args in [
+        json!({ "document": 1 }),
+        json!({ "document": 1, "seal": null }),
+        json!({ "document": 1, "passphrase": RIGHT }),
+    ] {
+        let error = app.call("save_copy", args).unwrap_err();
+        let start = "invalid args `seal` for command `save_copy`";
+        assert!(error.starts_with(start), "{error}");
+        assert_not_saved();
+    }
+
+    assert_eq!(save(json!(RIGHT)), Ok(json!("saved")));
+    assert_eq!(shown(), 2);
+    assert_eq!(is_unsaved(), json!(false));
+    let bytes = fs::read(&copy).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    let key = b"/ByteRange[";
+    assert!(bytes.windows(key.len()).any(|part| part == key), "no seal");
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "save_copy failed: SealKey: NoKey",
+        "save_copy failed: SealKey: WrongPassphrase",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in [RIGHT, WRONG, "Seal Name 3", "test-form"] {
         assert!(!log.contains(content), "{content} is in the log");
     }
 }

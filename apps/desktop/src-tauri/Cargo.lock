@@ -4763,6 +4763,7 @@ dependencies = [
 name = "signxline-desktop"
 version = "0.1.0"
 dependencies = [
+ "cms",
  "der",
  "lopdf",
  "nix",
@@ -4778,6 +4779,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "signxline-core",
  "signxline-fonts",
  "signxline-pdf",

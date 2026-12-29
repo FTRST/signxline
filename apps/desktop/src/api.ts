@@ -152,8 +152,14 @@ export type SaveError =
         | "crashed"
         // The user chose the original, which is never replaced.
         | "isOriginal"
-        | "unwritable";
+        | "unwritable"
+        // The copy couldn't be sealed, or a check found that more than the seal
+        // changed.
+        | "badSeal";
     }
+  // The seal key can't be used. "io" is not about the passphrase, which was right or
+  // not reached: the key's files can't be read or written.
+  | { kind: "sealKey"; error: KeyError }
   // It is used, but there is none: never made, or the last one was refused or
   // came during an update.
   | { kind: "noImage"; which: "signature" | "initials" }
@@ -173,7 +179,7 @@ export interface SealKeyInfo {
   selfSigned: boolean;
 }
 
-// What the five commands for the seal key throw.
+// What the five commands for the seal key throw, and save_copy as part of its own.
 export interface KeyError {
   kind:
     | "noKey"
@@ -284,8 +290,14 @@ export function setSignature(which: "signature" | "initials", png: Uint8Array): 
 // Only called once the last setValues and setSignature have answered: the copy has
 // what the app has.
 // What the user does meanwhile isn't in the copy, and stays unsaved.
-export function saveCopy(document: number): Promise<SaveOutcome> {
-  return invoke("save_copy", { document });
+// With `seal`, the copy is sealed with the seal key, and `passphrase` is that of the
+// key: null is a wrong one. Without `seal`, it isn't used.
+export function saveCopy(
+  document: number,
+  seal: boolean,
+  passphrase: string | null,
+): Promise<SaveOutcome> {
+  return invoke("save_copy", { document, seal, passphrase });
 }
 
 // null if there is no seal key. It throws "unusable" if there is one that the app

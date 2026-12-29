@@ -353,10 +353,6 @@ impl SealKeys {
     }
 
     /// The key, ready to seal. It must be valid now.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "sealing the copy (Plan 4.2 Task 8) uses it")
-    )]
     pub(crate) fn unlock(
         &self,
         passphrase: &Passphrase,

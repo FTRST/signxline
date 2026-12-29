@@ -1,10 +1,10 @@
-//! Saving a flattened copy of the document (Plan 4.2 spec §3 step 6 and §4.1
-//! step 2).
+//! Saving a flattened copy of the document, with a seal if the person wants one
+//! (Plan 4.2 spec §3 step 6, §4.1 steps 2 to 4 and §6.3).
 //!
-//! The copy is built before the person is asked where to put it, so whatever
-//! can't be drawn is known by then. It never replaces the original, and a file
-//! is either written as a whole or not at all. No error here names a file or
-//! shows anything of the document.
+//! The copy is built, sealed and checked before the person is asked where to put
+//! it, so whatever can't be drawn is known by then. It never replaces the
+//! original, and a file is either written as a whole or not at all. No error here
+//! names a file or shows anything of the document.
 
 use std::fmt;
 use std::fs;
@@ -14,13 +14,22 @@ use std::path::{Path, PathBuf};
 
 use same_file::Handle;
 use serde::Serialize;
+use signxline_pdf::Space;
+use signxline_seal::{SealError, SealIdentity};
 use tauri::async_runtime::spawn_blocking;
 use time::OffsetDateTime;
 
 use crate::document::{Copying, Documents, FieldValue, PlacedKind, Values, Which, open_regular};
 use crate::items::{Field, Item, ItemKind, Kind};
-use crate::worker_protocol::{Build, Reason, Request, WorkerFailure};
+use crate::seal_key::KeyError;
+use crate::worker_protocol::{Answer, Build, MAX_SPACE, Reason, Reply, Request, WorkerFailure};
 use crate::workers::{Deadline, Workers};
+
+/// The room for a seal beside its certificates, in bytes, as the server's.
+const BESIDE_CERTIFICATES: usize = 16 * 1024;
+
+/// Gives the key for the seal. It can take long, and wait for the disk.
+pub(crate) type Unlock = Box<dyn FnOnce() -> Result<SealIdentity, KeyError> + Send>;
 
 /// What became of a request to save a copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -32,7 +41,7 @@ pub(crate) enum SaveOutcome {
 }
 
 /// One variant for each message that the person can get. The display form is the
-/// name only, so it can be logged.
+/// name only, for `SealKey` with the name of its own error, so it can be logged.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum SaveError {
@@ -68,6 +77,19 @@ pub(crate) enum SaveError {
     /// The system doesn't let the app write there.
     #[error("Unwritable")]
     Unwritable,
+    /// The seal key can't be used.
+    #[error("SealKey: {error}")]
+    SealKey { error: KeyError },
+    /// The copy couldn't be sealed, or it isn't what was built with nothing but a
+    /// seal added.
+    #[error("BadSeal")]
+    BadSeal,
+}
+
+impl From<KeyError> for SaveError {
+    fn from(error: KeyError) -> Self {
+        Self::SealKey { error }
+    }
 }
 
 /// Where the value of an item comes from.
@@ -154,15 +176,23 @@ fn written(value: &str, multiline: bool) -> Option<ItemKind> {
 
 /// Builds a copy, asks the person where to put it with `pick`, which gets the
 /// name to begin with, and writes it there. `document` is the ID that the page
-/// has.
+/// has. With `unlock`, the copy is sealed with the key that it gives.
 pub(crate) async fn save_copy(
     documents: &Documents,
     workers: &Workers,
     document: u32,
+    unlock: Option<Unlock>,
     pick: impl FnOnce(String) -> Option<PathBuf> + Send + 'static,
 ) -> Result<SaveOutcome, SaveError> {
     let mut copying = documents.begin_copy(document)?;
-    let bytes = build(workers, &mut copying).await?;
+    let bytes = if let Some(unlock) = unlock {
+        unlock_and_seal(workers, &copying, unlock).await?
+    } else {
+        // There is one build only, so nothing has to be copied for it.
+        let items = mem::take(&mut copying.items);
+        let images = mem::take(&mut copying.images);
+        build(workers, &copying, items, images, 0).await?.0
+    };
 
     let name = default_name(&copying.name);
     // On a thread of its own, because it waits for the person.
@@ -190,18 +220,30 @@ pub(crate) async fn save_copy(
     Ok(SaveOutcome::Saved)
 }
 
-async fn build(workers: &Workers, copying: &mut Copying<'_>) -> Result<Vec<u8>, SaveError> {
+/// Builds a copy with these items and images, which are those of `copying`. `size` is
+/// that of the space for a seal in bytes, and 0 is no seal.
+async fn build(
+    workers: &Workers,
+    copying: &Copying<'_>,
+    items: Vec<Item>,
+    images: Vec<Vec<u8>>,
+    size: usize,
+) -> Result<(Vec<u8>, Option<Space>), SaveError> {
     let mut frames = vec![copying.prepared.to_vec()];
-    frames.append(&mut copying.images);
+    frames.extend(images);
     let request = Request::Build(Build {
-        items: mem::take(&mut copying.items),
-        space: 0,
+        items,
+        space: size,
         seconds: OffsetDateTime::now_utc().unix_timestamp(),
         id: new_id(),
     });
     let built = workers.call(request, frames, Deadline::Build).await;
-    let mut answer = built.map_err(|failure| failed(failure, &copying.places))?;
-    answer.bytes.pop().ok_or(SaveError::Crashed)
+    let Answer { reply, mut bytes } = built.map_err(|failure| failed(failure, &copying.places))?;
+    let Reply::Built { space } = reply else {
+        return Err(SaveError::Crashed);
+    };
+    let bytes = bytes.pop().ok_or(SaveError::Crashed)?;
+    Ok((bytes, space))
 }
 
 /// `places` has one place for each item of the build.
@@ -235,6 +277,122 @@ fn default_name(name: &str) -> String {
 /// one for the other.
 fn new_id() -> String {
     format!("offline-{:032x}", rand::random::<u128>())
+}
+
+// ----------------------------------------------------------------- the seal
+
+/// Gets the key, then builds a copy and seals it. So nothing is built with a wrong
+/// passphrase.
+async fn unlock_and_seal(
+    workers: &Workers,
+    copying: &Copying<'_>,
+    unlock: Unlock,
+) -> Result<Vec<u8>, SaveError> {
+    // On a thread of its own, because it takes long. There is no answer if it panics.
+    let unlocked = spawn_blocking(unlock).await;
+    let identity = unlocked.unwrap_or(Err(KeyError::Io))?;
+    let certificates: usize = identity.chain().iter().map(Vec::len).sum();
+    let size = BESIDE_CERTIFICATES + certificates;
+    seal_copy(workers, copying, identity, size).await
+}
+
+/// Builds a copy with `size` bytes for a seal, or with more if they are too few, and
+/// gives it back sealed and checked. The key is dropped here, before the person is
+/// asked for anything.
+async fn seal_copy(
+    workers: &Workers,
+    copying: &Copying<'_>,
+    identity: SealIdentity,
+    mut size: usize,
+) -> Result<Vec<u8>, SaveError> {
+    if size > MAX_SPACE {
+        return Err(KeyError::Unusable.into());
+    }
+    let sealer = identity.sealer_without_timestamp();
+    let sealer = sealer.map_err(|error| seal_failed(&error))?;
+    loop {
+        // Copies, because there can be another build.
+        let (items, images) = (copying.items.clone(), copying.images.clone());
+        let (built, space) = build(workers, copying, items, images, size).await?;
+        let space = space.ok_or(SaveError::Crashed)?;
+        let place = signxline_seal::Space {
+            contents: space.contents.clone(),
+            byte_range: space.byte_range.clone(),
+        };
+        let mut sealed = built.clone();
+        let result = sealer.seal(&mut sealed, &place).await;
+        match result {
+            Ok(()) => {
+                check_seal(workers, &built, &sealed, space).await?;
+                return Ok(sealed);
+            }
+            Err(SealError::TooSmall { needed }) => {
+                size = next_space(size, needed).ok_or(KeyError::Unusable)?;
+            }
+            Err(error) => return Err(seal_failed(&error)),
+        }
+    }
+}
+
+/// The size of the next space, after one that was too small for a seal of `needed`
+/// bytes. `None` if no space is large enough.
+fn next_space(space: usize, needed: usize) -> Option<usize> {
+    if space >= MAX_SPACE || needed > MAX_SPACE {
+        return None;
+    }
+    Some((2 * space).max(needed).min(MAX_SPACE))
+}
+
+fn seal_failed(error: &SealError) -> SaveError {
+    match error {
+        SealError::Key => KeyError::Unusable.into(),
+        _ => SaveError::BadSeal,
+    }
+}
+
+/// Checks that the sealed copy is the one that was built, with nothing but a seal in
+/// its space. Then a new worker must find that space in it again. As the bytes are
+/// the same, the worker finds nothing more, unless the first check has a mistake.
+async fn check_seal(
+    workers: &Workers,
+    built: &[u8],
+    sealed: &[u8],
+    space: Space,
+) -> Result<(), SaveError> {
+    if !sealed_matches(built, sealed, &space) {
+        return Err(SaveError::BadSeal);
+    }
+    // The worker only finds a space that is empty.
+    let mut empty = sealed.to_vec();
+    let digits = empty.get_mut(space.contents.start + 1..space.contents.end - 1);
+    digits.ok_or(SaveError::BadSeal)?.fill(b'0');
+    let request = Request::Verify { space };
+    let answer = workers.call(request, vec![empty], Deadline::Verify).await;
+    match answer.map(|answer| answer.reply) {
+        Ok(Reply::Verified { same: true }) => Ok(()),
+        Err(WorkerFailure::Crashed) => Err(SaveError::Crashed),
+        _ => Err(SaveError::BadSeal),
+    }
+}
+
+/// Whether the two are the same except for the digits in the space, and those are of
+/// a seal.
+fn sealed_matches(built: &[u8], sealed: &[u8], space: &Space) -> bool {
+    let (start, end) = (space.contents.start, space.contents.end);
+    let digits = sealed
+        .get(start..end)
+        .and_then(|found| found.strip_prefix(b"<"))
+        .and_then(|found| found.strip_suffix(b">"));
+    let Some(digits) = digits else {
+        return false;
+    };
+    // With zeros only, nothing was sealed.
+    let is_seal = digits.iter().all(u8::is_ascii_hexdigit) && digits.iter().any(|b| *b != b'0');
+    // The range is in both, because they have the same length.
+    is_seal
+        && built.len() == sealed.len()
+        && built[..start] == sealed[..start]
+        && built[end..] == sealed[end..]
 }
 
 // --------------------------------------------------------------- the target
@@ -364,12 +522,23 @@ fn with_mode(mode: u32) -> fs::Permissions {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::ops::Range;
+    use std::sync::{Arc, LazyLock};
 
+    use cms::cert::CertificateChoices;
+    use cms::content_info::ContentInfo;
+    use cms::signed_data::{SignedData, SignerIdentifier};
+    use der::asn1::OctetString;
+    use der::{Decode, Encode};
     use lopdf::{Object, dictionary};
+    use p256::ecdsa::signature::Verifier;
+    use p256::ecdsa::{Signature, VerifyingKey};
+    use rcgen::{CertificateParams, CustomExtension, KeyPair, PKCS_ECDSA_P256_SHA256};
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use signxline_pdf::{Document, PageImage, RenderSize};
     use tempfile::TempDir;
+    use time::Duration;
 
     use super::*;
     use crate::document::tests::{
@@ -378,11 +547,15 @@ mod tests {
         text,
     };
     use crate::document::{DocumentError, OpenOutcome, Placed};
+    use crate::seal_key::{Passphrase, SealKeys};
     use crate::test_pdfs::{add_field, save_classic};
     use crate::worker::tests::workers;
+    use crate::workers::{Deadlines, WorkerCommand};
 
     const BLACK: [u8; 4] = [0, 0, 0, 255];
     const RED: [u8; 4] = [255, 0, 0, 255];
+    /// Of the seal key.
+    const PASSPHRASE: &str = "a phrase for tests";
 
     // ------------------------------------------------------------ the files
 
@@ -458,7 +631,7 @@ mod tests {
             &self,
             pick: impl FnOnce(String) -> Option<PathBuf> + Send + 'static,
         ) -> Result<SaveOutcome, SaveError> {
-            save_copy(&self.documents, &workers(), id(&self.documents), pick).await
+            save_copy(&self.documents, &workers(), id(&self.documents), None, pick).await
         }
 
         async fn save_to(&self, target: &Path) -> Result<SaveOutcome, SaveError> {
@@ -887,7 +1060,7 @@ mod tests {
     async fn begin_refuses() {
         let workers = workers();
         let refused = async |documents: &Documents, id: u32| {
-            let result = save_copy(documents, &workers, id, no_dialog).await;
+            let result = save_copy(documents, &workers, id, None, no_dialog).await;
             result.err()
         };
         let none = refused(&Documents::default(), 1).await;
@@ -939,7 +1112,7 @@ mod tests {
         let values = changed(documents, "unknown", text(""));
         assert_eq!(set(documents, values), Err(DocumentError::Refused));
         let workers = workers();
-        let result = save_copy(documents, &workers, id(documents), no_dialog).await;
+        let result = save_copy(documents, &workers, id(documents), None, no_dialog).await;
         assert_eq!(result, Err(SaveError::Refused));
         assert_eq!(workers.started(), 0);
         opened.assert_not_saved();
@@ -961,6 +1134,364 @@ mod tests {
             assert_eq!(opened.save_to(target).await, Ok(SaveOutcome::Saved));
         }
         assert_ne!(id_of(&one), id_of(&other));
+    }
+
+    // ------------------------------------------------------------- the seal
+
+    /// The PKCS#12 file of one key, made once, because that takes time.
+    static KEY: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = SealKeys::new(Some(dir.path().to_owned()));
+        let now = OffsetDateTime::now_utc();
+        let made = keys.make("Seal Test", None, &phrase(PASSPHRASE), now);
+        made.unwrap();
+        fs::read(dir.path().join("seal-key.p12")).unwrap()
+    });
+
+    fn phrase(text: &str) -> Passphrase {
+        text.to_owned().into()
+    }
+
+    /// Unlocks that key with this passphrase, as if this were the time.
+    fn unlock_at(passphrase: &str, now: OffsetDateTime) -> Unlock {
+        let dir = tempfile::tempdir().unwrap();
+        // The file with the certificates is written again from this one.
+        fs::write(dir.path().join("seal-key.p12"), &*KEY).unwrap();
+        let passphrase = phrase(passphrase);
+        Box::new(move || {
+            let keys = SealKeys::new(Some(dir.path().to_owned()));
+            keys.unlock(&passphrase, now)
+        })
+    }
+
+    fn unlock(passphrase: &str) -> Unlock {
+        unlock_at(passphrase, OffsetDateTime::now_utc())
+    }
+
+    fn identity() -> SealIdentity {
+        unlock(PASSPHRASE)().unwrap()
+    }
+
+    /// The bytes of a sealed copy with the name "Ada".
+    async fn sealed_copy() -> Vec<u8> {
+        let opened = filled().await;
+        let documents = &opened.documents;
+        let (target, workers) = (opened.path("copy.pdf"), workers());
+        let picked = target.clone();
+        let unlock = Some(unlock(PASSPHRASE));
+        let pick = move |_| Some(picked);
+        let result = save_copy(documents, &workers, id(documents), unlock, pick).await;
+        assert_eq!(result, Ok(SaveOutcome::Saved));
+        assert_eq!(workers.started(), 2, "one builds and one verifies");
+        assert!(!is_unsaved(documents) && !is_saving(documents));
+        assert_eq!(opened.files(), ["copy.pdf", "form.pdf"]);
+        fs::read(&target).unwrap()
+    }
+
+    /// Where the value of `/Contents` is. The copy's own `/ByteRange` must leave out
+    /// exactly that.
+    fn contents_of(copy: &[u8]) -> Range<usize> {
+        let key = b"/ByteRange[";
+        let at = copy.windows(key.len()).position(|part| part == key);
+        let array = &copy[at.unwrap() + key.len()..];
+        let end = array.iter().position(|b| *b == b']').unwrap();
+        let numbers = std::str::from_utf8(&array[..end]).unwrap();
+        let numbers = numbers.split_whitespace().map(|n| n.parse().unwrap());
+        let numbers: Vec<usize> = numbers.collect();
+        let [0, start, end, rest] = numbers[..] else {
+            panic!("another range: {numbers:?}");
+        };
+        assert_eq!(end + rest, copy.len());
+        assert!(copy[..start].ends_with(b"/Contents"));
+        assert_eq!((copy[start], copy[end - 1]), (b'<', b'>'));
+        start..end
+    }
+
+    /// The signature in the copy, after which its space has zeros only.
+    fn signed_data(copy: &[u8]) -> SignedData {
+        let contents = contents_of(copy);
+        let digits = &copy[contents.start + 1..contents.end - 1];
+        let digits = std::str::from_utf8(digits).unwrap();
+        let bytes = (0..digits.len()).step_by(2);
+        let bytes = bytes.map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap());
+        let bytes: Vec<u8> = bytes.collect();
+        let (info, rest) = ContentInfo::from_der_partial(&bytes).unwrap();
+        assert!(rest.iter().all(|b| *b == 0));
+        // `id-signedData` (RFC 5652 section 5.1).
+        assert_eq!(info.content_type.to_string(), "1.2.840.113549.1.7.2");
+        info.content.decode_as().unwrap()
+    }
+
+    #[tokio::test]
+    async fn sealed_copy_verifies() {
+        let copy = sealed_copy().await;
+        let data = signed_data(&copy);
+        assert!(data.encap_content_info.econtent.is_none(), "not detached");
+        let certificates = data.certificates.as_ref().unwrap();
+        let [CertificateChoices::Certificate(certificate)] = certificates.0.as_slice() else {
+            panic!("not one certificate");
+        };
+        assert_eq!(certificate.to_der().unwrap(), identity().chain()[0]);
+        let [signer] = data.signer_infos.0.as_slice() else {
+            panic!("not one signer");
+        };
+        let content = certificate.tbs_certificate();
+        let SignerIdentifier::IssuerAndSerialNumber(named) = &signer.sid else {
+            panic!("another way to name the certificate");
+        };
+        assert_eq!(&named.issuer, content.issuer());
+        assert_eq!(&named.serial_number, content.serial_number());
+
+        // What is signed is a `SET OF` (RFC 5652 section 5.4).
+        let attributes = signer.signed_attrs.as_ref().unwrap();
+        let message = attributes.to_der().unwrap();
+        assert_eq!(message[0], 0x31);
+        let key = &content.subject_public_key_info().subject_public_key;
+        let key = VerifyingKey::from_sec1_bytes(key.raw_bytes()).unwrap();
+        let signature = Signature::from_der(signer.signature.as_bytes()).unwrap();
+        key.verify(&message, &signature).unwrap();
+
+        // `id-messageDigest` (RFC 5652 section 11.2).
+        let name = "1.2.840.113549.1.9.4";
+        let mut found = attributes.iter();
+        let found = found.find(|attribute| attribute.oid.to_string() == name);
+        let [digest] = found.unwrap().values.as_slice() else {
+            panic!("not one digest");
+        };
+        let digest: OctetString = digest.decode_as().unwrap();
+        let contents = contents_of(&copy);
+        let covered = [&copy[..contents.start], &copy[contents.end..]].concat();
+        assert_eq!(digest.as_bytes(), &Sha256::digest(&covered)[..]);
+
+        assert!(text_of(&Document::open(copy).unwrap()).contains("Ada"));
+    }
+
+    #[tokio::test]
+    async fn sealed_copy_has_no_timestamp() {
+        let data = signed_data(&sealed_copy().await);
+        let signers = data.signer_infos.0.as_slice();
+        assert_eq!(signers.len(), 1);
+        // A timestamp would be one of these.
+        assert!(signers[0].unsigned_attrs.is_none());
+    }
+
+    /// A file as it is built, the same with a seal, and the space of both.
+    fn built_and_sealed() -> (Vec<u8>, Vec<u8>, Space) {
+        let space = Space {
+            contents: 5..11,
+            byte_range: 12..15,
+        };
+        let (built, sealed) = (b"%PDF-<0000> [0] end", b"%PDF-<0aF1> [0] end");
+        (built.to_vec(), sealed.to_vec(), space)
+    }
+
+    #[test]
+    fn one_byte_outside_contents_fails_the_byte_check() {
+        let (built, sealed, space) = built_and_sealed();
+        assert!(sealed_matches(&built, &sealed, &space));
+        for at in (0..sealed.len()).filter(|at| !space.contents.contains(at)) {
+            let mut changed = sealed.clone();
+            changed[at] ^= 1;
+            assert!(!sealed_matches(&built, &changed, &space), "{at}");
+        }
+    }
+
+    #[test]
+    fn bad_digit_inside_contents_fails() {
+        let (built, sealed, space) = built_and_sealed();
+        for at in 6..10 {
+            for bad in [b'g', b' ', b'<', b'>', 0, 0xFF] {
+                let mut changed = sealed.clone();
+                changed[at] = bad;
+                assert!(!sealed_matches(&built, &changed, &space), "{at}: {bad}");
+            }
+        }
+        for at in [5, 10] {
+            let mut changed = sealed.clone();
+            changed[at] = b'0';
+            assert!(!sealed_matches(&built, &changed, &space), "{at}");
+        }
+        assert!(!sealed_matches(&built, &built, &space), "no seal");
+
+        let (longer, shorter) = ([&sealed[..], b" "].concat(), &sealed[..sealed.len() - 1]);
+        for other in [&longer[..], shorter, &sealed[..11], b""] {
+            let length = other.len();
+            assert!(!sealed_matches(&built, other, &space), "{length}");
+            assert!(!sealed_matches(other, &sealed, &space), "{length}");
+        }
+        #[allow(clippy::reversed_empty_ranges)]
+        for contents in [
+            5..10,
+            6..11,
+            5..5,
+            5..6,
+            5..1000,
+            11..5,
+            1000..1001,
+            usize::MAX..usize::MAX,
+        ] {
+            let space = Space {
+                contents,
+                ..space.clone()
+            };
+            assert!(!sealed_matches(&built, &sealed, &space), "{space:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_refuses_a_different_space() {
+        let opened = filled().await;
+        let documents = &opened.documents;
+        let copying = documents.begin_copy(id(documents)).unwrap();
+        let workers = workers();
+        let (items, images) = (copying.items.clone(), copying.images.clone());
+        let built = build(&workers, &copying, items, images, 256).await;
+        let (built, space) = built.unwrap();
+        let space = space.unwrap();
+        assert_eq!(workers.started(), 1);
+        // Neither check reads the signature itself.
+        let mut sealed = built.clone();
+        sealed[space.contents.start + 1] = b'A';
+        let result = check_seal(&workers, &built, &sealed, space.clone()).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(workers.started(), 2);
+
+        // The bytes are good, so only the worker can find these.
+        let bad_seal = Err(SaveError::BadSeal);
+        let Range { start, end } = space.byte_range;
+        let other = Space {
+            contents: space.contents.clone(),
+            byte_range: start + 1..end + 1,
+        };
+        let result = check_seal(&workers, &built, &sealed, other).await;
+        assert_eq!(result, bad_seal);
+        assert_eq!(workers.started(), 3);
+        let (no_pdf, no_pdf_sealed, place) = built_and_sealed();
+        let result = check_seal(&workers, &no_pdf, &no_pdf_sealed, place).await;
+        assert_eq!(result, bad_seal);
+        assert_eq!(workers.started(), 4);
+
+        // Without a seal, no worker is asked.
+        let space = Space {
+            contents: space.contents,
+            byte_range: start..end,
+        };
+        let result = check_seal(&workers, &built, &built, space.clone()).await;
+        assert_eq!(result, bad_seal);
+        assert_eq!(workers.started(), 4);
+
+        // A worker that can't be started.
+        let nothing = WorkerCommand {
+            program: PathBuf::new(),
+            args: Vec::new(),
+        };
+        let nobody = Workers::new(nothing, Deadlines::APP);
+        let result = check_seal(&nobody, &built, &sealed, space).await;
+        assert_eq!(result, Err(SaveError::Crashed));
+    }
+
+    /// Nothing is built then, and nobody is asked where to save it.
+    async fn assert_no_seal(unlock: Unlock, error: KeyError) {
+        let opened = filled().await;
+        let documents = &opened.documents;
+        let (id, workers) = (id(documents), workers());
+        let result = save_copy(documents, &workers, id, Some(unlock), no_dialog).await;
+        assert_eq!(result, Err(SaveError::SealKey { error }));
+        assert_eq!(workers.started(), 0);
+        assert_eq!(opened.files(), ["form.pdf"]);
+        opened.assert_not_saved();
+    }
+
+    #[tokio::test]
+    async fn wrong_passphrase_builds_nothing() {
+        let wrong = unlock("a phrase for test");
+        assert_no_seal(wrong, KeyError::WrongPassphrase).await;
+    }
+
+    #[tokio::test]
+    async fn expired_key_is_refused_at_seal() {
+        // It is valid for three years.
+        let later = OffsetDateTime::now_utc() + Duration::days(4 * 365);
+        assert_no_seal(unlock_at(PASSPHRASE, later), KeyError::Expired).await;
+    }
+
+    #[tokio::test]
+    async fn an_unlock_that_fails_says_why() {
+        for error in [KeyError::NoKey, KeyError::RsaNotSupported, KeyError::Io] {
+            assert_no_seal(Box::new(move || Err(error)), error).await;
+        }
+        assert_no_seal(Box::new(|| panic!("on purpose")), KeyError::Io).await;
+    }
+
+    #[tokio::test]
+    async fn certificates_too_large_are_refused_before_any_build() {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        // With this alone, there is no room for the rest of a seal.
+        let length: u32 = 112 * 1024;
+        let content = [&[0x04, 0x83][..], &length.to_be_bytes()[1..]].concat();
+        let content = [content, vec![0; length as usize]].concat();
+        let extension = CustomExtension::from_oid_content(&[1, 3, 6, 1, 4, 1, 1], content);
+        let mut params = CertificateParams::default();
+        params.custom_extensions.push(extension);
+        let certificate = params.self_signed(&key).unwrap().pem();
+        let key = key.serialize_pem();
+        let identity = SealIdentity::from_pem(certificate.as_bytes(), key.as_bytes());
+        let identity = identity.unwrap();
+        assert_no_seal(Box::new(move || Ok(identity)), KeyError::Unusable).await;
+    }
+
+    #[tokio::test]
+    async fn too_small_space_is_retried() {
+        let opened = filled().await;
+        let documents = &opened.documents;
+        let place = rect(100.0, 500.0, 80.0, 40.0);
+        let values = placed(documents, 1, place, PlacedKind::Signature);
+        set(documents, values).unwrap();
+        documents
+            .set_signature(Which::Signature, image(BLACK))
+            .unwrap();
+        let copying = documents.begin_copy(id(documents)).unwrap();
+        let workers = workers();
+        // The certificate alone is larger.
+        let copy = seal_copy(&workers, &copying, identity(), 256).await;
+        let copy = copy.unwrap();
+        // Two builds and the check. The length of a signature varies by some bytes, so
+        // there can be a third build.
+        let started = workers.started();
+        assert!(matches!(started, 3 | 4), "{started}");
+        assert_eq!(signed_data(&copy).signer_infos.0.len(), 1);
+
+        // The last build had everything that the first one had.
+        let copy = Document::open(copy).unwrap();
+        assert!(text_of(&copy).contains("Ada"));
+        let page = copy.render(1, RenderSize::Scale(1.0)).unwrap();
+        assert_eq!(pixel(&page, 140, 520), BLACK);
+    }
+
+    #[test]
+    fn the_next_space_is_larger_up_to_the_limit() {
+        const KIB: usize = 1024;
+        for (space, needed, expected) in [
+            (16 * KIB, 16 * KIB + 1, Some(32 * KIB)),
+            (16 * KIB, 40 * KIB, Some(40 * KIB)),
+            (64 * KIB, 65 * KIB, Some(128 * KIB)),
+            (100 * KIB, 101 * KIB, Some(128 * KIB)),
+            (100 * KIB, 128 * KIB, Some(128 * KIB)),
+            (16 * KIB, 128 * KIB + 1, None),
+            (128 * KIB, 128 * KIB, None),
+            (128 * KIB, 128 * KIB + 1, None),
+        ] {
+            assert_eq!(next_space(space, needed), expected, "{space}, {needed}");
+        }
+    }
+
+    #[test]
+    fn each_seal_error_has_its_error() {
+        let unusable = SaveError::SealKey {
+            error: KeyError::Unusable,
+        };
+        assert_eq!(seal_failed(&SealError::Key), unusable);
+        assert_eq!(seal_failed(&SealError::BadSpace), SaveError::BadSeal);
     }
 
     // -------------------------------------------------- items, names, errors
@@ -1182,6 +1713,12 @@ mod tests {
                 "Unwritable",
                 json!({ "kind": "unwritable" }),
             ),
+            (
+                KeyError::WrongPassphrase.into(),
+                "SealKey: WrongPassphrase",
+                json!({ "kind": "sealKey", "error": { "kind": "wrongPassphrase" } }),
+            ),
+            (SaveError::BadSeal, "BadSeal", json!({ "kind": "badSeal" })),
         ] {
             assert_eq!(error.to_string(), name);
             assert_eq!(serde_json::to_value(error).unwrap(), expected);

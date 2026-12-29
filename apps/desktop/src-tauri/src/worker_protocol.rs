@@ -37,7 +37,7 @@ const MAX_SIDE: u32 = 8192;
 const MAX_PIXELS: u64 = 32_000_000;
 
 /// The largest space for a seal that the PDF engine makes, in bytes.
-const MAX_SPACE: usize = 128 * 1024;
+pub(crate) const MAX_SPACE: usize = 128 * 1024;
 
 /// What a file begins with, as the server asks of one.
 const PDF_HEADER: &[u8] = b"%PDF-";

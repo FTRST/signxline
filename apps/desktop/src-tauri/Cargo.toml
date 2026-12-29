@@ -70,8 +70,11 @@ rustix = { version = "1.1", features = ["fs", "process", "thread"] }
 winapi-util = "0.1"
 
 [dev-dependencies]
+# Reads the seal of a copy back. At the root workspace's version.
+cms = { version = "=0.3.0-rc.2", default-features = false }
 lopdf = { version = "0.47", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+sha2 = { version = "0.11", default-features = false }
 tauri = { version = "2.13", features = ["test"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 

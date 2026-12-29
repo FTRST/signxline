@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 use crate::dialogs::Dialogs;
 use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, Values, View, Which};
 use crate::notice::{Notice, Notices};
-use crate::save::{self, SaveError, SaveOutcome};
+use crate::save::{self, SaveError, SaveOutcome, Unlock};
 use crate::seal_key::{KeyError, KeyOutcome, Passphrase, SealKeyInfo, SealKeys};
 use crate::settings::SettingsStore;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
@@ -293,8 +293,8 @@ fn read_licences(dir: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// An error whose display form is only its name, which says nothing about the
-/// document or a file. So it can be logged.
+/// An error whose display form is only its name, perhaps with that of another such
+/// error, which says nothing about the document or a file. So it can be logged.
 trait NameOnly: Display {}
 
 impl NameOnly for DocumentError {}
@@ -383,19 +383,46 @@ pub(crate) fn set_signature(
 }
 
 /// Builds a copy, asks the person where to save it and writes it. The page gets
-/// no path. `document` is the ID in the view.
+/// no path. `document` is the ID in the view. With `seal`, the copy is sealed with
+/// the person's key, which `passphrase` opens. A call that doesn't say whether to seal
+/// is refused by Tauri, and must be: else a mistake would give a copy without a seal.
 #[tauri::command]
 pub(crate) async fn save_copy<R: Runtime>(
     app: AppHandle<R>,
     document: u32,
+    seal: bool,
+    passphrase: Option<Passphrase>,
+) -> Result<SaveOutcome, SaveError> {
+    // Dropped unused if the copy gets no seal.
+    let passphrase = passphrase.filter(|_| seal);
+    let result = if seal && passphrase.is_none() {
+        // Never a copy without the seal that the person wanted.
+        Err(KeyError::WrongPassphrase.into())
+    } else {
+        pick_and_save(&app, document, passphrase).await
+    };
+    logged(&app.state::<PageLog>(), "save_copy", result)
+}
+
+/// With a passphrase, the copy is sealed.
+async fn pick_and_save<R: Runtime>(
+    app: &AppHandle<R>,
+    document: u32,
+    passphrase: Option<Passphrase>,
 ) -> Result<SaveOutcome, SaveError> {
     let documents = app.state::<Documents>();
     let workers = app.state::<Workers>();
+    let unlock = passphrase.map(|passphrase| -> Unlock {
+        let handle = app.clone();
+        Box::new(move || {
+            let keys = handle.state::<SealKeys>();
+            keys.unlock(&passphrase, OffsetDateTime::now_utc())
+        })
+    });
     let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
     let handle = app.clone();
     let pick = move |name: String| dialogs.save_target(&handle, &name);
-    let result = save::save_copy(&documents, &workers, document, pick).await;
-    logged(&app.state::<PageLog>(), "save_copy", result)
+    save::save_copy(&documents, &workers, document, unlock, pick).await
 }
 
 /// Does this with the seal key on a thread of its own, because it takes long or
