@@ -138,20 +138,29 @@ pub(crate) async fn settle_member(
     added: Option<Builtin>,
     at: OffsetDateTime,
 ) -> Result<(), StoreError> {
-    let invitation = tx.settle_invitation(lock, user).await?;
-    if added.is_none() && invitation.is_none() {
-        return Ok(());
-    }
+    let (invitation, old) = match tx.settle_invitation(lock, user).await? {
+        Some((id, closed)) => (
+            Some(id),
+            Some(if closed { "Closed" } else { "ActivationSent" }),
+        ),
+        None if added.is_none() => return Ok(()),
+        None => (None, None),
+    };
+    let (action, new) = match added {
+        Some(p) => (
+            "user.add",
+            serde_json::json!({"status": "Active", "profile": p.as_str()}),
+        ),
+        None => ("user.invitation_end", serde_json::json!({"userId": user})),
+    };
     let change = signxline_store::AccountChange {
         account_id: lock.account(),
         at,
         actor: None,
         client_ip: None,
-        action: "user.add".into(),
+        action: action.into(),
         details: serde_json::json!({
-            "userId": user,
-            "invitationId": invitation,
-            "new": added.map(|p| serde_json::json!({"status": "Active", "profile": p.as_str()})),
+            "userId": user, "invitationId": invitation, "old": old, "new": new,
         }),
     };
     tx.audit_directory(lock, &[change]).await

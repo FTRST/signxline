@@ -145,12 +145,13 @@ pub trait DirectoryTx: Send {
         at: OffsetDateTime,
     ) -> Result<(), StoreError>;
     /// Ends the open invitation of a member's address, whose ID then names the
-    /// member. For members whom the operator adds. Gives the invitation's ID.
+    /// member. For members whom the operator adds. Gives the invitation's ID
+    /// and whether it was closed.
     async fn settle_invitation(
         &mut self,
         lock: &RightsLock,
         user: signxline_core::UserId,
-    ) -> Result<Option<String>, StoreError>;
+    ) -> Result<Option<(String, bool)>, StoreError>;
     async fn replace_link(
         &mut self,
         lock: &RightsLock,
@@ -568,22 +569,23 @@ macro_rules! directory_tx {
                 &mut self,
                 lock: &crate::RightsLock,
                 user: UserId,
-            ) -> Result<Option<String>, StoreError> {
+            ) -> Result<Option<(String, bool)>, StoreError> {
                 self.locks.check_change(lock)?;
-                let id: Option<String> = sqlx::query_scalar(
+                let ended: Option<(String, bool)> = sqlx::query_as(
                     "UPDATE invitation SET code_hash=NULL,access_hash=NULL,user_id=$2
                      WHERE account_id=$1 AND user_id IS NULL
-                     AND lower(email)=(SELECT lower(email) FROM app_user WHERE id=$2) RETURNING id",
+                     AND lower(email)=(SELECT lower(email) FROM app_user WHERE id=$2)
+                     RETURNING id,closed_at IS NOT NULL",
                 )
                 .bind(lock.account().to_string())
                 .bind(user.to_string())
                 .fetch_optional(&mut *self.tx)
                 .await?;
                 sqlx::query("DELETE FROM invitation_group WHERE invitation_id=$1")
-                    .bind(&id)
+                    .bind(ended.as_ref().map(|(id, _)| id))
                     .execute(&mut *self.tx)
                     .await?;
-                Ok(id)
+                Ok(ended)
             }
             async fn replace_link(
                 &mut self,

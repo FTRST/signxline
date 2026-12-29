@@ -1259,7 +1259,10 @@ async fn operator_members(config: signxline::config::Config) {
         .await
         .unwrap();
     // A member whom the seed gives the address of an invitation.
+    // This account isn't in the file.
     seed.users[0].email = "two@example.test".into();
+    seed.memberships.remove(0);
+    seed.accounts.remove(0);
     apply_seed(&app, &seed).await.unwrap();
     let seeded: UserId = U1.parse().unwrap();
     let mut tx = app.store.begin().await.unwrap();
@@ -1267,11 +1270,17 @@ async fn operator_members(config: signxline::config::Config) {
         assert_eq!(tx.resolve_user(account, id).await.unwrap(), Some(user));
         let old = id.to_string();
         let changes = tx.account_changes(account).await.unwrap();
-        assert!(
-            changes
-                .iter()
-                .any(|(_, c)| c.details["invitationId"] == old)
-        );
+        let (_, change) = changes
+            .iter()
+            .find(|(_, c)| c.details["invitationId"] == old)
+            .unwrap();
+        assert_eq!(change.details["old"], "ActivationSent");
+        let expected = if user == made {
+            "user.add"
+        } else {
+            "user.invitation_end"
+        };
+        assert_eq!(change.action, expected);
     }
     let query = signxline_store::DirectoryQuery {
         page: Some((0, 100)),

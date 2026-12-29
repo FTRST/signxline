@@ -2223,7 +2223,7 @@ use_invitation(lock:&RightsLock,hash:[u8;32],now:OffsetDateTime)->Result<Option<
 insert_invited_user(lock:&RightsLock,user:&User)->Result<bool,StoreError>;
 wrong_code(lock:&RightsLock,id:&str)->Result<(),StoreError>;
 activate_member(lock:&RightsLock,id:&str,user:UserId,at:OffsetDateTime)->Result<(),StoreError>;
-settle_invitation(lock:&RightsLock,user:UserId)->Result<Option<String>,StoreError>;
+settle_invitation(lock:&RightsLock,user:UserId)->Result<Option<(String,bool)>,StoreError>;
 replace_link(lock:&RightsLock,id:UserId,hash:[u8;32],at:OffsetDateTime)->Result<bool,StoreError>;
 invitation_aliases(account:AccountId,ids:&[String])->Result<Vec<(String,String)>,StoreError>;
 save_authorization(lock:&RightsLock,row:&signxline_store::Authorization,delete:bool)->Result<(),StoreError>;

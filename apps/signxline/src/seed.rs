@@ -635,9 +635,19 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
             tx.set_membership_default(m.user, m.account, m.default)
                 .await?;
         }
-        let added = matches!(outcome, Outcome::Created).then_some(m.role);
-        crate::admin::settle_member(&mut *tx, lock, m.user, added, now).await?;
+        if matches!(outcome, Outcome::Created) {
+            crate::admin::settle_member(&mut *tx, lock, m.user, Some(m.role), now).await?;
+        }
         report.add(outcome);
+    }
+    // A new address may have an invitation in any account of its user.
+    for user in seed_users(seed) {
+        for account in tx.membership_accounts_any_status(user).await? {
+            // One joined only just now went through its own invitation.
+            if let Some(lock) = accounts.get(&account) {
+                crate::admin::settle_member(&mut *tx, lock, user, None, now).await?;
+            }
+        }
     }
     for (user, password) in new_passwords {
         check_password(&mut *tx, user.id, &user.email, password).await?;
