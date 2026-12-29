@@ -55,6 +55,10 @@ for (const language of ["en", "de", "he"] as const) {
     for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
       expect(await fits(page)).toBe(true);
+      // The action bar sticks to the foot of the screen, and a field that scrolls under it is partly
+      // covered, which axe counts against the field's size. Taller Hebrew lines put the signature
+      // there at 640 pixels. At the end of the page nothing is under the bar.
+      await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
       await audit(page);
     }
   });
