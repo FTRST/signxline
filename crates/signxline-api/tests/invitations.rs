@@ -2,7 +2,7 @@ mod common;
 use axum::http::Method;
 use common::{Env, account_path, env, on_both_databases, on_postgres};
 use serde_json::{Value, json};
-on_both_databases! {known_and_new_addresses_look_the_same,the_link_works_once,expired,replaced,five_wrong_codes,passwords_follow_this_account_and_active_ones,someone_with_a_password_signs_in,a_disabled_user, the_old_id_still_works, #[tracing_test::traced_test] no_secret_in_the_logs, works_without_mail, batch_limits,}
+on_both_databases! {invalid_text, reopen_form, simultaneous_invitations, old_mail, known_and_new_addresses_look_the_same,the_link_works_once,expired,replaced,five_wrong_codes,passwords_follow_this_account_and_active_ones,someone_with_a_password_signs_in,a_disabled_user, the_old_id_still_works, #[tracing_test::traced_test] no_secret_in_the_logs, works_without_mail, batch_limits,}
 async fn invite(e: &Env, rows: Value) -> Value {
     let t = e.token_a(&e.admin_a).await;
     let (s, _, v) = e
@@ -235,9 +235,21 @@ async fn five_wrong_codes() {
     let (a, b, c, d, f, result) =
         tokio::join!(biased;wrong(),wrong(),wrong(),wrong(),wrong(),tx.commit());
     result.unwrap();
-    for page in [a, b, c, d, f] {
-        assert!(page.contains("Check your access code"))
-    }
+    let pages = [a, b, c, d, f];
+    assert_eq!(
+        pages
+            .iter()
+            .filter(|s| s.contains("Check your access code"))
+            .count(),
+        4
+    );
+    assert_eq!(
+        pages
+            .iter()
+            .filter(|s| s.contains("no longer valid"))
+            .count(),
+        1
+    );
     assert!(
         r.accept(&e, PASS, "Secret99")
             .await
@@ -505,4 +517,128 @@ async fn batch_limits() {
     assert_eq!(v[0]["errorDetails"]["errorCode"], "RATE_LIMIT_EXCEEDED");
     e.clock.advance(Duration::hours(1));
     issue(&e).await;
+}
+
+async fn invalid_text() {
+    let e = env().await;
+    let rows=invite(&e,json!([{"userName":"Bad\0Name","email":"bad@example.org"},{"userName":"Guest","email":"bad\0@example.org"},{"userName":"Good","email":EMAIL}])).await;
+    assert!(rows[0]["errorDetails"].is_object());
+    assert!(rows[1]["errorDetails"].is_object());
+    assert_eq!(rows[2]["userStatus"], "ActivationSent");
+    assert_eq!(links(&e).await.len(), 1);
+}
+async fn reopen_form() {
+    let e = env().await;
+    issue(&e).await;
+    let r = review(&e, &links(&e).await[0], "").await;
+    let (cookie, _) = page(&e, &r.cookie, &[]).await;
+    assert!(cookie.is_empty() || cookie == r.cookie);
+    for c in ["", "signxline_activation=wrong"] {
+        let (_, html) = page(&e, c, &[("link", &r.link), ("csrf", csrf(&r.html))]).await;
+        assert!(html.contains("form has expired") && html.contains("Reopen"));
+    }
+    assert!(r.accept(&e, PASS, "").await.contains("have joined"));
+}
+async fn simultaneous_invitations() {
+    let mut e = env().await;
+    e.oauth = common::oauth_state(e.api.store.clone(), e.ring.clone(), e.clock.clone());
+    issue(&e).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Admin).await;
+    let t = e.token(&e.admin_a, e.b.id, &["signature"]).await;
+    let (s, _, v) = e
+        .call(
+            "Users_PostUsers",
+            Method::POST,
+            &account_path(e.b.id, "/users"),
+            Some(&t),
+            Some(&json!({"newUsers":[{"userName":"Other","email":EMAIL}]})),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let links = links(&e).await;
+    let a = review(&e, &links[0], "").await;
+    let b = review(&e, &links[1], "").await;
+    let mut tx = e.store.begin().await.unwrap();
+    for id in std::collections::BTreeSet::from([e.a.id, e.b.id]) {
+        tx.change_rights(id).await.unwrap();
+    }
+    let other = "Other2!password";
+    let (first, second, done) =
+        tokio::join!(biased;a.accept(&e,PASS,""),b.accept(&e,other,""),tx.commit());
+    done.unwrap();
+    let (winner, loser, pass) = if first.contains("have joined") {
+        (first, second, PASS)
+    } else {
+        (second, first, other)
+    };
+    assert!(winner.contains("have joined") && loser.contains("Sign in to join"));
+    let mut tx = e.store.begin().await.unwrap();
+    let u = tx.find_user_by_email(EMAIL).await.unwrap().unwrap();
+    assert!(password::verify_password(
+        &u.password_hash.clone().unwrap(),
+        pass
+    ));
+    tx.rollback().await.unwrap();
+    // SQLite serializes writers. Replay the losing form with both pre-insert reads stale.
+    let losing_form = if pass == PASS { &b } else { &a };
+    e.faults
+        .missing_user_reads
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        losing_form
+            .accept(&e, "Different2!password", "")
+            .await
+            .contains("Sign in to join")
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    let current = tx.find_user_by_email(EMAIL).await.unwrap().unwrap();
+    assert_eq!(u.password_hash, current.password_hash);
+}
+async fn old_mail() {
+    let e = env().await;
+    issue(&e).await;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.enqueue_job(signxline_store::NewJob {
+        kind: "authorization_mail".into(),
+        run_at: Some(common::t0()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let finish = "UPDATE job SET status=CASE WHEN kind='invite_user' THEN 'done' ELSE 'failed' END WHERE kind IN ('invite_user','authorization_mail')";
+    let count = "SELECT (SELECT count(*) FROM invitation_mail)+(SELECT count(*) FROM job WHERE kind IN ('invite_user','authorization_mail'))";
+    macro_rules! check {
+        ($pool:expr) => {{
+            let pool = $pool;
+            assert_eq!(
+                sqlx::query(finish)
+                    .execute(&pool)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                2
+            );
+            for (before, n) in [(common::t0(), 3i64), (common::t0() + Duration::days(31), 0)] {
+                let mut tx = e.store.begin().await.unwrap();
+                tx.delete_finished_deliveries(before).await.unwrap();
+                tx.commit().await.unwrap();
+                let actual: i64 = sqlx::query_scalar(count).fetch_one(&pool).await.unwrap();
+                assert_eq!(actual, n);
+            }
+            pool.close().await;
+        }};
+    }
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        check!(sqlx::PgPool::connect(&url).await.unwrap());
+    } else {
+        check!(
+            sqlx::SqlitePool::connect(&format!(
+                "sqlite://{}",
+                e.blob_dir.parent().unwrap().join("db.sqlite").display()
+            ))
+            .await
+            .unwrap()
+        );
+    }
 }

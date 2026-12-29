@@ -260,7 +260,7 @@ pub(crate) fn page(
         "totalSetSize":total.to_string(),
         "resultSetSize":rows.len().to_string(),
         "startPosition":start.to_string(),
-        "endPosition":start.saturating_add(rows.len()).saturating_sub(1).to_string()
+        "endPosition":start.saturating_add(rows.len().saturating_sub(1)).to_string()
     });
     // Relative links retain the account and the group in the request path.
     let link = |position: usize| {
@@ -478,12 +478,18 @@ pub(crate) async fn handle(
         let bytes = body_of(req).await?;
         Some(match op {
             GroupsPostGroups | GroupsPutGroups | GroupsDeleteGroups => {
-                parse_json::<names::GroupInformation>(&bytes)?.0
+                crate::json::directory_batch(&bytes, |v: names::GroupInformation| v.0, "groups")?
             }
             UserPutUser => parse_json::<names::UserInformation>(&bytes)?.0,
-            UsersPostUsers => parse_json::<names::NewUsersDefinition>(&bytes)?.0,
-            UsersPutUsers => parse_json::<names::UserInformationList>(&bytes)?.0,
-            _ => parse_json::<names::UserInfoList>(&bytes)?.0,
+            UsersPostUsers => crate::json::directory_batch(
+                &bytes,
+                |v: names::NewUsersDefinition| v.0,
+                "newUsers",
+            )?,
+            UsersPutUsers => {
+                crate::json::directory_batch(&bytes, |v: names::UserInformationList| v.0, "users")?
+            }
+            _ => crate::json::directory_batch(&bytes, |v: names::UserInfoList| v.0, "users")?,
         })
     };
     let creating = matches!(op, UsersPostUsers);
@@ -526,6 +532,8 @@ pub(crate) async fn handle(
             },
         )?,
     };
+    let renaming = matches!(op, UsersPutUsers | UserPutUser)
+        && rows.iter().any(|v| v.get("userName").is_some());
     let mut query = DirectoryQuery::default();
     if q.values().any(|s| s.contains('\0')) {
         return Err(Invalid);
@@ -629,6 +637,12 @@ pub(crate) async fn handle(
                     .any(|v| v.trim().eq_ignore_ascii_case("PermissionSet"))
             });
         query.groups.extend(group);
+        // Memberships in other accounts can change under their own rights locks.
+        if renaming {
+            tx.lock_members(&lock, &query.ids)
+                .await
+                .map_err(store_error)?;
+        }
         let page = tx
             .directory_any_status(account, &query)
             .await

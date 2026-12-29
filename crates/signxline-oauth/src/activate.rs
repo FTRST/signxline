@@ -41,9 +41,13 @@ fn limit(state: &OAuthState, peer: SocketAddr) -> Result<(), PageError> {
 pub(crate) async fn start(
     State(state): State<Arc<OAuthState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<Response, PageError> {
     limit(&state, peer)?;
-    let cookie = random::token();
+    let cookie = CookieKind::Activation
+        .read(&headers, state.dev_http)
+        .filter(|c| c.expose().len() == 43)
+        .unwrap_or_else(random::token);
     let csrf = csrf::token(&state.keyring, cookie.expose());
     let mut page = pages::invitation(
         &format!(
@@ -84,9 +88,11 @@ pub(crate) async fn submit(
 ) -> Result<Response, PageError> {
     limit(&state, peer)?;
     let headers = req.headers().clone();
-    let cookie = CookieKind::Activation
-        .read(&headers, state.dev_http)
-        .ok_or(PageError::Forbidden)?;
+    let restart =
+        || note("This form has expired. Reopen the link in your invitation email to begin again.");
+    let Some(cookie) = CookieKind::Activation.read(&headers, state.dev_http) else {
+        return Ok(restart());
+    };
     let Form(mut input) = Form::<Input>::from_request(req, &())
         .await
         .map_err(|_| PageError::Forbidden)?;
@@ -107,7 +113,7 @@ pub(crate) async fn submit(
         },
         &input.csrf,
     ) {
-        return Err(PageError::Forbidden);
+        return Ok(restart());
     }
     input.csrf = csrf::token(&state.keyring, &binding).expose().into();
     accept(&state, &headers, input)
@@ -246,150 +252,176 @@ async fn accept(
             );
         }
     }
-    let mut tx = state.store.begin().await?;
-    let lock = tx.change_rights(account).await?;
-    let Some(invite) = tx.use_invitation(&lock, hash, state.clock.now()).await? else {
-        return Ok(expired());
-    };
-    let Some(target) = tx.get_account(account).await? else {
-        return Ok(expired());
-    };
-    let login = match CookieKind::Session.read(headers, state.dev_http) {
-        Some(cookie) => {
-            tx.hold_console_login(random::hash(cookie.expose()), state.clock.now())
-                .await?
+    let mut retried = false;
+    loop {
+        let mut tx = state.store.begin().await?;
+        let lock = tx.change_rights(account).await?;
+        let Some(invite) = tx.use_invitation(&lock, hash, state.clock.now()).await? else {
+            return Ok(expired());
+        };
+        let Some(target) = tx.get_account(account).await? else {
+            return Ok(expired());
+        };
+        let found = tx.find_user_by_email(&invite.email).await?;
+        let new_user = found.is_none();
+        if let Some(u) = &found {
+            tx.lock_seed_user(u.id).await?;
         }
-        None => None,
-    };
-    let mut user = match tx.find_user_by_email(&invite.email).await? {
-        Some(found) => {
-            if login.as_ref().is_some_and(|l| l.user_id != found.id) {
+        let login = match CookieKind::Session.read(headers, state.dev_http) {
+            Some(cookie) => {
+                // Never lock a second user for a mismatched session.
+                let binding = random::hash(cookie.expose());
+                match tx.get_login_session(binding, state.clock.now()).await? {
+                    Some(l) if found.as_ref().is_some_and(|u| u.id == l.user_id) => {
+                        tx.hold_console_login(binding, state.clock.now()).await?
+                    }
+                    other => other,
+                }
+            }
+            None => None,
+        };
+        let mut user = match found {
+            Some(found) => {
+                if login.as_ref().is_some_and(|l| l.user_id != found.id) {
+                    return Ok(note(
+                        "You are signed in with another address. Sign out and reopen the invitation.",
+                    ));
+                }
+                let Some(current) = tx
+                    .find_user_by_email(&invite.email)
+                    .await?
+                    .filter(|u| u.id == found.id)
+                else {
+                    return Ok(expired());
+                };
+                current
+            }
+            None if login.is_some() => {
                 return Ok(note(
-                    "You are signed in with another address. Sign out and reopen the invitation.",
+                    "Sign out before opening this invitation for another address.",
                 ));
             }
-            // A matching login already holds the user for reading.
-            if login.is_none() || found.password_hash.is_none() {
-                tx.lock_seed_user(found.id).await?;
-            }
-            let Some(current) = tx
-                .find_user_by_email(&invite.email)
-                .await?
-                .filter(|u| u.id == found.id)
-            else {
-                return Ok(expired());
-            };
-            current
-        }
-        None if login.is_some() => {
+            None => User {
+                id: UserId::new(),
+                email: invite.email.clone(),
+                name: invite.name.clone(),
+                status: UserStatus::Active,
+                password_hash: None,
+                created_at: state.clock.now(),
+            },
+        };
+        if user.status != UserStatus::Active {
             return Ok(note(
-                "Sign out before opening this invitation for another address.",
+                "This account cannot be used. Contact the server operator.",
             ));
         }
-        None => User {
-            id: UserId::new(),
-            email: invite.email.clone(),
-            name: invite.name.clone(),
-            status: UserStatus::Active,
-            password_hash: None,
-            created_at: state.clock.now(),
-        },
-    };
-    if user.status != UserStatus::Active {
-        return Ok(note(
-            "This account cannot be used. Contact the server operator.",
-        ));
-    }
-    let set_password = user.password_hash.is_none();
-    if !set_password || tx.get_totp(user.id).await?.is_some() {
-        let authorized = match &login {
-            Some(l) => {
-                l.user_id == user.id && (l.totp_passed || tx.get_totp(user.id).await?.is_none())
-            }
-            None => false,
-        };
-        if !authorized {
-            return Ok(pages::invitation(
-                &format!(
-                    r#"<h1>Sign in to join {}</h1><p>Sign in as {} in a new tab. Then return here.</p>
+        let set_password = user.password_hash.is_none();
+        if !set_password || tx.get_totp(user.id).await?.is_some() {
+            let authorized = match &login {
+                Some(l) => {
+                    l.user_id == user.id && (l.totp_passed || tx.get_totp(user.id).await?.is_none())
+                }
+                None => false,
+            };
+            if !authorized {
+                return Ok(pages::invitation(
+                    &format!(
+                        r#"<h1>Sign in to join {}</h1><p>Sign in as {} in a new tab. Then return here.</p>
 <a href="/console/login" target="_blank" rel="noopener">Sign in</a>
 <form method="post" action="/oauth/activate"><input type="hidden" name="link" value="{}"><input type="hidden" name="csrf" value="{}"><button type="submit">Continue after signing in</button></form>"#,
-                    escape(&target.name),
-                    escape(&invite.email),
-                    escape(&input.link),
-                    csrf::token(
-                        &state.keyring,
-                        CookieKind::Activation
-                            .read(headers, state.dev_http)
-                            .unwrap()
-                            .expose()
-                    )
-                    .expose()
-                ),
-                None,
-            ));
+                        escape(&target.name),
+                        escape(&invite.email),
+                        escape(&input.link),
+                        csrf::token(
+                            &state.keyring,
+                            CookieKind::Activation
+                                .read(headers, state.dev_http)
+                                .unwrap()
+                                .expose()
+                        )
+                        .expose()
+                    ),
+                    None,
+                ));
+            }
         }
-    }
-    if !input.accept || set_password != needs_password {
-        return Ok(input.review(&invite, &target.name, set_password, None));
-    }
-    if !correct {
-        tx.wrong_code(&lock, &invite.id).await?;
-        tx.commit().await?;
-        return Ok(input.review(
-            &invite,
-            &target.name,
-            set_password,
-            Some(("code", "Check your access code and try again.")),
-        ));
-    }
-    if set_password {
-        let Some(encoded) = encoded else {
+        if !input.accept || set_password != needs_password {
+            return Ok(input.review(&invite, &target.name, set_password, None));
+        }
+        if !correct {
+            tx.wrong_code(&lock, &invite.id).await?;
+            let ended = tx.invitation(hash).await?.is_none();
+            tx.commit().await?;
+            if ended {
+                return Ok(expired());
+            }
             return Ok(input.review(
                 &invite,
                 &target.name,
-                true,
-                Some(("password", "Choose a shorter password.")),
+                set_password,
+                Some(("code", "Check your access code and try again.")),
             ));
-        };
-        let mut settings = vec![target.settings];
-        for m in tx.memberships_for_user(user.id).await? {
-            settings.push(
-                tx.get_account(m.account_id)
-                    .await?
-                    .ok_or_else(|| StoreError::Db("missing account".into()))?
-                    .settings,
-            );
         }
-        for value in settings {
-            let rule =
-                rules(&value).ok_or_else(|| StoreError::Db("invalid password rules".into()))?;
-            if let Err(why) = rule.check(&password) {
+        if set_password {
+            let Some(encoded) = encoded.clone() else {
                 return Ok(input.review(
                     &invite,
                     &target.name,
                     true,
-                    Some(("password", &format!("Choose another password: {why}."))),
+                    Some(("password", "Choose a shorter password.")),
                 ));
+            };
+            let mut settings = vec![target.settings];
+            for m in tx.memberships_for_user(user.id).await? {
+                settings.push(
+                    tx.get_account(m.account_id)
+                        .await?
+                        .ok_or_else(|| StoreError::Db("missing account".into()))?
+                        .settings,
+                );
+            }
+            for value in settings {
+                let rule =
+                    rules(&value).ok_or_else(|| StoreError::Db("invalid password rules".into()))?;
+                if let Err(why) = rule.check(&password) {
+                    return Ok(input.review(
+                        &invite,
+                        &target.name,
+                        true,
+                        Some(("password", &format!("Choose another password: {why}."))),
+                    ));
+                }
+            }
+            user.password_hash = Some(encoded);
+            if new_user {
+                if !tx.insert_invited_user(&lock, &user).await? {
+                    // A different account may have just established this password.
+                    tx.rollback().await?;
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Ok(note("Sign in and reopen your invitation."));
+                }
+            } else {
+                tx.upsert_user(&user).await?;
             }
         }
-        user.password_hash = Some(encoded);
-        tx.upsert_user(&user).await?;
+        if tx
+            .membership_accounts_any_status(user.id)
+            .await?
+            .contains(&account)
+        {
+            return Ok(expired());
+        }
+        let at = state.clock.now();
+        tx.activate_member(&lock, &invite.id, user.id, at).await?;
+        tx.audit_directory(&lock,&[AccountChange{account_id:account,at,actor:Some((user.id,user.name)),client_ip:None,action:"user.accept".into(),details:json!({"invitationId":invite.id,"userId":user.id,"old":"ActivationSent","new":"Active"})}]).await?;
+        let now = state.clock.now();
+        if invite.expires <= now || login.is_some_and(|l| l.expires_at <= now) {
+            return Ok(expired());
+        }
+        tx.commit().await?;
+        return Ok(note("You have joined the account. You can now sign in."));
     }
-    if tx
-        .membership_accounts_any_status(user.id)
-        .await?
-        .contains(&account)
-    {
-        return Ok(expired());
-    }
-    let at = state.clock.now();
-    tx.activate_member(&lock, &invite.id, user.id, at).await?;
-    tx.audit_directory(&lock,&[AccountChange{account_id:account,at,actor:Some((user.id,user.name)),client_ip:None,action:"user.accept".into(),details:json!({"invitationId":invite.id,"userId":user.id,"old":"ActivationSent","new":"Active"})}]).await?;
-    let now = state.clock.now();
-    if invite.expires <= now || login.is_some_and(|l| l.expires_at <= now) {
-        return Ok(expired());
-    }
-    tx.commit().await?;
-    Ok(note("You have joined the account. You can now sign in."))
 }

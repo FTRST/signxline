@@ -25,6 +25,7 @@ async fn postgres_invitation_mail() {
 
 async fn check_mail(pg: Option<String>) {
     let e = rest(|config| {
+        config.oauth_url = Some("https://localhost:9443".parse().unwrap());
         if let Some(url) = &pg {
             config.store.url.clone_from(url)
         }
@@ -80,6 +81,24 @@ async fn check_mail(pg: Option<String>) {
         fs::remove_file(path).unwrap();
         let plain = message.part("text/plain");
         let html = message.part("text/html");
+        assert!(plain.contains("https://localhost:9443/oauth/activate#"));
+        assert!(html.contains("https://localhost:9443/oauth/activate#"));
+        e.app
+            .store
+            .complete_job(jobs[0].id, jobs[0].lease.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            e.app
+                .store
+                .get_job(jobs[0].id)
+                .await
+                .unwrap()
+                .unwrap()
+                .payload
+                .get("nonce")
+                .is_none()
+        );
         let token = plain
             .split_once("/oauth/activate#")
             .unwrap()

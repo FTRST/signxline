@@ -125,6 +125,17 @@ pub trait DirectoryTx: Send {
         hash: [u8; 32],
         now: OffsetDateTime,
     ) -> Result<Option<crate::Invitation>, StoreError>;
+    /// Lock members in seed order. Read their memberships in a later statement.
+    async fn lock_members(
+        &mut self,
+        lock: &RightsLock,
+        ids: &[String],
+    ) -> Result<Vec<String>, StoreError>;
+    async fn insert_invited_user(
+        &mut self,
+        lock: &RightsLock,
+        user: &crate::User,
+    ) -> Result<bool, StoreError>;
     async fn wrong_code(&mut self, lock: &RightsLock, id: &str) -> Result<(), StoreError>;
     async fn activate_member(
         &mut self,
@@ -495,6 +506,30 @@ macro_rules! directory_tx {
                 Ok(crate::DirectoryTx::invitation(self, hash)
                     .await?
                     .filter(|r| r.account == lock.account() && r.expires > now))
+            }
+            async fn lock_members(
+                &mut self,
+                lock: &crate::RightsLock,
+                ids: &[String],
+            ) -> Result<Vec<String>, StoreError> {
+                self.locks.check_change(lock)?;
+                let order = if $sqlite { "ORDER BY u.id" } else { r#"ORDER BY u.id COLLATE "C" FOR UPDATE OF u"# };
+                let values = crate::directory::Dialect($sqlite).values("$2");
+                let sql = format!("SELECT u.id FROM app_user u JOIN membership m ON m.user_id=u.id
+                    WHERE m.account_id=$1 AND u.id IN ({values}) {order}");
+                Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                    .bind(lock.account().to_string())
+                    .bind(sqlx::types::Json(ids))
+                    .fetch_all(&mut *self.tx).await?)
+            }
+            async fn insert_invited_user(&mut self, lock:&crate::RightsLock, u:&crate::User)->Result<bool,StoreError>{
+                self.locks.check_change(lock)?;
+                let result=sqlx::query("INSERT INTO app_user(id,email,name,password_hash,status,created_at)
+                    VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+                    .bind(u.id.to_string()).bind(&u.email).bind(&u.name)
+                    .bind(u.password_hash.as_ref().map(|s|s.expose().to_owned()))
+                    .bind(u.status.as_str()).bind(u.created_at).execute(&mut *self.tx).await?;
+                Ok(result.rows_affected()==1)
             }
             async fn wrong_code(&mut self, lock: &crate::RightsLock, id: &str) -> Result<(), StoreError> {
                 self.locks.check_change(lock)?;

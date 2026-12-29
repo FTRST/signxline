@@ -389,6 +389,12 @@ pub(crate) fn activation_link(
     app: &App,
     token: &signxline_core::Secret,
 ) -> Option<signxline_core::Secret> {
+    if let Some(url) = &app.config.oauth_url {
+        return Some(signxline_core::Secret(format!(
+            "{url}oauth/activate#{}",
+            token.expose()
+        )));
+    }
     let host = app.config.hosts.oauth.first()?;
     let dev = crate::config::dev_http(&app.config);
     let scheme = if dev { "http" } else { "https" };

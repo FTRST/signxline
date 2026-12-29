@@ -67,6 +67,9 @@ pub struct Config {
     /// §5). `serve` needs it ([`signing_config`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningConfig>,
+    /// Public origin for invitation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_url: Option<url::Url>,
     /// The files made of a signed envelope (Plan 1.6 spec §5).
     /// [`App::fonts`](crate::App::fonts) reads it.
     #[serde(default)]
@@ -247,6 +250,7 @@ impl Default for Config {
             convert: ConvertConfig::default(),
             email: None,
             signing: None,
+            oauth_url: None,
             completion: CompletionConfig::default(),
             seal: SealConfig::default(),
         }
@@ -294,7 +298,17 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
     {
         *host = host.to_ascii_lowercase();
     }
+    check_oauth_url(&config)?;
     Ok(config)
+}
+
+fn check_oauth_url(config: &Config) -> Result<(), ConfigError> {
+    if let Some(url) = &config.oauth_url {
+        SigningConfig::new(url.clone())
+            .check(config.server.mode == Mode::Dev)
+            .map_err(|e| ConfigError::Invalid(e.to_string().replace("signing.url", "oauth_url")))?;
+    }
+    Ok(())
 }
 
 /// What `serve` with role `api` or `all` needs beyond what every command
@@ -369,6 +383,7 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
 /// links, and the worker writes them into the mails it sends.
 pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
     email_config(config)?;
+    check_oauth_url(config)?;
     signing_config(config)?;
     Ok(())
 }
@@ -633,4 +648,14 @@ fn short_form(host: &str) -> Option<&'static str> {
         "a host name holds only ASCII letters, digits, '-', '.', '_' and '~', \
          and an IPv6 address is written in its short form, as [::1]",
     )
+}
+
+#[cfg(test)]
+#[test]
+fn invitation_origin_rejects_paths() {
+    let config = Config {
+        oauth_url: Some("https://localhost:9443/wrong".parse().unwrap()),
+        ..Default::default()
+    };
+    assert!(check_oauth_url(&config).is_err());
 }

@@ -140,6 +140,12 @@ pub async fn create_user_with_password(
     check_email(email)?;
     let password_hash = password.as_ref().map(hash_password).transpose()?;
     let mut tx = app.store.begin().await?;
+    if let Some((account, _)) = membership {
+        if tx.get_account(account).await?.is_none() {
+            return Err(AdminError::NoAccount(account));
+        }
+        tx.change_rights(account).await?;
+    }
     if tx.find_user_by_email(email).await?.is_some() {
         return Err(AdminError::UserExists(email.to_owned()));
     }
@@ -155,9 +161,6 @@ pub async fn create_user_with_password(
     })
     .await?;
     if let Some((account, role)) = membership {
-        if tx.get_account(account).await?.is_none() {
-            return Err(AdminError::NoAccount(account));
-        }
         tx.upsert_membership(&Membership {
             user_id: id,
             account_id: account,

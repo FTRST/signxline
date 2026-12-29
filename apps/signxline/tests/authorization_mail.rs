@@ -40,16 +40,16 @@ async fn check(pg: Option<String>) {
     tx.commit().await.unwrap();
     let grant = json!({"agentUser":{"userId":agent.id},"permission":"Manage"});
     let path = format!("/users/{}/authorization", e.admin);
-    // A rolled back batch must leave neither a grant nor a mail.
-    let (s, _) = e
-        .send(
+    // An entry that fails sends no mail.
+    let v = e
+        .call(
             Method::POST,
             &format!("{path}s"),
             json!({"authorizations":[grant,grant]}),
         )
         .await;
-    assert!(!s.is_success());
-    e.call(Method::POST, &path, grant).await;
+    assert_eq!(v["results"][0]["success"], "true", "{v}");
+    assert_eq!(v["results"][1]["success"], "false", "{v}");
     let jobs = e
         .app
         .store

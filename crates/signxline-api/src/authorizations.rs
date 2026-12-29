@@ -25,8 +25,11 @@ fn date(v: &Value) -> Result<Option<OffsetDateTime>, ApiError> {
     if v.is_null() {
         return Ok(None);
     }
+    let at = OffsetDateTime::parse(v.as_str().ok_or(Invalid)?, &Rfc3339).map_err(|_| Invalid)?;
+    // SQLite compares dates by the millisecond, so nothing finer is kept.
     Ok(Some(
-        OffsetDateTime::parse(v.as_str().ok_or(Invalid)?, &Rfc3339).map_err(|_| Invalid)?,
+        at.replace_millisecond(at.millisecond())
+            .map_err(|_| Invalid)?,
     ))
 }
 
@@ -98,6 +101,9 @@ pub(crate) async fn handle(
     } else {
         None
     };
+    if q.values().any(|s| s.contains('\0')) || key.as_ref().is_some_and(|s| s.contains('\0')) {
+        return Err(Invalid);
+    }
     let read = method == Method::GET || method == Method::HEAD;
     let bytes = if read || (single && method == Method::DELETE) {
         None
@@ -201,12 +207,16 @@ pub(crate) async fn handle(
         UserAuthorizationUpdateUserAuthorization => {
             parse_json::<names::UserAuthorizationUpdateRequest>(bytes)?.0
         }
-        UserAuthorizationsPostUserAuthorizations => {
-            parse_json::<names::UserAuthorizationsRequest>(bytes)?.0
-        }
-        UserAuthorizationsDeleteUserAuthorizations => {
-            parse_json::<names::UserAuthorizationsDeleteRequest>(bytes)?.0
-        }
+        UserAuthorizationsPostUserAuthorizations => crate::json::directory_batch(
+            bytes,
+            |v: names::UserAuthorizationsRequest| v.0,
+            "authorizations",
+        )?,
+        UserAuthorizationsDeleteUserAuthorizations => crate::json::directory_batch(
+            bytes,
+            |v: names::UserAuthorizationsDeleteRequest| v.0,
+            "authorizations",
+        )?,
         _ => Value::Null,
     };
     let batch = matches!(
@@ -218,15 +228,6 @@ pub(crate) async fn handle(
     } else {
         std::slice::from_ref(&body)
     };
-    if entries.iter().any(|v| {
-        v["permission"]
-            .as_str()
-            .is_some_and(|p| p.eq_ignore_ascii_case("sign"))
-    }) {
-        return Err(ApiError::NotImplementedInThisRelease {
-            field: "permission",
-        });
-    }
     let (_, mut rows) = tx
         .authorizations(account, &filter)
         .await
@@ -234,87 +235,117 @@ pub(crate) async fn handle(
     let mut results = vec![];
     let delete = method == Method::DELETE;
     for entry in entries {
-        let existing = if batch && delete {
-            Some(entry.as_str().ok_or(Invalid)?)
-        } else if batch {
-            entry["authorizationId"].as_str()
-        } else {
-            key.as_deref()
-        };
-        let old = existing
-            .map(|id| rows.iter().find(|r| r.id == id).cloned().ok_or(Missing))
-            .transpose()?;
-        let mut row = if let Some(r) = old.clone() {
-            r
-        } else {
-            if delete || rows.len() >= 100 {
-                return Err(Invalid);
-            }
-            let a = &entry["agentUser"];
-            if a.get("accountId")
-                .is_some_and(|v| v != &account.to_string())
-            {
-                return Err(Invalid);
-            }
-            let given = a["userId"]
+        let validation = async {
+            if entry["permission"]
                 .as_str()
-                .ok_or(Invalid)?
-                .parse()
-                .map_err(|_| Invalid)?;
-            let agent = tx
-                .resolve_user(account, given)
-                .await
-                .map_err(store_error)?
-                .ok_or(Missing)?;
-            if agent == user || rows.iter().any(|r| r.agent == agent.to_string()) {
-                return Err(Invalid);
+                .is_some_and(|p| p.eq_ignore_ascii_case("sign"))
+            {
+                return Err(ApiError::NotImplementedInThisRelease {
+                    field: "permission",
+                });
             }
-            Authorization {
-                task_type: None,
-                task_source: None,
-                id: UserId::new().to_string(),
-                agent: agent.to_string(),
-                principal: user.to_string(),
-                permission: String::new(),
-                start: Some(at),
-                end: None,
-            }
-        };
-        if !delete {
-            if old.is_none() || entry.get("permission").is_some() {
-                row.permission = entry["permission"]
+            let existing = if batch && delete {
+                Some(entry.as_str().ok_or(Invalid)?)
+            } else if batch {
+                entry["authorizationId"].as_str()
+            } else {
+                key.as_deref()
+            };
+            let old = existing
+                .map(|id| rows.iter().find(|r| r.id == id).cloned().ok_or(Missing))
+                .transpose()?;
+            let mut row = if let Some(r) = old.clone() {
+                r
+            } else {
+                if delete || rows.len() >= 100 {
+                    return Err(Invalid);
+                }
+                let a = &entry["agentUser"];
+                if a.get("accountId")
+                    .is_some_and(|v| v != &account.to_string())
+                {
+                    return Err(Invalid);
+                }
+                let given = a["userId"]
                     .as_str()
                     .ok_or(Invalid)?
-                    .to_ascii_lowercase();
-                match row.permission.as_str() {
-                    "manage" | "edit" | "send" => {}
-                    _ => return Err(Invalid),
+                    .parse()
+                    .map_err(|_| Invalid)?;
+                let agent = tx
+                    .resolve_user(account, given)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or(Missing)?;
+                if agent == user || rows.iter().any(|r| r.agent == agent.to_string()) {
+                    return Err(Invalid);
+                }
+                Authorization {
+                    task_type: None,
+                    task_source: None,
+                    id: UserId::new().to_string(),
+                    agent: agent.to_string(),
+                    principal: user.to_string(),
+                    permission: String::new(),
+                    start: Some(at),
+                    end: None,
+                }
+            };
+            if !delete {
+                if old.is_none() || entry.get("permission").is_some() {
+                    row.permission = entry["permission"]
+                        .as_str()
+                        .ok_or(Invalid)?
+                        .to_ascii_lowercase();
+                    match row.permission.as_str() {
+                        "manage" | "edit" | "send" => {}
+                        _ => return Err(Invalid),
+                    }
+                }
+                for (key, field) in [
+                    ("taskSource", &mut row.task_source),
+                    ("taskType", &mut row.task_type),
+                ] {
+                    if let Some(value) = entry.get(key) {
+                        *field = Some(
+                            value
+                                .as_str()
+                                .filter(|s| s.len() <= 128 && !s.contains('\0'))
+                                .ok_or(Invalid)?
+                                .to_owned(),
+                        );
+                    }
+                }
+                if entry.get("startDate").is_some() {
+                    row.start = date(&entry["startDate"])?
+                }
+                if entry.get("endDate").is_some() {
+                    row.end = date(&entry["endDate"])?
+                }
+                if row.start.zip(row.end).is_some_and(|(s, e)| s >= e) {
+                    return Err(Invalid);
                 }
             }
-            for (key, field) in [
-                ("taskSource", &mut row.task_source),
-                ("taskType", &mut row.task_type),
-            ] {
-                if let Some(value) = entry.get(key) {
-                    *field = Some(
-                        value
-                            .as_str()
-                            .filter(|s| s.len() <= 128)
-                            .ok_or(Invalid)?
-                            .to_owned(),
-                    );
-                }
-            }
-            if entry.get("startDate").is_some() {
-                row.start = date(&entry["startDate"])?
-            }
-            if entry.get("endDate").is_some() {
-                row.end = date(&entry["endDate"])?
-            }
-            if row.start.zip(row.end).is_some_and(|(s, e)| s >= e) {
-                return Err(Invalid);
-            }
+            Ok((row, old))
         }
+        .await;
+        let (row, old) = match validation {
+            Ok(pair) => pair,
+            Err(err)
+                if batch
+                    && matches!(
+                        err,
+                        Invalid | Missing | ApiError::NotImplementedInThisRelease { .. }
+                    ) =>
+            {
+                let mut result = json!({"success":"false","errorMessage":format!("{}: {}",err.code(),err.message())});
+                if delete && entry.is_string() {
+                    result["authorizationId"] = entry.clone();
+                }
+                results.push(result);
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         tx.save_authorization(&lock, &row, delete)
             .await
             .map_err(store_error)?;
@@ -349,12 +380,12 @@ pub(crate) async fn handle(
         }
         rows.retain(|r| r.id != row.id);
         let v = if delete {
-            json!({"authorizationId":row.id,"success":"true"})
+            json!({"authorizationId":row.id,"success":"true","errorMessage":""})
         } else {
             let v = show(&mut *tx, &caller, &row).await?;
             rows.push(row);
             if batch {
-                json!({"authorization":v,"success":"true"})
+                json!({"authorization":v,"success":"true","errorMessage":""})
             } else {
                 v
             }

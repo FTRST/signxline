@@ -193,7 +193,7 @@ docker compose run --rm -T server user create --email admin@example.test --name 
   `examples/compose.yaml`: SDKs are told `https://` and the name, without a
   port, so clients must reach the server on port 443.
 - For another port on this machine set `SIGNXLINE_PORT`, and the same port in
-  `signing.url` in `examples/compose.config.yaml`: signing works only at that
+  `oauth_url` and `signing.url` in `examples/compose.config.yaml`: signing works only at that
   address, and the links in the emails hold it.
 - `docker compose down` stops everything and keeps the data. With `-v` it
   deletes the database and the documents too.
@@ -222,6 +222,11 @@ it.
   answer only on the OAuth hosts (D-0120), the JWT grant accepts only an
   OAuth host as its `aud`, and `base_uri` in `/oauth/userinfo` is
   `https://` and the first REST host. One name may be in both lists.
+- **Invitations.** Set optional `oauth_url` to the public sign-in origin, including any port
+  (for example `https://accounts.example.com:8443`). Use a host in
+  `hosts.oauth`. Invitation mail and `user activate` otherwise use the first
+  OAuth host and, in HTTP development mode, the listener port.
+  The same URL restrictions apply as for `signing.url`.
 - **Signing.** Give signing a host of its own, such as
   `https://sign.example.org`, separate from the API. Route that host to
   the server and keep signing links out of proxy logs. Every role of

@@ -1325,21 +1325,27 @@ fn version_prints_crate_version() {
     );
 }
 
-#[test]
-fn works_without_mail() {
+fn invitation_setup(origin: &str) -> (Setup, String) {
     let s = setup();
     let mut cfg = std::fs::read_to_string(&s.cfg).unwrap();
     cfg.push_str("hosts:\n  oauth: [auth.example.org]\n");
+    cfg.push_str(origin);
     std::fs::write(&s.cfg, cfg).unwrap();
     let id = UserId::new().to_string();
     let url = format!("sqlite://{}", s.dir.path().join("db.sqlite").display());
-    tokio::runtime::Runtime::new().unwrap().block_on(async{
-    let pool=sqlx::SqlitePool::connect(&url).await.unwrap();
-    sqlx::query("INSERT INTO invitation(id,account_id,name,email,profile_id,added_at)
-    SELECT $1,account_id,'Guest','guest@example.org',id,$2 FROM permission_profile WHERE account_id=$3 AND builtin='sender'")
-    .bind(&id).bind(OffsetDateTime::now_utc()).bind(&s.account).execute(&pool).await.unwrap();
-    pool.close().await;
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO invitation(id,account_id,name,email,profile_id,added_at)
+            SELECT $1,account_id,'Guest','guest@example.org',id,$2 FROM permission_profile WHERE account_id=$3 AND builtin='sender'")
+            .bind(&id).bind(OffsetDateTime::UNIX_EPOCH).bind(&s.account).execute(&pool).await.unwrap();
+        pool.close().await;
     });
+    (s, id)
+}
+
+#[test]
+fn works_without_mail() {
+    let (s, id) = invitation_setup("");
     let args = ["user", "activate", "--account", &s.account, "--user", &id];
     let first = ok(&s.cfg, &args);
     let second = ok(&s.cfg, &args);
@@ -1359,4 +1365,14 @@ fn works_without_mail() {
             );
         }
     });
+}
+
+#[test]
+fn invitation_port_from_config() {
+    let (s, id) = invitation_setup("oauth_url: https://auth.example.org:9443\n");
+    let link = ok(
+        &s.cfg,
+        &["user", "activate", "--account", &s.account, "--user", &id],
+    );
+    assert!(link.starts_with("https://auth.example.org:9443/oauth/activate#"));
 }

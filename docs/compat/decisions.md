@@ -3236,7 +3236,7 @@ A sender who has left holds up what still waits for them, never a deadline.
   operations and Plan 3.2 §5.
 - **Decision** A grant is direct, in one account, from its start up to
   but excluding its end. A missing start means now. A missing end leaves
-  the grant open. A batch commits together. Task source and type are
+  the grant open. Batch POST and DELETE report success or an error for each entry. A request for Sign fails only that entry with NOT_IMPLEMENTED_IN_THIS_RELEASE. Task source and type are
   labels for filtering and confer no rights.
 - **Lists** The principal and admins read the principal list. For an
   agent's list the published operation gives admins all rows and other

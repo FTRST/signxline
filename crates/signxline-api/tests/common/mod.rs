@@ -284,6 +284,23 @@ enum Preparing {
     Worker,
 }
 
+pub fn oauth_state(store: Arc<dyn Store>, ring: KeyRing, clock: Arc<dyn Clock>) -> Arc<OAuthState> {
+    Arc::new(OAuthState {
+        token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
+        store: store.clone(),
+        keyring: ring.clone(),
+        clock,
+        hosts: HostsConfig {
+            oauth: vec![OAUTH_HOST.to_owned()],
+            rest: vec![REST_HOST.to_owned()],
+        },
+        limits: LimitsConfig::default(),
+        dev_http: true,
+        scope_log: ScopeLog::default(),
+        limiter: Limiter::default(),
+    })
+}
+
 async fn build_env(
     config: ApiConfig,
     preparing: Preparing,
@@ -307,20 +324,7 @@ async fn build_env(
             .await
             .unwrap()
     );
-    let oauth = Arc::new(OAuthState {
-        token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
-        store: store.clone(),
-        keyring: ring.clone(),
-        clock,
-        hosts: HostsConfig {
-            oauth: vec![OAUTH_HOST.to_owned()],
-            rest: vec![REST_HOST.to_owned()],
-        },
-        limits: LimitsConfig::default(),
-        dev_http: true,
-        scope_log: ScopeLog::default(),
-        limiter: Limiter::default(),
-    });
+    let oauth = oauth_state(store.clone(), ring.clone(), clock);
     let blob_dir = dir.path().join("blobs");
     let blobs = Blobs::new(
         &BlobConfig::Disk {
@@ -1150,6 +1154,8 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    pub missing_user_reads: AtomicUsize,
+    pub user_locks: Mutex<Vec<String>>,
     pub directory_reads: AtomicUsize,
     pub directory_groups: AtomicUsize,
     pub directory_profiles: AtomicUsize,
@@ -1249,6 +1255,8 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            missing_user_reads: AtomicUsize::new(0),
+            user_locks: Mutex::default(),
             directory_reads: AtomicUsize::new(0),
             directory_groups: AtomicUsize::new(0),
             directory_profiles: AtomicUsize::new(0),
@@ -1443,6 +1451,12 @@ macro_rules! fault_tx {
                 }
             )*
 
+            async fn find_user_by_email(&mut self, email:&str)->Result<Option<User>,StoreError>{
+                if self.faults.missing_user_reads.fetch_update(Ordering::SeqCst,Ordering::SeqCst,|n|n.checked_sub(1)).is_ok(){
+                    return Ok(None);
+                }
+                self.inner.find_user_by_email(email).await
+            }
             async fn hold_console_login(
                 &mut self,
                 binding: [u8; 32],
@@ -1868,12 +1882,13 @@ fault_tx! {
     order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32)->Result<bool,StoreError>;
     lock_seed() -> Result<(), StoreError>;
     lock_seed_user(id: UserId) -> Result<(), StoreError>;
+
     insert_account(account: &Account) -> Result<bool, StoreError>;
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
     upsert_user(user: &User) -> Result<(), StoreError>;
     get_user(id: UserId) -> Result<Option<User>, StoreError>;
-    find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
+
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
     named_memberships(user: UserId) -> Result<Vec<(Membership,String)>, StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
@@ -2173,6 +2188,11 @@ pub async fn link(e: &Env, row: &RecipientRow) -> String {
 }
 forward_tx! {DirectoryTx,
 {
+    async fn lock_members(&mut self,lock:&RightsLock,ids:&[String])->Result<Vec<String>,StoreError>{
+        let locked=self.inner.lock_members(lock,ids).await?;
+        self.faults.user_locks.lock().unwrap().clone_from(&locked);
+        Ok(locked)
+    }
     async fn directory_any_status(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
         -> Result<signxline_store::DirectoryPage<signxline_store::DirectoryUser>,StoreError> {
         let page=self.inner.directory_any_status(account,query).await?;
@@ -2200,6 +2220,7 @@ invitation_budget(lock:&RightsLock,at:OffsetDateTime)->Result<i64,StoreError>;
 insert_invitation(lock:&RightsLock,rows:&[signxline_store::InvitationMail],at:OffsetDateTime,create:bool)->Result<(),StoreError>;
 invitation(hash:[u8;32])->Result<Option<signxline_store::Invitation>,StoreError>;
 use_invitation(lock:&RightsLock,hash:[u8;32],now:OffsetDateTime)->Result<Option<signxline_store::Invitation>,StoreError>;
+insert_invited_user(lock:&RightsLock,user:&User)->Result<bool,StoreError>;
 wrong_code(lock:&RightsLock,id:&str)->Result<(),StoreError>;
 activate_member(lock:&RightsLock,id:&str,user:UserId,at:OffsetDateTime)->Result<(),StoreError>;
 replace_link(lock:&RightsLock,id:UserId,hash:[u8;32],at:OffsetDateTime)->Result<bool,StoreError>;

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use signxline_core::UserId;
 use tower::ServiceExt;
 on_both_databases! {
+    mixed_batches,
     the_published_table,
     sign_is_refused,
     an_unknown_principal_looks_the_same,
@@ -529,4 +530,52 @@ async fn no_chain_or_lost_right() {
         e.admin_a.id.to_string()
     );
     assert_eq!(changes[0].1.details["old"], Value::Null);
+}
+
+async fn mixed_batches() {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let path = account_path(e.a.id, &format!("/users/{}/authorizations", e.sender_a.id));
+    let entry = json!({"agentUser":{"userId":e.admin_a.id},"permission":"Edit",
+        "endDate":"2100-01-01T00:00:00.0009999Z"});
+    let mut bad = entry.clone();
+    bad["taskSource"] = json!("bad\0source");
+    let (s, _, v) = e
+        .call(
+            "UserAuthorizations_PostUserAuthorizations",
+            Method::POST,
+            &path,
+            Some(&t),
+            Some(&json!({"authorizations":[bad,entry,{"permission":"Sign"},entry]})),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let rows = &v["results"];
+    for i in [0, 2, 3] {
+        assert_eq!(rows[i]["success"], "false", "{v}");
+        assert!(rows[i]["errorMessage"].is_string());
+    }
+    assert!(
+        rows[2]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .contains("NOT_IMPLEMENTED_IN_THIS_RELEASE")
+    );
+    assert_eq!(rows[1]["success"], "true");
+    assert_eq!(rows[1]["errorMessage"], "");
+    assert_eq!(rows[1]["authorization"]["endDate"], "2100-01-01T00:00:00Z");
+    let id = &rows[1]["authorization"]["authorizationId"];
+    let (s, _, v) = e
+        .call(
+            "UserAuthorizations_DeleteUserAuthorizations",
+            Method::DELETE,
+            &path,
+            Some(&t),
+            Some(&json!({"authorizations":["unknown",id,id]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    for (i, ok) in ["false", "true", "false"].iter().enumerate() {
+        assert_eq!(v["results"][i]["success"], *ok, "{v}");
+    }
 }

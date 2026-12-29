@@ -53,7 +53,7 @@ Paths are below `/restapi/v2.1/accounts/{accountId}`. "Admin" is defined in §4.
 | `Groups_{Get,Post,Put,Delete}Groups` | `/groups` | GET member; else admin |
 | `Groups_{Get,Put,Delete}GroupUsers` | `/groups/{groupId}/users` | GET member; else admin |
 | `PermissionProfiles_*` (five) | `/permission_profiles[/{permissionProfileId}]` | GET member; else admin |
-| `UserAuthorization_*` (four), `UserAuthorizations_*` (three), `UserAgentAuthorizations_GetAgentUserAuthorizations` | `/users/{userId}/authorization…` | the principal or an admin; the last one the agent or an admin |
+| `UserAuthorization_*` (four), `UserAuthorizations_*` (three), `UserAgentAuthorizations_GetAgentUserAuthorizations` | `/users/{userId}/authorization…` | the principal or an admin; the last one everybody, where someone who is no admin sees only what they gave themselves, as published |
 
 Members may list users because a sender has to find the colleague who gets access. For
 someone who is no admin the list has `userId`, `userName`, `email` and `userStatus` only.

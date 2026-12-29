@@ -4,7 +4,7 @@ use common::{Env, account_path, env, on_both_databases, on_postgres};
 use serde_json::{Value, json};
 use signxline_core::rights::{Builtin, Right};
 on_both_databases! {
-    everyone_profile_and_foreign_ids,
+    invalid_group_text, everyone_profile_and_foreign_ids,
     membership_limits_and_audit,
     system_groups_are_derived_and_fixed,
     rights_add_up,
@@ -299,4 +299,18 @@ async fn filtered_pages() {
     let v = get("Groups_GetGroups", "/groups?start_position=100".into()).await;
     assert_eq!(v["totalSetSize"], "5");
     assert_eq!(v["groups"], json!([]));
+}
+
+async fn invalid_group_text() {
+    let e = env().await;
+    let v = call(
+        &e,
+        Method::POST,
+        "",
+        json!({"groups":[{"groupName":"Bad\0Name"},{"groupName":"Good"}]}),
+        201,
+    )
+    .await;
+    assert!(v["groups"][0]["errorDetails"].is_object(), "{v}");
+    assert_eq!(v["groups"][1]["groupName"], "Good");
 }

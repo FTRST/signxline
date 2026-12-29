@@ -41,6 +41,8 @@ fn validate(d: &Directory, v: &Value, code: bool) -> Result<DirectoryUser, &'sta
         return Err("USER_NAME_TOO_LONG");
     }
     if name.is_empty()
+        || name.contains('\0')
+        || email.contains('\0')
         || !email_is_valid(email)
         || v.get("password").is_some()
         || v.get("apiPassword").is_some()
@@ -91,10 +93,14 @@ impl Batch<'_> {
         codes: Vec<Option<Secret>>,
     ) -> Result<(Value, &'static str, Vec<Value>), ApiError> {
         let rows = entries(input, "newUsers")?;
-        let emails: Vec<_> = rows
+        let validated: Vec<_> = rows
             .iter()
-            .filter_map(|v| v["email"].as_str())
-            .map(str::to_owned)
+            .zip(codes)
+            .map(|(v, access)| validate(d, v, access.is_some()).map(|u| (v, u, access)))
+            .collect();
+        let emails: Vec<_> = validated
+            .iter()
+            .filter_map(|r| r.as_ref().ok().map(|(_, u, _)| u.email.clone()))
             .collect();
         let addresses: BTreeMap<_, _> = tx
             .invited_emails_any_status(self.account, &emails)
@@ -111,9 +117,9 @@ impl Batch<'_> {
         let mut answers = vec![];
         let mut audit = vec![];
         let mut mails = vec![];
-        for (v, access) in rows.iter().zip(codes) {
-            let u = match validate(d, v, access.is_some()) {
-                Ok(u) => u,
+        for entry in validated {
+            let (v, u, access) = match entry {
+                Ok(fields) => fields,
                 Err(reason) => {
                     answers.push(failure(reason, "userId", &Value::Null));
                     continue;

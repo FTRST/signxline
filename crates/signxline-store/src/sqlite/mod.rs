@@ -499,7 +499,7 @@ impl Store for SqliteStore {
 
     async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
         let done = sqlx::query(
-            "UPDATE job SET status = 'done', locked_by = NULL, locked_until = NULL
+            "UPDATE job SET status = 'done', payload = CASE WHEN kind='invite_user' THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
              WHERE id = ? AND locked_by = ? AND status = 'running'",
         )
         .bind(id.to_string())
@@ -536,9 +536,9 @@ impl Store for SqliteStore {
             None => (JobStatus::Failed, None),
         };
         sqlx::query(
-            "UPDATE job SET status = ?, run_at = coalesce(?, run_at), last_error = ?,
+            "UPDATE job SET status = $1, payload = CASE WHEN kind='invite_user' AND $1='failed' THEN '{}' ELSE payload END, run_at = coalesce($2, run_at), last_error = $3,
                 locked_by = NULL, locked_until = NULL
-             WHERE id = ?",
+             WHERE id = $4",
         )
         .bind(status.as_str())
         .bind(run_at)

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use signxline_core::rights::Builtin;
 
 on_both_databases! {
-    list_filters_and_pages,
+    empty_page, ordered_renames, list_filters_and_pages,
     only_requested_rows,
     names_and_duplicates,
     bounded_legacy_answers,
@@ -775,4 +775,41 @@ async fn bounded_legacy_answers() {
     )
     .await;
     assert_eq!(next["resultSetSize"], "1");
+}
+
+async fn empty_page() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let v = request(&e, &t, Method::GET, "?start_position=500", Value::Null, 200).await;
+    assert_eq!(v["startPosition"], "500");
+    assert_eq!(v["endPosition"], "500");
+}
+async fn ordered_renames() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let mut ids = [e.sender_a.id, e.admin_a.id];
+    ids.sort();
+    let body = json!({"users":ids.iter().rev().map(|id|json!({"userId":id,"userName":"Edited"})).collect::<Vec<_>>()});
+    let mut tx = e.store.begin().await.unwrap();
+    tx.change_rights(e.b.id).await.unwrap();
+    tx.lock_seed_user(e.sender_a.id).await.unwrap();
+    tx.upsert_membership(&signxline_store::Membership {
+        user_id: e.sender_a.id,
+        account_id: e.b.id,
+        is_default: false,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
+    })
+    .await
+    .unwrap();
+    let (v, done) = tokio::join!(biased;request(&e,&t,Method::PUT,"",body,200),tx.commit());
+    done.unwrap();
+    assert_eq!(
+        *e.faults.user_locks.lock().unwrap(),
+        ids.map(|id| id.to_string())
+    );
+    let index = usize::from(ids[0] == e.sender_a.id);
+    assert!(v["users"][index]["errorDetails"].is_object(), "{v}");
 }

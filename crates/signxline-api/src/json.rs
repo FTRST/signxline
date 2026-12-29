@@ -171,6 +171,44 @@ pub fn parse_json<T: RequestBody>(bytes: &[u8]) -> Result<T, ApiError> {
     Body::new(bytes, T::CONTRACT)?.parse()
 }
 
+/// Keep the normal name and shape checks, but refuse NUL per directory entry.
+pub(crate) fn directory_batch<T: RequestBody>(
+    bytes: &[u8],
+    unwrap: impl FnOnce(T) -> serde_json::Value,
+    key: &str,
+) -> Result<serde_json::Value, ApiError> {
+    use serde_json::Value;
+    fn invalid(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains('\0'),
+            Value::Array(a) => a.iter().any(invalid),
+            Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || invalid(v)),
+            _ => false,
+        }
+    }
+    if !has_nul_escape(bytes) {
+        return parse_json(bytes).map(unwrap);
+    }
+    let body = Body {
+        text: canonical(bytes, T::CONTRACT),
+        contract: T::CONTRACT,
+    };
+    let mut v = unwrap(body.parse()?);
+    let rows = v
+        .get_mut(key)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| refused(None))?;
+    for row in rows {
+        if invalid(row) {
+            *row = Value::Null;
+        }
+    }
+    if invalid(&v) {
+        return Err(refused(None));
+    }
+    Ok(v)
+}
+
 /// A body after [`parse_json`]'s checks of its text and with its names in the
 /// contract's spelling, to be parsed into one type or more. So an operation that
 /// looks for refused fields before it reads the body does this work once.
