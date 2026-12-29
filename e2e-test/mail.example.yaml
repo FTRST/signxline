@@ -1,0 +1,5 @@
+# Copy to mail.yaml and put your address in. Don't add the password.
+host: smtp.gmail.com
+user: you@gmail.com
+from: you@gmail.com
+tls: starttls
