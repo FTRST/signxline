@@ -90,12 +90,13 @@
 
 **Interfaces — Produces:**
 - `pub fn read_html(source: &str, settings: &HtmlSettings, recipients: &[HtmlRecipient], tabs: &[MarkerTab]) -> Result<HtmlDocument, Problems>`
-- `HtmlDocument { filled: Filled, tabs: Vec<HtmlTab> }`; `HtmlTab` carries the kind, recipient, `tabLabel`, label, required, width, and `value`, `checked`, `readonly`, `maxlength` where given; marker tabs keep their own fields and lose their positions
+- `HtmlSettings { title, language, page, remove_empty_tags }`, `HtmlRecipient { id, role_name, signer }`, `MarkerTab { kind, recipient_id, tab_label, anchor, label, required, width }`, `REMOVABLE` (the tags `removeEmptyTags` may name)
+- `HtmlDocument { filled: Filled, tabs: Vec<HtmlTab>, ignored: BTreeSet<String> }`; `HtmlTab { spot, kind, recipient_id, marker: Option<usize>, input: TabInput }`: for a tag, `input` holds `tabLabel`, `tooltip`, `required`, `value`, `selected`, `locked`, `maxLength` as given, for the tab rules to judge (Task 6); for a marker, `marker` is the index of the request tab, which keeps its own fields and loses its position (spec §4.3)
 - every refusal a `Problem` naming the tag, attribute, style property, kind, marker or limit (spec §4, §4.1, §4.2); ignored items (`<style>`, `meta`, `title`, `class`, `id`, other `data-*`) returned in a list for the log
 
-- [ ] **Step 1: Failing tests.** One case per tag of DocuSign's allowed list (kept as which block or mark, or refused); `sub`, `sup`, `s`, `strike`, `del`, `details`, `summary`, form controls, `img`, `script`, `svg`, `iframe`; `colspan`/`rowspan` ≠ 1; inline `display: none` and `visibility: hidden` refused, other declarations dropped; `<style>` ignored and listed; spot attributes (role, ID, both → 400, neither with one signer and with two); `name` absent → generated label; `disabled`, `pattern`, conditional and shared attributes refused; `<ds-signature …/>` with text after it; `removeEmptyTags`; markers with no tab, two tabs, a tab without marker (with an `anchorString` message); each limit of §4.2 just under and just over.
-- [ ] **Step 2:** FAIL; implement with `html5ever`; PASS.
-- [ ] **Step 3:** `make deny`; licences of the new packages against CLEAN_ROOM.md. Commit: `feat(templates): read an HTML source into the resolved document (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** One case per tag of DocuSign's allowed list (kept as which block or mark, or refused); `sub`, `sup`, `s`, `strike`, `del`, `details`, `summary`, form controls, `img`, `script`, `svg`, `iframe`; `colspan`/`rowspan` ≠ 1; inline `display: none` and `visibility: hidden` refused, other declarations dropped; `<style>` ignored and listed; spot attributes (role, ID, both → 400, neither with one signer and with two); `name` absent → generated label; `disabled`, `pattern`, conditional and shared attributes refused; `<ds-signature …/>` with text after it; `removeEmptyTags`; markers with no tab, two tabs, a tab without marker (with an `anchorString` message); each limit of §4.2 just under and just over.
+- [x] **Step 2:** FAIL; implement with `html5ever`; PASS. Also: the parser is fed 1 KiB at a time and stopped past 20,000 nodes or 128 deep (2 MiB of nested tags took minutes), and a test that every read document lays out (`render`). Details the code settled: spec §4.3.
+- [x] **Step 3:** `make deny`; licences of the new packages against CLEAN_ROOM.md. Commit: `feat(templates): read an HTML source into the resolved document (Plan 2.4)`.
 
 ### Task 5: The render worker — reading and laying out HTML
 

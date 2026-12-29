@@ -276,6 +276,73 @@ text after filling 2 MiB; inline elements after filling 100,000. Over a
 limit: 400 naming the limit. A document whose layout fails is
 `UNABLE_TO_LOAD_DOCUMENT` with its ID, as a template is today.
 
+### 4.3 Settled in the reader (Task 4)
+
+The reader is `read_html` in `signxline-templates` (`src/html_source.rs`).
+Where §4 left a detail open, the code settled it as follows. These are our
+choices, to point out to the maintainer:
+
+- **Parser.** `html5ever` 0.39 builds the tree by the WHATWG rules into a
+  small arena of our own: no DOM package (`markup5ever_rcdom` is not meant
+  for production use). 0.39 rather than 0.40, since 0.40 would bring a
+  second version of `phf` into the lock file. The new packages (`html5ever`,
+  `markup5ever`, `tendril`, `web_atoms`, `string_cache`, their code
+  generators, `precomputed-hash`, `new_debug_unreachable`) are MIT or
+  MIT/Apache-2.0.
+- **The parser is stopped early.** Each tag costs the parser time in
+  proportion to how deeply it is nested, and the parser sets no limit of its
+  own, so 2 MiB of nested tags would take minutes. The source is fed in
+  steps of 1 KiB, and reading stops once the tree has more than 20,000 nodes
+  or is more than 128 deep (four times the limit, since the parser can still
+  move nodes up; the walk applies the exact limit of 32). Nothing in the
+  reader recurses deeper than that.
+- **More hidden text refused.** Besides `display: none` and
+  `visibility: hidden`: `visibility: collapse`, `content-visibility: hidden`,
+  `opacity: 0`, `font-size: 0` and the `hidden` attribute. A `style` with a
+  backslash escape in it is refused, since an escape can spell `display`.
+  CSS comments are removed before reading.
+- **`<link>` and `<base>`** are ignored and logged, like `<style>`: no
+  outside stylesheet is applied.
+- **Where blocks can stand.** Headings, rules and tables stand only at the
+  top, as the layout places them: inside a list, a table cell or a heading
+  they are refused, naming the tag. A paragraph inside a heading becomes a
+  line of it.
+- **Lists.** `ol` keeps `start` (1 to 65535) and `type` (`1`, `a`, `A`, `i`,
+  `I`); `reversed` is refused, since the numbers would change. Text or a
+  tag other than `li` directly inside a list is refused. `dl`, `dt` and `dd`
+  are paragraphs.
+- **Tables.** Rows come from the table and from `thead`, `tbody` and
+  `tfoot`, in order. A short row gets empty cells, as a browser leaves the
+  space blank. Leading rows of only `th` cells repeat on each page, so a
+  field in them is refused. `li`, `tr`, `td` and `th` outside their list or
+  table (the parser drops those tags) are paragraphs.
+- **White space** is shown as a browser shows it: runs are one space; `pre`
+  keeps its spaces and each newline is a break. A paragraph with nothing in
+  it is dropped (a browser gives it no height); an empty list item or cell
+  keeps an empty paragraph, so it keeps its place.
+- **Fields.** A field's tab label is its `name`; two fields with the same
+  name are refused (DocuSign would make them share a value). Without a
+  name the label is `<kind>_<n>`, the first number not already used by a
+  name or a marker tab. `required` is true for an empty value, `true` or
+  `required`, false for `false`, and refused otherwise. A role in the
+  resolved document is a recipient with fields; its name is the recipient's
+  `roleName`, or `Recipient <id>`. The tab the reader returns carries the
+  tag's `tabLabel`, `tooltip` (from `title`), `required`, `value`,
+  `selected` (`checked`), `locked` (`readonly`) and `maxLength`
+  (`maxlength`) unchecked, and the API judges them by the rules of the same
+  fields sent as JSON (Task 6).
+- **Markers.** Only `{{` followed by `"tabLabel"` starts a marker; other
+  `{{` text is kept as text. A marker's object has `tabLabel` and nothing
+  else.
+- **Language.** `<html lang>` when it is a language tag, else the
+  document's setting.
+- **Places.** A problem's place is the element's path, such as
+  `/html[1]/body[1]/p[2]/sup[1]`; a tab without its marker is
+  `tabs/<index>`.
+- **The two limits after filling** (text 2 MiB, 100,000 inline elements)
+  can't be reached once the source and node limits hold; they stay as a
+  backstop, untested at the edge.
+
 ## 5. `htmlDefinitions` operations (D-0243)
 
 Built, from the pinned swagger (envelope side):
@@ -473,7 +540,7 @@ column for it.
 | | Decision | Why |
 |---|---|---|
 | D-0240 | One resolved document model for template and HTML sources; an HTML source is laid out when the document is created or replaced, not at send | §2.1, §13.1: PDF, tabs and reflow from one layout; tabs need their place before the send |
-| D-0241 | HTML sources map into the template format's blocks and spots; every tag of DocuSign's allowed list keeps its text or is refused by name; `number` a spot kind; `sub`, `sup`, `s`, `strike`, `del`, inline `display: none` and `visibility: hidden` refused; `<style>` ignored and logged; images, merged cells, `list`, `radioGroup`, `note` refused (follow-up issue) | §4: what the sender wrote, nothing silently hidden |
+| D-0241 | HTML sources map into the template format's blocks and spots; every tag of DocuSign's allowed list keeps its text or is refused by name; `number` a spot kind; `sub`, `sup`, `s`, `strike`, `del`, inline `display: none` and `visibility: hidden` refused; `<style>` ignored and logged; images, merged cells, `list`, `radioGroup`, `note` refused (follow-up issue) | §4, §4.3: what the sender wrote, nothing silently hidden |
 | D-0242 | `htmlDefinition` accepted: `source` HTML, `maxScreenWidth`, `showMobileOptimizedToggle`, `headerLabel`, `removeEmptyTags`; `source: "document"` with bytes ignored and logged, without bytes refused; smart sections refused for HTML sources; `displayOrder`, `displayPageNumber`, `documentGuid` ignored and logged | §3 |
 | D-0243 | Four envelope htmlDefinitions operations; template ones left out; `documentIdGuid` absent; original source for HTML documents, generated HTML for template documents | §5 |
 | D-0244 | The app gets a JSON tree and renders it with components; lazy `ReflowView`; toggle and `maxScreenWidth` | §6 |
