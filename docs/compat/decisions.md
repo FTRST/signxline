@@ -2978,8 +2978,10 @@ explicit opt-out.
 - **Status:** Planned in Plan 2.4, after Plan 2.1 merges.
 - **Decision:** A template's HTML-source document is copied with its
   resolved document, so a later change of the template changes nothing a
-  signer saw. A field moved after the layout shows the pages instead of the
-  phone-friendly view.
+  signer saw. The copy's spots get the recipient IDs that Plan 2.1 gives
+  the copied recipients (equal recipients of composite templates become one),
+  and the spots of a role left out are dropped. A field moved after the
+  layout shows the pages instead of the phone-friendly view.
 - **Rationale:** The view must show the fields where the PDF has them.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §7 and §13.1.
 

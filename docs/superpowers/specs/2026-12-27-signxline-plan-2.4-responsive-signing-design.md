@@ -8,6 +8,8 @@
   the migrations, listed the store queries and the contract's operations, and
   gives the order of work; what it changed is in §13.1 (the HTML document is
   laid out at create, stored in the shape of a converted document) and §13.2.
+  The maintainer agreed to the pass's three choices on 2026-12-29 (§12.1),
+  with one condition on template copies folded into §7.
 - **Item:** [Plan 2.4](../../paths/plan-2.4-responsive-signing.md), issue
   [#14](https://github.com/occupysaas/signxline/issues/14)
 - **Parent:** [roadmap](2026-11-06-signxline-roadmap-design.md) §3.6 and §7.2;
@@ -484,6 +486,20 @@ the pull request can then say `Closes #14`. The resolved document's column is
 this plan's (D-0249); the two specs agree that Plan 2.1's migration adds no
 column for it.
 
+**IDs in the copy (§12.1, item 3).** The resolved document names, for each
+spot, the recipient and the tab it belongs to. Plan 2.1 gives copied
+documents and recipients new IDs, and with `compositeTemplates` merges equal
+recipients into one (D-0215), so a resolved document copied byte for byte can
+name another signer. The copy therefore rewrites the spots' `recipientId`
+(and the roles in `filled`) with the same map Plan 2.1 applies to the copied
+tabs, and drops the spots of a role that is left out, which then show as
+plain text. Laying the document out again from its source is the other way
+the maintainer named; we lean to the map because the PDF and the tabs are
+copied as they are, and a new layout could put a spot elsewhere than the
+copied tab. Task 10 settles it against the merged Plan 2.1 code. Tests: the
+plain `templateId` case and two composite items whose signers both have
+`recipientId` 1, each signer seeing only their own fields.
+
 ## 8. Storage and upgrade (D-0249)
 
 - One migration (`-- oldest-server: this`): the document table gets nullable
@@ -602,6 +618,30 @@ confirmed. The answers, as folded in:
 5. **Reflow tree fetched per document** when it opens, as page images are,
    not carried in the content answer (§6).
 
+### 12.1 The maintainer's answers (2026-12-29)
+
+Comment on #14 (thomasmeadows, 2026-12-29T16:38:45Z) on the three choices of
+the §13 pass:
+
+1. **Stored like a converted document: yes.** Deleting the source's `blob`
+   row on replace, delete and purge (found in Task 2) belongs to it (§13.1,
+   §13.2).
+2. **Layout at create and replace, not at send: yes.** A mistake in the HTML
+   is a 400 when the document is given (§13.1).
+3. **A copy of a template's HTML document: yes, with one thing to watch.**
+   `reflow_document` names a `recipientId` and a `tabLabel` for each spot.
+   With `compositeTemplates`, documents and recipients get new IDs and equal
+   recipients become one (Plan 2.1, D-0215): a row copied as it is can name
+   another signer. The copy either maps the IDs or lays the document out again
+   from its source, which also covers a role that is left out. Tested with two
+   composite items whose signers both have `recipientId` 1, besides the plain
+   `templateId` case. Keeping `template` in the `CHECK` is fine (§7, §13.1,
+   plan Task 10).
+4. **Order:** #112 (Plan 2.1) merges first, then #117 (Plan 3.2), which
+   changes many of the same files and takes the next migration number; this
+   plan's migration is then probably `0029`. Rebase after both are in. #116
+   is right as the follow-up.
+
 ## 13. Full-spec pass (2026-12-29)
 
 The pass the maintainer's reply asked for, against `main` at `f865421` and the
@@ -638,7 +678,8 @@ Two things follow from the table:
    create, not on send. Our choice (D-0240, D-0249).
 
 The migration `<next>_reflow.sql` (number taken at merge time, the next free
-one after `upstream/main`; `0027` is Plan 2.1's if it merges first), both
+one after `upstream/main`; Plan 2.1 (#112) and then Plan 3.2 (#117) merge
+first, so it is probably `0029`, §12.1), both
 drivers, first line `-- oldest-server: this`:
 
 | Column | SQLite / PostgreSQL | Rule |

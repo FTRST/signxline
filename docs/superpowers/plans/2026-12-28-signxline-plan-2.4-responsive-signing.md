@@ -171,13 +171,13 @@
 ### Task 10: Template side (after Plan 2.1 merges)
 
 **Files:**
-- Modify: after rebasing onto `upstream/main` with Plan 2.1: `document_reflow` takes `kind: EnvelopeKind`; the template creates read `htmlDefinition` through Task 6's intake; copies keep the reflow; the migration renumbered after `0027_templates.sql`
+- Modify: after rebasing onto `upstream/main` with Plan 2.1 and Plan 3.2 (#117): `document_reflow` takes `kind: EnvelopeKind`; the template creates read `htmlDefinition` through Task 6's intake; copies keep the reflow with the spots' recipient IDs mapped as the copied tabs are, a left-out role's spots dropped (spec §7, §12.1); the migration renumbered to the next free number (probably `0029`)
 - Test: `crates/signxline-api/tests/responsive.rs` (or `apps/signxline/tests/`)
 
 **Interfaces — Produces:**
 - a template's HTML document copied into an envelope with its own resolved document (spec §7, §13.1)
 
-- [ ] **Step 1: Failing test.** `Templates_PostTemplates` with an `htmlDefinition` document → `Envelopes_PostEnvelopes` with its `templateId` → the signer's reflow tree and a signed finish; the template edited afterwards changes nothing in the envelope.
+- [ ] **Step 1: Failing test.** `Templates_PostTemplates` with an `htmlDefinition` document → `Envelopes_PostEnvelopes` with its `templateId` → the signer's reflow tree and a signed finish; the template edited afterwards changes nothing in the envelope. Then two `compositeTemplates` items whose signers both have `recipientId` 1: each signer's tree holds only their own fields (spec §12.1, item 3).
 - [ ] **Step 2:** FAIL; implement; PASS on both databases. Commit: `feat(api): template documents keep their reflow (Plan 2.4)`.
 
 ### Task 11: Docs, follow-up and review rounds
