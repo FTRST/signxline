@@ -227,6 +227,8 @@ async function settings(call, api) {
 }
 
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if (number === 28) return sharedAccess(call, api, browser, language);
+  if (number >= 24 && number <= 27) return profiles(number, call, api, language);
   if (number === 22 || number === 23) return consoleExamples(number, call, api, language);
   if (number === "settings") return settings(call, api);
   if (number >= 14 && number <= 21) return workflow(number, call, api, made, browser, returnUrl, language);
@@ -575,4 +577,193 @@ async function consoleExamples(number, call, api, language) {
     });
     await launch("envelope", status === "created" ? "draft" : "documents", status, envelopeId);
   }
+}
+
+// The values expected on GET, including the settings kept without effect.
+function profileSettings(language) {
+  const settings = {
+    allowBulkSending: "true", allowEnvelopeSending: "true", allowApiAccess: "true",
+    allowApiAccessToAccount: "true", allowApiSendingOnBehalfOfOthers: "true",
+    allowedAddressBookAccess: "personalAndShared", allowedTemplateAccess: "share",
+    powerFormRole: "admin", vaultingMode: "none",
+    useNewDocuSignExperienceInterface: { node: "false", csharp: "true" }[language] ?? "optional",
+    allowSignerAttachments: "true", allowTaggingInSendAndCorrect: "true", allowWetSigningOverride: "true",
+    enableRecipientViewingNotifications: "true", enableSequentialSigningInterface: "true",
+    receiveCompletedSelfSignedDocumentsAsEmailLinks: "false", useNewSendingInterface: "true",
+    allowApiSequentialSigning: "true", enableApiRequestLogging: "true", allowDocuSignDesktopClient: "false",
+    allowSendersToSetRecipientEmailLanguage: "true", allowVaulting: "false",
+    allowedToBeEnvelopeTransferRecipient: "true", enableTransactionPointIntegration: "false",
+  };
+  if (language === "csharp") {
+    for (const key of Object.keys(settings)) {
+      if (settings[key] === "true" && !["useNewDocuSignExperienceInterface", "allowTaggingInSendAndCorrect",
+        "enableSequentialSigningInterface"].includes(key)) settings[key] = "false";
+    }
+  }
+  // Java asks for an admin profile without acting for others. Admins have that right.
+  if (language === "java") Object.assign(settings, {
+    allowAccountManagement: "true", allowSupplementalDocuments: "true", disableDocumentUpload: "false",
+    allowApiSequentialSigning: "false",
+    canCreateWorkspaces: "true", allowESealRecipients: "false", allowedClickwrapsAccess: "create",
+    supplementalDocumentsMustView: "true", supplementalDocumentsMustAccept: "true",
+    supplementalDocumentsMustRead: "true", disableOtherActions: "false", allowAutoTagging: "true",
+    allowPowerFormsAdminToAccessAllPowerFormEnvelopes: "false",
+  });
+  return settings;
+}
+
+async function profiles(number, call, api, language) {
+  const path = "/permission_profiles";
+  const profileName = "Team " + randomBytes(6).toString("hex");
+  if (number === 24) {
+    const { data } = await call({ profileName });
+    if (!data.permissionProfileId) throw new Error("no new profile ID");
+    const saved = await api.get(path + "/" + data.permissionProfileId);
+    for (const profile of [data, saved]) {
+      same("profile ID", profile.permissionProfileId, data.permissionProfileId);
+      same("profile name", profile.permissionProfileName, profileName);
+      for (const [field, value] of Object.entries(profileSettings(language))) {
+        same(field, profile.settings?.[field], value);
+      }
+      for (const field of ["signingUiVersion", "signingUIVersion"]) same(field, profile.settings?.[field], undefined);
+    }
+    return;
+  }
+  // Python writes its whole defaults dictionary. Start one field away.
+  const settings = number === 26 && language === "python" ? profileSettings(language) : {};
+  settings.allowBulkSending = "false";
+  const { permissionProfileId: profileId } = await api.post(path, { permissionProfileName: profileName, settings });
+  if (!profileId) throw new Error("could not make the fixture profile");
+  if (number === 25) {
+    const viewer = await api.viewer();
+    const { groups } = await api.post("/groups", { groups: [{ groupName: profileName }] });
+    const groupId = groups[0]?.groupId;
+    if (!groupId) throw new Error("could not make the group");
+    const members = await api.put(`/groups/${groupId}/users`, { users: [{ userId: viewer.user }] });
+    same("group member", members.users[0]?.userId, viewer.user);
+    const draft = () => viewer.post("/envelopes", { status: "created" });
+    try {
+      await draft();
+      throw new Error("viewer could already make a draft");
+    } catch (error) {
+      if (error.status !== 403 || JSON.parse(error.body).errorCode !== "USER_LACKS_PERMISSIONS") throw error;
+    }
+    const { data } = await call({ profileId, groupId });
+    for (const result of [data, await api.get("/groups")]) {
+      same("group profile", result.groups?.find(g => g.groupId === groupId)?.permissionProfileId, profileId);
+    }
+    if (!(await draft()).envelopeId) throw new Error("group member cannot make a draft");
+    return;
+  }
+  if (number === 27) {
+    await call({ profileId });
+    if ((await api.get(path)).permissionProfiles.some(p => p.permissionProfileId === profileId)) {
+      throw new Error("deleted profile still listed");
+    }
+    return;
+  }
+  const before = await api.get(path + "/" + profileId);
+  same("initial bulk setting", before.settings.allowBulkSending, "false");
+  const oneChange = { ...before.settings, allowBulkSending: "true" };
+  const read = () => api.get(path + "/" + profileId);
+  // As in scenario 16, prove the intended request works before reporting an example fault.
+  async function faulty(reason, previous = before.settings) {
+    await api.put(path + "/" + profileId, { settings: { allowBulkSending: "true" } });
+    const result = await read();
+    same("single setting", result.settings, { ...previous, allowBulkSending: "true" });
+    same("profile name", result.permissionProfileName, profileName);
+    throw new FaultyExample(reason);
+  }
+  let answer;
+  try {
+    answer = await call({ profileId });
+  } catch (error) {
+    if (language === "python" && /cannot unpack non-iterable PermissionProfile object/.test(error.message)) {
+      const saved = await read();
+      same("updated settings", saved.settings, oneChange);
+      same("profile name", saved.permissionProfileName, profileName);
+      throw new FaultyExample("Python unpacks a profile as a response triple");
+    }
+    throw error;
+  }
+  const saved = await read();
+  same("returned settings", answer.data.settings, saved.settings);
+  for (const profile of [answer.data, saved]) {
+    same("profile ID", profile.permissionProfileId, profileId);
+    same("profile name", profile.permissionProfileName, profileName);
+  }
+  if (language === "java") {
+    const random = ["allowEnvelopeSending", "allowSignerAttachments", "allowTaggingInSendAndCorrect",
+      "allowWetSigningOverride", "enableApiRequestLogging", "enableRecipientViewingNotifications",
+      "allowSupplementalDocuments", "disableDocumentUpload", "canCreateWorkspaces", "allowESealRecipients"];
+    const expected = { ...before.settings };
+    for (const field of random) {
+      if (!["true", "false"].includes(saved.settings[field])) throw new Error("missing random flag " + field);
+      expected[field] = saved.settings[field];
+    }
+    same("other settings", saved.settings, expected);
+    return faulty("Java randomizes ten settings", saved.settings);
+  }
+  if (language === "python") return same("single setting", saved.settings, oneChange);
+  same("unchanged settings", saved.settings, before.settings);
+  return faulty(language + " wrote no setting change");
+}
+
+async function sharedAccess(call, api, browser, language) {
+  const email = `agent-${language}-${randomBytes(8).toString("hex")}@example.test`;
+  const accessCode = randomBytes(8).toString("hex");
+  const password = "Aa7!" + randomBytes(12).toString("hex");
+  keep(accessCode, password);
+  const users = "/users?email=" + encodeURIComponent(email);
+  same("initial agent lookup", (await api.get(users)).users, []);
+  const since = await browser("snapshot", {});
+  const invited = (await call({ step: "invite", email, userName: "Test Agent", accessCode })).data;
+  if (invited.missingReset && language === "csharp") throw new FaultyExample("C# parsed a missing rate limit reset");
+  const agentUserId = invited.userId;
+  if (!agentUserId) throw new Error("missing invitation ID: " + invited.errorDetails?.errorCode);
+  const pending = await api.get("/users/" + agentUserId);
+  same("invitation address", pending.email === email, true);
+  same("invitation", pending.userStatus, "ActivationSent");
+  const userId = api.user;
+  const authorize = () => call({ step: "authorize", userId, agentUserId });
+  same("invited user ID", pending.userId, agentUserId);
+  same("created user status", invited.userStatus, pending.userStatus);
+  const first = (await authorize()).data;
+  same("before activation", first.errorCode, "USER_NOT_FOUND");
+  same("authorization status", first.status, 400);
+  same("accepted invitation", (await browser("activate", { since, email, accessCode, password })).joined, true);
+  const agent = await api.get("/users/" + agentUserId);
+  same("activation", agent.userStatus, "Active");
+  same("active agent", agent.email === email, true);
+  const grants = async () => (await api.get(`/users/${agent.userId}/authorizations/agent`)).authorizations;
+  same("no earlier grant", await grants(), []);
+  let id;
+  for (let i = 0; i < 2; i++) {
+    const { data } = await authorize();
+    if (data.errorCode) throw new Error("authorization: " + data.errorCode);
+    const rows = await grants();
+    same("grant count", rows.length, 1);
+    const row = rows[0];
+    same("principal", row.principalUser.userId, userId);
+    same("agent", row.agentUser.userId, agent.userId);
+    same("permission", row.permission, "Manage");
+    if (!row.authorizationId) throw new Error("missing authorization ID");
+    if (i) same("same authorization", row.authorizationId, id);
+    if (data.authorizationId) same("returned authorization", data.authorizationId, row.authorizationId);
+    id = row.authorizationId;
+  }
+  const signedIn = await api.signIn(browser, email, password);
+  same("signed in agent", signedIn.user, agent.userId);
+  const draft = client => client.post("/envelopes", { status: "created" });
+  const own = (await draft(signedIn)).envelopeId;
+  const principal = (await draft(api)).envelopeId;
+  const path = "/envelopes?from_date=" + new Date(Date.now() - 10 * 86400000).toISOString();
+  const list = async headers => ids((await signedIn.get(path, headers)).envelopes).sort();
+  same("agent's own drafts", await list(), [own]);
+  const expected = await list({ "X-DocuSign-Act-On-Behalf": userId });
+  if (!principal || !own || !expected.includes(principal) || expected.includes(own)) {
+    throw new Error("wrong envelope owner with the shared access header");
+  }
+  const { data } = await call({ step: "list", userId }, signedIn.token);
+  same("principal's envelopes", ids(data.envelopes).sort(), expected);
 }

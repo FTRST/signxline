@@ -25,6 +25,7 @@ const words = {
   retry: "Try again", drop: "Don't add it",
 };
 const documents = computed(() => props.work.base?.documents ?? []);
+const canUpload = computed(() => allowed(props.work.base?.rights ?? [], "files"));
 const locked = computed(() => !ready(props.work));
 const review = ref<{ file: DocumentInfo; action: "remove" | "replace"; ids: string[]; kept: boolean }>();
 const panel = ref<HTMLElement>();
@@ -102,7 +103,7 @@ async function again() {
         </p>
         <button type="button" :disabled="locked || !index" @click="move(index, -1)">{{ words.up(visible(file.name)) }}</button>
         <button type="button" :disabled="locked || index === documents.length - 1" @click="move(index, 1)">{{ words.down(visible(file.name)) }}</button>
-        <button v-if="allowed(work.base?.rights ?? [], 'delete') || !work.base?.dependencies.some(row => row.parent === file.id)" type="button" :disabled="locked" @click="ask(file, 'replace')">{{ words.replace(visible(file.name)) }}</button>
+        <button v-if="canUpload && (allowed(work.base?.rights ?? [], 'delete') || !work.base?.dependencies.some(row => row.parent === file.id))" type="button" :disabled="locked" @click="ask(file, 'replace')">{{ words.replace(visible(file.name)) }}</button>
         <button v-if="allowed(work.base?.rights ?? [], 'delete') || !work.base?.dependencies.some(row => row.parent === file.id)" type="button" :disabled="locked" @click="ask(file, 'remove')">{{ words.remove(visible(file.name)) }}</button>
       </li>
     </ol>
@@ -113,7 +114,7 @@ async function again() {
       <ul><li v-for="id in review.ids" :key="id">{{ id }}</li></ul>
       <template v-if="!review.kept">
         <button v-if="review.action === 'remove'" type="button" :disabled="locked" @click="remove">{{ words.confirm }}</button>
-        <label v-else>{{ words.choose }} <input type="file" name="replacement" :disabled="locked" @change="choose" /></label>
+        <label v-else-if="canUpload">{{ words.choose }} <input type="file" name="replacement" :disabled="locked" @change="choose" /></label>
       </template>
       <button type="button" @click="close">{{ words.cancel }}</button>
     </div>
@@ -124,9 +125,9 @@ async function again() {
       {{ work.upload.failed ? words.failed : words.sending }} <bdi>{{ visible(work.upload.file.name) }}</bdi>
     </p>
     <template v-if="work.upload?.failed">
-      <button type="button" @click="guard(send(work.id))">{{ words.retry }}</button>
+      <button v-if="canUpload" type="button" @click="guard(send(work.id))">{{ words.retry }}</button>
       <button type="button" @click="detach(work.id)">{{ words.drop }}</button>
     </template>
-    <label v-if="!review">{{ words.add }} <input type="file" name="addition" :disabled="locked" @change="choose" /></label>
+    <label v-if="!review && canUpload">{{ words.add }} <input type="file" name="addition" :disabled="locked" @change="choose" /></label>
   </section>
 </template>

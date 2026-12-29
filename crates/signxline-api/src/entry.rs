@@ -551,10 +551,7 @@ fn gone() -> ApiError {
 /// Who may see every envelope: only for the server's own reads, whose answers
 /// the signer doesn't get.
 fn anyone() -> Viewer {
-    Viewer {
-        user: UserId::new(),
-        admin: true,
-    }
+    Viewer::new(UserId::new(), true)
 }
 
 async fn recipient(tx: &mut (dyn Tx + '_), at: &RecipientAt) -> Result<RecipientRow, ApiError> {

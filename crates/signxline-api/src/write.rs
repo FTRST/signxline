@@ -245,6 +245,7 @@ struct JobScope {
 /// Who writes: a user, the system, or a recipient who signs.
 #[derive(Clone)]
 pub struct Writer {
+    pub(crate) check: Option<crate::access::Check>,
     pub(crate) account: Account,
     /// What SQL limits every read and write to.
     pub(crate) viewer: Viewer,
@@ -263,13 +264,24 @@ impl Writer {
             account,
             viewer,
             actor: Actor::User {
-                id: viewer.user,
+                id: viewer.actor,
                 name,
             },
+            check: Some(crate::access::Check::console(crate::access::Need::Right(
+                signxline_core::rights::Right::Send,
+            ))),
             bulk: false,
             job: None,
             signer: None,
             guard: None,
+        }
+    }
+
+    /// The sender who came by the link in a mail: no right to send is needed.
+    pub fn by_link(account: Account, sender: UserId, name: String) -> Self {
+        Self {
+            check: Some(crate::access::Check::console(crate::access::Need::Member)),
+            ..Self::user(account, Viewer::new(sender, false), name)
         }
     }
 
@@ -295,14 +307,12 @@ impl Writer {
     pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: sender,
-                admin: false,
-            },
+            viewer: Viewer::new(sender, false),
             actor: Actor::Recipient {
                 guid: grant.at.guid,
                 name: name.to_owned(),
             },
+            check: None,
             bulk: false,
             job: None,
             signer: Some(grant),
@@ -319,11 +329,9 @@ impl Writer {
     ) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: sender,
-                admin: false,
-            },
+            viewer: Viewer::new(sender, false),
             actor: Actor::System,
+            check: None,
             bulk: false,
             job: Some(JobScope { id, version }),
             signer: None,
@@ -335,11 +343,9 @@ impl Writer {
     pub(crate) fn system(account: Account) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: UserId::new(),
-                admin: true,
-            },
+            viewer: Viewer::new(UserId::new(), true),
             actor: Actor::System,
+            check: None,
             bulk: false,
             job: None,
             signer: None,
@@ -1547,7 +1553,7 @@ impl<T> Change<T> {
                 return false;
             };
             if (job.id, job.version) != (fresh.envelope.id, fresh.envelope.version)
-                || target.writer.viewer.user != fresh.envelope.sender_user_id
+                || target.writer.viewer.owner != fresh.envelope.sender_user_id
             {
                 return false;
             }
@@ -1812,7 +1818,7 @@ async fn write_template_row(
             row.description.clone_from(description);
         }
     }
-    row.changed_by = viewer.user;
+    row.changed_by = viewer.actor;
     row.changed_at = target.now;
     let written = tx
         .update_template_row(account, viewer, envelope_id, kind, &row)
@@ -1942,13 +1948,24 @@ where
     }
 }
 
-/// Whether `user` may still act for the account, until `tx` ends.
-async fn still_member(
+async fn send_refusal(
     tx: &mut dyn Tx,
-    account: signxline_core::AccountId,
-    user: signxline_core::UserId,
-) -> Result<bool, ApiError> {
-    tx.hold_member(account, user).await.map_err(store_error)
+    lock: &signxline_store::RightsLock,
+    sender: UserId,
+) -> Result<Option<&'static str>, ApiError> {
+    Ok(
+        match tx
+            .rights_of(lock, sender, sender)
+            .await
+            .map_err(store_error)?
+        {
+            None => Some("sender_inactive"),
+            Some(h) if !h.rights.has(signxline_core::rights::Right::Send) => {
+                Some("sender_lacks_send")
+            }
+            Some(_) => None,
+        },
+    )
 }
 
 /// What the answers made of the conditional signer.
@@ -1957,8 +1974,6 @@ struct Decision {
     slot: u32,
     /// None: no condition held, and the signer is skipped.
     chosen: Option<(signxline_core::conditions::OptionKey, String, String)>,
-    /// Their turn has come, but the sender is gone.
-    blocked: bool,
 }
 
 impl Decision {
@@ -1988,15 +2003,6 @@ impl Decision {
             step.selected_label = Some(key.label.clone());
         }
         Ok(())
-    }
-
-    /// The timer looks for the sender again, as at the end of a delay.
-    fn block(&self, steps: &mut [StepRow], now: OffsetDateTime) {
-        if self.blocked
-            && let Some(step) = self.step(steps)
-        {
-            step.resume_at = Some(millis(now));
-        }
     }
 
     fn audit(&self, status: EnvelopeStatus) -> (Effect, EnvelopeStatus) {
@@ -2078,23 +2084,18 @@ async fn decide<T>(
             && r.routing_order == order
             && !state.route_plan.skipped.contains(&r.recipient_id)
     });
-    let mut blocked = false;
+
     if alone {
         signxline_core::workflow::enter_order(state, target.now);
     } else if step.rule.get("delay").is_none() {
-        // They would be invited in the sender's name.
-        blocked = !still_member(tx, account, fresh.envelope.sender_user_id).await?;
-        if !blocked {
-            signxline_core::workflow::release_order(state, order, target.now)
-                .map_err(|_| ApiError::Internal)?;
-        }
+        signxline_core::workflow::release_order(state, order, target.now)
+            .map_err(|_| ApiError::Internal)?;
     }
     change.several = true;
     Ok(Some(Decision {
         step_id: step.step_id.clone(),
         slot: routing.slot,
         chosen,
-        blocked,
     }))
 }
 
@@ -2114,6 +2115,14 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    let mut authority = match target.writer.check {
+        Some(check) if !target.writer.bulk => Some(
+            check
+                .hold(&mut *tx, account, viewer, Some(&*target.state.oauth.clock))
+                .await?,
+        ),
+        _ => None,
+    };
     if let Some(guard) = &target.writer.guard {
         guard.first(&mut *tx, target).await?;
     }
@@ -2122,23 +2131,25 @@ where
     }
     // Settlement and dispatch take the copy lock before the child lock.
     let bulk_batch = if target.writer.bulk {
-        let batch = tx
-            .hold_copy(envelope_id)
-            .await
-            .map_err(store_error)?
-            .ok_or(ApiError::EnvelopeInvalidStatus)?
-            .0;
-        if !tx
-            .hold_member(account, viewer.user)
-            .await
-            .map_err(store_error)?
-        {
-            return Err(ApiError::UserLacksPermissions.into());
+        let (batch, _, lock) = crate::bulk::claim_copy(&mut *tx, envelope_id)
+            .await?
+            .ok_or(ApiError::EnvelopeInvalidStatus)?;
+        if batch.owner.account != account || batch.owner.user != viewer.actor {
+            return Err(ApiError::EnvelopeInvalidStatus.into());
         }
+        authority = Some(crate::bulk::copy_authority(&mut *tx, &lock, batch.owner).await?);
         Some(batch)
     } else {
         None
     };
+    if viewer.actor != viewer.owner
+        && !tx
+            .lock_envelope(account, &viewer, envelope_id, target.kind)
+            .await
+            .map_err(store_error)?
+    {
+        return Err(ApiError::EnvelopeDoesNotExist.into());
+    }
     let fresh = match &target.writer.signer {
         Some(grant) => Fresh::read_for_signer(&mut *tx, target, grant).await?,
         None => Fresh::read(&mut *tx, target).await?,
@@ -2192,6 +2203,23 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    if let Some(permission) = authority.as_ref().and_then(|h| h.permission) {
+        use signxline_store::Permission;
+        let needed = if target
+            .writer
+            .check
+            .is_some_and(crate::access::Check::folder_move)
+        {
+            crate::folders::move_permission(&fresh.envelope, change.state.folder)
+        } else if fresh.envelope.status == EnvelopeStatus::Created {
+            Permission::Send
+        } else {
+            Permission::Edit
+        };
+        if permission < needed {
+            return Err(ApiError::UserLacksPermissions.into());
+        }
+    }
     if let Some(guard) = &target.writer.guard {
         guard.seal().check(&fresh, &change)?;
     }
@@ -2218,9 +2246,30 @@ where
     if target.is_caller() {
         crate::workflow::check_edit(&fresh, &change)?;
     }
-    if change.resume && !still_member(&mut *tx, account, fresh.envelope.sender_user_id).await? {
-        // It goes out in the sender's name. The hold stays.
-        return Err(ApiError::WorkflowUpdateNotAllowed.into());
+    if change.resume
+        && let Some(policy) = fresh.workflow.as_ref()
+        && signxline_core::workflow::undispatched(&fresh.state())
+    {
+        let held = authority.as_ref().ok_or(ApiError::Internal)?;
+        if let Some(reason) =
+            send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id).await?
+        {
+            cancel_send(&mut *tx, target, &fresh, policy.clone(), reason).await?;
+            tx.commit_for(authority.ok_or(ApiError::Internal)?)
+                .await
+                .map_err(|e| WriteError::AtCommit(store_error(e)))?;
+            return Ok(Pass::Done(change.value));
+        }
+    }
+    // Somebody else may send the draft, but it goes out in its sender's name.
+    if let Some(held) = &authority
+        && fresh.envelope.status == EnvelopeStatus::Created
+        && change.state.status.is_open()
+        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id)
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::UserLacksPermissions.into());
     }
     let trial = change.trial_mode(fresh.envelope.status);
     let decision = decide(&mut *tx, target, &fresh, &mut change).await?;
@@ -2365,7 +2414,6 @@ where
         route_events = advance_steps(&mut steps, &change.state, target.now)?;
         if let Some(d) = &decision {
             route_events.insert(0, d.audit(change.state.status));
-            d.block(&mut steps, target.now);
         }
         set_phase(p, &steps, &change.state)?;
     }
@@ -2591,9 +2639,16 @@ where
     if let Some(batch) = bulk_batch {
         crate::bulk::finish_copy(&mut *tx, target.state, &batch, envelope_id, None).await?;
     }
-    tx.commit()
-        .await
-        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
+    if authority.as_ref().is_some_and(|h| {
+        h.permission.is_some() && h.current_rights(target.state.oauth.clock.now()).is_none()
+    }) {
+        return Err(ApiError::UserLacksPermissions.into());
+    }
+    match authority {
+        Some(held) => tx.commit_for(held).await,
+        None => tx.commit().await,
+    }
+    .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
     Ok(Pass::Done(change.value))
 }
@@ -2857,6 +2912,19 @@ async fn apply_locked(
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     let mut steps = fresh.steps.clone();
+    if envelope.status == EnvelopeStatus::Created {
+        for step in &mut steps {
+            step.status = GateState::Pending;
+            step.triggered_at = None;
+            step.resume_at = None;
+            step.completed_at = None;
+            step.selected_rule_order = None;
+            step.selected_label = None;
+            if let Some(rule) = step.rule.as_object_mut() {
+                rule.remove("skippedRecipientId");
+            }
+        }
+    }
     let route_events = advance_steps(&mut steps, &change.state, target.now)?;
     let dispatched = envelope.status.is_open()
         && crate::workflow::held(&policy)
@@ -2934,12 +3002,15 @@ pub(crate) async fn dispatch_due(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     mut policy: WorkflowRow,
+    lock: &signxline_store::RightsLock,
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
     let status = fresh.envelope.status;
     let sender = fresh.envelope.sender_user_id;
-    let member = still_member(tx, target.account().id, sender).await?;
-    if policy.manual_hold && member {
+    if let Some(reason) = send_refusal(tx, lock, sender).await? {
+        return cancel_send(tx, target, &fresh, policy, reason).await;
+    }
+    if policy.manual_hold {
         // The pause goes on. Its end dispatches at once.
         policy.schedule_ready = true;
         policy.generation = policy.generation.checked_add(1).ok_or(ApiError::Internal)?;
@@ -2947,27 +3018,45 @@ pub(crate) async fn dispatch_due(
         let event = audit_effect("workflow_ready", BTreeMap::new());
         return append_audit(tx, target, vec![(event, status)]).await;
     }
+    let next = signxline_core::workflow::resume(&fresh.state(), target.now)
+        .map_err(|_| ApiError::Internal)?;
+    let mut change = Change::new(next, ());
+    change.events.insert(
+        0,
+        (
+            audit_effect(
+                "workflow_dispatch",
+                BTreeMap::from([("reason".into(), "scheduled".into())]),
+            ),
+            change.state.status,
+        ),
+    );
+    apply_locked(tx, target, &fresh, policy, change).await
+}
+
+async fn cancel_send(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    fresh: &Fresh,
+    policy: WorkflowRow,
+    reason: &str,
+) -> Result<(), ApiError> {
     let mut change = fresh.unchanged();
-    let (action, reason) = if member {
-        let next = signxline_core::workflow::resume(&change.state, target.now)
-            .map_err(|_| ApiError::Internal)?;
-        change = Change::new(next, ());
-        ("workflow_dispatch", "scheduled")
-    } else {
-        signxline_core::workflow::reset_intent(&mut change.state)
-            .map_err(|_| ApiError::Internal)?;
-        ("workflow_cancel", "sender_inactive")
-    };
-    let details = BTreeMap::from([("reason".to_owned(), reason.to_owned())]);
-    let event = (audit_effect(action, details), change.state.status);
-    change.events.insert(0, event);
+    signxline_core::workflow::reset_intent(&mut change.state).map_err(|_| ApiError::Internal)?;
+    change.events.insert(
+        0,
+        (
+            audit_effect(
+                "workflow_cancel",
+                BTreeMap::from([("reason".into(), reason.into())]),
+            ),
+            change.state.status,
+        ),
+    );
     let enforced = policy.visibility_enabled;
-    apply_locked(tx, target, &fresh, policy, change).await?;
-    if member {
-        return Ok(());
-    }
+    apply_locked(tx, target, fresh, policy, change).await?;
     if enforced {
-        crate::visibility::after_edit(tx, target, &fresh, true).await?;
+        crate::visibility::after_edit(tx, target, fresh, true).await?;
     }
     tell_sender(tx, target, mail::MailKind::NotSent).await
 }
@@ -2989,36 +3078,23 @@ async fn tell_sender(
 }
 
 /// The delay of the current step is over: `tx` holds the envelope's lock and has
-/// consumed the timer `row`.
+/// consumed the timer.
 pub(crate) async fn release_due(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     policy: WorkflowRow,
-    row: &signxline_store::DueRow,
+    lock: &signxline_store::RightsLock,
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
-    let sender = fresh.envelope.sender_user_id;
-    if !still_member(tx, target.account().id, sender).await? {
-        // It would go out in the sender's name. The order stays closed until
-        // they are back, or somebody voids the envelope.
-        let next = millis(target.now) + BLOCKED_RETRY_MS;
-        crate::timers::replace_due(tx, &row.key, Some((next, row.occurrence + 1)))
-            .await
-            .map_err(store_error)?;
-        if row.occurrence > 0 {
-            return Ok(());
-        }
-        let details = BTreeMap::from([("reason".to_owned(), "sender_inactive".to_owned())]);
-        let event = audit_effect("workflow_blocked", details);
-        return append_audit(tx, target, vec![(event, fresh.envelope.status)]).await;
+    if signxline_core::workflow::undispatched(&fresh.state())
+        && let Some(reason) = send_refusal(tx, lock, fresh.envelope.sender_user_id).await?
+    {
+        return cancel_send(tx, target, &fresh, policy, reason).await;
     }
     let next = signxline_core::workflow::resume(&fresh.state(), target.now)
         .map_err(|_| ApiError::Internal)?;
     apply_locked(tx, target, &fresh, policy, Change::new(next, ())).await
 }
-
-/// How often an order looks for its sender again.
-const BLOCKED_RETRY_MS: i64 = 3_600_000;
 
 pub(crate) async fn commit_route(
     tx: &mut dyn Tx,
@@ -4238,7 +4314,7 @@ pub(crate) fn audit_rows(
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
-        let (action, details) = match effect {
+        let (action, mut details) = match effect {
             Effect::Audit { action, details } => (action, details),
             // `attempt` enqueues it as a job and passes only audit effects;
             // anywhere else it would commit a deletion with no purge.
@@ -4257,6 +4333,12 @@ pub(crate) fn audit_rows(
                 ));
             }
         };
+        if target.writer.viewer.actor != target.writer.viewer.owner && target.is_caller() {
+            details.insert(
+                "principal_id".into(),
+                target.writer.viewer.owner.to_string(),
+            );
+        }
         let record = next_record(
             prev.as_ref().map(|(record, hash)| (record, *hash)),
             AuditEvent {

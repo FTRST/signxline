@@ -40,6 +40,8 @@ export const SCENARIOS = [
   "Bulk send", "Pause signature workflow", "Unpause signature workflow", "Conditional recipients",
   "Scheduled sending", "Delayed routing", "Signing in person", "Document visibility",
   "Embedded sending", "Embedded console",
+  "Create a permission profile", "Give a group a profile", "Change one profile setting",
+  "Delete a permission profile", "Shared access (example 43, web app not run)",
 ];
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
@@ -54,6 +56,11 @@ const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty 
 // Examples that can't work at the pinned commit, whatever the server does. Only
 // these cells may say so, and only if the run saw that very fault.
 export const FAULTY = {
+  "26, node": "the form supplies no profile name and the example ignores every checkbox",
+  "26, python": "the worker unpacks the returned profile as a triple after updating it",
+  "26, java": "the example changes ten fields at random",
+  "26, csharp": "the example writes back the profile without changing a setting",
+  "28, csharp": "the lookup parses the optional rate limit reset before checking for null. Web app not run",
   "16, node": "the example gives the workflow under a name that its SDK ignores, so the request has no body",
 };
 
@@ -329,7 +336,7 @@ function table(text) {
       });
     }
   }
-  // The last published run predates the two console examples.
+  // The last published run predates the console and permission examples.
   if (said.size === 21 * LANGUAGES.length &&
       NUMBERS.slice(0, 21).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
   if (said.size !== NUMBERS.length * LANGUAGES.length) {
@@ -338,7 +345,7 @@ function table(text) {
   return said;
 }
 
-// Holds a report against the matrix. `release` needs a full run in which all 92
+// Holds a report against the matrix. `release` needs a full run in which all 112
 // passed or have a known faulty example, with its logs in `folder`, and the matrix of that image and those
 // commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
@@ -364,7 +371,7 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");
   } else if (release && said.size !== NUMBERS.length * LANGUAGES.length) {
-    problems.push("the matrix lacks console results");
+    problems.push("the matrix lacks results for some scenarios");
   } else if (release && !parts(matrix)[1].startsWith(`${heading(report, pins).join("\n")}\n`)) {
     problems.push("the matrix names another image or other commits than this report");
   }

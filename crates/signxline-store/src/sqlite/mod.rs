@@ -12,6 +12,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
 use std::time::Duration;
 
+use crate::RightsTx;
 use async_trait::async_trait;
 use signxline_core::audit::AuditRecord;
 use signxline_core::envelope::{EnvelopeStatus, Folder};
@@ -44,11 +45,11 @@ use crate::tabs::{
 };
 use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
-    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
-    ConsoleGrant, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow,
-    Driver, EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
-    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
-    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
+    Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, Builtin, CodeUse,
+    Consent, ConsoleGrant, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow,
+    DocumentRow, Driver, EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages,
+    InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
+    NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse,
     RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
     TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
@@ -191,6 +192,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "templates",
         sql: include_str!("../../migrations/sqlite/0027_templates.sql"),
     },
+    Migration {
+        version: 28,
+        name: "rights",
+        sql: include_str!("../../migrations/sqlite/0028_rights.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -212,6 +218,17 @@ impl SqliteStore {
     pub async fn open(url: &str) -> Result<SqliteStore, StoreError> {
         let options = SqliteConnectOptions::from_str(url)
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
+            .collation("directory_lower", |a, b| {
+                a.to_lowercase().cmp(&b.to_lowercase())
+            })
+            .collation("directory_search", |a, b| {
+                // Order by the needle and whether the value contains it.
+                fn key(s: &str) -> (&str, bool) {
+                    let (needle, value) = s.split_once('\0').unwrap_or_default();
+                    (needle, value.to_lowercase().contains(needle))
+                }
+                key(a).cmp(&key(b))
+            })
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
             .busy_timeout(BUSY_WAIT);
@@ -379,6 +396,7 @@ impl Store for SqliteStore {
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
         Ok(Box::new(SqliteTx {
+            locks: Default::default(),
             tx: self.pool.begin_with(BEGIN).await?,
         }))
     }
@@ -486,7 +504,7 @@ impl Store for SqliteStore {
 
     async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
         let done = sqlx::query(
-            "UPDATE job SET status = 'done', locked_by = NULL, locked_until = NULL
+            "UPDATE job SET status = 'done', payload = CASE WHEN kind='invite_user' THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
              WHERE id = ? AND locked_by = ? AND status = 'running'",
         )
         .bind(id.to_string())
@@ -523,9 +541,9 @@ impl Store for SqliteStore {
             None => (JobStatus::Failed, None),
         };
         sqlx::query(
-            "UPDATE job SET status = ?, run_at = coalesce(?, run_at), last_error = ?,
+            "UPDATE job SET status = $1, payload = CASE WHEN kind='invite_user' AND $1='failed' THEN '{}' ELSE payload END, run_at = coalesce($2, run_at), last_error = $3,
                 locked_by = NULL, locked_until = NULL
-             WHERE id = ?",
+             WHERE id = $4",
         )
         .bind(status.as_str())
         .bind(run_at)
@@ -654,6 +672,7 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
 }
 
 struct SqliteTx {
+    locks: crate::rights::Locks,
     tx: Transaction<'static, Sqlite>,
 }
 
@@ -685,7 +704,22 @@ fn membership_row(r: &SqliteRow) -> Result<Membership, StoreError> {
         user_id: id(&r.try_get::<String, _>("user_id")?)?,
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         is_default: r.try_get("is_default")?,
-        role: Role::parse(&r.try_get::<String, _>("role")?)?,
+        status: crate::MemberStatus::parse(&r.try_get::<String, _>("status")?)?,
+        profile: crate::Profile::read(
+            r.try_get("profile_id")?,
+            r.try_get("builtin")?,
+            json(&r.try_get::<String, _>("settings")?)?,
+        )?,
+        added_at: r
+            .try_get::<Option<String>, _>("added_at")?
+            .as_deref()
+            .map(parse)
+            .transpose()?,
+        closed_at: r
+            .try_get::<Option<String>, _>("closed_at")?
+            .as_deref()
+            .map(parse)
+            .transpose()?,
     })
 }
 
@@ -922,8 +956,8 @@ fn bind_visible<'q>(
 ) -> SqliteQuery<'q> {
     q.bind(account.to_string())
         .bind(envelope.to_string())
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
         .bind(kind.as_str())
 }
 
@@ -1164,9 +1198,9 @@ fn push_list_where(
     q.push(" WHERE account_id = ")
         .push_bind(account.to_string())
         .push(" AND (")
-        .push_bind(viewer.admin)
+        .push_bind(viewer.is_admin())
         .push(" OR sender_user_id = ")
-        .push_bind(viewer.user.to_string())
+        .push_bind(viewer.owner.to_string())
         .push(") AND kind = ")
         .push_bind(f.kind.as_str());
     if let Some(from) = f.from {
@@ -1210,9 +1244,9 @@ fn push_template_where(
     q.push(" FROM envelope e JOIN template t ON t.envelope_id = e.id WHERE e.account_id = ")
         .push_bind(account.to_string())
         .push(" AND (")
-        .push_bind(viewer.admin)
+        .push_bind(viewer.is_admin())
         .push(" OR e.sender_user_id = ")
-        .push_bind(viewer.user.to_string())
+        .push_bind(viewer.owner.to_string())
         .push(") AND e.kind = ")
         .push_bind(EnvelopeKind::Template.as_str())
         .push(if f.recycle_bin {
@@ -1511,8 +1545,142 @@ async fn insert_signing_key(
     Ok(done.rows_affected())
 }
 
+crate::profiles::profile_tx!(SqliteTx);
+#[async_trait]
+impl RightsTx for SqliteTx {
+    fn check_lock(&self, lock: &crate::RightsLock) -> Result<(), StoreError> {
+        self.locks.check(lock)
+    }
+    async fn share_rights(&mut self, account: AccountId) -> Result<crate::RightsLock, StoreError> {
+        let lock = self.locks.take(account, false)?;
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1")
+            .bind(account.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok(lock)
+    }
+    async fn change_rights(&mut self, account: AccountId) -> Result<crate::RightsLock, StoreError> {
+        let lock = self.locks.take(account, true)?;
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1")
+            .bind(account.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok(lock)
+    }
+    async fn read_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<Option<signxline_core::rights::Rights>, StoreError> {
+        use signxline_core::rights::Rights;
+        let rows = sqlx::query(crate::rights::PROFILE_SETTINGS)
+            .bind(account.to_string())
+            .bind(actor.to_string())
+            .fetch_all(&mut *self.tx)
+            .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut rights = Rights::default();
+        for r in rows {
+            let settings = json(&r.try_get::<String, _>("settings")?)?;
+            rights = rights.union(Rights::of(&settings));
+        }
+        Ok(Some(rights))
+    }
+    async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError> {
+        let account = account.to_string();
+        let inserted = sqlx::query(
+            "INSERT INTO account_rights (account_id) VALUES (?1) ON CONFLICT DO NOTHING",
+        )
+        .bind(&account)
+        .execute(&mut *self.tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(());
+        }
+        for (builtin, name) in [
+            (Builtin::Admin, "DS Admin"),
+            (Builtin::Sender, "DS Sender"),
+            (Builtin::Viewer, "DS Viewer"),
+        ] {
+            let settings = signxline_core::rights::ProfileSettings::builtin(builtin);
+            sqlx::query(
+                "INSERT INTO permission_profile (account_id, name, builtin, settings)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(&account)
+            .bind(name)
+            .bind(builtin.as_str())
+            .bind(to_json(&settings))
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO user_group (account_id, name, builtin, profile_id)
+             VALUES (?1, 'Everyone', 'everyone', NULL),
+                    (?1, 'Administrators', 'administrators',
+                     (SELECT id FROM permission_profile WHERE account_id = ?1 AND builtin = 'admin'))",
+        )
+        .bind(&account).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn memberships_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<Membership>, StoreError> {
+        sqlx::query("SELECT * FROM member_profile WHERE user_id = ?1")
+            .bind(user.to_string())
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(membership_row)
+            .collect()
+    }
+
+    async fn account_memberships_any_status(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Vec<Membership>, StoreError> {
+        sqlx::query("SELECT * FROM member_profile WHERE account_id = ?1")
+            .bind(account.to_string())
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(membership_row)
+            .collect()
+    }
+}
+
 #[async_trait]
 impl Tx for SqliteTx {
+    // SQLite already holds the writer lock.
+    async fn lock_seed(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn lock_seed_user(&mut self, _id: UserId) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn insert_account(&mut self, a: &Account) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "INSERT INTO account (id, name, wrapped_key, settings, created_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(a.id.to_string())
+        .bind(&a.name)
+        .bind(to_json(&a.wrapped_key))
+        .bind(to_json(&a.settings))
+        .bind(format(a.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        self.create_account_rights(a.id).await?;
+        Ok(true)
+    }
+
     async fn upsert_account(&mut self, a: &Account) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO account (id, name, wrapped_key, settings, created_at) VALUES (?, ?, ?, ?, ?)
@@ -1526,6 +1694,7 @@ impl Tx for SqliteTx {
         .bind(format(a.created_at))
         .execute(&mut *self.tx)
         .await?;
+        self.create_account_rights(a.id).await?;
         Ok(())
     }
 
@@ -1591,14 +1760,22 @@ impl Tx for SqliteTx {
             .execute(&mut *self.tx)
             .await?;
         }
+        let (builtin, id) = m.profile.key();
         sqlx::query(
-            "INSERT INTO membership (user_id, account_id, is_default, role) VALUES (?, ?, ?, ?)
-             ON CONFLICT (user_id, account_id) DO UPDATE SET is_default = excluded.is_default, role = excluded.role",
+            "INSERT INTO membership (user_id, account_id, is_default, status, added_at, closed_at, profile_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+                 (SELECT id FROM permission_profile WHERE account_id = ?2 AND (builtin = ?7 OR (builtin IS NULL AND id = ?8))))
+             ON CONFLICT (user_id, account_id) DO UPDATE SET
+                 is_default = excluded.is_default, status = excluded.status, profile_id = excluded.profile_id,
+                 added_at = excluded.added_at, closed_at = excluded.closed_at",
         )
         .bind(m.user_id.to_string())
         .bind(m.account_id.to_string())
         .bind(m.is_default)
-        .bind(m.role.as_str())
+        .bind(m.status.as_str())
+        .bind(m.added_at.map(format)).bind(m.closed_at.map(format))
+        .bind(builtin)
+        .bind(id)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1609,8 +1786,8 @@ impl Tx for SqliteTx {
         user: UserId,
     ) -> Result<Vec<(Membership, String)>, StoreError> {
         sqlx::query(
-            "SELECT m.user_id, m.account_id, m.is_default, m.role, a.name
-             FROM membership m JOIN account a ON a.id = m.account_id
+            "SELECT m.*, a.name
+             FROM member_profile m JOIN account a ON a.id = m.account_id AND m.status = 'active'
              WHERE m.user_id = ?
              ORDER BY m.is_default DESC, a.name, a.id",
         )
@@ -1622,16 +1799,31 @@ impl Tx for SqliteTx {
         .collect()
     }
 
-    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError> {
-        let held = sqlx::query(
-            "SELECT 1 FROM app_user u JOIN membership m ON m.user_id = u.id
-             WHERE u.id = ?1 AND m.account_id = ?2 AND u.status = 'active'",
-        )
-        .bind(user.to_string())
-        .bind(account.to_string())
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        Ok(held.is_some())
+    async fn membership_accounts_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT account_id FROM membership WHERE user_id=?1")
+                .bind(user.to_string())
+                .fetch_all(&mut *self.tx)
+                .await?;
+        rows.iter().map(|s| crate::time_text::id(s)).collect()
+    }
+
+    async fn set_membership_default(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+        value: bool,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE membership SET is_default=?3 WHERE user_id=?1 AND account_id=?2")
+            .bind(user.to_string())
+            .bind(account.to_string())
+            .bind(value)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
     }
 
     async fn insert_blob_meta(&mut self, b: &BlobMeta) -> Result<(), StoreError> {
@@ -2475,6 +2667,7 @@ impl Tx for SqliteTx {
         &mut self,
         secret: [u8; 32],
         now: OffsetDateTime,
+        _lock: bool,
     ) -> Result<Option<ConsoleGrant>, StoreError> {
         let q = sqlx::query(
             "SELECT scope, session_hash, user_id, account_id, expires_at
@@ -2911,8 +3104,8 @@ impl Tx for SqliteTx {
         )))
         .bind(account.to_string())
         .bind(envelope.to_string())
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
         .bind(kind.as_str())
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2928,7 +3121,7 @@ impl Tx for SqliteTx {
         viewer: &Viewer,
         kind: EnvelopeKind,
     ) -> Result<Option<u64>, StoreError> {
-        sqlx::query("SELECT edit_revision FROM envelope WHERE account_id=? AND id=? AND (? OR sender_user_id=?) AND kind=?").bind(account.to_string()).bind(id.to_string()).bind(viewer.admin).bind(viewer.user.to_string()).bind(kind.as_str()).fetch_optional(&mut *self.tx).await?.map(|row|u64_from_db(row.try_get("edit_revision")?)).transpose()
+        sqlx::query("SELECT edit_revision FROM envelope WHERE account_id=? AND id=? AND (? OR sender_user_id=?) AND kind=?").bind(account.to_string()).bind(id.to_string()).bind(viewer.is_admin()).bind(viewer.owner.to_string()).bind(kind.as_str()).fetch_optional(&mut *self.tx).await?.map(|row|u64_from_db(row.try_get("edit_revision")?)).transpose()
     }
 
     async fn update_versioned(
@@ -2978,8 +3171,8 @@ impl Tx for SqliteTx {
         .bind(account.to_string())
         .bind(e.id.to_string())
         .bind(u64_to_db(expected)?)
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
         .bind(e.kind.as_str())
         .execute(&mut *self.tx)
         .await?;
@@ -3694,9 +3887,9 @@ impl Tx for SqliteTx {
         );
         q.push_bind(account.to_string())
             .push(" AND (")
-            .push_bind(viewer.admin)
+            .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
-            .push_bind(viewer.user.to_string())
+            .push_bind(viewer.owner.to_string())
             .push(")");
         push_in(&mut q, "e.id", ids.iter().map(ToString::to_string));
         q.push(" ORDER BY e.id, r.recipient_id");
@@ -4110,9 +4303,9 @@ impl Tx for SqliteTx {
             .push(" AND e.kind = ")
             .push_bind(kind.as_str())
             .push(" AND (")
-            .push_bind(viewer.admin)
+            .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
-            .push_bind(viewer.user.to_string())
+            .push_bind(viewer.owner.to_string())
             .push(")");
         if let Some(r) = filter.recipient {
             q.push(" AND t.recipient_id = ").push_bind(i64::from(r));
@@ -4947,3 +5140,4 @@ mod tests {
         }
     }
 }
+crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);

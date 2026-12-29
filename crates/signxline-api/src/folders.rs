@@ -353,7 +353,14 @@ async fn check_moves(
     let count = u32::try_from(ids.len()).map_err(|_| ApiError::InvalidRequestParameter)?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut rows = Vec::with_capacity(ids.len());
-    for kind in [EnvelopeKind::Envelope, EnvelopeKind::Template] {
+    // To somebody who acts for the owner, a template looks like no envelope
+    // at all (D-0329).
+    let kinds: &[EnvelopeKind] = if caller.permission().is_some() {
+        &[EnvelopeKind::Envelope]
+    } else {
+        &[EnvelopeKind::Envelope, EnvelopeKind::Template]
+    };
+    for &kind in kinds {
         let filter = EnvelopeFilter {
             ids: Some(ids.to_vec()),
             // Every folder, so that the recycle bin is listed too (D-0004).
@@ -382,6 +389,12 @@ async fn check_moves(
     let kinds = found.iter().map(|row| row.kind).collect();
     let now = now_millis(&*state.oauth.clock);
     for row in found {
+        if caller
+            .permission()
+            .is_some_and(|p| p < move_permission(row, to))
+        {
+            return Err(ApiError::UserLacksPermissions);
+        }
         let template = row.kind == EnvelopeKind::Template;
         if !template
             && row.status == EnvelopeStatus::Created
@@ -437,6 +450,20 @@ async fn check_moves(
     }
     tx.rollback().await.map_err(store_error)?;
     Ok(kinds)
+}
+
+/// Check once for the whole batch and again on the locked row.
+pub(crate) fn move_permission(row: &EnvelopeRow, to: Folder) -> signxline_store::Permission {
+    use signxline_store::Permission::*;
+    if to != Folder::RecycleBin || row.folder == to {
+        Manage
+    } else if row.status == EnvelopeStatus::Created {
+        Send
+    } else if row.status.is_open() {
+        Edit
+    } else {
+        Manage
+    }
 }
 
 pub(crate) fn move_transition(

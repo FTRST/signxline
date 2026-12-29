@@ -169,10 +169,7 @@ impl Env {
             transform_pdf_fields: false,
         };
         let account = self.account.id;
-        let viewer = Viewer {
-            user: self.sender,
-            admin: false,
-        };
+        let viewer = Viewer::new(self.sender, false);
         let put = self.blobs.put(&self.account, "application/pdf", PDF).await;
         let meta = put.unwrap();
         let document = DocumentRow {

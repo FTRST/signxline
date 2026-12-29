@@ -9,7 +9,7 @@ use axum::http::{Method, StatusCode};
 use common::{Env, account_path, assert_code, env, error_code, inline_doc, pdf, person, t0};
 use serde_json::{Value, json};
 use signxline_core::{AccountId, EnvelopeId};
-use signxline_store::{DisclosureRow, Role};
+use signxline_store::{Builtin, DisclosureRow};
 use time::Duration;
 
 const GET_DEFAULT: &str = "ConsumerDisclosure_GetConsumerDisclosure";
@@ -323,7 +323,7 @@ async fn put_writes_in_the_path_account_only() {
     admin_put(&e, "en", &a_body).await;
     // An admin of both accounts writes on B's path: B gets it, A keeps its
     // own (review of WO-128).
-    e.add_member(e.admin_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Admin).await;
     let in_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
     let path = account_path(e.b.id, "/consumer_disclosure/en");
     let b_body = json!({"companyName": "In B"});
@@ -364,7 +364,7 @@ async fn member_reads() {
     }
 
     // An admin of both accounts, on B's path, reads B's: the placeholder.
-    e.add_member(e.admin_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Admin).await;
     let in_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
     for tail in ["", "/en"] {
         let got = get_in(&e, &in_b, e.b.id, tail).await;
@@ -423,7 +423,7 @@ async fn recipient_forms_check_envelope() {
 
     // An admin of both accounts, on B's path, asking for A's envelope: read
     // in the path's account only (spec §7.3).
-    e.add_member(e.admin_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Admin).await;
     let in_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
     for tail in ["", "/en"] {
         let got = get_for(&e, &in_b, e.b.id, (id, "1"), tail).await;

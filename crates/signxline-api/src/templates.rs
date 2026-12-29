@@ -218,7 +218,7 @@ async fn read_template_recipients(req: Request) -> Result<TemplateRecipientsInpu
 /// another recipient has, is `INVALID_REQUEST_PARAMETER`.
 pub async fn create_template(
     State(state): State<Arc<ApiState>>,
-    caller: Caller,
+    mut caller: Caller,
     req: Request,
 ) -> Result<(StatusCode, Json<TemplateSummary>), ApiError> {
     let client_ip = client_ip(&req);
@@ -228,6 +228,7 @@ pub async fn create_template(
         return Err(ApiError::NotImplementedInThisRelease { field: "shared" });
     }
     let definition = parse_definition(&state, &caller, &raw)?;
+    caller.check_body(definition.documents.as_ref().is_some_and(|d| !d.is_empty()))?;
     check_template_body(&raw, Some("recipients"))?;
     drop(raw);
     // A template is never sent (spec §2.1): only `created`, in any case.

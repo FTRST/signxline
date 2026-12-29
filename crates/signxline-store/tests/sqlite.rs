@@ -30,8 +30,8 @@ async fn storetest_on_sqlite() {
 
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
-async fn stored_audit_event(store: &dyn Store, url: &str) -> (AccountId, Viewer, AuditEventRow) {
-    let (account, viewer, event) = stored_envelope(store, url, |_| Actor::System).await;
+async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
+    let (account, viewer, event) = stored_envelope(store, None, |_| Actor::System).await;
     let mut tx = store.begin().await.unwrap();
     assert!(
         tx.append_audit_event(
@@ -107,7 +107,7 @@ async fn insert_old_envelope(raw: &mut SqliteConnection, e: &EnvelopeRow) {
 /// first audit event too, by the `actor` made from the sender, not stored.
 async fn stored_envelope(
     store: &dyn Store,
-    url: &str,
+    legacy: Option<&str>,
     actor: impl FnOnce(&User) -> Actor,
 ) -> (AccountId, Viewer, AuditEventRow) {
     let at =
@@ -167,17 +167,24 @@ async fn stored_envelope(
         hash: audit_hash(&record).unwrap(),
         record,
     };
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
+    if let Some(url) = legacy {
+        storetest::legacy_account(url, &account).await;
+    }
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
+    if legacy.is_none() {
+        tx.upsert_account(&account).await.unwrap();
+    }
     tx.upsert_user(&user).await.unwrap();
+    if legacy.is_none() {
+        tx.insert_envelope(account.id, &envelope).await.unwrap();
+    }
     tx.commit().await.unwrap();
-    let mut raw = SqliteConnection::connect(url).await.unwrap();
-    insert_old_envelope(&mut raw, &envelope).await;
-    raw.close().await.unwrap();
+    if let Some(url) = legacy {
+        let mut raw = SqliteConnection::connect(url).await.unwrap();
+        insert_old_envelope(&mut raw, &envelope).await;
+        raw.close().await.unwrap();
+    }
     (account.id, viewer, event)
 }
 
@@ -194,7 +201,7 @@ async fn refused_with(sql: &'static str, expected: &str) {
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
     let store = SqliteStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
-    let (account, viewer, event) = stored_audit_event(&store, &url).await;
+    let (account, viewer, event) = stored_audit_event(&store).await;
 
     let mut raw = SqliteConnection::connect(&url).await.unwrap();
     let err = sqlx::query(sql)
@@ -281,7 +288,7 @@ async fn an_older_audit_event_still_verifies() {
         .migrate_with(migrations_before(&store, "signing"))
         .await
         .unwrap();
-    let (account, viewer, event) = stored_envelope(&store, &url, |user| Actor::User {
+    let (account, viewer, event) = stored_envelope(&store, Some(&url), |user| Actor::User {
         id: user.id,
         name: user.name.clone(),
     })
@@ -296,7 +303,7 @@ async fn an_older_audit_event_still_verifies() {
     .bind(account.to_string())
     .bind(r.envelope_id.to_string())
     .bind(r.at.unix_timestamp() * 1000)
-    .bind(viewer.user.to_string())
+    .bind(viewer.owner.to_string())
     .bind(&r.action)
     .bind(r.prev_hash.to_vec())
     .bind(event.hash.to_vec())
@@ -345,7 +352,7 @@ async fn preparation_error_pair_checked() {
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("p.db").display());
     let store = SqliteStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
-    let (_, _, event) = stored_audit_event(&store, &url).await;
+    let (_, _, event) = stored_audit_event(&store).await;
     let e = event.record.envelope_id.to_string();
 
     let mut raw = SqliteConnection::connect(&url).await.unwrap();
@@ -426,10 +433,7 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
         ..draft(true)
     };
     let envelopes = [draft(true), draft(true), draft(false), sent];
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let blob = || {
         let id = BlobId::new();
         BlobMeta {
@@ -456,8 +460,8 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
             source: None,
         };
     let (a, v) = (account.id, viewer);
+    storetest::legacy_account(url, &account).await;
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     tx.commit().await.unwrap();
     let mut raw = SqliteConnection::connect(url).await.unwrap();
@@ -596,7 +600,7 @@ async fn account_change_is_append_only() {
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("a.db").display());
     let store = SqliteStore::open(&url).await.unwrap();
     store.migrate().await.unwrap();
-    let account = stored_audit_event(&store, &url).await.0;
+    let account = stored_audit_event(&store).await.0;
     let before = stored_change(&store, account).await;
     let mut raw = SqliteConnection::connect(&url).await.unwrap();
     for sql in [
@@ -627,4 +631,81 @@ async fn stored_change(store: &dyn Store, account_id: AccountId) -> AccountChang
     tx.append_account_change(&change).await.unwrap();
     tx.commit().await.unwrap();
     change
+}
+
+mod rights;
+
+#[tokio::test]
+async fn upgrade_keeps_rights() {
+    upgrade_from("templates").await;
+    upgrade_from("rights").await;
+}
+async fn upgrade_from(next: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rights.db").display()
+    );
+    let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    store
+        .migrate_with(migrations_before(&*store, next))
+        .await
+        .unwrap();
+    sqlx::raw_sql(rights::OLD_MEMBERS)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    if next == "rights" {
+        sqlx::raw_sql(rights::OLD_TEMPLATE)
+            .execute(&mut raw)
+            .await
+            .unwrap();
+    }
+    store.migrate().await.unwrap();
+    if next == "rights" {
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(rights::KEPT)
+                .fetch_one(&mut raw)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    let n: i64 = sqlx::query_scalar(rights::UPGRADED)
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    raw.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_account_has_profiles_and_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rights.db").display()
+    );
+    let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    storetest::new_account_rights(store.clone()).await;
+    let counts: (i64, i64, i64) = sqlx::query_as(rights::BUILTINS)
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(counts, (3, 2, 1));
+    raw.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn closed_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("rights.db").display()
+    );
+    let store = Arc::new(SqliteStore::open(&url).await.unwrap());
+    storetest::closed_host(store).await;
 }

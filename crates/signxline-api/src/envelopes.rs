@@ -148,17 +148,18 @@ const SEND_ATTEMPTS: u32 = 2;
 /// Answers `201` with `envelopeSummary`.
 pub async fn create_envelope(
     State(state): State<Arc<ApiState>>,
-    caller: Caller,
+    mut caller: Caller,
     req: Request,
 ) -> Result<(StatusCode, Json<EnvelopeSummary>), ApiError> {
     let client_ip = client_ip(&req);
     let (raw, parts) = read_definition(req).await?;
     // With `templateId` or `compositeTemplates`, the templates and the
     // request make one plain definition first (Plan 2.1 spec §2.2).
-    let (raw, used) = match crate::from_templates::resolve_request(&state, &caller, &raw).await? {
-        Some((plain, used)) => (Bytes::from(plain), Some(used)),
-        None => (raw, None),
-    };
+    let (raw, used) =
+        match crate::from_templates::resolve_request(&state, &mut caller, &raw).await? {
+            Some((plain, used)) => (Bytes::from(plain), Some(used)),
+            None => (raw, None),
+        };
     let definition = checked_definition(&state, &caller, &raw)?.parse_ordinary()?;
     drop(raw);
     let summary = create_from(&state, &caller, client_ip, definition, parts, None, used).await?;
@@ -854,6 +855,7 @@ async fn commit_new(
     let audit = audit_events(&target, &new, received, rows.preparation.as_ref(), route)?;
 
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let mut held = caller.hold(&mut *tx).await?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
     let (mut taken, _) = write_rows(&mut *tx, &target, &new, &rows, None, &blobs, &audit).await?;
     let events: Vec<_> = new
@@ -876,6 +878,7 @@ async fn commit_new(
             // preparation state is written once (spec §4 of #73).
             let budget = prep.row().completion_budget;
             tx = state.store.begin().await.map_err(store_error)?;
+            held = caller.hold(&mut *tx).await?;
             let mut written;
             (taken, written) =
                 write_rows(&mut *tx, &target, &new, &rows, budget, &blobs, &audit).await?;
@@ -902,7 +905,10 @@ async fn commit_new(
         &events,
     )
     .await?;
-    tx.commit()
+    if held.permission.is_some() && held.current_rights(state.oauth.clock.now()).is_none() {
+        return Err(ApiError::UserLacksPermissions.into());
+    }
+    tx.commit_for(held)
         .await
         .map_err(|e| Failure::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&state.blobs, &taken).await;
@@ -1167,7 +1173,7 @@ impl Rows {
             kind: new.kind,
             id: envelope_id,
             account_id: caller.account.id,
-            sender_user_id: caller.viewer.user,
+            sender_user_id: caller.viewer.owner,
             status: fin.status,
             version: 1,
             folder: fin.folder,
@@ -1602,7 +1608,7 @@ pub async fn get_envelope(
             .map_err(store_error)?;
         response.workflow = crate::workflow::read(&steps, policy.as_ref())?;
     }
-    if row.sender_user_id == caller.viewer.user
+    if row.sender_user_id == caller.viewer.owner
         && let Some(code) = policy.and_then(|p| p.failure_code)
     {
         let shown = response
@@ -1780,6 +1786,12 @@ pub async fn put_envelope(
     let writer = caller.writer();
     let target = Target::new(&state, &writer, envelope_id, client_ip);
     let summary = if update.action == Some(Action::Send) {
+        if caller
+            .permission()
+            .is_some_and(|p| p < signxline_store::Permission::Send)
+        {
+            return Err(ApiError::UserLacksPermissions);
+        }
         send_draft(&target, &update).await?
     } else {
         write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {

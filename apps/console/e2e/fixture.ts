@@ -55,6 +55,13 @@ export async function embedded(page: Page, parent: string, url: string) {
   return { app, at, alone };
 }
 
+/** Waits for a page's picture. It moves what is below it, so that a click there
+ * can miss, and it notices the end of a visit. */
+export async function drawn(app: App) {
+  await expect.poll(() => app.locator(".sheet img").evaluateAll(all =>
+    all.some(one => (one as HTMLImageElement).naturalWidth > 0))).toBe(true);
+}
+
 export function endVisit(server: Server, id: string, how: "revoked" | "sessionEnd") {
   // Age this visit past the 30-minute idle limit. Rust checks the exact boundary.
   const db = new DatabaseSync(join(server.cwd, "data/signxline.db"), { timeout: 60_000 });
@@ -173,6 +180,7 @@ export async function journey(page: Page, mode: "touch" | "keyboard" | "mouse"):
   await page.reload();
   await press(subject);
   await expect(fields.filter({ hasText: "Signature" })).toHaveCount(2);
+  await drawn(page);
   await press("Review before sending");
   await expect(button(page, "Send now")).toBeVisible();
   for (const check of await page.getByLabel("I have checked this").all()) await activate(check);

@@ -44,7 +44,7 @@ function withLogs(t, of) {
   return dir;
 }
 
-const SCENARIOS = Array.from({ length: 23 }, (_, i) => i + 1);
+const SCENARIOS = Array.from({ length: 28 }, (_, i) => i + 1);
 
 const ownCell = (language) => ({
   language, result: "pass", reason: "",
@@ -79,12 +79,12 @@ test("each cell needs the runs of the spec's section 4", () => {
   for (const scenario of [3, 4, 5, 6, 7, 8, 9, 12, 13, ...SCENARIOS.slice(13)]) {
     assert.deepEqual(text(scenario), ["driver null"]);
   }
-  assert.throws(() => required(24));
+  assert.throws(() => required(29));
 });
 
-test("a full run in which everything passed is 92 passes", () => {
+test("a full run in which everything passed is 112 passes", () => {
   const all = verdicts(report(), pins);
-  assert.equal(all.length, 92);
+  assert.equal(all.length, 112);
   assert.deepEqual(all.filter((c) => c.result !== "pass"), []);
 });
 
@@ -234,7 +234,7 @@ test("only a full run of the pins reaches the matrix", () => {
     "a cell less": (r) => r.cells.pop(),
     "a cell twice": (r) => r.cells.push(r.cells[0]),
     "a cell for another": (r) => (r.cells[0] = r.cells[1]),
-    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 24 }),
+    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 29 }),
     "older pins": (r) => (r.pins.sources.java.sdk = "docusign-esign-java 6.3.0"),
     "other tests in its pins": (r) => (r.pins.sources.node.tests[2] = []),
     "a source less": (r) => r.sources.pop(),
@@ -257,15 +257,15 @@ test("a result from a named image, or of a part, isn't a full run", () => {
   assert.equal(kindOf({ ...all, weekly: true }), "weekly");
 });
 
-test("a release needs exactly the 92 cells, all passed", (t) => {
+test("a release needs exactly the 112 cells, all passed", (t) => {
   const matrix = intoMatrix(matrixText, toMatrix(report(), pins));
   const folderOfLogs = withLogs(t, report());
   const release = (made, more = {}) => check(made, { release: true, matrix, pins, folder: folderOfLogs, ...more });
-  assert.deepEqual(release(report()), { problems: [], compared: 92 });
+  assert.deepEqual(release(report()), { problems: [], compared: 112 });
   const changes = {
     "a cell less": (r) => r.cells.pop(),
     "a cell twice": (r) => r.cells.push(r.cells[0]),
-    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 24 }),
+    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 29 }),
     "a cell not run": (r) => (find(r, 3, "node").runs = []),
     "a cell failed": (r) => (find(r, 3, "node").runs[0].result = "fail"),
     partial: (r) => (r.kind = "partial"),
@@ -300,7 +300,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   find(full, 3, "python").runs = [];
   const matrix = intoMatrix(matrixText, toMatrix(full, pins));
   const node = (made) => check(made, { languages: ["node"], matrix, pins });
-  assert.deepEqual(node(report(["node"])), { problems: [], compared: 23 });
+  assert.deepEqual(node(report(["node"])), { problems: [], compared: 28 });
 
   const failed = report(["node"]);
   find(failed, 3, "node").runs = [];
@@ -314,7 +314,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
 
   const short = report(["node"]);
   short.cells.pop();
-  assert.match(node(short).problems.join(), /23, node: not in the report/);
+  assert.match(node(short).problems.join(), /28, node: not in the report/);
   assert.notDeepEqual(node(report(["java"])).problems, []);
   assert.notDeepEqual(node(report(["node"], { kind: "stand_in" })).problems, []);
   assert.notDeepEqual(node(report(["node"], { kind: "weekly" })).problems, []);
@@ -323,11 +323,11 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   assert.throws(() => check(report(["node"]), { languages: ["ruby"], matrix, pins }), /no such language/);
 });
 
-test("CI compares all 21 Node cells with the repository matrix", () => {
+test("CI compares every Node cell with the repository matrix", () => {
   assert.deepEqual(check(report(["node"]), { languages: ["node"], matrix: matrixText, pins }), {
-    // The report here passes everywhere, but one example of Node's is faulty.
-    problems: ["16, node: the matrix says faulty example, this run says pass"],
-    compared: 21,
+    // The report here passes everywhere, but two examples of Node's are faulty.
+    problems: [16, 26].map(n => `${n}, node: the matrix says faulty example, this run says pass`),
+    compared: Object.keys(labels).length,
   });
 });
 
@@ -858,4 +858,15 @@ test("our own check must pass in each language, and is never in the table", (t) 
   const shared = structuredClone(good);
   shared.own[0].runs[0].log = good.cells[0].runs[0].log;
   assert.match(checkLogs(shared, dir).join(), /used twice/);
+});
+
+test("the matrix names the part of 43 left out and explains the profile example faults", () => {
+  const made = report();
+  for (const language of LANGUAGES) {
+    const cell = find(made, 26, language);
+    cell.result = cell.runs[0].result = "faulty";
+  }
+  const matrix = toMatrix(made, pins);
+  assert.match(matrix, /28 \| Shared access \(example 43, web app not run\)/);
+  assert.equal(matrix.match(/^- 26, .*: faulty example: .+/gm).length, 4);
 });

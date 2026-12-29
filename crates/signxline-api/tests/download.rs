@@ -46,7 +46,7 @@ async fn download_headers() {
 
 async fn download_visibility() {
     let e = env().await;
-    e.add_member(e.sender_a.id, e.b.id, signxline_store::Role::Sender)
+    e.add_member(e.sender_a.id, e.b.id, signxline_store::Builtin::Sender)
         .await;
     let token = e.token(&e.sender_a, e.b.id, &["signature"]).await;
     let id = e

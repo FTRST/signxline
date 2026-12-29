@@ -10,7 +10,7 @@
 //! embeds are read in one transaction.
 //!
 //! **Filters.** `from_date` is inclusive and `to_date` exclusive, both on the
-//! last status change: RFC 3339, or a date alone as the start of that day in
+//! last status change: the formats of [`parse_date`], in
 //! UTC. `status` is a comma list of statuses; with `any` in it there is no
 //! status filter. `envelope_ids` is a comma list of at most [`MAX_IDS`]
 //! items, where one that is no GUID names no envelope and is left out, as one
@@ -202,11 +202,31 @@ pub(crate) fn parse_number(raw: &str) -> Result<u32, ApiError> {
     raw.parse().map_err(|_| ApiError::InvalidRequestParameter)
 }
 
-/// An RFC 3339 time, or `YYYY-MM-DD` as the start of that day in UTC; in
+/// An RFC 3339 time or a calendar day, including the UTC forms used by example 43. In
 /// UTC and rounded up to a whole millisecond. Status times are whole
 /// milliseconds, so for both bounds the rounding changes no comparison, and
 /// the drivers, which keep different precisions, list the same envelopes.
 fn parse_date(raw: &str) -> Result<OffsetDateTime, ApiError> {
+    // Java uses slashes, Python omits the UTC suffix and C# omits seconds.
+    let normalized;
+    let raw = if raw.len() == 10 && raw.as_bytes()[4] == b'/' && raw.as_bytes()[7] == b'/' {
+        normalized = raw.replace('/', "-");
+        &normalized
+    } else if raw.len() == 17 && raw.ends_with('Z') {
+        normalized = format!("{}:00Z", raw.trim_end_matches('Z'));
+        &normalized
+    } else if raw.get(10..11) == Some("T")
+        && raw.get(19..).is_some_and(|s| {
+            s.is_empty()
+                || s.strip_prefix('.')
+                    .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        normalized = format!("{raw}Z");
+        &normalized
+    } else {
+        raw
+    };
     let at = match date_alone(raw) {
         Some(date) => date.midnight().assume_utc(),
         None => OffsetDateTime::parse(raw, &Rfc3339)
@@ -314,6 +334,13 @@ mod tests {
     fn dates_parse() {
         for (raw, expected) in [
             ("2027-01-15", day()),
+            ("2027/01/15", day()),
+            ("2027-01-15T00:00Z", day()),
+            ("2027-01-15T00:00:00", day()),
+            (
+                "2027-01-15T00:00:00.000001",
+                day() + Duration::milliseconds(1),
+            ),
             ("2027-01-15T00:00:00Z", day()),
             ("2027-01-15T02:00:00+02:00", day()),
             ("2027-01-14T19:00:00-05:00", day()),
@@ -357,7 +384,7 @@ mod tests {
             "2027-01-15 ",
             "+027-01-15",
             "-2027-01-15",
-            "2027-01-15T00:00:00",
+            "2027-01-15T00:00:00.",
             "2027-01-15T25:00:00Z",
             "2027-01-15T00:00:00 02:00",
             "01/15/2027",

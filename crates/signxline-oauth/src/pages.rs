@@ -314,6 +314,21 @@ impl ConsentPage<'_> {
 /// `redirect_uri`: its policy's `form-action` names the client's origin
 /// besides `'self'`, or `'self'` only when the origin cannot be named
 /// safely.
+pub(crate) fn invitation(main: &str, script: Option<&str>) -> Response {
+    let mut page = html(StatusCode::OK, document("Account invitation", main), None);
+    if let Some(script) = script {
+        use base64::Engine;
+        use sha2::Digest;
+        let digest = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(script));
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("{CSP_SELF}; script-src 'sha256-{digest}'"))
+        {
+            page.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, value);
+        }
+    }
+    page
+}
 fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
     let origin = form_origin(redirect_uri);
     if origin.is_none() && redirect_uri != crate::console::HOME {

@@ -11,7 +11,7 @@ use signxline::server::router;
 use signxline::{App, Boot, bootstrap};
 use signxline_core::{IntegrationKeyId, UserId};
 use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
-use signxline_store::{Account, Membership, Role, User, UserStatus};
+use signxline_store::{Account, Builtin, Membership, User, UserStatus};
 use time::OffsetDateTime;
 use tower::ServiceExt;
 
@@ -61,7 +61,10 @@ pub async fn rest(change: impl FnOnce(&mut Config)) -> Rest {
         user_id: user.id,
         account_id: account,
         is_default: true,
-        role: Role::Admin,
+        profile: Builtin::Admin.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

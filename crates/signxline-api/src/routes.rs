@@ -173,6 +173,32 @@ pub enum Operation {
     AccountPasswordRulesGetAccountPasswordRules,
     AccountPasswordRulesPutAccountPasswordRules,
     TabSettingsGetTabSettings,
+    UserAuthorizationCreateUserAuthorization,
+    UserAuthorizationGetUserAuthorization,
+    UserAuthorizationUpdateUserAuthorization,
+    UserAuthorizationDeleteUserAuthorization,
+    UserAuthorizationsGetPrincipalUserAuthorizations,
+    UserAuthorizationsPostUserAuthorizations,
+    UserAuthorizationsDeleteUserAuthorizations,
+    UserAgentAuthorizationsGetAgentUserAuthorizations,
+    UsersGetUsers,
+    UsersPostUsers,
+    UsersPutUsers,
+    UsersDeleteUsers,
+    UserGetUser,
+    UserPutUser,
+    GroupsGetGroups,
+    GroupsPostGroups,
+    GroupsPutGroups,
+    GroupsDeleteGroups,
+    GroupsGetGroupUsers,
+    GroupsPutGroupUsers,
+    GroupsDeleteGroupUsers,
+    PermissionProfilesGetPermissionProfiles,
+    PermissionProfilesPostPermissionProfiles,
+    PermissionProfilesGetPermissionProfile,
+    PermissionProfilesPutPermissionProfiles,
+    PermissionProfilesDeletePermissionProfiles,
     TabSettingsPutSettings,
     AccountCustomFieldsGetAccountCustomFields,
     AccountCustomFieldsPostAccountCustomFields,
@@ -373,6 +399,58 @@ impl Operation {
                 "AccountPasswordRules_PutAccountPasswordRules"
             }
             Operation::TabSettingsGetTabSettings => "TabSettings_GetTabSettings",
+            Operation::UserAuthorizationCreateUserAuthorization => {
+                "UserAuthorization_CreateUserAuthorization"
+            }
+            Operation::UserAuthorizationGetUserAuthorization => {
+                "UserAuthorization_GetUserAuthorization"
+            }
+            Operation::UserAuthorizationUpdateUserAuthorization => {
+                "UserAuthorization_UpdateUserAuthorization"
+            }
+            Operation::UserAuthorizationDeleteUserAuthorization => {
+                "UserAuthorization_DeleteUserAuthorization"
+            }
+            Operation::UserAuthorizationsGetPrincipalUserAuthorizations => {
+                "UserAuthorizations_GetPrincipalUserAuthorizations"
+            }
+            Operation::UserAuthorizationsPostUserAuthorizations => {
+                "UserAuthorizations_PostUserAuthorizations"
+            }
+            Operation::UserAuthorizationsDeleteUserAuthorizations => {
+                "UserAuthorizations_DeleteUserAuthorizations"
+            }
+            Operation::UserAgentAuthorizationsGetAgentUserAuthorizations => {
+                "UserAgentAuthorizations_GetAgentUserAuthorizations"
+            }
+            Operation::UsersGetUsers => "Users_GetUsers",
+            Operation::UsersPostUsers => "Users_PostUsers",
+            Operation::UsersPutUsers => "Users_PutUsers",
+            Operation::UsersDeleteUsers => "Users_DeleteUsers",
+            Operation::UserGetUser => "User_GetUser",
+            Operation::UserPutUser => "User_PutUser",
+            Operation::GroupsGetGroups => "Groups_GetGroups",
+            Operation::GroupsPostGroups => "Groups_PostGroups",
+            Operation::GroupsPutGroups => "Groups_PutGroups",
+            Operation::GroupsDeleteGroups => "Groups_DeleteGroups",
+            Operation::GroupsGetGroupUsers => "Groups_GetGroupUsers",
+            Operation::GroupsPutGroupUsers => "Groups_PutGroupUsers",
+            Operation::GroupsDeleteGroupUsers => "Groups_DeleteGroupUsers",
+            Operation::PermissionProfilesGetPermissionProfiles => {
+                "PermissionProfiles_GetPermissionProfiles"
+            }
+            Operation::PermissionProfilesPostPermissionProfiles => {
+                "PermissionProfiles_PostPermissionProfiles"
+            }
+            Operation::PermissionProfilesGetPermissionProfile => {
+                "PermissionProfiles_GetPermissionProfile"
+            }
+            Operation::PermissionProfilesPutPermissionProfiles => {
+                "PermissionProfiles_PutPermissionProfiles"
+            }
+            Operation::PermissionProfilesDeletePermissionProfiles => {
+                "PermissionProfiles_DeletePermissionProfiles"
+            }
             Operation::TabSettingsPutSettings => "TabSettings_PutSettings",
             Operation::AccountCustomFieldsGetAccountCustomFields => {
                 "AccountCustomFields_GetAccountCustomFields"
@@ -927,6 +1005,96 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         Operation::TabSettingsGetTabSettings,
     ),
     (
+        Method::POST,
+        "/users/{userId}/authorization",
+        Operation::UserAuthorizationCreateUserAuthorization,
+    ),
+    (
+        Method::GET,
+        "/users/{userId}/authorization/{authorizationId}",
+        Operation::UserAuthorizationGetUserAuthorization,
+    ),
+    (
+        Method::PUT,
+        "/users/{userId}/authorization/{authorizationId}",
+        Operation::UserAuthorizationUpdateUserAuthorization,
+    ),
+    (
+        Method::DELETE,
+        "/users/{userId}/authorization/{authorizationId}",
+        Operation::UserAuthorizationDeleteUserAuthorization,
+    ),
+    (
+        Method::GET,
+        "/users/{userId}/authorizations",
+        Operation::UserAuthorizationsGetPrincipalUserAuthorizations,
+    ),
+    (
+        Method::POST,
+        "/users/{userId}/authorizations",
+        Operation::UserAuthorizationsPostUserAuthorizations,
+    ),
+    (
+        Method::DELETE,
+        "/users/{userId}/authorizations",
+        Operation::UserAuthorizationsDeleteUserAuthorizations,
+    ),
+    (
+        Method::GET,
+        "/users/{userId}/authorizations/agent",
+        Operation::UserAgentAuthorizationsGetAgentUserAuthorizations,
+    ),
+    (Method::GET, "/users", Operation::UsersGetUsers),
+    (Method::POST, "/users", Operation::UsersPostUsers),
+    (Method::PUT, "/users", Operation::UsersPutUsers),
+    (Method::DELETE, "/users", Operation::UsersDeleteUsers),
+    (Method::GET, "/users/{userId}", Operation::UserGetUser),
+    (Method::PUT, "/users/{userId}", Operation::UserPutUser),
+    (Method::GET, "/groups", Operation::GroupsGetGroups),
+    (Method::POST, "/groups", Operation::GroupsPostGroups),
+    (Method::PUT, "/groups", Operation::GroupsPutGroups),
+    (Method::DELETE, "/groups", Operation::GroupsDeleteGroups),
+    (
+        Method::GET,
+        "/groups/{groupId}/users",
+        Operation::GroupsGetGroupUsers,
+    ),
+    (
+        Method::PUT,
+        "/groups/{groupId}/users",
+        Operation::GroupsPutGroupUsers,
+    ),
+    (
+        Method::DELETE,
+        "/groups/{groupId}/users",
+        Operation::GroupsDeleteGroupUsers,
+    ),
+    (
+        Method::GET,
+        "/permission_profiles",
+        Operation::PermissionProfilesGetPermissionProfiles,
+    ),
+    (
+        Method::POST,
+        "/permission_profiles",
+        Operation::PermissionProfilesPostPermissionProfiles,
+    ),
+    (
+        Method::GET,
+        "/permission_profiles/{permissionProfileId}",
+        Operation::PermissionProfilesGetPermissionProfile,
+    ),
+    (
+        Method::PUT,
+        "/permission_profiles/{permissionProfileId}",
+        Operation::PermissionProfilesPutPermissionProfiles,
+    ),
+    (
+        Method::DELETE,
+        "/permission_profiles/{permissionProfileId}",
+        Operation::PermissionProfilesDeletePermissionProfiles,
+    ),
+    (
         Method::PUT,
         "/settings/tabs",
         Operation::TabSettingsPutSettings,
@@ -986,7 +1154,7 @@ fn inner(state: Arc<ApiState>) -> Router {
         .fold(not_offered, |router, (_, path, op)| {
             router.route(
                 &format!("{ACCOUNT_PREFIX}{path}"),
-                handler_for(*op, body_limit, document_limit),
+                handler_for(*op, body_limit, document_limit).layer(axum::Extension(*op)),
             )
         })
         .fallback(resource_not_found)
@@ -1220,6 +1388,52 @@ fn handler_for(
         Operation::SettingsGetSettings => get(account_settings::get_settings),
         Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
         Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),
+        Operation::UserAuthorizationCreateUserAuthorization => {
+            post(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationGetUserAuthorization => {
+            get(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationUpdateUserAuthorization => {
+            put(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationDeleteUserAuthorization => {
+            delete(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationsGetPrincipalUserAuthorizations => {
+            get(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationsPostUserAuthorizations => {
+            post(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAuthorizationsDeleteUserAuthorizations => {
+            delete(crate::authorizations::handle).layer(small)
+        }
+        Operation::UserAgentAuthorizationsGetAgentUserAuthorizations => {
+            get(crate::authorizations::handle).layer(small)
+        }
+        Operation::UsersGetUsers => get(crate::users::handle).layer(small),
+        Operation::UsersPostUsers => post(crate::users::handle).layer(small),
+        Operation::UsersPutUsers => put(crate::users::handle).layer(small),
+        Operation::UsersDeleteUsers => delete(crate::users::handle).layer(small),
+        Operation::UserGetUser => get(crate::users::handle).layer(small),
+        Operation::UserPutUser => put(crate::users::handle).layer(small),
+        Operation::GroupsGetGroups => get(crate::users::handle).layer(small),
+        Operation::GroupsPostGroups => post(crate::users::handle).layer(small),
+        Operation::GroupsPutGroups => put(crate::users::handle).layer(small),
+        Operation::GroupsDeleteGroups => delete(crate::users::handle).layer(small),
+        Operation::GroupsGetGroupUsers => get(crate::users::handle).layer(small),
+        Operation::GroupsPutGroupUsers => put(crate::users::handle).layer(small),
+        Operation::GroupsDeleteGroupUsers => delete(crate::users::handle).layer(small),
+        Operation::PermissionProfilesGetPermissionProfiles => get(crate::profiles::list),
+        Operation::PermissionProfilesPostPermissionProfiles => {
+            post(crate::profiles::create).layer(small)
+        }
+        Operation::PermissionProfilesGetPermissionProfile => get(crate::profiles::get),
+        Operation::PermissionProfilesPutPermissionProfiles => {
+            put(crate::profiles::update).layer(small)
+        }
+        Operation::PermissionProfilesDeletePermissionProfiles => delete(crate::profiles::remove),
         Operation::TabSettingsPutSettings => put(account_settings::put_tab_settings).layer(small),
         Operation::AccountPasswordRulesGetAccountPasswordRules => {
             get(password_rules::get_password_rules)

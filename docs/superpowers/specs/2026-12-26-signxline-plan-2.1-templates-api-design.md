@@ -55,7 +55,7 @@ stored templates and its own documents together into one envelope.
 - The native template format (Plan 2.2): §8.
 - The console and its views (Plan 2.3), reflowed signing (2.4), workflow,
   notification, visibility and bulk send on templates (they follow Plan 2.5).
-- Sharing with users and groups (Plan 3.2), brands (3.3).
+- Sharing templates with users and groups, brands (3.3).
 - Everything in §3.2.
 
 ### 1.3 What would make this a failure
@@ -212,9 +212,11 @@ tabs are checked as a draft's are before its preparation. So a tab on a page
 that the document doesn't have, or a PDF that can't be opened, is found when an
 envelope is made, not when the template is stored (D-0218).
 
-**Who.** The owner and the admins of the account see, use, change and delete a
-template, as the sender and the admins do with an envelope (D-0130). `shared`
-is `false`; `true` is refused until Plan 3.2 (D-0216).
+**Who.** Active API members see their own templates and admins see all.
+Creating, using, editing or deleting one requires Send. A request supplying
+documents also needs Upload. Copying stored documents needs no Upload right.
+Shared access covers envelopes only. The console cannot open templates.
+`shared` stays false (D-0216, D-0329).
 
 **Deleting (D-0212).** The reference speaks of deleted templates and of a bin
 they stay in, and says that a saved template can be purged with the update

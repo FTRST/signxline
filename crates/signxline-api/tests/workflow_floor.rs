@@ -62,8 +62,8 @@ async fn legacy_upgrade() {
         purge_state: "unpurged".into(),
         transform_pdf_fields: false,
     };
+    signxline_store::storetest::legacy_account(&url, &account).await;
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     tx.commit().await.unwrap();
     // The server of that schema wrote no kind: seed the row its way.
@@ -110,10 +110,7 @@ async fn legacy_upgrade() {
         .get_envelope(
             account.id,
             row.id,
-            &Viewer {
-                user: user.id,
-                admin: false,
-            },
+            &Viewer::new(user.id, false),
             signxline_store::EnvelopeKind::Envelope,
         )
         .await

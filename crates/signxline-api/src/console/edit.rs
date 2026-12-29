@@ -116,6 +116,9 @@ pub(super) async fn apply_batch(
         return Err(invalid());
     }
     for edit in &batch.edits {
+        if !super::permissions::offered(ctx.rights, edit.right()) {
+            return Err(ApiError::UserLacksPermissions);
+        }
         ctx.entry.require(edit.right())?
     }
     let codes: Vec<Secret> = batch
@@ -276,10 +279,8 @@ impl Edit {
         match self {
             Self::SetSubject { .. } | Self::SetMessage { .. } => "messages",
             Self::Notices { .. } => "notices",
-            Self::AddFile { .. }
-            | Self::ReplaceFile { .. }
-            | Self::RemoveFile { .. }
-            | Self::OrderFiles { .. } => "files",
+            Self::AddFile { .. } | Self::ReplaceFile { .. } => "files",
+            Self::RemoveFile { .. } | Self::OrderFiles { .. } => "organize",
             Self::Person(_) | Self::RemovePerson { .. } => "people",
             Self::Place(_) => "place",
             Self::Duplicate(_) => "duplicate",

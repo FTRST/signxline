@@ -35,7 +35,7 @@ pub async fn replace_due(
     key: &DueKey,
     next: Option<(i64, i64)>,
 ) -> Result<Option<DueRow>, StoreError> {
-    if let Some(old) = tx.lock_due(key).await? {
+    if let Some(old) = tx.due_under_envelope_lock(key).await? {
         if next == Some((old.due_at, old.occurrence)) {
             return Ok(Some(old));
         }
@@ -60,9 +60,22 @@ fn now(state: &ApiState) -> i64 {
     (now_millis(&*state.oauth.clock).unix_timestamp_nanos() / 1_000_000) as i64
 }
 
+async fn deadline_lock(
+    tx: &mut dyn Tx,
+    key: &DueKey,
+) -> Result<Option<signxline_store::RightsLock>, StoreError> {
+    if tx.envelope_account(key.envelope).await? != Some(key.account) {
+        return Ok(None);
+    }
+    Ok(Some(tx.share_rights(key.account).await?))
+}
+
 async fn repair_one(state: &ApiState, row: &DueRow) -> Result<bool, StoreError> {
     let mut tx = state.store.begin().await?;
-    let Some(mut current) = tx.lock_due(&row.key).await? else {
+    let Some(lock) = deadline_lock(&mut *tx, &row.key).await? else {
+        return Ok(false);
+    };
+    let Some(mut current) = tx.lock_due(&lock, &row.key).await? else {
         return Ok(false);
     };
     let at = now(state);
@@ -111,7 +124,10 @@ pub async fn repair_due(state: &ApiState, limit: u32) -> Result<usize, StoreErro
 pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let k = &row.key;
-    let Some(current) = tx.lock_due(k).await.map_err(store_error)? else {
+    let Some(lock) = deadline_lock(&mut *tx, k).await.map_err(store_error)? else {
+        return Ok(());
+    };
+    let Some(current) = tx.lock_due(&lock, k).await.map_err(store_error)? else {
         return Ok(());
     };
     let decision = now_millis(&*state.oauth.clock);
@@ -172,7 +188,7 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
         }
         if k.kind == DISPATCH && policy.phase == "armed" && policy.send_due == Some(current.due_at)
         {
-            Box::pin(crate::write::dispatch_due(&mut *tx, &target, policy)).await?;
+            Box::pin(crate::write::dispatch_due(&mut *tx, &target, policy, &lock)).await?;
             return tx.commit().await.map_err(store_error);
         }
         if k.kind == DELAY {
@@ -183,10 +199,7 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             if crate::workflow::countdown(Some(&policy), &steps)
                 .is_some_and(|(_, at)| at <= current.due_at)
             {
-                Box::pin(crate::write::release_due(
-                    &mut *tx, &target, policy, &current,
-                ))
-                .await?;
+                Box::pin(crate::write::release_due(&mut *tx, &target, policy, &lock)).await?;
                 return tx.commit().await.map_err(store_error);
             }
         }
@@ -347,10 +360,7 @@ async fn locked<'a>(
     at: &signxline_store::RecipientAt,
 ) -> Result<Option<Box<dyn Tx + 'a>>, crate::write::WriteError> {
     use crate::write::WriteError;
-    let viewer = signxline_store::Viewer {
-        user: signxline_core::UserId::new(),
-        admin: true,
-    };
+    let viewer = signxline_store::Viewer::new(signxline_core::UserId::new(), true);
     if !tx
         .lock_envelope(
             at.account,

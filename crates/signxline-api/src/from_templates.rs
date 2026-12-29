@@ -178,11 +178,26 @@ fn check_inline_envelopes(request: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+// Multipart documents have descriptors here too. Stored documents appear only after resolution.
+fn brings_documents(value: &serde_json::Value) -> bool {
+    value["documents"]
+        .as_array()
+        .is_some_and(|docs| !docs.is_empty())
+        || value["compositeTemplates"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                !item["document"].is_null()
+                    || item["inlineTemplates"]
+                        .as_array()
+                        .is_some_and(|inline| inline.iter().any(brings_documents))
+            })
+        })
+}
+
 /// A plain definition and what it was made of, or `None` when the request
 /// names no template.
 pub(crate) async fn resolve_request(
     state: &ApiState,
-    caller: &Caller,
+    caller: &mut Caller,
     raw: &[u8],
 ) -> Result<Option<(Vec<u8>, Used)>, ApiError> {
     let body =
@@ -191,6 +206,7 @@ pub(crate) async fn resolve_request(
     let Ok(request) = body.value() else {
         return Ok(None);
     };
+    caller.check_body(brings_documents(&request))?;
     if !from_template::uses_templates(&request) {
         return Ok(None);
     }
@@ -200,6 +216,9 @@ pub(crate) async fn resolve_request(
         });
     }
     let ids = from_template::template_ids(&request).map_err(error)?;
+    if !ids.is_empty() && caller.permission().is_some() {
+        return Err(ApiError::UserLacksPermissions);
+    }
     check_role_fields(&request)?;
     check_inline_envelopes(&request)?;
     // A replacement or purge may remove a blob after the snapshot.

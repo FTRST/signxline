@@ -347,26 +347,20 @@ async fn chosen_then_delayed() {
     assert_eq!(s.count(id, "workflow_decision").await, 1);
 }
 
-/// Nobody is invited in the name of a sender who has left.
+/// The first dispatch already authorized routing.
 async fn sender_gone() {
     let s = signing().await;
     let id = send(&s, &[1, 2], json!({"recipientRouting":routing(2, &BOTH)})).await;
     let first = links(&s).await;
     let sender = s.env.read_envelope(id).await.sender_user_id;
-    for status in [UserStatus::Disabled, UserStatus::Active] {
-        let mut tx = s.env.store.begin().await.unwrap();
-        let mut user = tx.get_user(sender).await.unwrap().unwrap();
-        user.status = status;
-        tx.upsert_user(&user).await.unwrap();
-        tx.commit().await.unwrap();
-        if status == UserStatus::Disabled {
-            sign(&s, &first[0].1, false).await;
-        }
-        due(&s).await;
-        let sent = links(&s).await;
-        assert_eq!(sent.len(), usize::from(status == UserStatus::Active));
-    }
-    assert_eq!(s.count(id, "workflow_blocked").await, 1);
+    let mut tx = s.env.store.begin().await.unwrap();
+    let mut user = tx.get_user(sender).await.unwrap().unwrap();
+    user.status = UserStatus::Disabled;
+    tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    sign(&s, &first[0].1, false).await;
+    assert_eq!(links(&s).await.len(), 1);
+    assert_eq!(s.count(id, "workflow_blocked").await, 0);
     assert_eq!(s.count(id, "workflow_decision").await, 1);
 }
 

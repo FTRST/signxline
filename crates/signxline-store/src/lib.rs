@@ -6,11 +6,21 @@ mod blobs;
 mod bulk;
 mod completion;
 mod connect;
+mod directory;
 mod envelopes;
 mod error;
 mod jobs;
 mod migrate;
 mod model;
+mod profiles;
+pub use directory::{
+    AUTHORIZATION_KIND, Authorization, AuthorizationQuery, DirectoryGroup, DirectoryPage,
+    DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser, INVITATION_KIND, Invitation,
+    InvitationMail,
+};
+pub use profiles::{PermissionProfile, ProfileTx};
+mod rights;
+pub use rights::{Builtin, Held, MemberStatus, Permission, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
 pub mod postgres;
 mod seal;
@@ -54,7 +64,7 @@ pub use envelopes::{
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
-pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User, UserStatus};
+pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, User, UserStatus};
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
@@ -185,8 +195,25 @@ pub trait Store: Send + Sync {
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
 pub trait Tx:
-    ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx + AccountSettingsTx
+    ProfileTx
+    + DirectoryTx
+    + RightsTx
+    + ConnectTx
+    + SigningTx
+    + SealTx
+    + CompletionTx
+    + WorkflowTx
+    + BulkTx
+    + AccountSettingsTx
 {
+    /// One seed at a time.
+    async fn lock_seed(&mut self) -> Result<(), StoreError>;
+    /// Keeps the user as they are read next, until this transaction ends.
+    async fn lock_seed_user(&mut self, id: UserId) -> Result<(), StoreError>;
+    /// `false` if the account exists. It keeps its key: another one couldn't
+    /// open what is stored.
+    async fn insert_account(&mut self, account: &Account) -> Result<bool, StoreError>;
+
     /// The `settings` count for a new account only. Those of an account that exists
     /// stay, so that a rename from an older copy can't undo an admin's change.
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;
@@ -214,10 +241,17 @@ pub trait Tx:
         &mut self,
         user: UserId,
     ) -> Result<Vec<(Membership, String)>, StoreError>;
-    /// Whether `user` is active and a member of `account`. If so, neither can
-    /// end before this transaction does.
-    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
-
+    /// Discover only the account IDs for ordered rights locking.
+    async fn membership_accounts_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<AccountId>, StoreError>;
+    async fn set_membership_default(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+        value: bool,
+    ) -> Result<(), StoreError>;
     async fn insert_blob_meta(&mut self, meta: &BlobMeta) -> Result<(), StoreError>;
     async fn get_blob_meta(
         &mut self,
@@ -481,6 +515,7 @@ pub trait Tx:
         &mut self,
         secret: [u8; 32],
         now: OffsetDateTime,
+        lock: bool,
     ) -> Result<Option<ConsoleGrant>, StoreError>;
 
     /// Stores a validated authorization request, bound to the session whose
@@ -1304,6 +1339,10 @@ pub trait Tx:
         blobs: &[(AccountId, BlobId)],
     ) -> Result<HashSet<BlobId>, StoreError>;
 
+    async fn commit_for(self: Box<Self>, held: Held) -> Result<(), StoreError> {
+        self.check_lock(&held.lock)?;
+        self.commit().await
+    }
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
 }

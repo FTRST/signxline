@@ -116,7 +116,42 @@ async function inspect({ files }) {
 
 // Neither browser diagnostics nor the input (links and codes) go to a log.
 const mail = "/data/mail";
+async function accountPage(visit) {
+  trust();
+  const browser = await chromium.launch({ timeout: 300_000 });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(300_000);
+    return await visit(page);
+  } finally {
+    await browser.close();
+  }
+}
+
 const actions = {
+  async activate({ since, email, password, accessCode }) {
+    const link = await waitForInvitation(mail, since, email, undefined, true);
+    return accountPage(async page => {
+      await page.goto(link, { waitUntil: "commit" });
+      await page.getByLabel("Access code").fill(accessCode);
+      await page.getByLabel("Choose a password").fill(password);
+      await page.getByRole("button", { name: "Accept invitation" }).click();
+      await page.getByText("You have joined the account.", { exact: false }).waitFor();
+      return { joined: true };
+    });
+  },
+  login: ({ url, redirect, email, password }) => accountPage(async page => {
+    // Nothing answers at the return address, and a route doesn't see redirects.
+    const returned = page.waitForRequest(r => r.url().startsWith(redirect + "?"));
+    returned.catch(() => {});
+    await page.goto(url);
+    await page.locator("#email").fill(email);
+    await page.locator("#password").fill(password);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await page.getByRole("button", { name: "Allow", exact: true }).click();
+    const params = new URL((await returned).url()).searchParams;
+    return { code: params.get("code"), state: params.get("state") };
+  }),
   count: ({ since, to }) => mailCount(mail, since, to),
   snapshot: () => snapshot(mail),
   invitation: ({ since, to }) => waitForInvitation(mail, since, to),

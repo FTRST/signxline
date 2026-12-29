@@ -3,7 +3,7 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::{Env, account_path, env, on_both_databases, on_postgres};
 use serde_json::{Value, json};
-use signxline_store::Role;
+use signxline_store::Builtin;
 
 on_both_databases! {one_owner,checks,limits,}
 
@@ -66,7 +66,7 @@ async fn one_owner() {
 
     // Nobody else has it, an admin neither, and it stays as it was.
     let admin = e.add_user("Boss", "boss@example.test").await;
-    e.add_member(admin.id, e.a.id, Role::Admin).await;
+    e.add_member(admin.id, e.a.id, Builtin::Admin).await;
     for other in [e.token_a(&admin).await, e.other_sender().await] {
         let none = call(&e, Method::GET, None, &other, None).await;
         assert_eq!(none.1["bulkListSummaries"], json!([]));

@@ -256,10 +256,7 @@ fn mail_id(job: &Job) -> Uuid {
 
 /// The trail's words on mails, each with the recipient.
 async fn told(e: &Rest, envelope: EnvelopeId) -> Vec<(String, Option<String>)> {
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     let mut tx = e.app.store.begin().await.unwrap();
     let trail = tx
         .audit_events(

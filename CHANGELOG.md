@@ -11,6 +11,11 @@ The desktop app has versions and releases of its own.
 
 ### Upgrade
 
+- Stop all servers and workers briefly before migrating to permission
+  profiles. Old processes cannot enforce viewer rights or closed memberships.
+  Existing admins and senders keep their rights as DS Admin and DS Sender.
+  Repeating a seed no longer resets an existing member's profile.
+
 - Stop and drain **all HTTP servers, schedulers and workers** before the
   workflow migration. Older processes can bypass holds and visibility checks.
   Take a backup before migrating. SQLite blocks all writes and PostgreSQL
@@ -37,6 +42,10 @@ The desktop app has versions and releases of its own.
   passwords stay valid, and a seed file that holds one can run again.
 
 ### Added
+
+- Manage users, groups, permission profiles and shared access through the
+  API. Invite members by email or print a replacement link with
+  `user activate`. See [account access](README.md#account-access).
 
 - **Templates over the API.** These work as in DocuSign's API, unless
   [the matrix](docs/compat/matrix.md) or the

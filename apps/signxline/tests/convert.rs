@@ -89,10 +89,7 @@ async fn html_word_and_excel_are_sent_as_pdfs() {
         }
 
         let id: EnvelopeId = id.parse().unwrap();
-        let viewer = Viewer {
-            user: e.admin,
-            admin: true,
-        };
+        let viewer = Viewer::new(e.admin, true);
         let mut tx = e.app.store.begin().await.unwrap();
         let envelope = tx
             .get_envelope(

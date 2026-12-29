@@ -52,6 +52,9 @@ const groups = computed(() => {
 });
 
 const retry = ref<() => Promise<void>>();
+const alert = ref<HTMLElement>();
+/** What a failed load left in `retry`, to tell it from a failed download. */
+let missed: typeof retry.value;
 const unavailable = ref(false);
 let stale = false;
 function clearEnvelope() {
@@ -136,10 +139,11 @@ async function refresh() {
 }
 
 let loads = 0;
-async function load(keep = false) {
+async function load(keep = false, unasked = false) {
   if (unavailable.value) return;
   const mine = ++loads;
-  retry.value = undefined;
+  // A failure stays in sight until a look nobody asked for goes well.
+  if (!unasked) retry.value = undefined;
   if (!keep) detail.value = undefined;
   try {
     for (let attempt = 0; active && attempt < 3; attempt++) {
@@ -154,15 +158,20 @@ async function load(keep = false) {
       // An action or a later load has something newer.
       if (!active || unavailable.value || mine !== loads) return;
       if (before !== tracked.value || revision !== tracked.value?.revision || (events && data.version !== events.version)) continue;
+      if (retry.value && retry.value === missed) {
+        const focused = alert.value?.contains(document.activeElement);
+        retry.value = undefined;
+        if (focused) reveal(heading.value);
+      }
       log.value = events;
       detail.value = data;
       track(data);
       store();
       return;
     }
-    retry.value = () => load(keep);
+    retry.value = missed = () => load(keep);
   } catch (error) {
-    if (mine === loads || error instanceof LostSession) failed(error, () => load(keep));
+    if (mine === loads || error instanceof LostSession) failed(error, missed = () => load(keep));
   }
 }
 
@@ -171,15 +180,15 @@ const preparing = computed(() => !!detail.value?.documents.some(d => d.state ===
 let timer: ReturnType<typeof setTimeout> | undefined;
 function look() {
   clearTimeout(timer);
-  if (!active || !preparing.value || retry.value) return;
+  if (!active || !preparing.value) return;
   timer = setTimeout(async () => {
-    if (!mode.value && !document.hidden && !(draft.value && (changed(draft.value) || draft.value.state !== "saved"))) await load(true);
+    if (!mode.value && !document.hidden && !(draft.value && (changed(draft.value) || draft.value.state !== "saved"))) await load(true, true);
     look();
   }, 2000);
 }
 
 let active = true;
-watch([preparing, retry], look);
+watch(preparing, look);
 async function save(file: FileInfo) {
   // The button stays enabled, or a browser may take the focus from it.
   if (busy.value) return;
@@ -210,7 +219,7 @@ onUnmounted(() => { active = false; clearTimeout(timer); });
   <button v-if="sessionAllows('list')" @click="leave">{{ words.back }}</button>
   <button :disabled="!detail || busy" @click="refresh">{{ en.refresh }}</button>
   <p v-if="unavailable" role="alert">{{ words.gone }}</p>
-  <p v-if="retry" role="alert">{{ words.failure }} <button @click="reveal(heading); retry()">{{ words.retry }}</button></p>
+  <p v-if="retry" ref="alert" role="alert">{{ words.failure }} <button @click="reveal(heading); retry()">{{ words.retry }}</button></p>
   <h2 ref="heading" tabindex="-1"><bdi>{{ detail ? visible(detail.subject) || en.untitled : retry || unavailable ? "" : en.loading }}</bdi></h2>
   <p role="status">{{ detail ? label(words.completion, detail.completion) : retry || unavailable ? "" : en.loading }}</p>
   <Draft v-if="draft && (detail || unavailable)" :work="draft" @lost="emit('lost')" @discarded="load()" @unavailable="clearEnvelope" @stale="load(true)" @resolved="reveal(heading)" @sent="sent">

@@ -29,7 +29,8 @@ use crate::{
 /// `/oauth/login/totp`, `/oauth/consent`, the login pages' stylesheet
 /// `/oauth/assets/pages.css`, `/oauth/userinfo`, `/logout` and
 /// `/oauth/logout`.
-pub const PATHS: [&str; 9] = [
+pub const PATHS: [&str; 10] = [
+    "/oauth/activate",
     "/oauth/token",
     "/oauth/auth",
     "/oauth/login",
@@ -59,6 +60,10 @@ pub fn router(state: Arc<OAuthState>) -> Router {
 /// The OAuth routes by method, without the host check.
 fn inner(state: Arc<OAuthState>) -> Router {
     Router::new()
+        .route(
+            "/oauth/activate",
+            get(crate::activate::start).post(crate::activate::submit),
+        )
         .route("/oauth/token", post(token))
         // The authorization request, the password and TOTP steps and
         // consent (spec §7.3).

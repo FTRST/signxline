@@ -149,6 +149,56 @@ pub(crate) struct PasswordRules(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for PasswordRules {
     const CONTRACT: ContractType = ContractType::AccountPasswordRules;
 }
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInformation(pub serde_json::Value);
+impl RequestBody for UserInformation {
+    const CONTRACT: ContractType = ContractType::UserInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationCreateRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationCreateRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationCreateRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationUpdateRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationUpdateRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationUpdateRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationsRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationsRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationsRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserAuthorizationsDeleteRequest(pub serde_json::Value);
+impl RequestBody for UserAuthorizationsDeleteRequest {
+    const CONTRACT: ContractType = ContractType::UserAuthorizationsDeleteRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct NewUsersDefinition(pub serde_json::Value);
+impl RequestBody for NewUsersDefinition {
+    const CONTRACT: ContractType = ContractType::NewUsersDefinition;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInformationList(pub serde_json::Value);
+impl RequestBody for UserInformationList {
+    const CONTRACT: ContractType = ContractType::UserInformationList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct UserInfoList(pub serde_json::Value);
+impl RequestBody for UserInfoList {
+    const CONTRACT: ContractType = ContractType::UserInfoList;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct GroupInformation(pub serde_json::Value);
+impl RequestBody for GroupInformation {
+    const CONTRACT: ContractType = ContractType::GroupInformation;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct PermissionProfile(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for PermissionProfile {
+    const CONTRACT: ContractType = ContractType::PermissionProfile;
+}
 pub(crate) type AccountCustomField = crate::account_fields::FieldInput;
 impl RequestBody for AccountCustomField {
     const CONTRACT: ContractType = ContractType::CustomField;
@@ -886,6 +936,39 @@ mod tests {
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
             of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::UserAuthorizationCreateRequest>(
+                "UserAuthorization_CreateUserAuthorization",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationUpdateRequest>(
+                "UserAuthorization_UpdateUserAuthorization",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationsRequest>(
+                "UserAuthorizations_PostUserAuthorizations",
+                &mut unknown,
+            ),
+            of::<super::UserAuthorizationsDeleteRequest>(
+                "UserAuthorizations_DeleteUserAuthorizations",
+                &mut unknown,
+            ),
+            of::<super::NewUsersDefinition>("Users_PostUsers", &mut unknown),
+            of::<super::UserInformationList>("Users_PutUsers", &mut unknown),
+            of::<super::UserInfoList>("Users_DeleteUsers", &mut unknown),
+            of::<super::UserInformation>("User_PutUser", &mut unknown),
+            of::<super::GroupInformation>("Groups_PostGroups", &mut unknown),
+            of::<super::GroupInformation>("Groups_PutGroups", &mut unknown),
+            of::<super::GroupInformation>("Groups_DeleteGroups", &mut unknown),
+            of::<super::UserInfoList>("Groups_PutGroupUsers", &mut unknown),
+            of::<super::UserInfoList>("Groups_DeleteGroupUsers", &mut unknown),
+            of::<super::PermissionProfile>(
+                "PermissionProfiles_PostPermissionProfiles",
+                &mut unknown,
+            ),
+            of::<super::PermissionProfile>(
+                "PermissionProfiles_PutPermissionProfiles",
+                &mut unknown,
+            ),
             of::<super::TabSettings>("TabSettings_PutSettings", &mut unknown),
             of::<super::PasswordRules>(
                 "AccountPasswordRules_PutAccountPasswordRules",

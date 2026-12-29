@@ -65,6 +65,8 @@ export const cases = [
           ? path.replace(made.envelopeId, other.envelopeId) : path);
       }
       $&`],
+  ["wrong profile", 24, /node 24 .*FAILED: allowBulkSending/,
+    "lib/scenarios.mjs", 'allowBulkSending: "true", allowEnvelopeSending:', 'allowBulkSending: "false", allowEnvelopeSending:'],
 ];
 
 async function change(file, before, after) {

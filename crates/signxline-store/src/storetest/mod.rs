@@ -31,13 +31,13 @@ use uuid::Uuid;
 
 use crate::{
     Account, AccountChange, AccountFieldRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
-    BlobMeta, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow,
-    DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, IntegrationKey,
-    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob,
-    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
-    RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter,
-    TabKind, TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
-    migration_checksum,
+    BlobMeta, Builtin, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow,
+    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow,
+    InsertPages, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
+    MismatchReason, NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken,
+    RefreshUse, RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store,
+    StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User,
+    UserStatus, Viewer, migration_checksum,
 };
 
 use account_settings::*;
@@ -397,11 +397,17 @@ async fn one_default_membership_per_user(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id,
             is_default: true,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
     }
+    let lock = tx.share_rights(a.id).await.unwrap();
+    let held = tx.rights_of(&lock, u.id, u.id).await.unwrap().unwrap();
+    assert!(held.rights.has(signxline_core::rights::Right::Send));
     let ms = tx.memberships_for_user(u.id).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(ms.len(), 2);
@@ -419,15 +425,18 @@ async fn memberships_ordered_default_first(store: Arc<dyn Store>) {
     put_user(&store, &u).await;
     let mut tx = store.begin().await.unwrap();
     for (x, is_default, role) in [
-        (&a, false, Role::Sender),
-        (&z, true, Role::Admin),
-        (&m, false, Role::Sender),
+        (&a, false, Builtin::Sender),
+        (&z, true, Builtin::Admin),
+        (&m, false, Builtin::Sender),
     ] {
         tx.upsert_membership(&Membership {
             user_id: u.id,
             account_id: x.id,
             is_default,
-            role,
+            profile: role.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -445,9 +454,16 @@ async fn memberships_ordered_default_first(store: Arc<dyn Store>) {
         .await
         .unwrap()
         .iter()
-        .map(|m| m.role)
+        .map(|m| m.profile)
         .collect();
-    assert_eq!(roles, [Role::Admin, Role::Sender, Role::Sender]);
+    assert_eq!(
+        roles,
+        [
+            Builtin::Admin.into(),
+            Builtin::Sender.into(),
+            Builtin::Sender.into()
+        ]
+    );
 }
 
 async fn blob_meta_scoped_to_account(store: Arc<dyn Store>) {
@@ -1022,9 +1038,11 @@ async fn stale_claim_by_the_same_worker_is_lease_lost(store: Arc<dyn Store>) {
 
 // ------------------------------------------------------------------ OAuth
 
-/// `n` seconds from `now()`.
+/// `n` seconds from the first call: the same time for the same `n`, also when
+/// a second passes between two calls.
 fn secs(n: i64) -> OffsetDateTime {
-    now() + time::Duration::seconds(n)
+    static START: std::sync::OnceLock<OffsetDateTime> = std::sync::OnceLock::new();
+    *START.get_or_init(now) + time::Duration::seconds(n)
 }
 
 /// Throwaway bytes in the shape of a sealed secret; no real key or secret.
@@ -1115,7 +1133,10 @@ async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
         user_id: u.id,
         account_id: a.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: crate::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     };
     let mut tx = store.begin().await.unwrap();
     tx.upsert_membership(&member).await.unwrap();
@@ -1614,7 +1635,10 @@ async fn delete_membership_removes_one(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id,
             is_default,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -2779,24 +2803,15 @@ struct Team {
 
 impl Team {
     fn sender(&self) -> Viewer {
-        Viewer {
-            user: self.sender.id,
-            admin: false,
-        }
+        Viewer::new(self.sender.id, false)
     }
 
     fn admin(&self) -> Viewer {
-        Viewer {
-            user: self.admin.id,
-            admin: true,
-        }
+        Viewer::new(self.admin.id, true)
     }
 
     fn other(&self) -> Viewer {
-        Viewer {
-            user: self.other.id,
-            admin: false,
-        }
+        Viewer::new(self.other.id, false)
     }
 }
 
@@ -8535,6 +8550,65 @@ async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
     assert_eq!(read_pages(&store, ids, 1).await, good);
 }
 
+pub async fn new_account_rights(store: Arc<dyn Store>) {
+    let a = account("A");
+    put_account(&store, &a).await;
+    put_account(&store, &a).await;
+    let u = user("member@example.test");
+    put_user(&store, &u).await;
+    let mut tx = store.begin().await.unwrap();
+    for builtin in [
+        crate::Builtin::Admin,
+        crate::Builtin::Sender,
+        crate::Builtin::Viewer,
+    ] {
+        let m = Membership {
+            account_id: a.id,
+            user_id: u.id,
+            is_default: true,
+            status: crate::MemberStatus::Active,
+            profile: builtin.into(),
+            added_at: Some(now()),
+            closed_at: None,
+        };
+        tx.upsert_membership(&m).await.unwrap();
+        assert_eq!(tx.memberships_for_user(u.id).await.unwrap(), [m]);
+    }
+}
+
+pub async fn closed_host(store: Arc<dyn Store>) {
+    a_host_who_leaves_ends_the_visit(store).await;
+}
+
+/// Upgrade fixtures need an account before the rights tables exist.
+pub async fn legacy_account(url: &str, a: &Account) {
+    use sqlx::Connection;
+    const INSERT: &str = "INSERT INTO account (id, name, wrapped_key, settings, created_at)
+                   VALUES ($1, $2, $3, $4, $5)";
+    if url.starts_with("sqlite:") {
+        let mut conn = sqlx::SqliteConnection::connect(url).await.unwrap();
+        sqlx::query(INSERT)
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(crate::time_text::to_json(&a.wrapped_key))
+            .bind(crate::time_text::to_json(&a.settings))
+            .bind(crate::time_text::format(a.created_at))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    } else {
+        let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query(INSERT)
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(sqlx::types::Json(&a.wrapped_key))
+            .bind(sqlx::types::Json(&a.settings))
+            .bind(a.created_at)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+}
 /// Plan 2.1 §11: a template is a row of `envelope` with kind `template`.
 /// Envelope checks and reads find nothing for it; a template list finds it;
 /// its status never changes; a live one is not purged.
@@ -8581,7 +8655,7 @@ async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
         envelope_id: e,
         name: "Contract".into(),
         description: String::new(),
-        changed_by: v.user,
+        changed_by: v.actor,
         changed_at: at,
         last_used_at: None,
     };

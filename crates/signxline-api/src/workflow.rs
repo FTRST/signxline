@@ -364,6 +364,7 @@ pub(crate) fn arm(p: &mut WorkflowRow, now: OffsetDateTime) -> Result<(), ApiErr
 
 pub(crate) fn disarm(p: &mut WorkflowRow) {
     p.phase = "draft".into();
+    p.current_step_id = None;
     p.armed_at = None;
     p.send_due = None;
     p.released_at = None;

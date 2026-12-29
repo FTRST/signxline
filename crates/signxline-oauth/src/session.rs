@@ -77,6 +77,7 @@ const DEVICE_TAG_LEN: usize = 32;
 /// One of the login cookies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CookieKind {
+    Activation,
     /// `__Host-signxline_session`: a login session.
     Session,
     /// `__Host-signxline_pre`: before the password is checked.
@@ -120,6 +121,8 @@ impl CookieKind {
     /// The cookie's name; without `__Host-` when `dev_http`.
     pub fn name(self, dev_http: bool) -> &'static str {
         match (self, dev_http) {
+            (CookieKind::Activation, false) => "__Host-signxline_activation",
+            (CookieKind::Activation, true) => "signxline_activation",
             (CookieKind::Session, false) => "__Host-signxline_session",
             (CookieKind::Session, true) => "signxline_session",
             (CookieKind::PreLogin, false) => "__Host-signxline_pre",
@@ -133,7 +136,7 @@ impl CookieKind {
     pub fn lifetime(self) -> Duration {
         match self {
             CookieKind::Session => SESSION_LIFETIME,
-            CookieKind::PreLogin => PRE_LOGIN_LIFETIME,
+            CookieKind::Activation | CookieKind::PreLogin => PRE_LOGIN_LIFETIME,
             CookieKind::Device => DEVICE_LIFETIME,
         }
     }
@@ -166,6 +169,12 @@ impl CookieKind {
     /// attributes, an empty value and `Max-Age=0`.
     pub fn delete(self, dev_http: bool) -> HeaderValue {
         HeaderValue::from_static(match (self, dev_http) {
+            (CookieKind::Activation, false) => {
+                "__Host-signxline_activation=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax"
+            }
+            (CookieKind::Activation, true) => {
+                "signxline_activation=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"
+            }
             (CookieKind::Session, false) => {
                 "__Host-signxline_session=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax"
             }

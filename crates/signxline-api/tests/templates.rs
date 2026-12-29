@@ -35,6 +35,7 @@ on_both_databases! {
     others_do_not_see_it,
     changed_by_put,
     rename_before_retry,
+upload_and_template_rights, revoked_template_retry,
     put_refuses_by_name,
     put_needs_a_template,
     listed,
@@ -1641,7 +1642,7 @@ async fn bin_move_needs_a_visible_template() {
     assert_eq!(template_row(&e, template_id).await.folder, Folder::Draft);
     // An admin of both accounts, on B's path, doesn't move A's template:
     // the move reads in the path's account only.
-    e.add_member(e.admin_a.id, e.b.id, signxline_store::Role::Admin)
+    e.add_member(e.admin_a.id, e.b.id, signxline_store::Builtin::Admin)
         .await;
     let admin_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
     let path = account_path(e.b.id, "/folders/recyclebin");
@@ -2064,7 +2065,7 @@ async fn template_of_another_account_not_used() {
     let token = e.token_a(&e.sender_a).await;
     let template = create(&e, &token, &definition()).await;
     let user = e.add_user("Bo", "bo@example.test").await;
-    e.add_member(user.id, e.b.id, signxline_store::Role::Admin)
+    e.add_member(user.id, e.b.id, signxline_store::Builtin::Admin)
         .await;
     let other = e.token(&user, e.b.id, &["signature"]).await;
     let filled = json!([{"roleName": "signer", "name": "Bea", "email": "bea@example.test"}]);
@@ -2762,4 +2763,90 @@ async fn template_updates_follow_id_order() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     assert_eq!(*e.faults.used_templates.lock().unwrap(), ids);
+}
+async fn execute(e: &common::Env, sql: &'static str) {
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(sql).execute(&pool).await.unwrap();
+        pool.close().await;
+    } else {
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            e.blob_dir.parent().unwrap().join("db.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query(sql).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+}
+async fn upload_and_template_rights() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &definition()).await;
+    let query = if common::POSTGRES.try_with(Clone::clone).is_ok() {
+        "UPDATE permission_profile SET settings=jsonb_set(settings,'{disableDocumentUpload}','true') WHERE builtin='sender'"
+    } else {
+        "UPDATE permission_profile SET settings=json_set(settings,'$.disableDocumentUpload',json('true')) WHERE builtin='sender'"
+    };
+    execute(&e, query).await;
+    assert_eq!(
+        post(&e, &token, &definition()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&e, &token, &json!({"name":"Empty"})).await.0,
+        StatusCode::CREATED
+    );
+    let body = json!({"templateId":id,"status":"created","templateRoles":[{"roleName":"signer","name":"Bea","email":"bea@example.test"}]});
+    assert_eq!(
+        post_envelope(&e, &token, &body).await.0,
+        StatusCode::CREATED
+    );
+    let composite = json!({"status":"created","compositeTemplates":[{"compositeTemplateId":"1","serverTemplates":[{"sequence":"1","templateId":id}],"inlineTemplates":[{"sequence":"2","recipients":{"signers":[{"recipientId":"1","roleName":"signer","name":"Bea","email":"bea@example.test"}]}}]}]});
+    assert_eq!(
+        post_envelope(&e, &token, &composite).await.0,
+        StatusCode::CREATED
+    );
+    let parts = [(
+        "form-data; name=\"f\"; documentId=1; compositeTemplateId=b".to_owned(),
+        pdf(140),
+    )];
+    assert_eq!(
+        post_multipart(&e, &token, &composite_by_parts(), &parts)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for named in [id, EnvelopeId::new()] {
+        let with_doc = json!({"compositeTemplates":[{"serverTemplates":[{"sequence":"1","templateId":named}],"document":inline_doc(1,&pdf(100))}]});
+        assert_eq!(
+            post_envelope(&e, &token, &with_doc).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    e.add_member(e.sender_a.id, e.a.id, signxline_store::Builtin::Viewer)
+        .await;
+    assert_eq!(get(&e, &token, &id.to_string(), "").await.0, StatusCode::OK);
+    for v in [body, composite, json!({"templateId":EnvelopeId::new()})] {
+        assert_eq!(post_envelope(&e, &token, &v).await.0, StatusCode::FORBIDDEN);
+    }
+}
+
+async fn revoked_template_retry() {
+    use std::sync::atomic::Ordering;
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = create(&e, &token, &definition()).await.to_string();
+    let change = json!({"name":"Blocked"});
+    e.faults.lose_updates.store(1, Ordering::SeqCst);
+    e.faults.pause_retry.store(true, Ordering::SeqCst);
+    let ((status, _), ()) = tokio::join!(put(&e, &token, &id, &change), async {
+        e.faults.reached.notified().await;
+        e.add_member(e.sender_a.id, e.a.id, signxline_store::Builtin::Viewer)
+            .await;
+        e.faults.release.notify_one();
+    });
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(get(&e, &token, &id, "").await.1["name"], "NDA");
 }

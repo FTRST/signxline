@@ -4,6 +4,10 @@ mod page;
 mod wording;
 pub use model::*;
 pub use page::render;
+/// Use the names captured at the time of the action.
+pub fn delegated_event(at: time::OffsetDateTime, action: &str, by: &str) -> String {
+    format!("{} {} — {}", timestamp(at), action, by)
+}
 use signxline_core::layout::{Direction, Metrics};
 use signxline_fonts::Fonts;
 use std::fmt::Write;

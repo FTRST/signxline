@@ -61,11 +61,14 @@ pub async fn issue_visit(
         expires_at: now + TICKET_LIFETIME,
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = crate::access::Check::rest(crate::Operation::ViewsPostAccountConsoleView)
+        .hold(&mut *tx, input.account, Viewer::new(issuer, false), None)
+        .await?;
     let client = tx.hold_integration_key(input.client).await;
     if client.map_err(store_error)?.is_none_or(|k| k.disabled) {
         return Err(ApiError::UserAuthenticationFailed);
     }
-    admit(&mut *tx, &ticket, input.kind).await?;
+    admit(&mut *tx, &ticket, input.kind, &held).await?;
     tx.insert_console_ticket(random::hash(secret.expose()), &ticket)
         .await
         .map_err(store_error)?;
@@ -73,7 +76,7 @@ pub async fn issue_visit(
     tx.append_console_access(&event)
         .await
         .map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok(format!("{origin}/console/open/{}", secret.expose()))
 }
 
@@ -85,16 +88,20 @@ async fn admit(
     tx: &mut dyn Tx,
     ticket: &ConsoleTicket,
     kind: VisitKind,
+    held: &signxline_store::Held,
 ) -> Result<&'static str, ApiError> {
-    let (account, user) = (ticket.account, ticket.issuer);
-    if !tx.hold_member(account, user).await.map_err(store_error)? {
+    let account = ticket.account;
+    if !held.rights.has(signxline_core::rights::Right::Send) {
         return Err(ApiError::UserAuthenticationFailed);
     }
     let Some(target) = ticket.target else {
         return Ok("list");
     };
-    let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
-    let viewer = crate::guard::viewer(user, account, &memberships);
+    let viewer = Viewer {
+        actor: held.actor,
+        owner: held.owner,
+        scope: held.scope,
+    };
     let row = tx
         .get_envelope(
             account,
@@ -161,7 +168,16 @@ pub(super) async fn open(
         started_at: now,
         last_active_at: now,
     };
-    let mut fits = match admit(&mut *tx, &ticket, kind).await {
+    let lock = tx.share_rights(ticket.account).await.map_err(store_error)?;
+    let authority = tx
+        .rights_of(&lock, ticket.issuer, ticket.issuer)
+        .await
+        .map_err(store_error)?;
+    let allowed = match &authority {
+        Some(held) => admit(&mut *tx, &ticket, kind, held).await,
+        None => Err(ApiError::UserAuthenticationFailed),
+    };
+    let mut fits = match allowed {
         Ok(start) => {
             if kind == VisitKind::Console {
                 visit.start_step = start.into();
@@ -190,7 +206,11 @@ pub(super) async fn open(
     tx.append_console_access(&event(&ticket, kind, "open", outcome, now))
         .await
         .map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    match authority {
+        Some(held) => tx.commit_for(held).await,
+        None => tx.commit().await,
+    }
+    .map_err(store_error)?;
     if !fits {
         return Ok(framed(gone(), frames));
     }
@@ -258,9 +278,9 @@ pub(super) async fn reaches(
     user: UserId,
     entry: Entry,
 ) -> Result<bool, ApiError> {
-    if !tx.hold_member(account, user).await.map_err(store_error)? {
+    let Some(rights) = tx.read_rights(account, user).await.map_err(store_error)? else {
         return Ok(false);
-    }
+    };
     let Entry::Visit {
         kind,
         target: Some(target),
@@ -272,8 +292,7 @@ pub(super) async fn reaches(
     if kind == VisitKind::Console {
         return Ok(true);
     }
-    let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
-    let viewer = crate::guard::viewer(user, account, &memberships);
+    let viewer = Viewer::new(user, rights.has(signxline_core::rights::Right::Admin));
     let row = tx
         .get_envelope(
             account,

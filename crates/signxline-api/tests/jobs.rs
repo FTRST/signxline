@@ -33,7 +33,7 @@ use signxline_api::{ApiConfig, BuildId};
 use signxline_core::envelope::Folder;
 use signxline_core::geometry::PageBox;
 use signxline_core::{AccountId, EnvelopeId, JobId};
-use signxline_store::{Account, JobStatus, NewJob, Role};
+use signxline_store::{Account, Builtin, JobStatus, NewJob};
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 
@@ -688,9 +688,9 @@ async fn job_trusts_payload_only_as_the_sender() {
     assert_eq!(truth["senderUserId"], e.sender_a.id.to_string());
 
     let other = e.add_user("Other", "other-sender@example.test").await;
-    e.add_member(other.id, e.a.id, Role::Sender).await;
+    e.add_member(other.id, e.a.id, Builtin::Sender).await;
     let user_b = e.add_user("User B", "user-b@example.test").await;
-    e.add_member(user_b.id, e.b.id, Role::Sender).await;
+    e.add_member(user_b.id, e.b.id, Builtin::Sender).await;
     let with = |key: &str, value: String| {
         let mut payload = truth.clone();
         payload[key] = json!(value);

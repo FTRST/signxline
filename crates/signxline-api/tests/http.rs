@@ -20,7 +20,7 @@ use signxline_api::{
     de_str_or_num,
 };
 use signxline_oauth::AuthError;
-use signxline_store::Role;
+use signxline_store::Builtin;
 use tower::ServiceExt;
 
 /// Path parameters filled in: a fresh GUID, `1`, or `en`.
@@ -39,6 +39,9 @@ fn fill(path: &str) -> String {
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
         .replace("{customFieldId}", "1")
+        .replace("{permissionProfileId}", "1")
+        .replace("{groupId}", "1")
+        .replace("{userId}", &uuid_like())
 }
 
 fn uuid_like() -> String {
@@ -68,10 +71,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 117);
+    assert_eq!(ROUTES.len(), 143);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 117);
+    assert_eq!(ops.len(), 143);
 }
 
 #[tokio::test]
@@ -94,6 +97,8 @@ async fn every_route_is_served() {
         submitted_at: 0,
     };
     let mut tx = e.store.begin().await.unwrap();
+    let group = tx.everyone_group(e.a.id).await.unwrap();
+    let profile = tx.profiles(e.a.id).await.unwrap()[0].id;
     tx.insert_batch(&batch).await.unwrap();
     tx.insert_copy(&batch, 1, signxline_core::EnvelopeId::new(), "{}")
         .await
@@ -113,10 +118,17 @@ async fn every_route_is_served() {
     assert_eq!(status, StatusCode::CREATED, "{made}");
     let template = made["templateId"].as_str().unwrap();
     for (method, path, op) in ROUTES {
-        let path = path
-            .replace("{bulkSendBatchId}", &batch.id.to_string())
-            .replace("{templateId}", template);
-        let uri = account_path(e.a.id, &fill(&path));
+        let uri = account_path(
+            e.a.id,
+            &fill(
+                &path
+                    .replace("{templateId}", template)
+                    .replace("{bulkSendBatchId}", &batch.id.to_string())
+                    .replace("{userId}", &e.admin_a.id.to_string())
+                    .replace("{groupId}", &group.to_string())
+                    .replace("{permissionProfileId}", &profile.to_string()),
+            ),
+        );
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e
             .call(
@@ -331,8 +343,8 @@ async fn caller_viewer_admin_from_role() {
             "/restapi/v2.1/accounts/{accountId}/probe",
             get(|c: Caller| async move {
                 Json(json!({
-                    "user": c.viewer.user.to_string(),
-                    "admin": c.viewer.admin,
+                    "user": c.viewer.actor.to_string(),
+                    "admin": c.viewer.is_admin(),
                     "account": c.account.id.to_string(),
                 }))
             }),
@@ -340,11 +352,12 @@ async fn caller_viewer_admin_from_role() {
         .with_state(e.api.clone());
     // A sender in A who is an admin of B: admin of B gives nothing in A.
     let mixed = e.add_user("Mixed", "mixed@example.test").await;
-    e.add_member(mixed.id, e.a.id, Role::Sender).await;
-    e.add_member(mixed.id, e.b.id, Role::Admin).await;
+    e.add_member(mixed.id, e.a.id, Builtin::Sender).await;
+    e.add_member(mixed.id, e.b.id, Builtin::Admin).await;
     for (user, admin) in [(&e.admin_a, true), (&e.sender_a, false), (&mixed, false)] {
         let token = e.token_a(user).await;
         let req = Request::get(account_path(e.a.id, "/probe"))
+            .extension(signxline_api::Operation::AccountsGetAccount)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();
@@ -392,6 +405,7 @@ fn listed(e: &ApiError) {
         | ApiError::UserAuthenticationFailed
         | ApiError::UserLacksPermissions
         | ApiError::AccountLacksPermissions { .. }
+        | ApiError::UserNotFound
         | ApiError::ResourceNotFound
         | ApiError::InvalidRequestBody { .. }
         | ApiError::UnsupportedMediaType
@@ -562,6 +576,11 @@ async fn error_codes_listed() {
             StatusCode::FORBIDDEN,
         ),
         (
+            ApiError::UserNotFound,
+            "USER_NOT_FOUND",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             ApiError::ResourceNotFound,
             "RESOURCE_NOT_FOUND",
             StatusCode::NOT_FOUND,
@@ -711,8 +730,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 46);
-    assert_eq!(distinct.len(), 46);
+    assert_eq!(ALL_CODES.len(), 47);
+    assert_eq!(distinct.len(), 47);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

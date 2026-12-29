@@ -3,7 +3,6 @@ use super::{
     policy::{Operation, Resource, authorize_console},
     store_error,
 };
-use signxline_store::Role;
 
 #[derive(Serialize)]
 struct MembershipInfo {
@@ -44,7 +43,7 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     let mut accounts = Vec::new();
     for (m, name) in ctx
         .tx
-        .named_memberships(auth.viewer.user)
+        .named_memberships(auth.viewer.actor)
         .await
         .map_err(store_error)?
     {
@@ -55,9 +54,15 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         accounts.push(MembershipInfo {
             id: m.account_id,
             name,
-            role: match m.role {
-                Role::Sender => "sender",
-                Role::Admin => "admin",
+            role: match m.profile {
+                signxline_store::Profile::Builtin(profile) => profile.as_str(),
+                profile if profile.is_admin() => "admin",
+                signxline_store::Profile::Own { rights, .. }
+                    if rights.has(signxline_core::rights::Right::Send) =>
+                {
+                    "sender"
+                }
+                signxline_store::Profile::Own { .. } => "viewer",
             },
         });
     }
@@ -66,6 +71,8 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     if selected.is_some() {
         rights.push(Operation::List.name());
         rights.push(Operation::Create.name());
+        rights.extend_from_slice(super::permissions::OTHER);
+        rights.extend_from_slice(super::permissions::EDIT);
     }
     if accounts.len() > usize::from(selected.is_some()) {
         rights.push("switch");
@@ -76,12 +83,11 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
             if selected.is_none() {
                 return Err(ApiError::UserAuthenticationFailed);
             }
-            rights.extend_from_slice(super::permissions::OTHER);
-            rights.extend_from_slice(super::permissions::EDIT);
             rights.retain(|r| ctx.entry.allows(r));
             Some(step)
         }
     };
+    rights.retain(|r| super::permissions::offered(ctx.rights, r));
     let visit = match (step, selected) {
         (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,
         _ => None,
@@ -126,12 +132,13 @@ pub(super) async fn logout(ctx: &mut Context<'_>, (): ()) -> Result<(), ApiError
 #[derive(Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AccountChoice {
-    account_id: AccountId,
+    pub(super) account_id: AccountId,
 }
 
 pub(super) async fn switch_account(
     ctx: &mut Context<'_>,
     choice: AccountChoice,
+    destination: Option<signxline_store::RightsLock>,
 ) -> Result<Session, ApiError> {
     use signxline_oauth::random;
     authorize_console(
@@ -142,15 +149,19 @@ pub(super) async fn switch_account(
         },
     )
     .await?;
-    if ctx.grant.account_id == Some(choice.account_id)
-        || !ctx
-            .tx
-            .hold_member(choice.account_id, ctx.grant.user_id)
-            .await
-            .map_err(store_error)?
-    {
+    if ctx.grant.account_id == Some(choice.account_id) {
         return Err(ApiError::UserLacksPermissions);
     }
+    let lock = destination.ok_or(ApiError::UserLacksPermissions)?;
+    let user = ctx.grant.user_id;
+    *ctx.held = Some(
+        ctx.tx
+            .rights_of(&lock, user, user)
+            .await
+            .map_err(store_error)?
+            .filter(|h| h.account() == choice.account_id)
+            .ok_or(ApiError::UserLacksPermissions)?,
+    );
     if !ctx
         .tx
         .delete_console_grant(random::hash(ctx.secret.expose()))

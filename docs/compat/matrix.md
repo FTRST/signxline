@@ -15,9 +15,16 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | OAuth: `/oauth/userinfo` fields | Differs | `organization` is left out; `created` is the user's creation time in RFC 3339 with `Z`; `given_name` and `family_name` are split from `name` (D-0126). |
 | OAuth: logout | Differs | Only `response_mode=logout_redirect` with a registered redirect URI redirects; otherwise a plain "signed out" page, never the sign-in page (D-0127). |
 | OAuth: rate limits | Differs | Per process, on sign-in, TOTP and the token address; several processes multiply them. The hourly `/oauth/userinfo` limits are not adopted (D-0128). |
-| REST: addresses and access | Implemented, differs | The 117 operations of [`api/operations.yaml`](../../api/operations.yaml), under `/restapi/v2.1/accounts/{accountId}`, on the hosts of `hosts.rest` only (D-0132). Every operation needs the `signature` scope or gets 401 `USER_AUTHENTICATION_FAILED` (D-0131). The server checks current user status and membership on each request (D-0129). An envelope is visible to its sender and the account's admins only (D-0130), and a template to its owner and the account's admins only (D-0210). |
+| REST: addresses and access | Implemented, differs | The 143 operations of [`api/operations.yaml`](../../api/operations.yaml), under `/restapi/v2.1/accounts/{accountId}`, on the hosts of `hosts.rest` only (D-0132). Every operation needs the `signature` scope or gets 401 `USER_AUTHENTICATION_FAILED` (D-0131). The server checks user status, active membership and API rights on each request (D-0129, D-0320). An envelope is visible to its sender, account admins and authorized agents. Acting for a principal restricts even an admin to that sender (D-0130, D-0326). Templates are visible to their owner and account admins (D-0210). |
 | REST: account | Partly implemented | `GET` of the account returns `accountIdGuid`, `accountName` and `createdDate` only, and with `include_account_settings=true` also `accountSettings`. `include_trial_eligibility` is ignored. |
 | Account settings: `Settings_GetSettings`, `Settings_PutSettings` | Partly implemented, differs | Enforced: `signDateFormat` (six formats), the expiry and reminders of `accountNotification`, `envelopeStampingDefaultValue`, `accessCodeFormat`, `allowBulkSend`, `inSessionEnabled` and six switches in `tabAccountSettings` (D-0351). GET shows some more that are fixed, and leaves out the rest. A PUT of anything that would have no effect is `NOT_IMPLEMENTED_IN_THIS_RELEASE` with the name of the property, and stores nothing (D-0350). Members read, admins write (D-0355). |
+| `UserAuthorization_*`, `UserAuthorizations_*`, `UserAgentAuthorizations_GetAgentUserAuthorizations` | Partly implemented | The principal and admins manage and list grants. On the agent list admins see all grants matching the filters. Others see only those they issued. Use `X-DocuSign-Act-On-Behalf` with Manage, Edit or Send. No Sign, single-envelope shares or legacy shared access (D-0326, D-0327). |
+| `Users_GetUsers`, `Users_PostUsers`, `Users_PutUsers`, `Users_DeleteUsers` | Partly implemented | Members see IDs, names, email and status. Admins invite, update, close and reopen memberships. See [limits and ignored parameters](decisions.md#d-0323-invitations-and-closure). |
+| Account invitations | signxline’s own activation page | `/oauth/activate` accepts a single-use link for seven days. Resending replaces it. Existing users must accept too. Their invitation ID still works in that account after acceptance (D-0324). |
+| `User_GetUser`, `User_PutUser` | Partly implemented | Members can read themselves and change their name. Admins can change profiles and groups. Email is fixed. |
+| `Groups_GetGroups`, `Groups_PostGroups`, `Groups_PutGroups`, `Groups_DeleteGroups` | Partly implemented | Members list groups. Admins manage up to 1,000 custom groups. Everyone and Administrators have automatic membership. Groups cannot grant admin rights. |
+| `Groups_GetGroupUsers`, `Groups_PutGroupUsers`, `Groups_DeleteGroupUsers` | Partly implemented | Members read. Admins change up to 500 members per request. |
+| Permission profiles: `PermissionProfiles_GetPermissionProfiles`, `PermissionProfiles_PostPermissionProfiles`, `PermissionProfiles_GetPermissionProfile`, `PermissionProfiles_PutPermissionProfiles`, `PermissionProfiles_DeletePermissionProfiles` | Partly implemented | Members read. Admins manage custom profiles. Personal and group rights add up. Use `include=user_count` on the list. Add `closed_users` to count closed members. Use `metadata` on the list or a single profile. See [enforced and kept settings](profiles.md). |
 | Tab settings: `TabSettings_GetTabSettings`, `TabSettings_PutSettings` | Partly implemented, differs | The same data as `tabAccountSettings`. `textTabsEnabled`, `checkboxTabsEnabled`, `radioTabsEnabled`, `listTabsEnabled`, `noteTabsEnabled` and `numericalTabsEnabled` stop adding such fields; what is there stays usable (D-0354). |
 | Password rules: `AccountPasswordRules_GetAccountPasswordRules`, `AccountPasswordRules_PutAccountPasswordRules` | Implemented, differs | The strength types, length and characters, checked when the operator sets a password. No expiry, no lockout and no `questionsRequired` (D-0352). |
 | Account custom fields: `AccountCustomFields_GetAccountCustomFields`, `AccountCustomFields_PostAccountCustomFields`, `AccountCustomFields_PutAccountCustomFields`, `AccountCustomFields_DeleteAccountCustomFields` | Implemented, differs | At most 100. Each new envelope gets a copy, and a required one needs a value before the send (D-0353). `apply_to_templates=true` is refused: a template gets no copies, and an envelope made from it gets them when it is created (D-0218). |
@@ -36,7 +43,7 @@ where it knowingly differs. Decisions about undocumented behaviour are in
 | Anchors | Implemented, differs | Every document is searched, whatever `documentId` the tab names; a radio group's anchored radios only in the group's document. `right` alignment takes the anchor's right edge, and `points` is accepted as `pixels`. At most 200 characters an anchor, 100 distinct queries an envelope and 1000 tabs an anchor. An anchor that is not found fails the send, or the draft's preparation, with `ANCHOR_TAB_STRING_NOT_FOUND`, a code taken from a public DocuSign repository, unless the tab ignores it. On a draft, a change of the documents places every anchor again: changes to its first match are kept and taken by every match, those to later matches are lost, and these get new `tabId`s; a tab the caller moved stays as a fixed tab (D-0146, D-0149). |
 | `transformPdfFields` | Implemented, differs | Form fields become tabs when the document is prepared, the type taken from the field's name as the public page describes; the `Docusign` prefix is matched in any case, `eSign` only in that case. Fields of a type signxline doesn't offer fail the document, and a signed document is refused. The tabs go to `assignTabsToRecipientId`, else recipient 1, else the first signer. Adding or deleting a tab that did not come from a transform, or changing such a tab's `tabLabel` or `value`, makes the transformed tabs again, so edits to them are lost and they get new `tabId`s; so does a change of the documents or the recipients of a draft. A value that a field gave the sender's tab of its name is then taken back and comes from the fields again. A widget partly off its page is moved onto it, and an empty one makes no tab unless it has to be filled (D-0147). |
 | Pages and page images | Implemented, differs | Plan 1.4b. Unconverted drafts give `PAGE_IMAGE_NOT_FOUND`. PNG only, no WebP, and `prefer_svg` is ignored. `dpi` 1 to 310, default 94, for both operations. `GET …/pages` carries each image, base64, in `imageBytes`, which the published spec describes as a number of bytes, an inference the maintainer agreed to; it holds at most 10 pages, each at most 1600 pixels wide and 4 million pixels, and 16 MiB of images, and answers whole or fails with `PAGE_IMAGE_NOT_FOUND`. `start_position=thumbnail` is refused; `nocache` and `show_changes` are ignored. When no image slot is free in time the answer is `503` (D-0148). |
-| Form data | Implemented, differs | Plan 1.4b. `GET …/form_data` answers the values as stored, in every state, drafts included. The account setting `allowDataDownload` is always `true` and can't be changed, and there is no sharing: every caller who sees the envelope, its sender or any admin of the account, may read it, where the reference page names the sender, callers the envelope is shared with, and full admins who are its recipients. `prefillFormData` is never answered, as prefill tabs are refused. `DeliveredTime`, `SignedTime` and `DeclinedTime` come only from the times signxline stores, so each is left out until the recipient has viewed, signed or declined. `originalValue` is what the sender had set, also once the signer's value has taken its place. No item has an `errorDetails` (D-0145). |
+| Form data | Implemented, differs | Plan 1.4b. `GET …/form_data` answers the values as stored, in every state, drafts included. The account setting `allowDataDownload` is always `true` and can't be changed. The sender, admins and authorized agents can read form data (D-0326). `prefillFormData` is never answered, as prefill tabs are refused. `DeliveredTime`, `SignedTime` and `DeclinedTime` come only from the times signxline stores, so each is left out until the recipient has viewed, signed or declined. `originalValue` is what the sender had set, also once the signer's value has taken its place. No item has an `errorDetails` (D-0145). |
 | Envelopes from before Plan 1.4b | Differs | Their tabs were ignored, so they have none. A draft is prepared at its next change or its send; a draft that asked for `transformPdfFields` and has a document cannot be sent (`INVALID_REQUEST_PARAMETER` on its first document) until its documents are sent again, as Plan 1.3 did not keep which document asked. A sent envelope keeps its forms as they are, and `GET …/documents` answers a document's `pages` only once a read has stored them (D-0147, D-0149). |
 | PDF worker: platforms | Differs | Linux is the platform: every limit of the worker applies. On macOS and other Unix systems the memory limit is not enforced, and on Windows only the wall clock bounds a child; `serve` starts there only with `render.allow_unenforced_memory_limit` set. Outside Linux, once the binary has changed on disk the server starts no worker child, so renders and sends fail with `500` until a restart; a replacement between the process's start and the hashing at start goes unseen (D-0149). |
 | Custom fields | Implemented | Text and list fields with unique names up to 1000 bytes and positive integer IDs, until the envelope is final, except on drafts in the bin (D-0135). The documented length of a value is not checked. A new envelope also gets the account's fields (D-0353). `required` is enforced for those only; on a field of the envelope's own it is stored without effect. `show` is stored and answered, but the certificate lists no custom fields. |
@@ -126,17 +133,35 @@ lowercase `send` or `save` with the envelope ID, or `cancel`, `error` or
 return as an extension. Account callbacks stay unchanged. See
 [console checks](console-results.md) for example and contract coverage.
 
+## Permission profiles and shared access
+
+Scenarios 24 to 27 use the examples with those numbers. The harness reads
+back the [profile settings](profiles.md), checks that a viewer can create a
+draft through a group, checks a single change and deletes an unused profile.
+
+Example 26 differs by language. Node ignores the form's switches and C#
+sends the original profile. Java randomizes ten switches. Python writes
+its defaults and expects three return values from a method that returns a
+profile. The harness checks the stored result before attributing a fault
+to an example.
+
+Scenario 28 runs example 43 through invitation, activation, authorization
+and the agent's envelope list (D-0326). It leaves out opening the DocuSign
+web app. C# attempts to parse an absent rate-limit reset header during
+lookup, before it checks for null. The table below records only the last
+full run and can predate these scenarios.
+
 ## DocuSign's example programs
 
-The 21 scenarios in Node, Python, Java and C#, with DocuSign's example code
-unchanged (`tests/conformance`, pass rules in D-0184). No example changes account
+The harness runs 28 scenarios in Node, Python, Java and C# with DocuSign's
+example code unchanged (`tests/conformance`, pass rules in D-0184). No example changes account
 settings, so the harness has a check of its own for each SDK. The report keeps it apart,
 and it isn't in the table. Only `make conformance-matrix` writes the block
 below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:a904e71513a4977200db6fdd388fffb24ac343c41016605d92aed3086be051a5`, in dev mode.
+From a full run of the image `sha256:362207eab3a7776d36eada094140eb4591ab24342ae79b8dbb3d69352149432b`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
@@ -162,8 +187,20 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 19 | Delayed routing | pass | pass | pass | pass |
 | 20 | Signing in person | pass | pass | pass | pass |
 | 21 | Document visibility | pass | pass | pass | pass |
+| 22 | Embedded sending | pass | pass | pass | pass |
+| 23 | Embedded console | pass | pass | pass | pass |
+| 24 | Create a permission profile | pass | pass | pass | pass |
+| 25 | Give a group a profile | pass | pass | pass | pass |
+| 26 | Change one profile setting | faulty example | faulty example | faulty example | faulty example |
+| 27 | Delete a permission profile | pass | pass | pass | pass |
+| 28 | Shared access (example 43, web app not run) | pass | pass | pass | faulty example |
 
 - 16, Node: faulty example: the example gives the workflow under a name that its SDK ignores, so the request has no body
+- 26, Node: faulty example: the form supplies no profile name and the example ignores every checkbox
+- 26, Python: faulty example: the worker unpacks the returned profile as a triple after updating it
+- 26, Java: faulty example: the example changes ten fields at random
+- 26, C#: faulty example: the example writes back the profile without changing a setting
+- 28, C#: faulty example: the lookup parses the optional rate limit reset before checking for null. Web app not run
 <!-- conformance:end -->
 
 ## Workflow inputs and client evidence

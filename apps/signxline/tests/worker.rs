@@ -18,7 +18,7 @@ use signxline::worker::{
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, JobId, UserId};
 use signxline_store::{
-    Account, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob, Role,
+    Account, Builtin, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob,
     User, UserStatus, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
@@ -490,10 +490,7 @@ async fn pool_runs_purge_and_sweep() {
         status: UserStatus::Active,
         created_at: now,
     };
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let content = b"%PDF-1.7\nthrowaway".to_vec();
 
     // A draft deleted a day more than the retention ago, with a document.
@@ -534,7 +531,10 @@ async fn pool_runs_purge_and_sweep() {
         user_id: user.id,
         account_id: account.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -648,7 +648,10 @@ async fn account(app: &App) -> (Account, User) {
         user_id: user.id,
         account_id: account.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -660,10 +663,7 @@ async fn account(app: &App) -> (Account, User) {
 /// create enqueues it.
 async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, JobId) {
     let now = whole_millis(OffsetDateTime::now_utc());
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let content = common::pdf_noting("prepared by the job");
     let meta = app
         .blobs
@@ -806,10 +806,7 @@ async fn serve_runs_prepare_jobs() {
     let owner = account(&app).await;
     let (id, job_id) = draft(&owner, &app).await;
     let (account, user) = owner;
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let token = CancellationToken::new();
     let run = serve_jobs(&app, &token);
     let job = tried(&app, job_id).await;
@@ -882,10 +879,7 @@ async fn a_preparation_past_the_wall_limit_is_stored() {
     token.cancel();
     run.await.unwrap().unwrap();
     assert_eq!(job.status, JobStatus::Done, "{:?}", job.last_error);
-    let viewer = Viewer {
-        user: owner.1.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(owner.1.id, false);
     let mut tx = app.store.begin().await.unwrap();
     let prep = tx
         .envelope_prep(

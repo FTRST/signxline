@@ -49,10 +49,7 @@ async fn the_clean_up_covers_signing() {
     store.fail_job(job.id, &lease, "died", true).await.unwrap();
 
     let now = OffsetDateTime::now_utc();
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     let mut tx = store.begin().await.unwrap();
     let rows = tx
         .recipients(
@@ -111,10 +108,7 @@ async fn a_worker_finds_a_lost_lock() {
     let made = e.call(Method::POST, "/envelopes", envelope).await;
     let envelope = made["envelopeId"].as_str().unwrap().parse().unwrap();
     let store = &e.app.store;
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     let then = OffsetDateTime::now_utc() - time::Duration::minutes(2);
     let mut tx = store.begin().await.unwrap();
     let rows = tx
@@ -204,10 +198,7 @@ async fn last_try(e: &Rest) -> (EnvelopeId, Uuid) {
     store.complete_job(job.id, &lease).await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     let rows = tx
         .recipients(
             e.account,
@@ -243,10 +234,7 @@ async fn until_failed(e: &Rest, pool: WorkerPool, envelope: EnvelopeId, mail: Uu
     let stop = CancellationToken::new();
     let run = tokio::spawn(pool.run(stop.clone()));
     let store = &e.app.store;
-    let anyone = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let anyone = Viewer::new(UserId::new(), true);
     for _ in 0..200 {
         let mut tx = store.begin().await.unwrap();
         let row = tx.mail(mail).await.unwrap().unwrap();

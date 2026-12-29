@@ -161,7 +161,8 @@ async fn seal(failed: bool) {
         policy(&s, id, true).await;
     }
     let mut tx = e.store.begin().await.unwrap();
-    assert!(tx.lock_due(&key).await.unwrap().is_none());
+    let lock = tx.share_rights(key.account).await.unwrap();
+    assert!(tx.lock_due(&lock, &key).await.unwrap().is_none());
     tx.rollback().await.unwrap();
     e.clock.set(common::rest::t0() + time::Duration::SECOND);
     let keys =
