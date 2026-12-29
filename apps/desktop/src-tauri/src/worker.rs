@@ -14,9 +14,10 @@ use std::io::{self, BufWriter, Read, Write};
 
 use crate::worker_limits;
 use crate::worker_protocol::{
-    Frame, PROTOCOL_VERSION, Preamble, Request, RequestHeader, TAG_BYTES, TAG_JSON,
-    read_frame_sync, write_frame,
+    Answered, CAP, Frame, PROTOCOL_VERSION, Preamble, Reason, Refusal, Request, RequestHeader,
+    TAG_BYTES, TAG_JSON, read_frame_sync, write_frame,
 };
+use crate::worker_requests::{self, Failure, Outcome};
 
 /// The one argument that makes the app a worker.
 pub const WORKER_FLAG: &str = "--pdf-worker";
@@ -32,6 +33,8 @@ pub const EXIT_REQUEST: u8 = 5;
 pub const EXIT_OUTPUT: u8 = 6;
 /// The header is of another version of the protocol.
 pub const EXIT_VERSION: u8 = 7;
+/// The file built failed its own check.
+pub const EXIT_CHECK: u8 = 8;
 
 /// Whether the app was started as a worker: with exactly one argument, the
 /// flag.
@@ -94,24 +97,52 @@ type Encoded = (Vec<u8>, Vec<Vec<u8>>);
 
 /// Answers a request with the frames that came with it.
 fn answer(request: Request, frames: Vec<Vec<u8>>) -> Result<Encoded, u8> {
-    if frames.len() != request.frames() {
+    if frames.len() != request.frames() || !request.is_valid() {
         return Err(EXIT_REQUEST);
     }
-    match request {
+    let outcome = match request {
         #[cfg(test)]
-        Request::Echo(echo) => tests::echo(echo, frames),
+        Request::Echo(echo) => return tests::echo(echo, frames),
+        Request::Prepare => worker_requests::prepare(first(frames)?),
+        Request::Render { page, width } => worker_requests::render(first(frames)?, page, width),
+        Request::Build(build) => worker_requests::build(build, frames),
+        Request::Verify { space } => worker_requests::verify(first(frames)?, &space),
+    };
+    encode(outcome, CAP)
+}
+
+/// The one frame of a request that has no other.
+fn first(frames: Vec<Vec<u8>>) -> Result<Vec<u8>, u8> {
+    frames.into_iter().next().ok_or(EXIT_REQUEST)
+}
+
+/// Encodes what became of a request. An answer with a frame longer than `cap`
+/// is a refusal: half an answer would only look like a crash.
+fn encode(outcome: Outcome, cap: u64) -> Result<Encoded, u8> {
+    let refusal = |refused: Reason| -> Result<Encoded, u8> {
+        let json = serde_json::to_vec(&Refusal { refused }).map_err(|_| EXIT_OUTPUT)?;
+        Ok((json, Vec::new()))
+    };
+    let (reply, bytes) = match outcome {
+        Ok(answer) => answer,
+        Err(Failure::Refused(reason)) => return refusal(reason),
+        Err(Failure::Exit(code)) => return Err(code),
+    };
+    let json = serde_json::to_vec(&Answered { ok: reply }).map_err(|_| EXIT_OUTPUT)?;
+    let is_over = |body: &Vec<u8>| body.len() as u64 > cap;
+    if is_over(&json) || bytes.iter().any(is_over) {
+        return refusal(Reason::TooLarge);
     }
+    Ok((json, bytes))
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
-    use crate::worker_protocol::{
-        Answer, Answered, Echo, EchoReply, Reason, Refusal, Reply, WorkerFailure,
-    };
+    use crate::worker_protocol::{Answer, Echo, EchoReply, Reply, WorkerFailure};
     use crate::workers::{Deadline, Deadlines, START_MARKER, WorkerCommand, Workers};
 
     /// The last argument of the test worker.
@@ -236,7 +267,7 @@ mod tests {
         }
     }
 
-    fn workers() -> Workers {
+    pub(crate) fn workers() -> Workers {
         Workers::new(command(), Deadlines::all(LONG))
     }
 
@@ -251,8 +282,26 @@ mod tests {
     }
 
     fn reply(answer: Answer) -> EchoReply {
-        let Reply::Echo(reply) = answer.reply;
+        let Reply::Echo(reply) = answer.reply else {
+            panic!("the reply to another request");
+        };
         reply
+    }
+
+    #[test]
+    fn an_answer_over_the_cap_is_refused() {
+        let encoded = |bytes: Vec<Vec<u8>>, cap| encode(Ok((Reply::Rendered, bytes)), cap);
+        let json = br#"{"ok":"rendered"}"#.to_vec();
+        let length = json.len();
+        let cap = length as u64;
+        let too_large = br#"{"refused":"too_large"}"#.to_vec();
+        let refused = Ok((too_large, Vec::new()));
+
+        let fits = vec![vec![0; length]];
+        assert_eq!(encoded(fits.clone(), cap), Ok((json, fits)));
+        assert_eq!(encoded(vec![vec![0; length + 1]], cap), refused);
+        assert_eq!(encoded(Vec::new(), cap - 1), refused);
+        assert_eq!(encode(Err(Failure::Exit(9)), cap), Err(9));
     }
 
     #[test]

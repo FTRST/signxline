@@ -20,6 +20,7 @@ name = "signxline_desktop_lib"
 update-test = []
 
 [dependencies]
+png = "0.18"
 serde = { version = "1", features = ["derive"] }
 semver = "1"
 serde_json = "1"
@@ -48,6 +49,7 @@ nix = { version = "0.31", default-features = false, features = ["signal"] }
 rustix = { version = "1.1", features = ["process", "thread"] }
 
 [dev-dependencies]
+lopdf = { version = "0.47", default-features = false }
 tauri = { version = "2.13", features = ["test"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }

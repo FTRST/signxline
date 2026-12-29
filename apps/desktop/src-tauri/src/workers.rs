@@ -215,7 +215,7 @@ impl Workers {
     ) -> Result<Answer, WorkerFailure> {
         // Before the deadlines below, which panic outside a runtime.
         let handle = Handle::try_current().map_err(|_| WorkerFailure::Crashed)?;
-        if bytes.len() != request.frames() {
+        if bytes.len() != request.frames() || !request.is_valid() {
             return Err(WorkerFailure::Crashed);
         }
         #[cfg(test)]
@@ -411,7 +411,7 @@ async fn write_request(stdin: &mut ChildStdin, json: &[u8], bytes: &[Vec<u8>]) -
 }
 
 /// Reads one answer: a refusal, or a reply of the kind the request asks for
-/// with the bytes frames it names.
+/// with the bytes frames it names. Either must fit the request.
 async fn read_answer<R: AsyncRead + Unpin>(
     stdout: &mut R,
     request: &Request,
@@ -422,7 +422,11 @@ async fn read_answer<R: AsyncRead + Unpin>(
         return Err(WorkerFailure::Crashed);
     };
     if let Ok(Refusal { refused }) = serde_json::from_slice::<Refusal>(&json) {
-        return Err(WorkerFailure::Refused(refused));
+        return Err(if refused.is_sound(request) {
+            WorkerFailure::Refused(refused)
+        } else {
+            WorkerFailure::Crashed
+        });
     }
     let answered: Answered = serde_json::from_slice(&json).map_err(|_| WorkerFailure::Crashed)?;
     if !answered.ok.answers(request) {
@@ -434,6 +438,9 @@ async fn read_answer<R: AsyncRead + Unpin>(
             return Err(WorkerFailure::Crashed);
         };
         bytes.push(body);
+    }
+    if !answered.ok.is_sound(request, &bytes) {
+        return Err(WorkerFailure::Crashed);
     }
     Ok(Answer {
         reply: answered.ok,
@@ -454,4 +461,66 @@ async fn skip_to_marker<R: AsyncRead + Unpin>(stdout: &mut R) -> Result<(), Work
         }
     }
     Err(WorkerFailure::Crashed)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::worker_protocol::{Build, Reason, write_frame};
+
+    /// What the app makes of these frames, as a worker that a document has
+    /// taken over could write them.
+    async fn read(request: &Request, json: &Value, bytes: &[&[u8]]) -> Result<(), WorkerFailure> {
+        let mut out = START_MARKER.to_vec();
+        write_frame(&mut out, TAG_JSON, &serde_json::to_vec(json).unwrap()).unwrap();
+        for body in bytes {
+            write_frame(&mut out, TAG_BYTES, body).unwrap();
+        }
+        read_answer(&mut out.as_slice(), request).await.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_does_not_fit_is_crashed() {
+        let crashed = Err(WorkerFailure::Crashed);
+        let build = Request::Build(Build {
+            items: Vec::new(),
+            space: 2,
+            seconds: 0,
+            id: String::new(),
+        });
+
+        // Refusals: only a build has items, and this one has none.
+        let damaged = json!({ "refused": "damaged" });
+        let refused = Err(WorkerFailure::Refused(Reason::Damaged));
+        assert_eq!(read(&Request::Prepare, &damaged, &[]).await, refused);
+        let unusable = json!({ "refused": { "unusable": { "item": 0 } } });
+        for request in [&Request::Prepare, &build] {
+            assert_eq!(read(request, &unusable, &[]).await, crashed);
+        }
+
+        // A field that isn't in the list.
+        let prepared = |unusable: &[usize]| {
+            let page = json!({ "width": 612.0, "height": 792.0, "rotation": 0 });
+            json!({ "ok": { "prepared": {
+                "pages": [page], "fields": [], "unusable": unusable,
+            } } })
+        };
+        let file: &[&[u8]] = &[b"file"];
+        assert_eq!(read(&Request::Prepare, &prepared(&[]), file).await, Ok(()));
+        let result = read(&Request::Prepare, &prepared(&[0]), file).await;
+        assert_eq!(result, crashed);
+
+        // A space that isn't in the copy.
+        let built = |end: usize| {
+            json!({ "ok": { "built": { "space": {
+                "contents": { "start": 5, "end": end },
+                "byte_range": { "start": 12, "end": 48 },
+            } } } })
+        };
+        let copy: &[&[u8]] = &[b"%PDF <0000> [0          5         11         41] end"];
+        assert_eq!(read(&build, &built(11), copy).await, Ok(()));
+        assert_eq!(read(&build, &built(1000), copy).await, crashed);
+    }
 }

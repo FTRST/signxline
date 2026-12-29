@@ -2,14 +2,19 @@
 #![forbid(unsafe_code)]
 
 mod commands;
+#[doc(hidden)]
+pub mod items;
 mod log;
 mod settings;
+#[cfg(test)]
+mod test_pdfs;
 mod update;
 #[doc(hidden)]
 pub mod worker;
 mod worker_limits;
 #[doc(hidden)]
 pub mod worker_protocol;
+mod worker_requests;
 #[doc(hidden)]
 pub mod workers;
 

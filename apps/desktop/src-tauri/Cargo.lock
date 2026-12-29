@@ -4691,7 +4691,9 @@ dependencies = [
 name = "signxline-desktop"
 version = "0.1.0"
 dependencies = [
+ "lopdf",
  "nix",
+ "png",
  "rustix",
  "semver",
  "serde",

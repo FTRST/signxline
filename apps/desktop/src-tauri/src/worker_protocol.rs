@@ -7,14 +7,17 @@
 //! `{"refused": …}`, then the `B` frames its reply names. A frame longer than
 //! `CAP` is refused from its length alone, before any of its body is read.
 //!
-//! The requests come in Task 4. Until then the only one is `Echo`, which
-//! exists in test builds only.
+//! There are four requests: `prepare`, `render`, `build` and `verify`. Test
+//! builds have one more, `echo`.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
+use signxline_pdf::Space;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::items::{Field, Item, ItemKind, PageSize};
 
 /// The version of the protocol this build speaks. A worker that gets another
 /// one ends without an answer: after an update in place, a new worker can be
@@ -22,7 +25,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// The longest frame, as the server's.
-const CAP: u64 = 256 << 20;
+pub(crate) const CAP: u64 = 256 << 20;
+
+/// The widest page image that can be asked for, in pixels: the longest side
+/// the PDF engine draws.
+const MAX_WIDTH: u32 = 8192;
 
 /// The tag of a JSON frame.
 pub const TAG_JSON: u8 = b'J';
@@ -217,14 +224,67 @@ pub struct Preamble {
 pub enum Request {
     #[cfg(test)]
     Echo(Echo),
+    /// Makes a document ready to be drawn on, and lists its form fields. Its
+    /// frame is the original file.
+    Prepare,
+    /// Draws a page, this many pixels wide. Page numbers start at 1. Its frame
+    /// is the prepared file.
+    Render { page: u32, width: u32 },
+    /// Draws items on the prepared file. Its frames are that file, then the
+    /// PNG of the signature and that of the initials, each only if an item
+    /// uses it.
+    Build(Build),
+    /// Whether a sealed copy still has this space for its seal. Its frame is
+    /// the copy with the seal's digits set back to `0`.
+    Verify { space: Space },
+}
+
+/// What a copy is built from, beside the bytes frames.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    /// In the order in which they are drawn.
+    pub items: Vec<Item>,
+    /// The size of the space for a seal, in bytes; 0 is no seal.
+    pub space: usize,
+    /// The time written with that space, in seconds since 1970.
+    pub seconds: i64,
+    /// The copy's ID, for its metadata.
+    pub id: String,
+}
+
+/// The number of items and the space only.
+impl fmt::Debug for Build {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Build")
+            .field("items", &self.items.len())
+            .field("space", &self.space)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request {
     /// The number of `B` frames that follow the header.
     pub fn frames(&self) -> usize {
-        match *self {
+        match self {
             #[cfg(test)]
             Request::Echo(_) => 1,
+            Request::Prepare | Request::Render { .. } | Request::Verify { .. } => 1,
+            Request::Build(build) => {
+                let uses = |kind: ItemKind| build.items.iter().any(|item| item.kind == kind);
+                let signature = uses(ItemKind::Signature);
+                let initials = uses(ItemKind::Initials);
+                1 + usize::from(signature) + usize::from(initials)
+            }
+        }
+    }
+
+    /// Whether the request may be sent. The app doesn't start a worker for
+    /// one that may not, and a worker doesn't answer it.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Request::Render { width, .. } => (1..=MAX_WIDTH).contains(width),
+            _ => true,
         }
     }
 }
@@ -246,36 +306,126 @@ pub struct Refusal {
 }
 
 /// What a worker answered.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     #[cfg(test)]
     Echo(EchoReply),
+    /// The frame is the prepared file.
+    Prepared {
+        pages: Vec<PageSize>,
+        fields: Vec<Field>,
+        /// The indices of the fields whose value can't be drawn.
+        unusable: Vec<usize>,
+    },
+    /// The frame is the page as a PNG.
+    Rendered,
+    /// The frame is the copy.
+    Built {
+        /// Where its space for a seal is, if one was asked for.
+        space: Option<Space>,
+    },
+    /// No frame follows.
+    Verified { same: bool },
+}
+
+/// Of a document only how much there is.
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(test)]
+            Reply::Echo(reply) => f.debug_tuple("Echo").field(reply).finish(),
+            Reply::Prepared {
+                pages,
+                fields,
+                unusable,
+            } => f
+                .debug_struct("Prepared")
+                .field("pages", &pages.len())
+                .field("fields", &fields.len())
+                .field("unusable", &unusable.len())
+                .finish(),
+            Reply::Rendered => f.write_str("Rendered"),
+            Reply::Built { space } => f.debug_struct("Built").field("space", space).finish(),
+            Reply::Verified { same } => f.debug_struct("Verified").field("same", same).finish(),
+        }
+    }
 }
 
 impl Reply {
     /// The number of `B` frames that follow the answer.
     pub fn frames(&self) -> usize {
-        match *self {
+        match self {
             #[cfg(test)]
             Reply::Echo(_) => 1,
+            Reply::Prepared { .. } | Reply::Rendered | Reply::Built { .. } => 1,
+            Reply::Verified { .. } => 0,
         }
     }
 
-    /// Whether this is the kind of reply the request asks for.
+    /// Whether this is the kind of reply the request asks for. A copy has a
+    /// space for a seal exactly if one was asked for.
     pub fn answers(&self, request: &Request) -> bool {
-        match *request {
+        match (request, self) {
             #[cfg(test)]
-            Request::Echo(_) => match *self {
-                Reply::Echo(_) => true,
-            },
+            (Request::Echo(_), Reply::Echo(_)) => true,
+            (Request::Prepare, Reply::Prepared { .. })
+            | (Request::Render { .. }, Reply::Rendered)
+            | (Request::Verify { .. }, Reply::Verified { .. }) => true,
+            (Request::Build(build), Reply::Built { space }) => space.is_some() == (build.space > 0),
+            _ => false,
+        }
+    }
+
+    /// Whether what this reply says fits the request and the bytes that came
+    /// with it. A document may have taken its worker over, so the app takes no
+    /// index, page or place from it that isn't there.
+    pub fn is_sound(&self, request: &Request, bytes: &[Vec<u8>]) -> bool {
+        match (self, request) {
+            (
+                Reply::Prepared {
+                    pages,
+                    fields,
+                    unusable,
+                },
+                _,
+            ) => {
+                let is_there = |page: u32| (1..=pages.len()).contains(&(page as usize));
+                let mut listed = fields.iter().enumerate();
+                !pages.is_empty()
+                    && listed.all(|(at, field)| field.index == at && is_there(field.page))
+                    && unusable.iter().all(|index| *index < fields.len())
+            }
+            (Reply::Built { space: Some(space) }, Request::Build(build)) => bytes
+                .first()
+                .is_some_and(|copy| is_empty_space(copy, space, build.space)),
+            _ => true,
         }
     }
 }
 
+/// Whether the copy has, at this place, room for `size` bytes that is still
+/// empty, and the byte range that leaves out exactly that: the server's check
+/// (`finished.rs`).
+fn is_empty_space(copy: &[u8], space: &Space, size: usize) -> bool {
+    let digits = copy
+        .get(space.contents.clone())
+        .and_then(|found| found.strip_prefix(b"<"))
+        .and_then(|found| found.strip_suffix(b">"));
+    let (Some(digits), Some(length)) = (digits, size.checked_mul(2)) else {
+        return false;
+    };
+    // `contents` ends in the copy, because it was found there.
+    let (start, end) = (space.contents.start, space.contents.end);
+    let range = format!("[0 {start:10} {end:10} {:10}]", copy.len() - end);
+    digits.len() == length
+        && digits.iter().all(|digit| *digit == b'0')
+        && copy.get(space.byte_range.clone()) == Some(range.as_bytes())
+}
+
 /// Why a worker refused a request: a closed list, so that nothing of a
-/// document's content can come back in one (Task 4 maps the PDF engine's
-/// errors to it).
+/// document's content can come back in one. `worker_requests` maps the PDF
+/// engine's errors to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reason {
@@ -287,6 +437,20 @@ pub enum Reason {
     Layers,
     CannotDraw,
     Unusable { item: usize },
+}
+
+impl Reason {
+    /// Whether the request can be refused for this: only a build has items,
+    /// and only one of its own can be named.
+    pub fn is_sound(&self, request: &Request) -> bool {
+        match (self, request) {
+            #[cfg(test)]
+            (_, Request::Echo(_)) => true,
+            (Reason::Unusable { item }, Request::Build(build)) => *item < build.items.len(),
+            (Reason::Unusable { .. }, _) => false,
+            _ => true,
+        }
+    }
 }
 
 /// Why a call of a worker failed.
@@ -353,6 +517,7 @@ pub struct EchoReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::items::{Choice, Kind, Rect};
 
     fn raw_header(tag: u8, len: u64) -> Vec<u8> {
         let mut out = vec![tag];
@@ -499,5 +664,239 @@ mod tests {
             assert!(serde_json::from_slice::<Refusal>(wrong).is_err());
             assert!(serde_json::from_slice::<Answered>(wrong).is_err());
         }
+    }
+
+    const RECT: Rect = Rect {
+        x: 1.0,
+        y: 2.0,
+        width: 3.0,
+        height: 4.0,
+    };
+
+    fn build(kinds: &[ItemKind], space: usize) -> Build {
+        let item = |kind: &ItemKind| Item {
+            page: 1,
+            rect: RECT,
+            kind: kind.clone(),
+        };
+        Build {
+            items: kinds.iter().map(item).collect(),
+            space,
+            seconds: 0,
+            id: "MARKER-ID".into(),
+        }
+    }
+
+    fn space() -> Space {
+        Space {
+            contents: 10..20,
+            byte_range: 30..40,
+        }
+    }
+
+    #[test]
+    fn debug_shows_no_content() {
+        let text = ItemKind::Text {
+            value: "MARKER-ITEM".into(),
+            multiline: false,
+        };
+        let shown = format!("{text:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+        assert!(shown.contains("11"), "{shown}");
+        let header = RequestHeader {
+            version: PROTOCOL_VERSION,
+            parent: 1,
+            request: Request::Build(build(&[text], 0)),
+        };
+        let shown = format!("{header:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+
+        let field = Field {
+            index: 0,
+            name: "MARKER-NAME".into(),
+            group: "MARKER-GROUP".into(),
+            kind: Kind::Choice {
+                options: vec![Choice {
+                    export: "MARKER-EXPORT".into(),
+                    display: "MARKER-DISPLAY".into(),
+                }],
+                combo: true,
+                multi_select: false,
+            },
+            page: 1,
+            bounds: RECT,
+            value: Some("MARKER-VALUE".into()),
+            read_only: false,
+            required: false,
+        };
+        let button = Kind::Radio {
+            on_state: "MARKER-STATE".into(),
+            checked: true,
+        };
+        let shown = format!("{field:?} {button:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+        let answered = Answered {
+            ok: Reply::Prepared {
+                pages: Vec::new(),
+                fields: vec![field],
+                unusable: vec![0],
+            },
+        };
+        let shown = format!("{answered:?}");
+        assert!(!shown.contains("MARKER"), "{shown}");
+    }
+
+    #[test]
+    fn a_reply_answers_its_own_request_only() {
+        // Each request, and its own reply at the same place.
+        let requests = [
+            Request::Echo(Echo::default()),
+            Request::Prepare,
+            Request::Render { page: 1, width: 1 },
+            Request::Build(build(&[], 0)),
+            Request::Build(build(&[], 1)),
+            Request::Verify { space: space() },
+        ];
+        let replies = [
+            Reply::Echo(EchoReply {
+                env: Vec::new(),
+                open: Vec::new(),
+                limits: Vec::new(),
+            }),
+            Reply::Prepared {
+                pages: Vec::new(),
+                fields: Vec::new(),
+                unusable: Vec::new(),
+            },
+            Reply::Rendered,
+            Reply::Built { space: None },
+            Reply::Built {
+                space: Some(space()),
+            },
+            Reply::Verified { same: false },
+        ];
+        for (asked, request) in requests.iter().enumerate() {
+            for (answered, reply) in replies.iter().enumerate() {
+                let expected = asked == answered;
+                assert_eq!(reply.answers(request), expected, "{request:?}, {reply:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_list_must_fit_its_pages_and_itself() {
+        let field = |index, page| Field {
+            index,
+            name: String::new(),
+            group: format!("#{index}"),
+            kind: Kind::Signature,
+            page,
+            bounds: RECT,
+            value: None,
+            read_only: false,
+            required: false,
+        };
+        let is_sound = |fields: Vec<Field>, unusable: Vec<usize>| {
+            let page = PageSize {
+                width: 612.0,
+                height: 792.0,
+                rotation: 0,
+            };
+            let reply = Reply::Prepared {
+                pages: vec![page.clone(), page],
+                fields,
+                unusable,
+            };
+            reply.is_sound(&Request::Prepare, &[Vec::new()])
+        };
+        assert!(is_sound(Vec::new(), Vec::new()));
+        assert!(is_sound(vec![field(0, 2), field(1, 1)], vec![1]));
+        assert!(!is_sound(vec![field(0, 0)], Vec::new()), "page 0");
+        assert!(!is_sound(vec![field(0, 3)], Vec::new()), "no such page");
+        assert!(!is_sound(vec![field(1, 1)], Vec::new()), "another index");
+        assert!(!is_sound(vec![field(0, 1)], vec![1]), "no such field");
+    }
+
+    #[test]
+    fn a_document_has_a_page() {
+        let reply = Reply::Prepared {
+            pages: Vec::new(),
+            fields: Vec::new(),
+            unusable: Vec::new(),
+        };
+        assert!(!reply.is_sound(&Request::Prepare, &[Vec::new()]));
+    }
+
+    #[test]
+    fn a_space_must_be_in_the_copy_and_empty() {
+        // Four digits are room for two bytes.
+        let copy = "%PDF <0000> [0          5         11         41] end".to_owned();
+        let place = Space {
+            contents: 5..11,
+            byte_range: 12..48,
+        };
+        let is_sound = |copy: &str, space: &Space, size| {
+            let space = Some(space.clone());
+            let request = Request::Build(build(&[], size));
+            Reply::Built { space }.is_sound(&request, &[copy.as_bytes().to_vec()])
+        };
+        assert!(is_sound(&copy, &place, 2));
+        assert!(!is_sound(&copy, &place, 1), "another size");
+        assert!(!is_sound(&copy, &place, usize::MAX), "too large a size");
+        let sealed = copy.replace("<0000>", "<0010>");
+        assert!(!is_sound(&sealed, &place, 2), "not empty");
+        assert!(!is_sound(&format!("{copy} "), &place, 2), "another range");
+        #[allow(clippy::reversed_empty_ranges)]
+        for contents in [5..10, 6..11, 5..1000, 11..5, usize::MAX..usize::MAX] {
+            let space = Space {
+                contents,
+                ..place.clone()
+            };
+            assert!(!is_sound(&copy, &space, 2), "{space:?}");
+        }
+        for byte_range in [12..47, 0..36, 12..1000] {
+            let space = Space {
+                byte_range,
+                ..place.clone()
+            };
+            assert!(!is_sound(&copy, &space, 2), "{space:?}");
+        }
+        let space = Some(place);
+        let request = Request::Build(build(&[], 2));
+        assert!(!Reply::Built { space }.is_sound(&request, &[]), "no copy");
+    }
+
+    #[test]
+    fn only_an_item_of_the_build_is_unusable() {
+        let check = ItemKind::Check { on: true };
+        let request = Request::Build(build(&[check.clone(), check], 0));
+        assert!(Reason::Unusable { item: 1 }.is_sound(&request));
+        assert!(!Reason::Unusable { item: 2 }.is_sound(&request));
+        assert!(!Reason::Unusable { item: 0 }.is_sound(&Request::Prepare));
+        assert!(Reason::Damaged.is_sound(&Request::Prepare));
+    }
+
+    #[test]
+    fn each_image_is_one_frame() {
+        let (signature, initials) = (ItemKind::Signature, ItemKind::Initials);
+        let check = ItemKind::Check { on: true };
+        let frames = |kinds: &[ItemKind]| Request::Build(build(kinds, 0)).frames();
+        assert_eq!(frames(&[]), 1);
+        assert_eq!(frames(std::slice::from_ref(&check)), 1);
+        assert_eq!(frames(&[signature.clone(), signature.clone()]), 2);
+        assert_eq!(frames(&[initials.clone(), check]), 2);
+        assert_eq!(frames(&[initials, signature]), 3);
+    }
+
+    #[test]
+    fn widths_have_a_range() {
+        let render = |width| Request::Render { page: 1, width };
+        for width in [1, 8192] {
+            assert!(render(width).is_valid(), "{width}");
+        }
+        for width in [0, 8193, u32::MAX] {
+            assert!(!render(width).is_valid(), "{width}");
+        }
+        assert!(Request::Prepare.is_valid());
     }
 }
