@@ -1,4 +1,4 @@
-import { banner, button, expect, framed, test, type App } from "./fixture";
+import { banner, button, drawn, expect, framed, test, type App } from "./fixture";
 
 const shows = async (app: App, scope: string) => {
   for (const text of ["localhost:", "Example Admin", "Example Co", "0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01", "Example App", scope]) {
@@ -20,6 +20,7 @@ for (const frame of [false, true]) {
     await expect(app.getByRole("heading", { name: "People", exact: true })).toBeVisible();
     await button(app, "Continue").click();
     await expect(button(app, "Continue")).toHaveCount(0);
+    await drawn(app);
     await button(app, "Review before sending").click();
     const send = button(app, "Send now");
     await expect(send).toBeVisible();
