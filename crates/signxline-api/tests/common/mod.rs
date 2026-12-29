@@ -128,6 +128,27 @@ pub struct Env {
     pub renderer: Arc<renderer::LocalRenderer>,
 }
 
+/// Start the job with a rights change pending. SQLite waits at begin.
+pub async fn during_rights_change(e: &Env, job: impl Future<Output = ()>) {
+    let mut tx = e.store.begin().await.unwrap();
+    tx.change_rights(e.a.id).await.unwrap();
+    e.faults.order.lock().unwrap().clear();
+    if POSTGRES.try_with(|_| ()).is_ok() {
+        // Keep the change open until the job has discovered its account.
+        *e.faults.pause_at.lock().unwrap() = vec!["share_rights", "lock_due", "hold_copy"];
+        tokio::pin!(job);
+        tokio::select! {
+            () = &mut job => panic!("job skipped its claim"),
+            () = e.faults.reached.notified() => {}
+        }
+        assert_eq!(e.faults.order.lock().unwrap().last(), Some(&"share_rights"));
+        e.faults.release.notify_one();
+        tokio::join!(biased; &mut job, async { tx.commit().await.unwrap() });
+    } else {
+        tokio::join!(biased; job, async { tx.commit().await.unwrap() });
+    }
+}
+
 /// The build of the REST state in tests.
 pub const TEST_BUILD: &str = "test-build-1";
 
@@ -1162,6 +1183,7 @@ pub struct Faults {
     pub deliveries: AtomicUsize,
     /// Calls of `lock_connect_config`.
     pub config_locks: AtomicUsize,
+    pub order: Mutex<Vec<&'static str>>,
     pub pause_at: Mutex<Vec<&'static str>>,
     pub reached: Notify,
     pub envelope_locks: AtomicUsize,
@@ -1182,7 +1204,21 @@ pub struct Faults {
 }
 
 impl Faults {
-    async fn pause(&self, method: &str) {
+    async fn pause(&self, method: &'static str) {
+        if matches!(
+            method,
+            "share_rights"
+                | "rights_of"
+                | "lock_envelope"
+                | "lock_due"
+                | "hold_copy"
+                | "copy_account"
+                | "insert_download_session"
+                | "hold_console_login"
+        ) {
+            self.order.lock().unwrap().push(method);
+        }
+
         let pause = {
             let mut at = self.pause_at.lock().unwrap();
             let hit = at.contains(&method);
@@ -1229,6 +1265,7 @@ impl Faults {
             insert_envelope_calls: AtomicUsize::new(0),
             deliveries: AtomicUsize::new(0),
             config_locks: AtomicUsize::new(0),
+            order: Mutex::default(),
             pause_at: Mutex::default(),
             reached: Notify::new(),
             envelope_locks: AtomicUsize::new(0),
@@ -1403,6 +1440,7 @@ macro_rules! fault_tx {
                 binding: [u8; 32],
                 now: OffsetDateTime,
             ) -> Result<Option<LoginSession>, StoreError> {
+                self.faults.pause("hold_console_login").await;
                 let login = self.inner.hold_console_login(binding, now).await?;
                 if let Some((clock, delta)) = self.faults.advance_on_login.lock().unwrap().take() {
                     clock.advance(delta);
@@ -1707,7 +1745,8 @@ forward_tx! { BulkTx,
 lock_bulk_account(account:AccountId)->Result<(),StoreError>;
 insert_batch(batch:&signxline_store::BulkBatch)->Result<(),StoreError>;
 insert_copy(batch:&signxline_store::BulkBatch,ordinal:i32,child:EnvelopeId,copy:&str)->Result<(),StoreError>;
-hold_copy(child:EnvelopeId)->Result<Option<(signxline_store::BulkBatch,signxline_store::BulkCopy)>,StoreError>;
+copy_account(child:EnvelopeId)->Result<Option<AccountId>,StoreError>;
+hold_copy(lock:&RightsLock,child:EnvelopeId)->Result<Option<(signxline_store::BulkBatch,signxline_store::BulkCopy)>,StoreError>;
 settle_copy(child:EnvelopeId,error:Option<&str>,at:i64)->Result<(),StoreError>;
 bulk_report(owner:signxline_store::Owner,batch:Uuid)->Result<Option<(signxline_store::BulkBatch,Vec<signxline_store::BulkCopy>)>,StoreError>;
 missing_copies(limit:i64)->Result<Vec<(AccountId,EnvelopeId)>,StoreError>;
@@ -1746,7 +1785,8 @@ forward_tx! { AccountSettingsTx,
 forward_tx! { WorkflowTx,
 notice_cursor(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid)->Result<Option<signxline_store::NoticeCursor>,StoreError>;
 save_notice(account: AccountId,id:EnvelopeId,guid:signxline_core::RecipientIdGuid,cursor:Option<&signxline_store::NoticeCursor>)->Result<(),StoreError>;
-lock_due(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
+lock_due(lock:&RightsLock,key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
+due_under_envelope_lock(key:&signxline_store::DueKey)->Result<Option<signxline_store::DueRow>,StoreError>;
 allocate_due(key:&signxline_store::DueKey)->Result<i64,StoreError>;
 save_due(row:&signxline_store::DueRow)->Result<(),StoreError>;
 take_due(row:&signxline_store::DueRow)->Result<bool,StoreError>;
@@ -1819,7 +1859,8 @@ fault_tx! {
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
     named_memberships(user: UserId) -> Result<Vec<(Membership,String)>, StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
-    hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
+    membership_accounts_any_status(user:UserId)->Result<Vec<AccountId>,StoreError>;
+    set_membership_default(user:UserId, account:AccountId, value:bool)->Result<(),StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
     get_blob_meta(account: AccountId, id: BlobId) -> Result<Option<BlobMeta>, StoreError>;
     delete_membership(user: UserId, account: AccountId) -> Result<bool, StoreError>;
@@ -1872,7 +1913,7 @@ fault_tx! {
     append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
     delete_console_grant(secret:[u8;32])->Result<bool,StoreError>;
     insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
-    console_grant(secret:[u8;32], now:OffsetDateTime)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
+    console_grant(secret:[u8;32], now:OffsetDateTime,lock:bool)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
 
     insert_auth_request(request: &AuthRequest) -> Result<(), StoreError>;
     get_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)

@@ -113,7 +113,7 @@ releases), `a_bulk_copy_without_the_right_fails_with_its_reason`,
 `accepted_copies_go_on_when_the_account_turns_bulk_off`, and the lock order of each job
 against `change_rights`.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 4: Permission profiles
 

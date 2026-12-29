@@ -1704,16 +1704,31 @@ impl Tx for SqliteTx {
         .collect()
     }
 
-    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError> {
-        let held = sqlx::query(
-            "SELECT 1 FROM app_user u JOIN membership m ON m.status = 'active' AND m.user_id = u.id
-             WHERE u.id = ?1 AND m.account_id = ?2 AND u.status = 'active'",
-        )
-        .bind(user.to_string())
-        .bind(account.to_string())
-        .fetch_optional(&mut *self.tx)
-        .await?;
-        Ok(held.is_some())
+    async fn membership_accounts_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<AccountId>, StoreError> {
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT account_id FROM membership WHERE user_id=?1")
+                .bind(user.to_string())
+                .fetch_all(&mut *self.tx)
+                .await?;
+        rows.iter().map(|s| crate::time_text::id(s)).collect()
+    }
+
+    async fn set_membership_default(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+        value: bool,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE membership SET is_default=?3 WHERE user_id=?1 AND account_id=?2")
+            .bind(user.to_string())
+            .bind(account.to_string())
+            .bind(value)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
     }
 
     async fn insert_blob_meta(&mut self, b: &BlobMeta) -> Result<(), StoreError> {
@@ -2557,6 +2572,7 @@ impl Tx for SqliteTx {
         &mut self,
         secret: [u8; 32],
         now: OffsetDateTime,
+        _lock: bool,
     ) -> Result<Option<ConsoleGrant>, StoreError> {
         let q = sqlx::query(
             "SELECT scope, session_hash, user_id, account_id, expires_at

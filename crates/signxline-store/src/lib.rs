@@ -215,10 +215,17 @@ pub trait Tx:
         &mut self,
         user: UserId,
     ) -> Result<Vec<(Membership, String)>, StoreError>;
-    /// Whether `user` is active and a member of `account`. If so, neither can
-    /// end before this transaction does.
-    async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
-
+    /// Discover only the account IDs for ordered rights locking.
+    async fn membership_accounts_any_status(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<AccountId>, StoreError>;
+    async fn set_membership_default(
+        &mut self,
+        user: UserId,
+        account: AccountId,
+        value: bool,
+    ) -> Result<(), StoreError>;
     async fn insert_blob_meta(&mut self, meta: &BlobMeta) -> Result<(), StoreError>;
     async fn get_blob_meta(
         &mut self,
@@ -482,6 +489,7 @@ pub trait Tx:
         &mut self,
         secret: [u8; 32],
         now: OffsetDateTime,
+        lock: bool,
     ) -> Result<Option<ConsoleGrant>, StoreError>;
 
     /// Stores a validated authorization request, bound to the session whose

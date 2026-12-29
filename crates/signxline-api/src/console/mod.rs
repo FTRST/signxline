@@ -279,10 +279,21 @@ async fn dispatch(
         let before_body = request.is_some();
         let result = async {
             let policy::Entered {
+                destination,
                 secret,
                 grant,
                 entry,
-            } = policy::authenticate(&mut *tx, &headers, door, now).await?;
+            } = policy::authenticate(
+                &mut *tx,
+                &headers,
+                door,
+                now,
+                match op {
+                    Operation::Switch(c) => Some(c.account_id),
+                    _ => None,
+                },
+            )
+            .await?;
             event.visit_kind = Some(entry.kind());
             event.client = entry.client();
             event.actor = Some(grant.user_id);
@@ -452,7 +463,8 @@ async fn dispatch(
                 }
                 Operation::Switch(choice) => {
                     let mut response =
-                        Json(session::switch_account(&mut ctx, choice).await?).into_response();
+                        Json(session::switch_account(&mut ctx, choice, destination).await?)
+                            .into_response();
                     ctx.access.account = ctx.grant.account_id;
                     response.headers_mut().insert(
                         "set-cookie",
@@ -593,6 +605,7 @@ async fn dispatch(
                             &headers,
                             door,
                             state.oauth.clock.now(),
+                            None,
                         )
                         .await
                         .is_ok()

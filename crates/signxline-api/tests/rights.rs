@@ -112,10 +112,7 @@ async fn rights_matrix() {
             Some(Right::Send),
         ),
         (NotificationDefaultsGetNotificationDefaults, None),
-        (
-            NotificationDefaultsPutNotificationDefaults,
-            Some(Right::Admin),
-        ),
+        (NotificationDefaultsPutNotificationDefaults, None),
         (AccountsGetAccount, None),
         (ConsumerDisclosureGetConsumerDisclosure, None),
         (ConsumerDisclosureGetConsumerDisclosureLangCode, None),

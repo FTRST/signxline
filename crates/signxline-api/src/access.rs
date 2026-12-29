@@ -25,6 +25,8 @@ pub(crate) fn least(op: Operation) -> Need {
         | EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition
         | EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition
         | NotificationDefaultsGetNotificationDefaults
+        // Not supported here: everybody gets the same answer.
+        | NotificationDefaultsPutNotificationDefaults
         | AccountsGetAccount
         | ConsumerDisclosureGetConsumerDisclosure
         | ConsumerDisclosureGetConsumerDisclosureLangCode
@@ -87,8 +89,7 @@ pub(crate) fn least(op: Operation) -> Need {
         | RecipientsPostRecipientTabs
         | RecipientsPutRecipientTabs
         | RecipientsDeleteRecipientTabs => Need::Right(Right::Send),
-        NotificationDefaultsPutNotificationDefaults
-        | ConsumerDisclosurePutConsumerDisclosure
+        ConsumerDisclosurePutConsumerDisclosure
         | ConnectGetConnectConfigs
         | ConnectPostConnectConfiguration
         | ConnectPutConnectConfiguration
@@ -154,7 +155,7 @@ impl Check {
             Err(ApiError::UserLacksPermissions)
         }
     }
-    pub async fn hold(
+    pub async fn hold_current(
         self,
         tx: &mut dyn Tx,
         account: AccountId,
@@ -167,6 +168,16 @@ impl Check {
             .map_err(store_error)?
             .ok_or(ApiError::UserLacksPermissions)?;
         self.require(held.rights)?;
+        Ok(held)
+    }
+
+    pub async fn hold(
+        self,
+        tx: &mut dyn Tx,
+        account: AccountId,
+        v: Viewer,
+    ) -> Result<Held, ApiError> {
+        let held = self.hold_current(tx, account, v).await?;
         if v.is_admin() && held.scope != v.scope {
             return Err(ApiError::UserLacksPermissions);
         }

@@ -279,10 +279,8 @@ impl Edit {
         match self {
             Self::SetSubject { .. } | Self::SetMessage { .. } => "messages",
             Self::Notices { .. } => "notices",
-            Self::AddFile { .. }
-            | Self::ReplaceFile { .. }
-            | Self::RemoveFile { .. }
-            | Self::OrderFiles { .. } => "files",
+            Self::AddFile { .. } | Self::ReplaceFile { .. } => "files",
+            Self::RemoveFile { .. } | Self::OrderFiles { .. } => "organize",
             Self::Person(_) | Self::RemovePerson { .. } => "people",
             Self::Place(_) => "place",
             Self::Duplicate(_) => "duplicate",

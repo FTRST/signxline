@@ -139,7 +139,17 @@ async fn protected_download() {
         )
         .await
     };
+    s.env.faults.order.lock().unwrap().clear();
     let sent = from_sender().await;
+    assert_eq!(
+        *s.env.faults.order.lock().unwrap(),
+        [
+            "share_rights",
+            "rights_of",
+            "lock_envelope",
+            "insert_download_session"
+        ]
+    );
     assert_eq!(sent.body["step"], "ready");
     let member = async |profile: signxline_store::Builtin, status| {
         let mut tx = s.state.api.store.begin().await.unwrap();
@@ -157,7 +167,17 @@ async fn protected_download() {
     member(Builtin::Viewer, MemberStatus::Active).await;
     assert_eq!(from_sender().await.body["step"], "ready");
     assert_eq!(file(&sent.cookie(), "1").await.status, 200);
-    member(Builtin::Sender, MemberStatus::Closed).await;
+    let store = s.env.store.clone();
+    let user = sender.id;
+    s.env.faults.set_after_rollback(0, async move {
+        let mut tx = store.begin().await.unwrap();
+        tx.change_rights(a).await.unwrap();
+        let mut m = tx.memberships_for_user(user).await.unwrap().remove(0);
+        m.status = MemberStatus::Closed;
+        tx.upsert_membership(&m).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    assert!(file(&sent.cookie(), "1").await.status.is_client_error());
     assert_eq!(from_sender().await.error(), "unknown_link");
     assert_eq!(file(&sent.cookie(), "1").await.status, 401);
     member(Builtin::Sender, MemberStatus::Active).await;

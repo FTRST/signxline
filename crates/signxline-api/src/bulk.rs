@@ -34,7 +34,7 @@ use crate::write::millis;
 
 mod worker;
 pub use worker::bulk_job;
-pub(crate) use worker::finish_copy;
+pub(crate) use worker::{claim_copy, copy_authority, finish_copy};
 
 /// The most copies in a list.
 pub const MAX_COPIES: usize = 1000;

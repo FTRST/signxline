@@ -11,6 +11,7 @@ use signxline_store::TabRow;
 pub(super) const EDIT: &[&str] = &[
     "save",
     "files",
+    "organize",
     "people",
     "messages",
     "notices",
@@ -59,7 +60,7 @@ impl Entry {
             "list" | "create" | "history" | "download" | "move" | "restore" | "void" | "resend" => {
                 account
             }
-            "files" => account || sender && s.documents && (prepare || s.header),
+            "files" | "organize" => account || sender && s.documents && (prepare || s.header),
             "people" => account || sender && people,
             "messages" | "notices" => account || sender && (prepare || s.header),
             "place" => account || sender && !prepare,

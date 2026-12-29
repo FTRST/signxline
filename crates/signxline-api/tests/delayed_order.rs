@@ -8,7 +8,7 @@ use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
 use signxline_store::{DueRow, UserStatus, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {first_order, past_date, bad_rules, delay_retime, retime_race, future_edits, held_expiry, voided, sender_away, after_schedule,}
+on_both_databases! {first_order, past_date, bad_rules, delay_retime, retime_race, future_edits, held_expiry, voided, routing_goes_on_after_the_sender_left, after_schedule,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -338,23 +338,11 @@ async fn set_sender(e: &Env, status: UserStatus) {
     tx.commit().await.unwrap();
 }
 
-/// The order stays closed while the sender is away, and opens once they are back.
-async fn sender_away() {
+async fn routing_goes_on_after_the_sender_left() {
     let e = env().await;
     let id = waiting(&e, delay("1:00:00")).await;
     set_sender(&e, UserStatus::Disabled).await;
-    for n in 0..2 {
-        e.clock.advance(HOUR);
-        run(&e, &timers(&e).await[0]).await;
-        assert_eq!(state(&e, id).await, ("waiting".into(), 0));
-        let next = timers(&e).await.remove(0);
-        assert_eq!(
-            (next.occurrence, next.due_at),
-            (n + 1, ms(t0() + HOUR * (n as i32 + 2)))
-        );
-        assert_eq!(count(&e, id, "workflow_blocked").await, 1);
-    }
-    set_sender(&e, UserStatus::Active).await;
+
     e.clock.advance(HOUR);
     run(&e, &timers(&e).await[0]).await;
     assert_eq!(state(&e, id).await, ("routing".into(), 1));

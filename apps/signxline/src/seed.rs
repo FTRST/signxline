@@ -4,7 +4,7 @@
 //! changes nothing. A seed holds no client secret (`integration-key secret
 //! add` makes those) and no HMAC key (`POST /connect/secret` does).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use serde::Deserialize;
@@ -357,6 +357,75 @@ async fn seed_connect(
     Ok(Outcome::Updated)
 }
 
+async fn seed_accounts(tx: &mut dyn Tx, seed: &SeedFile) -> Result<BTreeSet<AccountId>, SeedError> {
+    let mut accounts: BTreeSet<_> = seed
+        .accounts
+        .iter()
+        .map(|a| a.id)
+        .chain(seed.memberships.iter().map(|m| m.account))
+        .chain(seed.integration_keys.iter().map(|k| k.account))
+        .chain(seed.connect_configs.iter().map(|c| c.account))
+        .collect();
+    let users: HashSet<_> = seed
+        .users
+        .iter()
+        .map(|u| u.id)
+        .chain(seed.memberships.iter().map(|m| m.user))
+        .collect();
+    for user in users {
+        accounts.extend(tx.membership_accounts_any_status(user).await?);
+    }
+    Ok(accounts)
+}
+
+struct PreparedPassword {
+    previous: Option<Secret>,
+    replacement: Option<Secret>,
+}
+
+// Argon2 runs between transactions. Check the old hash again before writing.
+async fn prepare_passwords(
+    app: &App,
+    seed: &SeedFile,
+) -> Result<HashMap<UserId, PreparedPassword>, SeedError> {
+    let mut prepared = HashMap::new();
+    if seed.users.iter().all(|u| u.password.is_none()) {
+        return Ok(prepared);
+    }
+    let mut tx = app.store.begin().await?;
+    for id in seed_accounts(&mut *tx, seed).await? {
+        if tx.get_account(id).await?.is_some() {
+            tx.change_rights(id).await?;
+        }
+    }
+    let mut checks = Vec::new();
+    for u in &seed.users {
+        if let Some(password) = &u.password {
+            let previous = tx.get_user(u.id).await?.and_then(|u| u.password_hash);
+            checks.push((u.id, password, previous));
+        }
+    }
+    tx.rollback().await?;
+    for (id, password, previous) in checks {
+        let same = previous
+            .as_ref()
+            .is_some_and(|h| verify_password(h, password.expose()));
+        let replacement = if same {
+            None
+        } else {
+            Some(hash_password(password)?)
+        };
+        prepared.insert(
+            id,
+            PreparedPassword {
+                previous,
+                replacement,
+            },
+        );
+    }
+    Ok(prepared)
+}
+
 /// Applies the seed in one transaction: on any error nothing is written. An
 /// existing account keeps its key; an existing user whose seed entry has no
 /// password keeps its password. An existing integration key must match its
@@ -382,23 +451,40 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         }
         connect.push((c, connect_row(c, now, allow_private)?));
     }
+    let mut passwords = prepare_passwords(app, seed).await?;
     let mut tx = app.store.begin().await?;
+    let accounts = seed_accounts(&mut *tx, seed).await?;
+    let mut created = HashSet::new();
+    for &id in &accounts {
+        if tx.get_account(id).await?.is_none() {
+            // Its rights row is created with the account.
+            let Some(a) = seed.accounts.iter().find(|a| a.id == id) else {
+                continue;
+            };
+            tx.upsert_account(&Account {
+                id,
+                name: a.name.clone(),
+                wrapped_key: app.keys.new_account_key().1,
+                settings: serde_json::json!({}),
+                created_at: now,
+            })
+            .await?;
+            created.insert(id);
+        }
+        tx.change_rights(id).await?;
+    }
 
     for a in &seed.accounts {
-        let outcome = match tx.get_account(a.id).await? {
-            None => {
-                tx.upsert_account(&Account {
-                    id: a.id,
-                    name: a.name.clone(),
-                    wrapped_key: app.keys.new_account_key().1,
-                    settings: serde_json::json!({}),
-                    created_at: now,
-                })
-                .await?;
-                Outcome::Created
-            }
-            Some(existing) if existing.name == a.name => Outcome::Unchanged,
-            Some(mut existing) => {
+        let outcome = if created.remove(&a.id) {
+            Outcome::Created
+        } else {
+            let mut existing = tx
+                .get_account(a.id)
+                .await?
+                .ok_or_else(|| SeedError::Parse("account disappeared".into()))?;
+            if existing.name == a.name {
+                Outcome::Unchanged
+            } else {
                 existing.name = a.name.clone();
                 tx.upsert_account(&existing).await?;
                 Outcome::Updated
@@ -432,14 +518,28 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
     let mut new_passwords = Vec::new();
     for u in &seed.users {
         check_email(&u.email)?;
-        let outcome = match tx.get_user(u.id).await? {
+        let current = tx.get_user(u.id).await?;
+        let mut replacement = None;
+        if let Some(password) = &u.password {
+            let prepared = passwords
+                .remove(&u.id)
+                .ok_or_else(|| SeedError::Parse("duplicate password in seed".into()))?;
+            if current.as_ref().and_then(|u| u.password_hash.as_ref()) != prepared.previous.as_ref()
+            {
+                return Err(SeedError::Parse("password changed during seed".into()));
+            }
+            replacement = prepared.replacement;
+            if replacement.is_some() {
+                new_passwords.push((u, password));
+            }
+        }
+        let outcome = match current {
             None => {
-                new_passwords.extend(u.password.as_ref().map(|p| (u, p)));
                 tx.upsert_user(&User {
                     id: u.id,
                     email: u.email.clone(),
                     name: u.name.clone(),
-                    password_hash: u.password.as_ref().map(hash_password).transpose()?,
+                    password_hash: replacement,
                     status: UserStatus::Active,
                     created_at: now,
                 })
@@ -453,16 +553,9 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                     existing.name = u.name.clone();
                     changed = true;
                 }
-                if let Some(password) = &u.password {
-                    let same = existing
-                        .password_hash
-                        .as_ref()
-                        .is_some_and(|h| verify_password(h, password.expose()));
-                    if !same {
-                        new_passwords.push((u, password));
-                        existing.password_hash = Some(hash_password(password)?);
-                        changed = true;
-                    }
+                if replacement.is_some() {
+                    existing.password_hash = replacement;
+                    changed = true;
                 }
                 if changed {
                     tx.upsert_user(&existing).await?;
@@ -487,28 +580,41 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         if tx.get_account(m.account).await?.is_none() {
             return Err(unknown("the account"));
         }
-        let existing = tx
-            .memberships_any_status(m.user)
-            .await?
-            .into_iter()
-            .find(|x| x.account_id == m.account);
-        let mut wanted = existing.clone().unwrap_or(Membership {
-            user_id: m.user,
-            account_id: m.account,
-            is_default: m.default,
-            profile: m.role.into(),
-            status: signxline_store::MemberStatus::Active,
-            added_at: Some(now),
-            closed_at: None,
-        });
-        wanted.is_default = m.default;
-        let outcome = match existing {
-            Some(x) if x == wanted => Outcome::Unchanged,
+        let members = tx.memberships_any_status(m.user).await?;
+        if m.default {
+            for other in members
+                .iter()
+                .filter(|x| x.is_default && x.account_id != m.account)
+            {
+                if !accounts.contains(&other.account_id) {
+                    return Err(SeedError::Parse(
+                        "default account changed during seed".into(),
+                    ));
+                }
+                tx.set_membership_default(m.user, other.account_id, false)
+                    .await?;
+            }
+        }
+        let outcome = match members.iter().find(|x| x.account_id == m.account) {
+            Some(x) if x.is_default == m.default => Outcome::Unchanged,
             Some(_) => Outcome::Updated,
-            None => Outcome::Created,
+            None => {
+                tx.upsert_membership(&Membership {
+                    user_id: m.user,
+                    account_id: m.account,
+                    is_default: false,
+                    profile: m.role.into(),
+                    status: signxline_store::MemberStatus::Active,
+                    added_at: Some(now),
+                    closed_at: None,
+                })
+                .await?;
+                Outcome::Created
+            }
         };
-        if !matches!(outcome, Outcome::Unchanged) {
-            tx.upsert_membership(&wanted).await?;
+        if matches!(outcome, Outcome::Updated) || matches!(outcome, Outcome::Created) && m.default {
+            tx.set_membership_default(m.user, m.account, m.default)
+                .await?;
         }
         report.add(outcome);
     }

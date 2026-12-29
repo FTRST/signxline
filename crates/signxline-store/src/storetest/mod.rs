@@ -1035,9 +1035,11 @@ async fn stale_claim_by_the_same_worker_is_lease_lost(store: Arc<dyn Store>) {
 
 // ------------------------------------------------------------------ OAuth
 
-/// `n` seconds from `now()`.
+/// `n` seconds from the first call: the same time for the same `n`, also when
+/// a second passes between two calls.
 fn secs(n: i64) -> OffsetDateTime {
-    now() + time::Duration::seconds(n)
+    static START: std::sync::OnceLock<OffsetDateTime> = std::sync::OnceLock::new();
+    *START.get_or_init(now) + time::Duration::seconds(n)
 }
 
 /// Throwaway bytes in the shape of a sealed secret; no real key or secret.

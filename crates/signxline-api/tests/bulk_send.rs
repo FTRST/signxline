@@ -3,7 +3,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {bulk_switched_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
+on_both_databases! {a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -322,6 +322,48 @@ async fn lost_ack() {
         );
     }
     assert_eq!(e.envelope_count().await, 3);
+}
+
+async fn a_bulk_copy_without_the_right_fails_with_its_reason() {
+    let e = env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let batch = submit(&e, &token, 1).await;
+    let store = e.store.clone();
+    let (user, account) = (e.sender_a.id, e.a.id);
+    // Revoke between the first claim and committing the staged files.
+    e.api.blobs.before_next_put(async move {
+        let mut tx = store.begin().await.unwrap();
+        tx.change_rights(account).await.unwrap();
+        let mut member = tx.memberships_for_user(user).await.unwrap().remove(0);
+        member.profile = signxline_store::Builtin::Viewer.into();
+        tx.upsert_membership(&member).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    let jobs = e.faults.enqueued("bulk.copy");
+    signxline_api::jobs::bulk_job(&e.api, &jobs[0].1.payload, false)
+        .await
+        .unwrap();
+    let path = account_path(
+        e.a.id,
+        &format!("/bulk_send_batch/{}", batch["batchId"].as_str().unwrap()),
+    );
+    let (_, _, v) = e
+        .call(
+            "BulkSendV2Batch_GetBulkSendBatchStatus",
+            Method::GET,
+            &path,
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(e.envelope_count().await, 1);
+    assert_eq!(v["failed"], "1", "{v}");
+    assert!(
+        v["bulkErrors"][0]["errorMessage"]
+            .as_str()
+            .unwrap()
+            .starts_with("USER_LACKS_PERMISSIONS")
+    );
 }
 
 async fn mixed_results() {
@@ -662,7 +704,7 @@ async fn reprepare() {
 
 /// Off: no list is tested or sent. The lists stay, and what was accepted goes
 /// out.
-async fn bulk_switched_off() {
+async fn accepted_copies_go_on_when_the_account_turns_bulk_off() {
     let e = env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let batch = submit(&e, &token, 2).await;
@@ -687,9 +729,23 @@ async fn bulk_switched_off() {
     assert_eq!(e.faults.enqueued("bulk.copy").len(), 2);
 
     for job in &jobs {
-        signxline_api::jobs::bulk_job(&e.api, &job.1.payload, false)
-            .await
-            .unwrap();
+        during_rights_change(&e, async {
+            signxline_api::jobs::bulk_job(&e.api, &job.1.payload, false)
+                .await
+                .unwrap();
+        })
+        .await;
+        let calls = e.faults.order.lock().unwrap();
+        let claims = calls.iter().filter(|&&m| m == "hold_copy").count();
+        assert!(claims >= 3, "{calls:?}");
+        assert_eq!(
+            calls
+                .windows(4)
+                .filter(|w| *w == ["copy_account", "share_rights", "hold_copy", "rights_of"])
+                .count(),
+            claims,
+            "{calls:?}"
+        );
     }
     let status = format!("/bulk_send_batch/{}", batch["batchId"].as_str().unwrap());
     let status = account_path(e.a.id, &status);

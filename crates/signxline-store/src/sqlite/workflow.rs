@@ -88,7 +88,21 @@ impl WorkflowTx for SqliteTx {
         }
         Ok(())
     }
-    async fn lock_due(&mut self, key: &DueKey) -> Result<Option<DueRow>, StoreError> {
+    async fn lock_due(
+        &mut self,
+        lock: &crate::RightsLock,
+        key: &DueKey,
+    ) -> Result<Option<DueRow>, StoreError> {
+        self.locks.check(lock)?;
+        if key.account != lock.account() {
+            return Ok(None);
+        }
+        self.due_under_envelope_lock(key).await
+    }
+    async fn due_under_envelope_lock(
+        &mut self,
+        key: &DueKey,
+    ) -> Result<Option<DueRow>, StoreError> {
         let owner = sqlx::query("SELECT id FROM envelope WHERE account_id=?1 AND id=?2")
             .bind(key.account.to_string())
             .bind(key.envelope.to_string())

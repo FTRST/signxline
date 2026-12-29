@@ -18,7 +18,7 @@ use time::Duration;
 use tower::ServiceExt;
 
 on_both_databases! {
-    disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
+    login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
     full_slots, crowded_draft, long_lists, upload_room, one_review, abandoned_review,
@@ -483,6 +483,63 @@ fn hooked_login(e: &common::Env) -> Router {
     }))
 }
 
+async fn login_lock_order() {
+    let e = env().await;
+    let c = login_cookie(&e, Duration::hours(8)).await;
+    e.faults.order.lock().unwrap().clear();
+    let r = send(&hooked_login(&e), "/console/login", &c, None, None).await;
+    assert!(r.status().is_redirection());
+    assert_eq!(
+        *e.faults.order.lock().unwrap(),
+        ["share_rights", "hold_console_login", "rights_of"]
+    );
+}
+
+async fn organize_without_upload() {
+    let e = common::env_pdf().await;
+    let app = routes(&e);
+    let (c, _) = signed_in(&e, &app).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id=e.create_envelope(&token,&json!({"status":"created","documents":[common::inline_doc(1,&common::pdf::letter_hello()),common::inline_doc(2,&common::pdf::letter_hello())]})).await;
+    let query = if common::POSTGRES.try_with(Clone::clone).is_ok() {
+        "UPDATE permission_profile SET settings=jsonb_set(settings,'{disableDocumentUpload}','true') WHERE builtin='sender'"
+    } else {
+        "UPDATE permission_profile SET settings=json_set(settings,'$.disableDocumentUpload',json('true')) WHERE builtin='sender'"
+    };
+    execute(&e, query).await;
+    let s: Value =
+        serde_json::from_str(&body(send(&app, "/console/api/session", &c, None, None).await).await)
+            .unwrap();
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    for r in [&s, &snap] {
+        let rights = r["rights"].as_array().unwrap();
+        assert!(rights.contains(&json!("organize")));
+        assert!(!rights.contains(&json!("files")));
+    }
+    for (edit, status) in [
+        (json!({"op":"addFile","handle":"unused"}), 403),
+        (
+            json!({"op":"replaceFile","id":"2","handle":"unused","deleteIds":[]}),
+            403,
+        ),
+        (json!({"op":"orderFiles","ids":["2","1"]}), 200),
+        (json!({"op":"removeFile","id":"2","deleteIds":[]}), 200),
+    ] {
+        let snap = console_snapshot(&app, &c, &s, id).await;
+        let r = write(
+            &app,
+            &c,
+            &s,
+            "PATCH",
+            &format!("envelopes/{id}"),
+            snap["revision"].as_str(),
+            &json!({"edits":[edit]}),
+        )
+        .await;
+        assert_eq!(r.status(), status, "{}", body(r).await);
+    }
+}
+
 async fn issue_deadlines() {
     let e = env().await;
     let app = hooked_login(&e);
@@ -766,6 +823,11 @@ async fn old_tab() {
     if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1 FOR UPDATE")
+            .bind(e.b.id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
         let pid: i32 = sqlx::query_scalar(
             "DELETE FROM membership WHERE user_id=$1 AND account_id=$2 RETURNING pg_backend_pid()",
         )
@@ -801,6 +863,11 @@ async fn old_tab() {
         e.add_member(e.sender_a.id, e.b.id, Builtin::Admin).await;
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1 FOR UPDATE")
+            .bind(e.b.id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
         let pid: i32 = sqlx::query_scalar(
             "UPDATE membership SET profile_id=(SELECT id FROM permission_profile WHERE account_id=$2 AND builtin='sender') WHERE user_id=$1 AND account_id=$2
              RETURNING pg_backend_pid()",

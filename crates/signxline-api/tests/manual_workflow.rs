@@ -445,7 +445,7 @@ async fn included() {
     );
 }
 
-/// It goes out in the sender's name, so not once they have left.
+/// An admin can release a routing step after the sender leaves.
 async fn sender_gone() {
     let e = env().await;
     let t = e.token_a(&e.sender_a).await;
@@ -456,15 +456,13 @@ async fn sender_gone() {
     let target = Target::new(&e.api, &writer, id, None);
     let sender = Fresh::load(&target).await.unwrap().envelope.sender_user_id;
     let admin = e.token_a(&e.admin_a).await;
-    for (status, want) in [(UserStatus::Disabled, 400), (UserStatus::Active, 200)] {
-        let mut tx = e.store.begin().await.unwrap();
-        let mut user = tx.get_user(sender).await.unwrap().unwrap();
-        user.status = status;
-        tx.upsert_user(&user).await.unwrap();
-        tx.commit().await.unwrap();
-        let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
-        assert_eq!(got.0, want, "{got:?}");
-    }
+    let mut tx = e.store.begin().await.unwrap();
+    let mut user = tx.get_user(sender).await.unwrap().unwrap();
+    user.status = UserStatus::Disabled;
+    tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
+    assert_eq!(got.0, 200, "{got:?}");
     assert_eq!(invitations(&e), 1);
 }
 

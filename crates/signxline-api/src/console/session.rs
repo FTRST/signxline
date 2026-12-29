@@ -132,12 +132,13 @@ pub(super) async fn logout(ctx: &mut Context<'_>, (): ()) -> Result<(), ApiError
 #[derive(Clone, Copy, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct AccountChoice {
-    account_id: AccountId,
+    pub(super) account_id: AccountId,
 }
 
 pub(super) async fn switch_account(
     ctx: &mut Context<'_>,
     choice: AccountChoice,
+    destination: Option<signxline_store::RightsLock>,
 ) -> Result<Session, ApiError> {
     use signxline_oauth::random;
     authorize_console(
@@ -151,33 +152,16 @@ pub(super) async fn switch_account(
     if ctx.grant.account_id == Some(choice.account_id) {
         return Err(ApiError::UserLacksPermissions);
     }
-    if !ctx
-        .tx
-        .memberships_for_user(ctx.grant.user_id)
-        .await
-        .map_err(store_error)?
-        .iter()
-        .any(|m| m.account_id == choice.account_id)
-    {
-        return Err(ApiError::UserLacksPermissions);
-    }
+    let lock = destination.ok_or(ApiError::UserLacksPermissions)?;
+    let user = ctx.grant.user_id;
     *ctx.held = Some(
-        crate::access::Check::console(crate::access::Need::Member)
-            .hold(
-                ctx.tx,
-                choice.account_id,
-                signxline_store::Viewer::new(ctx.grant.user_id, false),
-            )
-            .await?,
+        ctx.tx
+            .rights_of(&lock, user, user)
+            .await
+            .map_err(store_error)?
+            .filter(|h| h.account() == choice.account_id)
+            .ok_or(ApiError::UserLacksPermissions)?,
     );
-    if !ctx
-        .tx
-        .hold_member(choice.account_id, ctx.grant.user_id)
-        .await
-        .map_err(store_error)?
-    {
-        return Err(ApiError::UserLacksPermissions);
-    }
     if !ctx
         .tx
         .delete_console_grant(random::hash(ctx.secret.expose()))

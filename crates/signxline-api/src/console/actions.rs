@@ -111,7 +111,7 @@ impl Confirm {
     ) -> Result<(), ApiError> {
         let now = state.oauth.clock.now();
         let policy::Entered { grant, entry, .. } =
-            policy::authenticate(tx, &self.headers, self.door, now).await?;
+            policy::authenticate(tx, &self.headers, self.door, now, None).await?;
         if entry != self.seal.entry {
             return Err(ApiError::UserLacksPermissions);
         }

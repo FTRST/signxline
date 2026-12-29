@@ -3,7 +3,7 @@ use super::*;
 use crate::jobs::JobFailure;
 use crate::write::{Target, WriteError, Writer, audit_effect, audit_rows, write_audit_rows};
 use signxline_core::{BlobId, PageId, RecipientIdGuid, TabId};
-use signxline_store::{BlobMeta, TabOrigin, Viewer};
+use signxline_store::{BlobMeta, BulkCopy, Held, RightsLock, TabOrigin, Viewer};
 use std::collections::{BTreeMap, HashMap};
 
 pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(), JobFailure> {
@@ -25,9 +25,39 @@ pub async fn bulk_job(state: &ApiState, payload: &Value, last: bool) -> Result<(
         .map_err(|_| JobFailure::Retry("Cannot settle bulk copy".into()))
 }
 
+pub(crate) async fn claim_copy(
+    tx: &mut dyn Tx,
+    child: EnvelopeId,
+) -> Result<Option<(BulkBatch, BulkCopy, RightsLock)>, ApiError> {
+    let Some(account) = tx.copy_account(child).await.map_err(store_error)? else {
+        return Ok(None);
+    };
+    let lock = tx.share_rights(account).await.map_err(store_error)?;
+    Ok(tx
+        .hold_copy(&lock, child)
+        .await
+        .map_err(store_error)?
+        .map(|(batch, row)| (batch, row, lock)))
+}
+
+pub(crate) async fn copy_authority(
+    tx: &mut dyn Tx,
+    lock: &RightsLock,
+    owner: Owner,
+) -> Result<Held, ApiError> {
+    use signxline_core::rights::Right;
+    tx.rights_of(lock, owner.user, owner.user)
+        .await
+        .map_err(store_error)?
+        .filter(|h| {
+            h.account() == owner.account && h.rights.has(Right::Send) && h.rights.has(Right::Bulk)
+        })
+        .ok_or(ApiError::UserLacksPermissions)
+}
+
 async fn settle(state: &ApiState, child: EnvelopeId, error: Option<&str>) -> Result<(), ApiError> {
     let mut tx = begin(state).await?;
-    let Some((batch, _)) = tx.hold_copy(child).await.map_err(store_error)? else {
+    let Some((batch, _, _)) = claim_copy(&mut *tx, child).await? else {
         return Ok(());
     };
     finish_copy(&mut *tx, state, &batch, child, error).await?;
@@ -74,7 +104,7 @@ pub(crate) async fn finish_copy(
 
 async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
     let mut tx = begin(state).await?;
-    let Some((batch, row)) = tx.hold_copy(child).await.map_err(store_error)? else {
+    let Some((batch, row, lock)) = claim_copy(&mut *tx, child).await? else {
         return Ok(());
     };
     let owner = batch.owner;
@@ -102,13 +132,7 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         .ok_or(ApiError::UserLacksPermissions)?;
     let mut writer = Writer::user(account, viewer, user.name);
     writer.bulk = true;
-    if !tx
-        .hold_member(owner.account, owner.user)
-        .await
-        .map_err(store_error)?
-    {
-        return Err(ApiError::UserLacksPermissions);
-    }
+    copy_authority(&mut *tx, &lock, owner).await?;
     if existing.is_none() {
         let source = Target::new(state, &writer, batch.source, None);
         let mut rows = Gathered::read_in(&mut *tx, &source)
@@ -249,7 +273,11 @@ async fn stage_and_insert(
         staged.insert(meta.id, new);
     }
     let mut tx = begin(state).await?;
-    if tx.hold_copy(id).await.map_err(store_error)?.is_none()
+    let Some((current, _, lock)) = claim_copy(&mut *tx, id).await? else {
+        return Ok(false);
+    };
+    if current.id != batch.id
+        || current.owner != batch.owner
         || tx
             .get_envelope(a, id, &v)
             .await
@@ -258,9 +286,7 @@ async fn stage_and_insert(
     {
         return Ok(false);
     }
-    if !tx.hold_member(a, v.actor).await.map_err(store_error)? {
-        return Err(ApiError::UserLacksPermissions.into());
-    }
+    let held = copy_authority(&mut *tx, &lock, batch.owner).await?;
     let f = &mut rows.fresh;
     f.envelope.id = id;
     f.envelope.created_at = target.now;
@@ -372,7 +398,7 @@ async fn stage_and_insert(
     );
     let audit = audit_rows(target, None, vec![(event, EnvelopeStatus::Created)])?;
     write_audit_rows(&mut *tx, target, &audit).await?;
-    tx.commit()
+    tx.commit_for(held)
         .await
         .map_err(|e| WriteError::AtCommit(store_error(e)))?;
     Ok(true)

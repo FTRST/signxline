@@ -110,7 +110,8 @@ async fn pause_and_resume() {
     assert_eq!(s.count(id, "workflow_release").await, 1);
 }
 
-/// What was signed counts, though the sender has left. Nobody else is invited.
+/// What was signed counts, though the sender has left, and an admin may let
+/// the envelope go on.
 async fn disabled_at_finish() {
     let s = signing().await;
     let id = paused(&s).await;
@@ -122,15 +123,17 @@ async fn disabled_at_finish() {
         .add_member(other.id, s.env.a.id, signxline_store::Builtin::Admin)
         .await;
     let token = s.env.token_a(&other).await;
-    for (status, want) in [(UserStatus::Disabled, 400), (UserStatus::Active, 200)] {
-        let mut tx = s.env.store.begin().await.unwrap();
-        let mut user = tx.get_user(sender).await.unwrap().unwrap();
-        user.status = status;
-        tx.upsert_user(&user).await.unwrap();
-        tx.commit().await.unwrap();
-        if want == 400 {
-            assert_eq!(finish(&s, &first).await.body["step"], "done");
-        }
+    let mut tx = s.env.store.begin().await.unwrap();
+    let mut user = tx.get_user(sender).await.unwrap().unwrap();
+    user.status = UserStatus::Disabled;
+    tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(finish(&s, &first).await.body["step"], "done");
+    let done = s.recipients(id).await;
+    assert!(done.iter().any(|r| r.completed_at.is_some()));
+    assert!(s.mails().await.is_empty());
+    // One invitation, however often it is released.
+    for (want, invited) in [(200, 1), (400, 0)] {
         let path = common::rest::account_path(s.env.a.id, &format!("/envelopes/{id}"));
         let body = json!({"workflow":{"workflowStatus":"in_progress"}});
         let host = common::rest::REST_HOST;
@@ -139,9 +142,7 @@ async fn disabled_at_finish() {
             .send(host, Method::PUT, &path, Some(&token), Some(&body))
             .await;
         assert_eq!(got.0, want);
-        let done = s.recipients(id).await;
-        assert!(done.iter().any(|r| r.completed_at.is_some()));
-        assert_eq!(s.mails().await.len(), usize::from(want == 200));
+        assert_eq!(s.mails().await.len(), invited);
     }
 }
 

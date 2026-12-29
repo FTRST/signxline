@@ -965,9 +965,65 @@ async fn seed_again(config: signxline::config::Config) {
     };
     tx.upsert_membership(&member).await.unwrap();
     tx.commit().await.unwrap();
-    seed.memberships[0].default = false;
-    seed.memberships[1].default = true;
-    apply_seed(&app, &seed).await.unwrap();
+    // Only the destination is listed. The old default must be locked too.
+    seed.accounts.clear();
+    seed.memberships.remove(0);
+    seed.memberships[0].default = true;
+    seed.users[0].name = "Renamed".into();
+    seed.users[0].password = None;
+    if url.starts_with("sqlite:") {
+        let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER preserve_member BEFORE UPDATE OF profile_id,status,added_at,closed_at
+             ON membership BEGIN SELECT RAISE(ABORT,'rewrote membership'); END",
+        )
+        .execute(&mut c)
+        .await
+        .unwrap();
+        apply_seed(&app, &seed).await.unwrap();
+    } else {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM account_rights WHERE account_id=$1 FOR UPDATE",
+        )
+        .bind(A2)
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+        let mut run = std::pin::pin!(apply_seed(&app, &seed));
+        let blocked = async {
+            let waiting = "SELECT EXISTS(SELECT FROM pg_stat_activity
+                           WHERE $1 = ANY(pg_blocking_pids(pid)))";
+            while !sqlx::query_scalar::<_, bool>(waiting)
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            {}
+        };
+        tokio::select! {
+            result = &mut run => panic!("seed did not wait for rights: {result:?}"),
+            () = blocked => {}
+        }
+        // A1 precedes A2, and both must precede the user's name change.
+        let first: Option<String> = sqlx::query_scalar(
+            "SELECT account_id FROM account_rights WHERE account_id=$1 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(A1)
+        .fetch_optional(&mut *blocker)
+        .await
+        .unwrap();
+        assert!(first.is_none());
+        sqlx::query("SELECT id FROM app_user WHERE id=$1 FOR SHARE NOWAIT")
+            .bind(U1)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        blocker.commit().await.unwrap();
+        run.await.unwrap();
+        pool.close().await;
+    }
     let mut tx = app.store.begin().await.unwrap();
     member.is_default = false;
     assert!(

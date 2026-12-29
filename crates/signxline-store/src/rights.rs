@@ -128,6 +128,11 @@ pub(crate) struct Locks {
     transaction: std::sync::Arc<()>,
     shared: Vec<AccountId>,
 }
+impl RightsLock {
+    pub(crate) fn account(&self) -> AccountId {
+        self.0
+    }
+}
 impl Locks {
     pub fn check(&self, lock: &RightsLock) -> Result<(), StoreError> {
         if std::sync::Arc::ptr_eq(&self.transaction, &lock.1) {
@@ -165,6 +170,9 @@ pub struct Held {
     pub(crate) lock: RightsLock,
 }
 impl Held {
+    pub fn lock(&self) -> &RightsLock {
+        &self.lock
+    }
     pub fn account(&self) -> AccountId {
         self.lock.0
     }

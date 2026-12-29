@@ -324,24 +324,44 @@ async fn serve(
         .await
         .map_err(|_| ApiError::Internal)??;
 
-        // Only a committed, completed envelope can reach this write. In particular
-        // a preview cannot change the head being signed by a completion worker.
-        if sealed {
+        // Preparation can outlive a grant, even for a preview.
+        if sealed || t.writer.check.is_some() {
             let mut tx = state.store.begin().await.map_err(store_error)?;
-            if !tx.lock_envelope(a, v, id).await.map_err(store_error)? {
+            let mut current = *v;
+            let held = if let Some(check) = t.writer.check {
+                let h = check.hold_current(&mut *tx, a, *v).await?;
+                if download.is_none() {
+                    current.scope = h.scope;
+                }
+                Some(h)
+            } else {
+                None
+            };
+            if !tx
+                .lock_envelope(a, &current, id)
+                .await
+                .map_err(store_error)?
+            {
                 return Err(ApiError::EnvelopeDoesNotExist);
             }
-            t.stamp();
-            append_audit(
-                &mut *tx,
-                &t,
-                vec![(
-                    audit_effect("downloaded", Default::default()),
-                    EnvelopeStatus::Completed,
-                )],
-            )
-            .await?;
-            tx.commit().await.map_err(store_error)?;
+            // A preview must leave the head being signed alone.
+            if sealed {
+                t.stamp();
+                append_audit(
+                    &mut *tx,
+                    &t,
+                    vec![(
+                        audit_effect("downloaded", Default::default()),
+                        EnvelopeStatus::Completed,
+                    )],
+                )
+                .await?;
+            }
+            match held {
+                Some(h) => tx.commit_for(h).await,
+                None => tx.commit().await,
+            }
+            .map_err(store_error)?;
         }
         return Ok(attachment(name, mime, bytes));
     }

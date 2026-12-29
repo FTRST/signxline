@@ -173,6 +173,7 @@ pub(super) fn door(uri: &axum::http::Uri) -> Result<Door, ApiError> {
 }
 
 pub(super) struct Entered {
+    pub destination: Option<signxline_store::RightsLock>,
     pub secret: Secret,
     pub grant: ConsoleGrant,
     pub entry: Entry,
@@ -183,6 +184,7 @@ pub(super) async fn authenticate(
     headers: &HeaderMap,
     door: Door,
     now: OffsetDateTime,
+    switch: Option<signxline_core::AccountId>,
 ) -> Result<Entered, ApiError> {
     use ApiError::UserAuthenticationFailed as Denied;
     if let Door::Visit(id) = door {
@@ -197,6 +199,7 @@ pub(super) async fn authenticate(
             return Err(Denied);
         }
         return Ok(Entered {
+            destination: None,
             entry: super::visit::entry(&visit)?,
             grant: ConsoleGrant {
                 // A login's scope has no colon.
@@ -210,11 +213,12 @@ pub(super) async fn authenticate(
         });
     }
     let secret = console::credential(headers).ok_or(Denied)?;
-    let grant = console::checked_grant(tx, &secret, now)
+    let (grant, destination) = console::checked_grant(tx, &secret, now, switch)
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;
     Ok(Entered {
+        destination,
         secret,
         grant,
         entry: Entry::Normal,
