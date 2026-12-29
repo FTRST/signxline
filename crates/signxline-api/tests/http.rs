@@ -406,6 +406,7 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::SourceRefused { .. }
         | ApiError::RevisionRequired
         | ApiError::ReceiptConflict
         | ApiError::RevisionChanged

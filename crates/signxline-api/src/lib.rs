@@ -41,6 +41,7 @@ pub mod guard;
 pub mod host;
 pub mod hosted;
 pub mod html_definition;
+pub mod html_intake;
 pub mod intake;
 pub mod jobs;
 pub mod json;

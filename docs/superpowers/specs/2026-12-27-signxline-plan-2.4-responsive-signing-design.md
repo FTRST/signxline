@@ -783,6 +783,36 @@ Each step names its tests; the plan's tasks follow this order.
    repeats and sorted before the reader checks the names and the row stores
    them joined by commas. Every refusal names the field's path
    (`documents[0].htmlDefinition.maxScreenWidth`), never its value.
+
+   Settled in Task 6, the read on create (`crates/signxline-api/src/html_intake.rs`;
+   our choices where the public pages are silent): an HTML source is laid
+   out on US Letter with one-inch margins in an 11-point serif face, in
+   English when `<html lang>` is absent. The request's tabs whose
+   `documentId` names an HTML-source document are taken out before the other
+   tabs are checked and are given to the reader as marker tabs; a tab there
+   whose type has no spot kind is 400 naming its `documentId`, one without
+   `tabLabel` 400 naming `tabLabel`. Each placed tab, from a tag or a marker,
+   then goes through the same tab rules as JSON tabs, with `documentId`,
+   `pageNumber`, `xPosition` and `yPosition` from the layout and its anchor
+   fields cleared. A rule's refusal of a tag's field names the spot in the
+   source (`documents[0].htmlDefinition.source field "city".maxLength`)
+   instead of the internal item path; a marker tab keeps its own path
+   (`textTabs[0]`). The reader's own refusals are `INVALID_REQUEST_PARAMETER`
+   with a message naming the place and the reader's text (the tag, attribute,
+   kind or the sender's tab label), cut at 300 characters: a new error
+   variant, `SourceRefused`, since the other messages carry a path only. A
+   worker that is busy or cannot start is `503` as elsewhere; a layout past
+   its CPU, wall clock, memory or reply cap is `UNABLE_TO_LOAD_DOCUMENT` with
+   the document's ID; a crash or protocol fault is a server error. The source
+   is stored as sent with `fileExtension` `html` as the document's source;
+   the PDF is the document, and a create with `status: sent` prepares that
+   PDF (the HTML never reaches the converter). The resolved document stored
+   is `{"version": 1, "filled": …, "spots": [{"id", "tabLabel",
+   "recipientId", "page", "x", "y", "width", "height"}]}`; tags and
+   attributes passed over are logged by name at `info`. A tab without
+   `documentId` and with an `anchorString` is searched on the laid-out PDF
+   as on any other document. `Documents_PutDocuments` and a draft's
+   documents are the next step of Task 6.
 7. **The four operations.** `api/operations.yaml`, `make api`, routes, the
    route count in `tests/http.rs`, an arm each in
    `apps/signxline/tests/isolation.rs`. Tests: shapes; draft and sent; hidden

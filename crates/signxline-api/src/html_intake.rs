@@ -1,0 +1,429 @@
+//! Reading the HTML sources of new documents (Plan 2.4 spec §3, §4, §13.4
+//! item 6): each `documents[].htmlDefinition` source is read and laid out in
+//! the render worker when the envelope is created; the document is then
+//! stored as a converted one (the source as sent, the bytes the PDF) with its
+//! resolved document, and its tabs are placed where the layout put them.
+//!
+//! - The request's tabs whose `documentId` names an HTML-source document are
+//!   taken out before the other tabs are checked ([`take_marker_tabs`]): each
+//!   is placed by its `{{"tabLabel": …}}` marker, so its position fields don't
+//!   apply. A tab of such a document whose type is outside the ten spot kinds
+//!   is `INVALID_REQUEST_PARAMETER` naming it; so is one without `tabLabel`.
+//! - The sender's problems with a source are `INVALID_REQUEST_PARAMETER`
+//!   naming the place in the source (or the tab) and what is wrong
+//!   ([`ApiError::SourceRefused`]); a layout the worker could not finish is
+//!   `UNABLE_TO_LOAD_DOCUMENT` with the document's ID (§4.2).
+//! - Each tab the layout placed goes through the tab rules as the same tab
+//!   sent as JSON would, with its page and place from the layout.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use time::OffsetDateTime;
+
+use signxline_core::AccountId;
+use signxline_core::envelope::RecipientKind;
+use signxline_core::envelope::caller_id;
+use signxline_core::tabs::{TabInput, TabType};
+use signxline_store::{DocumentReflow, ReflowKind, ReflowSettings};
+use signxline_templates::{
+    Font, HtmlRecipient, HtmlSettings, MarkerTab, Page, PageSize, PlacedSpot, Problems, SpotKind,
+};
+
+use crate::error::ApiError;
+use crate::html_definition::HtmlSpec;
+use crate::intake::Received;
+use crate::recipients::NewRecipient;
+use crate::render::{HtmlJob, HtmlRead, RenderFailure, for_account, html_too_large};
+use crate::state::ApiState;
+use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
+
+/// The version of the stored resolved document (`reflow_document`).
+pub const REFLOW_VERSION: u8 = 1;
+
+/// The page of an HTML source. The public pages say nothing of it: our
+/// choice, US Letter with one-inch margins, a serif face at 11 points.
+pub fn html_page() -> Page {
+    Page {
+        size: PageSize::Letter,
+        margin: 72.,
+        font: Font::Serif,
+        font_size: 11.,
+    }
+}
+
+/// The language of a source without `<html lang>`.
+pub const DEFAULT_LANGUAGE: &str = "en";
+
+/// The spot kind of a tab type, for the ten kinds an HTML source has.
+pub fn spot_kind(tab_type: TabType) -> Option<SpotKind> {
+    Some(match tab_type {
+        TabType::SignHere => SpotKind::Sign,
+        TabType::InitialHere => SpotKind::Initial,
+        TabType::DateSigned => SpotKind::Date,
+        TabType::FullName => SpotKind::Name,
+        TabType::Title => SpotKind::Title,
+        TabType::Company => SpotKind::Company,
+        TabType::EmailAddress => SpotKind::Email,
+        TabType::Text => SpotKind::Text,
+        TabType::Number => SpotKind::Number,
+        TabType::Checkbox => SpotKind::Checkbox,
+        _ => return None,
+    })
+}
+
+/// The tab type of a spot kind.
+pub fn tab_type(kind: SpotKind) -> TabType {
+    match kind {
+        SpotKind::Sign => TabType::SignHere,
+        SpotKind::Initial => TabType::InitialHere,
+        SpotKind::Date => TabType::DateSigned,
+        SpotKind::Name => TabType::FullName,
+        SpotKind::Title => TabType::Title,
+        SpotKind::Company => TabType::Company,
+        SpotKind::Email => TabType::EmailAddress,
+        SpotKind::Text => TabType::Text,
+        SpotKind::Number => TabType::Number,
+        SpotKind::Checkbox => TabType::Checkbox,
+    }
+}
+
+/// A request tab placed by a marker: the signer that holds it (index in the
+/// create's signers) and the item as sent.
+#[derive(Debug, Clone)]
+pub struct MarkerItem {
+    pub signer: usize,
+    pub item: TabItem,
+}
+
+/// The document a tab item names, when `documentId` is a caller ID.
+fn named_document(input: &TabInput) -> Option<u32> {
+    input
+        .document_id
+        .as_deref()
+        .and_then(|id| caller_id(id.trim()).ok())
+}
+
+/// Takes the items of each signer whose `documentId` names one of `html`
+/// out of `signer_tabs`, by document, in the order sent.
+pub fn take_marker_tabs(
+    signer_tabs: &mut [ParsedTabs],
+    html: &BTreeSet<u32>,
+) -> BTreeMap<u32, Vec<MarkerItem>> {
+    let mut taken: BTreeMap<u32, Vec<MarkerItem>> = BTreeMap::new();
+    if html.is_empty() {
+        return taken;
+    }
+    for (signer, parsed) in signer_tabs.iter_mut().enumerate() {
+        let (on_html, rest): (Vec<TabItem>, Vec<TabItem>) = std::mem::take(&mut parsed.items)
+            .into_iter()
+            .partition(|item| named_document(&item.input).is_some_and(|d| html.contains(&d)));
+        parsed.items = rest;
+        for item in on_html {
+            if let Some(document) = named_document(&item.input) {
+                taken
+                    .entry(document)
+                    .or_default()
+                    .push(MarkerItem { signer, item });
+            }
+        }
+    }
+    taken
+}
+
+/// What reading one source gave: the PDF, and the row's reflow.
+pub struct Made {
+    pub pdf: axum::body::Bytes,
+    pub reflow: DocumentReflow,
+}
+
+impl std::fmt::Debug for Made {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Made")
+            .field("pdf", &self.pdf.len())
+            .field("reflow", &self.reflow)
+            .finish()
+    }
+}
+
+/// A spot in the stored resolved document.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredSpot<'a> {
+    id: &'a str,
+    tab_label: &'a str,
+    recipient_id: &'a str,
+    page: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize)]
+struct StoredDocument<'a> {
+    version: u8,
+    filled: &'a signxline_templates::Filled,
+    spots: Vec<StoredSpot<'a>>,
+}
+
+/// The settings of a row from a checked `htmlDefinition`.
+pub fn settings(spec: &HtmlSpec) -> ReflowSettings {
+    ReflowSettings {
+        kind: ReflowKind::Html,
+        max_screen_width: spec.max_screen_width,
+        toggle: spec.toggle,
+        header_label: spec.header_label.clone(),
+        remove_empty_tags: spec.stored_tags(),
+    }
+}
+
+/// `INVALID_REQUEST_PARAMETER` for the sender's first problem with the
+/// source of the `index`th document. A problem with a marker tab
+/// (`tabs/<n>`) names the tab's path in the request.
+fn refused(index: usize, problems: &Problems, markers: &[MarkerItem]) -> ApiError {
+    let base = format!("documents[{index}].htmlDefinition");
+    let Some(first) = problems.first.first() else {
+        return ApiError::InvalidParameterAt {
+            path: format!("{base}.source"),
+        };
+    };
+    let tab = first
+        .place
+        .strip_prefix("tabs/")
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| markers.get(n));
+    let path = match tab {
+        Some(m) => m.item.path(),
+        None if first.place == "source" || first.place.is_empty() => format!("{base}.source"),
+        None if first.place.starts_with("removeEmptyTags") => format!("{base}.removeEmptyTags"),
+        None => format!("{base}.source {}", first.place),
+    };
+    ApiError::SourceRefused {
+        path,
+        text: first.text.clone(),
+    }
+}
+
+/// A worker failure while reading the source of document `document_id`.
+fn worker_error(document_id: u32, failure: RenderFailure) -> ApiError {
+    match failure {
+        RenderFailure::Busy | RenderFailure::Unavailable => ApiError::Busy,
+        RenderFailure::Pdf(_)
+        | RenderFailure::Cpu
+        | RenderFailure::Wall
+        | RenderFailure::Aborted
+        | RenderFailure::TooLarge => ApiError::UnableToLoadDocument { document_id },
+        RenderFailure::Crashed { .. } | RenderFailure::Protocol | RenderFailure::NoAccount => {
+            ApiError::internal("html source", &"the render worker failed")
+        }
+    }
+}
+
+/// The marker tab the reader sees for a request item.
+fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> {
+    let input = &m.item.input;
+    let at = |field: &str| ApiError::InvalidParameterAt {
+        path: format!("{}.{field}", m.item.path()),
+    };
+    let kind = spot_kind(m.item.tab_type).ok_or_else(|| at("documentId"))?;
+    let tab_label = match input.tab_label.as_deref().map(str::trim) {
+        Some(label) if !label.is_empty() => label.to_owned(),
+        _ => return Err(at("tabLabel")),
+    };
+    let required = match input.required.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(r) if r.eq_ignore_ascii_case("true") => Some(true),
+        Some(r) if r.eq_ignore_ascii_case("false") => Some(false),
+        Some(_) => return Err(at("required")),
+    };
+    let width = match input.width.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(w) => Some(w.parse::<u16>().map_err(|_| at("width"))?),
+    };
+    Ok(MarkerTab {
+        kind,
+        recipient_id: recipient_id.to_string(),
+        tab_label,
+        anchor: input.anchor.text.is_some(),
+        label: input.tooltip.clone(),
+        required,
+        width,
+    })
+}
+
+/// The input of a placed tab: its own fields, the document, and the place
+/// the layout gave it. Its anchor fields are cleared: a marker places it.
+fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> TabInput {
+    input.document_id = Some(document_id.to_string());
+    input.page_number = Some(spot.page.to_string());
+    input.x_position = Some(spot.x.to_string());
+    input.y_position = Some(spot.y.to_string());
+    input.anchor = Default::default();
+    input
+}
+
+/// Reads each HTML source of `received` in the render worker, sets each
+/// such document's reflow and returns its PDF by index, and the tab rows of
+/// the tabs placed in them, planned after `planned` (the other tabs).
+/// `signers` are the create's signers' IDs, in the order of `signer_tabs`.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_sources(
+    state: &ApiState,
+    account: AccountId,
+    received: &mut [Received],
+    recipients: &[NewRecipient],
+    markers: &BTreeMap<u32, Vec<MarkerItem>>,
+    signers: &[u32],
+    envelope: &EnvelopeTabs<'_>,
+    planned: &TabWrites,
+    made_at: OffsetDateTime,
+) -> Result<(Vec<Option<axum::body::Bytes>>, TabWrites), ApiError> {
+    let mut pdfs = vec![None; received.len()];
+    let mut added = TabWrites::default();
+    let html_recipients: Vec<HtmlRecipient> = recipients
+        .iter()
+        .map(|r| HtmlRecipient {
+            id: r.recipient_id.to_string(),
+            role_name: r.role_name.clone(),
+            signer: r.kind == RecipientKind::Signer,
+        })
+        .collect();
+    let no_markers = Vec::new();
+    for (index, doc) in received.iter_mut().enumerate() {
+        let Some(spec) = doc.html.take() else {
+            continue;
+        };
+        let document_id = doc.document_id;
+        let items = markers.get(&document_id).unwrap_or(&no_markers);
+        let mut tabs = Vec::with_capacity(items.len());
+        for m in items {
+            let holder = *signers
+                .get(m.signer)
+                .ok_or_else(|| ApiError::internal("html source", &"a tab of no signer"))?;
+            tabs.push(marker_tab(m, holder)?);
+        }
+        let job = HtmlJob {
+            source: doc.bytes.to_vec(),
+            settings: HtmlSettings {
+                title: doc.name.clone(),
+                language: DEFAULT_LANGUAGE.to_owned(),
+                page: html_page(),
+                remove_empty_tags: spec.remove_empty_tags.clone(),
+            },
+            recipients: html_recipients.clone(),
+            tabs,
+            made_at,
+        };
+        if let Some(problems) = html_too_large(&job) {
+            return Err(refused(index, &problems, items));
+        }
+        let read = for_account(account, state.renderer.read_html(&job))
+            .await
+            .map_err(|e| worker_error(document_id, e.failure))?;
+        let laid = match read {
+            HtmlRead::Laid(laid) => laid,
+            HtmlRead::Refused(problems) => return Err(refused(index, &problems, items)),
+        };
+        if !laid.document.ignored.is_empty() {
+            tracing::info!(
+                document = document_id,
+                ignored = ?laid.document.ignored,
+                "an HTML source's tags and attributes were passed over"
+            );
+        }
+        let by_id: BTreeMap<&str, &PlacedSpot> = laid
+            .rendered
+            .spots
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        let mut stored = Vec::with_capacity(laid.document.tabs.len());
+        for tab in &laid.document.tabs {
+            let spot = by_id
+                .get(tab.spot.as_str())
+                .ok_or_else(|| ApiError::internal("html source", &"a tab without its spot"))?;
+            let holder: u32 = tab
+                .recipient_id
+                .parse()
+                .map_err(|_| ApiError::internal("html source", &"a tab of no recipient"))?;
+            let item = match tab.marker {
+                Some(n) => {
+                    let m = items
+                        .get(n)
+                        .ok_or_else(|| ApiError::internal("html source", &"an unknown marker"))?;
+                    let mut item = m.item.clone();
+                    item.input = placed_input(item.input, document_id, spot);
+                    item
+                }
+                None => TabItem::one(
+                    tab_type(tab.kind),
+                    placed_input(tab.input.clone(), document_id, spot),
+                ),
+            };
+            let label = item.input.tab_label.clone().unwrap_or_default();
+            let parsed = ParsedTabs {
+                items: vec![item],
+                tooltip: false,
+            };
+            let mut all = planned.clone();
+            all.extend(added.clone());
+            let writes =
+                crate::tabs::plan(envelope, &all, holder, &parsed, false).map_err(|e| match tab
+                    .marker
+                {
+                    Some(_) => e,
+                    None => tag_error(index, &tab.spot, e),
+                })?;
+            added.extend(writes);
+            stored.push((spot, label, tab.recipient_id.clone()));
+        }
+        let document = StoredDocument {
+            version: REFLOW_VERSION,
+            filled: &laid.document.filled,
+            spots: stored
+                .iter()
+                .map(|(s, label, recipient)| StoredSpot {
+                    id: &s.id,
+                    tab_label: label,
+                    recipient_id: recipient,
+                    page: s.page,
+                    x: s.x,
+                    y: s.y,
+                    width: s.width,
+                    height: s.height,
+                })
+                .collect(),
+        };
+        let document =
+            serde_json::to_vec(&document).map_err(|e| ApiError::internal("html source", &e))?;
+        doc.reflow = Some(DocumentReflow {
+            settings: settings(&spec),
+            document: Some(document),
+        });
+        pdfs[index] = Some(axum::body::Bytes::from(laid.rendered.pdf));
+    }
+    Ok((pdfs, added))
+}
+
+/// A tab rule's refusal of a tab made from an HTML tag: the item's path
+/// (`textTabs[0].maxLength`) means nothing to the sender, so the path names
+/// the spot in the source instead, keeping the error's code.
+fn tag_error(index: usize, spot: &str, e: ApiError) -> ApiError {
+    let at = |path: &str| {
+        let field = path.split_once('.').map(|(_, f)| f);
+        let mut named = format!("documents[{index}].htmlDefinition.source field {spot:?}");
+        if let Some(field) = field {
+            named.push('.');
+            named.push_str(field);
+        }
+        named
+    };
+    match e {
+        ApiError::InvalidParameterAt { path } => ApiError::InvalidParameterAt { path: at(&path) },
+        ApiError::InvalidRequestBody { path: Some(path) } => ApiError::InvalidRequestBody {
+            path: Some(at(&path)),
+        },
+        other => other,
+    }
+}

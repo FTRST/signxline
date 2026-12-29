@@ -70,6 +70,8 @@ pub(super) async fn receive(
                     file_extension,
                     transform_pdf_fields: false,
                     bytes: bytes.into(),
+                    html: None,
+                    reflow: None,
                 });
             }
             _ => return Err(invalid()),

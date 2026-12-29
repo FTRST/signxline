@@ -13,6 +13,9 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::task::JoinError;
 
+/// The most characters of an HTML reader's text in a message.
+const MAX_SOURCE_TEXT: usize = 300;
+
 /// Every public REST code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
 /// §11.2): the codes the public pages list, the one a public DocuSign
 /// repository shows, then signxline's own ten (D-0006).
@@ -230,6 +233,13 @@ pub enum ApiError {
     InvalidParameterAt {
         path: String,
     },
+    /// `INVALID_REQUEST_PARAMETER` for an HTML source the reader refused
+    /// (Plan 2.4 spec §4): the place in the source or the request, and the
+    /// reader's own text, which names the tag, attribute, kind or label.
+    SourceRefused {
+        path: String,
+        text: String,
+    },
     /// No render worker slot was free in time: `503` with `Retry-After` and
     /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
     Busy,
@@ -327,6 +337,7 @@ impl ApiError {
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
             ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
+            ApiError::SourceRefused { .. } => "INVALID_REQUEST_PARAMETER",
             ApiError::RevisionRequired => "REVISION_REQUIRED",
             ApiError::ReceiptConflict => "REQUEST_ID_REUSED",
             ApiError::ReviewChanged => "REVIEW_CHANGED",
@@ -396,12 +407,14 @@ impl ApiError {
             | ApiError::PageImageNotFound
             | ApiError::AnchorTabStringNotFound { .. }
             | ApiError::TabDoesNotExist { .. }
-            | ApiError::InvalidParameterAt { .. } => StatusCode::BAD_REQUEST,
+            | ApiError::InvalidParameterAt { .. }
+            | ApiError::SourceRefused { .. } => StatusCode::BAD_REQUEST,
         }
     }
 
     /// The `message`: fixed text of signxline's own, plus at most the ID
-    /// the caller sent or a field's path.
+    /// the caller sent or a field's path; for an HTML source, the reader's
+    /// text naming a tag, attribute, kind or the sender's own tab label.
     pub fn message(&self) -> String {
         match self {
             ApiError::BulkSendAccountHasTooManyQueuedEnvelopes => {
@@ -550,6 +563,10 @@ impl ApiError {
             }
             ApiError::InvalidParameterAt { path } => {
                 format!("A request parameter is missing or not valid: {path}")
+            }
+            ApiError::SourceRefused { path, text } => {
+                let text: String = text.chars().take(MAX_SOURCE_TEXT).collect();
+                format!("The HTML source can't be used: {path}: {text}")
             }
             ApiError::RevisionRequired => "Supply the edit revision.".into(),
             ApiError::ReceiptConflict => "Request ID already used.".into(),
