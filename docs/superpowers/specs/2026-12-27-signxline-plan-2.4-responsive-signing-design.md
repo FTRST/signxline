@@ -732,11 +732,31 @@ Each step names its tests; the plan's tasks follow this order.
    each refused attribute and style; `<ds-signature …/>` with text after it;
    neither role nor ID with one and with two signers; markers with no tab,
    two tabs, a tab with none (and its `anchorString` message); each limit.
-5. **The render worker.** Two calls, `ReadHtml` (source and recipients in;
-   `Filled`, tabs or problems out) and `LayoutFilled` (`Filled` in; PDF and
-   placed spots out), in `render.rs`, the wire protocol, the child and the
-   tests' `LocalRenderer`, with caps. Tests: both calls through the child;
-   over a cap; a child that dies.
+5. **The render worker.** One request, `Renderer::read_html(&HtmlJob)`
+   (source, settings, recipients and marker tabs in; the resolved document,
+   its tabs, the PDF and the placed spots out, or the sender's problems), in
+   `render.rs`, the child (`apps/signxline/src/render/html.rs`) and the tests'
+   `LocalRenderer`, with caps. Tests: the call in this process, through the
+   child and through the pool; over a cap; a child that dies.
+
+   Settled in Task 5 (our choices): reading and layout run in **one** child,
+   not two calls, since no caller needs one without the other (a copy from a
+   template carries its PDF and resolved document, §13.1). The request
+   follows `flatten`'s pattern, its own first frame `{"html":1}`, rather than
+   new calls of the PDF protocol, whose calls all open a PDF. It takes a file
+   worker on the send slot (the job slot in a worker process), so the caller
+   names the account with `for_account` as a send does. A source over 2 MiB
+   is refused before a child starts. The reply is `{"refused": problems}` or
+   `{"laid": {document, pages, spots}}` and a `B` frame with the PDF, read
+   with unknown fields refused under caps of 32 MiB (JSON: the resolved
+   document of a 2 MiB source, each character at most 6 bytes) and 64 MiB
+   (PDF); a frame over its cap ends the child at once and fails as
+   `TooLarge`; a PDF without its header, zero pages or an empty refusal is a
+   protocol fault. A tab crosses the pipe with only the fields of its input
+   the reader writes (`tabLabel`, `tooltip`, `required`, `value`, `selected`,
+   `locked`, `maxLength`, `recipientId`). Content that does not fit the
+   page (a spot too wide, past 500 pages) is the sender's problem, a 400;
+   the PDF library's own failure text is not shown.
 6. **Intake.** `documents[].htmlDefinition` on create, `Documents_PutDocuments`
    and a draft's documents (§3, §4.1): read, lay out, store as converted,
    tabs from the layout; `source: "document"` with bytes ignored and logged.

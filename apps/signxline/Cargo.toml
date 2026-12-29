@@ -36,6 +36,7 @@ signxline-pdf.workspace = true
 signxline-seal.workspace = true
 signxline-signing.workspace = true
 signxline-store.workspace = true
+signxline-templates.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
@@ -53,7 +54,6 @@ nix.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-signxline-templates.workspace = true
 signxline-certificate.workspace = true
 assert_cmd.workspace = true
 # To see that nothing takes the log crate's lines (tests/logs_signing.rs).

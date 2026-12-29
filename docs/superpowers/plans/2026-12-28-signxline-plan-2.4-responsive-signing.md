@@ -101,16 +101,17 @@
 ### Task 5: The render worker — reading and laying out HTML
 
 **Files:**
-- Modify: `crates/signxline-api/src/render.rs` (`Call::ReadHtml`, `Call::LayoutFilled`, `Reply::Html`, `Reply::Laid`, a `RenderKind` for them), `apps/signxline/src/render/{protocol.rs,child.rs,convert.rs,pool.rs}`, `apps/signxline/Cargo.toml`, `crates/signxline-api/tests/common/renderer.rs` (`LocalRenderer`)
-- Test: `apps/signxline/tests/render_worker.rs`, `apps/signxline/tests/render_pool.rs`
+- Modify: `crates/signxline-api/src/render.rs` (`HtmlJob`, `HtmlLaid`, `HtmlRead`, `html_too_large`, `Renderer::read_html`), `crates/signxline-api/Cargo.toml`, `apps/signxline/src/render/{convert.rs,child.rs,pool.rs,mod.rs}`, `apps/signxline/Cargo.toml`, `crates/signxline-api/tests/common/renderer.rs` (`LocalRenderer`), `crates/signxline-signing/Cargo.toml` (dev: it compiles the same renderer), `crates/signxline-templates/src/{html_source.rs,draw.rs,problem.rs,lib.rs}` (serde for the wire)
+- Create: `apps/signxline/src/render/html.rs`
+- Test: `apps/signxline/tests/render_html.rs`, `apps/signxline/tests/render_pool.rs`
 
 **Interfaces — Produces:**
-- `ReadHtml { settings, recipients, tabs }` on a request whose document is the source → `Reply::Html(HtmlDocument)` or the problems
-- `LayoutFilled { made_at }` on a request whose document is the `Filled` JSON → `Reply::Laid { pdf, pages, spots }`
-- caps on both replies; the child keeps its time and memory limits
+- `Renderer::read_html(&HtmlJob) -> Result<HtmlRead, RenderError>`; `HtmlRead::{Laid(HtmlLaid { document: HtmlDocument, rendered: Rendered }), Refused(Problems)}`; caller scopes `for_account`
+- `convert::read_html(&HtmlJob, &Fonts) -> HtmlRead` (child and `LocalRenderer`)
+- caps `html::HTML_REPLY_CAP` (32 MiB), `html::HTML_PDF_CAP` (64 MiB); over a cap → `TooLarge`, child ended
 
-- [ ] **Step 1: Failing tests.** Both calls through the child and through `LocalRenderer` give the same answer; a reply over its cap; a source over 2 MiB refused before it is sent; a child that dies mid-call.
-- [ ] **Step 2:** FAIL; implement; PASS. Commit: `feat(render): read and lay out HTML sources in the worker child (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** In this process: laid out with every tab placed; refused tag, not UTF-8, over 2 MiB, at 2 MiB read; a tab's wire fields. Through the child (Linux): same answer as in this process; unknown header field ends it. Through the pool (Linux): `NoAccount` without an account; laid and refused; over 2 MiB starts no child; reply over its cap → `TooLarge`; a killed child → `Crashed`.
+- [x] **Step 2:** implement; PASS. Commit: `feat(render): read and lay out HTML sources in the worker child (Plan 2.4)`. One request instead of two calls: spec §13.4 item 5.
 
 ### Task 6: Intake — `htmlDefinition` on documents
 

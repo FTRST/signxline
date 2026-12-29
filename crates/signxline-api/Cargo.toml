@@ -16,6 +16,7 @@ metrics.workspace = true
 sha2.workspace = true
 signxline-certificate.workspace = true
 signxline-fonts.workspace = true
+signxline-templates.workspace = true
 signxline-seal.workspace = true
 signxline-pdf.workspace = true
 async-trait.workspace = true

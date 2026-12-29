@@ -10,13 +10,15 @@ use crate::*;
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, QualName, ns, parse_document};
+use serde::{Deserialize, Serialize};
 use signxline_core::tabs::TabInput;
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The limits of spec §4.2, the template format's numbers.
-const MAX_SOURCE: usize = 2 * 1024 * 1024;
+/// The largest source read, in bytes (spec §4.2).
+pub const MAX_SOURCE: usize = 2 * 1024 * 1024;
 const MAX_NODES: usize = 20_000;
 const MAX_DEPTH: usize = 32;
 const MAX_LISTS: usize = 6;
@@ -45,7 +47,8 @@ pub const REMOVABLE: [&str; 16] = [
 ];
 
 /// What the document itself says, beside its source.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HtmlSettings {
     /// The document's name: the resolved document's title.
     pub title: String,
@@ -57,7 +60,8 @@ pub struct HtmlSettings {
 }
 
 /// A recipient of the envelope, as the spots can name it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HtmlRecipient {
     pub id: String,
     pub role_name: Option<String>,
@@ -67,7 +71,8 @@ pub struct HtmlRecipient {
 
 /// A tab of the request on this document, placed by a `{{"tabLabel": …}}`
 /// marker. The caller keeps the tab's own fields; positions don't apply.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MarkerTab {
     pub kind: SpotKind,
     pub recipient_id: String,
@@ -79,8 +84,11 @@ pub struct MarkerTab {
     pub width: Option<u16>,
 }
 
-/// One tab of the document, at the spot whose ID is `spot`.
-#[derive(Clone)]
+/// One tab of the document, at the spot whose ID is `spot`. It crosses
+/// the render worker's pipe as [`TabWire`]: only the fields of `input`
+/// the reader writes.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(into = "TabWire", from = "TabWire")]
 pub struct HtmlTab {
     pub spot: String,
     pub kind: SpotKind,
@@ -105,7 +113,68 @@ impl std::fmt::Debug for HtmlTab {
     }
 }
 
-#[derive(Debug)]
+/// The fields of an [`HtmlTab`] on the wire.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TabWire {
+    spot: String,
+    kind: SpotKind,
+    recipient_id: String,
+    marker: Option<usize>,
+    tab_label: Option<String>,
+    tooltip: Option<String>,
+    required: Option<String>,
+    value: Option<String>,
+    selected: Option<String>,
+    locked: Option<String>,
+    max_length: Option<String>,
+    input_recipient_id: Option<String>,
+}
+
+impl From<HtmlTab> for TabWire {
+    fn from(tab: HtmlTab) -> TabWire {
+        let input = tab.input;
+        TabWire {
+            spot: tab.spot,
+            kind: tab.kind,
+            recipient_id: tab.recipient_id,
+            marker: tab.marker,
+            tab_label: input.tab_label,
+            tooltip: input.tooltip,
+            required: input.required,
+            value: input.value,
+            selected: input.selected,
+            locked: input.locked,
+            max_length: input.max_length,
+            input_recipient_id: input.recipient_id,
+        }
+    }
+}
+
+impl From<TabWire> for HtmlTab {
+    fn from(w: TabWire) -> HtmlTab {
+        HtmlTab {
+            spot: w.spot,
+            kind: w.kind,
+            recipient_id: w.recipient_id,
+            marker: w.marker,
+            input: TabInput {
+                tab_label: w.tab_label,
+                tooltip: w.tooltip,
+                required: w.required,
+                value: w.value,
+                selected: w.selected,
+                locked: w.locked,
+                max_length: w.max_length,
+                recipient_id: w.input_recipient_id,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HtmlDocument {
     pub filled: Filled,
     pub tabs: Vec<HtmlTab>,

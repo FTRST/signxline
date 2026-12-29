@@ -78,6 +78,58 @@ pub enum Part {
     Certificate(Vec<u8>),
 }
 
+/// An HTML source to read and lay out in a worker (Plan 2.4 spec §4, §9):
+/// the source as sent, what the document says beside it, the envelope's
+/// recipients and the request's tabs placed by markers.
+pub struct HtmlJob {
+    pub source: Vec<u8>,
+    pub settings: signxline_templates::HtmlSettings,
+    pub recipients: Vec<signxline_templates::HtmlRecipient>,
+    pub tabs: Vec<signxline_templates::MarkerTab>,
+    pub made_at: time::OffsetDateTime,
+}
+
+/// The source's and the settings' sizes only.
+impl fmt::Debug for HtmlJob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HtmlJob")
+            .field("source_len", &self.source.len())
+            .field("recipients", &self.recipients.len())
+            .field("tabs", &self.tabs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A read source: the resolved document and its tabs, and the PDF laid out
+/// from it with the place of every spot.
+#[derive(Debug)]
+pub struct HtmlLaid {
+    pub document: signxline_templates::HtmlDocument,
+    pub rendered: signxline_templates::Rendered,
+}
+
+/// What reading an HTML source gave: a document, or the sender's problems
+/// with it (a refusal of the request, never of the server).
+#[derive(Debug)]
+pub enum HtmlRead {
+    Laid(HtmlLaid),
+    Refused(signxline_templates::Problems),
+}
+
+/// A source past [`signxline_templates::MAX_SOURCE`]: refused before any
+/// worker starts.
+pub fn html_too_large(job: &HtmlJob) -> Option<signxline_templates::Problems> {
+    (job.source.len() > signxline_templates::MAX_SOURCE).then(|| {
+        let mut problems = signxline_templates::Problems::default();
+        problems.add(
+            "source",
+            signxline_templates::Code::Limit,
+            "The source exceeds 2 MiB.",
+        );
+        problems
+    })
+}
+
 /// Runs requests on documents, each in a fresh worker.
 #[async_trait]
 pub trait Renderer: Send + Sync {
@@ -112,6 +164,15 @@ pub trait Renderer: Send + Sync {
     /// Rebuild in a fresh process. Compare the returned space with the first
     /// one before sealing this exact buffer.
     async fn verify_file(&self, _job: &FileJob, _bytes: &[u8]) -> Result<Space, RenderError> {
+        Err(RenderError {
+            at: 0,
+            failure: RenderFailure::Unavailable,
+        })
+    }
+
+    /// Reads an HTML source and lays it out, in a fresh worker. The caller
+    /// names the account with [`for_account`], as for a send.
+    async fn read_html(&self, _job: &HtmlJob) -> Result<HtmlRead, RenderError> {
         Err(RenderError {
             at: 0,
             failure: RenderFailure::Unavailable,

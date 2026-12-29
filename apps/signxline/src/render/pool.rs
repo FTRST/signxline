@@ -909,6 +909,38 @@ impl Renderer for RenderPool {
     async fn make_file(&self, job: &FileJob) -> Result<(Vec<u8>, Space), RenderError> {
         self.file(job, None).await
     }
+
+    async fn read_html(
+        &self,
+        job: &signxline_api::render::HtmlJob,
+    ) -> Result<signxline_api::render::HtmlRead, RenderError> {
+        use signxline_api::render::{HtmlRead, html_too_large};
+        // Refused before a worker starts: the child reads no more.
+        if let Some(problems) = html_too_large(job) {
+            return Ok(HtmlRead::Refused(problems));
+        }
+        let error = |failure| RenderError { at: 0, failure };
+        let (mut running, deadline) = self.file_worker(false, 1).await?;
+        let child = running
+            .child()
+            .ok_or_else(|| error(RenderFailure::Unavailable))?;
+        match tokio::time::timeout_at(deadline, super::html::exchange(child, job)).await {
+            Ok(Some(Ok(read))) => Ok(read),
+            // The child still writes, or waits: it is ended, not waited for.
+            Ok(Some(Err(failure))) => {
+                end(child).await;
+                let failed = Failed::new(0, failure);
+                note_failure(RenderKind::Prepare.label(), self.file_slot(false), &failed);
+                Err(failed.into_error())
+            }
+            failure => {
+                let slot = self.file_slot(false);
+                Err(self
+                    .file_failure(&mut running, failure.is_err(), deadline, slot)
+                    .await)
+            }
+        }
+    }
     async fn verify_file(&self, job: &FileJob, bytes: &[u8]) -> Result<Space, RenderError> {
         self.file(job, Some(bytes)).await.map(|(_, s)| s)
     }

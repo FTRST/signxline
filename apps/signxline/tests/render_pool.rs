@@ -29,6 +29,7 @@ use axum::body::Bytes;
 use signxline::ServeRole;
 use signxline::config::RenderConfig;
 use signxline::render::child::EXIT_SETUP;
+use signxline::render::html::HTML_REPLY_CAP;
 use signxline::render::pool::{RenderPool, WorkerExe};
 use signxline::render::protocol::{
     FIELDS_CAP, IMAGE_CAP, JSON_CAP, PNG_SIGNATURE, REQUEST_CAP, TAG_BYTES, TAG_JSON,
@@ -188,6 +189,14 @@ fn script_texts() -> Vec<(&'static str, String)> {
         (
             "over_json",
             fake(printf(&header(TAG_JSON, JSON_CAP + 1)) + STAY),
+        ),
+        // The reply to an HTML source, one byte over its cap.
+        (
+            "html_over",
+            fake(format!(
+                "/bin/cat > /dev/null\n{}{STAY}",
+                printf(&header(TAG_JSON, HTML_REPLY_CAP + 1))
+            )),
         ),
         (
             "marker",
@@ -2253,4 +2262,91 @@ async fn download_uses_image_slots() {
             .find_space()
             .is_err()
     );
+}
+
+// ------------------------------------------------------------ HTML sources
+
+fn html_job(source: &[u8]) -> signxline_api::render::HtmlJob {
+    use signxline_templates::{Font, HtmlRecipient, HtmlSettings, Page, PageSize};
+    signxline_api::render::HtmlJob {
+        source: source.to_vec(),
+        settings: HtmlSettings {
+            title: "Doc".into(),
+            language: "en".into(),
+            page: Page {
+                size: PageSize::Letter,
+                margin: 72.,
+                font: Font::Serif,
+                font_size: 11.,
+            },
+            remove_empty_tags: vec![],
+        },
+        recipients: vec![HtmlRecipient {
+            id: "1".into(),
+            role_name: Some("Signer".into()),
+            signer: true,
+        }],
+        tabs: vec![],
+        made_at: time::OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+/// Plan 2.4 Task 5: a source read and laid out by a child of the pool, on
+/// a send slot within the account's share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn html_through_the_pool() {
+    use signxline_api::render::HtmlRead;
+    let pool = real_pool(RenderConfig::default());
+    let pids = spawns(&pool);
+    let job = html_job(b"<h1>Terms</h1><p>Sign here: <ds-signature/></p>");
+    let error = pool.read_html(&job).await.expect_err("no account");
+    assert_eq!(error.failure, RenderFailure::NoAccount);
+    assert!(pids.lock().unwrap().is_empty(), "no child was started");
+    let HtmlRead::Laid(laid) = own_account(pool.read_html(&job)).await.unwrap() else {
+        panic!("refused");
+    };
+    assert_eq!(laid.rendered.pages, 1);
+    assert!(laid.rendered.pdf.starts_with(b"%PDF-"));
+    assert_eq!(laid.rendered.spots.len(), 1);
+    assert_eq!(laid.document.tabs.len(), 1);
+    assert_goes(last(&pids));
+    // The sender's mistake is an answer, not a failure of the worker.
+    let refused = own_account(pool.read_html(&html_job(b"<p><img src=x></p>")))
+        .await
+        .unwrap();
+    assert!(matches!(refused, HtmlRead::Refused(_)));
+    // Past 2 MiB nothing is sent.
+    let before = pids.lock().unwrap().len();
+    let big = vec![b'a'; signxline_templates::MAX_SOURCE + 1];
+    let refused = own_account(pool.read_html(&html_job(&big))).await.unwrap();
+    assert!(matches!(refused, HtmlRead::Refused(_)));
+    assert_eq!(
+        pids.lock().unwrap().len(),
+        before,
+        "no child for a source over 2 MiB"
+    );
+    assert_normal(&pool).await;
+}
+
+/// A reply over its cap ends the child at once; a child that dies is a
+/// crash. Both leave the pool serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn html_child_failures() {
+    scripts();
+    let job = html_job(b"<p>x</p>");
+    let pool = fake_pool("html_over");
+    let pids = spawns(&pool);
+    let error = own_account(pool.read_html(&job))
+        .await
+        .expect_err("over the cap");
+    assert_eq!(error.failure, RenderFailure::TooLarge);
+    assert_goes(last(&pids));
+    assert_normal(&pool).await;
+    let pool = fake_pool("sigkill");
+    let error = own_account(pool.read_html(&job)).await.expect_err("killed");
+    match error.failure {
+        RenderFailure::Crashed { detail } => assert!(detail.contains('9'), "{detail}"),
+        other => panic!("expected Crashed: {other:?}"),
+    }
+    assert_normal(&pool).await;
 }

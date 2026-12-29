@@ -265,6 +265,17 @@ impl Renderer for LocalRenderer {
     fn completion_enabled(&self) -> bool {
         true
     }
+    /// The child's own reader, in this process ([`convert::read_html`]).
+    async fn read_html(
+        &self,
+        job: &signxline_api::render::HtmlJob,
+    ) -> Result<signxline_api::render::HtmlRead, RenderError> {
+        if let Some(failure) = self.failure.lock().unwrap().take() {
+            return Err(RenderError { at: 0, failure });
+        }
+        let fonts = signxline_fonts::Fonts::load(None).expect("the bundled fonts");
+        Ok(convert::read_html(job, &fonts))
+    }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         signxline_pdf::Document::open(source.to_vec())
             .and_then(|d| d.flatten())

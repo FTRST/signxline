@@ -29,6 +29,9 @@ signxline-seal.workspace = true
 # The in-process renderer of the REST tests' environment.
 png.workspace = true
 signxline-pdf.workspace = true
+# Its reader of HTML sources (Plan 2.4).
+signxline-fonts.workspace = true
+signxline-templates.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 # The environment of the REST tests, which these use too.
