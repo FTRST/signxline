@@ -991,13 +991,14 @@ Spec §3 steps 2 and 3, §7.2.
   `FieldInput.vue`, `PlacedItem.vue`, `Toolbar.vue`, `geometry.ts`,
   `values.ts`, `update.ts` (the one loop that waits for the end of an update), and a test
   file beside each `.vue` and `.ts`
-- Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`,
+- Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `src/style.css`, `App.test.ts`,
   `release/open-test.mjs`, `open-test.test.mjs`, `src-tauri/src/arrivals.rs` and
   `commands.rs` (comments only: `keep` compares paths as they are, and `open-test.mjs`
-  waits for `document ready` now)
+  waits for `document ready` now), `src-tauri/src/document.rs` (`unusable`, below)
+- Create: `src/test/document.ts` (documents and answers for the tests)
 - Create: `apps/desktop/release/sample.pdf` (a one-page PDF with one text
-  field, made by the test builder once and committed, with the command that
-  made it in `release/README` or the file's own comment)
+  field, made once by the ignored test `write_sample` in `src-tauri/src/test_pdfs.rs`,
+  which says how, and committed)
 
 **Interfaces:**
 - When `App.vue` is mounted, it reads `document()` once and shows the document that is
@@ -1076,8 +1077,12 @@ Spec §3 steps 2 and 3, §7.2.
 - `FieldInput`: one input per field kind as spec §3 step 2's table; a radio
   group shares a name; read-only shown as such; required marked; a field in
   `unusable` marked until changed or cleared; `maxlength` from the field.
-  A multiple-selection choice keeps the first value and shows
-  `strings.firstValueOnly`.
+  A multiple-selection choice keeps the first value. The field shows
+  `strings.firstValueOnly` while it has the focus, because the text would cover what is
+  beside it. So that nobody misses it, a document with such a field also has
+  `strings.firstValueNote` above its pages.
+- `unusable` of a field in `document()` means that its value is still that of the file. So
+  a page that was loaded again doesn't mark what the person has already replaced.
 - `PlacedItem`: text, date (today, `YYYY-MM-DD`, editable), check mark,
   signature, initials. Moved by mouse and by arrow keys (1 pt, 10 pt with
   Shift), resized by its corner and by Shift+Alt+arrows, deleted by Delete
@@ -1096,7 +1101,11 @@ Spec §3 steps 2 and 3, §7.2.
   a time. From `updating` until the values are accepted, all inputs and placed
   items are locked and `strings.updating` says why.
 - After `saved`, the page reads `document()` again: the document can still be
-  unsaved, because the person went on working.
+  unsaved, because the person went on working. If the app didn't take the last values, also
+  because the call failed in a way that isn't one of its errors, the document is unsaved
+  whatever `document()` says.
+- `strings.refused` is also shown after such a failure, where nothing may be wrong with the
+  values. So it says first to save again, which sends them again.
 - Saving with an empty required field asks first.
 - Focus order: toolbar, then pages in order, fields and items by position
   (top to bottom, then left to right). Each input has a label (the field's
@@ -1146,7 +1155,8 @@ Spec §3 steps 2 and 3, §7.2.
     run fails, also if an older one is in the log; a failed first run ends the test. Two
     existing tests change (the same yes): `command_does_nothing_on_macos_yet` becomes one
     that shows that the app gets the sample there and that a missing `document ready` fails,
-    and `command_sets_the_exit_code` expects three starts and the new success line.
+    also by the exit code of the command itself, which takes a minute, on a Mac only; and
+    `command_sets_the_exit_code` expects three starts and the new success line.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement. Components that the signing page has
   (`apps/signing-ui/src/fields/FieldControl.vue`, `layout.ts`) are copied
@@ -1167,8 +1177,12 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   `strokes.ts`, `image.ts`, `fonts.ts`, `fonts/` (the three `.woff2` files of
   `apps/signing-ui/src/adopt/fonts`, copied), `src/save/SaveDialog.vue`,
   `src/settings/SealKey.vue`, `src/parts/Confirm.vue`, and tests beside them
-- Modify: `src/App.vue`, `strings.ts`, `api.ts`, `index.html` only if the
-  font loading needs it (the content policy doesn't change)
+- Create: `src/sign/images.ts`, `src/parts/Modal.vue` (from `apps/signing-ui/src/parts`,
+  adapted), and tests beside them
+- Modify: `src/App.vue`, `src/UpdateNotice.vue`, `src/document/DocumentView.vue`,
+  `FieldInput.vue`, `PlacedItem.vue` and `values.ts`, `strings.ts`, `api.ts` (comments),
+  `style.css`, the tests of these (existing ones only as listed below), `index.html` only if
+  the font loading needs it (the content policy doesn't change)
 
 **Interfaces:**
 - The editor is copied from `apps/signing-ui/src/adopt/` (`Draw.vue`,
@@ -1204,31 +1218,151 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     same name if the key goes while the dialog is open. Both get the same message.
   - After `wrongPassphrase` from an import, the person chooses the file again: the
     app keeps no path. The message says so.
-- `Confirm`: the one dialog for unsaved work, close, delete and replacing a key.
-- On `Notice::CloseAsked`, and when `open_dropped(token)` answers `unsaved`, `Confirm` asks,
-  but never while the page shows no document: it first reads `document()` again (Task 10),
-  so that nobody gives up work that they can't see; yes → `close_document(true)` (and
-  `open_dropped(token)` again). No, after `CloseAsked` → `close_document(false)`. If
-  `open_dropped` answers `updating` after a yes, the page waits as in Task 10 and asks no
-  second time.
-  - `Confirm` is modal: while it is open, nothing can be typed, placed or saved. And while
-    a copy is being saved, it doesn't open: the question waits until `save_copy` has
-    answered. So a yes never meets `saving`, and never gives up work that the person did
-    after it or that a failed save has left. After a save, the page first reads
-    `document()`: without unsaved work, it asks nothing, and calls `close_document(false)`
-    for `CloseAsked`, which ends the app, or `open_dropped(token)`. If the person changed
-    something after a `CloseAsked` that waits, a value or an image, and `document()` shows
-    unsaved work, that question is dropped: they went on working. The page then calls
-    `close_document(false)`, because the app itself forgets the wish to end only when it
-    accepts values. Else a later yes to a file would end the app.
-    The same goes for the two cases of Task 10 in which `closeAsked` isn't answered: a
-    question takes their place here.
-  - There is one question at a time. A second `arrived` with the token that it is about asks
-    nothing new, and one with another token makes it about that file. `CloseAsked` goes
-    first, whichever comes first: it takes the place of a question about a file, and a file
-    that comes during it waits. The file is dealt with after a no. Else a yes to that file
-    would end the app, because the app remembers that it was asked to close.
-  - A no ends the dealing with a token. After a yes, the rule of Task 10 holds.
+- `Images` (`src/sign/images.ts`) is to the two images what `values.ts` is to the values,
+  but for the whole run, because they outlive a document. For each one it knows whether the
+  app has an image (at first from `document()`), and it keeps the last PNG, to send it again
+  and to show it.
+  - One `set_signature` at a time, and the last image wins. Its `settled` and `readyToCopy`
+    are waited for wherever those of the values are: before `open_document`, `open_dropped`,
+    `close_document` and `save_copy`, and after `saved`. If the app lacks an image then that
+    the document uses, the document is unsaved whatever `document()` says, as with values.
+  - After `updating`, everything is locked as after `updating` from the values, and the
+    image is sent again once the update has failed.
+  - After `refused`, there is none, neither the new one nor the one before.
+  - A page that was loaded again has no PNG, though the app can have the image. The first
+    answer of `document()` with a document says so. The places that use it then show its
+    name, as in Task 10, and the page says beside the buttons that the image from before is
+    used, and that a new one can be made.
+  - After a failure that isn't one of its errors, the app can still have the image before.
+    So no copy is made until the new one is accepted, and the document is `isUnheard` as for
+    values, if it uses the image.
+  - A new image is a change of a document that uses it, as in the app: a placed item of that
+    kind, or for the signature a signature field that is switched on. The document counts as
+    unsaved then, and a copy that was begun before doesn't have it.
+- The editor is a dialog of `App.vue`. It opens by the buttons "Signature…" and "Initials…",
+  which are in `App.vue` too, outside `DocumentView.vue`, and only while a document is
+  shown. It also opens after the person has placed such an item or switched on a signature
+  field while the app has no image for it. Closing it changes nothing. The image is drawn in
+  the places that use it.
+- New props of `DocumentView.vue`, `FieldInput.vue`, `PlacedItem.vue` and `UpdateNotice.vue`
+  are optional. Without them, these are as before this task, and so are their tests.
+- `copy()` in `DocumentView.vue` always calls `saveCopy(id, false, null)` until now. It gets
+  the choice and the passphrase from `SaveDialog`. Without a key there is no dialog of the
+  page, and saving is as in Task 10. `App.vue` reads `seal_key()` when it is mounted, after
+  each command for the key, and after each copy that was to be sealed. An error counts as
+  `unusable`. So saving needs no further call.
+- Until now, `explain()` shows `sealKey` and `badSeal` as `other`. That stays so for a copy
+  without a seal, where neither can happen. The texts for them are for a copy that was to be
+  sealed. `sealKey` keeps `SaveDialog` open, also if `seal_key()` finds no key any more: it
+  then offers only a copy without a seal. Every other error closes it, and is then shown as
+  in Task 10, because the page behind the dialog couldn't get the focus.
+- `Confirm`: the one dialog for giving up unsaved work, and for deleting and replacing a
+  key.
+- **Questions about unsaved work.** `App.vue` has at most one question, and it knows what
+  the person wanted: to end the app, to close the document, to open a file with the button,
+  or the file of a token.
+  - A question isn't part of `alone()`. That ends when the question is there, and each
+    answer begins a new one. Else `busy` would hold back a `closeAsked` until the question
+    is answered, and the question of the app's end could never take its place.
+  - `Confirm` is modal, so nothing can be typed, placed or saved meanwhile. The web view of
+    macOS 12 can lack `showModal`. So the document also gets to know of the question, and
+    then takes no change, places nothing and saves nothing; and the buttons of `App.vue` do
+    nothing. The inputs needn't be disabled for that. After "no", the focus is where it was.
+  - `strings.unsaved` is still said on the page, as in Task 10, and after "no" it stays.
+  - While a question is there, `App.vue` begins nothing else: what comes from outside only
+    changes the question. So an answer never meets a `busy` page. And while another dialog
+    is open (the editor, `SaveDialog`, the forms for the key), no question comes: a file or
+    the end of the app waits until that is closed, and the dialog says that it has to be
+    closed first. So no dialog outlives its document.
+  - Nobody gives up work that they can't see: if the page shows no document, it first reads
+    `document()` and shows it (Task 10). If there is still none, it says so and doesn't ask.
+    Only for the end of the app it asks all the same, and the question says that the
+    document can't be shown. Else the app could never be ended.
+  - Is there something to ask? After the last values and images have answered, there is if
+    the document is `isUnheard`, or if `document()` says `unsaved`, or doesn't answer.
+  - *Close*, by the button: if there is nothing to ask, `close_document(false)`, else the
+    question. Yes → `close_document(true)`. No → nothing.
+  - *Open*, by the button: `open_document()` asks the app itself, and on `unsaved` comes the
+    question; if the document is `isUnheard`, the question comes first, because the app
+    would open a file over the work. Yes → `close_document(true)`, then `open_document()`.
+    The question says that the document is closed also if no other one is chosen then. No →
+    nothing.
+  - *A file* from outside: the same with `open_dropped(token)`. It is called before the
+    question, unless the document is `isUnheard`, so that nobody gives up work for a file
+    that is `gone`. `openArrived` forgets the token on `unsaved` until now. Now the question
+    keeps it. Yes → `close_document(true)`, then `open_dropped(token)`. If that answers
+    `updating`, the page waits as in Task 10 and asks no second time; if it answers `gone`,
+    the page says `strings.openFailed`, because the work is gone for it. No → the token is
+    forgotten.
+  - *The end of the app*, after `closeAsked`: if there is nothing to ask,
+    `close_document(false)`, which ends the app. Else the question comes first, and
+    `close_document(false)` isn't called before it: the app would forget the wish, and a yes
+    would then only close the document.
+  - Yes to the end → `close_document(true)`, which ends the app. But the app forgets the
+    wish when it accepts values, also some from before the wish that are sent again after an
+    update. Then only the document is closed. So after `closed`, a file that waits is
+    forgotten, and the page says that the document is closed, and that the window has to be
+    closed once more if the app is still there. The same goes where a
+    `closeAsked` had nothing to ask, and `close_document(false)` answers `closed`; but not
+    for the button to close, after which a file that waits is opened.
+  - No to the end → if the document is `isUnheard`, the values and images are sent again, as
+    before a copy. Then `close_document(false)`, but only if `document()` says `unsaved`:
+    else the app would end. If the app still has no unsaved work then, nothing is called, a
+    file that waits is forgotten, and the page says `strings.unsaved`: the app remembers the
+    wish until it accepts values, and a yes to that file would end it.
+  - Yes doesn't go through `mayLeave()`: its rule that nothing is closed or opened while a
+    document is `isUnheard` holds only where nobody was asked. Until this task, such work
+    can only be left by ending the process.
+  - If `close_document(true)` answers `saving`, or fails, the page says so, the document
+    stays, nothing is opened, and a token is forgotten. That can be after the page was
+    loaded again during a save.
+  - Before `install_update`, the page waits for the last values and images. If the document
+    is `isUnheard`, it says `strings.unsaved` and doesn't install.
+  - Known limits: if a call has failed without one of its errors and the app knows of no
+    unsaved work, the app ends without asking the page when the person closes the window,
+    and an update that was already being downloaded then is installed.
+  - If `close_document(false)` answers `unsaved` although there was nothing to ask, the page
+    says `strings.unsaved` and asks nothing: something came between, and the app has
+    forgotten the wish to end.
+  - One question at a time. `closeAsked` goes first, whichever comes first: its question
+    takes the place of any other. A file whose question it was waits, and one that comes
+    meanwhile takes its place; after a no to the end, it is dealt with. Otherwise a yes to
+    that file would end the app. A question about the button to open or to close isn't asked
+    again. A second `closeAsked` during its own question changes nothing.
+  - An `arrived` with the token that the question is about changes nothing. One with another
+    token makes the question one about that file, also if it was about a button. After a no,
+    each token counts as new.
+- **While a copy is being saved**, no question comes: it waits until `save_copy` has
+  answered. So a yes never meets `saving`, and never gives up work that the person did after
+  it or that a failed save has left.
+  - After `saved`, a `closeAsked` that waited is dealt with as above, with one difference:
+    if there is something to ask because the person changed a value or an image after the
+    last `closeAsked`, it is dropped, because they went on working. The page then does what
+    it does after a "no" to the end, but goes on with a file only if the app has forgotten
+    the wish.
+  - After a copy that was cancelled, or that failed, the same. But after one that failed, an
+    app without unsaved work doesn't end either: as in Task 10, `closeAsked` is dropped, or
+    nobody could read that there is no copy. If there is a question, about the end or a
+    file, it also has the reason why the copy failed, because nothing outside a modal dialog
+    is read out.
+
+**Existing tests that change** (all in `App.test.ts`). The Director is asked before the task
+begins; nothing else may change.
+- `has no switch in a build that doesn't update itself` (on upstream main): the exact list
+  of buttons gets those for a seal key: "Open PDF…", "Make a seal key…", "Import a seal
+  key…", "Licences".
+- `everything waits until the app has said what is open`: it expects `close_document(false)`
+  and then `open_dropped`. With unsaved work, the question about the end comes first now. It
+  expects no call until the "no", and these two after it.
+- Only a "no" (one or two) is added, and every assertion stays: `after "unsaved" without a
+  document on the page, it is read again` (before the focus is looked at and the copy is
+  saved); `works again with the same token after "unsaved"` (before the second `arrived`);
+  `the reason for a failed save is still there when it comes over unsaved work` (before the
+  next file); `refused values are said beside it only until the app accepts some` (before the
+  change that the app accepts); `work that the app may not know of stays, whatever is
+  asked` (before the change that the app accepts).
+- The answers of the mocked app get `seal_key`, and the helper `commands()`, which lists the
+  calls about the document, leaves it out as it does `app_info` and `get_settings`.
 
 - [ ] **Step 1: Write failing tests:**
   - `SignatureEditor.test.ts`: typed name gives a PNG call (the canvas is
@@ -1236,34 +1370,60 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     refused image keeps the editor open, and the one before isn't shown any
     more; after `updating`, the image is sent again only once the update has
     failed, and nothing is saved before that.
-  - `SaveDialog.test.ts`: without a key no seal choice; with one, also an
-    `unusable` one, the passphrase is sent once and cleared; an error keeps the
-    dialog open; `unusable`, `wrongPassphrase`, `io`, `noKey`, `expired`, `notYetValid`
-    and `rsaNotSupported` have the texts for sealing, and `badSeal` has its own;
+  - `SaveDialog.test.ts`: with a key, also an `unusable` one, the passphrase is sent once
+    and cleared; an error of `sealKey` keeps the dialog open, and any other closes it;
+    `unusable`, `wrongPassphrase`, `io`, `noKey`, `expired`, `notYetValid` and
+    `rsaNotSupported` have the texts for sealing, and `badSeal` has its own; without a key
+    there is no dialog (`DocumentView.test.ts`);
     it saves only after the last `set_values` and `set_signature` answered.
   - `SealKey.test.ts`: passphrase under 10 characters and two that differ
     are refused before the call; the warning is shown when making;
     delete asks first; make and import ask first when there is a key or
     `unusable`, "no" calls nothing, and without a key they don't ask; `unusable`
     still offers the export; `noKey` as outcome and as error shows one message.
-  - `App.test.ts`: `CloseAsked` while unsaved asks, and "no" keeps the document. Without a
-    document on the page, it is read and shown before the question. `arrived` while unsaved
-    asks; the same token again asks only once, also when the person has answered "yes" and
-    the file is being opened; another token is the one that "yes" opens; `updating` after
-    "yes" opens the file once the update has failed, without a second question; after "no",
-    the same token asks again. `CloseAsked` during a question about a file, and a file that
-    comes during the question of `CloseAsked`: the one of `CloseAsked` is there, and the
-    file's comes after a "no". During a save nothing is asked: after `saved` without unsaved
-    work the page closes without a question, and after a cancelled or failed save it asks. A
-    change after `CloseAsked`, a value or a new image, drops its question and calls
-    `close_document(false)`; one about a file is still asked.
+  - `images.test.ts`: as `values.test.ts`: one call at a time and the last image wins; after
+    `updating`, sent again only once the update has failed; after `refused`, none is kept;
+    after a failure without a kind, no copy until it is accepted, and `isUnheard` only if
+    the document uses the image.
+  - `DocumentView.test.ts`: a new image makes a document unsaved only if it uses it, and
+    also one that comes during a copy; after `saved`, one that never reached the app leaves
+    the document unsaved; a copy waits for the image in flight; placing a signature without
+    an image asks for the editor, and with one it doesn't; while a question is open, nothing
+    changes, is placed or saved.
+  - `App.test.ts`: with an image from before the page was loaded again, that is said, and
+    placing a signature doesn't open the editor.
+  - `UpdateNotice.test.ts`: nothing is installed while the app may lack work.
+  - `App.test.ts`, for each of the four things that the person can want:
+    - "yes" gives the work up and does it, also when the document is `isUnheard`; "no" keeps
+      the document and its inputs. The calls and their order are as above:
+      `close_document(true)` after `closeAsked` with no `close_document(false)` before it.
+      After "no" to the end when the document is `isUnheard`, the values are sent again: if
+      they are accepted, a yes to the file that waited opens it; if not, there is no
+      `close_document` at all, and the file is forgotten.
+    - After "yes" to the end, `closed` is said on the page, and a file that waited isn't
+      opened. After "yes", `saving` and an error leave the document, and nothing is opened.
+    - Without a document on the page, it is read and shown before the question; if that
+      fails, only the end of the app is asked about.
+    - The same token again asks only once, also after "yes" while the file is being opened;
+      after "no", it asks again. Another token is the one that "yes" opens. `updating` after
+      "yes" opens the file once the update has failed, without a second question. `gone`
+      before the question asks nothing, and after "yes" it is said.
+    - `closeAsked` during each of the other questions takes its place; the file comes after
+      the "no", and the buttons' questions don't. A file that comes during the question
+      about the end waits. While the editor or `SaveDialog` is open, both wait.
+    - During a save nothing is asked. After `saved` without unsaved work the app ends
+      without a question. After a cancelled save it asks if there is unsaved work, and after
+      a failed one too, with the reason in the dialog. A change after the last `closeAsked`,
+      a value or an image, drops its question and calls `close_document(false)`, but not if
+      the app never heard of it. A question about a file is still asked.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. By hand, with the network
   switched off: open, fill, sign, save without a key; make a key, seal a
   copy, open it in a PDF viewer at hand; keyboard only; contrast checked
   against WCAG 2.2 AA as 4.1 does.
-- [ ] **Step 5: Commit** `feat(desktop): sign, seal and manage the seal key on the page`
+- [ ] **Step 5:** Risk review (passphrases, the seal key, questions about unsaved work).
+  **Commit** `feat(desktop): sign, seal and manage the seal key on the page`
 
 ### Task 12: Error reports without content
 

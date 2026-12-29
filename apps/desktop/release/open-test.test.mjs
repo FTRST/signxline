@@ -527,6 +527,18 @@ test("command_on_macos_opens_the_sample", onlyMacos, async (t) => {
   assert.deepEqual(await openRunsIn(makeHome(bad), bad), [NOT_AT_START]);
   assertAllGone(bad, [true]);
   assert.deepEqual(readArgs(bad), [[SAMPLE]]);
+
+  // The command itself, which waits for a minute.
+  const silent = makeApp(t, { showsDocument: "false" });
+  const failed = run(makeHome(silent), makeExecutable(silent));
+  assert.equal(
+    failed.stderr,
+    'no "document ready" in 60 s for the file given at the start\n',
+  );
+  assert.equal(failed.stdout, "");
+  assert.equal(failed.status, 1);
+  assertAllGone(silent, [true]);
+  assert.deepEqual(readArgs(silent), [[SAMPLE]]);
 });
 
 test("wrong_arguments_are_refused", () => {

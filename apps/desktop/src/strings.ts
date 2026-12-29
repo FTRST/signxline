@@ -62,7 +62,7 @@ export const strings = {
   loadedAgain:
     "This page was loaded again. Your last entries may be missing, so please check them before you save.",
   refused:
-    "The app could not take your last changes, so nothing can be saved. Change or clear what you entered last, for example a text that is too long.",
+    "The app could not take your last changes, and makes no copy without them. Try to save again. If that doesn't help, change or clear what you entered last, for example a text that is too long.",
   documentFailed: "The open document could not be shown. Please open a file again.",
   openFailed: "The file could not be opened. Please try again.",
   closeFailed: "The document could not be closed. Please try again.",
@@ -140,6 +140,9 @@ export const strings = {
   noChoice: "Nothing chosen",
   firstValueOnly:
     "Only one value can be chosen here. If the file had several, the first one is kept.",
+  // The same for the whole document, because the text above is only there with the focus.
+  firstValueNote:
+    "In some lists of this file, several values can be chosen. Here it is only one, and if the file had several, the first one is kept.",
   signHere: "Signature",
   signField: (field: string) => `Signature: ${field}`,
   checked: "✓",

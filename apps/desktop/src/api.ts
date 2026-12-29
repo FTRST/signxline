@@ -66,7 +66,7 @@ export type DocumentField = {
   bounds: Rect;
   readOnly: boolean;
   required: boolean;
-  // The value in the file can't be drawn, so it must be changed or cleared.
+  // The value is still that of the file, which can't be drawn. It must be changed or cleared.
   unusable: boolean;
 } & (
   | { kind: "text"; multiline: boolean; maxLength: number | null }

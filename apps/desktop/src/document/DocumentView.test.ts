@@ -154,6 +154,14 @@ test("shows the name, all pages, and the fields with their values", async () => 
   expect(root.textContent).toContain(strings.toolbar.saved);
 });
 
+test("says that a list keeps only one value, also without the focus", async () => {
+  const one = await mount(openView([choice("colour")]));
+  expect(one.root.textContent).not.toContain(strings.firstValueNote);
+  unmount();
+  const several = await mount(openView([choice("colour", { multiSelect: true })]));
+  expect(several.root.textContent).toContain(strings.firstValueNote);
+});
+
 test("a change is sent, and counts as unsaved", async () => {
   const { root, field } = await mount(openView([textField("name"), textField("city")]));
   enter(field("name"), "Ada");
@@ -403,6 +411,23 @@ describe("saving", () => {
     expect(root.textContent).toContain(strings.toolbar.unsaved);
   });
 
+  test("a change that never reached the app stays unsaved after a copy", async () => {
+    const answer = later<string>();
+    answers.save_copy = () => answer.promise;
+    const { root, field, message, press } = await mount(openView([textField("name")]));
+    await press(save);
+    answers.set_values = () => {
+      throw "no answer from the app";
+    };
+    enter(field("name"), "Ada");
+    answer.resolve("saved");
+    await settle();
+    // The app says that there is no unsaved work, because it doesn't know of any.
+    expect(calls("document")).toHaveLength(1);
+    expect(message()).toBe(strings.savedNotAll);
+    expect(root.textContent).toContain(strings.toolbar.unsaved);
+  });
+
   test("a cancelled dialog changes nothing", async () => {
     answers.save_copy = () => "cancelled";
     const { root, field, message, press } = await mount(openView([textField("name")]));
@@ -623,6 +648,7 @@ describe("locking", () => {
     expect(fieldset.disabled).toBe(true);
     // A locked input can't have the focus.
     expect(document.activeElement).toBe(heading);
+    expect(items()[0].getAttribute("aria-disabled")).toBe("true");
     items()[0].dispatchEvent(key("ArrowDown"));
     await vi.advanceTimersByTimeAsync(2000);
     expect(calls("set_values")).toHaveLength(1);
@@ -633,6 +659,8 @@ describe("locking", () => {
     answers.set_values = () => answer.promise;
     await vi.advanceTimersByTimeAsync(1000);
     expect(calls("set_values")).toHaveLength(2);
+    // Nor has the key moved the item, which would come with these values.
+    expect(lastValues().placed).toEqual([check(10, 300)]);
     expect(fieldset.disabled).toBe(true);
     answer.resolve(null);
     await settle();

@@ -889,7 +889,7 @@ struct ViewField {
     bounds: Rect,
     read_only: bool,
     required: bool,
-    /// The value in the file can't be drawn.
+    /// The value is still the one in the file, which can't be drawn.
     unusable: bool,
     #[serde(flatten)]
     kind: ViewKind,
@@ -966,7 +966,8 @@ impl ViewField {
             bounds: field.bounds,
             read_only: field.read_only,
             required: field.required,
-            unusable: open.unusable.contains(&field.group),
+            unusable: open.unusable.contains(&field.group)
+                && open.values.fields.get(&field.group) == open.first.get(&field.group),
             kind,
         }
     }
@@ -1426,6 +1427,36 @@ pub(crate) mod tests {
         // One that can be changed is only marked.
         let documents = opened(with_flags(0)).await;
         assert!(documents.view().unwrap().fields[0].unusable);
+    }
+
+    /// A page that is loaded again marks only what still has to be changed.
+    #[test]
+    fn only_the_value_of_the_file_is_unusable() {
+        let one = field("same", line(None), Some("x"));
+        let documents = Documents::default();
+        let open = new(
+            vec![one.clone(), one, field("other", line(None), None)],
+            &[0],
+        )
+        .unwrap();
+        documents.lock().open = Some(open);
+        let marked = || {
+            let fields = documents.view().unwrap().fields;
+            fields
+                .iter()
+                .map(|field| field.unusable)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(), [true, true, false]);
+        // The page sends all values, also those that it hasn't changed.
+        change(&documents, "other", text("y")).unwrap();
+        assert_eq!(marked(), [true, true, false]);
+        for value in ["", "y"] {
+            change(&documents, "same", text(value)).unwrap();
+            assert_eq!(marked(), [false; 3], "{value:?}");
+        }
+        change(&documents, "same", text("x")).unwrap();
+        assert_eq!(marked(), [true, true, false]);
     }
 
     /// The value belongs to all places of the name, so one read-only place is

@@ -132,6 +132,10 @@ const hasRequired = places.some((page) =>
   page.some(({ field }) => field.required && !field.readOnly),
 );
 
+const hasMultiSelect = props.view.fields.some(
+  (field) => field.kind === "choice" && field.multiSelect,
+);
+
 const itemKey = (id: number) => `item-${id}`;
 
 // From the top to the bottom, then from left to right: the order for the keyboard too.
@@ -391,13 +395,14 @@ async function copy(): Promise<boolean> {
 // The person can have gone on working while the copy was written. What they changed is
 // on its way to the app then, which has to have it before it is asked.
 async function noteSaved(before: number) {
-  await values.settled();
+  const hasAll = await values.settled();
   const count = values.changeCount();
   // Without an answer, everything after the beginning of the copy isn't in it.
   let isUnsaved = count !== before;
   try {
     const now = await getDocument();
-    if (now?.id === props.view.id) isUnsaved = now.unsaved;
+    // The app doesn't know of a change that never reached it.
+    if (now?.id === props.view.id) isUnsaved = now.unsaved || !hasAll;
   } catch (error) {
     knownError<DocumentError>(error, "document");
   }
@@ -520,6 +525,7 @@ defineExpose({
       </div>
     </div>
     <p v-if="hasRequired">{{ strings.requiredNote }}</p>
+    <p v-if="hasMultiSelect">{{ strings.firstValueNote }}</p>
     <fieldset ref="pageList" class="pages" :disabled="locked" :aria-label="strings.pages">
       <PageCanvas
         v-for="sheet in sheets"

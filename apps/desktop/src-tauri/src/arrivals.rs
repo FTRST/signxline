@@ -32,7 +32,7 @@ impl Arrivals {
     /// kept twice, and its token stays: macOS can hand on the same path in two ways, and
     /// the page then opens it once. Paths are compared as they are, so a file with two
     /// spellings, as through a link, counts as two. It then opens twice, which loses
-    /// nothing: the page asks if there is unsaved work.
+    /// nothing: over unsaved work, no file opens by itself.
     fn keep(&self, path: PathBuf) -> String {
         let mut kept = self.lock();
         let index = kept.iter().position(|(_, waiting)| *waiting == path);
