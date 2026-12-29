@@ -199,16 +199,21 @@ async fn protected_download() {
         assert_eq!(result.headers[header::CONTENT_TYPE], "application/pdf");
     }
     assert_eq!(s.count(envelope, "downloaded").await, 4);
+    let mut by_sender = 0;
     for record in s
         .trail(envelope)
         .await
         .into_iter()
         .filter(|e| e.action == "downloaded")
     {
-        assert!(
-            matches!(record.actor,signxline_core::audit::Actor::Recipient{guid,..} if guid==r.recipient_id_guid)
-        );
+        use signxline_core::audit::Actor;
+        match record.actor {
+            Actor::User { id, .. } if id == sender.id => by_sender += 1,
+            Actor::Recipient { guid, .. } => assert_eq!(guid, r.recipient_id_guid),
+            _ => panic!("a download by someone else"),
+        }
     }
+    assert_eq!(by_sender, 1);
     s.advance(Duration::minutes(5));
     for file in ["combined", "own-copy", "1"] {
         assert_eq!(
