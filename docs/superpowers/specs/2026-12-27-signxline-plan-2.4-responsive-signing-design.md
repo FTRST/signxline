@@ -4,7 +4,10 @@
   (comment on #14) with a few changes, folded into §3, §4, §4.1, §6, §7 and §8;
   the claim on #14 is confirmed. §12 records the answers. §3 to §9 give the
   rules; the tables, the SQL and each operation's errors are written down in
-  the plan.
+  the plan. The full-spec pass of 2026-12-29 (§13) checked the storage against
+  the migrations, listed the store queries and the contract's operations, and
+  gives the order of work; what it changed is in §13.1 (the HTML document is
+  laid out at create, stored in the shape of a converted document) and §13.2.
 - **Item:** [Plan 2.4](../../paths/plan-2.4-responsive-signing.md), issue
   [#14](https://github.com/occupysaas/signxline/issues/14)
 - **Parent:** [roadmap](2026-11-06-signxline-roadmap-design.md) §3.6 and §7.2;
@@ -12,10 +15,11 @@
 - **Beside it:** [Plan 2.2](2026-12-26-signxline-plan-2.2-template-format-design.md)
   (merged; the template format and its resolved document),
   [Plan 1.5](2026-12-23-signxline-plan-1.5-signing-experience-design.md)
-  (merged; the signing app and its budget), and Plan 2.1 (claimed, D-0210
-  answered, being built on `plan-2.1-templates-api` — its envelope-from-template
-  path is where template-sourced documents come from)
-- **Sources:** the code of `main` at `db89909`; DocuSign's MIT-licensed
+  (merged; the signing app and its budget), and Plan 2.1 (built; pull request #112, `Closes #11`, open — its
+  envelope-from-template path copies a template's document rows, which is
+  where template-sourced documents come from, §13.2)
+- **Sources:** the code of `main` at `f865421` (the first draft read `db89909`)
+  and of `plan-2.1-templates-api` at the head of pull request #112; DocuSign's MIT-licensed
   `esignature.rest.swagger-v2.1.json` at commit
   `858a3ae59b0edbc8beea4fa3a6d7fe803833dd68` (the file of `api/README.md`);
   public pages read 2026-12-27:
@@ -108,8 +112,8 @@ renders its PDF and its tabs from it. This plan adds to
 
 Template-sourced documents already have a `Filled`: the stored one (§7).
 HTML-sourced documents are read into the same model at envelope create (§4),
-and the document is laid out by `signxline-templates` at send, not by
-Gotenberg. So the PDF of record, its tabs at the spots, the reflowed text and
+and the document is laid out by `signxline-templates` when it is created or
+replaced, not by Gotenberg at send (§13.1). So the PDF of record, its tabs at the spots, the reflowed text and
 the htmlDefinitions previews all come from one layout.
 
 Why not sanitized HTML served as its own tree, with Gotenberg making the PDF
@@ -303,8 +307,9 @@ made from the stored source.
 
 Not offered: `ResponsiveHtml_GetTemplateHtmlDefinitions`,
 `…GetTemplateDocumentHtmlDefinitions`, `…PostTemplateResponsiveHtmlPreview`,
-`…PostTemplateDocumentResponsiveHtmlPreview` — no templates yet (Plan 2.1);
-the matrix rows say so.
+`…PostTemplateDocumentResponsiveHtmlPreview` — out of scope (§1.2); Plan
+2.1's templates are in pull request #112 and these four are left to a later
+item; the matrix rows say so.
 
 ## 6. The reflowed view (D-0244)
 
@@ -366,7 +371,7 @@ no longer match the spots (someone moved a field after the envelope was
 made), the document shows its pages instead: the resolved document is kept
 and not shown.
 
-Plan 2.1 is being built (claimed, D-0210 answered). This plan builds the
+Plan 2.1 is built (pull request #112, open). This plan builds the
 template side in parallel, as agreed: `html()` and the tree in
 `signxline-templates`, the storage columns, the content and htmlDefinitions
 reads. Plan 2.1 merges first; this plan then makes the envelope-from-template
@@ -379,10 +384,12 @@ column for it.
 ## 8. Storage and upgrade (D-0249)
 
 - One migration (`-- oldest-server: this`): the document table gets nullable
-  columns — kind of reflowed source (`html` or `template`), the original
-  source HTML (a blob), the resolved document JSON (a blob) and the settings
-  (`max_screen_width`, `toggle`, `header_label`, `remove_empty_tags`). Old
-  servers cope: new nullable columns. Existing rows get nothing; documents
+  columns — kind of reflowed source (`html` or `template`), the resolved
+  document JSON and the settings (`max_screen_width`, `toggle`,
+  `header_label`, `remove_empty_tags`); §13.1 names them. The original source
+  HTML needs no column of its own: it is the document's `source_blob_id`
+  (§13.1). An old server reads the rows, but one that replaced such a
+  document would leave its reflow beside the new bytes; hence `this`. Existing rows get nothing; documents
   sent before behave as today. These columns are this plan's migration only:
   agreed with Plan 2.1, whose migration adds none for the resolved document.
 - A new dependency for parsing HTML: `html5ever` (MIT/Apache-2.0), reasons in
@@ -446,7 +453,7 @@ column for it.
 
 | | Decision | Why |
 |---|---|---|
-| D-0240 | One resolved document model for template and HTML sources | §2.1: PDF, tabs and reflow from one layout |
+| D-0240 | One resolved document model for template and HTML sources; an HTML source is laid out when the document is created or replaced, not at send | §2.1, §13.1: PDF, tabs and reflow from one layout; tabs need their place before the send |
 | D-0241 | HTML sources map into the template format's blocks and spots; every tag of DocuSign's allowed list keeps its text or is refused by name; `number` a spot kind; `sub`, `sup`, `s`, `strike`, `del`, inline `display: none` and `visibility: hidden` refused; `<style>` ignored and logged; images, merged cells, `list`, `radioGroup`, `note` refused (follow-up issue) | §4: what the sender wrote, nothing silently hidden |
 | D-0242 | `htmlDefinition` accepted: `source` HTML, `maxScreenWidth`, `showMobileOptimizedToggle`, `headerLabel`, `removeEmptyTags`; `source: "document"` with bytes ignored and logged, without bytes refused; smart sections refused for HTML sources; `displayOrder`, `displayPageNumber`, `documentGuid` ignored and logged | §3 |
 | D-0243 | Four envelope htmlDefinitions operations; template ones left out; `documentIdGuid` absent; original source for HTML documents, generated HTML for template documents | §5 |
@@ -455,7 +462,7 @@ column for it.
 | D-0246 | Tabs in HTML: spot tags and JSON markers; ten spot kinds; no positions for HTML-source tabs; neither role nor ID → the only signer; `name` optional; `ds-signature` treated as empty; `value`, `checked`, `readonly`, `maxlength` accepted where the tab type has the field; `disabled`, `pattern`, conditional and shared attributes refused | §4.1 |
 | D-0247 | No sender HTML as markup in the signing page; parse and layout in the worker child | §9 |
 | D-0248 | Template limits reused for HTML sources; budget and target of 1.5 stay | §4.2, §6 |
-| D-0249 | One migration, nullable columns (the resolved document column is this plan's only); `html5ever` dependency; matrix rows | §8 |
+| D-0249 | One migration, nullable columns `reflow_kind`, `reflow_document`, `reflow_max_screen_width`, `reflow_toggle`, `reflow_header_label`, `reflow_remove_empty_tags` (the resolved document column is this plan's only); the source HTML in the existing `source_blob_id`; `html5ever` dependency; matrix rows | §8, §13.1 |
 
 ## 12. The maintainer's answers (2026-12-27)
 
@@ -491,3 +498,175 @@ confirmed. The answers, as folded in:
    plan's migration adds it.
 5. **Reflow tree fetched per document** when it opens, as page images are,
    not carried in the content answer (§6).
+
+## 13. Full-spec pass (2026-12-29)
+
+The pass the maintainer's reply asked for, against `main` at `f865421` and the
+head of `plan-2.1-templates-api` (pull request #112).
+
+### 13.1 Storage, checked against the migrations
+
+What `document` has today (`crates/signxline-store/migrations/{sqlite,postgres}`):
+
+| Migration | Columns of `document` |
+|---|---|
+| `0004_envelopes.sql` | `envelope_id`, `document_id`, `doc_order`, `name`, `file_extension`, `blob_id` (NOT NULL), `size`, `sha256` |
+| `0005_connect.sql` | `source_blob_id`, `source_extension`: "set together, once a document was converted: `blob_id` is then the PDF" |
+| `0006_pdf_server.sql` | `transform_pdf_fields`, `assign_tabs_to_recipient_id`, `working_blob_id`, `prepared_build`, `page_count` |
+| `0010_completion.sql` | `omitted_files` |
+| `0027_templates.sql` (Plan 2.1, not merged) | none on `document` (`envelope.kind`, `recipient.template_required`, table `template`) |
+
+No column for a reflowed source exists, and none of the names below is taken.
+Two things follow from the table:
+
+1. **`blob_id` is NOT NULL**, so a document always has bytes. An HTML-source
+   document is stored in the shape of a converted one: `source_blob_id` and
+   `source_extension = 'html'` hold the HTML as sent (the "original source
+   HTML" of the first draft of §8 needs no new column), and `blob_id` with
+   `file_extension = 'pdf'` holds the PDF laid out from the resolved document.
+   `GET …/documents/{documentId}` gives that PDF, as for a converted document.
+2. **The layout happens when the document is created or replaced**, in the
+   render worker child, not at send. Its tabs (from tags and markers) need a
+   page and a place like every tab: `GET …/tabs` of a draft, preparation and
+   completion read them. The send converts only documents whose
+   `file_extension` isn't `pdf` (`envelopes.rs` `convert`), and
+   `store_converted_document` refuses a row whose `source_blob_id` is set, so
+   an HTML-source row is never converted again. For a sender this means a mistake in the HTML is a 400 on
+   create, not on send. Our choice (D-0240, D-0249).
+
+The migration `<next>_reflow.sql` (number taken at merge time, the next free
+one after `upstream/main`; `0027` is Plan 2.1's if it merges first), both
+drivers, first line `-- oldest-server: this`:
+
+| Column | SQLite / PostgreSQL | Rule |
+|---|---|---|
+| `reflow_kind` | `TEXT` | `CHECK (reflow_kind IN ('html', 'template'))`, NULL for every other document |
+| `reflow_document` | `BLOB` / `BYTEA` | the resolved document JSON with the laid-out spots (below); `CHECK ((reflow_kind IS NULL) = (reflow_document IS NULL))` in the `ADD COLUMN`, as `0016_notice.sql` does |
+| `reflow_max_screen_width` | `INTEGER` | `CHECK (reflow_max_screen_width BETWEEN 1 AND 10000)`; NULL = reflowed at every width |
+| `reflow_toggle` | `INTEGER` / `BOOLEAN` | NULL = true |
+| `reflow_header_label` | `TEXT` | 1 to 200 characters |
+| `reflow_remove_empty_tags` | `TEXT` | the names as given, normalised to lower case and sorted |
+
+`reflow_document` is JSON with a version of its own:
+`{"version": 1, "filled": <Filled>, "spots": [{"id", "tabLabel", "recipientId", "page", "x", "y", "width", "height"}]}`.
+The spots are where the layout put each one; §7's "a moved tab shows pages" is
+a comparison of the tab rows with this list. It is kept in the row, not as a
+blob: a resolved document is at most 2 MiB of text (§4.2), and it is read only
+by its own store method, never by the document list.
+
+Existing rows get NULL: documents sent before behave as today. Why `this`: an
+older server that replaced an HTML-source document would leave its reflow
+beside the new bytes.
+
+**`'template'`, and where template documents come from.** Plan 2.1's D-0219:
+the server takes no native template; a template holds documents as an envelope
+does, and an envelope made from it gets copies of the template's document rows
+through `insert_document` (`envelopes.rs`, `write.rs` and the bulk worker on
+the 2.1 branch). A reflowed document made from a template is therefore an
+HTML-source document of the template, copied with its reflow columns: its kind
+stays `html`, and the copy keeps its own resolved document, so a template
+edited later changes nothing a signer saw (§7). Nothing in this plan writes
+`template`. The value is in the CHECK so that a later plan that stores a native
+template's `Filled` (4.3, document generation) adds no new value to a column
+older servers read; this plan reads it (§5's generated HTML) and a store test
+writes it. The test of §7 "from a template through the API to the reflowed
+view" is: `Templates_PostTemplates` with an `htmlDefinition` document,
+`Envelopes_PostEnvelopes` with its `templateId`, then the signer's reflowed
+view. Our reading of §7 (D-0245).
+
+### 13.2 Store queries the design touches
+
+A scan of `crates/signxline-store/src/{sqlite,postgres}/*.rs` for
+`(FROM|JOIN|INTO|UPDATE)\s+document\b`, attributed to the enclosing `fn`; the
+two drivers have the same set.
+
+| Method | Change |
+|---|---|
+| `insert_document` | writes the reflow columns from `DocumentRow.reflow` |
+| `replace_document` | writes them, or clears them when the new row has none (a document replaced by bytes is an ordinary document) |
+| `documents` (`DOCUMENT_COLUMNS`) | reads `reflow_kind` and the four settings, not `reflow_document` |
+| `store_converted_document` | unchanged; its `source_blob_id IS NULL` guard skips an HTML-source row (a store test) |
+| `document_blob`, `document_visible`, `order_document`, `delete_document`, `purge_draft`, `take_derived_blobs`, `set_document_prep`, `document_preps`, `insert_pages_if_none`, `insert_page_image_if_current` | unchanged: they read the PDF, the order or derived blobs; the row's columns go with the row |
+| `signing.rs` `delete_unused_blobs` | unchanged: the source HTML is held by `source_blob_id`, which it already checks |
+| new `document_reflow(account, viewer, envelope, document)` | reads `reflow_kind`, `reflow_document` and the settings under `VISIBLE`; forwarded in the API tests' `FaultTx`; after Plan 2.1 merges it takes `kind: EnvelopeKind` like every method |
+
+### 13.3 Contract operations (pinned swagger)
+
+Built (no query parameters on any of them):
+
+| Method and path (under `/v2.1/accounts/{accountId}`) | Operation | Body | 2xx |
+|---|---|---|---|
+| `GET /envelopes/{envelopeId}/html_definitions` | `ResponsiveHtml_GetEnvelopeHtmlDefinitions` | — | 200 `documentHtmlDefinitionOriginals` |
+| `GET /envelopes/{envelopeId}/documents/{documentId}/html_definitions` | `ResponsiveHtml_GetEnvelopeDocumentHtmlDefinitions` | — | 200 `documentHtmlDefinitionOriginals` |
+| `POST /envelopes/{envelopeId}/responsive_html_preview` | `ResponsiveHtml_PostResponsiveHtmlPreview` | `documentHtmlDefinition` | 201 `documentHtmlDefinitions` |
+| `POST /envelopes/{envelopeId}/documents/{documentId}/responsive_html_preview` | `ResponsiveHtml_PostDocumentResponsiveHtmlPreview` | `documentHtmlDefinition` | 201 `documentHtmlDefinitions` |
+
+Not offered: the four `ResponsiveHtml_*Template*` operations on
+`/templates/{templateId}/…` (§5). `documents[].htmlDefinition`
+(`documentHtmlDefinition`: `displayAnchorPrefix`, `displayAnchors`,
+`displayOrder`, `displayPageNumber`, `documentGuid`, `documentId`,
+`headerLabel`, `maxScreenWidth`, `removeEmptyTags`,
+`showMobileOptimizedToggle`, `source`) is read on `Envelopes_PostEnvelopes`
+and `Documents_PutDocuments` (both take an `envelopeDefinition`'s documents),
+and, after Plan 2.1 merges, on the template creates that take documents.
+`Documents_PutDocument` takes bytes only: it replaces an HTML-source document
+with an ordinary one. `maxScreenWidth` is a string in the swagger: a string of
+digits or a JSON number is taken.
+
+### 13.4 Order of work
+
+Each step names its tests; the plan's tasks follow this order.
+
+1. **Migration.** `<next>_reflow.sql` in both drivers. Tests: the migration
+   applies on an old database and existing documents read NULL; each CHECK
+   refuses a bad row (kind outside the two, kind without document, width 0
+   and 10001) on SQLite and PostgreSQL.
+2. **Store.** `DocumentRow.reflow: Option<ReflowSettings>`, `StoredReflow`,
+   `document_reflow`; `insert_document` and `replace_document` write or clear;
+   `FaultTx`. Tests: a storetest per method on both databases; a replace by
+   bytes clears; another account or a hidden envelope reads nothing;
+   `store_converted_document` leaves an HTML-source row alone.
+3. **The model and its HTML.** `signxline-templates`: `SpotKind::Number` (the
+   resolved document only: the native schema and `parse` refuse it),
+   `html(&Filled)`, `reflow_tree(&Filled, field ids)`. Tests: every block,
+   mark and spot kind in the HTML and in the tree; text escaped; the same
+   input gives the same bytes.
+4. **The HTML reader.** `signxline-templates::html_source::read`, with
+   `html5ever`: the tag table of §4, spot attributes, markers, limits.
+   Tests: every tag of DocuSign's allowed list kept or refused as §4 says;
+   each refused attribute and style; `<ds-signature …/>` with text after it;
+   neither role nor ID with one and with two signers; markers with no tab,
+   two tabs, a tab with none (and its `anchorString` message); each limit.
+5. **The render worker.** Two calls, `ReadHtml` (source and recipients in;
+   `Filled`, tabs or problems out) and `LayoutFilled` (`Filled` in; PDF and
+   placed spots out), in `render.rs`, the wire protocol, the child and the
+   tests' `LocalRenderer`, with caps. Tests: both calls through the child;
+   over a cap; a child that dies.
+6. **Intake.** `documents[].htmlDefinition` on create, `Documents_PutDocuments`
+   and a draft's documents (§3, §4.1): read, lay out, store as converted,
+   tabs from the layout; `source: "document"` with bytes ignored and logged.
+   Tests: each row of §3's table; tabs from tags and from markers with their
+   pages and places; a 400 per refused field, tag, attribute and kind;
+   `GET …/documents/{id}` gives the PDF; a replace by bytes clears the reflow;
+   send and completion put each value at its spot.
+7. **The four operations.** `api/operations.yaml`, `make api`, routes, the
+   route count in `tests/http.rs`, an arm each in
+   `apps/signxline/tests/isolation.rs`. Tests: shapes; draft and sent; hidden
+   → 404; preview overrides; `source` in a preview body → 400; `""` and `{}`
+   for a document without a reflow; a `template` kind's generated HTML.
+8. **Signing API.** The content answer says which documents have a reflow
+   and their settings; `GET /signing/api/sessions/{id}/documents/{doc}/reflow`
+   answers the tree; a moved tab → no reflow. Tests: the tree with field IDs;
+   another signer's fields; a document the signer can't see; a moved tab.
+9. **The signing app.** `ReflowView.vue` (lazy), the mode switch, which view
+   opens. Tests: unit tests of the tree's components and the choice of view;
+   Playwright at 390×844 signing an HTML envelope to the end; one value
+   across views; axe at 320 px in English, German and Hebrew, light and
+   dark; `make signing-ui-size` and `make signing-ui-speed`.
+10. **Template side (after Plan 2.1 merges).** Rebase; `kind` on
+    `document_reflow`; the template creates read `htmlDefinition`; copies keep
+    the reflow. Test: a template with an HTML document → an envelope from it
+    → the reflowed view, through the API.
+11. **Docs.** Matrix rows, decisions D-0240 to D-0249, changelog "Upgrade",
+    the follow-up issue's text (images, merged cells, `list`, `radioGroup`,
+    `note`; posted only with the user's OK); review rounds.
