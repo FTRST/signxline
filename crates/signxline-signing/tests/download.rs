@@ -137,7 +137,12 @@ async fn protected_download() {
         )
         .await
     };
-    assert_eq!(file(&own, "own-copy").await.status, 200);
+    let copy = file(&own, "own-copy").await;
+    assert_eq!(copy.status, 200);
+    assert_eq!(
+        copy.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"my-copy.pdf\""
+    );
     let from_sender = async || {
         s.page(
             Method::POST,
@@ -225,6 +230,11 @@ async fn protected_download() {
         assert_eq!(result.status, 200);
         assert_eq!(result.headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(result.headers[header::CONTENT_TYPE], "application/pdf");
+        assert_eq!(
+            result.headers[header::CONTENT_DISPOSITION]
+                == "attachment; filename=\"combined-with-certificate.pdf\"",
+            n == "combined"
+        );
     }
     assert_eq!(s.count(envelope, "downloaded").await, 4);
     let mut by_sender = 0;
