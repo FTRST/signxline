@@ -945,10 +945,11 @@ mod tests {
         }
     }
 
-    /// An address where nothing answers.
+    /// An address where nothing answers. The system gives this port to nobody who
+    /// asks for a free one. One that was free a moment ago could be that of another
+    /// test's server by now.
     fn closed_address() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
+        "http://127.0.0.1:1".to_owned()
     }
 
     // The app

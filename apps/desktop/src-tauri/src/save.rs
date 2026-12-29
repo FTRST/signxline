@@ -249,8 +249,13 @@ fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
 
 /// Writes a file beside the target and gives it the target's name once it is
 /// complete. So a failure leaves whatever was there, and nothing else. On Linux
-/// and macOS, a file that is replaced hands on its permission bits, but not its
-/// owner, its group or an access list.
+/// and macOS, a file that is replaced hands on its permission bits as `Rights`
+/// says, but not its owner, its group or an access list.
+///
+/// The app doesn't read access lists. With one on Linux, the bits of the group
+/// are the most that the list gives its named users and groups and the file's own
+/// group. So that group can get more than before, and so can those that a default
+/// list of the folder names.
 fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let folder = target.parent().ok_or(ErrorKind::InvalidInput)?;
     let folder = if folder.as_os_str().is_empty() {
@@ -261,37 +266,68 @@ fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".signxline-");
     #[cfg(unix)]
-    let mode = mode_of(target)?;
+    let replaced = Rights::at(target)?;
     // Without a mode, only this user could read the copy. The system takes the
     // umask off, as for any new file. One that replaces another file begins as
     // this user's alone.
     #[cfg(unix)]
-    builder.permissions(with_mode(if mode.is_none() { 0o666 } else { 0o600 }));
+    builder.permissions(with_mode(if replaced.is_none() { 0o666 } else { 0o600 }));
     // Until it has its name, it is removed when it is dropped.
     let mut file = builder.tempfile_in(folder)?;
     file.write_all(bytes)?;
     // Only if it has to be: a file system without modes can refuse to set one, and
     // there both files mostly have the same.
     #[cfg(unix)]
-    if let Some(mode) = mode
-        && mode_of(file.path())? != Some(mode)
-    {
-        file.as_file().set_permissions(with_mode(mode))?;
+    if let Some(replaced) = replaced {
+        let new = Rights::of(&file.as_file().metadata()?);
+        let mode = replaced.handed_on(new.group);
+        if new.mode != mode {
+            file.as_file().set_permissions(with_mode(mode))?;
+        }
     }
     file.as_file().sync_all()?;
     file.persist(target)?;
     Ok(())
 }
 
-/// The permission bits of the file, or `None` if there is none.
+/// The permission bits of a file, and the group that they are for.
 #[cfg(unix)]
-fn mode_of(path: &Path) -> io::Result<Option<u32>> {
-    use std::os::unix::fs::PermissionsExt;
+#[derive(Clone, Copy)]
+struct Rights {
+    mode: u32,
+    group: u32,
+}
 
-    match fs::metadata(path) {
-        Ok(found) => Ok(Some(found.permissions().mode() & 0o777)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+#[cfg(unix)]
+impl Rights {
+    fn of(found: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            mode: found.mode() & 0o777,
+            group: found.gid(),
+        }
+    }
+
+    /// `None` if there is no file.
+    fn at(path: &Path) -> io::Result<Option<Self>> {
+        match fs::metadata(path) {
+            Ok(found) => Ok(Some(Self::of(&found))),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The permission bits for the file that replaces this one. If it has another
+    /// group, that group and the others get only what both had, so that nobody in
+    /// either group gets more than before.
+    fn handed_on(self, group: u32) -> u32 {
+        if group == self.group {
+            self.mode
+        } else {
+            let both = self.mode & (self.mode >> 3) & 0o007;
+            self.mode & 0o700 | both << 3 | both
+        }
     }
 }
 
@@ -542,6 +578,53 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn another_group_gets_what_all_had() {
+        for (mode, expected) in [
+            (0o640, 0o600),
+            (0o660, 0o600),
+            (0o664, 0o644),
+            (0o604, 0o600),
+            (0o600, 0o600),
+            (0o666, 0o666),
+        ] {
+            let replaced = Rights { mode, group: 7 };
+            assert_eq!(replaced.handed_on(7), mode);
+            assert_eq!(replaced.handed_on(8), expected, "{mode:o}");
+        }
+    }
+
+    /// With each group that this user can give a file to, which can be only one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_file_of_another_group() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+
+        let opened = filled().await;
+        let target = opened.path("other.pdf");
+        fs::write(&target, "old").unwrap();
+        let own = fs::metadata(&target).unwrap().gid();
+        let mut groups = vec![own];
+        groups.extend(
+            rustix::process::getgroups()
+                .unwrap()
+                .iter()
+                .map(|group| group.as_raw()),
+        );
+        for group in groups {
+            fs::write(&target, "old").unwrap();
+            if chown(&target, None, Some(group)).is_err() {
+                continue;
+            }
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o664)).unwrap();
+            assert_eq!(opened.save_to(&target).await, Ok(SaveOutcome::Saved));
+            let found = fs::metadata(&target).unwrap();
+            let expected = if group == own { 0o664 } else { 0o644 };
+            assert_eq!((found.gid(), found.mode() & 0o7777), (own, expected));
+        }
+    }
+
     #[tokio::test]
     async fn unwritable_target() {
         let opened = filled().await;
@@ -649,6 +732,14 @@ mod tests {
             let is_dark = |left: usize| pixel(&page, left + across, top + down)[0] < 128;
             assert!(is_dark(100) && !is_dark(140), "{what}");
             assert!(has_ink(&page, 140, top), "{what}");
+        }
+        // A mark isn't a dot: each has ink where the other one has none.
+        for (what, top, [mark, dot]) in
+            [("boxes", 292, [true, false]), ("dots", 332, [false, true])]
+        {
+            let is_dark = |x: usize, y: usize| pixel(&page, x, top + y)[0] < 128;
+            assert_eq!([is_dark(115, 5), is_dark(108, 8)], [mark, dot], "{what}");
+            assert_eq!([is_dark(155, 5), is_dark(148, 8)], [false; 2], "{what}");
         }
         assert!(has_ink(&page, 100, 440), "the check");
         assert!(!has_ink(&page, 100, 470), "nothing was placed there");

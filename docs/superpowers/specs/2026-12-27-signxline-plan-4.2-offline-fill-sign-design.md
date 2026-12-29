@@ -112,7 +112,8 @@ builds of `desktop.yml` still pass.
    another name. The check compares the device and inode, or the file ID on Windows. The app builds the copy (§4), writes it to a temporary
    file in the same folder and renames it, and the document then counts as saved. A copy
    that replaces another file keeps that file's permission bits on Linux and macOS (not its owner,
-   group or access list); a new one gets those of any new file. While the page has work that the app refused (§7.1), nothing
+   group or access list; if the new file has another group, that group and the others get only
+   what both had); a new one gets those of any new file. While the page has work that the app refused (§7.1), nothing
    is saved.
 
 Keyboard use, labels, focus order and contrast follow WCAG 2.2 AA, as the 4.1 page
@@ -487,8 +488,8 @@ The plan assumes the first answer in each.
 7. **Should CI validate a desktop copy with pyHanko** (§9)? *Assumed: not in this plan.* It needs
    a change to the workflows.
 8. **New crates:** `tauri-plugin-dialog` and `tauri-plugin-single-instance` (Apache-2.0 OR MIT,
-   Tauri's own), `rustix`, `nix`, `winapi-util`, `rand` and `same-file` in the app, `tempfile` for the app itself and
-   not only its tests, and the engine crates by path. `p12-keystore`,
+   Tauri's own), `rustix`, `nix`, `winapi-util`, `png`, `rand` and `same-file` in the app, `tempfile` for the app
+   itself and not only its tests, `lopdf` for its tests only, and the engine crates by path. `p12-keystore`,
    `x509-cert`, `p256`, `p384`, `zeroize`, `rustix` and `nix` are already in the root lock. *Assumed: yes*, if
    `make desktop-deny` passes with `deny.toml` unchanged.
 

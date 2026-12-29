@@ -457,7 +457,7 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   `saving: bool`. `Debug` shows sizes only.
 - `name` is the file name without folder. The path is not kept after the
   file is read.
-- `fn open_regular(path) -> io::Result<File>` (used for a PDF, a key file
+- `fn open_regular(path) -> Result<File, DocumentError>` (used for a PDF, a key file
   to import and a save target that exists, whose open file then goes to
   `same_file::Handle::from_file`): `std::fs::metadata(path)` must be a regular file (a stat doesn't
   block), then the file is opened with `O_NONBLOCK` on Linux and macOS
@@ -582,7 +582,9 @@ Spec §3 step 6, §4.1 step 2.
   `permissions(0o666)`, so the kernel applies the umask as for any new
   file; on Windows there are no permissions to set), `sync_all`, then
   `persist`. On failure the temporary file is removed. A target that is
-  replaced hands on its permission bits (Linux, macOS). Task 7 adds a `Mode`.
+  replaced hands on its permission bits (Linux, macOS); if the new file has
+  another group, that group and the others get only what both had. Task 7 adds
+  a `Mode`.
 - The save target is checked with `open_regular` first where it exists.
 - After a write, `unsaved` is false, unless the person went on working since
   the build began. `saving` is true from the build to the end of the write.
@@ -601,6 +603,8 @@ Spec §3 step 6, §4.1 step 2.
     form fields and holds the values.
   - `a_replaced_file_keeps_its_rights` (Linux, macOS): with fewer and with
     more permissions than a new file gets.
+  - `another_group_gets_what_all_had` (unit) and
+    `a_replaced_file_of_another_group` (Linux, macOS).
   - `failed_build_writes_nothing`: an item that can't be drawn leaves no
     file and no temporary file in the folder, and the answer names the item.
   - `default_name` (unit): `a.pdf` → `a-signed.pdf`, `a` → `a-signed.pdf`,
@@ -846,8 +850,11 @@ Spec §3 steps 2 and 3, §7.2.
 - Answers that the page has to act on: `refused` (from `set_values`, and from
   `save_copy` until values are accepted) and `unusable` say what to do, and
   `unusable` marks the field or item it names; `noImage` leads to the
-  signature. After `updating` (an update was being installed and failed) the
-  page sends all values again, because the app didn't take the last ones.
+  signature. `updating` means that an update is being installed, and the app
+  didn't take the last values. The page then asks `get_update_state` until it is
+  neither `downloading` nor `installing`: the update failed, and only now the
+  page sends all values again. Until they are accepted it saves nothing. If the
+  update succeeds, the app restarts instead.
 - After `saved`, the page reads `document()` again: the document can still be
   unsaved, because the person went on working.
 - Saving with an empty required field asks first.
@@ -863,7 +870,9 @@ Spec §3 steps 2 and 3, §7.2.
     page.
   - `values.test.ts`: two quick changes send at most two calls, the last
     with both; a save waits for the call in flight and for the one after it;
-    after `updating`, all values are sent again.
+    after `updating`, nothing is sent and nothing is saved while the state is
+    `downloading` or `installing`; once it is `failed`, all values are sent
+    again, and a save waits for their answer.
   - `DocumentView.test.ts`: the required prompt before saving; the
     `unusable` block before saving; `refused`, `noImage` and `unusable` (a
     field, a placed item) each show their text, and `unusable` its mark;
@@ -896,7 +905,8 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   `set_signature(which, png)` instead of HTTP. `Upload.vue` isn't copied.
   When the image is `refused`, the app has none any more: the editor stays
   open and says so, and the page shows no signature. After `updating` the
-  image is sent again.
+  image is sent again as the values are (Task 10): once the update has failed,
+  and nothing is saved before it is accepted.
 - `SaveDialog`: "Save signed copy…"; with a key, a choice to seal and a
   passphrase field (`autocomplete="off"`, cleared after the call either
   way); the message of spec §6.3 that `/M` is the computer's clock.
@@ -911,7 +921,8 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   - `SignatureEditor.test.ts`: typed name gives a PNG call (the canvas is
     mocked, since happy-dom has none); drawing with no stroke is refused; a
     refused image keeps the editor open, and the one before isn't shown any
-    more; after `updating`, the image is sent again.
+    more; after `updating`, the image is sent again only once the update has
+    failed, and nothing is saved before that.
   - `SaveDialog.test.ts`: without a key no seal choice; with one, the
     passphrase is sent once and cleared; an error keeps the dialog open;
     it saves only after the last `set_values` and `set_signature` answered.

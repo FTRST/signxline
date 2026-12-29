@@ -1703,6 +1703,7 @@ pub(crate) mod tests {
         let set = |png: Vec<u8>| documents.set_signature(Which::Signature, png);
         for bad in [Vec::new(), vec![2; 4 * 1024 * 1024 + 1]] {
             assert_eq!(set(vec![1; 4 * 1024 * 1024]), Ok(()));
+            assert!(documents.lock().signature.is_some());
             assert_eq!(set(bad), Err(DocumentError::Refused));
             assert!(documents.lock().signature.is_none());
         }
