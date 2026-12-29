@@ -155,7 +155,7 @@ pub(crate) struct Locks {
     shared: Vec<AccountId>,
 }
 impl RightsLock {
-    pub(crate) fn account(&self) -> AccountId {
+    pub fn account(&self) -> AccountId {
         self.0
     }
 }

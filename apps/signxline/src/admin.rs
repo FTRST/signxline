@@ -128,6 +128,35 @@ pub async fn create_account(
     Ok(id)
 }
 
+/// Finishes a membership that the operator made or named again: an open
+/// invitation to it ends, and the account's audit log tells what changed.
+/// `added` is the profile of a new membership.
+pub(crate) async fn settle_member(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    user: UserId,
+    added: Option<Builtin>,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let invitation = tx.settle_invitation(lock, user).await?;
+    if added.is_none() && invitation.is_none() {
+        return Ok(());
+    }
+    let change = signxline_store::AccountChange {
+        account_id: lock.account(),
+        at,
+        actor: None,
+        client_ip: None,
+        action: "user.add".into(),
+        details: serde_json::json!({
+            "userId": user,
+            "invitationId": invitation,
+            "new": added.map(|p| serde_json::json!({"status": "Active", "profile": p.as_str()})),
+        }),
+    };
+    tx.audit_directory(lock, &[change]).await
+}
+
 /// A new active user, with an optional password and an optional membership,
 /// which becomes the user's default. Returns the user's ID.
 pub async fn create_user_with_password(
@@ -140,11 +169,12 @@ pub async fn create_user_with_password(
     check_email(email)?;
     let password_hash = password.as_ref().map(hash_password).transpose()?;
     let mut tx = app.store.begin().await?;
-    if let Some((account, _)) = membership {
+    let mut added = None;
+    if let Some((account, role)) = membership {
         if tx.get_account(account).await?.is_none() {
             return Err(AdminError::NoAccount(account));
         }
-        tx.change_rights(account).await?;
+        added = Some((tx.change_rights(account).await?, role));
     }
     if tx.find_user_by_email(email).await?.is_some() {
         return Err(AdminError::UserExists(email.to_owned()));
@@ -174,6 +204,9 @@ pub async fn create_user_with_password(
     }
     if let Some(password) = &password {
         check_password(&mut *tx, id, email, password).await?;
+    }
+    if let Some((lock, role)) = added {
+        settle_member(&mut *tx, &lock, id, Some(role), now).await?;
     }
     tx.commit().await?;
     Ok(id)

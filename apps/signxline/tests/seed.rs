@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use assert_cmd::Command;
-use signxline::admin::{hash_password, verify_password};
+use signxline::admin::{create_user_with_password, hash_password, verify_password};
 use signxline::seed::{SeedReport, apply_seed, parse_seed};
 use signxline::{App, Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
@@ -1199,4 +1199,86 @@ async fn postgres_seeds_wait_in_order_and_recheck_passwords() {
     assert_eq!(user.password_hash, Some(hash));
     pool.close().await;
     schema.drop().await;
+}
+
+#[tokio::test]
+async fn members_of_the_operator_end_invitations() {
+    let dir = tempfile::tempdir().unwrap();
+    operator_members(common::config(dir.path())).await;
+}
+
+#[tokio::test]
+async fn postgres_members_of_the_operator_end_invitations() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    operator_members(config).await;
+    schema.drop().await;
+}
+
+async fn operator_members(config: signxline::config::Config) {
+    let url = config.store.url.clone();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let mut seed = parse_seed(&seed_yaml("Example Co", "change-me-now")).unwrap();
+    let account: AccountId = A1.parse().unwrap();
+    let count = async |app: &App| {
+        let mut tx = app.store.begin().await.unwrap();
+        tx.account_changes(account).await.unwrap()
+    };
+    apply_seed(&app, &seed).await.unwrap();
+    let before = count(&app).await;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].1.action, "user.add");
+    assert_eq!(before[0].1.details["new"]["profile"], "admin");
+    assert!(before[0].1.actor.is_none());
+    apply_seed(&app, &seed).await.unwrap();
+    assert_eq!(count(&app).await.len(), 1);
+
+    let (first, second) = (UserId::new(), UserId::new());
+    const INVITE: &str = "INSERT INTO invitation(id,account_id,name,email,profile_id,added_at)
+        SELECT $1,account_id,'Guest',$2,id,$3 FROM permission_profile
+        WHERE account_id=$4 AND builtin='sender'";
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    for (id, email) in [(first, "Guest@example.test"), (second, "two@example.test")] {
+        let id = id.to_string();
+        if url.starts_with("sqlite:") {
+            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let q = sqlx::query(INVITE).bind(id).bind(email).bind(now);
+            q.bind(A1).execute(&pool).await.unwrap();
+        } else {
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let q = sqlx::query(INVITE).bind(id).bind(email).bind(now);
+            q.bind(A1).execute(&pool).await.unwrap();
+        }
+    }
+    let role = Some((account, Builtin::Viewer));
+    let made = create_user_with_password(&app, "guest@example.test", "Guest", None, role)
+        .await
+        .unwrap();
+    // A member whom the seed gives the address of an invitation.
+    seed.users[0].email = "two@example.test".into();
+    apply_seed(&app, &seed).await.unwrap();
+    let seeded: UserId = U1.parse().unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    for (id, user) in [(first, made), (second, seeded)] {
+        assert_eq!(tx.resolve_user(account, id).await.unwrap(), Some(user));
+        let old = id.to_string();
+        let changes = tx.account_changes(account).await.unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|(_, c)| c.details["invitationId"] == old)
+        );
+    }
+    let query = signxline_store::DirectoryQuery {
+        page: Some((0, 100)),
+        statuses: vec!["active".into(), "activationsent".into(), "closed".into()],
+        ..Default::default()
+    };
+    let page = tx.directory_any_status(account, &query).await.unwrap();
+    assert_eq!(page.total, 2);
+    assert!(page.rows.iter().all(|u| !u.invited));
 }

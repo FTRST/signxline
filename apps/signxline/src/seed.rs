@@ -4,7 +4,7 @@
 //! changes nothing. A seed holds no client secret (`integration-key secret
 //! add` makes those) and no HMAC key (`POST /connect/secret` does).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use serde::Deserialize;
@@ -459,7 +459,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         let prepared = prepare_passwords(app, seed).await?;
         let mut tx = app.store.begin().await?;
         tx.lock_seed().await?;
-        let mut accounts = BTreeSet::new();
+        let mut accounts = BTreeMap::new();
         let mut created = HashSet::new();
         for id in seed_accounts(&mut *tx, seed).await? {
             if tx.get_account(id).await?.is_none() {
@@ -481,8 +481,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                     created.insert(id);
                 }
             }
-            tx.change_rights(id).await?;
-            accounts.insert(id);
+            accounts.insert(id, tx.change_rights(id).await?);
         }
 
         for id in seed_users(seed) {
@@ -597,16 +596,16 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         if tx.get_user(m.user).await?.is_none() {
             return Err(unknown("the user"));
         }
-        if !accounts.contains(&m.account) {
+        let Some(lock) = accounts.get(&m.account) else {
             return Err(unknown("the account"));
-        }
+        };
         let members = tx.memberships_any_status(m.user).await?;
         if m.default {
             for other in members
                 .iter()
                 .filter(|x| x.is_default && x.account_id != m.account)
             {
-                if !accounts.contains(&other.account_id) {
+                if !accounts.contains_key(&other.account_id) {
                     return Err(SeedError::Parse(
                         "default account changed during seed".into(),
                     ));
@@ -636,6 +635,8 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
             tx.set_membership_default(m.user, m.account, m.default)
                 .await?;
         }
+        let added = matches!(outcome, Outcome::Created).then_some(m.role);
+        crate::admin::settle_member(&mut *tx, lock, m.user, added, now).await?;
         report.add(outcome);
     }
     for (user, password) in new_passwords {

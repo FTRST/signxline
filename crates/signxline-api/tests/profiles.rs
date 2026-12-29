@@ -172,6 +172,14 @@ async fn admin_contradiction_is_refused() {
     assert_eq!(v["settings"]["allowApiSendingOnBehalfOfOthers"], "true");
     let body = json!({"settings":{"allowEnvelopeSending":false}});
     call(&e, Method::PUT, &path, body, 400).await;
+    // A name taken later, perhaps in another account, stays out of the answer.
+    let mut tx = e.store.begin().await.unwrap();
+    let mut user = tx.get_user(e.admin_a.id).await.unwrap().unwrap();
+    let old = std::mem::replace(&mut user.name, "Renamed elsewhere".into());
+    tx.upsert_user(&user).await.unwrap();
+    tx.commit().await.unwrap();
+    let v = call(&e, Method::GET, &path, Value::Null, 200).await;
+    assert_eq!(v["modifiedByUsername"], old);
     // This one alone is sent by a published example. The answer tells the truth.
     let body = json!({"settings":{"allowApiSendingOnBehalfOfOthers":"false"}});
     let v = call(&e, Method::PUT, &path, body, 200).await;

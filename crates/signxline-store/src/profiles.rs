@@ -44,7 +44,7 @@ pub trait ProfileTx: Send {
 }
 
 pub(crate) const PROFILES:&str="
- SELECT p.*, u.name AS username,
+ SELECT p.*,
  (SELECT count(*) FROM membership m WHERE m.account_id=p.account_id AND m.profile_id=p.id)
  + (SELECT count(*) FROM invitation i WHERE i.account_id=p.account_id AND i.profile_id=p.id
     AND i.user_id IS NULL) AS users,
@@ -54,7 +54,7 @@ pub(crate) const PROFILES:&str="
  (SELECT count(*) FROM membership m JOIN app_user a ON a.id=m.user_id
   WHERE m.account_id=p.account_id AND m.profile_id=p.id AND m.status='active' AND a.status='active') AS active,
  EXISTS(SELECT 1 FROM user_group g WHERE g.account_id=p.account_id AND g.profile_id=p.id) AS grouped
- FROM permission_profile p LEFT JOIN app_user u ON u.id=p.modified_by
+ FROM permission_profile p
  WHERE p.account_id=$1 ORDER BY p.id";
 
 // Both drivers bind JSON and time in their native representation.
@@ -79,7 +79,7 @@ macro_rules! profile_tx {
                             settings: r.try_get::<sqlx::types::Json<_>, _>("settings")?.0,
                             builtin: r.try_get::<Option<String>, _>("builtin")?.is_some(),
                             modified_at: r.try_get("modified_at")?,
-                            modified_by: r.try_get("username")?,
+                            modified_by: r.try_get("modified_by_name")?,
                             users: r.try_get("users")?,
                             closed: r.try_get("closed")?,
                             active: r.try_get("active")?,
@@ -102,7 +102,8 @@ macro_rules! profile_tx {
                 let settings = sqlx::types::Json(settings);
                 let row = if let Some(id) = id {
                     sqlx::query(
-                        "UPDATE permission_profile SET name=$1,settings=$2,modified_at=$3,modified_by=$4
+                        "UPDATE permission_profile SET name=$1,settings=$2,modified_at=$3,modified_by=$4,
+         modified_by_name=(SELECT name FROM app_user WHERE id=$4)
          WHERE account_id=$5 AND id=$6 AND builtin IS NULL RETURNING id",
                     )
                     .bind(name)
@@ -115,8 +116,8 @@ macro_rules! profile_tx {
                     .await?
                 } else {
                     sqlx::query(
-                        "INSERT INTO permission_profile(name,settings,modified_at,modified_by,account_id)
-         VALUES($1,$2,$3,$4,$5) RETURNING id",
+                        "INSERT INTO permission_profile(name,settings,modified_at,modified_by,account_id,modified_by_name)
+         VALUES($1,$2,$3,$4,$5,(SELECT name FROM app_user WHERE id=$4)) RETURNING id",
                     )
                     .bind(name)
                     .bind(settings)

@@ -12,6 +12,8 @@ CREATE TABLE permission_profile (
     builtin TEXT CHECK (builtin IN ('admin','sender','viewer')),
     modified_at TIMESTAMPTZ,
     modified_by TEXT REFERENCES app_user(id),
+    -- The name at that time: a later one may belong to another account.
+    modified_by_name TEXT,
     UNIQUE (account_id, id),
     UNIQUE (account_id, builtin)
 );
