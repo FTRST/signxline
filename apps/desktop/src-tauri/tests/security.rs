@@ -257,7 +257,8 @@ fn one_page() -> Vec<u8> {
     bytes
 }
 
-/// Dialogs that show nothing: the person always chooses this file.
+/// Dialogs that show nothing: the person always chooses this file, and cancels
+/// those for a seal key.
 struct TestDialogs {
     pdf: PathBuf,
     /// How often the person was asked for a file.
@@ -274,6 +275,16 @@ impl<R: Runtime> Dialogs<R> for TestDialogs {
     fn save_target(&self, _app: &AppHandle<R>, name: &str) -> Option<PathBuf> {
         self.shown.fetch_add(1, Ordering::Relaxed);
         Some(self.pdf.with_file_name(name))
+    }
+
+    fn pick_key(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn key_target(&self, _app: &AppHandle<R>, _name: &str) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
+        None
     }
 }
 
@@ -438,6 +449,8 @@ fn call(
 fn args(command: &str) -> Value {
     match command {
         "close_document" => json!({ "force": false }),
+        "import_seal_key" => json!({ "filePassword": "", "passphrase": "0123456789" }),
+        "make_seal_key" => json!({ "name": "A Test", "email": null, "passphrase": "0123456789" }),
         "page_error" => json!({ "text": "from a test" }),
         "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
         "save_copy" => json!({ "document": 1 }),
@@ -581,6 +594,64 @@ fn save_copy_answers() {
         assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
     }
     for content in ["test-form", "-signed", "%PDF-"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
+}
+
+#[test]
+fn seal_key_commands_answer() {
+    let app = TestApp::start();
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    let info = || app.call("seal_key", json!({}));
+    assert_eq!(info(), Ok(Value::Null));
+    // There is nothing to export, so the person isn't asked where to.
+    let export = || app.call("export_seal_key", json!({}));
+    assert_eq!(export(), Ok(json!("noKey")));
+    assert_eq!(shown(), 0);
+
+    let make = |passphrase: &str| {
+        let args = json!({
+            "name": "Seal Name 1",
+            "email": "seal-1@example.com",
+            "passphrase": passphrase,
+        });
+        app.call("make_seal_key", args)
+    };
+    let too_short = Err(r#"{"kind":"tooShort"}"#.to_owned());
+    assert_eq!(make("secret-1"), too_short);
+    assert_eq!(info(), Ok(Value::Null));
+    assert_eq!(make("secret-phrase-1"), Ok(Value::Null));
+    let found = info().unwrap();
+    assert_eq!(found["subject"], json!("Seal Name 1"));
+    assert_eq!(found["issuer"], json!("Seal Name 1"));
+    assert_eq!(found["selfSigned"], json!(true));
+    assert!(found["notAfter"].as_str().unwrap().ends_with('Z'));
+
+    assert_eq!(export(), Ok(json!("cancelled")));
+    assert_eq!(shown(), 1);
+    let import = |passphrase: &str| {
+        let args = json!({ "filePassword": "file-secret-1", "passphrase": passphrase });
+        app.call("import_seal_key", args)
+    };
+    assert_eq!(import("secret-phrase-1"), Ok(json!("cancelled")));
+    assert_eq!(shown(), 2);
+    assert_eq!(import("secret-1"), too_short);
+    assert_eq!(shown(), 2, "the passphrase comes first");
+    assert_eq!(info(), Ok(found), "the key is still there");
+
+    let delete = || app.call("delete_seal_key", json!({}));
+    assert_eq!(delete(), Ok(json!("done")));
+    assert_eq!(info(), Ok(Value::Null));
+    assert_eq!(delete(), Ok(json!("noKey")));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "make_seal_key failed: TooShort",
+        "import_seal_key failed: TooShort",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in ["secret-1", "secret-phrase-1", "Seal Name 1", "seal-1@"] {
         assert!(!log.contains(content), "{content} is in the log");
     }
 }

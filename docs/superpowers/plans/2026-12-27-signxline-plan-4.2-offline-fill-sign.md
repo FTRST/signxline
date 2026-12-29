@@ -630,7 +630,8 @@ Spec §6.1, §6.2. Safety-critical: keys.
 
 **Files:**
 - Create: `src-tauri/src/seal_key.rs`
-- Modify: `commands.rs`, `save.rs`, `lib.rs`, `build.rs`, `main.json`, `src/api.ts`,
+- Modify: `commands.rs`, `dialogs.rs`, `save.rs`, `lib.rs`, `build.rs`, `main.json`,
+  `tests/security.rs`, `src/api.ts`,
   `Cargo.toml` (`p12-keystore`, `x509-cert` with `builder`, `p256`, `der`,
   `p384`, `zeroize`, `rustls-pki-types` (PEM); `rcgen` as a
   dev-dependency; `[profile.dev.package]` `opt-level = 3` for `sha2`, `hmac`
@@ -645,22 +646,32 @@ Spec §6.1, §6.2. Safety-critical: keys.
   mode `0600` from its creation. This task adds the `mode` to the function of
   Task 6: `Mode::Private` (`0600`, for the key files and the exported key) or
   `Mode::Normal` (the copy, as before). `Mode::Private` always ends at `0600`,
-  also when it replaces a file with other permission bits. On Windows the mode is ignored. The `.p12` is written
-  first, then the `.pem`; deleting removes the `.p12` first.
-- `const MIN_PASSPHRASE: usize = 10` (characters, not bytes);
+  also when it replaces a file with other permission bits. On Windows the mode is ignored. The `.pem` is written
+  first, then the `.p12`; if that fails, the old `.pem` goes back, so a failed
+  request leaves the key that was there. Deleting removes the `.p12` first. Before
+  anything is written, the new `.p12` is read back in memory, so a key that can't
+  be opened never replaces one.
+  One lock covers every use of the two files.
+- `const MIN_PASSPHRASE: usize = 10` (characters, not bytes); no control
+  character and none above U+FFFF (`BadPassphrase`), since PKCS#12 takes the
+  passphrase of the MAC in UTF-16 without surrogates;
   `const ITERATIONS: u32 = 600_000` (the crate reads at most 1,000,000).
 - Writing: `p12-keystore` 0.4 `KeyStore::writer(passphrase)` with
   `.encryption_algorithm(PbeWithHmacSha256AndAes256)`,
   `.encryption_iterations(ITERATIONS)`, `.mac_algorithm(HmacSha256)` and
   `.mac_iterations(ITERATIONS)`; a test reads the counts back (Step 1).
 - `make_seal_key(name, email: Option<String>, passphrase)`: a P-256 key
-  (`p256::SecretKey::random`), a self-signed certificate with `x509-cert`'s
+  (`p256::ecdsa::SigningKey::generate`), a self-signed certificate with `x509-cert`'s
   builder: subject and issuer built as a `Name` value, not from a string
   (one RDN `CN` as UTF8String, and one `emailAddress` as IA5String if
-  given), so `,`, `+` or `=` in a name add no RDN;
-  a random positive 16-byte serial, valid from now for 3 years, key usage
+  given), so `,`, `+` or `=` in a name add no RDN; the address is also an
+  `rfc822Name` in a subject alternative name, not critical (RFC 5280 §4.1.2.6);
+  a random positive 16-byte serial, valid for 3 years (3 × 365 days) from an hour before now, as
+  the server's, key usage
   `digitalSignature` and `nonRepudiation` (critical), basic constraints
-  `CA:false`. `name` 1 to 64 characters, no control characters.
+  `CA:false`. `name` 1 to 64 characters, no control characters, not only spaces
+  (`BadName`); `email` printable ASCII with one `@` inside, at most 255
+  (`BadEmail`).
 - `import_seal_key(file_password, passphrase)`: the open dialog from Rust,
   `.p12`, `.pfx`, `.pem` (at most 1 MiB, opened with `open_regular`). A `.pem` holds the chain and a
   PKCS#8 key. Loaded with `SealIdentity::from_pkcs12` or `from_pem`, then
@@ -668,21 +679,29 @@ Spec §6.1, §6.2. Safety-critical: keys.
   kind. `SealIdentity` doesn't expose its key, so the app reads the key from
   the file itself (`p12-keystore` for PKCS#12; `rustls-pki-types` for PEM,
   a SEC1 key converted to PKCS#8 with `p256` or `p384`) and checks it with
-  `PrivateKey::from_pkcs8_der(..)?.matches(&chain()[0])`. The key is then
+  `PrivateKey::from_pkcs8_der(..)?.matches(&chain()[0])`. A file with more than
+  32 certificates is `Unusable`, and so is a chain of more than 112 KiB, which no
+  seal can hold (Task 8). The key is then
   written as above, encrypted with the new passphrase.
 - `seal_key()` → `None` or `{ subject, issuer, not_after, self_signed }`,
-  read from `seal-key.pem`, and `None` unless `seal-key.p12` exists too.
+  read from `seal-key.pem`, and `None` unless `seal-key.p12` exists too. A name is
+  its common name, else all of it. With the `.p12` but no certificate that can be read:
+  `Unusable`, so that the page can still offer to replace or delete the key.
 - `export_seal_key()`: the save dialog from Rust; copies `seal-key.p12` with
-  `write_atomically(.., Mode::Private)`; refuses a target that is the same file.
+  `write_atomically(.., Mode::Private)`; refuses a target that is one of the
+  app's own two files or their place (`IsOwnFile`).
 - `delete_seal_key()`: deletes both files.
-- `pub(crate) fn unlock(dir, passphrase) -> Result<SealIdentity, KeyError>`:
-  reads the `.p12`, `from_pkcs12`, `check_validity(now)`, compares
-  `seal-key.pem` with `chain()` and rewrites it if they differ (spec §6.2).
+- Import, export and delete answer `done`, `cancelled` or `noKey`.
+- `SealKeys` (Tauri state) has the folder and the lock, and
+  `pub(crate) fn unlock(&self, passphrase, now) -> Result<SealIdentity, KeyError>`:
+  reads the `.p12`, `from_pkcs12`, compares `seal-key.pem` with `chain()` and
+  rewrites it if they differ (spec §6.2), then `check_validity(now)`, so that the
+  settings are right for an expired key too.
 - Passphrases and PKCS#8 bytes are `Zeroizing<String>` and
   `Zeroizing<Vec<u8>>` from the command's arguments on; the archive is
   dropped right after use. No passphrase is in a log or an error.
-- `KeyError::{NoKey, WrongPassphrase, TooShort, Expired, NotYetValid,
-  RsaNotSupported, Unusable, Io}`; `Debug` and `Display` name the kind only.
+- `KeyError::{NoKey, WrongPassphrase, TooShort, BadPassphrase, BadName, BadEmail,
+  Expired, NotYetValid, RsaNotSupported, Unusable, IsOwnFile, Io}`; `Debug` and `Display` name the kind only.
 
 - [ ] **Step 1: Write failing tests** (unit, in a temporary folder):
   - One key is made once and shared by the tests that only read it.
@@ -690,15 +709,18 @@ Spec §6.1, §6.2. Safety-critical: keys.
     identity whose `sealer_without_timestamp()` works; the certificate's
     subject, key usage, validity of 3 years and serial are as above.
   - `made_key_loads_with_from_pkcs12` (spec §9).
-  - `wrong_passphrase_is_refused`, `short_passphrase_is_refused` (9
-    characters; 10 pass, counted in characters: `"ääääääääää"` passes).
+  - `wrong_passphrase_is_refused`, `refused_input_changes_nothing` (names,
+    addresses, and passphrases: 9 characters are too few and 10 pass, counted in
+    characters: `"ääääääääää"` passes).
+  - `a_failed_write_leaves_the_key_that_was_there`.
   - `iteration_counts_are_600000`: the `.p12` is parsed with `der`
     (`MacData.iterations`, and the PBKDF2 parameters of each encrypted
     bag) and each count is 600,000; the algorithms are PBES2,
     HMAC-SHA256 and AES-256-CBC.
   - `import_p12_p256`, `import_pem_p384` (`rcgen` makes both),
-    `import_rsa_is_refused`, `import_expired_is_refused`,
-    `import_not_yet_valid_is_refused`, `import_mismatched_key_is_refused`,
+    `import_refuses` (RSA, expired, not yet valid, a key that isn't the
+    certificate's, and more), `import_takes_32_certificates`,
+    `import_refuses_certificates_that_no_seal_can_hold`,
     `name_with_comma_is_one_rdn` (`"Doe, Jane+x=y"`).
   - `pem_without_p12_is_no_key`.
   - `export_reads_back` with the same passphrase.

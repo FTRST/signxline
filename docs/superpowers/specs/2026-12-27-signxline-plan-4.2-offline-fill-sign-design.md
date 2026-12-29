@@ -258,7 +258,8 @@ Whether a viewer trusts that certificate depends on who issued it:
 
 - **Made in the app.** The app makes a P-256 key and a self-signed certificate for a
   name and an optional email address that the person types. It is valid for 3 years,
-  with key usage `digitalSignature` and `nonRepudiation`. A viewer shows the
+  with key usage `digitalSignature` and `nonRepudiation`. The address is in the subject and in
+  the subject alternative name. A viewer shows the
   seal as made by an unknown signer. The app says so where the key is made: such a seal
   shows that the copy is unchanged, not who made it.
 - **Imported.** A PKCS#12 file (`.p12`, `.pfx`) with its password, or a PEM
@@ -285,7 +286,8 @@ One key at a time. It can be replaced, exported as PKCS#12, and deleted.
 - The file is written to a temporary file and renamed, with mode `0600` on Linux and macOS.
 - `p12-keystore` encrypts the certificates in the file too. So the app writes the key's
   certificate chain beside it, as `seal-key.pem` (public, not secret), and `seal_key()` reads the
-  subject, issuer and expiry from there. Both files are replaced and deleted together. At
+  subject, issuer and expiry from there. Both files are replaced and deleted together, and
+  a replacement that fails leaves the old key. At
   each seal the app compares `seal-key.pem` byte for byte with the chain of the identity it
   decrypted (`chain()`). If they differ, it writes `seal-key.pem` again from the identity,
   so settings show the key that really seals. The settings file holds neither.

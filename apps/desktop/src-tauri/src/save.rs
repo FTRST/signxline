@@ -180,7 +180,8 @@ pub(crate) async fn save_copy(
     if found.is_some_and(|found| copying.is_original(&found)) {
         return Err(SaveError::IsOriginal);
     }
-    let result = spawn_blocking(move || write_atomically(&target, &bytes)).await;
+    let write = move || write_atomically(&target, &bytes, Mode::Normal);
+    let result = spawn_blocking(write).await;
     // The error isn't kept, because it could name the file.
     if !matches!(result, Ok(Ok(()))) {
         return Err(SaveError::Unwritable);
@@ -238,8 +239,20 @@ fn new_id() -> String {
 
 // --------------------------------------------------------------- the target
 
+/// Who may read a file that the app writes. It has no effect on Windows, where a
+/// file gets the rights that its folder hands on.
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    /// Whoever may read any new file, or could read the file that is replaced.
+    Normal,
+    /// This user alone, whatever was there before. On macOS, an access list that the
+    /// folder hands on can still let others in, and a file system without modes, as
+    /// on many USB sticks, protects nothing.
+    Private,
+}
+
 /// The file that is at the target, if there is one.
-fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
+pub(crate) fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
     if fs::metadata(target).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
         return Ok(None);
     }
@@ -250,14 +263,16 @@ fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
 
 /// Writes a file beside the target and gives it the target's name once it is
 /// complete. So a failure leaves whatever was there, and nothing else. On Linux
-/// and macOS, a file that is replaced hands on its permission bits as `Rights`
-/// says, but not its owner, its group or an access list.
+/// and macOS with `Mode::Normal`, a file that is replaced hands on its permission
+/// bits as `Rights` says, but not its owner, its group or an access list.
 ///
 /// The app doesn't read access lists. With one on Linux, the bits of the group
 /// are the most that the list gives its named users and groups and the file's own
-/// group. So that group can get more than before, and so can those that a default
-/// list of the folder names.
-fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
+/// group. So with `Mode::Normal` that group can get more than before, and so can
+/// those that a default list of the folder names.
+pub(crate) fn write_atomically(target: &Path, bytes: &[u8], mode: Mode) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let folder = target.parent().ok_or(ErrorKind::InvalidInput)?;
     let folder = if folder.as_os_str().is_empty() {
         Path::new(".")
@@ -267,7 +282,10 @@ fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(".signxline-");
     #[cfg(unix)]
-    let replaced = Rights::at(target)?;
+    let replaced = match mode {
+        Mode::Normal => Rights::at(target)?,
+        Mode::Private => Some(Rights::PRIVATE),
+    };
     // Without a mode, only this user could read the copy. The system takes the
     // umask off, as for any new file. One that replaces another file begins as
     // this user's alone.
@@ -301,6 +319,13 @@ struct Rights {
 
 #[cfg(unix)]
 impl Rights {
+    /// Those of a file that only this user may read. They give a group nothing, so
+    /// it doesn't matter which one it is.
+    const PRIVATE: Self = Self {
+        mode: 0o600,
+        group: 0,
+    };
+
     fn of(found: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
 
@@ -596,6 +621,29 @@ mod tests {
             let replaced = Rights { mode, group: 7 };
             assert_eq!(replaced.handed_on(7), mode);
             assert_eq!(replaced.handed_on(8), expected, "{mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_for_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("private");
+        for before in [None, Some(0o644), Some(0o666)] {
+            if let Some(mode) = before {
+                fs::write(&target, "old").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            write_atomically(&target, b"new", Mode::Private).unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            let found = fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(found & 0o7777, 0o600, "{before:?}");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        for group in [0, 7] {
+            assert_eq!(Rights::PRIVATE.handed_on(group), 0o600);
         }
     }
 

@@ -18,11 +18,13 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, Runtime, State};
+use time::OffsetDateTime;
 
 use crate::dialogs::Dialogs;
 use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, Values, View, Which};
 use crate::notice::{Notice, Notices};
 use crate::save::{self, SaveError, SaveOutcome};
+use crate::seal_key::{KeyError, KeyOutcome, Passphrase, SealKeyInfo, SealKeys};
 use crate::settings::SettingsStore;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
 use crate::workers::Workers;
@@ -34,6 +36,9 @@ pub(crate) const DOWNLOAD_PAGE: &str =
 /// The licence texts of everything in the app. `tauri.package.conf.json` puts the
 /// file into every package, in Tauri's resource folder.
 const LICENCES: &str = "THIRD-PARTY.txt";
+
+/// The name that the dialog for the exported seal key begins with.
+const KEY_FILE: &str = "signxline-seal-key.p12";
 
 /// The most characters of a page error that are logged.
 const MAX_ERROR_CHARS: usize = 500;
@@ -294,6 +299,7 @@ trait NameOnly: Display {}
 
 impl NameOnly for DocumentError {}
 impl NameOnly for SaveError {}
+impl NameOnly for KeyError {}
 
 /// Logs the error.
 fn logged<T, E: NameOnly>(log: &PageLog, command: &str, result: Result<T, E>) -> Result<T, E> {
@@ -390,6 +396,88 @@ pub(crate) async fn save_copy<R: Runtime>(
     let pick = move |name: String| dialogs.save_target(&handle, &name);
     let result = save::save_copy(&documents, &workers, document, pick).await;
     logged(&app.state::<PageLog>(), "save_copy", result)
+}
+
+/// Does this with the seal key on a thread of its own, because it takes long or
+/// waits for the person.
+async fn with_seal_key<R: Runtime, T: Send + 'static>(
+    app: &AppHandle<R>,
+    command: &str,
+    work: impl FnOnce(&AppHandle<R>, &SealKeys) -> Result<T, KeyError> + Send + 'static,
+) -> Result<T, KeyError> {
+    let handle = app.clone();
+    let work = move || work(&handle, &handle.state::<SealKeys>());
+    let result = tauri::async_runtime::spawn_blocking(work).await;
+    let result = result.unwrap_or(Err(KeyError::Io));
+    logged(&app.state::<PageLog>(), command, result)
+}
+
+/// None if there is no seal key.
+#[tauri::command]
+pub(crate) async fn seal_key<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Option<SealKeyInfo>, KeyError> {
+    with_seal_key(&app, "seal_key", |_, keys| keys.info()).await
+}
+
+/// Makes a seal key, which replaces the one that was there.
+#[tauri::command]
+pub(crate) async fn make_seal_key<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+    email: Option<String>,
+    passphrase: Passphrase,
+) -> Result<(), KeyError> {
+    with_seal_key(&app, "make_seal_key", move |_, keys| {
+        let now = OffsetDateTime::now_utc();
+        keys.make(&name, email.as_deref(), &passphrase, now)
+    })
+    .await
+}
+
+/// Asks the person for a file with a key, which replaces the one that was there.
+/// The page gets no path.
+#[tauri::command]
+pub(crate) async fn import_seal_key<R: Runtime>(
+    app: AppHandle<R>,
+    file_password: Passphrase,
+    passphrase: Passphrase,
+) -> Result<KeyOutcome, KeyError> {
+    with_seal_key(&app, "import_seal_key", move |app, keys| {
+        // Before the person looks for a file in vain.
+        passphrase.check_new()?;
+        let dialogs = app.state::<Arc<dyn Dialogs<R>>>();
+        let Some(file) = dialogs.pick_key(app) else {
+            return Ok(KeyOutcome::Cancelled);
+        };
+        let now = OffsetDateTime::now_utc();
+        keys.import(&file, &file_password, &passphrase, now)?;
+        Ok(KeyOutcome::Done)
+    })
+    .await
+}
+
+/// Asks the person where to put a copy of the key file. The page gets no path.
+#[tauri::command]
+pub(crate) async fn export_seal_key<R: Runtime>(app: AppHandle<R>) -> Result<KeyOutcome, KeyError> {
+    with_seal_key(&app, "export_seal_key", |app, keys| {
+        if !keys.has_key() {
+            return Ok(KeyOutcome::NoKey);
+        }
+        let dialogs = app.state::<Arc<dyn Dialogs<R>>>();
+        let Some(target) = dialogs.key_target(app, KEY_FILE) else {
+            return Ok(KeyOutcome::Cancelled);
+        };
+        keys.export(&target)?;
+        Ok(KeyOutcome::Done)
+    })
+    .await
+}
+
+/// The page asks the person before it calls this.
+#[tauri::command]
+pub(crate) async fn delete_seal_key<R: Runtime>(app: AppHandle<R>) -> Result<KeyOutcome, KeyError> {
+    with_seal_key(&app, "delete_seal_key", |_, keys| keys.delete()).await
 }
 
 /// Also ends the app if that is what the person wanted when the page asked

@@ -10,6 +10,7 @@ pub mod items;
 mod log;
 mod notice;
 mod save;
+mod seal_key;
 mod settings;
 #[cfg(test)]
 mod test_pdfs;
@@ -29,6 +30,7 @@ use commands::{PageLog, UrlOpener};
 use dialogs::{Dialogs, SystemDialogs};
 use document::Documents;
 use notice::{Notice, Notices};
+use seal_key::SealKeys;
 use settings::SettingsStore;
 use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
@@ -151,17 +153,22 @@ pub fn configure<R: Runtime>(
             commands::app_info,
             commands::check_for_update,
             commands::close_document,
+            commands::delete_seal_key,
             commands::document,
+            commands::export_seal_key,
             commands::get_settings,
             commands::get_update_state,
+            commands::import_seal_key,
             commands::install_update,
             commands::licences,
+            commands::make_seal_key,
             commands::open_document,
             commands::open_download_page,
             commands::page_error,
             commands::page_image,
             commands::page_ready,
             commands::save_copy,
+            commands::seal_key,
             commands::set_auto_check,
             commands::set_signature,
             commands::set_values,
@@ -215,8 +222,9 @@ fn may_replace<R: Runtime>(app: &AppHandle<R>) -> Arc<update::MayClose> {
     })
 }
 
-/// Starts the log and loads the settings. Neither can stop the app: without a
-/// folder it runs without a log, or with the default settings.
+/// Starts the log, loads the settings and finds the folder of the seal key. None
+/// of them can stop the app: without a folder it runs without a log, with the
+/// default settings, or without a seal key.
 fn start<R: Runtime>(app: &AppHandle<R>) {
     if let Ok(dir) = app.path().app_log_dir() {
         log::init(&dir);
@@ -231,6 +239,7 @@ fn start<R: Runtime>(app: &AppHandle<R>) {
         }
     };
     app.manage(settings);
+    app.manage(SealKeys::new(app.path().app_data_dir().ok()));
 }
 
 /// The window is made here and not in `tauri.conf.json`, because only a window

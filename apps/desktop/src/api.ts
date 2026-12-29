@@ -163,6 +163,41 @@ export type SaveError =
 
 export type SaveOutcome = "saved" | "cancelled";
 
+// The personal seal key, as its certificate says.
+export interface SealKeyInfo {
+  subject: string;
+  issuer: string;
+  // As in "2027-01-15T08:00:00Z".
+  notAfter: string;
+  // Nobody else vouches for the name.
+  selfSigned: boolean;
+}
+
+// What the five commands for the seal key throw.
+export interface KeyError {
+  kind:
+    | "noKey"
+    // Also a PKCS#12 file that is damaged, or protected in a way that the app can't
+    // read: it can't tell these apart.
+    | "wrongPassphrase"
+    // Fewer than 10 characters.
+    | "tooShort"
+    // It has a control character, or one that a key file can't take, such as an
+    // emoji.
+    | "badPassphrase"
+    | "badName"
+    | "badEmail"
+    | "expired"
+    | "notYetValid"
+    | "rsaNotSupported"
+    | "unusable"
+    // The user chose the file in which the app itself keeps the key.
+    | "isOwnFile"
+    | "io";
+}
+
+export type KeyOutcome = "done" | "cancelled" | "noKey";
+
 export type OpenOutcome = "opened" | "cancelled" | "unsaved";
 
 export type CloseOutcome = "closed" | "unsaved" | "saving";
@@ -251,6 +286,33 @@ export function setSignature(which: "signature" | "initials", png: Uint8Array): 
 // What the user does meanwhile isn't in the copy, and stays unsaved.
 export function saveCopy(document: number): Promise<SaveOutcome> {
   return invoke("save_copy", { document });
+}
+
+// null if there is no seal key. It throws "unusable" if there is one that the app
+// can't describe, which can still be replaced or deleted.
+export function sealKey(): Promise<SealKeyInfo | null> {
+  return invoke("seal_key");
+}
+
+// Makes a seal key with a certificate of its own. It replaces the one before.
+export function makeSealKey(name: string, email: string | null, passphrase: string): Promise<void> {
+  return invoke("make_seal_key", { name, email, passphrase });
+}
+
+// Shows the system's dialog. The key replaces the one before. `filePassword` is
+// that of the file, which a PEM file doesn't need, and `passphrase` the new one.
+export function importSealKey(filePassword: string, passphrase: string): Promise<KeyOutcome> {
+  return invoke("import_seal_key", { filePassword, passphrase });
+}
+
+// Shows the system's dialog. The file has the passphrase of the seal key.
+export function exportSealKey(): Promise<KeyOutcome> {
+  return invoke("export_seal_key");
+}
+
+// Doesn't ask first.
+export function deleteSealKey(): Promise<KeyOutcome> {
+  return invoke("delete_seal_key");
 }
 
 // Without `force`, unsaved work stays. After "closeAsked", this is also the
