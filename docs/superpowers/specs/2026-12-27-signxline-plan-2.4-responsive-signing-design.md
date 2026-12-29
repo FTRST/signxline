@@ -502,7 +502,19 @@ a German or Hebrew contract in its language inside an English page (WCAG
 tests (`e2e/reflow.spec.ts`) sign an HTML envelope to the end at 390×844,
 carry one value across both views, and run axe on the text at 320 pixels in
 English, German and Hebrew, light and dark. They need the render worker, so
-they run on Linux (CI), not on a Mac.
+they run on Linux (CI), not on a Mac. The audit runs with the page scrolled to
+its end: the action bar sticks to the foot of the screen, and axe counts a
+field passing under it as too small (the Hebrew text put the signature there
+at 640 pixels on the first CI run).
+
+**Settled in Task 9, part 3: speed.** `make signing-ui-speed` measures the
+sample agreement twice: as its page (an image and 50 fields), then read as
+text (`?text`: a tree of the same 50 fields in headings, paragraphs, lists and
+tables, `e2e/sample/tree.json`, drawn by the app's `Blocks` and checked by its
+`checked`, in a part loaded lazily as in the app). The text sample is marked
+usable once its fields are drawn and painted; it has no image. On an Apple M4
+Max under load 4: the page 3,772 ms, the text 3,049 ms (medians of 3 runs, the
+Moto G profile); the target stays 5 s on hardware like production's.
 
 **Which view opens.** A document with a reflow opens reflowed when
 `maxScreenWidth` is absent or the viewport is at most it; wider screens open
