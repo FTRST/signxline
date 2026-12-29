@@ -103,28 +103,34 @@ The operator's `signxline user create` makes an active member without a mail, as
   `password` is refused: an admin must not know someone else's password. `userSettings` is
   taken only when it asks for what the profile gives anyway (`canSendEnvelope`) or for the
   language we have (`locale` `en`), else `NOT_IMPLEMENTED_IN_THIS_RELEASE` names it.
-- **An address known on this server** gets the same answer as a new one. The invitation
-  has the name that the admin gave and an ID of its own. Until it is accepted, every
-  answer shows only that name and address. On acceptance by someone who has a user
-  already, the membership goes to that user. So that the published `userId` stays the same, it
-  is the ID of the *membership's person in this account*: a new column `public_id`, equal
-  to the user's ID for everyone who exists today and for new users.
+- **An address known on this server** gets the same answer as a new one. Each invitation
+  has a random `userId` of its own, and until it is accepted every answer shows only that
+  ID and the name and address that the admin gave. On acceptance the member has the ID of
+  the user: the existing one, or that of the user made then. The invitation's ID goes on
+  working wherever this account's API takes a user ID, because the published example keeps
+  it. Answers show the user's ID. So nobody has two IDs after that, and `sub`, senders and
+  history stay as they are.
+- **A user whom the operator disabled** can be invited, with the same answer. The link
+  then says that the account can't be used, to whoever has the link and not to the admin.
+  Nobody can set a password or accept until the operator enables the user again; then the
+  link works if it is still valid. An invitation never changes that status.
 - **PUT** changes `userName`, `permissionProfileId`, `groupList` and `userStatus`. `email`
   can't change, as published. A user may change their own name and nothing else. An admin
   can change the name of an open invitation, and of a member who is in no other account.
 - **DELETE** closes memberships. `delete=Groups` and `PermissionSet` also take the user
   out of the groups and set *DS Viewer*.
-- **Access ends at once.** Every query for a membership asks for `Active`, including the
-  joins in the hosted signing SQL. Console visits and their sessions are deleted, as the
+- **Access ends at once.** Every query that grants access asks for `Active`, including the
+  joins in the hosted signing SQL. Listing users, seeding and the command line use a second
+  query with a name of its own that returns every status. Console visits and their sessions are deleted, as the
   foreign key does today, so opening the membership again doesn't bring them back. Access
   and refresh tokens belong to the user in all accounts (D-0129). They stop working for
   this account only, and work again if the membership is opened while they are valid.
   Authorizations from and to the user are deleted.
-- **What the user had sent goes on.** After its first dispatch an envelope needs no sender
-  with access: conditional routing, delayed routing and reminders run without
-  `hold_member`. A hold that needs a person can be released by an admin. A draft stays. A
-  scheduled first send that is due goes back to a draft with the reason in its history.
-  Loss of the right to send does the same.
+- **What the user had sent goes on.** The *first* dispatch needs the sender's Send at that
+  moment, whoever or whatever starts it: a send, a schedule that is due, or a person who
+  releases a hold before anyone got the envelope. Without it the envelope goes back to a
+  draft with the reason in its history. *After* that no routing asks for the sender:
+  conditional routing, delayed routing, reminders and a later hold that an admin releases.
 - **The last admin** can't be closed or lose the admin profile (§4.4 has the lock).
 
 ### 3.2 Activation
@@ -208,19 +214,33 @@ in the same transaction.
    fails when one has no row. The refusal is `403` `USER_LACKS_PERMISSIONS`.
 2. *After the body.* Handlers ask for what the request really does: a create or an update
    that sends, documents in a create, a move with an effect (§5).
-3. *In the transaction that commits.* Each write that a person starts calls
-   `tx.hold_rights(actor, account)` first and checks steps 1 and 2 again with its answer.
-   It replaces `hold_member`. It is part of every such transaction, also of one that starts
-   again after preparation or a trial rendering: `write.rs`, creating envelopes,
-   bulk lists, views, account settings, Connect, disclosures and uploads. The `Tx` methods
-   that write for a person take the `Held` value that it returns, so that the compiler finds
-   a path without it.
+3. *In the transaction that commits.* Each write that a person starts takes the account's
+   rights lock first and checks steps 1 and 2 again under it: `write.rs`, creating
+   envelopes, bulk lists, views, account settings, Connect, disclosures and uploads, also
+   when a transaction starts again after preparation or a trial rendering.
 
-**The lock.** A new table `account_rights` has one row for each account. `hold_rights` locks
-it `FOR SHARE`; every change of a membership, profile, group or authorization locks it `FOR
-UPDATE`. It is always the first lock of a transaction, before those of envelopes and bulk
-lists. So a change counts for every write that commits after it, and two admins can't
-close each other. SQLite has one writer at a time.
+**The lock.** A new table `account_rights` has one row for each account. There are two calls,
+and neither can become the other, so two admins can't wait for each other:
+
+- `share_rights(account)` locks the row `FOR SHARE`, for writes.
+- `change_rights(account)` locks it `FOR UPDATE`, for every change of a membership, profile,
+  group or authorization. The admin's own right and the rule on the last admin are checked
+  after it.
+
+Both return a `RightsLock`. `rights_of(&lock, actor, owner)` reads a person's rights and gives
+a `Held`. `Tx` methods that write for a person take the `Held`, so the compiler finds a path
+without it. Work of the system and of a recipient (expiry, preparation, signing) has a
+writer of its own and takes no `Held`.
+
+The order is: account rights, bulk copy, envelope, the rest as today. Someone who seeds
+several accounts locks them in the order of their IDs. A job that knows only its copy or
+envelope reads the account without a lock, takes the rights lock, then locks its row and
+checks that it still is what it was. This changes the scheduled send (`timers.rs`), the bulk
+worker and its dispatch (`bulk/worker.rs`, `write.rs`) and the console's guard. Hosted signing of
+an in-person host reads the host's membership under the envelope's lock as today, without
+the rights lock: a host who is closed at that moment may finish the step that has begun.
+
+SQLite has one writer at a time.
 
 **Jobs.** A bulk copy needs Send and Bulk of its owner when it is created and sent, and a
 scheduled first send needs Send. A copy that may no longer go out fails with the reason in
@@ -287,7 +307,7 @@ One migration, numbered at merge:
 - `permission_profile` (`id`, `account_id`, `name`, `settings` JSON, `builtin`, modified
   time and user), `user_group`, `group_member`, `user_authorization`, `invitation`,
   `account_rights`
-- `membership` gets `status`, `public_id`, `profile_id`, `added_at` and `closed_at`, and loses
+- `membership` gets `status`, `profile_id`, `added_at` and `closed_at`, and loses
   `role`. `added_at` of an existing membership is unknown and stays empty; the answer then
   leaves `userAddedToAccountDateTime` out.
 
@@ -301,8 +321,9 @@ and start, as for Plan 2.5.
 
 **Command line and seed.** `--role admin|sender` stays and gains `viewer`; each names a
 built-in profile. A seed file keeps `role`. Seeding again adds what is missing and never
-changes the status or profile of a membership that exists, so it can't undo an admin's
-change. That is new: today it sets the role again.
+changes the status or profile of a membership that exists, also of a closed one, so it can't
+undo an admin's change. That is new: today it sets the role again. The default account stays
+managed by the seed.
 
 Every change of a user, group, profile or authorization is an entry in the account's audit
 log with who, what, old and new, but no code, token or password.
@@ -324,7 +345,10 @@ log with who, what, old and new, but no code, token or password.
 - **Activation**: once only, expired, replaced, wrong code five times, known address,
   password rules of two accounts, no token in logs, answers that don't tell known
   addresses from new ones.
-- **Upgrade** with members of both roles in several accounts, and seeding such a database again.
+- **Upgrade** with members of both roles in several accounts. Seeding again with a closed
+  membership, an own profile and a changed default account.
+- **Lock order**: two changes of rights at a time; a change of rights against a scheduled send,
+  a bulk copy and its dispatch. Send lost between the schedule and the release of a hold.
 - **Clients**: the examples 24, 25, 26, 27 and 43 in the languages that the harness has. The
   part of 43 that opens the web app is left out and reported so.
 - Limits are bounded by counts and queries, never by time.
@@ -332,7 +356,8 @@ log with who, what, old and new, but no code, token or password.
 ## 9. Decisions
 
 D-0320 profiles and rights as a union; D-0321 classes of profile settings, including
-"kept"; D-0322 built-in profiles and IDs; D-0323 adding, activating and closing users, and what goes on after it;
+"kept"; D-0322 built-in profiles and IDs; D-0323 adding, activating and closing users,
+and what goes on after it;
 D-0324 known addresses; D-0325 groups; D-0326 authorizations and the header; D-0327
 `Sign`, shares and legacy shared access left out; D-0328 upgrade without old servers.
 
