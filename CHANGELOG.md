@@ -26,6 +26,10 @@ The desktop app has versions and releases of its own.
   older server ignores them: it doesn't add the account's custom fields to envelopes,
   and lets through what an admin has turned off. An older `signxline seed` can also undo
   changes. Going back to an older version keeps the settings, without their effect.
+- **Responsive signing: stop all servers and workers for its migration.** It adds
+  empty columns to the document table. An older server that replaced a document
+  sent as HTML would keep its reflowed text beside the new file, so older
+  versions must not run beside the new one. Existing documents are unchanged.
 - The operator can't set a password of less than six characters any more. Existing
   passwords stay valid, and a seed file that holds one can run again.
 

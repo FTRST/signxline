@@ -44,11 +44,11 @@
 **Interfaces — Produces:**
 - `document.reflow_kind` (`html` or `template`, nullable), `document.reflow_document` (BLOB / BYTEA, NULL exactly when `reflow_kind` is), `document.reflow_max_screen_width` (1 to 10000), `document.reflow_toggle`, `document.reflow_header_label`, `document.reflow_remove_empty_tags` — spec §13.1
 
-- [ ] **Step 1: Failing tests.** Store tests: an existing document reads NULL in every new column; a kind outside the two is refused; a kind without a document and a document without a kind are refused; width 0 and 10001 refused, 1 and 10000 taken.
-- [ ] **Step 2:** `cargo test -p signxline-store --features storetest` — FAIL.
-- [ ] **Step 3:** Write the migration in both drivers, first line `-- oldest-server: this`, the pair CHECK in the `ADD COLUMN` (precedent `0016_notice.sql`). Run the cases on SQLite and on PostgreSQL (throwaway Docker database, `SIGNXLINE_TEST_PG_URL`); no case says skipped.
-- [ ] **Step 4:** Changelog "Upgrade": all servers stop for this migration; an older server that replaced an HTML-source document would leave its reflow beside the new bytes.
-- [ ] **Step 5:** PASS; `scripts/check-migrations.sh upstream/main HEAD` after the commit. Commit: `feat(store): columns for a document's reflowed source (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** Store tests: an existing document reads NULL in every new column; a kind outside the two is refused; a kind without a document and a document without a kind are refused; width 0 and 10001 refused, 1 and 10000 taken.
+- [x] **Step 2:** `cargo test -p signxline-store --features storetest` — FAIL. As built, the cases are `reflow_columns_checked` in `crates/signxline-store/tests/{sqlite,postgres}.rs` (raw SQL against the CHECKs, like `preparation_error_pair_checked`); breaking the pair CHECK fails them on both databases.
+- [x] **Step 3:** Write the migration in both drivers, first line `-- oldest-server: this`, the pair CHECK in the `ADD COLUMN` (precedent `0016_notice.sql`). Run the cases on SQLite and on PostgreSQL (throwaway Docker database, `SIGNXLINE_TEST_PG_URL`); no case says skipped.
+- [x] **Step 4:** Changelog "Upgrade": all servers stop for this migration; an older server that replaced an HTML-source document would leave its reflow beside the new bytes.
+- [x] **Step 5:** PASS; `scripts/check-migrations.sh upstream/main HEAD` after the commit. Commit: `feat(store): columns for a document's reflowed source (Plan 2.4)`.
 
 ### Task 2: The store — the reflow on a document row
 

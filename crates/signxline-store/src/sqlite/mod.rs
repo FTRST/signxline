@@ -186,6 +186,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "console_exit",
         sql: include_str!("../../migrations/sqlite/0026_console_exit.sql"),
     },
+    Migration {
+        version: 27,
+        name: "reflow",
+        sql: include_str!("../../migrations/sqlite/0027_reflow.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
