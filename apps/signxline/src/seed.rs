@@ -366,47 +366,53 @@ async fn seed_accounts(tx: &mut dyn Tx, seed: &SeedFile) -> Result<BTreeSet<Acco
         .chain(seed.integration_keys.iter().map(|k| k.account))
         .chain(seed.connect_configs.iter().map(|c| c.account))
         .collect();
-    let users: HashSet<_> = seed
-        .users
-        .iter()
-        .map(|u| u.id)
-        .chain(seed.memberships.iter().map(|m| m.user))
-        .collect();
-    for user in users {
+    for user in seed_users(seed) {
         accounts.extend(tx.membership_accounts_any_status(user).await?);
     }
     Ok(accounts)
 }
 
-struct PreparedPassword {
-    previous: Option<Secret>,
-    replacement: Option<Secret>,
+fn seed_users(seed: &SeedFile) -> BTreeSet<UserId> {
+    seed.users
+        .iter()
+        .map(|u| u.id)
+        .chain(seed.memberships.iter().map(|m| m.user))
+        .collect()
+}
+
+#[derive(Default)]
+struct Passwords {
+    previous: HashMap<UserId, Option<Secret>>,
+    replacements: Vec<Option<Secret>>,
 }
 
 // Argon2 runs between transactions. Check the old hash again before writing.
-async fn prepare_passwords(
-    app: &App,
-    seed: &SeedFile,
-) -> Result<HashMap<UserId, PreparedPassword>, SeedError> {
-    let mut prepared = HashMap::new();
+async fn prepare_passwords(app: &App, seed: &SeedFile) -> Result<Passwords, SeedError> {
+    let mut prepared = Passwords::default();
     if seed.users.iter().all(|u| u.password.is_none()) {
         return Ok(prepared);
     }
     let mut tx = app.store.begin().await?;
+    tx.lock_seed().await?;
     for id in seed_accounts(&mut *tx, seed).await? {
         if tx.get_account(id).await?.is_some() {
             tx.change_rights(id).await?;
         }
     }
-    let mut checks = Vec::new();
     for u in &seed.users {
-        if let Some(password) = &u.password {
-            let previous = tx.get_user(u.id).await?.and_then(|u| u.password_hash);
-            checks.push((u.id, password, previous));
+        if u.password.is_some() && !prepared.previous.contains_key(&u.id) {
+            prepared
+                .previous
+                .insert(u.id, tx.get_user(u.id).await?.and_then(|u| u.password_hash));
         }
     }
     tx.rollback().await?;
-    for (id, password, previous) in checks {
+    let mut effective = prepared.previous.clone();
+    for u in &seed.users {
+        let Some(password) = &u.password else {
+            continue;
+        };
+        let previous = effective.entry(u.id).or_default();
         let same = previous
             .as_ref()
             .is_some_and(|h| verify_password(h, password.expose()));
@@ -415,13 +421,10 @@ async fn prepare_passwords(
         } else {
             Some(hash_password(password)?)
         };
-        prepared.insert(
-            id,
-            PreparedPassword {
-                previous,
-                replacement,
-            },
-        );
+        if replacement.is_some() {
+            previous.clone_from(&replacement);
+        }
+        prepared.replacements.push(replacement);
     }
     Ok(prepared)
 }
@@ -451,28 +454,50 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         }
         connect.push((c, connect_row(c, now, allow_private)?));
     }
-    let mut passwords = prepare_passwords(app, seed).await?;
-    let mut tx = app.store.begin().await?;
-    let accounts = seed_accounts(&mut *tx, seed).await?;
-    let mut created = HashSet::new();
-    for &id in &accounts {
-        if tx.get_account(id).await?.is_none() {
-            // Its rights row is created with the account.
-            let Some(a) = seed.accounts.iter().find(|a| a.id == id) else {
-                continue;
-            };
-            tx.upsert_account(&Account {
-                id,
-                name: a.name.clone(),
-                wrapped_key: app.keys.new_account_key().1,
-                settings: serde_json::json!({}),
-                created_at: now,
-            })
-            .await?;
-            created.insert(id);
+    let mut retries = 0;
+    let (mut tx, accounts, mut created, mut passwords) = 'prepare: loop {
+        let prepared = prepare_passwords(app, seed).await?;
+        let mut tx = app.store.begin().await?;
+        tx.lock_seed().await?;
+        let accounts = seed_accounts(&mut *tx, seed).await?;
+        let mut created = HashSet::new();
+        for &id in &accounts {
+            if tx.get_account(id).await?.is_none() {
+                // Its rights row is created with the account.
+                let Some(a) = seed.accounts.iter().find(|a| a.id == id) else {
+                    continue;
+                };
+                if tx
+                    .insert_account(&Account {
+                        id,
+                        name: a.name.clone(),
+                        wrapped_key: app.keys.new_account_key().1,
+                        settings: serde_json::json!({}),
+                        created_at: now,
+                    })
+                    .await?
+                {
+                    created.insert(id);
+                }
+            }
+            tx.change_rights(id).await?;
         }
-        tx.change_rights(id).await?;
-    }
+
+        for id in seed_users(seed) {
+            tx.lock_seed_user(id).await?;
+        }
+        for (id, previous) in prepared.previous {
+            if tx.get_user(id).await?.and_then(|u| u.password_hash) != previous {
+                tx.rollback().await?;
+                if retries == 3 {
+                    return Err(SeedError::Parse("password changed during seed".into()));
+                }
+                retries += 1;
+                continue 'prepare;
+            }
+        }
+        break (tx, accounts, created, prepared.replacements.into_iter());
+    };
 
     for a in &seed.accounts {
         let outcome = if created.remove(&a.id) {
@@ -521,14 +546,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         let current = tx.get_user(u.id).await?;
         let mut replacement = None;
         if let Some(password) = &u.password {
-            let prepared = passwords
-                .remove(&u.id)
-                .ok_or_else(|| SeedError::Parse("duplicate password in seed".into()))?;
-            if current.as_ref().and_then(|u| u.password_hash.as_ref()) != prepared.previous.as_ref()
-            {
-                return Err(SeedError::Parse("password changed during seed".into()));
-            }
-            replacement = prepared.replacement;
+            replacement = passwords.next().expect("one per password entry");
             if replacement.is_some() {
                 new_passwords.push((u, password));
             }

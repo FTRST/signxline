@@ -2080,7 +2080,8 @@ where
         crate::workflow::check_edit(&fresh, &change)?;
     }
     if change.resume
-        && let Some(policy) = fresh.workflow.as_ref().filter(|p| p.phase == "armed")
+        && let Some(policy) = fresh.workflow.as_ref()
+        && signxline_core::workflow::undispatched(&fresh.state())
     {
         let held = authority.as_ref().ok_or(ApiError::Internal)?;
         if let Some(reason) =
@@ -2718,6 +2719,19 @@ async fn apply_locked(
     let envelope = change.envelope(&fresh.envelope, target.now);
     let recipients = change.recipients(&fresh.recipients)?;
     let mut steps = fresh.steps.clone();
+    if envelope.status == EnvelopeStatus::Created {
+        for step in &mut steps {
+            step.status = GateState::Pending;
+            step.triggered_at = None;
+            step.resume_at = None;
+            step.completed_at = None;
+            step.selected_rule_order = None;
+            step.selected_label = None;
+            if let Some(rule) = step.rule.as_object_mut() {
+                rule.remove("skippedRecipientId");
+            }
+        }
+    }
     let route_events = advance_steps(&mut steps, &change.state, target.now)?;
     let dispatched = envelope.status.is_open()
         && crate::workflow::held(&policy)
@@ -2876,8 +2890,14 @@ pub(crate) async fn release_due(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     policy: WorkflowRow,
+    lock: &signxline_store::RightsLock,
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
+    if signxline_core::workflow::undispatched(&fresh.state())
+        && let Some(reason) = send_refusal(tx, lock, fresh.envelope.sender_user_id).await?
+    {
+        return cancel_send(tx, target, &fresh, policy, reason).await;
+    }
     let next = signxline_core::workflow::resume(&fresh.state(), target.now)
         .map_err(|_| ApiError::Internal)?;
     apply_locked(tx, target, &fresh, policy, Change::new(next, ())).await

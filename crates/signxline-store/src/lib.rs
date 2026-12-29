@@ -198,6 +198,14 @@ pub trait Tx:
     + BulkTx
     + AccountSettingsTx
 {
+    /// One seed at a time.
+    async fn lock_seed(&mut self) -> Result<(), StoreError>;
+    /// Keeps the user as they are read next, until this transaction ends.
+    async fn lock_seed_user(&mut self, id: UserId) -> Result<(), StoreError>;
+    /// `false` if the account exists. It keeps its key: another one couldn't
+    /// open what is stored.
+    async fn insert_account(&mut self, account: &Account) -> Result<bool, StoreError>;
+
     /// The `settings` count for a new account only. Those of an account that exists
     /// stay, so that a rename from an older copy can't undo an admin's change.
     async fn upsert_account(&mut self, account: &Account) -> Result<(), StoreError>;

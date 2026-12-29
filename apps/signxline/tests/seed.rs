@@ -161,6 +161,12 @@ async fn seed_keeps_account_key() {
         .unwrap();
     assert_eq!(after.name, "Renamed Co");
     assert_eq!(after.wrapped_key, before.wrapped_key);
+
+    let mut tx = app.store.begin().await.unwrap();
+    let mut competing = before;
+    competing.wrapped_key = app.keys.new_account_key().1;
+    assert!(!tx.insert_account(&competing).await.unwrap());
+    assert_eq!(tx.get_account(id).await.unwrap().unwrap(), after);
 }
 
 #[tokio::test]
@@ -1035,4 +1041,162 @@ async fn seed_again(config: signxline::config::Config) {
     let active = tx.memberships_for_user(user).await.unwrap();
     assert_eq!(active.len(), 1);
     assert!(active[0].is_default);
+}
+
+#[tokio::test]
+async fn passwords_follow_file_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::app(dir.path()).await;
+    let mut yaml = String::from("users:\n");
+    for password in [
+        "first-password",
+        "first-password",
+        "second-password",
+        "first-password",
+    ] {
+        yaml.push_str(&format!(
+            "  - id: {U1}\n    name: One\n    email: one@example.test\n    password: {password}\n"
+        ));
+    }
+    let seed = parse_seed(&yaml).unwrap();
+    assert_eq!(apply_seed(&app, &seed).await.unwrap(), report(1, 2, 1));
+    let mut tx = app.store.begin().await.unwrap();
+    let user = tx.get_user(U1.parse().unwrap()).await.unwrap().unwrap();
+    assert!(verify_password(
+        &user.password_hash.unwrap(),
+        "first-password"
+    ));
+}
+
+async fn waiter(pool: &sqlx::PgPool, pid: i32) -> (i32, String) {
+    loop {
+        if let Some(row) = sqlx::query_as(
+            "SELECT pid, locktype FROM pg_locks
+             WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(pid)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        {
+            return row;
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_seed_keeps_concurrent_creators_key() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let pool = sqlx::PgPool::connect(&schema.url()).await.unwrap();
+    let mut creator = app.store.begin().await.unwrap();
+    let id = A1.parse().unwrap();
+    let key = app.keys.new_account_key().1;
+    creator
+        .insert_account(&signxline_store::Account {
+            id,
+            name: "Original".into(),
+            wrapped_key: key.clone(),
+            settings: serde_json::json!({}),
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    let pid=sqlx::query_scalar("SELECT pid FROM pg_locks WHERE relation='account_rights'::regclass AND mode='RowExclusiveLock'").fetch_one(&pool).await.unwrap();
+    let seed = parse_seed(&format!("accounts:\n  - id: {A1}\n    name: Renamed")).unwrap();
+    let mut run = std::pin::pin!(apply_seed(&app, &seed));
+    tokio::select! {
+        result = &mut run => panic!("seed missed creator: {result:?}"),
+        _ = waiter(&pool, pid) => {}
+    }
+    creator.commit().await.unwrap();
+    assert_eq!(run.await.unwrap(), report(0, 1, 0));
+    let account = app
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .get_account(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(account.wrapped_key, key);
+    assert_eq!(account.name, "Renamed");
+    pool.close().await;
+    schema.drop().await;
+}
+
+#[tokio::test]
+async fn postgres_seeds_wait_in_order_and_recheck_passwords() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let pool = sqlx::PgPool::connect(&schema.url()).await.unwrap();
+    let mut seed = parse_seed(&seed_yaml("Example", "first-password")).unwrap();
+    seed.accounts.clear();
+    seed.memberships.clear();
+    seed.users[0].password = None;
+    apply_seed(&app, &seed).await.unwrap();
+    let mut other = parse_seed(&seed_yaml("Example", "first-password")).unwrap();
+    other.accounts.clear();
+    other.memberships.clear();
+    other.users[0].password = None;
+    other.users[0].name = "Second seed".into();
+    seed.users.reverse();
+    seed.users[0].name = "New name".into();
+    let password = Secret("second-password".into());
+    let hash = hash_password(&password).unwrap();
+    seed.users[0].password = Some(password);
+    let mut blocker = pool.begin().await.unwrap();
+    let pid = sqlx::query_scalar(
+        "UPDATE app_user SET password_hash=$1 WHERE id=$2 RETURNING pg_backend_pid()",
+    )
+    .bind(hash.expose())
+    .bind(U2)
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let mut first = std::pin::pin!(apply_seed(&app, &seed));
+    let (waiting, _) = tokio::select! {
+        result = &mut first => panic!("seed missed password writer: {result:?}"),
+        row = waiter(&pool, pid) => row
+    };
+    // U1 comes last in the file, but must already be locked.
+    let free: Option<String> =
+        sqlx::query_scalar("SELECT id FROM app_user WHERE id=$1 FOR UPDATE SKIP LOCKED")
+            .bind(U1)
+            .fetch_optional(&mut *blocker)
+            .await
+            .unwrap();
+    assert!(free.is_none());
+    let mut second = std::pin::pin!(apply_seed(&app, &other));
+    tokio::select! {
+        result = &mut second => panic!("second seed did not wait: {result:?}"),
+        (_, kind) = waiter(&pool, waiting) => assert_eq!(kind, "advisory")
+    }
+    blocker.commit().await.unwrap();
+    let (a, b) = tokio::join!(first, second);
+    a.unwrap();
+    b.unwrap();
+    let user = app
+        .store
+        .begin()
+        .await
+        .unwrap()
+        .get_user(U2.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(user.password_hash, Some(hash));
+    pool.close().await;
+    schema.drop().await;
 }

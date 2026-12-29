@@ -197,6 +197,9 @@ pub static MIGRATIONS: &[Migration] = &[
 /// migrate the same database at once.
 const MIGRATE_LOCK: i64 = 0x5349_474e_584c_494e;
 
+/// "SIGNSEED": the advisory lock of a transaction that seeds.
+const SEED_LOCK: i64 = 0x5349_474e_5345_4544;
+
 pub struct PgStore {
     pool: PgPool,
 }
@@ -1517,6 +1520,40 @@ impl RightsTx for PgTx {
 
 #[async_trait]
 impl Tx for PgTx {
+    async fn lock_seed(&mut self) -> Result<(), StoreError> {
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SEED_LOCK)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn lock_seed_user(&mut self, id: UserId) -> Result<(), StoreError> {
+        sqlx::query("SELECT id FROM app_user WHERE id = $1 FOR UPDATE")
+            .bind(id.to_string())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+    async fn insert_account(&mut self, a: &Account) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "INSERT INTO account (id, name, wrapped_key, settings, created_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(a.id.to_string())
+        .bind(&a.name)
+        .bind(Json(&a.wrapped_key))
+        .bind(Json(&a.settings))
+        .bind(a.created_at)
+        .execute(&mut *self.tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        self.create_account_rights(a.id).await?;
+        Ok(true)
+    }
+
     async fn upsert_account(&mut self, a: &Account) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO account (id, name, wrapped_key, settings, created_at)

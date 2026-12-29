@@ -193,7 +193,7 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             if crate::workflow::countdown(Some(&policy), &steps)
                 .is_some_and(|(_, at)| at <= current.due_at)
             {
-                Box::pin(crate::write::release_due(&mut *tx, &target, policy)).await?;
+                Box::pin(crate::write::release_due(&mut *tx, &target, policy, &lock)).await?;
                 return tx.commit().await.map_err(store_error);
             }
         }

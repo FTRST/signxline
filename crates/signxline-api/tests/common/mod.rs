@@ -1858,6 +1858,9 @@ forward_tx! { SealTx,
 fault_tx! {
     move_tab(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,tab_id:TabId,recipient_id:u32)->Result<bool,StoreError>;
     order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32)->Result<bool,StoreError>;
+    lock_seed() -> Result<(), StoreError>;
+    lock_seed_user(id: UserId) -> Result<(), StoreError>;
+    insert_account(account: &Account) -> Result<bool, StoreError>;
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
     upsert_user(user: &User) -> Result<(), StoreError>;

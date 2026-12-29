@@ -1587,6 +1587,32 @@ impl RightsTx for SqliteTx {
 
 #[async_trait]
 impl Tx for SqliteTx {
+    // SQLite already holds the writer lock.
+    async fn lock_seed(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn lock_seed_user(&mut self, _id: UserId) -> Result<(), StoreError> {
+        Ok(())
+    }
+    async fn insert_account(&mut self, a: &Account) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "INSERT INTO account (id, name, wrapped_key, settings, created_at) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(a.id.to_string())
+        .bind(&a.name)
+        .bind(to_json(&a.wrapped_key))
+        .bind(to_json(&a.settings))
+        .bind(format(a.created_at))
+        .execute(&mut *self.tx)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        self.create_account_rights(a.id).await?;
+        Ok(true)
+    }
+
     async fn upsert_account(&mut self, a: &Account) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO account (id, name, wrapped_key, settings, created_at) VALUES (?, ?, ?, ?, ?)
