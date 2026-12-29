@@ -19,7 +19,7 @@ use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use crate::dialogs::Dialogs;
-use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, View, Which};
+use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, Values, View, Which};
 use crate::notice::{Notice, Notices};
 use crate::settings::SettingsStore;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
@@ -332,16 +332,17 @@ pub(crate) fn document(documents: State<'_, Documents>) -> Option<View> {
     documents.view()
 }
 
-/// The page as a PNG, in bytes and not as JSON.
+/// The page as a PNG, in bytes and not as JSON. `document` is the ID in the view.
 #[tauri::command]
 pub(crate) async fn page_image(
     documents: State<'_, Documents>,
     workers: State<'_, Workers>,
     log: State<'_, PageLog>,
+    document: u32,
     page: u32,
     width: u32,
 ) -> Result<Response, DocumentError> {
-    let result = documents.page_image(&workers, page, width).await;
+    let result = documents.page_image(&workers, document, page, width).await;
     logged(&log, "page_image", result).map(Response::new)
 }
 
@@ -354,8 +355,8 @@ pub(crate) fn set_values(
     document: u32,
     values: Value,
 ) -> Result<(), DocumentError> {
-    let values = serde_json::from_value(values).map_err(|_| DocumentError::Refused);
-    let result = values.and_then(|values| documents.set_values(document, values));
+    let values: Option<Values> = serde_json::from_value(values).ok();
+    let result = documents.set_values(document, values);
     logged(&log, "set_values", result)
 }
 

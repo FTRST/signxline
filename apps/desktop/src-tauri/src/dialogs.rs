@@ -17,7 +17,8 @@ pub struct SystemDialogs;
 
 impl<R: Runtime> Dialogs<R> for SystemDialogs {
     fn pick_pdf(&self, app: &AppHandle<R>) -> Option<PathBuf> {
-        let mut dialog = app.dialog().file().add_filter("PDF", &["pdf"]);
+        // GTK takes the case as it is.
+        let mut dialog = app.dialog().file().add_filter("PDF", &["pdf", "PDF"]);
         if let Some(window) = app.get_webview_window("main") {
             dialog = dialog.set_parent(&window);
         }

@@ -197,12 +197,14 @@ export function getDocument(): Promise<DocumentView | null> {
   return invoke("document");
 }
 
-// A PNG of a page, this many pixels wide. Pages start at 1.
-export function pageImage(page: number, width: number): Promise<ArrayBuffer> {
-  return invoke("page_image", { page, width });
+// A PNG of a page, this many pixels wide. Pages start at 1. `document` is the id
+// of the view that the page belongs to.
+export function pageImage(document: number, page: number, width: number): Promise<ArrayBuffer> {
+  return invoke("page_image", { document, page, width });
 }
 
-// `document` is the id of the view that the values belong to.
+// `document` is the id of the view that the values belong to. Values that are
+// refused aren't kept, and the document counts as unsaved.
 export function setValues(document: number, values: Values): Promise<void> {
   return invoke("set_values", { document, values });
 }

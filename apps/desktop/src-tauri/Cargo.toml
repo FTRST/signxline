@@ -52,6 +52,10 @@ url = "2"
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 rustix = { version = "1.1", features = ["fs", "process", "thread"] }
 
+# Whether an open file is a pipe, which the standard library doesn't tell on Windows.
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
 [dev-dependencies]
 lopdf = { version = "0.47", default-features = false }
 tauri = { version = "2.13", features = ["test"] }

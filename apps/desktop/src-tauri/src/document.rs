@@ -547,17 +547,24 @@ impl Documents {
         Ok(OpenOutcome::Opened)
     }
 
-    /// Keeps what the person filled in and placed. If any of it can't be, nothing
-    /// is changed. `document` is the ID that the page has: what was meant for
-    /// another document, a signature perhaps, must not get on this one.
-    pub(crate) fn set_values(&self, document: u32, values: Values) -> Result<(), DocumentError> {
+    /// Keeps what the person filled in and placed. If any of it can't be, or it
+    /// couldn't be read (`None`), the values stay as they are. But then the page
+    /// has work that isn't here, so the document counts as unsaved. `document` is
+    /// the ID that the page has: what was meant for another document, a signature
+    /// perhaps, must not get on this one.
+    pub(crate) fn set_values(
+        &self,
+        document: u32,
+        values: Option<Values>,
+    ) -> Result<(), DocumentError> {
         let mut state = self.lock();
         state.check_held()?;
         let open = state.open.as_mut().filter(|open| open.id == document);
         let open = open.ok_or(DocumentError::NoDocument)?;
-        if !open.accepts(&values) {
+        let Some(values) = values.filter(|values| open.accepts(values)) else {
+            open.unsaved = true;
             return Err(DocumentError::Refused);
-        }
+        };
         if open.values != values {
             open.values = values;
             open.unsaved = true;
@@ -591,10 +598,12 @@ impl Documents {
         Ok(())
     }
 
-    /// A page as a PNG, this many pixels wide.
+    /// A page as a PNG, this many pixels wide. `document` is the ID that the page
+    /// has: it must not show another document's page as one of this.
     pub(crate) async fn page_image(
         &self,
         workers: &Workers,
+        document: u32,
         page: u32,
         width: u32,
     ) -> Result<Vec<u8>, DocumentError> {
@@ -604,7 +613,8 @@ impl Documents {
         let request = Request::Render { page, width };
         let prepared = {
             let state = self.lock();
-            let open = state.open.as_ref().ok_or(DocumentError::NoDocument)?;
+            let open = state.open.as_ref().filter(|open| open.id == document);
+            let open = open.ok_or(DocumentError::NoDocument)?;
             // Else it would look as if the worker had crashed.
             if open.page(page).is_none() || !request.is_valid() {
                 return Err(DocumentError::Refused);
@@ -709,6 +719,11 @@ fn open_regular(path: &Path) -> Result<File, DocumentError> {
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
+        return Err(DocumentError::Damaged);
+    }
+    // On Windows, `is_file` is also true for a pipe.
+    #[cfg(windows)]
+    if !winapi_util::file::typ(&file)?.is_disk() {
         return Err(DocumentError::Damaged);
     }
     Ok(file)
@@ -1049,7 +1064,7 @@ pub(crate) mod tests {
     /// As the page does for the document that is open.
     fn set(documents: &Documents, values: Values) -> Result<(), DocumentError> {
         let id = documents.view().unwrap().id;
-        documents.set_values(id, values)
+        documents.set_values(id, Some(values))
     }
 
     fn change(documents: &Documents, group: &str, value: FieldValue) -> Result<(), DocumentError> {
@@ -1095,10 +1110,10 @@ pub(crate) mod tests {
         let documents = Documents::default();
         assert!(documents.view().is_none());
         assert!(may_close(&documents));
-        let result = documents.set_values(1, Values::default());
+        let result = documents.set_values(1, Some(Values::default()));
         assert_eq!(result, Err(DocumentError::NoDocument));
         let workers = workers();
-        let result = documents.page_image(&workers, 1, 100).await;
+        let result = documents.page_image(&workers, 1, 1, 100).await;
         assert_eq!(result, Err(DocumentError::NoDocument));
         assert_eq!(workers.started(), 0);
         assert_eq!(documents.close(false), (CloseOutcome::Closed, false));
@@ -1313,7 +1328,7 @@ pub(crate) mod tests {
         // It would fit on the next document as well.
         let values = placed(&documents, 1, place, PlacedKind::Signature);
         assert_eq!(open(&documents, one_page()).await, Ok(OpenOutcome::Opened));
-        let result = documents.set_values(first, values.clone());
+        let result = documents.set_values(first, Some(values.clone()));
         assert_eq!(result, Err(DocumentError::NoDocument));
         assert!(kept(&documents) == Values::default());
         assert!(!is_unsaved(&documents));
@@ -1344,16 +1359,25 @@ pub(crate) mod tests {
     async fn page_image_is_png() {
         let documents = opened(one_page()).await;
         let workers = workers();
-        let png = documents.page_image(&workers, 1, 100).await.unwrap();
+        let id = documents.view().unwrap().id;
+        let png = documents.page_image(&workers, id, 1, 100).await.unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(png[16..20], 100_u32.to_be_bytes());
         assert_eq!(workers.started(), 1);
 
         for (page, width) in [(0, 100), (2, 100), (1, 0), (1, 8193)] {
-            let result = documents.page_image(&workers, page, width).await;
+            let result = documents.page_image(&workers, id, page, width).await;
             assert_eq!(result, Err(DocumentError::Refused), "{page}, {width}");
         }
         assert_eq!(workers.started(), 1);
+
+        // The page still has the document before.
+        assert_eq!(open(&documents, one_page()).await, Ok(OpenOutcome::Opened));
+        let result = documents.page_image(&workers, id, 1, 100).await;
+        assert_eq!(result, Err(DocumentError::NoDocument));
+        assert_eq!(workers.started(), 1);
+        let result = documents.page_image(&workers, id + 1, 1, 100).await;
+        assert!(result.is_ok());
     }
 
     // ---------------------------------------------------------------- values
@@ -1383,6 +1407,36 @@ pub(crate) mod tests {
         set(&documents, values.clone()).unwrap();
         assert!(kept(&documents) == values);
         assert!(is_unsaved(&documents));
+    }
+
+    /// Later work is then only in the page, so it must not be lost without a
+    /// question.
+    #[test]
+    fn refused_values_mark_unsaved() {
+        let documents = form();
+        let values = changed(&documents, "unknown", text(""));
+        assert_refused(&documents, values, "an unknown group");
+        assert!(is_unsaved(&documents));
+        assert_eq!(documents.close(false), (CloseOutcome::Unsaved, false));
+
+        // What couldn't be read.
+        mark_saved(&documents);
+        let id = documents.view().unwrap().id;
+        let refused = Err(DocumentError::Refused);
+        assert_eq!(documents.set_values(id, None), refused);
+        assert!(is_unsaved(&documents));
+
+        // Values for another document say nothing about this one.
+        mark_saved(&documents);
+        let no_document = Err(DocumentError::NoDocument);
+        assert_eq!(documents.set_values(id + 1, None), no_document);
+        assert!(!is_unsaved(&documents));
+
+        // Nor does anything change while an update replaces the app.
+        assert!(documents.hold());
+        let updating = Err(DocumentError::Updating);
+        assert_eq!(documents.set_values(id, None), updating);
+        assert!(!is_unsaved(&documents));
     }
 
     #[test]
@@ -1644,7 +1698,7 @@ pub(crate) mod tests {
         set(&documents, kept(&documents)).unwrap();
         assert!(!close_asked(&documents));
 
-        // Refused values change nothing.
+        // Refused values don't take the wish back.
         assert!(!documents.ask_to_close());
         let values = changed(&documents, "unknown", text(""));
         assert_refused(&documents, values, "an unknown group");

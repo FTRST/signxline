@@ -348,8 +348,8 @@ Each is listed in `build.rs`, in `generate_handler!` and in the capability file;
 | `open_document()` | Shows the system's open dialog (Rust side) and opens the file chosen |
 | `open_dropped(token)` | Opens a file dropped on the window; the page never sees its path (§7.3) |
 | `document()` | What the page shows: name without folder, pages, fields, unsaved or not |
-| `page_image(page, width)` | PNG of a page of the prepared file, as `ipc::Response` bytes |
-| `set_values(values)` | The current field values and placed items; marks the document unsaved |
+| `page_image(document, page, width)` | PNG of a page of the prepared file, as `ipc::Response` bytes. `document` is the ID that `document()` gives: a request for another document answers `NoDocument` |
+| `set_values(document, values)` | The current field values and placed items; marks the document unsaved, also when it refuses them |
 | `set_signature(which, png)` | The signature or initials PNG for this run (decoded by the worker at build) |
 | `close_document(force)` | Closes; refused while unsaved unless `force` |
 | `save_copy(seal, passphrase?)` | Builds the copy (§4), shows the save dialog, checks the target (§3), writes it |
@@ -484,7 +484,7 @@ The plan assumes the first answer in each.
 7. **Should CI validate a desktop copy with pyHanko** (§9)? *Assumed: not in this plan.* It needs
    a change to the workflows.
 8. **New crates:** `tauri-plugin-dialog` and `tauri-plugin-single-instance` (Apache-2.0 OR MIT,
-   Tauri's own), `rustix` and `nix` in the app, and the engine crates by path. `p12-keystore`,
+   Tauri's own), `rustix`, `nix` and `winapi-util` in the app, and the engine crates by path. `p12-keystore`,
    `x509-cert`, `p256`, `p384`, `zeroize`, `rustix` and `nix` are already in the root lock. *Assumed: yes*, if
    `make desktop-deny` passes with `deny.toml` unchanged.
 

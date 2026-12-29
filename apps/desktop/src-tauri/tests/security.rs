@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -259,24 +260,27 @@ fn one_page() -> Vec<u8> {
 /// Dialogs that show nothing: the person always chooses this file.
 struct TestDialogs {
     pdf: PathBuf,
+    /// How often the person was asked for a file.
+    shown: AtomicUsize,
 }
 
 impl<R: Runtime> Dialogs<R> for TestDialogs {
     fn pick_pdf(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
+        self.shown.fetch_add(1, Ordering::Relaxed);
         Some(self.pdf.clone())
     }
 }
 
 /// The built app as the worker, with deadlines that are long enough for any
 /// machine.
-fn hooks(pdf: PathBuf) -> Hooks<MockRuntime> {
+fn hooks(dialogs: Arc<TestDialogs>) -> Hooks<MockRuntime> {
     Hooks {
         worker: WorkerCommand {
             program: env!("CARGO_BIN_EXE_signxline-desktop").into(),
             args: vec![OsString::from(WORKER_FLAG)],
         },
         deadlines: Deadlines::all(Duration::from_secs(600)),
-        dialogs: Arc::new(TestDialogs { pdf }),
+        dialogs,
     }
 }
 
@@ -284,6 +288,7 @@ struct TestApp {
     app: App<MockRuntime>,
     /// The addresses that would have been opened in the browser.
     opened: Arc<Mutex<Vec<String>>>,
+    dialogs: Arc<TestDialogs>,
     config_dir: PathBuf,
     _dir: TempDir,
 }
@@ -351,7 +356,12 @@ impl TestApp {
         };
         let pdf = dir.path().join("test-form.pdf");
         fs::write(&pdf, one_page()).unwrap();
-        let builder = signxline_desktop_lib::configure(mock_builder(), open_url, hooks(pdf));
+        let dialogs = Arc::new(TestDialogs {
+            pdf,
+            shown: AtomicUsize::new(0),
+        });
+        let hooks = hooks(dialogs.clone());
+        let builder = signxline_desktop_lib::configure(mock_builder(), open_url, hooks);
 
         // One after the other, so that nothing is logged while the first app
         // sets the log.
@@ -364,6 +374,7 @@ impl TestApp {
         Self {
             app,
             opened,
+            dialogs,
             config_dir,
             _dir: dir,
         }
@@ -422,7 +433,7 @@ fn args(command: &str) -> Value {
     match command {
         "close_document" => json!({ "force": false }),
         "page_error" => json!({ "text": "from a test" }),
-        "page_image" => json!({ "page": 1, "width": 100 }),
+        "page_image" => json!({ "document": 1, "page": 1, "width": 100 }),
         "set_auto_check" => json!({ "enabled": true }),
         "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
         "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),
@@ -468,7 +479,7 @@ fn document_commands_answer() {
     let app = TestApp::start();
     let no_document = Err(r#"{"kind":"noDocument"}"#.to_owned());
     assert_eq!(app.call("document", json!({})), Ok(Value::Null));
-    let image = json!({ "page": 1, "width": 100 });
+    let image = json!({ "document": 1, "page": 1, "width": 100 });
     assert_eq!(app.call("page_image", image.clone()), no_document);
 
     assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
@@ -487,6 +498,9 @@ fn document_commands_answer() {
     let bad = json!({ "document": 1, "values": bad });
     let refused = Err(r#"{"kind":"refused"}"#.to_owned());
     assert_eq!(app.call("set_values", bad), refused);
+    // But it is work that the app doesn't have.
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["unsaved"], json!(true));
 
     let check = json!({
         "page": 1,
@@ -495,7 +509,11 @@ fn document_commands_answer() {
     });
     let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
     assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    // Without a dialog, which would come before the question about the work.
+    let shown = || app.dialogs.shown.load(Ordering::Relaxed);
+    assert_eq!(shown(), 1);
     assert_eq!(app.call("open_document", json!({})), Ok(json!("unsaved")));
+    assert_eq!(shown(), 1);
     let close = |force: bool| app.call("close_document", json!({ "force": force }));
     assert_eq!(close(false), Ok(json!("unsaved")));
     assert_eq!(close(true), Ok(json!("closed")));
@@ -612,7 +630,7 @@ fn plugin_commands_are_refused() {
     let app = TestApp::start_with_updater();
     // The arguments are wrong, so that nothing happens when the call is allowed.
     for (command, name, permission, args) in [
-        // Without their options, neither dialog is even made.
+        // Without their options, no dialog is even made.
         (
             "plugin:dialog|open",
             "dialog.open",
@@ -623,6 +641,12 @@ fn plugin_commands_are_refused() {
             "plugin:dialog|save",
             "dialog.save",
             "dialog:allow-save",
+            json!({}),
+        ),
+        (
+            "plugin:dialog|message",
+            "dialog.message",
+            "dialog:allow-message",
             json!({}),
         ),
         (

@@ -444,15 +444,16 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
 - Create: `src-tauri/src/document.rs`, `notice.rs`, `dialogs.rs`
 - Modify: `src-tauri/src/commands.rs`, `lib.rs`, `update.rs` (`may_close`),
   `build.rs`, `capabilities/main.json`, `Cargo.toml`
-  (`tauri-plugin-dialog`), `src/api.ts`
+  (`tauri-plugin-dialog`; `winapi-util` for Windows), `src/api.ts`
 - Test: `src-tauri/tests/security.rs`, unit tests in `document.rs`. Risk
   review at the end (`Cargo.toml`).
 
 **Interfaces:**
-- `DocumentState` (Tauri state, a `Mutex`): `None`, or `Open { name:
-  String, original: same_file::Handle, prepared: Vec<u8>, pages, fields, values:
-  Values, signature: Option<Vec<u8>>, initials: Option<Vec<u8>>, unsaved:
-  bool }`, and a flag `saving: bool`. `Debug` shows sizes only.
+- `Documents` (Tauri state, a `Mutex` inside): no document, or `Open { id:
+  u32, name: String, original: same_file::Handle, prepared: Arc<Vec<u8>>, pages,
+  fields, values: Values, unsaved: bool }`; and, beside it, because they outlast
+  the document, `signature` and `initials` (`Option<Vec<u8>>`), and a flag
+  `saving: bool`. `Debug` shows sizes only.
 - `name` is the file name without folder. The path is not kept after the
   file is read.
 - `fn open_regular(path) -> io::Result<File>` (used for a PDF, a key file
@@ -460,7 +461,9 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   exists): `std::fs::metadata(path)` must be a regular file (a stat doesn't
   block), then the file is opened with `O_NONBLOCK` on Linux and macOS
   (`OpenOptionsExt::custom_flags`), and the handle's `metadata()` must be a
-  regular file again; else `Damaged`. So a FIFO or a device can't block.
+  regular file again; else `Damaged`. So a FIFO or a device can't block. On
+  Windows, where `is_file()` is also true for a pipe, the open handle must be
+  a disk file as well (`winapi-util`, already in the desktop lock).
   The PDF is then read with `take(256 MiB + 1)`; more than 256 MiB is
   `Reason::TooLarge`. Then `prepare` in a worker.
 - `Values` start from the file: each visible field's existing value (text,
@@ -470,17 +473,18 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   open (`CannotDraw`): it could neither be edited nor saved (spec §3 step 1
   lists that reason).
 - `configure()` gets a `Hooks` argument beside `open_url`: the
-  `WorkerCommand`, the deadlines, and a `Dialogs` trait object (`pick_pdf`, `pick_key`,
-  `save_target`, each returning `Option<PathBuf>`). `run()` passes the real
-  dialogs (`tauri-plugin-dialog`, from Rust); tests pass stubs.
-- Commands: `open_document()`, `document()`, `page_image(page, width)`
+  `WorkerCommand`, the deadlines, and a `Dialogs` trait object with `pick_pdf`,
+  which returns `Option<PathBuf>` (Task 6 adds `save_target`, Task 7 what the
+  key needs). `run()` passes the real dialogs (`tauri-plugin-dialog`, from
+  Rust); tests pass stubs.
+- Commands: `open_document()`, `document()`, `page_image(document, page, width)`
   (`tauri::ipc::Response` with the PNG), `set_values(document, values)`
   (`document` is the `id` in the view: values meant for the document before
   must not get on this one),
   `set_signature(which: Which, png: Vec<u8>)` (at most 4 MiB; not decoded
   here), `close_document(force: bool)`, `watch(channel)`.
 - `open_document` asks `Dialogs::pick_pdf` (the real one calls
-  `app.dialog().file().add_filter(..., &["pdf"]).blocking_pick_file()` in
+  `app.dialog().file().add_filter(..., &["pdf", "PDF"]).blocking_pick_file()` in
   `spawn_blocking`). A cancel answers `Ok(Cancelled)`. With unsaved work
   open, it answers `Ok(Unsaved)` without a dialog; the page asks and calls
   `close_document(true)` first. "Nothing to do" outcomes (cancelled, no
@@ -488,13 +492,15 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
 - `Values { fields: BTreeMap<String, FieldValue>, placed: Vec<Placed> }`.
   `set_values` checks every group key, page and rectangle against the
   document and refuses a value for a read-only field that differs from the
-  file's. A text value longer than its field's `max_length` is refused.
+  file's. A text value longer than its field's `max_length` is refused. A
+  refusal keeps the values and marks the document unsaved: the page then has
+  work that the app doesn't have.
 - `Notice` (sent over the channel): `Arrived { token }`, `CloseAsked`. Task 5
   sends only `CloseAsked`; Task 9 adds `Arrived`. Notices sent before
   `watch` is called (a file given at start, a drop during load) are kept, at
   most 8, and sent in order when `watch` is called.
 - `may_close` becomes a closure in the updater's options that reads
-  `DocumentState`: `None` while unsaved or `saving`. Otherwise it returns a
+  `Documents`: `None` while unsaved or `saving`. Otherwise it returns a
   guard, and until that is dropped (the update failed) or the app starts
   again, opening and changing a document answer `Updating`. The test in
   `update.rs` that sets it keeps its assertion.
@@ -511,7 +517,7 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
 - [ ] **Step 1: Write failing tests.**
   - `capability_is_exactly_the_commands` (existing) now covers the new
     commands; `plugin_commands_are_refused` (existing) gets
-    `plugin:dialog|open` and `plugin:dialog|save` added.
+    `plugin:dialog|open`, `plugin:dialog|save` and `plugin:dialog|message` added.
   - `every_listed_command_is_allowed` (existing) keeps its assertion that
     each listed command succeeds. Its `TestApp` passes stub `Hooks` (the
     PDF picker returns a test PDF built in the test with `lopdf` and written
@@ -530,6 +536,7 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
     `set_len`, sparse); `a_fifo_is_refused` (Linux, macOS; made with the program `mkfifo`,
     because `rustix` can't on macOS; refused without blocking);
     `values_start_from_the_file`; `set_values_marks_unsaved`;
+    `refused_values_mark_unsaved`;
     `set_values_refuses_unknown_groups_pages_and_rectangles_off_the_page`;
     `read_only_value_cannot_change`; `max_length_is_enforced`;
     `page_image_is_png`; `close_refused_while_unsaved`; `close_forced`;
@@ -574,8 +581,11 @@ Spec §3 step 6, §4.1 step 2.
   `permissions(0o666)`, so the kernel applies the umask as for any new
   file). On Windows the mode is ignored.
 - The save target is checked with `open_regular` first where it exists.
-- After a write, `unsaved` is false. `saving` is true from the build to the
-  end of the write.
+- After a write, `unsaved` is false, unless the person went on working since
+  the build began. `saving` is true from the build to the end of the write.
+- While the page has work that the app refused (`set_values`), nothing is
+  saved (`Refused`): the copy would lack that work. The next values that the
+  app accepts end this.
 
 - [ ] **Step 1: Write failing tests.**
   - `same_file_by_link_and_by_name` (unit): the original by its own path, a
@@ -801,7 +811,7 @@ Spec §3 steps 2 and 3, §7.2.
 **Interfaces:**
 - `geometry.ts`: `toPixels(rect, pageWidthPt, canvasWidthPx)` and back; one
   scale per page, no rotation (the worker's sizes include it).
-- `PageCanvas`: fetches `page_image(page, round(viewWidth * devicePixelRatio))`
+- `PageCanvas`: fetches `page_image(document, page, round(viewWidth * devicePixelRatio))`
   for pages in view and the next two (`IntersectionObserver`), decodes with
   `createImageBitmap`, draws on a canvas. No `blob:` or `data:` URL. The
   width asked for keeps the image under the crate's 32 million pixels for
