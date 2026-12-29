@@ -3,7 +3,7 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::{account_path, env, on_both_databases, on_postgres};
 use serde_json::{Value, json};
-use signxline_store::Role;
+use signxline_store::Builtin;
 
 const CREATE: &str = "Envelopes_PostEnvelopes";
 const GET: (&str, Method) = ("Recipients_GetRecipients", Method::GET);
@@ -27,7 +27,7 @@ fn draft(guest: Value) -> Value {
 }
 async fn host(e: &common::Env, name: &str, email: &str) {
     let user = e.add_user(name, email).await;
-    e.add_member(user.id, e.a.id, Role::Sender).await;
+    e.add_member(user.id, e.a.id, Builtin::Sender).await;
 }
 
 async fn round_trip() {

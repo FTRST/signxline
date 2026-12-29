@@ -64,7 +64,7 @@ use signxline_oauth::{
     random, token,
 };
 use signxline_store::{
-    Account, BulkList, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Owner, Role,
+    Account, Builtin, BulkList, ConnectConfigRow, HmacKeyRow, IntegrationKey, Membership, Owner,
     RsaPublicKey, TabFilter, TabKind, TabRow, User, UserStatus, Viewer,
 };
 use time::OffsetDateTime;
@@ -205,7 +205,10 @@ async fn add_person(app: &App, email: &'static str, members: &[(AccountId, bool)
             user_id: user.id,
             account_id: *account,
             is_default: *is_default,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: signxline_store::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -1059,7 +1062,7 @@ struct ApiEnv {
 async fn add_person_as(
     app: &App,
     email: &'static str,
-    members: &[(AccountId, bool, Role)],
+    members: &[(AccountId, bool, Builtin)],
 ) -> Person {
     let password = random::token().expose().to_owned();
     let user = User {
@@ -1077,7 +1080,10 @@ async fn add_person_as(
             user_id: user.id,
             account_id: *account,
             is_default: *is_default,
-            role: *role,
+            profile: (*role).into(),
+            status: signxline_store::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -1141,10 +1147,10 @@ async fn api_env() -> ApiEnv {
     let b = add_account(&app, "Account B").await;
     let ka = add_client(&app, a, REDIRECT_A).await;
     let kb = add_client(&app, b, REDIRECT_B).await;
-    let a1 = add_person_as(&app, "a1@example.test", &[(a, true, Role::Sender)]).await;
-    let a2 = add_person_as(&app, "a2@example.test", &[(a, true, Role::Sender)]).await;
-    let admin_a = add_person_as(&app, "admin-a@example.test", &[(a, true, Role::Admin)]).await;
-    let b1 = add_person_as(&app, "b1@example.test", &[(b, true, Role::Sender)]).await;
+    let a1 = add_person_as(&app, "a1@example.test", &[(a, true, Builtin::Sender)]).await;
+    let a2 = add_person_as(&app, "a2@example.test", &[(a, true, Builtin::Sender)]).await;
+    let admin_a = add_person_as(&app, "admin-a@example.test", &[(a, true, Builtin::Admin)]).await;
+    let b1 = add_person_as(&app, "b1@example.test", &[(b, true, Builtin::Sender)]).await;
     // Not used here; `Env` holds one.
     let ab = add_person(&app, "ab@example.test", &[(a, true), (b, false)]).await;
     ApiEnv {

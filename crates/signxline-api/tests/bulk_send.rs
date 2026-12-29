@@ -87,7 +87,7 @@ async fn submit(e: &Env, token: &str, n: usize) -> serde_json::Value {
                 "status":"created","emailSubject":"Draft",
                 "documents":[inline_doc(1,&pdf::pdf(&[pdf::Page::default()]))],
                 "recipients":{"signers":[{"recipientId":1,"roleName":"Signer",
-                    "emailNotification":{"emailSubject":"Role","emailBody":"Body"},"note":"Note",
+                    "emailNotification":{"emailSubject":"Builtin","emailBody":"Body"},"note":"Note",
                     "tabs":{"textTabs":[tab,tab]}}]},
                 "customFields":{"textCustomFields":[{"name":"Ref","value":"source"}]}
             }),
@@ -597,7 +597,7 @@ async fn guest_role() {
     let e = env_pdf().await;
     let token = e.token_a(&e.sender_a).await;
     let host = e.add_user("Host", "host@example.test").await;
-    e.add_member(host.id, e.a.id, signxline_store::Role::Sender)
+    e.add_member(host.id, e.a.id, signxline_store::Builtin::Sender)
         .await;
     for status in ["sent", "created"] {
         let body = json!({

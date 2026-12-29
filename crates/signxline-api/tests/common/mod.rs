@@ -64,15 +64,15 @@ use signxline_store::postgres::PgStore;
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
     Account, AccountChange, AccountFieldRow, AdoptedSignatureRow, AnchorSourceRow, AuditEventRow,
-    AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, Checked, CodeAttempt, CodeUse,
+    AuthCode, AuthRequest, BlobConfig, BlobMeta, Blobs, Builtin, Checked, CodeAttempt, CodeUse,
     ConnectConfigRow, ConnectTx, Consent, CustomFieldRow, DeliveryRow, DeliveryStatus, Derived,
     Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow,
     EnvelopeRow, HmacKeyRow, InsertPages, InstanceInfo, IntegrationKey, Job, KeyPurpose, LinkUse,
     LoginSession, LostCodes, MailPlace, MailRow, MailStatus, Membership, Migration, NewDelivery,
     NewJob, PageImageRow, PageRow, Placed, Purge, RecipientAt, RecipientRow, RecipientViewRow,
-    RefreshToken, RefreshUse, Role, RsaPublicKey, Save, SchemaState, SessionGrant, Settled,
-    SigningKey, SigningLinkRow, SigningSessionRow, SigningTx, SourceState, Store, StoreError,
-    TabFilter, TabRow, Tx, User, UserStatus, ViewUse, Viewer,
+    RefreshToken, RefreshUse, RsaPublicKey, Save, SchemaState, SessionGrant, Settled, SigningKey,
+    SigningLinkRow, SigningSessionRow, SigningTx, SourceState, Store, StoreError, TabFilter,
+    TabRow, Tx, User, UserStatus, ViewUse, Viewer,
 };
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Notify;
@@ -337,8 +337,8 @@ async fn build_env(
     let b = add_account(&*store, &ring, "Account B").await;
     let admin_a = add_user(&*store, "Admin A", "admin-a@example.test").await;
     let sender_a = add_user(&*store, "Sender A", "sender-a@example.test").await;
-    add_member(&*store, admin_a.id, a.id, Role::Admin).await;
-    add_member(&*store, sender_a.id, a.id, Role::Sender).await;
+    add_member(&*store, admin_a.id, a.id, Builtin::Admin).await;
+    add_member(&*store, sender_a.id, a.id, Builtin::Sender).await;
     Env {
         _dir: dir,
         store,
@@ -391,13 +391,16 @@ async fn add_user(store: &dyn Store, name: &str, email: &str) -> User {
     user
 }
 
-async fn add_member(store: &dyn Store, user: UserId, account: AccountId, role: Role) {
+async fn add_member(store: &dyn Store, user: UserId, account: AccountId, role: Builtin) {
     let mut tx = store.begin().await.unwrap();
     tx.upsert_membership(&Membership {
         user_id: user,
         account_id: account,
         is_default: true,
-        role,
+        profile: role.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -411,7 +414,7 @@ impl Env {
     }
 
     /// Makes `user` a member of `account` with `role`.
-    pub async fn add_member(&self, user: UserId, account: AccountId, role: Role) {
+    pub async fn add_member(&self, user: UserId, account: AccountId, role: Builtin) {
         add_member(&*self.store, user, account, role).await
     }
 
@@ -1046,7 +1049,7 @@ impl Env {
     /// A token of a further member of account A with the role sender.
     pub async fn other_sender(&self) -> String {
         let user = self.add_user("Other", "other@example.test").await;
-        self.add_member(user.id, self.a.id, Role::Sender).await;
+        self.add_member(user.id, self.a.id, Builtin::Sender).await;
         self.token_a(&user).await
     }
 
@@ -1721,6 +1724,11 @@ insert_bulk_list(owner: signxline_store::Owner, list: &signxline_store::BulkList
 replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &str) -> Result<bool, StoreError>;
 delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
 audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
+}
+forward_tx! { RightsTx,
+create_account_rights(account: AccountId) -> Result<(), StoreError>;
+memberships_any_status(user:UserId) -> Result<Vec<Membership>,StoreError>;
+account_memberships_any_status(account:AccountId) -> Result<Vec<Membership>,StoreError>;
 }
 forward_tx! { AccountSettingsTx,
     lock_account_settings(account: AccountId) -> Result<Value, StoreError>;

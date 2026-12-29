@@ -20,7 +20,7 @@ use signxline_api::{
     de_str_or_num,
 };
 use signxline_oauth::AuthError;
-use signxline_store::Role;
+use signxline_store::Builtin;
 use tower::ServiceExt;
 
 /// Path parameters filled in: a fresh GUID, `1`, or `en`.
@@ -327,8 +327,8 @@ async fn caller_viewer_admin_from_role() {
         .with_state(e.api.clone());
     // A sender in A who is an admin of B: admin of B gives nothing in A.
     let mixed = e.add_user("Mixed", "mixed@example.test").await;
-    e.add_member(mixed.id, e.a.id, Role::Sender).await;
-    e.add_member(mixed.id, e.b.id, Role::Admin).await;
+    e.add_member(mixed.id, e.a.id, Builtin::Sender).await;
+    e.add_member(mixed.id, e.b.id, Builtin::Admin).await;
     for (user, admin) in [(&e.admin_a, true), (&e.sender_a, false), (&mixed, false)] {
         let token = e.token_a(user).await;
         let req = Request::get(account_path(e.a.id, "/probe"))

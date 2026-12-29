@@ -18,7 +18,7 @@ use signxline::worker::{
 use signxline_core::envelope::{EnvelopeStatus, Folder};
 use signxline_core::{AccountId, EnvelopeId, JobId, UserId};
 use signxline_store::{
-    Account, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob, Role,
+    Account, Builtin, DocumentRow, EnvelopeRow, Job, JobStatus, LoginSession, Membership, NewJob,
     User, UserStatus, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
@@ -533,7 +533,10 @@ async fn pool_runs_purge_and_sweep() {
         user_id: user.id,
         account_id: account.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();
@@ -636,7 +639,10 @@ async fn account(app: &App) -> (Account, User) {
         user_id: user.id,
         account_id: account.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

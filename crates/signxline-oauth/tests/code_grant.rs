@@ -25,8 +25,8 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuthCode, CodeUse, IntegrationKey, Membership, RefreshToken, RefreshUse, Role, Store,
-    User, UserStatus,
+    Account, AuthCode, Builtin, CodeUse, IntegrationKey, Membership, RefreshToken, RefreshUse,
+    Store, User, UserStatus,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -171,7 +171,10 @@ async fn add_user(e: &Env, email: &str, status: UserStatus) -> User {
         user_id: user.id,
         account_id: e.account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

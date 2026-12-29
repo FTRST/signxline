@@ -11,6 +11,8 @@ mod error;
 mod jobs;
 mod migrate;
 mod model;
+mod rights;
+pub use rights::{Builtin, MemberStatus, Profile, RightsTx};
 mod oauth;
 pub mod postgres;
 mod seal;
@@ -53,7 +55,7 @@ pub use envelopes::{
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
 pub use migrate::{Migration, SchemaState, migration_checksum};
-pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, Role, User, UserStatus};
+pub use model::{Account, BlobMeta, Driver, InstanceInfo, Membership, User, UserStatus};
 pub use oauth::{
     AuthCode, AuthRequest, CodeUse, Consent, IntegrationKey, KeyPurpose, LoginSession,
     RefreshToken, RefreshUse, RsaPublicKey, SigningKey,
@@ -184,7 +186,7 @@ pub trait Store: Send + Sync {
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
 pub trait Tx:
-    ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx + AccountSettingsTx
+    RightsTx + ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx + AccountSettingsTx
 {
     /// The `settings` count for a new account only. Those of an account that exists
     /// stay, so that a rename from an older copy can't undo an admin's change.

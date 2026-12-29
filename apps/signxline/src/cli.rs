@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use signxline_core::{AccountId, IntegrationKeyId, MasterKey, SealAuthorityId, SealKeyId, UserId};
-use signxline_store::Role;
+use signxline_store::Builtin;
 use uuid::Uuid;
 
 use crate::App;
@@ -149,7 +149,7 @@ pub enum UserCommand {
         #[arg(long, requires = "role")]
         account: Option<AccountId>,
         #[arg(long, value_parser = parse_role, requires = "account")]
-        role: Option<Role>,
+        role: Option<Builtin>,
     },
     /// Turns a user's second factor (TOTP) on or off.
     Totp {
@@ -330,11 +330,12 @@ pub enum RotateKey {
     },
 }
 
-fn parse_role(s: &str) -> Result<Role, String> {
+fn parse_role(s: &str) -> Result<Builtin, String> {
     match s {
-        "admin" => Ok(Role::Admin),
-        "sender" => Ok(Role::Sender),
-        _ => Err("expected admin or sender".into()),
+        "admin" => Ok(Builtin::Admin),
+        "sender" => Ok(Builtin::Sender),
+        "viewer" => Ok(Builtin::Viewer),
+        _ => Err("expected admin, sender or viewer".into()),
     }
 }
 

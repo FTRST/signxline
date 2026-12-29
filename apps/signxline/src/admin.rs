@@ -10,7 +10,7 @@ use signxline_core::password_rules::BrokenRule;
 use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::{PasswordError, RsaKeyError};
 use signxline_store::{
-    Account, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx, User, UserStatus,
+    Account, Builtin, IntegrationKey, Membership, RsaPublicKey, StoreError, Tx, User, UserStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -134,7 +134,7 @@ pub async fn create_user_with_password(
     email: &str,
     name: &str,
     password: Option<Secret>,
-    membership: Option<(AccountId, Role)>,
+    membership: Option<(AccountId, Builtin)>,
 ) -> Result<UserId, AdminError> {
     check_email(email)?;
     let password_hash = password.as_ref().map(hash_password).transpose()?;
@@ -142,6 +142,7 @@ pub async fn create_user_with_password(
     if tx.find_user_by_email(email).await?.is_some() {
         return Err(AdminError::UserExists(email.to_owned()));
     }
+    let now = signxline_oauth::Clock::now(&signxline_oauth::SystemClock);
     let id = UserId::new();
     tx.upsert_user(&User {
         id,
@@ -149,7 +150,7 @@ pub async fn create_user_with_password(
         name: name.to_owned(),
         password_hash,
         status: UserStatus::Active,
-        created_at: OffsetDateTime::now_utc(),
+        created_at: now,
     })
     .await?;
     if let Some((account, role)) = membership {
@@ -160,7 +161,10 @@ pub async fn create_user_with_password(
             user_id: id,
             account_id: account,
             is_default: true,
-            role,
+            profile: role.into(),
+            status: signxline_store::MemberStatus::Active,
+            added_at: Some(now),
+            closed_at: None,
         })
         .await?;
     }

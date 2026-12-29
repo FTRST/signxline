@@ -34,19 +34,15 @@ pub struct User {
     pub created_at: OffsetDateTime,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Admin,
-    Sender,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Membership {
     pub user_id: UserId,
     pub account_id: AccountId,
     pub is_default: bool,
-    pub role: Role,
+    pub profile: crate::Profile,
+    pub status: crate::MemberStatus,
+    pub added_at: Option<OffsetDateTime>,
+    pub closed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,23 +75,6 @@ impl UserStatus {
             "active" => Ok(UserStatus::Active),
             "disabled" => Ok(UserStatus::Disabled),
             _ => Err(crate::StoreError::Db(format!("unknown user status {s:?}"))),
-        }
-    }
-}
-
-impl Role {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Role::Admin => "admin",
-            Role::Sender => "sender",
-        }
-    }
-
-    pub(crate) fn parse(s: &str) -> Result<Self, crate::StoreError> {
-        match s {
-            "admin" => Ok(Role::Admin),
-            "sender" => Ok(Role::Sender),
-            _ => Err(crate::StoreError::Db(format!("unknown role {s:?}"))),
         }
     }
 }

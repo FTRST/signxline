@@ -10,7 +10,7 @@ use signxline::admin::{hash_password, verify_password};
 use signxline::seed::{SeedReport, apply_seed, parse_seed};
 use signxline::{App, Boot, bootstrap};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
-use signxline_store::Role;
+use signxline_store::Builtin;
 
 const A1: &str = "11111111-1111-4111-8111-111111111111";
 const A2: &str = "22222222-2222-4222-8222-222222222222";
@@ -77,11 +77,11 @@ async fn seed_creates_everything() {
     let ms = tx.memberships_for_user(user.id).await.unwrap();
     assert_eq!(
         ms.iter()
-            .map(|m| (m.account_id.to_string(), m.is_default, m.role))
+            .map(|m| (m.account_id.to_string(), m.is_default, m.profile))
             .collect::<Vec<_>>(),
         vec![
-            (A1.to_owned(), true, Role::Admin),
-            (A2.to_owned(), false, Role::Sender)
+            (A1.to_owned(), true, Builtin::Admin.into()),
+            (A2.to_owned(), false, Builtin::Sender.into())
         ]
     );
     let account = tx.get_account(A1.parse().unwrap()).await.unwrap().unwrap();
@@ -547,9 +547,29 @@ async fn user_create_reads_password_from_stdin() {
         ],
         "s3cret-from-stdin\n",
     );
+    let viewer = run(
+        &[
+            "user",
+            "create",
+            "--email",
+            "reader@example.test",
+            "--name",
+            "Reader",
+            "--account",
+            account,
+            "--role",
+            "viewer",
+        ],
+        "",
+    );
     let user: UserId = user.trim().parse().expect("prints the user id");
     let app = bootstrap(cfg, Boot::Use).await.unwrap();
     let mut tx = app.store.begin().await.unwrap();
+    let reader = tx
+        .memberships_for_user(viewer.trim().parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reader[0].profile, Builtin::Viewer.into());
     let stored = tx.get_user(user).await.unwrap().unwrap();
     assert!(verify_password(
         stored.password_hash.as_ref().unwrap(),
@@ -557,8 +577,8 @@ async fn user_create_reads_password_from_stdin() {
     ));
     let ms = tx.memberships_for_user(user).await.unwrap();
     assert_eq!(
-        (ms.len(), ms[0].is_default, ms[0].role),
-        (1, true, Role::Admin)
+        (ms.len(), ms[0].is_default, ms[0].profile),
+        (1, true, Builtin::Admin.into())
     );
 }
 
@@ -815,7 +835,7 @@ async fn new_passwords_pass_the_rules_of_every_account() {
     let app = common::app(dir.path()).await;
     let create = async |email: &str, password: &str, account: Option<AccountId>| {
         let password = Some(Secret(password.into()));
-        let role = account.map(|account| (account, Role::Sender));
+        let role = account.map(|account| (account, Builtin::Sender));
         create_user_with_password(&app, email, "U", password, role).await
     };
     let strict = create_account(&app, "Strict", None).await.unwrap();
@@ -890,4 +910,73 @@ async fn an_old_password_stays() {
     drop(tx);
     let new = parse_seed(&seed_yaml("Renamed Co", "new")).unwrap();
     assert!(apply_seed(&app, &new).await.is_err());
+}
+
+#[tokio::test]
+async fn seed_again_changes_no_member() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_again(common::config(dir.path())).await;
+}
+
+#[tokio::test]
+async fn postgres_seed_keeps_existing_membership() {
+    let Some(schema) = common::PgSchema::new().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path());
+    config.store.url = schema.url();
+    seed_again(config).await;
+    schema.drop().await;
+}
+
+async fn seed_again(config: signxline::config::Config) {
+    use sqlx::Connection;
+    let url = config.store.url.clone();
+    let app = bootstrap(config, Boot::Migrate).await.unwrap();
+    let mut seed = parse_seed(&seed_yaml("Example Co", "change-me-now")).unwrap();
+    apply_seed(&app, &seed).await.unwrap();
+    const OWN: &str = "INSERT INTO permission_profile (account_id, name, settings)
+                    SELECT account_id, 'Local', settings FROM permission_profile
+                    WHERE account_id = $1 AND builtin = 'admin' RETURNING id";
+    let id: i64 = if url.starts_with("sqlite:") {
+        let mut c = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query_scalar(OWN)
+            .bind(A1)
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+    } else {
+        let mut c = sqlx::PgConnection::connect(&url).await.unwrap();
+        sqlx::query_scalar(OWN)
+            .bind(A1)
+            .fetch_one(&mut c)
+            .await
+            .unwrap()
+    };
+    let user = U1.parse().unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    let mut member = tx.memberships_for_user(user).await.unwrap().remove(0);
+    member.status = signxline_store::MemberStatus::Closed;
+    use signxline_core::rights::{ProfileSettings, Rights};
+    member.profile = signxline_store::Profile::Own {
+        id,
+        rights: Rights::of(&ProfileSettings::builtin(Builtin::Admin)),
+    };
+    tx.upsert_membership(&member).await.unwrap();
+    tx.commit().await.unwrap();
+    seed.memberships[0].default = false;
+    seed.memberships[1].default = true;
+    apply_seed(&app, &seed).await.unwrap();
+    let mut tx = app.store.begin().await.unwrap();
+    member.is_default = false;
+    assert!(
+        tx.memberships_any_status(user)
+            .await
+            .unwrap()
+            .contains(&member)
+    );
+    let active = tx.memberships_for_user(user).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert!(active[0].is_default);
 }

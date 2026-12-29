@@ -43,7 +43,7 @@ use signxline_core::tabs::transform::RecipientRef;
 use signxline_core::{AccountId, BlobId, EnvelopeId, PageId};
 use signxline_pdf::{AnchorMatch, AnchorQuery};
 use signxline_store::{
-    AnchorSourceRow, BlobMeta, DocumentPrepRow, InsertPages, PageImageRow, PageRow, Role,
+    AnchorSourceRow, BlobMeta, Builtin, DocumentPrepRow, InsertPages, PageImageRow, PageRow,
     SourceState, TabFilter, TabKind, TabOrigin, TabRow,
 };
 use tokio::sync::Semaphore;
@@ -2852,7 +2852,7 @@ async fn send_waits_for_its_accounts_share() {
     };
     let e = env_full(config, Some(Arc::new(preparer))).await;
     let token_a = e.token_a(&e.sender_a).await;
-    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Sender).await;
     let token_b = e.token(&e.sender_a, e.b.id, &["signature"]).await;
     let doc = inline_doc(1, &common::pdf::letter());
     let sent = definition("sent", vec![doc], json!({}));

@@ -119,7 +119,7 @@ async fn disabled_at_finish() {
     // Another admin takes over.
     let other = s.env.add_user("Other", "other@example.test").await;
     s.env
-        .add_member(other.id, s.env.a.id, signxline_store::Role::Admin)
+        .add_member(other.id, s.env.a.id, signxline_store::Builtin::Admin)
         .await;
     let token = s.env.token_a(&other).await;
     for (status, want) in [(UserStatus::Disabled, 400), (UserStatus::Active, 200)] {

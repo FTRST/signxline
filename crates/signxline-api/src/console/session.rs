@@ -3,7 +3,6 @@ use super::{
     policy::{Operation, Resource, authorize_console},
     store_error,
 };
-use signxline_store::Role;
 
 #[derive(Serialize)]
 struct MembershipInfo {
@@ -55,9 +54,10 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         accounts.push(MembershipInfo {
             id: m.account_id,
             name,
-            role: match m.role {
-                Role::Sender => "sender",
-                Role::Admin => "admin",
+            role: if m.profile.is_admin() {
+                "admin"
+            } else {
+                "sender"
             },
         });
     }

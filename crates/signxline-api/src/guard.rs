@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use signxline_core::AccountId;
 use signxline_core::oauth::Scope;
 use signxline_oauth::{AccountGuard, AuthError};
-use signxline_store::{Account, Role, Store, StoreError, Viewer};
+use signxline_store::{Account, Store, StoreError, Viewer};
 
 use crate::error::ApiError;
 use crate::state::ApiState;
@@ -134,7 +134,7 @@ pub(crate) fn viewer(
         user,
         admin: memberships
             .iter()
-            .any(|m| m.account_id == account && m.role == Role::Admin),
+            .any(|m| m.account_id == account && m.profile.is_admin()),
     }
 }
 
@@ -145,7 +145,7 @@ mod tests {
     use serde_json::json;
     use signxline_core::{AccountId, IntegrationKeyId, KeyRing, MasterKey, Secret, UserId};
     use signxline_oauth::{AccountGuard, Principal};
-    use signxline_store::{Account, Membership, Role, User, UserStatus, Viewer};
+    use signxline_store::{Account, Builtin, Membership, User, UserStatus, Viewer};
     use time::OffsetDateTime;
 
     use super::Caller;
@@ -180,7 +180,10 @@ mod tests {
                         user_id: user.id,
                         account_id: account.id,
                         is_default: true,
-                        role: Role::Admin,
+                        profile: Builtin::Admin.into(),
+                        status: signxline_store::MemberStatus::Active,
+                        added_at: None,
+                        closed_at: None,
                     }],
                     client_id: IntegrationKeyId::new(),
                 },

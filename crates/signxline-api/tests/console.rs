@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use signxline_core::Secret;
 use signxline_oauth::{Clock, random};
-use signxline_store::Role;
+use signxline_store::Builtin;
 use time::Duration;
 use tower::ServiceExt;
 
@@ -119,8 +119,8 @@ async fn first_list() {
     tx.upsert_account(&e.a).await.unwrap();
     tx.upsert_user(&pat).await.unwrap();
     tx.commit().await.unwrap();
-    e.add_member(pat.id, e.a.id, Role::Sender).await;
-    e.add_member(e.admin_a.id, e.a.id, Role::Admin).await;
+    e.add_member(pat.id, e.a.id, Builtin::Sender).await;
+    e.add_member(e.admin_a.id, e.a.id, Builtin::Admin).await;
     let mut lease = None;
     for (user, subject) in [(&pat, "Lease"), (&e.admin_a, "Private")] {
         let token = e.token_a(user).await;
@@ -710,8 +710,8 @@ async fn old_tab() {
     let e = env().await;
     let app = routes(&e);
     let (old, s) = signed_in(&e, &app).await;
-    e.add_member(e.admin_a.id, e.b.id, Role::Sender).await;
-    e.add_member(e.sender_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Admin).await;
     let mut own = Vec::new();
     for account in [e.a.id, e.b.id] {
         for user in [&e.sender_a, &e.admin_a] {
@@ -761,7 +761,7 @@ async fn old_tab() {
                 .unwrap(),
         )
     };
-    e.add_member(e.sender_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Admin).await;
     if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
@@ -785,7 +785,7 @@ async fn old_tab() {
         tx.commit().await.unwrap();
         assert_eq!(switch().await.unwrap().status(), 403);
     }
-    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Sender).await;
     e.faults.set_commit(common::CommitMode::Fail);
     assert!(switch().await.unwrap().status().is_server_error());
     e.faults.set_commit(common::CommitMode::Pass);
@@ -796,8 +796,8 @@ async fn old_tab() {
         let mut setup = e.store.begin().await.unwrap();
         setup.upsert_account(&third).await.unwrap();
         setup.commit().await.unwrap();
-        e.add_member(e.sender_a.id, third.id, Role::Sender).await;
-        e.add_member(e.sender_a.id, e.b.id, Role::Admin).await;
+        e.add_member(e.sender_a.id, third.id, Builtin::Sender).await;
+        e.add_member(e.sender_a.id, e.b.id, Builtin::Admin).await;
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         let pid: i32 = sqlx::query_scalar(
@@ -918,7 +918,7 @@ async fn session_names() {
     let e = env().await;
     let app = routes(&e);
     let (c, _) = signed_in(&e, &app).await;
-    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Sender).await;
     e.faults
         .forbid_account_lookup
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1326,7 +1326,7 @@ async fn remaining_account() {
     let e = env().await;
     let app = routes(&e);
     let (old, initial) = signed_in(&e, &app).await;
-    e.add_member(e.sender_a.id, e.b.id, Role::Sender).await;
+    e.add_member(e.sender_a.id, e.b.id, Builtin::Sender).await;
     let mut tx = e.store.begin().await.unwrap();
     tx.delete_membership(e.sender_a.id, e.a.id).await.unwrap();
     tx.commit().await.unwrap();
@@ -3095,7 +3095,7 @@ async fn bulk_lock() {
 async fn workflow_kept() {
     let e = common::env_pdf().await;
     let host = e.add_user("Hedda Host", "hedda@example.test").await;
-    e.add_member(host.id, e.a.id, Role::Sender).await;
+    e.add_member(host.id, e.a.id, Builtin::Sender).await;
     let token = e.token_a(&e.sender_a).await;
     let app = routes(&e);
     let (c, s) = signed_in(&e, &app).await;
@@ -6139,8 +6139,8 @@ async fn visit_ends() {
         (
             format!("DELETE FROM membership WHERE user_id='{user}' AND account_id='{account}'"),
             format!(
-                "INSERT INTO membership (user_id, account_id, is_default, role)
-                 VALUES ('{user}', '{account}', TRUE, 'sender')"
+                "INSERT INTO membership (user_id, account_id, is_default, profile_id)
+                 SELECT '{user}', '{account}', TRUE, id FROM permission_profile WHERE account_id='{account}' AND builtin='sender'"
             ),
         ),
     ] {

@@ -61,8 +61,8 @@ async fn legacy_upgrade() {
         purge_state: "unpurged".into(),
         transform_pdf_fields: false,
     };
+    signxline_store::storetest::legacy_account(&url, &account).await;
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     tx.insert_envelope(account.id, &row).await.unwrap();
     tx.commit().await.unwrap();

@@ -73,7 +73,7 @@ every user of `Role`.
 `seed_again_changes_no_member` (closed, own profile, changed default), and the hosted
 signing SQL with a closed host. All existing tests pass with no change of what they expect.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 2: The lock and the check on every operation
 
@@ -197,7 +197,7 @@ the contract as above.
 ### Task 9: Client scenarios
 
 **Files:** modify `tests/conformance/lib/scenarios.mjs`, the drivers, the fixture,
-`docs/compat/conformance.md`.
+`docs/compat/matrix.md`.
 
 Scenarios 24 to 27 and 43 in every language whose repository has them. The part of 43 that
 opens the web app isn't run, and the results say so.

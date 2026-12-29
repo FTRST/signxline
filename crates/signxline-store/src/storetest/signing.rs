@@ -763,7 +763,10 @@ impl Signing {
             user_id: self.team.other.id,
             account_id: self.account(),
             is_default: true,
-            role: crate::Role::Sender,
+            profile: crate::Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         };
         tx!(self, tx => tx.upsert_membership(&member));
         let host = crate::Host {
@@ -883,6 +886,13 @@ pub(super) async fn a_host_who_leaves_ends_the_visit(store: Arc<dyn Store>) {
         put_user(&s.store, other).await;
         assert!(s.acts(&guest).await);
     }
+    let mut member = tx!(s, tx => tx.memberships_for_user(other.id)).remove(0);
+    member.status = crate::MemberStatus::Closed;
+    tx!(s, tx => tx.upsert_membership(&member));
+    assert!(!s.acts(&guest).await);
+    member.status = crate::MemberStatus::Active;
+    tx!(s, tx => tx.upsert_membership(&member));
+    assert!(s.acts(&guest).await);
     tx!(s, tx => tx.delete_membership(other.id, s.account()));
     assert!(!s.acts(&guest).await);
 }

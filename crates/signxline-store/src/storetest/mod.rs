@@ -31,12 +31,13 @@ use uuid::Uuid;
 
 use crate::{
     Account, AccountChange, AccountFieldRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
-    BlobMeta, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow,
-    DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, IntegrationKey,
-    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob,
-    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
-    RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter,
-    TabKind, TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
+    BlobMeta, Builtin, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow,
+    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow,
+    InsertPages, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
+    MismatchReason, NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken,
+    RefreshUse, RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store,
+    StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
+    migration_checksum,
 };
 
 use account_settings::*;
@@ -393,7 +394,10 @@ async fn one_default_membership_per_user(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id,
             is_default: true,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -415,15 +419,18 @@ async fn memberships_ordered_default_first(store: Arc<dyn Store>) {
     put_user(&store, &u).await;
     let mut tx = store.begin().await.unwrap();
     for (x, is_default, role) in [
-        (&a, false, Role::Sender),
-        (&z, true, Role::Admin),
-        (&m, false, Role::Sender),
+        (&a, false, Builtin::Sender),
+        (&z, true, Builtin::Admin),
+        (&m, false, Builtin::Sender),
     ] {
         tx.upsert_membership(&Membership {
             user_id: u.id,
             account_id: x.id,
             is_default,
-            role,
+            profile: role.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -441,9 +448,16 @@ async fn memberships_ordered_default_first(store: Arc<dyn Store>) {
         .await
         .unwrap()
         .iter()
-        .map(|m| m.role)
+        .map(|m| m.profile)
         .collect();
-    assert_eq!(roles, [Role::Admin, Role::Sender, Role::Sender]);
+    assert_eq!(
+        roles,
+        [
+            Builtin::Admin.into(),
+            Builtin::Sender.into(),
+            Builtin::Sender.into()
+        ]
+    );
 }
 
 async fn blob_meta_scoped_to_account(store: Arc<dyn Store>) {
@@ -1111,7 +1125,10 @@ async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
         user_id: u.id,
         account_id: a.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: crate::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     };
     let mut tx = store.begin().await.unwrap();
     tx.upsert_membership(&member).await.unwrap();
@@ -1610,7 +1627,10 @@ async fn delete_membership_removes_one(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id,
             is_default,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -7196,4 +7216,64 @@ async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
     tx.rollback().await.unwrap();
     assert!(read_pages(&store, ids, 2).await.is_empty());
     assert_eq!(read_pages(&store, ids, 1).await, good);
+}
+
+pub async fn new_account_rights(store: Arc<dyn Store>) {
+    let a = account("A");
+    put_account(&store, &a).await;
+    put_account(&store, &a).await;
+    let u = user("member@example.test");
+    put_user(&store, &u).await;
+    let mut tx = store.begin().await.unwrap();
+    for builtin in [
+        crate::Builtin::Admin,
+        crate::Builtin::Sender,
+        crate::Builtin::Viewer,
+    ] {
+        let m = Membership {
+            account_id: a.id,
+            user_id: u.id,
+            is_default: true,
+            status: crate::MemberStatus::Active,
+            profile: builtin.into(),
+            added_at: Some(now()),
+            closed_at: None,
+        };
+        tx.upsert_membership(&m).await.unwrap();
+        assert_eq!(tx.memberships_for_user(u.id).await.unwrap(), [m]);
+    }
+}
+
+pub async fn closed_host(store: Arc<dyn Store>) {
+    a_host_who_leaves_ends_the_visit(store).await;
+}
+
+/// Upgrade fixtures need an account before the rights tables exist.
+pub async fn legacy_account(url: &str, a: &Account) {
+    use sqlx::Connection;
+    const INSERT: &str = "INSERT INTO account (id, name, wrapped_key, settings, created_at)
+                   VALUES ($1, $2, $3, $4, $5)";
+    if url.starts_with("sqlite:") {
+        let mut conn = sqlx::SqliteConnection::connect(url).await.unwrap();
+        sqlx::query(INSERT)
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(crate::time_text::to_json(&a.wrapped_key))
+            .bind(crate::time_text::to_json(&a.settings))
+            .bind(crate::time_text::format(a.created_at))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    } else {
+        let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query(INSERT)
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(sqlx::types::Json(&a.wrapped_key))
+            .bind(sqlx::types::Json(&a.settings))
+            .bind(a.created_at)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
 }

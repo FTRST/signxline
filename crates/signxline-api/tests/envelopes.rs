@@ -43,9 +43,9 @@ use signxline_core::{EnvelopeId, TabId, UserId};
 use signxline_oauth::password::hash_password;
 use signxline_oauth::{FixedClock, random};
 use signxline_store::{
-    Account, AdoptedSignatureRow, BlobMeta, Checked, CodeAttempt, DELIVER_MAIL_KIND,
-    EnvelopeFilter, EnvelopeRow, MailTarget, RecipientRow, RecipientViewRow, Role, Save, Settled,
-    Store, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, User, Viewer,
+    Account, AdoptedSignatureRow, BlobMeta, Builtin, Checked, CodeAttempt, DELIVER_MAIL_KIND,
+    EnvelopeFilter, EnvelopeRow, MailTarget, RecipientRow, RecipientViewRow, Save, Settled, Store,
+    TabFilter, TabKind, TabOrigin, TabPosition, TabRow, User, Viewer,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -1279,7 +1279,7 @@ async fn get_envelope_fields() {
     // Another sender of the account does not: the same answer as for an
     // envelope that does not exist (D-0130).
     let other = e.add_user("Other", "other@example.test").await;
-    e.add_member(other.id, e.a.id, Role::Sender).await;
+    e.add_member(other.id, e.a.id, Builtin::Sender).await;
     let other = e.token_a(&other).await;
     let (status, hidden) = get(&e, &other, &id, "").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{hidden}");
@@ -1491,7 +1491,7 @@ async fn set_row(e: &Env, id: EnvelopeId, change: impl FnOnce(&mut EnvelopeRow))
 /// A token of a further member of account A with the role sender.
 async fn other_sender(e: &Env) -> (User, String) {
     let user = e.add_user("Other", "other@example.test").await;
-    e.add_member(user.id, e.a.id, Role::Sender).await;
+    e.add_member(user.id, e.a.id, Builtin::Sender).await;
     let token = e.token_a(&user).await;
     (user, token)
 }

@@ -11,7 +11,7 @@ use serde::Deserialize;
 use signxline_api::connect::{MAX_CONFIGS, new_config};
 use signxline_core::{AccountId, IntegrationKeyId, Secret, UserId};
 use signxline_store::{
-    Account, ConnectConfigRow, DateSettings, IntegrationKey, Membership, Role, RsaPublicKey,
+    Account, Builtin, ConnectConfigRow, DateSettings, IntegrationKey, Membership, RsaPublicKey,
     StoreError, Tx, User, UserStatus,
 };
 use time::OffsetDateTime;
@@ -148,7 +148,7 @@ pub struct SeedMembership {
     pub user: UserId,
     pub account: AccountId,
     pub default: bool,
-    pub role: Role,
+    pub role: Builtin,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -365,7 +365,7 @@ async fn seed_connect(
 /// are added, or replaced under the same `kid`; RSA keys and consent scopes
 /// the seed does not name are kept.
 pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedError> {
-    let now = OffsetDateTime::now_utc();
+    let now = signxline_oauth::Clock::now(&signxline_oauth::SystemClock);
     let mut report = SeedReport::default();
     // Every check that needs no database runs before the transaction.
     let keys = seed
@@ -488,16 +488,20 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
             return Err(unknown("the account"));
         }
         let existing = tx
-            .memberships_for_user(m.user)
+            .memberships_any_status(m.user)
             .await?
             .into_iter()
             .find(|x| x.account_id == m.account);
-        let wanted = Membership {
+        let mut wanted = existing.clone().unwrap_or(Membership {
             user_id: m.user,
             account_id: m.account,
             is_default: m.default,
-            role: m.role,
-        };
+            profile: m.role.into(),
+            status: signxline_store::MemberStatus::Active,
+            added_at: Some(now),
+            closed_at: None,
+        });
+        wanted.is_default = m.default;
         let outcome = match existing {
             Some(x) if x == wanted => Outcome::Unchanged,
             Some(_) => Outcome::Updated,

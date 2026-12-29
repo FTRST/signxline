@@ -11,7 +11,7 @@ use common::{Env, account_path, assert_code, env, error_code, inline_doc, pdf, p
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 use signxline_core::audit::verify_chain;
-use signxline_store::{AuditEventRow, Role};
+use signxline_store::{AuditEventRow, Builtin};
 use time::format_description::well_known::Rfc3339;
 
 const REST: &str = "/audit_events";
@@ -213,14 +213,14 @@ async fn audit_events_hidden_from_non_sender() {
     // An admin of another account only, on this account's path: the guard
     // reads the memberships now, not the token's accounts (D-0129).
     let outsider = e.add_user("Outsider", "outsider@example.test").await;
-    e.add_member(outsider.id, e.b.id, Role::Admin).await;
+    e.add_member(outsider.id, e.b.id, Builtin::Admin).await;
     let elsewhere = e.token(&outsider, e.b.id, &["signature"]).await;
     let (status, body) = get(&e, &elsewhere, id).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(error_code(&body), "USER_AUTHENTICATION_FAILED", "{body}");
     // An admin of both accounts, on B's path, asking for A's envelope: the
     // handler reads in the path's account only (spec §7.3).
-    e.add_member(e.admin_a.id, e.b.id, Role::Admin).await;
+    e.add_member(e.admin_a.id, e.b.id, Builtin::Admin).await;
     let in_b = e.token(&e.admin_a, e.b.id, &["signature"]).await;
     let (status, _, body) = e
         .call(

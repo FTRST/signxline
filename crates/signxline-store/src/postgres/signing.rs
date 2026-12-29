@@ -318,7 +318,7 @@ impl PgTx {
                    WHERE r.recipient_id_guid = recipient_guid AND r.host_user_id IS NOT NULL
                      AND NOT EXISTS (
                          SELECT 1 FROM app_user u
-                         JOIN membership m ON m.user_id = u.id AND m.account_id = e.account_id
+                         JOIN membership m ON m.status = 'active' AND m.user_id = u.id AND m.account_id = e.account_id
                          WHERE u.id = r.host_user_id AND u.status = 'active'
                            AND u.name = r.host_name AND u.email = r.host_email)))",
         )

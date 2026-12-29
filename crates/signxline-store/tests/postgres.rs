@@ -80,7 +80,7 @@ async fn store_from_url_picks_the_driver() {
 /// Stores, through the store, an account, its sender, an envelope and the
 /// envelope's first audit event. Returns what reads the event back.
 async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEventRow) {
-    let (account, viewer, event) = stored_envelope(store, |_| Actor::System).await;
+    let (account, viewer, event) = stored_envelope(store, None, |_| Actor::System).await;
     let mut tx = store.begin().await.unwrap();
     assert!(
         tx.append_audit_event(account, &viewer, &event)
@@ -95,6 +95,7 @@ async fn stored_audit_event(store: &dyn Store) -> (AccountId, Viewer, AuditEvent
 /// first audit event too, by the `actor` made from the sender, not stored.
 async fn stored_envelope(
     store: &dyn Store,
+    legacy: Option<&str>,
     actor: impl FnOnce(&User) -> Actor,
 ) -> (AccountId, Viewer, AuditEventRow) {
     let at =
@@ -157,8 +158,13 @@ async fn stored_envelope(
         user: user.id,
         admin: false,
     };
+    if let Some(url) = legacy {
+        storetest::legacy_account(url, &account).await;
+    }
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
+    if legacy.is_none() {
+        tx.upsert_account(&account).await.unwrap();
+    }
     tx.upsert_user(&user).await.unwrap();
     tx.insert_envelope(account.id, &envelope).await.unwrap();
     tx.commit().await.unwrap();
@@ -264,7 +270,7 @@ async fn an_older_audit_event_still_verifies() {
         .migrate_with(migrations_before(&store, "signing"))
         .await
         .unwrap();
-    let (account, viewer, event) = stored_envelope(&store, |user| Actor::User {
+    let (account, viewer, event) = stored_envelope(&store, Some(&url), |user| Actor::User {
         id: user.id,
         name: user.name.clone(),
     })
@@ -400,7 +406,7 @@ async fn preparation_error_pair_checked() {
 /// (order 2), a draft with the flag and no document, a draft without the
 /// flag and a sent envelope with it, each but the second with a document.
 /// Only store methods that the schema before Plan 1.4b has are used.
-async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId; 4]) {
+async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [EnvelopeId; 4]) {
     let at =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp()).unwrap();
     let account = Account {
@@ -477,8 +483,8 @@ async fn transform_drafts(store: &dyn Store) -> (AccountId, Viewer, [EnvelopeId;
             source: None,
         };
     let (a, v) = (account.id, viewer);
+    storetest::legacy_account(url, &account).await;
     let mut tx = store.begin().await.unwrap();
-    tx.upsert_account(&account).await.unwrap();
     tx.upsert_user(&user).await.unwrap();
     for e in &envelopes {
         tx.insert_envelope(a, e).await.unwrap();
@@ -514,7 +520,7 @@ async fn migration_blocks_transform_drafts() {
     let store = PgStore::open(&url).await.unwrap();
     let before = migrations_before(&store, "pdf_server");
     store.migrate_with(before).await.unwrap();
-    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store).await;
+    let (a, v, [blocked, empty, plain, sent]) = transform_drafts(&store, &url).await;
     store.migrate().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
@@ -627,4 +633,69 @@ async fn stored_change(store: &dyn Store, account_id: AccountId) -> AccountChang
     tx.append_account_change(&change).await.unwrap();
     tx.commit().await.unwrap();
     change
+}
+
+mod rights;
+
+#[tokio::test]
+async fn upgrade_keeps_rights() {
+    let Some((mut admin, schema, url)) = own_schema().await else {
+        return;
+    };
+    let store = Arc::new(PgStore::open(&url).await.unwrap());
+    let mut raw = PgConnection::connect(&url).await.unwrap();
+    store
+        .migrate_with(migrations_before(&*store, "rights"))
+        .await
+        .unwrap();
+    sqlx::raw_sql(rights::OLD_MEMBERS)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let n: i64 = sqlx::query_scalar(rights::UPGRADED)
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    raw.close().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_account_has_profiles_and_groups() {
+    let Some((mut admin, schema, url)) = own_schema().await else {
+        return;
+    };
+    let store = Arc::new(PgStore::open(&url).await.unwrap());
+    let mut raw = PgConnection::connect(&url).await.unwrap();
+    store.migrate().await.unwrap();
+    storetest::new_account_rights(store.clone()).await;
+    let counts: (i64, i64, i64) = sqlx::query_as(rights::BUILTINS)
+        .fetch_one(&mut raw)
+        .await
+        .unwrap();
+    assert_eq!(counts, (3, 2, 1));
+    raw.close().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn closed_host() {
+    let Some((mut admin, schema, url)) = own_schema().await else {
+        return;
+    };
+    let store = Arc::new(PgStore::open(&url).await.unwrap());
+    storetest::closed_host(store).await;
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&mut admin)
+        .await
+        .unwrap();
 }
