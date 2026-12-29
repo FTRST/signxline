@@ -1,6 +1,6 @@
 //! The built app as a worker (Plan 4.2 spec §5). The unit tests give a worker
 //! of their own every request. These give the app itself headers that it must
-//! refuse, each with its own exit code and without a byte of answer, and one
+//! refuse, with an exit code that says why and without a byte of answer, and one
 //! page to draw.
 #![cfg(target_os = "linux")]
 
@@ -100,6 +100,23 @@ fn another_parent_ends_the_worker_without_an_answer() {
     let (out, status) = run_worker(&header, &[]);
     assert!(out.is_empty(), "{} bytes", out.len());
     assert_eq!(status.code(), Some(i32::from(EXIT_ORPHANED)));
+}
+
+/// The app never sends these. The worker checks for itself, once it has read
+/// the whole request.
+#[test]
+fn a_page_that_cannot_be_asked_for_ends_the_worker_without_an_answer() {
+    for (page, width) in [(1, 0), (0, 100)] {
+        let header = json!({
+            "version": 1,
+            "parent": std::process::id(),
+            "request": { "render": { "page": page, "width": width } }
+        });
+        let (out, status) = run_worker(&header, &[one_page()]);
+        assert!(out.is_empty(), "{} bytes", out.len());
+        let expected = Some(i32::from(EXIT_REQUEST));
+        assert_eq!(status.code(), expected, "page {page}, width {width}");
+    }
 }
 
 #[test]

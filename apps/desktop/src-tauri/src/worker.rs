@@ -27,7 +27,7 @@ pub const WORKER_FLAG: &str = "--pdf-worker";
 pub const EXIT_ORPHANED: u8 = 3;
 /// A guard or a limit could not be set.
 pub const EXIT_SETUP: u8 = 4;
-/// The request could not be read.
+/// The request could not be read, or asks for something that can't be done.
 pub const EXIT_REQUEST: u8 = 5;
 /// The answer could not be written.
 pub const EXIT_OUTPUT: u8 = 6;

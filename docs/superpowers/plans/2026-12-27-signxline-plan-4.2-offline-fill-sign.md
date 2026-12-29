@@ -344,13 +344,16 @@ Spec §4.1, §4.3, §5 (table).
   visible text or choice field is laid out as in `build`; the indices of
   those that fail are `unusable` (no text).
 - `Field` is a `FormField` without `tooltip` and `default_value`, with its
-  index, its group key (the name if not empty, else `#<index>`), and, for a
-  choice, its options. Push buttons and hidden fields are left out.
+  index, its group key (`=` and the name if not empty, else `#<index>`, so
+  that no name can be taken for a field without one), and, for a choice, its
+  options. Push buttons and hidden fields are left out.
   `Debug` shows kind and page only.
 - `Request::Render { page: u32, width: u32 }` (bytes: prepared) → PNG
   bytes. `Document::render(page, RenderSize::Width(width))`, encoded with
-  `png`, RGBA 8-bit. `width` is limited to 1..=8192 before the call.
-- `Request::Build { items: Vec<Item>, space: usize }` (bytes: prepared, then
+  `png`, RGBA 8-bit. `width` is limited to 1..=8192 before the call, and
+  `page` to 1 and above.
+- `Request::Build { items: Vec<Item>, space: usize, seconds: i64, id: String
+  }` (bytes: prepared, then
   the signature and initials PNGs if any item uses them) → the copy, and
   `Space` if `space > 0`. Steps: `Document::open(prepared)`; each item to
   `Drawn`; `draw(items, Fonts::load(None), meta)`; with `space > 0`,
@@ -367,10 +370,12 @@ Spec §4.1, §4.3, §5 (table).
   Radio { on: bool }, Signature, Initials}`. A text field, a choice field's
   display text, a placed text and a placed date are `Text`; a placed check
   mark is `Check { on: true }`.
-- To `Drawn`: `Text` → one call of `layout::lay_out(value,
+- To `Drawn`: `Text` → `layout::lay_out(value,
   &fonts.chain("", false), 10.0, area, &fonts)` with `area = Area { x, y,
   width, height, one_line: !multiline }`. `lay_out` itself shrinks the text
-  down to 6 pt (`layout.rs`, `smaller`). Every `LayoutError` →
+  down to 6 pt (`layout.rs`, `smaller`), but a single line only if it is too
+  wide. So one that is too high is tried again from each smaller size, in
+  steps of 0.5 pt. Every other `LayoutError`, and one at 6 pt, →
   `Reason::Unusable { item: index }`.
   `Signature` and `Initials` → `Drawn::Image` with that PNG, decoded first
   with `signature_pixels` (refused if `None`).
@@ -383,7 +388,15 @@ Spec §4.1, §4.3, §5 (table).
   `Damaged`; `TooComplex`, `ImageTooLarge` → `TooComplex`;
   `LayersNotSupported` → `Layers`; `AnnotationWithoutAppearance`,
   `FieldWithoutAppearance` → `CannotDraw`; `UnusableValue` → `Unusable`;
-  anything else → `Damaged`.
+  anything else but the app's mistakes below → `Damaged`.
+- A mistake of the app is no `Reason`, because it says nothing about the
+  document: `is_valid` refuses the request before a worker starts (page 0, a
+  space over 128 KiB, a time outside the years 1 to 9999, an ID that the
+  engine doesn't take), and the worker ends with `EXIT_REQUEST` for what only
+  it can know (`PageOutOfRange`) or checks again (`InvalidSize`,
+  `UnsupportedText`).
+- The app takes an answer only if its file begins with `%PDF-`, or its image
+  with the header of a PNG of the width asked for.
 
 - [ ] **Step 1: Write failing tests** (unit, a real worker process each):
   - `prepare_lists_fields`: a PDF with a one-line and a multi-line text

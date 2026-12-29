@@ -28,12 +28,19 @@ pub(crate) enum Failure {
     /// Because of the document or an item: the app is told.
     Refused(Reason),
     /// Because of the app or the worker itself: the worker ends with this code.
+    /// A mistake of the app is never told as a damaged document.
     Exit(u8),
 }
 
 impl From<PdfError> for Failure {
     fn from(error: PdfError) -> Failure {
-        Failure::Refused(reason(&error))
+        match error {
+            // The page, the width and the ID come from the app's request.
+            PdfError::PageOutOfRange { .. } | PdfError::InvalidSize | PdfError::UnsupportedText => {
+                Failure::Exit(EXIT_REQUEST)
+            }
+            error => Failure::Refused(reason(&error)),
+        }
     }
 }
 
@@ -41,7 +48,8 @@ impl From<PdfError> for Failure {
 pub(crate) type Outcome = Result<(Reply, Vec<Vec<u8>>), Failure>;
 
 /// What the app is told about an error of the PDF engine. That a value can't
-/// be drawn isn't in here, because [`build`] says which one it is.
+/// be drawn isn't in here, because [`build`] says which one it is. Nor are the
+/// mistakes of the app, which [`Failure`] takes out first.
 fn reason(error: &PdfError) -> Reason {
     match error {
         PdfError::PasswordRequired | PdfError::UnsupportedEncryption => Reason::Password,
@@ -260,6 +268,12 @@ pub(crate) fn build(build: Build, frames: Vec<Vec<u8>>) -> Outcome {
     let at = OffsetDateTime::from_unix_timestamp(seconds);
     let at = at.map_err(|_| Failure::Exit(EXIT_REQUEST))?;
     let (copy, space) = Document::open(copy)?.with_space(space, at)?;
+    checked(copy, space)
+}
+
+/// The answer with a copy that has a space for a seal, if the space is found
+/// again in the copy as it is.
+fn checked(copy: Vec<u8>, space: Space) -> Outcome {
     if !holds_space(copy.clone(), &space) {
         return Err(Failure::Exit(EXIT_CHECK));
     }
@@ -367,17 +381,18 @@ mod tests {
 
     use lopdf::{Dictionary, Object, StringFormat, dictionary};
 
-    use super::{area, laid_out, reason};
+    use super::{Failure, area, checked, find_unusable, laid_out, reason};
     use crate::items::{Choice, Field, Item, ItemKind, Kind, PageSize, Rect};
     use crate::test_pdfs::{
         Page, add_annotation, add_field, add_form, add_layer, document, encrypt, save_classic,
     };
     use crate::worker::tests::workers;
+    use crate::worker::{EXIT_CHECK, EXIT_REQUEST};
     use crate::worker_protocol::{Answer, Build, Reason, Reply, Request, WorkerFailure};
     use crate::workers::Deadline;
     use signxline_core::layout::{LayoutError, lay_out};
     use signxline_fonts::Fonts;
-    use signxline_pdf::{Document, PageImage, PdfError, RenderSize, Space};
+    use signxline_pdf::{Document, Drawn, Meta, PageImage, PdfError, RenderSize, Space};
 
     const ID: &str = "offline-0123456789abcdef0123456789abcdef";
     const UPRIGHT: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -927,6 +942,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_mistake_of_the_app_is_no_refusal() {
+        for error in [
+            PdfError::PageOutOfRange { page: 2, pages: 1 },
+            PdfError::InvalidSize,
+            PdfError::UnsupportedText,
+        ] {
+            let failure = Failure::from(error);
+            assert!(
+                matches!(failure, Failure::Exit(EXIT_REQUEST)),
+                "{failure:?}"
+            );
+        }
+        let failure = Failure::from(PdfError::Malformed);
+        assert!(
+            matches!(failure, Failure::Refused(Reason::Damaged)),
+            "{failure:?}"
+        );
+    }
+
+    /// Only the worker knows how many pages there are, so it is started.
+    #[tokio::test]
+    async fn a_page_past_the_end_is_crashed() {
+        let file = plain().await;
+        let check = item(rect(100.0, 200.0, 20.0, 20.0), ItemKind::Check { on: true });
+        let render = Request::Render {
+            page: 2,
+            width: 100,
+        };
+        let build = order(vec![Item { page: 2, ..check }], 0);
+        for request in [render, build] {
+            let shown = format!("{request:?}");
+            let workers = workers();
+            let result = workers.call(request, vec![file.clone()], Deadline::Build);
+            let failure = result.await.unwrap_err();
+            assert_eq!(failure, WorkerFailure::Crashed, "{shown}");
+            assert_eq!(workers.started(), 1, "{shown}");
+        }
+    }
+
     // -------------------------------------------------------------- render
 
     #[tokio::test]
@@ -1059,6 +1114,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn without_an_item_it_is_the_document() {
+        let document = open(&plain().await);
+        let fonts = Fonts::load(None).unwrap();
+        let meta = Meta {
+            envelope_id: ID.into(),
+            audit_hash: None,
+            stamp: false,
+        };
+        let failure = find_unusable(&document, &[], &fonts, &meta);
+        assert!(
+            matches!(failure, Failure::Refused(Reason::Damaged)),
+            "{failure:?}"
+        );
+
+        let off_the_page = [Drawn::Check {
+            page: 1,
+            area: area(rect(700.0, 200.0, 20.0, 20.0), false),
+            on: true,
+        }];
+        let error = document.draw(&off_the_page, &fonts, &meta).err();
+        assert_eq!(error, Some(PdfError::UnusableValue));
+        let failure = find_unusable(&document, &off_the_page, &fonts, &meta);
+        assert!(
+            matches!(failure, Failure::Refused(Reason::Unusable { item: 0 })),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn signature_png_is_drawn() {
         let file = plain().await;
         let before = image(&file);
@@ -1129,5 +1213,24 @@ mod tests {
         changed[digit] = if changed[digit] == b'9' { b'8' } else { b'9' };
         assert!(!holds(changed, &space).await);
         assert!(!holds(b"not a PDF".to_vec(), &space).await);
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_fails_its_check_is_no_answer() {
+        let (copy, space) = copy_with(Vec::new(), 256, vec![plain().await]).await;
+        let space = space.unwrap();
+        let (reply, frames) = checked(copy.clone(), space.clone()).unwrap();
+        let Reply::Built { space: Some(found) } = reply else {
+            panic!("another reply");
+        };
+        assert_eq!(found, space);
+        assert!(frames == [copy.clone()], "another copy");
+
+        let mut changed = copy;
+        let mut range = space.byte_range.clone();
+        let digit = range.rfind(|at| changed[*at].is_ascii_digit()).unwrap();
+        changed[digit] = if changed[digit] == b'9' { b'8' } else { b'9' };
+        let failure = checked(changed, space).unwrap_err();
+        assert!(matches!(failure, Failure::Exit(EXIT_CHECK)), "{failure:?}");
     }
 }

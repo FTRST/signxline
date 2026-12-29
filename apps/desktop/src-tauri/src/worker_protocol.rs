@@ -12,9 +12,11 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 use signxline_pdf::Space;
+use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::items::{Field, Item, ItemKind, PageSize};
@@ -27,9 +29,21 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// The longest frame, as the server's.
 pub(crate) const CAP: u64 = 256 << 20;
 
-/// The widest page image that can be asked for, in pixels: the longest side
-/// the PDF engine draws.
-const MAX_WIDTH: u32 = 8192;
+/// The longest side of a page image, in pixels: the PDF engine draws none that
+/// is wider or higher.
+const MAX_SIDE: u32 = 8192;
+
+/// The most pixels of a page image that the PDF engine draws.
+const MAX_PIXELS: u64 = 32_000_000;
+
+/// The largest space for a seal that the PDF engine makes, in bytes.
+const MAX_SPACE: usize = 128 * 1024;
+
+/// What a file begins with, as the server asks of one.
+const PDF_HEADER: &[u8] = b"%PDF-";
+
+/// What a PNG begins with.
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 /// The tag of a JSON frame.
 pub const TAG_JSON: u8 = b'J';
@@ -263,6 +277,22 @@ impl fmt::Debug for Build {
     }
 }
 
+impl Build {
+    /// Whether the PDF engine takes these values. A page past the end isn't
+    /// found here, because only the worker knows how many there are.
+    fn is_valid(&self) -> bool {
+        // The time is written with a year of four digits.
+        let has_time = OffsetDateTime::from_unix_timestamp(self.seconds)
+            .is_ok_and(|at| (1..=9999).contains(&at.year()));
+        let is_printable = self.id.bytes().all(|byte| matches!(byte, 0x20..=0x7E));
+        self.items.iter().all(|item| item.page >= 1)
+            && self.space <= MAX_SPACE
+            && has_time
+            && is_printable
+            && !self.id.trim().is_empty()
+    }
+}
+
 impl Request {
     /// The number of `B` frames that follow the header.
     pub fn frames(&self) -> usize {
@@ -280,10 +310,12 @@ impl Request {
     }
 
     /// Whether the request may be sent. The app doesn't start a worker for
-    /// one that may not, and a worker doesn't answer it.
+    /// one that may not, and a worker doesn't answer it: a mistake of the app
+    /// must not look like a damaged document.
     pub fn is_valid(&self) -> bool {
         match self {
-            Request::Render { width, .. } => (1..=MAX_WIDTH).contains(width),
+            Request::Render { page, width } => *page >= 1 && (1..=MAX_SIDE).contains(width),
+            Request::Build(build) => build.is_valid(),
             _ => true,
         }
     }
@@ -379,9 +411,15 @@ impl Reply {
 
     /// Whether what this reply says fits the request and the bytes that came
     /// with it. A document may have taken its worker over, so the app takes no
-    /// index, page or place from it that isn't there.
+    /// index, page or place from it that isn't there, no file that doesn't
+    /// begin like a PDF, and no image that doesn't begin like a PNG of the
+    /// width asked for.
     pub fn is_sound(&self, request: &Request, bytes: &[Vec<u8>]) -> bool {
+        let first = bytes.first();
+        let file = first.filter(|file| file.starts_with(PDF_HEADER));
         match (self, request) {
+            #[cfg(test)]
+            (Reply::Echo(_), _) => true,
             (
                 Reply::Prepared {
                     pages,
@@ -392,16 +430,39 @@ impl Reply {
             ) => {
                 let is_there = |page: u32| (1..=pages.len()).contains(&(page as usize));
                 let mut listed = fields.iter().enumerate();
-                !pages.is_empty()
+                file.is_some()
+                    && !pages.is_empty()
                     && listed.all(|(at, field)| field.index == at && is_there(field.page))
                     && unusable.iter().all(|index| *index < fields.len())
             }
-            (Reply::Built { space: Some(space) }, Request::Build(build)) => bytes
-                .first()
-                .is_some_and(|copy| is_empty_space(copy, space, build.space)),
-            _ => true,
+            (Reply::Rendered, Request::Render { width, .. }) => {
+                first.is_some_and(|image| is_page_image(image, *width))
+            }
+            (Reply::Built { space }, Request::Build(build)) => file.is_some_and(|copy| {
+                let space = space.as_ref();
+                space.is_none_or(|space| is_empty_space(copy, space, build.space))
+            }),
+            (Reply::Rendered | Reply::Built { .. }, _) => false,
+            (Reply::Verified { .. }, _) => true,
         }
     }
+}
+
+/// Whether the bytes begin with the header of a PNG of this width, and of a
+/// size that the PDF engine draws. Unlike the server's check, it can't tell
+/// the exact height.
+fn is_page_image(png: &[u8], width: u32) -> bool {
+    let number = |place: Range<usize>| {
+        let digits = <[u8; 4]>::try_from(png.get(place)?).ok()?;
+        Some(u32::from_be_bytes(digits))
+    };
+    png.starts_with(PNG_SIGNATURE)
+        && png.get(12..16) == Some(b"IHDR".as_slice())
+        && number(16..20) == Some(width)
+        && number(20..24).is_some_and(|height| {
+            let pixels = u64::from(width) * u64::from(height);
+            (1..=MAX_SIDE).contains(&height) && pixels <= MAX_PIXELS
+        })
 }
 
 /// Whether the copy has, at this place, room for `size` bytes that is still
@@ -807,7 +868,7 @@ mod tests {
                 fields,
                 unusable,
             };
-            reply.is_sound(&Request::Prepare, &[Vec::new()])
+            reply.is_sound(&Request::Prepare, &[b"%PDF-".to_vec()])
         };
         assert!(is_sound(Vec::new(), Vec::new()));
         assert!(is_sound(vec![field(0, 2), field(1, 1)], vec![1]));
@@ -824,13 +885,90 @@ mod tests {
             fields: Vec::new(),
             unusable: Vec::new(),
         };
-        assert!(!reply.is_sound(&Request::Prepare, &[Vec::new()]));
+        assert!(!reply.is_sound(&Request::Prepare, &[b"%PDF-".to_vec()]));
+    }
+
+    #[test]
+    fn a_file_begins_like_a_pdf() {
+        let page = PageSize {
+            width: 612.0,
+            height: 792.0,
+            rotation: 0,
+        };
+        let prepared = Reply::Prepared {
+            pages: vec![page],
+            fields: Vec::new(),
+            unusable: Vec::new(),
+        };
+        let built = Reply::Built { space: None };
+        for (request, reply) in [
+            (Request::Prepare, prepared),
+            (Request::Build(build(&[], 0)), built),
+        ] {
+            let is_sound = |file: &[u8]| reply.is_sound(&request, &[file.to_vec()]);
+            assert!(is_sound(b"%PDF-1.7"), "{reply:?}");
+            for wrong in ["%PDF", "x%PDF-", ""] {
+                assert!(!is_sound(wrong.as_bytes()), "{wrong:?}, {reply:?}");
+            }
+            assert!(!reply.is_sound(&request, &[]), "no file, {reply:?}");
+        }
+    }
+
+    /// The first 24 bytes of a PNG: its signature, the length and the name of
+    /// its first chunk, then the width and the height.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn an_image_is_a_png_of_the_width_asked_for() {
+        let request = Request::Render {
+            page: 1,
+            width: 100,
+        };
+        let is_sound = |png: &[u8]| Reply::Rendered.is_sound(&request, &[png.to_vec()]);
+        let good = png_header(100, 129);
+        assert!(is_sound(&good));
+        for height in [1, 8192] {
+            assert!(is_sound(&png_header(100, height)), "{height}");
+        }
+        for height in [0, 8193] {
+            assert!(!is_sound(&png_header(100, height)), "{height}");
+        }
+        for width in [99, 101] {
+            assert!(!is_sound(&png_header(width, 129)), "{width}");
+        }
+        // 32 million pixels, and one row more.
+        for (height, expected) in [(4000, true), (4001, false)] {
+            let request = Request::Render {
+                page: 1,
+                width: 8000,
+            };
+            let image = png_header(8000, height);
+            let found = Reply::Rendered.is_sound(&request, &[image]);
+            assert_eq!(found, expected, "{height}");
+        }
+        let mut other = good.clone();
+        other[0] = b'x';
+        assert!(!is_sound(&other), "another signature");
+        let mut other = good.clone();
+        other[12..16].copy_from_slice(b"IDAT");
+        assert!(!is_sound(&other), "another chunk");
+        assert!(!is_sound(&good[..23]), "too short");
+        assert!(!Reply::Rendered.is_sound(&request, &[]), "no image");
+        let other = Reply::Rendered.is_sound(&Request::Prepare, &[good]);
+        assert!(!other, "another request");
     }
 
     #[test]
     fn a_space_must_be_in_the_copy_and_empty() {
         // Four digits are room for two bytes.
-        let copy = "%PDF <0000> [0          5         11         41] end".to_owned();
+        let copy = "%PDF-<0000> [0          5         11         41] end".to_owned();
         let place = Space {
             contents: 5..11,
             byte_range: 12..48,
@@ -846,6 +984,9 @@ mod tests {
         let sealed = copy.replace("<0000>", "<0010>");
         assert!(!is_sound(&sealed, &place, 2), "not empty");
         assert!(!is_sound(&format!("{copy} "), &place, 2), "another range");
+        // The same length, so that the space is where it was.
+        let other = copy.replace("%PDF-", "%PDF ");
+        assert!(!is_sound(&other, &place, 2), "not a PDF");
         #[allow(clippy::reversed_empty_ranges)]
         for contents in [5..10, 6..11, 5..1000, 11..5, usize::MAX..usize::MAX] {
             let space = Space {
@@ -898,5 +1039,51 @@ mod tests {
             assert!(!render(width).is_valid(), "{width}");
         }
         assert!(Request::Prepare.is_valid());
+    }
+
+    #[test]
+    fn a_page_to_draw_has_a_number() {
+        let render = |page| Request::Render { page, width: 1 };
+        assert!(!render(0).is_valid());
+        assert!(render(1).is_valid());
+    }
+
+    #[test]
+    fn a_build_has_only_what_the_engine_takes() {
+        let is_valid = |change: &dyn Fn(&mut Build)| {
+            let mut changed = build(&[ItemKind::Check { on: true }], 0);
+            change(&mut changed);
+            Request::Build(changed).is_valid()
+        };
+        for (page, expected) in [(0, false), (1, true)] {
+            let found = is_valid(&|build| build.items[0].page = page);
+            assert_eq!(found, expected, "page {page}");
+        }
+        for (space, expected) in [(0, true), (131_072, true), (131_073, false)] {
+            let found = is_valid(&|build| build.space = space);
+            assert_eq!(found, expected, "space {space}");
+        }
+        // The first and the last second of the years 1 to 9999.
+        for (seconds, expected) in [
+            (-62_135_596_800, true),
+            (253_402_300_799, true),
+            (-62_135_596_801, false),
+            (253_402_300_800, false),
+            (i64::MIN, false),
+            (i64::MAX, false),
+        ] {
+            let found = is_valid(&|build| build.seconds = seconds);
+            assert_eq!(found, expected, "second {seconds}");
+        }
+        for (id, expected) in [
+            ("offline-0123456789abcdef", true),
+            ("", false),
+            ("  ", false),
+            ("one\ntwo", false),
+            ("\u{e9}", false),
+        ] {
+            let found = is_valid(&|build| build.id = id.into());
+            assert_eq!(found, expected, "ID {id:?}");
+        }
     }
 }

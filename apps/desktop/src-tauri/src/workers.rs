@@ -507,7 +507,7 @@ mod tests {
                 "pages": [page], "fields": [], "unusable": unusable,
             } } })
         };
-        let file: &[&[u8]] = &[b"file"];
+        let file: &[&[u8]] = &[b"%PDF-"];
         assert_eq!(read(&Request::Prepare, &prepared(&[]), file).await, Ok(()));
         let result = read(&Request::Prepare, &prepared(&[0]), file).await;
         assert_eq!(result, crashed);
@@ -519,8 +519,20 @@ mod tests {
                 "byte_range": { "start": 12, "end": 48 },
             } } } })
         };
-        let copy: &[&[u8]] = &[b"%PDF <0000> [0          5         11         41] end"];
+        let copy: &[&[u8]] = &[b"%PDF-<0000> [0          5         11         41] end"];
         assert_eq!(read(&build, &built(11), copy).await, Ok(()));
         assert_eq!(read(&build, &built(1000), copy).await, crashed);
+
+        // An image that is no PNG. The other one is a PNG's header, 100 pixels
+        // wide and 129 high.
+        let render = Request::Render {
+            page: 1,
+            width: 100,
+        };
+        let rendered = json!({ "ok": "rendered" });
+        let image: &[&[u8]] = &[b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x64\0\0\0\x81"];
+        assert_eq!(read(&render, &rendered, image).await, Ok(()));
+        let other: &[&[u8]] = &[b"not a PNG, but longer than the header of one"];
+        assert_eq!(read(&render, &rendered, other).await, crashed);
     }
 }
