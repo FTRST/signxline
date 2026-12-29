@@ -1401,6 +1401,7 @@ enum Payload {
 
 /// How the suite calls one operation.
 struct Case {
+    profile_id: i64,
     method: Method,
     /// The path under `ACCOUNT_PREFIX`, as the operation's row of `ROUTES`
     /// has it.
@@ -1421,6 +1422,7 @@ struct Case {
 impl Case {
     fn new(method: Method, template: &'static str, kind: Kind) -> Case {
         Case {
+            profile_id: 0,
             method,
             template,
             folder: "",
@@ -1961,6 +1963,29 @@ fn case(op: Operation) -> Case {
         Operation::TabSettingsGetTabSettings => {
             Case::new(Method::GET, "/settings/tabs", AccountRead)
         }
+        Operation::PermissionProfilesGetPermissionProfiles => {
+            Case::new(Method::GET, "/permission_profiles", AccountRead)
+        }
+        Operation::PermissionProfilesPostPermissionProfiles => {
+            Case::new(Method::POST, "/permission_profiles", AdminOnly)
+                .body(|_| json!({"permissionProfileName":"New"}))
+        }
+        Operation::PermissionProfilesGetPermissionProfile => Case::new(
+            Method::GET,
+            "/permission_profiles/{permissionProfileId}",
+            AccountRead,
+        ),
+        Operation::PermissionProfilesPutPermissionProfiles => Case::new(
+            Method::PUT,
+            "/permission_profiles/{permissionProfileId}",
+            AdminOnly,
+        )
+        .body(|_| json!({"permissionProfileName":"Updated"})),
+        Operation::PermissionProfilesDeletePermissionProfiles => Case::new(
+            Method::DELETE,
+            "/permission_profiles/{permissionProfileId}",
+            AdminOnly,
+        ),
         Operation::TabSettingsPutSettings => {
             Case::new(Method::PUT, "/settings/tabs", AdminOnly).body(|_| json!({}))
         }
@@ -1991,6 +2016,7 @@ fn fill(c: &Case, envelope: &str) -> String {
     let path = c
         .template
         .replace("{envelopeId}", envelope)
+        .replace("{permissionProfileId}", &c.profile_id.to_string())
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
         .replace("{langCode}", "en")
@@ -2424,7 +2450,17 @@ async fn every_api_operation_isolated() {
     let mut seen = HashSet::new();
     for (method, template, op) in ROUTES {
         let name = op.operation_id();
-        let c = case(*op);
+        let mut c = case(*op);
+        if template.contains("{permissionProfileId}") {
+            let mut tx = x.e._app.store.begin().await.unwrap();
+            let lock = tx.change_rights(x.e.a).await.unwrap();
+            let settings = signxline_core::rights::ProfileSettings::builtin(Builtin::Sender);
+            c.profile_id = tx
+                .save_profile(&lock, None, name, &settings, t0(), x.admin_a.id)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
         assert_eq!(c.method, *method, "{name}: the case's method");
         assert_eq!(c.template, *template, "{name}: the case's path");
         assert!(seen.insert(*op), "{name}: a second row");

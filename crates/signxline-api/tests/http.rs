@@ -39,6 +39,7 @@ fn fill(path: &str) -> String {
         .replace("{bulkAction}", "1")
         .replace("{keyId}", "1")
         .replace("{customFieldId}", "1")
+        .replace("{permissionProfileId}", "1")
 }
 
 fn uuid_like() -> String {
@@ -68,10 +69,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 92);
+    assert_eq!(ROUTES.len(), 97);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 92);
+    assert_eq!(ops.len(), 97);
 }
 
 #[tokio::test]
@@ -94,6 +95,7 @@ async fn every_route_is_served() {
         submitted_at: 0,
     };
     let mut tx = e.store.begin().await.unwrap();
+    let profile = tx.profiles(e.a.id).await.unwrap()[0].id;
     tx.insert_batch(&batch).await.unwrap();
     tx.insert_copy(&batch, 1, signxline_core::EnvelopeId::new(), "{}")
         .await
@@ -102,7 +104,11 @@ async fn every_route_is_served() {
     for (method, path, op) in ROUTES {
         let uri = account_path(
             e.a.id,
-            &fill(&path.replace("{bulkSendBatchId}", &batch.id.to_string())),
+            &fill(
+                &path
+                    .replace("{bulkSendBatchId}", &batch.id.to_string())
+                    .replace("{permissionProfileId}", &profile.to_string()),
+            ),
         );
         let body = has_body(method).then(|| json!({}));
         let (status, _, value) = e

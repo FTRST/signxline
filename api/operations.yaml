@@ -356,6 +356,26 @@
   method: get
   path: /v2.1/accounts/{accountId}/settings/tabs
   docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accounttabsettings/get/
+- operationId: PermissionProfiles_GetPermissionProfiles
+  method: get
+  path: /v2.1/accounts/{accountId}/permission_profiles
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/list/
+- operationId: PermissionProfiles_PostPermissionProfiles
+  method: post
+  path: /v2.1/accounts/{accountId}/permission_profiles
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/create/
+- operationId: PermissionProfiles_GetPermissionProfile
+  method: get
+  path: /v2.1/accounts/{accountId}/permission_profiles/{permissionProfileId}
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/get/
+- operationId: PermissionProfiles_PutPermissionProfiles
+  method: put
+  path: /v2.1/accounts/{accountId}/permission_profiles/{permissionProfileId}
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/update/
+- operationId: PermissionProfiles_DeletePermissionProfiles
+  method: delete
+  path: /v2.1/accounts/{accountId}/permission_profiles/{permissionProfileId}
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountpermissionprofiles/delete/
 - operationId: TabSettings_PutSettings
   method: put
   path: /v2.1/accounts/{accountId}/settings/tabs

@@ -1762,6 +1762,13 @@ delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreE
 audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
 }
 use signxline_store::{Held, RightsLock};
+forward_tx! { ProfileTx,
+ profiles(account:AccountId)->Result<Vec<signxline_store::PermissionProfile>,StoreError>;
+ save_profile(lock:&RightsLock,id:Option<i64>,name:&str,settings:&signxline_core::rights::ProfileSettings,at:OffsetDateTime,user:UserId)->Result<i64,StoreError>;
+ delete_profile(lock:&RightsLock,id:i64,target:Option<i64>)->Result<bool,StoreError>;
+ everyone_group(account:AccountId)->Result<i64,StoreError>;
+ set_group_profile(lock:&RightsLock,group:i64,id:Option<i64>)->Result<bool,StoreError>;
+}
 forward_tx! { RightsTx,
 {fn check_lock(&self,lock:&RightsLock)->Result<(),StoreError>{self.inner.check_lock(lock)}}
 share_rights(account: AccountId) -> Result<RightsLock, StoreError>;

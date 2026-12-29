@@ -11,6 +11,8 @@ mod error;
 mod jobs;
 mod migrate;
 mod model;
+mod profiles;
+pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;
 pub use rights::{Builtin, Held, MemberStatus, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
@@ -186,7 +188,15 @@ pub trait Store: Send + Sync {
 /// same transaction, and rely on it rather than repeating it.
 #[async_trait]
 pub trait Tx:
-    RightsTx + ConnectTx + SigningTx + SealTx + CompletionTx + WorkflowTx + BulkTx + AccountSettingsTx
+    ProfileTx
+    + RightsTx
+    + ConnectTx
+    + SigningTx
+    + SealTx
+    + CompletionTx
+    + WorkflowTx
+    + BulkTx
+    + AccountSettingsTx
 {
     /// The `settings` count for a new account only. Those of an account that exists
     /// stay, so that a rename from an older copy can't undo an admin's change.

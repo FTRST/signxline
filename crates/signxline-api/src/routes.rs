@@ -147,6 +147,11 @@ pub enum Operation {
     AccountPasswordRulesGetAccountPasswordRules,
     AccountPasswordRulesPutAccountPasswordRules,
     TabSettingsGetTabSettings,
+    PermissionProfilesGetPermissionProfiles,
+    PermissionProfilesPostPermissionProfiles,
+    PermissionProfilesGetPermissionProfile,
+    PermissionProfilesPutPermissionProfiles,
+    PermissionProfilesDeletePermissionProfiles,
     TabSettingsPutSettings,
     AccountCustomFieldsGetAccountCustomFields,
     AccountCustomFieldsPostAccountCustomFields,
@@ -310,6 +315,21 @@ impl Operation {
                 "AccountPasswordRules_PutAccountPasswordRules"
             }
             Operation::TabSettingsGetTabSettings => "TabSettings_GetTabSettings",
+            Operation::PermissionProfilesGetPermissionProfiles => {
+                "PermissionProfiles_GetPermissionProfiles"
+            }
+            Operation::PermissionProfilesPostPermissionProfiles => {
+                "PermissionProfiles_PostPermissionProfiles"
+            }
+            Operation::PermissionProfilesGetPermissionProfile => {
+                "PermissionProfiles_GetPermissionProfile"
+            }
+            Operation::PermissionProfilesPutPermissionProfiles => {
+                "PermissionProfiles_PutPermissionProfiles"
+            }
+            Operation::PermissionProfilesDeletePermissionProfiles => {
+                "PermissionProfiles_DeletePermissionProfiles"
+            }
             Operation::TabSettingsPutSettings => "TabSettings_PutSettings",
             Operation::AccountCustomFieldsGetAccountCustomFields => {
                 "AccountCustomFields_GetAccountCustomFields"
@@ -743,6 +763,31 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
         Operation::TabSettingsGetTabSettings,
     ),
     (
+        Method::GET,
+        "/permission_profiles",
+        Operation::PermissionProfilesGetPermissionProfiles,
+    ),
+    (
+        Method::POST,
+        "/permission_profiles",
+        Operation::PermissionProfilesPostPermissionProfiles,
+    ),
+    (
+        Method::GET,
+        "/permission_profiles/{permissionProfileId}",
+        Operation::PermissionProfilesGetPermissionProfile,
+    ),
+    (
+        Method::PUT,
+        "/permission_profiles/{permissionProfileId}",
+        Operation::PermissionProfilesPutPermissionProfiles,
+    ),
+    (
+        Method::DELETE,
+        "/permission_profiles/{permissionProfileId}",
+        Operation::PermissionProfilesDeletePermissionProfiles,
+    ),
+    (
         Method::PUT,
         "/settings/tabs",
         Operation::TabSettingsPutSettings,
@@ -983,6 +1028,15 @@ fn handler_for(
         Operation::SettingsGetSettings => get(account_settings::get_settings),
         Operation::TabSettingsGetTabSettings => get(account_settings::get_tab_settings),
         Operation::SettingsPutSettings => put(account_settings::put_settings).layer(small),
+        Operation::PermissionProfilesGetPermissionProfiles => get(crate::profiles::list),
+        Operation::PermissionProfilesPostPermissionProfiles => {
+            post(crate::profiles::create).layer(small)
+        }
+        Operation::PermissionProfilesGetPermissionProfile => get(crate::profiles::get),
+        Operation::PermissionProfilesPutPermissionProfiles => {
+            put(crate::profiles::update).layer(small)
+        }
+        Operation::PermissionProfilesDeletePermissionProfiles => delete(crate::profiles::remove),
         Operation::TabSettingsPutSettings => put(account_settings::put_tab_settings).layer(small),
         Operation::AccountPasswordRulesGetAccountPasswordRules => {
             get(password_rules::get_password_rules)

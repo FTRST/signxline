@@ -132,7 +132,7 @@ compatibility page's list come.
 `a_group_gets_no_admin_profile` on the three ways, `the_last_admin_keeps_it`,
 `a_change_counts_at_once`.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 5: Users
 

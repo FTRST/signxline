@@ -121,7 +121,7 @@ pub trait RightsTx: Send {
 
 // The allocation identifies the transaction even after its connection is reused.
 #[derive(Clone)]
-pub struct RightsLock(AccountId, std::sync::Arc<()>);
+pub struct RightsLock(AccountId, std::sync::Arc<()>, bool);
 
 #[derive(Default)]
 pub(crate) struct Locks {
@@ -134,6 +134,13 @@ impl RightsLock {
     }
 }
 impl Locks {
+    pub fn check_change(&self, lock: &RightsLock) -> Result<(), StoreError> {
+        self.check(lock)?;
+        if !lock.2 {
+            return Err(StoreError::Db("exclusive rights lock required".into()));
+        }
+        Ok(())
+    }
     pub fn check(&self, lock: &RightsLock) -> Result<(), StoreError> {
         if std::sync::Arc::ptr_eq(&self.transaction, &lock.1) {
             Ok(())
@@ -148,7 +155,7 @@ impl Locks {
         if !exclusive && !self.shared.contains(&account) {
             self.shared.push(account);
         }
-        Ok(RightsLock(account, self.transaction.clone()))
+        Ok(RightsLock(account, self.transaction.clone(), exclusive))
     }
 }
 

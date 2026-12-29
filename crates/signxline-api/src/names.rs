@@ -149,6 +149,11 @@ pub(crate) struct PasswordRules(pub serde_json::Map<String, serde_json::Value>);
 impl RequestBody for PasswordRules {
     const CONTRACT: ContractType = ContractType::AccountPasswordRules;
 }
+#[derive(serde::Deserialize)]
+pub(crate) struct PermissionProfile(pub serde_json::Map<String, serde_json::Value>);
+impl RequestBody for PermissionProfile {
+    const CONTRACT: ContractType = ContractType::PermissionProfile;
+}
 pub(crate) type AccountCustomField = crate::account_fields::FieldInput;
 impl RequestBody for AccountCustomField {
     const CONTRACT: ContractType = ContractType::CustomField;
@@ -841,6 +846,14 @@ mod tests {
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
             of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
             of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
+            of::<super::PermissionProfile>(
+                "PermissionProfiles_PostPermissionProfiles",
+                &mut unknown,
+            ),
+            of::<super::PermissionProfile>(
+                "PermissionProfiles_PutPermissionProfiles",
+                &mut unknown,
+            ),
             of::<super::TabSettings>("TabSettings_PutSettings", &mut unknown),
             of::<super::PasswordRules>(
                 "AccountPasswordRules_PutAccountPasswordRules",

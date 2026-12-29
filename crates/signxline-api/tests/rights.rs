@@ -177,6 +177,14 @@ async fn rights_matrix() {
             Some(Right::Admin),
         ),
         (TabSettingsGetTabSettings, None),
+        (PermissionProfilesGetPermissionProfiles, None),
+        (PermissionProfilesPostPermissionProfiles, Some(Right::Admin)),
+        (PermissionProfilesGetPermissionProfile, None),
+        (PermissionProfilesPutPermissionProfiles, Some(Right::Admin)),
+        (
+            PermissionProfilesDeletePermissionProfiles,
+            Some(Right::Admin),
+        ),
         (TabSettingsPutSettings, Some(Right::Admin)),
         (AccountCustomFieldsGetAccountCustomFields, None),
         (
@@ -279,6 +287,13 @@ async fn a_right_taken_before_the_commit() {
         ),
         (Method::PUT, "/settings", json!({})),
         (Method::PUT, "/settings/tabs", json!({})),
+        (
+            Method::POST,
+            "/permission_profiles",
+            json!({"permissionProfileName":"Team"}),
+        ),
+        (Method::PUT, "/permission_profiles/1", json!({})),
+        (Method::DELETE, "/permission_profiles/1", json!({})),
         (Method::PUT, "/settings/password_rules", json!({})),
         (Method::POST, "/custom_fields", json!({"name":"Team"})),
         (

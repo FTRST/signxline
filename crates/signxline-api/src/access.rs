@@ -10,6 +10,7 @@ pub(crate) enum Need {
     Member,
     Right(Right),
 }
+/// Changing the notification defaults is not supported, and every member is told so.
 pub(crate) fn least(op: Operation) -> Need {
     use Operation::*;
     match op {
@@ -25,7 +26,6 @@ pub(crate) fn least(op: Operation) -> Need {
         | EnvelopeWorkflowStepGetEnvelopeWorkflowStepDefinition
         | EnvelopeWorkflowDelayedRoutingGetEnvelopeDelayedRoutingDefinition
         | NotificationDefaultsGetNotificationDefaults
-        // Not supported here: everybody gets the same answer.
         | NotificationDefaultsPutNotificationDefaults
         | AccountsGetAccount
         | ConsumerDisclosureGetConsumerDisclosure
@@ -49,6 +49,8 @@ pub(crate) fn least(op: Operation) -> Need {
         | FormDataGetFormData
         | SettingsGetSettings
         | AccountPasswordRulesGetAccountPasswordRules
+        | PermissionProfilesGetPermissionProfiles
+        | PermissionProfilesGetPermissionProfile
         | TabSettingsGetTabSettings
         | AccountCustomFieldsGetAccountCustomFields => Need::Member,
         BulkSendV2BatchPutBulkSendBatchStatus
@@ -100,6 +102,9 @@ pub(crate) fn least(op: Operation) -> Need {
         | ConnectHmacDeleteConnectSecret
         | SettingsPutSettings
         | AccountPasswordRulesPutAccountPasswordRules
+        | PermissionProfilesPostPermissionProfiles
+        | PermissionProfilesPutPermissionProfiles
+        | PermissionProfilesDeletePermissionProfiles
         | TabSettingsPutSettings
         | AccountCustomFieldsPostAccountCustomFields
         | AccountCustomFieldsPutAccountCustomFields

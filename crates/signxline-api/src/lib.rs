@@ -25,6 +25,7 @@ pub mod complete;
 pub mod config;
 pub mod connect;
 mod console;
+mod profiles;
 pub use console::console_router;
 pub use console::{TicketInput, VisitKind, issue_visit};
 #[rustfmt::skip] // generated

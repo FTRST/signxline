@@ -1477,6 +1477,7 @@ async fn insert_signing_key(
     Ok(done.rows_affected())
 }
 
+crate::profiles::profile_tx!(SqliteTx);
 #[async_trait]
 impl RightsTx for SqliteTx {
     fn check_lock(&self, lock: &crate::RightsLock) -> Result<(), StoreError> {
