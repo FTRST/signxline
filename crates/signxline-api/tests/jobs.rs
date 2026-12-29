@@ -78,7 +78,12 @@ fn payload(e: &Env, id: EnvelopeId, deleted_at: OffsetDateTime) -> Value {
 async fn exists(e: &Env, id: EnvelopeId) -> bool {
     let mut tx = e.store.begin().await.unwrap();
     let row = tx
-        .get_envelope(e.a.id, id, &e.admin_viewer())
+        .get_envelope(
+            e.a.id,
+            id,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -406,7 +411,12 @@ fn prepare_payloads(e: &Env) -> Vec<Value> {
 async fn stored_error(e: &Env, id: EnvelopeId) -> Option<(String, u32)> {
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -418,7 +428,12 @@ async fn stored_error(e: &Env, id: EnvelopeId) -> Option<(String, u32)> {
 async fn mark(e: &Env, id: EnvelopeId) -> Option<String> {
     let mut tx = e.store.begin().await.unwrap();
     let preps = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -708,16 +723,22 @@ async fn set_prep(e: &Env, id: EnvelopeId, error: Option<(String, u32)>, blocked
     let viewer = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
     let mut prep = tx
-        .envelope_prep(e.a.id, &viewer, id)
+        .envelope_prep(e.a.id, &viewer, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .unwrap()
         .unwrap();
     prep.preparation_error = error;
     prep.preparation_blocked = blocked;
     assert!(
-        tx.set_envelope_prep(e.a.id, &viewer, id, &prep)
-            .await
-            .unwrap()
+        tx.set_envelope_prep(
+            e.a.id,
+            &viewer,
+            id,
+            &prep,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }

@@ -65,7 +65,17 @@ pub(crate) fn least(op: Operation) -> Need {
         | PermissionProfilesGetPermissionProfiles
         | PermissionProfilesGetPermissionProfile
         | TabSettingsGetTabSettings
-        | AccountCustomFieldsGetAccountCustomFields => Need::Member,
+        | AccountCustomFieldsGetAccountCustomFields
+        | TemplatesGetTemplates
+        | TemplatesGetTemplate
+        | DocumentsGetTemplateDocuments
+        | DocumentsGetTemplateDocument
+        | RecipientsGetTemplateRecipients
+        | RecipientsGetTemplateRecipientTabs
+        | TabsGetTemplateDocumentTabs
+        | CustomFieldsGetTemplateCustomFields
+        | PagesGetTemplatePageImages
+        | PagesGetTemplatePageImage => Need::Member,
         BulkSendV2BatchPutBulkSendBatchStatus
         | BulkSendV2BatchPutBulkSendBatchAction
         | BulkSendV2CRUDPostBulkSendList
@@ -103,7 +113,20 @@ pub(crate) fn least(op: Operation) -> Need {
         | FoldersPutFolderById
         | RecipientsPostRecipientTabs
         | RecipientsPutRecipientTabs
-        | RecipientsDeleteRecipientTabs => Need::Right(Right::Send),
+        | RecipientsDeleteRecipientTabs
+        | TemplatesPostTemplates
+        | TemplatesPutTemplate
+        | DocumentsDeleteTemplateDocuments
+        | RecipientsPostTemplateRecipients
+        | RecipientsPutTemplateRecipients
+        | RecipientsDeleteTemplateRecipients
+        | RecipientsDeleteTemplateRecipient
+        | RecipientsPostTemplateRecipientTabs
+        | RecipientsPutTemplateRecipientTabs
+        | RecipientsDeleteTemplateRecipientTabs
+        | CustomFieldsPostTemplateCustomFields
+        | CustomFieldsPutTemplateCustomFields
+        | CustomFieldsDeleteTemplateCustomFields => Need::Right(Right::Send),
         ConsumerDisclosurePutConsumerDisclosure
         | ConnectGetConnectConfigs
         | ConnectPostConnectConfiguration
@@ -130,7 +153,10 @@ pub(crate) fn least(op: Operation) -> Need {
         | AccountCustomFieldsPostAccountCustomFields
         | AccountCustomFieldsPutAccountCustomFields
         | AccountCustomFieldsDeleteAccountCustomFields => Need::Right(Right::Admin),
-        DocumentsPutDocuments | DocumentsPutDocument => Need::Right(Right::Upload),
+        DocumentsPutDocuments
+        | DocumentsPutDocument
+        | DocumentsPutTemplateDocuments
+        | DocumentsPutTemplateDocument => Need::Right(Right::Upload),
     }
 }
 pub(crate) fn for_others(op: Operation) -> bool {
@@ -253,7 +279,32 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | UserAuthorizationsPostUserAuthorizations
         | UserAuthorizationsDeleteUserAuthorizations
         | UserAgentAuthorizationsGetAgentUserAuthorizations
-        | AccountCustomFieldsDeleteAccountCustomFields => false,
+        | AccountCustomFieldsDeleteAccountCustomFields
+        | TemplatesPostTemplates
+        | TemplatesGetTemplates
+        | TemplatesGetTemplate
+        | TemplatesPutTemplate
+        | DocumentsGetTemplateDocuments
+        | DocumentsPutTemplateDocuments
+        | DocumentsDeleteTemplateDocuments
+        | DocumentsGetTemplateDocument
+        | DocumentsPutTemplateDocument
+        | RecipientsGetTemplateRecipients
+        | RecipientsPostTemplateRecipients
+        | RecipientsPutTemplateRecipients
+        | RecipientsDeleteTemplateRecipients
+        | RecipientsDeleteTemplateRecipient
+        | RecipientsGetTemplateRecipientTabs
+        | RecipientsPostTemplateRecipientTabs
+        | RecipientsPutTemplateRecipientTabs
+        | RecipientsDeleteTemplateRecipientTabs
+        | TabsGetTemplateDocumentTabs
+        | CustomFieldsGetTemplateCustomFields
+        | CustomFieldsPostTemplateCustomFields
+        | CustomFieldsPutTemplateCustomFields
+        | CustomFieldsDeleteTemplateCustomFields
+        | PagesGetTemplatePageImages
+        | PagesGetTemplatePageImage => false,
     }
 }
 #[derive(Clone, Copy)]
@@ -275,7 +326,10 @@ impl Check {
             // Documents change an envelope, as every other change does.
             send: matches!(
                 op,
-                Operation::DocumentsPutDocuments | Operation::DocumentsPutDocument
+                Operation::DocumentsPutDocuments
+                    | Operation::DocumentsPutDocument
+                    | Operation::DocumentsPutTemplateDocuments
+                    | Operation::DocumentsPutTemplateDocument
             ),
             ..Self::console(least(op))
         }
@@ -388,5 +442,9 @@ mod tests {
         let no_send = Rights::of(&own);
         assert!(!Check::rest(DocumentsPutDocuments).allows(no_send));
         assert!(!Check::rest(DocumentsPutDocument).allows(no_send));
+        for op in [DocumentsPutTemplateDocuments, DocumentsPutTemplateDocument] {
+            assert!(!Check::rest(op).allows(no_send));
+            assert!(!Check::rest(op).allows(no_upload));
+        }
     }
 }

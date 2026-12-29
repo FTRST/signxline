@@ -81,6 +81,9 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
   to sign are files that people can read and write; a library turns them into
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an
   example. The pages for filling in, sending and editing them are Plans 2.3 and 4.3.
+- Plan 2.1 (templates) is built, for the API: templates with documents, roles,
+  tabs and custom fields, and envelopes made from one template or from several
+  (`compositeTemplates`). Sharing templates isn't offered yet.
 
 - Plan 3.2 adds users, groups, permission profiles and shared access to
   the API. See the [spec](docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
@@ -95,6 +98,9 @@ can't open or sign documents yet, and there is no release of it.
 
 Who is working on what, and what is free to pick up, is in
 [docs/paths/README.md](docs/paths/README.md).
+
+To try the latest preview with real email on your own machine, follow
+[`e2e-test`](e2e-test/README.md). It needs Docker and Node.
 
 **Releases** of the server are made from the branch `release`
 ([how](docs/server-release.md)). [CHANGELOG.md](CHANGELOG.md) says what works in

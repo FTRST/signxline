@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::envelopes::{
     BLOB_CHECK_CHUNK, PurgeState, actor_from_db, actor_to_db, check_account, check_envelope,
-    envelope_status, folder, purge_cutoff, purge_miss, recipient_kind, recipient_status,
-    source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
+    envelope_kind, envelope_status, folder, purge_cutoff, purge_miss, recipient_kind,
+    recipient_status, source_from_db, u32_from_db, u32_to_i32, u64_from_db, u64_to_db,
 };
 use crate::jobs::{self, LAST_LEASE_EXPIRED};
 use crate::migrate::{self, Applied};
@@ -46,11 +46,11 @@ use crate::time_text::{id, json, to_json};
 use crate::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, Builtin, CodeUse,
     Consent, ConsoleGrant, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow,
-    DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
-    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
-    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, RsaPublicKey,
-    SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin,
-    TabPosition, TabRow, Tx, User, UserStatus, Viewer,
+    DocumentRow, Driver, EnvelopeFilter, EnvelopeKind, EnvelopePrepRow, EnvelopeRow, InsertPages,
+    InstanceInfo, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
+    NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse,
+    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
+    TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -188,8 +188,13 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 27,
+        name: "templates",
+        sql: include_str!("../../migrations/postgres/0027_templates.sql"),
+    },
+    Migration {
+        version: 28,
         name: "rights",
-        sql: include_str!("../../migrations/postgres/0027_rights.sql"),
+        sql: include_str!("../../migrations/postgres/0028_rights.sql"),
     },
 ];
 
@@ -837,7 +842,7 @@ fn login_session_row(r: &PgRow) -> Result<LoginSession, StoreError> {
 const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
      deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
      last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
-     purge_state, transform_pdf_fields";
+     purge_state, transform_pdf_fields, kind";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
      d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
@@ -846,21 +851,21 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.routing_order, r.name, r.email, r.client_user_id, r.access_code_hash, r.note,
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
-     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name,
+     r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
      r.handed_at, r.guest_confirmed_at";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "COALESCE(host_email, email) = COALESCE($28, $8) AND client_user_id IS NOT DISTINCT FROM $9
-     AND host_user_id IS NOT DISTINCT FROM $26 AND host_name IS NOT DISTINCT FROM $27
-     AND host_email IS NOT DISTINCT FROM $28";
+    "COALESCE(host_email, email) = COALESCE($29, $9) AND client_user_id IS NOT DISTINCT FROM $10
+     AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
+     AND host_email IS NOT DISTINCT FROM $29";
 
 /// There too: a session or a view stays good.
-const SAME_AUTH: &str = "name = $7 AND email = $8 AND client_user_id IS NOT DISTINCT FROM $9
-     AND access_code_hash IS NOT DISTINCT FROM $10
-     AND host_user_id IS NOT DISTINCT FROM $26 AND host_name IS NOT DISTINCT FROM $27
-     AND host_email IS NOT DISTINCT FROM $28";
+const SAME_AUTH: &str = "name = $8 AND email = $9 AND client_user_id IS NOT DISTINCT FROM $10
+     AND access_code_hash IS NOT DISTINCT FROM $11
+     AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
+     AND host_email IS NOT DISTINCT FROM $29";
 
 const CUSTOM_FIELD_COLUMNS: &str =
     "c.envelope_id, c.field_id, c.kind, c.name, c.value, c.show, c.required, c.list_items";
@@ -873,9 +878,11 @@ const BLOB_COLUMNS: &str = "b.id, b.account_id, b.sha256, b.size, b.content_type
      b.wrapped_dek, b.storage_key, b.created_at";
 
 /// The envelope `e` is the account's and visible to the viewer: its sender,
-/// or an admin. Its parameters are always `$1` to `$4`, bound first by
-/// [`visible_query`]; a statement's own parameters start at `$5`.
-const VISIBLE: &str = "e.account_id = $1 AND e.id = $2 AND ($3 OR e.sender_user_id = $4)";
+/// or an admin, and of the kind asked for. Its parameters are always `$1`
+/// to `$5`, bound first by [`visible_query`]; a statement's own parameters
+/// start at `$6`.
+const VISIBLE: &str =
+    "e.account_id = $1 AND e.id = $2 AND ($3 OR e.sender_user_id = $4) AND e.kind = $5";
 
 type PgQuery<'q> = sqlx::query::Query<'q, Postgres, <Postgres as sqlx::Database>::Arguments>;
 
@@ -885,12 +892,14 @@ fn visible_query(
     account: AccountId,
     envelope: EnvelopeId,
     viewer: &Viewer,
+    kind: EnvelopeKind,
 ) -> PgQuery<'static> {
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(account.to_string())
         .bind(envelope.to_string())
         .bind(viewer.is_admin())
         .bind(viewer.owner.to_string())
+        .bind(kind.as_str())
 }
 
 fn order_from_db(n: Option<i32>) -> Result<Option<u32>, StoreError> {
@@ -903,6 +912,7 @@ fn envelope_row(r: &PgRow) -> Result<EnvelopeRow, StoreError> {
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
         status: envelope_status(&r.try_get::<String, _>("status")?)?,
+        kind: envelope_kind(&r.try_get::<String, _>("kind")?)?,
         version: u64_from_db(r.try_get("version")?)?,
         folder: folder(&r.try_get::<String, _>("folder")?)?,
         deleted_at: r.try_get("deleted_at")?,
@@ -952,6 +962,7 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
         note: r.try_get("note")?,
         email_subject: r.try_get("email_subject")?,
         role_name: r.try_get("role_name")?,
+        template_required: r.try_get("template_required")?,
         email_body: r.try_get("email_body")?,
         status: recipient_status(&r.try_get::<String, _>("status")?)?,
         sent_at: r.try_get("sent_at")?,
@@ -1000,6 +1011,17 @@ fn custom_field_row(r: &PgRow) -> Result<CustomFieldRow, StoreError> {
     })
 }
 
+fn template_row(r: &PgRow) -> Result<TemplateRow, StoreError> {
+    Ok(TemplateRow {
+        envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
+        name: r.try_get("name")?,
+        description: r.try_get("description")?,
+        changed_by: id(&r.try_get::<String, _>("changed_by")?)?,
+        changed_at: r.try_get("changed_at")?,
+        last_used_at: r.try_get("last_used_at")?,
+    })
+}
+
 fn audit_row(r: &PgRow) -> Result<AuditEventRow, StoreError> {
     Ok(AuditEventRow {
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
@@ -1031,6 +1053,7 @@ async fn document_blob(
     viewer: &Viewer,
     envelope: EnvelopeId,
     document_id: u32,
+    kind: EnvelopeKind,
 ) -> Result<Option<BlobMeta>, StoreError> {
     visible_query(
         format!(
@@ -1038,12 +1061,13 @@ async fn document_blob(
              FROM document d
              JOIN envelope e ON e.id = d.envelope_id
              JOIN blob b ON b.id = d.blob_id AND b.account_id = e.account_id
-             WHERE {VISIBLE} AND d.document_id = $5
+             WHERE {VISIBLE} AND d.document_id = $6
              FOR UPDATE OF d"
         ),
         account,
         envelope,
         viewer,
+        kind,
     )
     .bind(u32_to_i32(document_id)?)
     .fetch_optional(&mut *conn)
@@ -1099,7 +1123,8 @@ fn push_list_where(
         .push_bind(viewer.is_admin())
         .push(" OR sender_user_id = ")
         .push_bind(viewer.owner.to_string())
-        .push(")");
+        .push(") AND kind = ")
+        .push_bind(f.kind.as_str());
     if let Some(from) = f.from {
         q.push(" AND ")
             .push(f.list_time())
@@ -1125,6 +1150,37 @@ fn push_list_where(
                 .push_bind(Folder::RecycleBin.as_str());
         }
         Some(folders) => push_in(q, "folder", folders.iter().map(|f| f.as_str().to_owned())),
+    }
+}
+
+/// Appends the `FROM` and `WHERE` of `list_templates`: the account, the viewer
+/// (its sender, or an admin), the kind, the folder and the name searched,
+/// every value a bound parameter. `lower` changes ASCII letters only on both
+/// databases (PostgreSQL under the "C" collation).
+fn push_template_where(
+    q: &mut QueryBuilder<Postgres>,
+    account: AccountId,
+    viewer: &Viewer,
+    f: &crate::TemplateFilter,
+) {
+    q.push(" FROM envelope e JOIN template t ON t.envelope_id = e.id WHERE e.account_id = ")
+        .push_bind(account.to_string())
+        .push(" AND (")
+        .push_bind(viewer.is_admin())
+        .push(" OR e.sender_user_id = ")
+        .push_bind(viewer.owner.to_string())
+        .push(") AND e.kind = ")
+        .push_bind(EnvelopeKind::Template.as_str())
+        .push(if f.recycle_bin {
+            " AND e.folder = "
+        } else {
+            " AND e.folder <> "
+        })
+        .push_bind(Folder::RecycleBin.as_str());
+    if let Some(search) = &f.search {
+        q.push(" AND strpos(lower(t.name COLLATE \"C\"), lower(CAST(")
+            .push_bind(search.clone())
+            .push(" AS text) COLLATE \"C\")) > 0");
     }
 }
 
@@ -1338,17 +1394,19 @@ async fn document_visible(
     envelope: EnvelopeId,
     document_id: u32,
     lock: bool,
+    kind: EnvelopeKind,
 ) -> Result<bool, StoreError> {
     let lock = if lock { "FOR UPDATE OF d" } else { "" };
     Ok(visible_query(
         format!(
             "SELECT 1 FROM document d JOIN envelope e ON e.id = d.envelope_id
-             WHERE {VISIBLE} AND d.document_id = $5
+             WHERE {VISIBLE} AND d.document_id = $6
              {lock}"
         ),
         account,
         envelope,
         viewer,
+        kind,
     )
     .bind(u32_to_i32(document_id)?)
     .fetch_optional(&mut *conn)
@@ -2994,7 +3052,7 @@ impl Tx for PgTx {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO envelope ({ENVELOPE_COLUMNS})
              VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                     $17, $18, $19)"
+                     $17, $18, $19, $20)"
         )))
         .bind(e.id.to_string())
         .bind(account.to_string())
@@ -3015,6 +3073,7 @@ impl Tx for PgTx {
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
+        .bind(e.kind.as_str())
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -3031,6 +3090,7 @@ impl Tx for PgTx {
         account: AccountId,
         envelope: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<(EnvelopeRow, u64)>, StoreError> {
         visible_query(
             format!(
@@ -3040,6 +3100,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -3053,12 +3114,14 @@ impl Tx for PgTx {
         account: AccountId,
         id: EnvelopeId,
         viewer: &Viewer,
+        kind: EnvelopeKind,
     ) -> Result<Option<u64>, StoreError> {
         visible_query(
             format!("SELECT edit_revision FROM envelope e WHERE {VISIBLE}"),
             account,
             id,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -3076,23 +3139,27 @@ impl Tx for PgTx {
         edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError> {
         check_account(row.account_id, account)?;
+        if row.kind == EnvelopeKind::Template && row.status != EnvelopeStatus::Created {
+            return Ok(false);
+        }
         let done = visible_query(
             format!(
                 "UPDATE envelope e SET
-                    status = $5, folder = $6, deleted_at = $7, sent_at = $8,
-                    delivered_at = $9, completed_at = $10, declined_at = $11,
-                    voided_at = $12, last_status_at = $13, email_subject = $14,
-                    email_blurb = $15, current_routing_order = $16, voided_reason = $17,
-                    purge_state = $18, transform_pdf_fields = $19,
-                    edit_revision = edit_revision + CASE WHEN $21::timestamptz IS NULL THEN 0 ELSE 1 END,
-                    edit_changed_at = CASE WHEN edit_changed_at > $21 THEN edit_changed_at
-                        ELSE COALESCE($21, edit_changed_at) END,
+                    status = $6, folder = $7, deleted_at = $8, sent_at = $9,
+                    delivered_at = $10, completed_at = $11, declined_at = $12,
+                    voided_at = $13, last_status_at = $14, email_subject = $15,
+                    email_blurb = $16, current_routing_order = $17, voided_reason = $18,
+                    purge_state = $19, transform_pdf_fields = $20,
+                    edit_revision = edit_revision + CASE WHEN $22::timestamptz IS NULL THEN 0 ELSE 1 END,
+                    edit_changed_at = CASE WHEN edit_changed_at > $22 THEN edit_changed_at
+                        ELSE COALESCE($22, edit_changed_at) END,
                     version = e.version + 1
-                 WHERE {VISIBLE} AND e.version = $20"
+                 WHERE {VISIBLE} AND e.version = $21"
             ),
             account,
             row.id,
             viewer,
+            row.kind,
         )
         .bind(row.status.as_str())
         .bind(row.folder.as_str())
@@ -3125,6 +3192,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError> {
         visible_query(
             format!(
@@ -3136,6 +3204,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -3150,6 +3219,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         r: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
         let done = visible_query(
@@ -3160,14 +3230,16 @@ impl Tx for PgTx {
                                         status, sent_at, delivered_at, completed_at,
                                         declined_at, delivery_ip, signing_ip, user_agent,
                                         decline_reason, signed_hash, disclosure,
-                                        host_user_id, host_name, host_email, role_name)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
+                                        host_user_id, host_name, host_email, role_name,
+                                        template_required)
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(r.recipient_id)?)
         .bind(r.recipient_id_guid.to_string())
@@ -3195,6 +3267,7 @@ impl Tx for PgTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
+        .bind(r.template_required)
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -3206,33 +3279,36 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         r: &RecipientRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
         let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let done = visible_query(
             format!(
                 "UPDATE recipient SET
-                    kind = $5, routing_order = $6, name = $7, email = $8,
-                    client_user_id = $9, access_code_hash = $10, note = $11,
-                    email_subject = $12, email_body = $13, status = $14, sent_at = $15,
-                    delivered_at = $16, completed_at = $17, declined_at = $18,
-                    delivery_ip = $20, signing_ip = $21, user_agent = $22,
-                    decline_reason = $23, signed_hash = $24,
-                    disclosure = CASE WHEN name = $7 AND {SAME_WAY_IN} THEN $25 END,
+                    kind = $6, routing_order = $7, name = $8, email = $9,
+                    client_user_id = $10, access_code_hash = $11, note = $12,
+                    email_subject = $13, email_body = $14, status = $15, sent_at = $16,
+                    delivered_at = $17, completed_at = $18, declined_at = $19,
+                    delivery_ip = $21, signing_ip = $22, user_agent = $23,
+                    decline_reason = $24, signed_hash = $25,
+                    disclosure = CASE WHEN name = $8 AND {SAME_WAY_IN} THEN $26 END,
                     auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                     link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
-                    host_user_id = $26, host_name = $27, host_email = $28, role_name = $29,
+                    host_user_id = $27, host_name = $28, host_email = $29, role_name = $30,
+                    template_required = $31,
                     handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                     guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
-                 WHERE envelope_id = $2 AND recipient_id = $19
+                 WHERE envelope_id = $2 AND recipient_id = $20
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = recipient.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(r.kind.as_str())
         .bind(u32_to_i32(r.routing_order)?)
@@ -3259,6 +3335,7 @@ impl Tx for PgTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
+        .bind(r.template_required)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {
@@ -3276,6 +3353,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let blobs = match signing::person(&mut self.tx, envelope, recipient_id).await? {
             Some(person) => signing::adopted_blobs(&mut self.tx, &person.guid).await?,
@@ -3284,13 +3362,14 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM recipient
-                 WHERE envelope_id = $2 AND recipient_id = $5
+                 WHERE envelope_id = $2 AND recipient_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = recipient.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(recipient_id)?)
         .execute(&mut *self.tx)
@@ -3307,6 +3386,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentRow>, StoreError> {
         visible_query(
             format!(
@@ -3318,6 +3398,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -3332,6 +3413,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let done = visible_query(
@@ -3339,15 +3421,16 @@ impl Tx for PgTx {
                 "INSERT INTO document (envelope_id, document_id, doc_order, name,
                                        file_extension, blob_id, size, sha256,
                                        source_blob_id, source_extension)
-                 SELECT e.id, $5, $6, $7, $8, b.id, $9, $10, $12, $13
-                 FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $11
+                 SELECT e.id, $6, $7, $8, $9, b.id, $10, $11, $13, $14
+                 FROM envelope e JOIN blob b ON b.account_id = e.account_id AND b.id = $12
                  WHERE {VISIBLE}
-                   AND ($12 IS NULL OR EXISTS (SELECT 1 FROM blob s
-                                               WHERE s.id = $12 AND s.account_id = e.account_id))"
+                   AND ($13 IS NULL OR EXISTS (SELECT 1 FROM blob s
+                                               WHERE s.id = $13 AND s.account_id = e.account_id))"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(d.document_id)?)
         .bind(u32_to_i32(d.order)?)
@@ -3370,17 +3453,19 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         document_id: u32,
         order: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
-                "UPDATE document SET doc_order = $6
-                 WHERE envelope_id = $2 AND document_id = $5
+                "UPDATE document SET doc_order = $7
+                 WHERE envelope_id = $2 AND document_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .bind(u32_to_i32(order)?)
@@ -3395,10 +3480,11 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let Some(old) =
-            document_blob(&mut self.tx, account, viewer, envelope, d.document_id).await?
+            document_blob(&mut self.tx, account, viewer, envelope, d.document_id, kind).await?
         else {
             return Ok(None);
         };
@@ -3410,16 +3496,17 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE document SET
-                    doc_order = $5, name = $6, file_extension = $7, blob_id = $8,
-                    size = $9, sha256 = $10
-                 WHERE envelope_id = $2 AND document_id = $11
+                    doc_order = $6, name = $7, file_extension = $8, blob_id = $9,
+                    size = $10, sha256 = $11
+                 WHERE envelope_id = $2 AND document_id = $12
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $8 AND b.account_id = $1)"
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $9 AND b.account_id = $1)"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(d.order)?)
         .bind(&d.name)
@@ -3443,21 +3530,23 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         d: &DocumentRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(d.envelope_id, envelope)?;
         let done = visible_query(
             format!(
                 "UPDATE document SET
                     source_blob_id = blob_id, source_extension = file_extension,
-                    file_extension = $5, blob_id = $6, size = $7, sha256 = $8
-                 WHERE envelope_id = $2 AND document_id = $9 AND source_blob_id IS NULL
+                    file_extension = $6, blob_id = $7, size = $8, sha256 = $9
+                 WHERE envelope_id = $2 AND document_id = $10 AND source_blob_id IS NULL
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $6 AND b.account_id = $1)"
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $7 AND b.account_id = $1)"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(&d.file_extension)
         .bind(d.blob_id.to_string())
@@ -3475,21 +3564,24 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<BlobMeta>, StoreError> {
-        let Some(old) = document_blob(&mut self.tx, account, viewer, envelope, document_id).await?
+        let Some(old) =
+            document_blob(&mut self.tx, account, viewer, envelope, document_id, kind).await?
         else {
             return Ok(None);
         };
         let done = visible_query(
             format!(
                 "DELETE FROM document
-                 WHERE envelope_id = $2 AND document_id = $5
+                 WHERE envelope_id = $2 AND document_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .execute(&mut *self.tx)
@@ -3506,6 +3598,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<CustomFieldRow>, StoreError> {
         visible_query(
             format!(
@@ -3517,6 +3610,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -3531,18 +3625,20 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         f: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(f.envelope_id, envelope)?;
         let done = visible_query(
             format!(
                 "INSERT INTO custom_field (envelope_id, field_id, kind, name, value, show,
                                            required, list_items)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(f.field_id)?)
         .bind(&f.kind)
@@ -3562,20 +3658,22 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         f: &CustomFieldRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(f.envelope_id, envelope)?;
         let done = visible_query(
             format!(
                 "UPDATE custom_field SET
-                    kind = $5, name = $6, value = $7, show = $8, required = $9,
-                    list_items = $10
-                 WHERE envelope_id = $2 AND field_id = $11
+                    kind = $6, name = $7, value = $8, show = $9, required = $10,
+                    list_items = $11
+                 WHERE envelope_id = $2 AND field_id = $12
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = custom_field.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(&f.kind)
         .bind(&f.name)
@@ -3595,17 +3693,19 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         field_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
                 "DELETE FROM custom_field
-                 WHERE envelope_id = $2 AND field_id = $5
+                 WHERE envelope_id = $2 AND field_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = custom_field.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(field_id)?)
         .execute(&mut *self.tx)
@@ -3618,6 +3718,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         event: &AuditEventRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_account(event.account_id, account)?;
         let r = &event.record;
@@ -3627,12 +3728,13 @@ impl Tx for PgTx {
                 "INSERT INTO audit_event (account_id, envelope_id, seq, at, actor_user_id,
                                           actor_name, action, details, client_ip,
                                           envelope_status, prev_hash, hash, actor_kind)
-                 SELECT e.account_id, e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
+                 SELECT e.account_id, e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
             r.envelope_id,
             viewer,
+            kind,
         )
         .bind(u64_to_db(r.seq)?)
         .bind(r.at)
@@ -3655,6 +3757,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<AuditEventRow>, StoreError> {
         visible_query(
             format!(
@@ -3667,6 +3770,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -3680,6 +3784,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AuditEventRow>, StoreError> {
         visible_query(
             format!(
@@ -3692,12 +3797,127 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
         .iter()
         .map(audit_row)
         .collect()
+    }
+
+    async fn template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+    ) -> Result<Option<TemplateRow>, StoreError> {
+        visible_query(
+            format!(
+                "SELECT t.envelope_id, t.name, t.description, t.changed_by, t.changed_at,
+                    t.last_used_at
+             FROM template t JOIN envelope e ON e.id = t.envelope_id
+             WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(template_row)
+        .transpose()
+    }
+
+    async fn insert_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(row.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "INSERT INTO template (envelope_id, name, description, changed_by, changed_at,
+                                   last_used_at)
+             SELECT e.id, $6, $7, $8, $9, $10 FROM envelope e WHERE {VISIBLE}"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(&row.name)
+        .bind(&row.description)
+        .bind(row.changed_by.to_string())
+        .bind(row.changed_at)
+        .bind(row.last_used_at)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn update_template_row(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        row: &TemplateRow,
+    ) -> Result<bool, StoreError> {
+        check_envelope(row.envelope_id, envelope)?;
+        let done = visible_query(
+            format!(
+                "UPDATE template SET name = $6, description = $7, changed_by = $8, changed_at = $9
+             WHERE envelope_id = $10
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = template.envelope_id AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(&row.name)
+        .bind(&row.description)
+        .bind(row.changed_by.to_string())
+        .bind(row.changed_at)
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn use_template(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        kind: EnvelopeKind,
+        at: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let done = visible_query(
+            format!(
+                "UPDATE template SET last_used_at = $6
+             WHERE envelope_id = $7
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = template.envelope_id AND e.folder <> 'recyclebin' AND {VISIBLE})"
+            ),
+            account,
+            envelope,
+            viewer,
+            kind,
+        )
+        .bind(at)
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn next_people(
@@ -3710,7 +3930,7 @@ impl Tx for PgTx {
             "SELECT e.id, r.name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
              WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
              AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
-             AND e.account_id = ",
+             AND e.kind = 'envelope' AND e.account_id = ",
         );
         q.push_bind(account.to_string())
             .push(" AND (")
@@ -3773,6 +3993,47 @@ impl Tx for PgTx {
         Ok((rows, u64_from_db(total)?))
     }
 
+    async fn list_templates(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        filter: &crate::TemplateFilter,
+    ) -> Result<(Vec<(EnvelopeRow, TemplateRow)>, u64), StoreError> {
+        let mut q = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {ENVELOPE_COLUMNS}, t.envelope_id, t.name, t.description, t.changed_by,
+                    t.changed_at, t.last_used_at"
+        ));
+        push_template_where(&mut q, account, viewer, filter);
+        let dir = if filter.descending { " DESC" } else { "" };
+        q.push(" ORDER BY ");
+        match filter.order {
+            crate::TemplateOrder::Name => q.push(r#"t.name COLLATE "C""#).push(dir),
+            crate::TemplateOrder::Modified => q.push("t.changed_at").push(dir),
+            // Never used comes last whichever the direction.
+            crate::TemplateOrder::Used => {
+                q.push("(t.last_used_at IS NULL), t.last_used_at").push(dir)
+            }
+        };
+        q.push(r#", e.id COLLATE "C" LIMIT "#)
+            .push_bind(i64::from(filter.count))
+            .push(" OFFSET ")
+            .push_bind(i64::from(filter.start));
+        let rows = q
+            .build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(|r| Ok((envelope_row(r)?, template_row(r)?)))
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut c = QueryBuilder::<Postgres>::new("SELECT COUNT(*)");
+        push_template_where(&mut c, account, viewer, filter);
+        let total: i64 = c
+            .build_query_scalar::<i64>()
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok((rows, u64_from_db(total)?))
+    }
+
     async fn get_disclosure(
         &mut self,
         account: AccountId,
@@ -3817,6 +4078,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Option<EnvelopePrepRow>, StoreError> {
         visible_query(
             format!(
@@ -3827,6 +4089,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -3841,6 +4104,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &EnvelopePrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let (code, document) = match &prep.preparation_error {
             Some((code, document)) => (Some(code.as_str()), Some(u32_to_i32(*document)?)),
@@ -3849,13 +4113,14 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE envelope e SET
-                    envelope_id_stamping = $5, preparation_error_code = $6,
-                    preparation_error_document_id = $7, preparation_blocked = $8, completion_budget = $9
+                    envelope_id_stamping = $6, preparation_error_code = $7,
+                    preparation_error_document_id = $8, preparation_blocked = $9, completion_budget = $10
                  WHERE {VISIBLE}"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(prep.envelope_id_stamping)
         .bind(code.map(str::to_owned))
@@ -3871,6 +4136,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<DocumentPrepRow>, StoreError> {
         visible_query(
             format!(
@@ -3882,6 +4148,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -3896,23 +4163,25 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         prep: &DocumentPrepRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
                 "UPDATE document SET
-                    transform_pdf_fields = $5, assign_tabs_to_recipient_id = $6,
-                    working_blob_id = $7, prepared_build = $8, page_count = $9, omitted_files = $11
-                 WHERE envelope_id = $2 AND document_id = $10
+                    transform_pdf_fields = $6, assign_tabs_to_recipient_id = $7,
+                    working_blob_id = $8, prepared_build = $9, page_count = $10, omitted_files = $12
+                 WHERE envelope_id = $2 AND document_id = $11
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document.envelope_id AND {VISIBLE})
-                   AND ($7::text IS NULL
-                        OR ($7 <> document.blob_id
+                   AND ($8::text IS NULL
+                        OR ($8 <> document.blob_id
                             AND EXISTS (SELECT 1 FROM blob b
-                                        WHERE b.id = $7 AND b.account_id = $1)))"
+                                        WHERE b.id = $8 AND b.account_id = $1)))"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(prep.transform_pdf_fields)
         .bind(opt_i32(prep.assign_tabs_to_recipient_id)?)
@@ -3932,17 +4201,19 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Vec<PageRow>, StoreError> {
         visible_query(
             format!(
                 "SELECT {PAGE_COLUMNS}
                  FROM document_page p JOIN envelope e ON e.id = p.envelope_id
-                 WHERE {VISIBLE} AND p.document_id = $5
+                 WHERE {VISIBLE} AND p.document_id = $6
                  ORDER BY p.page"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .fetch_all(&mut *self.tx)
@@ -3959,12 +4230,25 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         document_id: u32,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_pages(document_id, pages)?;
-        if !document_visible(&mut self.tx, account, viewer, envelope, document_id, false).await? {
+        if !document_visible(
+            &mut self.tx,
+            account,
+            viewer,
+            envelope,
+            document_id,
+            false,
+            kind,
+        )
+        .await?
+        {
             return Ok(false);
         }
-        let stored = self.pages(account, viewer, envelope, document_id).await?;
+        let stored = self
+            .pages(account, viewer, envelope, document_id, kind)
+            .await?;
         if same_pages(&stored, pages) {
             return Ok(false);
         }
@@ -4002,6 +4286,7 @@ impl Tx for PgTx {
         document_id: u32,
         opened_blob: BlobId,
         pages: &[PageRow],
+        kind: EnvelopeKind,
     ) -> Result<InsertPages, StoreError> {
         check_pages(document_id, pages)?;
         let (page, page_id, width, height, rotation) = page_arrays(pages)?;
@@ -4013,22 +4298,23 @@ impl Tx for PgTx {
             format!(
                 "INSERT INTO document_page (envelope_id, document_id, page, page_id, width,
                                             height, rotation)
-                 SELECT e.id, $5, v.page, v.page_id, v.width, v.height, v.rotation
+                 SELECT e.id, $6, v.page, v.page_id, v.width, v.height, v.rotation
                  FROM envelope e,
-                      unnest($7::int4[], $8::text[], $9::float8[], $10::float8[], $11::int4[])
+                      unnest($8::int4[], $9::text[], $10::float8[], $11::float8[], $12::int4[])
                           AS v(page, page_id, width, height, rotation)
                  WHERE {VISIBLE}
                    AND EXISTS (SELECT 1 FROM document d
-                               WHERE d.envelope_id = $2 AND d.document_id = $5
-                                 AND coalesce(d.working_blob_id, d.blob_id) = $6
+                               WHERE d.envelope_id = $2 AND d.document_id = $6
+                                 AND coalesce(d.working_blob_id, d.blob_id) = $7
                                FOR SHARE)
                    AND NOT EXISTS (SELECT 1 FROM document_page p
-                                   WHERE p.envelope_id = $2 AND p.document_id = $5)
+                                   WHERE p.envelope_id = $2 AND p.document_id = $6)
                  ON CONFLICT DO NOTHING"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .bind(opened_blob.to_string())
@@ -4048,11 +4334,12 @@ impl Tx for PgTx {
             format!(
                 "SELECT coalesce(d.working_blob_id, d.blob_id) AS current
                  FROM document d JOIN envelope e ON e.id = d.envelope_id
-                 WHERE {VISIBLE} AND d.document_id = $5"
+                 WHERE {VISIBLE} AND d.document_id = $6"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .fetch_optional(&mut *self.tx)
@@ -4072,17 +4359,19 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError> {
         let done = visible_query(
             format!(
                 "DELETE FROM document_page
-                 WHERE envelope_id = $2 AND document_id = $5
+                 WHERE envelope_id = $2 AND document_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = document_page.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(document_id)?)
         .execute(&mut *self.tx)
@@ -4095,6 +4384,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
         filter: &TabFilter,
     ) -> Result<Vec<TabRow>, StoreError> {
         let mut q = QueryBuilder::<Postgres>::new(format!(
@@ -4104,6 +4394,8 @@ impl Tx for PgTx {
         q.push_bind(account.to_string())
             .push(" AND e.id = ")
             .push_bind(envelope.to_string())
+            .push(" AND e.kind = ")
+            .push_bind(kind.as_str())
             .push(" AND (")
             .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
@@ -4148,19 +4440,21 @@ impl Tx for PgTx {
         recipient_id: u32,
         group_name: &str,
         document_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<TabRow>, StoreError> {
         // `->>` gives the stored text; `=` under the default (deterministic)
         // collation compares it with the bound text byte for byte.
         visible_query(
             format!(
                 r#"SELECT {TAB_COLUMNS} FROM tab t JOIN envelope e ON e.id = t.envelope_id
-                   WHERE {VISIBLE} AND t.recipient_id = $5 AND t.tab_type = $6
-                     AND t.document_id = $7 AND t.props->>'groupName' = $8
+                   WHERE {VISIBLE} AND t.recipient_id = $6 AND t.tab_type = $7
+                     AND t.document_id = $8 AND t.props->>'groupName' = $9
                    ORDER BY t.seq, t.tab_id COLLATE "C" LIMIT 1"#
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(recipient_id)?)
         .bind(TabType::RadioGroup.type_name())
@@ -4179,6 +4473,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         t: &TabRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(t.envelope_id, envelope)?;
         check_tab_row(t)?;
@@ -4190,20 +4485,21 @@ impl Tx for PgTx {
                                   origin, anchor_source_id, transform_document_id, document_id,
                                   page, x, y, width, height, label, value, locked, required,
                                   tab_order, props, seq)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                        $19, $20, $21, $22, $23,
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
+                        $20, $21, $22, $23, $24,
                         (SELECT coalesce(max(s.seq), 0) + 1 FROM tab s WHERE s.envelope_id = e.id)
                  FROM envelope e
                  WHERE {VISIBLE}
-                   AND ($8::text IS NULL
+                   AND ($9::text IS NULL
                         OR EXISTS (SELECT 1 FROM tab g
-                                   WHERE g.tab_id = $8 AND g.envelope_id = e.id
-                                     AND g.tab_type = $24 AND g.recipient_id = $6
-                                     AND g.document_id = $12))"
+                                   WHERE g.tab_id = $9 AND g.envelope_id = e.id
+                                     AND g.tab_type = $25 AND g.recipient_id = $7
+                                     AND g.document_id = $13))"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(t.tab_id.to_string())
         .bind(u32_to_i32(t.recipient_id)?)
@@ -4239,6 +4535,7 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         t: &TabRow,
         detach: Detach,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(t.envelope_id, envelope)?;
         check_tab_row(t)?;
@@ -4249,11 +4546,12 @@ impl Tx for PgTx {
             visible_query(
                 format!(
                     "SELECT t.anchor_source_id FROM tab t JOIN envelope e ON e.id = t.envelope_id
-                     WHERE {VISIBLE} AND t.tab_id = $5 AND t.origin = 'anchor'"
+                     WHERE {VISIBLE} AND t.tab_id = $6 AND t.origin = 'anchor'"
                 ),
                 account,
                 envelope,
                 viewer,
+                kind,
             )
             .bind(t.tab_id.to_string())
             .fetch_optional(&mut *self.tx)
@@ -4267,21 +4565,22 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "UPDATE tab SET
-                    document_id = $5, page = $6, x = $7, y = $8, width = $9, height = $10,
-                    label = $11, value = $12, locked = $13, required = $14, tab_order = $15,
-                    props = $16,
-                    origin = CASE WHEN $17 AND origin = 'anchor' THEN 'fixed' ELSE origin END,
-                    anchor_source_id = CASE WHEN $17 AND origin = 'anchor' THEN NULL
+                    document_id = $6, page = $7, x = $8, y = $9, width = $10, height = $11,
+                    label = $12, value = $13, locked = $14, required = $15, tab_order = $16,
+                    props = $17,
+                    origin = CASE WHEN $18 AND origin = 'anchor' THEN 'fixed' ELSE origin END,
+                    anchor_source_id = CASE WHEN $18 AND origin = 'anchor' THEN NULL
                                             ELSE anchor_source_id END
-                 WHERE envelope_id = $2 AND tab_id = $18
-                   AND tab_type = $19 AND parent_tab_id IS NOT DISTINCT FROM $20::text
-                   AND recipient_id = $21
+                 WHERE envelope_id = $2 AND tab_id = $19
+                   AND tab_type = $20 AND parent_tab_id IS NOT DISTINCT FROM $21::text
+                   AND recipient_id = $22
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(opt_i32(t.document_id)?)
         .bind(opt_i32(pos.map(|p| p.page))?)
@@ -4343,17 +4642,19 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         tab_id: TabId,
         recipient_id: u32,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
-                "UPDATE tab SET recipient_id = $6
-                 WHERE envelope_id = $2 AND tab_id = $5 AND origin = 'fixed'
+                "UPDATE tab SET recipient_id = $7
+                 WHERE envelope_id = $2 AND tab_id = $6 AND origin = 'fixed'
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(tab_id.to_string())
         .bind(u32_to_i32(recipient_id)?)
@@ -4368,16 +4669,18 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         tab_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let Some(found) = visible_query(
             format!(
                 "SELECT t.parent_tab_id, t.anchor_source_id
                  FROM tab t JOIN envelope e ON e.id = t.envelope_id
-                 WHERE {VISIBLE} AND t.tab_id = $5"
+                 WHERE {VISIBLE} AND t.tab_id = $6"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(tab_id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -4390,13 +4693,14 @@ impl Tx for PgTx {
         let done = visible_query(
             format!(
                 "DELETE FROM tab
-                 WHERE envelope_id = $2 AND tab_id = $5
+                 WHERE envelope_id = $2 AND tab_id = $6
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(tab_id.to_string())
         .execute(&mut *self.tx)
@@ -4419,13 +4723,14 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         placed: Placed,
+        kind: EnvelopeKind,
     ) -> Result<u64, StoreError> {
         // A radio group is never anchor-placed (`check_tab_row`); the type
         // test is a second guard, so that `Anchors` never takes a group.
         let (which, document) = match placed {
-            Placed::Anchors => ("origin = 'anchor' AND tab_type <> $5", None),
+            Placed::Anchors => ("origin = 'anchor' AND tab_type <> $6", None),
             Placed::Transform(d) => (
-                "origin = 'transform' AND transform_document_id = $5",
+                "origin = 'transform' AND transform_document_id = $6",
                 Some(u32_to_i32(d)?),
             ),
             Placed::AllTransform => ("origin = 'transform'", None),
@@ -4440,6 +4745,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         );
         if placed == Placed::Anchors {
             q = q.bind(TabType::RadioGroup.type_name());
@@ -4459,6 +4765,7 @@ impl Tx for PgTx {
                 account,
                 envelope,
                 viewer,
+                kind,
             )
             .execute(&mut *self.tx)
             .await?;
@@ -4471,6 +4778,7 @@ impl Tx for PgTx {
         account: AccountId,
         viewer: &Viewer,
         envelope: EnvelopeId,
+        kind: EnvelopeKind,
     ) -> Result<Vec<AnchorSourceRow>, StoreError> {
         visible_query(
             format!(
@@ -4482,6 +4790,7 @@ impl Tx for PgTx {
             account,
             envelope,
             viewer,
+            kind,
         )
         .fetch_all(&mut *self.tx)
         .await?
@@ -4496,23 +4805,25 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         s: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(s.envelope_id, envelope)?;
         let done = visible_query(
             format!(
                 "INSERT INTO tab_anchor (envelope_id, source_id, recipient_id, group_tab_id,
                                          tab_type, anchor, fields, state)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10, $11
+                 SELECT e.id, $6, $7, $8, $9, $10, $11, $12
                  FROM envelope e
                  WHERE {VISIBLE}
-                   AND ($7::text IS NULL
+                   AND ($8::text IS NULL
                         OR EXISTS (SELECT 1 FROM tab g
-                                   WHERE g.tab_id = $7 AND g.envelope_id = e.id
-                                     AND g.tab_type = $12))"
+                                   WHERE g.tab_id = $8 AND g.envelope_id = e.id
+                                     AND g.tab_type = $13))"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(s.source_id.to_string())
         .bind(u32_to_i32(s.recipient_id)?)
@@ -4535,18 +4846,20 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         source_id: TabId,
         s: &AnchorSourceRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(s.envelope_id, envelope)?;
         let done = visible_query(
             format!(
-                "UPDATE tab_anchor SET fields = $5
-                 WHERE envelope_id = $2 AND source_id = $6 AND state <> 'deleted'
+                "UPDATE tab_anchor SET fields = $6
+                 WHERE envelope_id = $2 AND source_id = $7 AND state <> 'deleted'
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(Json(fields_to_json(&s.fields)?))
         .bind(source_id.to_string())
@@ -4561,15 +4874,17 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         source_id: TabId,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let Some(found) = visible_query(
             format!(
                 "SELECT s.group_tab_id FROM tab_anchor s JOIN envelope e ON e.id = s.envelope_id
-                 WHERE {VISIBLE} AND s.source_id = $5 AND s.state = 'pending'"
+                 WHERE {VISIBLE} AND s.source_id = $6 AND s.state = 'pending'"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(source_id.to_string())
         .fetch_optional(&mut *self.tx)
@@ -4602,17 +4917,19 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         source_id: TabId,
         state: SourceState,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
-                "UPDATE tab_anchor SET state = $5
-                 WHERE envelope_id = $2 AND source_id = $6 AND state <> 'deleted'
+                "UPDATE tab_anchor SET state = $6
+                 WHERE envelope_id = $2 AND source_id = $7 AND state <> 'deleted'
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = tab_anchor.envelope_id AND {VISIBLE})"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(state.as_str())
         .bind(source_id.to_string())
@@ -4641,11 +4958,22 @@ impl Tx for PgTx {
         envelope: EnvelopeId,
         document_id: u32,
         derived: Derived,
+        kind: EnvelopeKind,
     ) -> Result<Vec<BlobMeta>, StoreError> {
         // The lock first: an image insert holding the row `FOR SHARE`
         // commits before this returns, and its row is seen below; one that
         // comes later waits, then finds its blob no longer current.
-        if !document_visible(&mut self.tx, account, viewer, envelope, document_id, true).await? {
+        if !document_visible(
+            &mut self.tx,
+            account,
+            viewer,
+            envelope,
+            document_id,
+            true,
+            kind,
+        )
+        .await?
+        {
             return Ok(Vec::new());
         }
         let doc = u32_to_i32(document_id)?;
@@ -4709,16 +5037,18 @@ impl Tx for PgTx {
         rendered_blob: BlobId,
         page: u32,
         width: u32,
+        kind: EnvelopeKind,
     ) -> Result<Option<PageImageRow>, StoreError> {
         visible_query(
             format!(
                 "SELECT {IMAGE_COLUMNS}
                  FROM page_image i JOIN envelope e ON e.id = i.envelope_id
-                 WHERE {VISIBLE} AND i.rendered_blob_id = $5 AND i.page = $6 AND i.width = $7"
+                 WHERE {VISIBLE} AND i.rendered_blob_id = $6 AND i.page = $7 AND i.width = $8"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(rendered_blob.to_string())
         .bind(u32_to_i32(page)?)
@@ -4736,6 +5066,7 @@ impl Tx for PgTx {
         viewer: &Viewer,
         envelope: EnvelopeId,
         image: &PageImageRow,
+        kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(image.envelope_id, envelope)?;
         // The `EXISTS` locks the document row `FOR SHARE`: it waits for a
@@ -4745,21 +5076,22 @@ impl Tx for PgTx {
             format!(
                 "INSERT INTO page_image (envelope_id, document_id, rendered_blob_id, page, width,
                                          height, blob_id)
-                 SELECT e.id, $5, $6, $7, $8, $9, $10
+                 SELECT e.id, $6, $7, $8, $9, $10, $11
                  FROM envelope e
                  WHERE {VISIBLE}
                    AND EXISTS (SELECT 1 FROM document d
-                               WHERE d.envelope_id = $2 AND d.document_id = $5
-                                 AND coalesce(d.working_blob_id, d.blob_id) = $6
-                                 AND d.blob_id <> $10
-                                 AND d.working_blob_id IS DISTINCT FROM $10
+                               WHERE d.envelope_id = $2 AND d.document_id = $6
+                                 AND coalesce(d.working_blob_id, d.blob_id) = $7
+                                 AND d.blob_id <> $11
+                                 AND d.working_blob_id IS DISTINCT FROM $11
                                FOR SHARE)
-                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $10 AND b.account_id = $1)
+                   AND EXISTS (SELECT 1 FROM blob b WHERE b.id = $11 AND b.account_id = $1)
                  ON CONFLICT DO NOTHING"
             ),
             account,
             envelope,
             viewer,
+            kind,
         )
         .bind(u32_to_i32(image.document_id)?)
         .bind(image.rendered_blob_id.to_string())

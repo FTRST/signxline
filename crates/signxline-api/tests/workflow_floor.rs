@@ -40,6 +40,7 @@ async fn legacy_upgrade() {
         created_at: at,
     };
     let row = EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: account.id,
         sender_user_id: user.id,
@@ -64,8 +65,41 @@ async fn legacy_upgrade() {
     signxline_store::storetest::legacy_account(&url, &account).await;
     let mut tx = store.begin().await.unwrap();
     tx.upsert_user(&user).await.unwrap();
-    tx.insert_envelope(account.id, &row).await.unwrap();
     tx.commit().await.unwrap();
+    // The server of that schema wrote no kind: seed the row its way.
+    let (sql_at, sql_false) = if url.starts_with("postgres") {
+        (format!("to_timestamp({})", at.unix_timestamp()), "FALSE")
+    } else {
+        ((at.unix_timestamp() * 1000).to_string(), "0")
+    };
+    let insert = format!(
+        "INSERT INTO envelope (id, account_id, sender_user_id, status, version, folder,
+         deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
+         last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
+         purge_state, transform_pdf_fields)
+         VALUES ('{}', '{}', '{}', '{}', 1, '{}', NULL, {sql_at}, NULL, NULL, NULL, NULL, NULL,
+         {sql_at}, 'Legacy', '', NULL, NULL, 'unpurged', {sql_false})",
+        row.id,
+        account.id,
+        user.id,
+        row.status.as_str(),
+        row.folder.as_str(),
+    );
+    if url.starts_with("postgres") {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(insert))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    } else {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(insert))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
     store.migrate().await.unwrap();
     assert!(matches!(
         store.check_schema(before).await,
@@ -73,7 +107,12 @@ async fn legacy_upgrade() {
     ));
     let mut tx = store.begin().await.unwrap();
     let got = tx
-        .get_envelope(account.id, row.id, &Viewer::new(user.id, false))
+        .get_envelope(
+            account.id,
+            row.id,
+            &Viewer::new(user.id, false),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     assert_eq!(tx.workflow(account.id, row.id).await.unwrap(), None);
@@ -158,7 +197,12 @@ async fn missing_policy() {
     let old = e.read_envelope(id).await;
     let mut tx = e.store.begin().await.unwrap();
     let (_, marker) = tx
-        .versioned_envelope(e.a.id, id, &e.admin_viewer())
+        .versioned_envelope(
+            e.a.id,
+            id,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();

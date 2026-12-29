@@ -26,6 +26,8 @@ async fn rights_matrix() {
     let e = env().await;
     let viewer = e.add_user("Viewer", "viewer@example.test").await;
     let closed = e.add_user("Closed", "closed@example.test").await;
+    let invited = e.add_user("Invited", "invited@example.test").await;
+    e.add_member(invited.id, e.a.id, Builtin::Sender).await;
     let stranger = e.add_user("Stranger", "stranger@example.test").await;
     e.add_member(viewer.id, e.a.id, Builtin::Viewer).await;
     e.add_member(closed.id, e.a.id, Builtin::Admin).await;
@@ -34,6 +36,9 @@ async fn rights_matrix() {
     let mut member = tx.memberships_for_user(closed.id).await.unwrap().remove(0);
     member.status = MemberStatus::Closed;
     tx.upsert_membership(&member).await.unwrap();
+    let mut pending = tx.memberships_for_user(invited.id).await.unwrap().remove(0);
+    pending.status = MemberStatus::Invited;
+    tx.upsert_membership(&pending).await.unwrap();
     tx.commit().await.unwrap();
     let probe = Router::new()
         .route(
@@ -129,6 +134,31 @@ async fn rights_matrix() {
         (CustomFieldsPutCustomFields, Some(Right::Send)),
         (DocumentsDeleteDocuments, Some(Right::Send)),
         (DocumentsGetDocuments, None),
+        (TemplatesPostTemplates, Some(Right::Send)),
+        (TemplatesGetTemplates, None),
+        (TemplatesGetTemplate, None),
+        (TemplatesPutTemplate, Some(Right::Send)),
+        (DocumentsGetTemplateDocuments, None),
+        (DocumentsPutTemplateDocuments, Some(Right::Upload)),
+        (DocumentsDeleteTemplateDocuments, Some(Right::Send)),
+        (DocumentsGetTemplateDocument, None),
+        (DocumentsPutTemplateDocument, Some(Right::Upload)),
+        (RecipientsGetTemplateRecipients, None),
+        (RecipientsPostTemplateRecipients, Some(Right::Send)),
+        (RecipientsPutTemplateRecipients, Some(Right::Send)),
+        (RecipientsDeleteTemplateRecipients, Some(Right::Send)),
+        (RecipientsDeleteTemplateRecipient, Some(Right::Send)),
+        (RecipientsGetTemplateRecipientTabs, None),
+        (RecipientsPostTemplateRecipientTabs, Some(Right::Send)),
+        (RecipientsPutTemplateRecipientTabs, Some(Right::Send)),
+        (RecipientsDeleteTemplateRecipientTabs, Some(Right::Send)),
+        (TabsGetTemplateDocumentTabs, None),
+        (CustomFieldsGetTemplateCustomFields, None),
+        (CustomFieldsPostTemplateCustomFields, Some(Right::Send)),
+        (CustomFieldsPutTemplateCustomFields, Some(Right::Send)),
+        (CustomFieldsDeleteTemplateCustomFields, Some(Right::Send)),
+        (PagesGetTemplatePageImages, None),
+        (PagesGetTemplatePageImage, None),
         (DocumentsPutDocuments, Some(Right::Upload)),
         (DocumentsGetDocument, None),
         (DocumentsPutDocument, Some(Right::Upload)),
@@ -222,6 +252,13 @@ async fn rights_matrix() {
         ),
     ];
     assert_eq!(expected.len(), signxline_api::ROUTES.len());
+    for (_, _, op) in signxline_api::ROUTES {
+        assert_eq!(
+            expected.iter().filter(|(listed, _)| listed == op).count(),
+            1,
+            "{op:?}"
+        );
+    }
     let token = e.token_a(&e.admin_a).await;
     // Derive the test table from the public paths, independently of access::for_others.
     for level in ["none", "manage", "edit", "send"] {
@@ -270,9 +307,16 @@ async fn rights_matrix() {
             );
         }
     }
-    for (i, user) in [&e.admin_a, &e.sender_a, &viewer, &closed, &stranger]
-        .into_iter()
-        .enumerate()
+    for (i, user) in [
+        &e.admin_a,
+        &e.sender_a,
+        &viewer,
+        &closed,
+        &stranger,
+        &invited,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let token = e.token_a(user).await;
         for (op, right) in expected {
@@ -286,6 +330,7 @@ async fn rights_matrix() {
                 true,
                 right != Some(Right::Admin),
                 right.is_none(),
+                false,
                 false,
                 false,
             ][i];
@@ -344,8 +389,32 @@ async fn a_right_taken_before_the_commit() {
         .await;
     let update = format!("/envelopes/{id}");
     let recipient = format!("{update}/views/recipient");
+    let (_, _, created) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(account, "/templates"),
+            Some(&token),
+            Some(&json!({"name":"Original"})),
+        )
+        .await;
+    let template = created["templateId"].as_str().unwrap();
+    let edit = format!("/templates/{template}");
+    let docs = format!("{edit}/documents");
     for (method, path, body) in [
         (Method::POST, "/envelopes", json!({"status":"created"})),
+        (Method::POST, "/templates", json!({"name":"NDA"})),
+        (Method::PUT, &edit, json!({"name":"Edited"})),
+        (
+            Method::PUT,
+            &docs,
+            json!({"documents":[common::inline_doc(1,&common::pdf(100))]}),
+        ),
+        (
+            Method::PUT,
+            "/folders/recyclebin",
+            json!({"envelopeIds":[template]}),
+        ),
         (Method::PUT, &update, json!({"emailSubject":"Edited"})),
         (Method::POST, "/bulk_send_lists", json!({"name":"Team"})),
         (Method::POST, "/views/console", json!({})),

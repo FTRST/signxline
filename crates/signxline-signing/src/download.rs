@@ -127,7 +127,11 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         None
     };
     let viewer = Viewer::new(UserId::new(), true);
-    if !tx.lock_envelope(a, &viewer, id).await.map_err(fault)? {
+    if !tx
+        .lock_envelope(a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .map_err(fault)?
+    {
         return Err(gone);
     }
     match signxline_api::timers::expire_if_due(&mut *tx, &s.api, a, id).await? {
@@ -139,7 +143,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         }
     }
     let e = tx
-        .get_envelope(a, id, &viewer)
+        .get_envelope(a, id, &viewer, signxline_store::EnvelopeKind::Envelope)
         .await
         .map_err(fault)?
         .ok_or(gone.clone())?;
@@ -162,7 +166,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         }
         DownloadTarget::Recipient { guid, version } => {
             let r = tx
-                .recipients(a, &viewer, id)
+                .recipients(a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(fault)?
                 .into_iter()

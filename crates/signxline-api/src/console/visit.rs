@@ -102,7 +102,14 @@ async fn admit(
         owner: held.owner,
         scope: held.scope,
     };
-    let row = tx.get_envelope(account, target, &viewer).await;
+    let row = tx
+        .get_envelope(
+            account,
+            target,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     let row = row
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -286,7 +293,14 @@ pub(super) async fn reaches(
         return Ok(true);
     }
     let viewer = Viewer::new(user, rights.has(signxline_core::rights::Right::Admin));
-    let row = tx.get_envelope(account, target, &viewer).await;
+    let row = tx
+        .get_envelope(
+            account,
+            target,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     Ok(row.map_err(store_error)?.is_some())
 }
 

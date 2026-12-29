@@ -368,7 +368,12 @@ pub(super) async fn authorize_console(
         let id = account.as_ref().ok_or(ApiError::UserLacksPermissions)?.id;
         if !ctx
             .tx
-            .lock_envelope(id, &viewer, envelope)
+            .lock_envelope(
+                id,
+                &viewer,
+                envelope,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
         {

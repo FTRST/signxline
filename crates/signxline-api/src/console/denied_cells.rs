@@ -95,6 +95,7 @@ use signxline_store::{Detach, EnvelopeRow, TabKind, TabOrigin, TabPosition, TabR
 fn draft() -> Fresh {
     let now = time::OffsetDateTime::UNIX_EPOCH;
     Fresh {
+        template: None,
         steps: vec![],
         access: vec![],
         workflow: None,
@@ -123,6 +124,7 @@ fn draft() -> Fresh {
             voided_reason: None,
             purge_state: String::new(),
             transform_pdf_fields: false,
+            kind: signxline_store::EnvelopeKind::Envelope,
         },
         recipients: vec![],
         documents: vec![],

@@ -112,7 +112,12 @@ pub(crate) async fn create_recipient_view(
     let held = caller.hold(&mut *tx).await?;
     // Until the commit nobody changes the recipient, and the trail can't fork.
     let visible = tx
-        .lock_envelope(writer.account.id, &writer.viewer, envelope_id)
+        .lock_envelope(
+            writer.account.id,
+            &writer.viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     if !visible {

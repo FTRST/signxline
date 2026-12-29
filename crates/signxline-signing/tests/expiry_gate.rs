@@ -396,7 +396,12 @@ async fn waiting_requests() {
             let mut holder = s.env.store.begin().await.unwrap();
             assert!(
                 holder
-                    .lock_envelope(s.env.a.id, &s.env.admin_viewer(), id)
+                    .lock_envelope(
+                        s.env.a.id,
+                        &s.env.admin_viewer(),
+                        id,
+                        signxline_store::EnvelopeKind::Envelope
+                    )
                     .await
                     .unwrap()
             );

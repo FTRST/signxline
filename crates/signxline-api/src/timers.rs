@@ -155,6 +155,7 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             .ok_or(ApiError::Internal)?;
         let writer = Writer::system(account);
         let target = Target {
+            kind: signxline_store::EnvelopeKind::Envelope,
             state,
             writer: &writer,
             envelope_id: k.envelope,
@@ -162,7 +163,12 @@ pub async fn run_due(state: &ApiState, row: &DueRow) -> Result<(), ApiError> {
             client_ip: None,
         };
         let envelope = tx
-            .get_envelope(k.account, k.envelope, &target.viewer())
+            .get_envelope(
+                k.account,
+                k.envelope,
+                &target.viewer(),
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or(ApiError::Internal)?;
@@ -230,7 +236,12 @@ pub(crate) async fn expire_for_read(
         .map_err(store_error)?
         .is_some_and(|p| p.expires_at.is_some())
         && tx
-            .lock_envelope(account, &caller.viewer, id)
+            .lock_envelope(
+                account,
+                &caller.viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
         && expire_if_due(&mut *tx, state, account, id).await? == Gate::Expired
@@ -276,6 +287,7 @@ async fn expire_at(
             .ok_or(ApiError::Internal)?,
     );
     let target = Target {
+        kind: signxline_store::EnvelopeKind::Envelope,
         state,
         writer: &writer,
         envelope_id: id,
@@ -350,7 +362,12 @@ async fn locked<'a>(
     use crate::write::WriteError;
     let viewer = signxline_store::Viewer::new(signxline_core::UserId::new(), true);
     if !tx
-        .lock_envelope(at.account, &viewer, at.envelope)
+        .lock_envelope(
+            at.account,
+            &viewer,
+            at.envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
     {

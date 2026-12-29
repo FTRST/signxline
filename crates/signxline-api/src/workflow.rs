@@ -302,7 +302,10 @@ pub(crate) async fn bind(
     steps: &mut [StepRow],
 ) -> Result<(), ApiError> {
     let (a, v, id) = (target.account().id, target.viewer(), target.envelope_id);
-    let rows = tx.recipients(a, &v, id).await.map_err(store_error)?;
+    let rows = tx
+        .recipients(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .map_err(store_error)?;
     let slot = open_slot(steps)?;
     let mut nobody = rows
         .iter()
@@ -314,7 +317,15 @@ pub(crate) async fn bind(
     }
     for step in &mut *steps {
         if let Some(mut routing) = Routing::of(step)? {
-            let tabs = tx.tabs(a, &v, id, &Default::default()).await;
+            let tabs = tx
+                .tabs(
+                    a,
+                    &v,
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                    &Default::default(),
+                )
+                .await;
             routing.bind(step.routing_order, &rows, &tabs.map_err(store_error)?)?;
             routing.store(step)?;
             tx.save_steps(a, id, generation, steps)

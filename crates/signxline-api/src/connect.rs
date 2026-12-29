@@ -542,6 +542,7 @@ pub(crate) async fn enqueue(
                 &target.viewer(),
                 envelope_id,
                 &now.documents,
+                signxline_store::EnvelopeKind::Envelope,
             )
             .await?;
             Some(crate::documents::response_with_pages(
@@ -565,8 +566,14 @@ pub(crate) async fn enqueue(
             && let Some(recipients) = summary.recipients.as_mut()
         {
             let viewer = target.viewer();
-            let (tabs, sources) =
-                crate::tabs::read_all_as(&mut *tx, account, &viewer, envelope_id).await?;
+            let (tabs, sources) = crate::tabs::read_all_as(
+                &mut *tx,
+                account,
+                &viewer,
+                envelope_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await?;
             crate::tabs::embed(recipients, &now.recipients, &tabs, &sources)?;
         }
         let mut summary = to_json(&summary)?;

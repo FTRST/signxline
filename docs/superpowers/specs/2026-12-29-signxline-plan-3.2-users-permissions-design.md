@@ -23,7 +23,7 @@ Goals:
 - Accounts that change nothing work as they do today.
 
 Out of scope: sign-up (3.6), sign-in through another identity provider (3.1), signing
-groups (3.3), templates and their sharing (2.1), a page for user administration in the
+groups (3.3), template sharing, a page for user administration in the
 console, and delegated signing.
 
 ## 2. Contract and evidence
@@ -381,8 +381,11 @@ The maintainer approved these six on 2026-12-29:
 
 ## 11. Overlap
 
-- 2.1 (claimed): `allowedTemplateAccess` is kept until templates exist. The rights table
-  gets rows for the template operations from whichever lands second.
+- 2.1 (D-0329). Members read their own templates and admins read all.
+  Writes need Send and uploads also need Upload. Check envelope creation
+  rights before reading templates, counting only documents the request supplies.
+  Delegates cannot access or use stored templates. `allowedTemplateAccess`
+  remains stored without effect. Migration 0028 follows 0027_templates.sql.
 - 3.1: finds users by address and must respect membership states.
 - 3.3: signing groups are separate from these groups.
 - 3.6: can use the activation tokens for sign-up.

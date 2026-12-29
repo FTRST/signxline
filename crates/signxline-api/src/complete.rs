@@ -109,7 +109,11 @@ pub(crate) async fn progress(
 
 async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>, trial: bool) -> Result<Option<Input>> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
-    ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
+    ensure!(
+        tx.lock_envelope(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+            .await?,
+        "missing envelope"
+    );
     let fresh = Fresh::read(tx, t).await?;
     if fresh.failed() || (!trial && !fresh.state().all_acted()) {
         return Ok(None);
@@ -133,7 +137,9 @@ pub(crate) async fn inputs(
         .get_user(fresh.envelope.sender_user_id)
         .await?
         .context("missing sender")?;
-    let events = tx.audit_events(a, &v, id).await?;
+    let events = tx
+        .audit_events(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await?;
     crate::audit::check_chain(id, &events)?;
     let mut delegated = vec![];
     let mut views = BTreeMap::new();
@@ -167,7 +173,15 @@ pub(crate) async fn inputs(
         .into_iter()
         .next_back()
         .context("empty audit chain")?;
-    fresh.tabs = tx.tabs(a, &v, id, &Default::default()).await?;
+    fresh.tabs = tx
+        .tabs(
+            a,
+            &v,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
+        .await?;
     fresh.tabs.retain(|tab| {
         trial
             || fresh
@@ -185,7 +199,9 @@ pub(crate) async fn inputs(
         }),
         "tab without a document"
     );
-    let prep = tx.document_preps(a, &v, id).await?;
+    let prep = tx
+        .document_preps(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+        .await?;
     ensure!(!fresh.documents.is_empty(), "no documents");
     let mut documents = Vec::new();
     for d in &fresh.documents {
@@ -198,7 +214,15 @@ pub(crate) async fn inputs(
             .get_blob_meta(a, blob)
             .await?
             .context("missing working copy")?;
-        let pages = tx.pages(a, &v, id, d.document_id).await?;
+        let pages = tx
+            .pages(
+                a,
+                &v,
+                id,
+                d.document_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await?;
         ensure!(
             fresh.envelope.status == EnvelopeStatus::Created || !pages.is_empty(),
             "document {} has no pages",
@@ -309,15 +333,23 @@ pub async fn complete(
             let files = build.files(&input, &projected, &mut blobs).await?;
             let mut tx = state.store.begin().await?;
             let (a, v) = (t.account().id, t.viewer());
-            ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
+            ensure!(
+                tx.lock_envelope(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+                    .await?,
+                "missing envelope"
+            );
             let row = tx
-                .get_envelope(a, id, &v)
+                .get_envelope(a, id, &v, signxline_store::EnvelopeKind::Envelope)
                 .await?
                 .context("missing envelope")?;
             if row.version != input.fresh.envelope.version
                 || tx.workflow(a, id).await? != input.fresh.workflow
                 || tx.load_steps(a, id).await? != input.fresh.steps
-                || tx.last_audit_event(a, &v, id).await?.as_ref() != Some(&input.head)
+                || tx
+                    .last_audit_event(a, &v, id, signxline_store::EnvelopeKind::Envelope)
+                    .await?
+                    .as_ref()
+                    != Some(&input.head)
             {
                 tx.rollback().await?;
                 return Ok(None);
@@ -347,7 +379,11 @@ pub async fn complete(
                 "lost envelope"
             );
             for r in recipients(&input.fresh, &change.state)? {
-                ensure!(tx.update_recipient(a, &v, id, &r).await?, "lost recipient");
+                ensure!(
+                    tx.update_recipient(a, &v, id, &r, signxline_store::EnvelopeKind::Envelope)
+                        .await?,
+                    "lost recipient"
+                );
             }
             for meta in &blobs {
                 tx.insert_blob_meta(meta).await?
@@ -355,7 +391,11 @@ pub async fn complete(
             tx.insert_sealed_files(&files).await?;
             let sealed = event(&t, &completed, "files_sealed", hashes(&files))?;
             for e in [&completed, &sealed] {
-                ensure!(tx.append_audit_event(a, &v, e).await?, "audit write failed")
+                ensure!(
+                    tx.append_audit_event(a, &v, e, signxline_store::EnvelopeKind::Envelope)
+                        .await?,
+                    "audit write failed"
+                )
             }
             queue(&mut *tx, &t, &input).await?;
             crate::connect::enqueue(
@@ -432,10 +472,24 @@ pub async fn verify(store: &dyn Store, blobs: &Blobs, id: EnvelopeId) -> Result<
     let mut tx = store.begin().await?;
     let account = owner(&mut *tx, id).await?;
     let viewer = Writer::system(account.clone()).viewer();
-    let events = tx.audit_events(account.id, &viewer, id).await?;
+    let events = tx
+        .audit_events(
+            account.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await?;
     crate::audit::check_chain(id, &events)?;
     let files = tx.sealed_files(id).await?;
-    let docs = tx.documents(account.id, &viewer, id).await?;
+    let docs = tx
+        .documents(
+            account.id,
+            &viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await?;
     let sealed = events
         .windows(2)
         .find(|pair| {
@@ -1273,6 +1327,7 @@ pub(crate) async fn keep_values(
             t.account().id,
             &t.viewer(),
             t.envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
             &Default::default(),
         )
         .await
@@ -1295,9 +1350,15 @@ pub(crate) async fn keep_values(
         if let std::collections::btree_map::Entry::Vacant(entry) = pages.entry(doc) {
             entry.insert(areas(
                 &all,
-                &tx.pages(t.account().id, &t.viewer(), t.envelope_id, doc)
-                    .await
-                    .map_err(store_error)?,
+                &tx.pages(
+                    t.account().id,
+                    &t.viewer(),
+                    t.envelope_id,
+                    doc,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
+                .await
+                .map_err(store_error)?,
             ));
         }
         let items = layout_values(
@@ -1411,7 +1472,7 @@ async fn charge(
 ) -> Result<(), ApiError> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     let mut prep = tx
-        .envelope_prep(a, &v, id)
+        .envelope_prep(a, &v, id, signxline_store::EnvelopeKind::Envelope)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
@@ -1420,7 +1481,13 @@ async fn charge(
     };
     let mut budget = Budget { left: left as u64 };
     let all = tx
-        .tabs(a, &v, id, &Default::default())
+        .tabs(
+            a,
+            &v,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+            &Default::default(),
+        )
         .await
         .map_err(store_error)?;
     let mut used = std::collections::BTreeSet::new();
@@ -1467,7 +1534,13 @@ pub(crate) async fn save_budget(
     prep: &signxline_store::EnvelopePrepRow,
 ) -> Result<(), ApiError> {
     if !tx
-        .set_envelope_prep(t.account().id, &t.viewer(), t.envelope_id, prep)
+        .set_envelope_prep(
+            t.account().id,
+            &t.viewer(),
+            t.envelope_id,
+            prep,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
     {

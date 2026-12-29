@@ -161,7 +161,12 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
     // The server itself sees every envelope.
     let viewer = Viewer::new(UserId::new(), true);
     if !tx
-        .lock_envelope(account.id, &viewer, place.envelope)
+        .lock_envelope(
+            account.id,
+            &viewer,
+            place.envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await?
     {
         return Ok(None);
@@ -170,11 +175,26 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
     let Some(place) = tx.mail_place(id).await? else {
         return Ok(None);
     };
-    let Some(envelope) = tx.get_envelope(account.id, place.envelope, &viewer).await? else {
+    let Some(envelope) = tx
+        .get_envelope(
+            account.id,
+            place.envelope,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await?
+    else {
         return Ok(None);
     };
     Ok(Some(Held {
-        recipients: tx.recipients(account.id, &viewer, place.envelope).await?,
+        recipients: tx
+            .recipients(
+                account.id,
+                &viewer,
+                place.envelope,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await?,
         mail: place.mail,
         same_address: place.same_address,
         invited: tx.invited_recipients(account.id, place.envelope).await?,

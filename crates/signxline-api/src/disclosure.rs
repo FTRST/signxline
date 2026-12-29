@@ -455,13 +455,23 @@ async fn for_recipient(
     let account = caller.account.id;
     let viewer = caller.viewer;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    tx.get_envelope(account, envelope_id, &viewer)
-        .await
-        .map_err(store_error)?
-        .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    tx.get_envelope(
+        account,
+        envelope_id,
+        &viewer,
+        signxline_store::EnvelopeKind::Envelope,
+    )
+    .await
+    .map_err(store_error)?
+    .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let id = caller_id(raw).map_err(|_| not_on_envelope())?;
     let recipients = tx
-        .recipients(account, &viewer, envelope_id)
+        .recipients(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     if !recipients.iter().any(|r| r.recipient_id == id) {

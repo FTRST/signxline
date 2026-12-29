@@ -66,6 +66,10 @@ pub const ALL_CODES: &[&str] = &[
     "UNSUPPORTED_FILE_TYPE",
     "REQUEST_TOO_LARGE",
     "NOT_IMPLEMENTED_IN_THIS_RELEASE",
+    // Plan 2.1 (D-0217): the public pages list no code for a missing template.
+    "TEMPLATE_DOES_NOT_EXIST",
+    // Listed on the troubleshooting page (Plan 2.1 spec §5.1).
+    "INVALID_USERNAME_FOR_RECIPIENT",
 ];
 
 /// The code [`ApiError::Internal`] and [`ApiError::Busy`] report through
@@ -95,6 +99,10 @@ pub enum ApiError {
     /// `ENVELOPE_DOES_NOT_EXIST`: no such envelope, or one the caller may
     /// not see (spec §7.3, D-0130).
     EnvelopeDoesNotExist,
+    /// `TEMPLATE_DOES_NOT_EXIST`, `404`: no such template, or one the caller
+    /// may not see (Plan 2.1 spec §4, D-0217). Ours: the public pages list
+    /// no code.
+    TemplateDoesNotExist,
     /// `ENVELOPE_INVALID_STATUS`: the envelope's status does not allow the
     /// operation.
     EnvelopeInvalidStatus,
@@ -110,6 +118,12 @@ pub enum ApiError {
     /// `INVALID_EMAIL_ADDRESS_FOR_RECIPIENT`, with the recipient's ID (never
     /// the address).
     InvalidEmailAddressForRecipient {
+        recipient_id: String,
+    },
+    /// `INVALID_USERNAME_FOR_RECIPIENT`, with the template recipient's ID:
+    /// a role with an address and no name, a required role without either,
+    /// or a name that isn't the template's (Plan 2.1 spec §5.1).
+    InvalidUserNameForRecipient {
         recipient_id: String,
     },
     /// `ENVELOPE_HAS_DUPLICATE_RECIPIENTS`.
@@ -263,6 +277,7 @@ impl ApiError {
     pub fn code(&self) -> &'static str {
         match self {
             ApiError::EnvelopeDoesNotExist => "ENVELOPE_DOES_NOT_EXIST",
+            ApiError::TemplateDoesNotExist => "TEMPLATE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
             ApiError::InvalidSetting(_)
@@ -272,6 +287,7 @@ impl ApiError {
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
             }
+            ApiError::InvalidUserNameForRecipient { .. } => "INVALID_USERNAME_FOR_RECIPIENT",
             ApiError::EnvelopeHasDuplicateRecipients => "ENVELOPE_HAS_DUPLICATE_RECIPIENTS",
             ApiError::DocumentDoesNotExist { .. } => "DOCUMENT_DOES_NOT_EXIST",
             ApiError::DocumentUploadNotAllowed => "DOCUMENT_UPLOAD_NOT_ALLOWED",
@@ -347,7 +363,7 @@ impl ApiError {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
             ApiError::UserLacksPermissions => StatusCode::FORBIDDEN,
             ApiError::UserNotFound => StatusCode::BAD_REQUEST,
-            ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
+            ApiError::ResourceNotFound | ApiError::TemplateDoesNotExist => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -364,6 +380,7 @@ impl ApiError {
             | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
+            | ApiError::InvalidUserNameForRecipient { .. }
             | ApiError::EnvelopeHasDuplicateRecipients
             | ApiError::DocumentDoesNotExist { .. }
             | ApiError::DocumentUploadNotAllowed
@@ -436,6 +453,7 @@ impl ApiError {
             ApiError::BulkSendMaxCopiesExceeded => "The list contains too many copies.".to_owned(),
             ApiError::WorkflowUpdateNotAllowed => "The workflow cannot be updated now.".to_owned(),
             ApiError::EnvelopeDoesNotExist => "The envelope does not exist.".to_owned(),
+            ApiError::TemplateDoesNotExist => "The template does not exist.".to_owned(),
             ApiError::EnvelopeInvalidStatus => {
                 "The envelope's status does not allow this operation.".to_owned()
             }
@@ -455,6 +473,9 @@ impl ApiError {
             }
             ApiError::InvalidEmailAddressForRecipient { recipient_id } => {
                 format!("Recipient {recipient_id} has an email address that is not valid.")
+            }
+            ApiError::InvalidUserNameForRecipient { recipient_id } => {
+                format!("Recipient {recipient_id} has no user name, or not the template's.")
             }
             ApiError::EnvelopeHasDuplicateRecipients => {
                 "The envelope names a recipient ID more than once.".to_owned()

@@ -9,6 +9,7 @@ use signxline_core::UserId;
 use tower::ServiceExt;
 on_both_databases! {
     mixed_batches,
+templates_are_personal,
     the_published_table,
     sign_is_refused,
     an_unknown_principal_looks_the_same,
@@ -635,5 +636,57 @@ async fn unavailable_users() {
             assert_eq!(s, 400, "{answer}");
             assert_eq!(answer["errorCode"], "USER_NOT_FOUND");
         }
+    }
+}
+async fn templates_are_personal() {
+    let e = env().await;
+    let owner = e.token_a(&e.sender_a).await;
+    let agent = e.token_a(&e.admin_a).await;
+    let (_, _, v) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&owner),
+            Some(&json!({"name":"Private"})),
+        )
+        .await;
+    let id = v["templateId"].as_str().unwrap();
+    assert_eq!(grant(&e, e.admin_a.id, "Send").await.0, 201);
+    let (s, v) = write(
+        &e,
+        &agent,
+        Method::POST,
+        "/envelopes",
+        json!({"status":"created"}),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    let draft = v["envelopeId"].as_str().unwrap();
+    let (_, items) = act(&e, &agent, &[e.sender_a.id.to_string()], "/folders/draft").await;
+    let items = String::from_utf8(items).unwrap();
+    assert!(items.contains(draft) && !items.contains(id));
+    for body in [
+        json!({"templateId":id}),
+        json!({"templateId":signxline_core::EnvelopeId::new()}),
+        json!({"compositeTemplates":[{"serverTemplates":[{"sequence":"1","templateId":id}]}]}),
+    ] {
+        let (s, v) = write(&e, &agent, Method::POST, "/envelopes", body).await;
+        assert_eq!(s, 403, "{v}");
+        assert_eq!(v["errorCode"], "USER_LACKS_PERMISSIONS");
+    }
+    for (item, want) in [(id, 403), (draft, 200)] {
+        assert_eq!(
+            write(
+                &e,
+                &agent,
+                Method::PUT,
+                "/folders/recyclebin",
+                json!({"envelopeIds":[item]})
+            )
+            .await
+            .0,
+            want
+        );
     }
 }

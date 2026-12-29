@@ -461,7 +461,12 @@ async fn declined_cannot_read() {
     let mut tx = s.env.store.begin().await.unwrap();
     let viewer = s.env.admin_viewer();
     let mut row = tx
-        .get_envelope(s.env.a.id, id, &viewer)
+        .get_envelope(
+            s.env.a.id,
+            id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();

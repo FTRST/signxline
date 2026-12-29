@@ -124,16 +124,28 @@ pub async fn completion_candidates(store: Arc<dyn Store>) {
         let mut r = recipient(e.id, 1, 1);
         r.kind = kind;
         assert!(
-            tx.insert_recipient(t.account.id, &t.sender(), e.id, &r)
-                .await
-                .unwrap()
+            tx.insert_recipient(
+                t.account.id,
+                &t.sender(),
+                e.id,
+                &r,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         let mut done = recipient(e.id, 2, 1);
         done.status = RecipientStatus::Completed;
         assert!(
-            tx.insert_recipient(t.account.id, &t.sender(), e.id, &done)
-                .await
-                .unwrap()
+            tx.insert_recipient(
+                t.account.id,
+                &t.sender(),
+                e.id,
+                &done,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         tx.commit().await.unwrap();
         if status != EnvelopeStatus::Delivered || kind != RecipientKind::CarbonCopy {

@@ -212,6 +212,7 @@ async fn independent_children() {
                 e.a.id,
                 &signxline_store::Viewer::new(e.sender_a.id, false),
                 id,
+                signxline_store::EnvelopeKind::Envelope,
                 &Default::default(),
             )
             .await
@@ -599,8 +600,26 @@ async fn prepared_workflow() {
                 .is_some()
         );
         let viewer = signxline_store::Viewer::new(e.sender_a.id, false);
-        let pages = tx.pages(e.a.id, &viewer, source, 1).await.unwrap();
-        let copied = tx.pages(e.a.id, &viewer, child, 1).await.unwrap();
+        let pages = tx
+            .pages(
+                e.a.id,
+                &viewer,
+                source,
+                1,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap();
+        let copied = tx
+            .pages(
+                e.a.id,
+                &viewer,
+                child,
+                1,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
+            .unwrap();
         assert_ne!(pages[0].page_id, copied[0].page_id);
         tx.rollback().await.unwrap();
         assert_eq!(e.read_envelope(child).await.status.as_str(), "sent");

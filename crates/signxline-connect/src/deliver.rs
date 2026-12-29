@@ -337,7 +337,15 @@ impl Deliverer {
                 };
                 let mut files = vec![];
                 if settings.wants_documents() {
-                    for row in tx.documents(account_id, &viewer, envelope_id).await? {
+                    for row in tx
+                        .documents(
+                            account_id,
+                            &viewer,
+                            envelope_id,
+                            signxline_store::EnvelopeKind::Envelope,
+                        )
+                        .await?
+                    {
                         let (blob, size) = attachment(
                             snapshot,
                             &sealed,

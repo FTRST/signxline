@@ -186,7 +186,12 @@ async fn assert_refused(e: &Env, got: &(StatusCode, Value), status: StatusCode, 
 async fn read_envelope(e: &Env, id: EnvelopeId) -> EnvelopeRow {
     let mut tx = e.store.begin().await.unwrap();
     let row = tx
-        .get_envelope(e.a.id, id, &e.admin_viewer())
+        .get_envelope(
+            e.a.id,
+            id,
+            &e.admin_viewer(),
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -196,7 +201,15 @@ async fn read_envelope(e: &Env, id: EnvelopeId) -> EnvelopeRow {
 
 async fn read_recipients(e: &Env, id: EnvelopeId) -> Vec<RecipientRow> {
     let mut tx = e.store.begin().await.unwrap();
-    let rows = tx.recipients(e.a.id, &e.admin_viewer(), id).await.unwrap();
+    let rows = tx
+        .recipients(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     rows
 }
@@ -204,7 +217,15 @@ async fn read_recipients(e: &Env, id: EnvelopeId) -> Vec<RecipientRow> {
 /// The stored documents' IDs and decrypted contents.
 async fn stored_documents(e: &Env, id: EnvelopeId) -> Vec<(u32, Vec<u8>)> {
     let mut tx = e.store.begin().await.unwrap();
-    let docs = tx.documents(e.a.id, &e.admin_viewer(), id).await.unwrap();
+    let docs = tx
+        .documents(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let mut out = Vec::new();
     for doc in docs {
         let meta = tx
@@ -228,7 +249,12 @@ async fn audit_actions(e: &Env, id: EnvelopeId) -> Vec<String> {
 async fn audit_records(e: &Env, id: EnvelopeId) -> Vec<AuditRecord> {
     let mut tx = e.store.begin().await.unwrap();
     let events = tx
-        .audit_events(e.a.id, &e.admin_viewer(), id)
+        .audit_events(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -513,8 +539,15 @@ async fn cancelled_commit_keeps_blobs() {
             e.a.id,
             &e.admin_viewer(),
             &EnvelopeFilter {
+                kind: signxline_store::EnvelopeKind::Envelope,
+                newest_first: false,
+                from: None,
+                to: None,
+                statuses: None,
+                ids: None,
+                folders: None,
+                start: 0,
                 count: 10,
-                ..EnvelopeFilter::default()
             },
         )
         .await
@@ -787,6 +820,21 @@ async fn refused_fields_name_the_field() {
                 _ => body["recipients"]["signers"][0][field] = value,
             }
             let got = create(&e, &token, &body).await;
+            if matches!(field, "templateId" | "templateRoles" | "compositeTemplates")
+                && i <= 3
+                && !body[field].is_null()
+            {
+                // Read as a request made from templates (Plan 2.1 spec §5,
+                // §6), where `[]` names none.
+                assert_refused(
+                    &e,
+                    &got,
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_REQUEST_PARAMETER",
+                )
+                .await;
+                continue;
+            }
             assert_refused(
                 &e,
                 &got,
@@ -812,16 +860,11 @@ async fn refused_fields_name_the_field() {
         )
         .await;
     }
-    // In a multipart definition, before any part is read.
+    // A multipart definition is read as one made from templates too (Plan
+    // 2.1 spec §6): its template is looked for before any part is read.
     let definition = json!({"templateId": "x", "documents": [listed(1)]});
     let got = create_multipart(&e, &token, multipart(&definition, &[(&part(1), &pdf(100))])).await;
-    assert_refused(
-        &e,
-        &got,
-        StatusCode::BAD_REQUEST,
-        "NOT_IMPLEMENTED_IN_THIS_RELEASE",
-    )
-    .await;
+    assert_refused(&e, &got, StatusCode::NOT_FOUND, "TEMPLATE_DOES_NOT_EXIST").await;
 }
 
 /// Fields refused only when their value asks for something: named, and
@@ -919,7 +962,12 @@ async fn ignored_fields_accepted_and_logged_once() {
 async fn read_stamping(e: &Env, id: EnvelopeId) -> bool {
     let mut tx = e.store.begin().await.unwrap();
     let prep = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -1545,8 +1593,16 @@ impl Replacer {
             .await
             .unwrap();
         let mut tx = self.store.begin().await.unwrap();
-        let row = tx.get_envelope(account, id, viewer).await.unwrap().unwrap();
-        let mut document = tx.documents(account, viewer, id).await.unwrap().remove(0);
+        let row = tx
+            .get_envelope(account, id, viewer, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut document = tx
+            .documents(account, viewer, id, signxline_store::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .remove(0);
         tx.insert_blob_meta(&meta).await.unwrap();
         document.blob_id = meta.id;
         document.size = meta.size;
@@ -1557,7 +1613,13 @@ impl Replacer {
                 .unwrap()
         );
         let old = tx
-            .replace_document(account, viewer, id, &document)
+            .replace_document(
+                account,
+                viewer,
+                id,
+                &document,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1816,7 +1878,15 @@ async fn send_with_a_lost_blob_is_500() {
     let token = e.token_a(&e.sender_a).await;
     let id = create_one(&e, &token, "created").await;
     let mut tx = e.store.begin().await.unwrap();
-    let docs = tx.documents(e.a.id, &e.admin_viewer(), id).await.unwrap();
+    let docs = tx
+        .documents(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     let meta = tx
         .get_blob_meta(e.a.id, docs[0].blob_id)
         .await
@@ -2410,6 +2480,7 @@ async fn deleted_draft_is_read_only() {
 /// at `at`.
 fn sent_row(e: &Env, sender: UserId, at: OffsetDateTime) -> EnvelopeRow {
     EnvelopeRow {
+        kind: signxline_store::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: e.a.id,
         sender_user_id: sender,
@@ -3262,9 +3333,15 @@ async fn field_of(e: &Env, id: EnvelopeId, recipient_id: u32) -> uuid::Uuid {
     };
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.insert_tab(e.a.id, &e.admin_viewer(), id, &tab)
-            .await
-            .unwrap()
+        tx.insert_tab(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &tab,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     tab.tab_id.0
@@ -3285,7 +3362,16 @@ async fn final_values_go_into_the_signers_tabs() {
     let tabs = async || {
         let mut tx = e.store.begin().await.unwrap();
         let all = TabFilter::default();
-        let tabs = tx.tabs(e.a.id, &e.admin_viewer(), id, &all).await.unwrap();
+        let tabs = tx
+            .tabs(
+                e.a.id,
+                &e.admin_viewer(),
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+                &all,
+            )
+            .await
+            .unwrap();
         tx.rollback().await.unwrap();
         tabs
     };
@@ -3439,9 +3525,23 @@ async fn the_sweep_takes_the_images_of_a_former_person() {
         let viewer = e.admin_viewer();
         let mut tx = e.store.begin().await.unwrap();
         let done = if removed {
-            tx.delete_recipient(e.a.id, &viewer, id, 1).await
+            tx.delete_recipient(
+                e.a.id,
+                &viewer,
+                id,
+                1,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
         } else {
-            tx.update_recipient(e.a.id, &viewer, id, &row).await
+            tx.update_recipient(
+                e.a.id,
+                &viewer,
+                id,
+                &row,
+                signxline_store::EnvelopeKind::Envelope,
+            )
+            .await
         };
         assert!(done.unwrap());
         tx.commit().await.unwrap();
@@ -3458,7 +3558,15 @@ async fn set_first(e: &Env, id: EnvelopeId, change: impl FnOnce(&mut RecipientRo
     change(&mut row);
     let v = e.admin_viewer();
     let mut tx = e.store.begin().await.unwrap();
-    let done = tx.update_recipient(e.a.id, &v, id, &row).await;
+    let done = tx
+        .update_recipient(
+            e.a.id,
+            &v,
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(done.unwrap());
     tx.commit().await.unwrap();
 }
@@ -3882,9 +3990,15 @@ async fn replacing_a_recipient_discards_their_image() {
     let image = fill_in(&e, &writer).await;
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.update_recipient(e.a.id, &e.admin_viewer(), id, &original)
-            .await
-            .unwrap()
+        tx.update_recipient(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &original,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     let path = e.blob_dir.join(&image.storage_key);

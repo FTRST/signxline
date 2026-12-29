@@ -36,7 +36,7 @@ the least right of each operation. The REST guard and the console's guard both u
 ## Delivery
 
 One pull request, `Closes #18`, one commit or more per task. The migration takes its number
-at the merge; on this branch it is 0027.
+at the merge. Rights uses 0028 after templates at 0027.
 
 ## Review Focus
 
@@ -50,7 +50,7 @@ at the merge; on this branch it is 0027.
 
 ### Task 1: Migration, store and command line
 
-**Files:** create `crates/signxline-store/migrations/{sqlite,postgres}/0027_rights.sql`,
+**Files:** create `crates/signxline-store/migrations/{sqlite,postgres}/0028_rights.sql`,
 `crates/signxline-core/src/rights.rs`, `crates/signxline-store/src/rights.rs` (types and
 the trait `RightsTx`); modify both drivers, `storetest`, `apps/signxline/src/{admin,cli,seed}.rs`,
 every user of `Role`.
@@ -68,7 +68,7 @@ every user of `Role`.
 - `memberships_for_user`, `named_memberships`: active ones only.
   `memberships_any_status(account | user)`: all.
 
-**Tests:** `upgrade_keeps_rights` (a database at 0026 with both roles in two accounts),
+**Tests:** `upgrade_keeps_rights` (0026 with both roles in two accounts and 0027 with a template),
 `a_new_account_has_profiles_and_groups`, `builtin_rights` (the matrix of spec §4.1),
 `seed_again_changes_no_member` (closed, own profile, changed default), and the hosted
 signing SQL with a closed host. All existing tests pass with no change of what they expect.

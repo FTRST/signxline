@@ -112,7 +112,12 @@ pub(super) async fn receipt(ctx: &mut Context<'_>) -> Result<Receipt, ApiError> 
     ctx.access.envelope = Some(id);
     if !ctx
         .tx
-        .lock_envelope(key.account, &auth.viewer, id)
+        .lock_envelope(
+            key.account,
+            &auth.viewer,
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
     {

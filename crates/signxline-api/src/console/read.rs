@@ -286,7 +286,12 @@ pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History,
     let writer = open(ctx, Operation::History(input), input.id).await?;
     let rows = ctx
         .tx
-        .audit_events(writer.account.id, &writer.viewer, input.id)
+        .audit_events(
+            writer.account.id,
+            &writer.viewer,
+            input.id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     crate::audit::check_chain(input.id, &rows)?;
@@ -304,7 +309,12 @@ pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History,
     }
     let version = ctx
         .tx
-        .get_envelope(writer.account.id, input.id, &writer.viewer)
+        .get_envelope(
+            writer.account.id,
+            input.id,
+            &writer.viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?
