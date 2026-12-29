@@ -51,6 +51,7 @@ use signxline_store::{Account, BlobMeta, Blobs};
 
 use crate::config::ApiConfig;
 use crate::error::ApiError;
+use crate::html_definition::Intake;
 use crate::model::{DocumentInput, check_count};
 use crate::prepare::PDF_HEADER;
 
@@ -133,6 +134,9 @@ pub struct DocumentSpec {
     /// The `documentBase64` text, when the definition has one that is not
     /// empty.
     base64: Option<String>,
+    /// `htmlDefinition`, checked; whether it applies depends on the bytes
+    /// (Plan 2.4 spec §3).
+    html: Option<Intake>,
 }
 
 impl fmt::Debug for DocumentSpec {
@@ -144,6 +148,7 @@ impl fmt::Debug for DocumentSpec {
             .field("order", &self.order)
             .field("transform_pdf_fields", &self.transform_pdf_fields)
             .field("base64_len", &self.base64.as_ref().map(String::len))
+            .field("html", &self.html)
             .finish()
     }
 }
@@ -188,8 +193,29 @@ pub fn check_documents(
             return Err(ApiError::DuplicateDocumentId { document_id });
         }
         let name = doc.name.unwrap_or_default();
-        let file_extension = file_extension(doc.file_extension.as_deref(), &name);
-        check_extension(converter, &file_extension)?;
+        let html = doc
+            .html_definition
+            .map(|def| crate::html_definition::check(i, document_id, def))
+            .transpose()?;
+        let base64 = doc.document_base64.filter(|text| !text.is_empty());
+        // An HTML source has no bytes of its own: it is laid out as a PDF.
+        let file_extension = if let Some(Intake::Source(_)) = &html {
+            if base64.is_some() {
+                return Err(crate::html_definition::with_bytes(i));
+            }
+            if doc
+                .file_extension
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+            {
+                return Err(crate::html_definition::beside(i, "fileExtension"));
+            }
+            PDF.to_owned()
+        } else {
+            let file_extension = file_extension(doc.file_extension.as_deref(), &name);
+            check_extension(converter, &file_extension)?;
+            file_extension
+        };
         let order = match doc.order.as_deref() {
             None | Some("") => {
                 u32::try_from(i + 1).map_err(|_| ApiError::InvalidRequestParameter)?
@@ -202,7 +228,8 @@ pub fn check_documents(
             file_extension,
             order,
             transform_pdf_fields: doc.transform_pdf_fields.unwrap_or(false),
-            base64: doc.document_base64.filter(|text| !text.is_empty()),
+            base64,
+            html,
         });
     }
     Ok(specs)
@@ -291,8 +318,19 @@ pub async fn receive(
             order,
             transform_pdf_fields,
             base64,
+            html,
         } = spec;
-        let bytes = match (base64, from_parts.remove(&document_id)) {
+        let part = from_parts.remove(&document_id);
+        if let Some(intake) = html {
+            let has_bytes = base64.is_some() || part.is_some();
+            if intake.resolve(i, has_bytes)?.is_some() {
+                // Plan 2.4 Task 6: read and laid out in the render worker.
+                return Err(ApiError::NotImplementedInThisRelease {
+                    field: "htmlDefinition",
+                });
+            }
+        }
+        let bytes = match (base64, part) {
             (Some(text), _) => Bytes::from(decode(&text, i)?),
             (None, Some(bytes)) => bytes,
             (None, None) => return Err(ApiError::NoDocumentReceived { document_id }),

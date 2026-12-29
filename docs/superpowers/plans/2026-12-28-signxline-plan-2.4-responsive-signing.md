@@ -127,6 +127,7 @@
 
 - [ ] **Step 1: Failing tests.** Each row of spec §3's table; tabs from tags and from markers with their page and place; a 400 per refused field, tag, attribute and kind; HTML together with bytes; `source: "document"` with and without bytes; `GET …/documents/{id}` gives the PDF; replace by bytes clears; send and completion put each value at its spot on the finished PDF; an HTML document sent as `.html` bytes still goes to Gotenberg.
 - [ ] **Step 2:** FAIL; implement; PASS on SQLite and PostgreSQL. Commit: `feat(api): accept htmlDefinition sources on documents (Plan 2.4)`.
+- Progress: the field checks of spec §3 are built (`html_definition.rs`, `DocumentInput.html_definition`, `DocumentSpec.html`, `receive` resolving `source: "document"` against the bytes; `tests/responsive.rs`). An HTML source still answers `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming `htmlDefinition` until the worker call, the tabs and the storage are built; `Documents_PutDocuments` and draft documents follow.
 
 ### Task 7: The four `htmlDefinitions` operations
 

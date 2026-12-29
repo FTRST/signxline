@@ -767,6 +767,22 @@ Each step names its tests; the plan's tasks follow this order.
    pages and places; a 400 per refused field, tag, attribute and kind;
    `GET …/documents/{id}` gives the PDF; a replace by bytes clears the reflow;
    send and completion put each value at its spot.
+
+   Settled in Task 6, the field checks (`crates/signxline-api/src/html_definition.rs`;
+   our choices where §3 is silent): `source` is `document` in any case and
+   with spaces around it; HTML code is text with at least one `<` followed by
+   a letter, `/`, `!` or `?`, else 400 naming `source`; a part of a multipart
+   body for the document counts as bytes, like `documentBase64`, and so does a
+   `fileExtension` that is not blank (400 naming `source` and the other
+   field); `displayAnchors` and `displayAnchorPrefix` are refused only when
+   they ask for something, so `null`, `[]`, `{}` and blank text pass, as for
+   the other fields refused by value (`fields.rs`); blank `headerLabel` and
+   `maxScreenWidth` count as absent; `headerLabel` counts characters, not
+   bytes, and is refused when it holds what reads as a tag;
+   `removeEmptyTags` is split on commas, trimmed, lower-cased, without
+   repeats and sorted before the reader checks the names and the row stores
+   them joined by commas. Every refusal names the field's path
+   (`documents[0].htmlDefinition.maxScreenWidth`), never its value.
 7. **The four operations.** `api/operations.yaml`, `make api`, routes, the
    route count in `tests/http.rs`, an arm each in
    `apps/signxline/tests/isolation.rs`. Tests: shapes; draft and sent; hidden
