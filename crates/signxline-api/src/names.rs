@@ -824,6 +824,14 @@ mod tests {
             of::<CustomFieldsInput>("CustomFields_PutCustomFields", &mut unknown),
             of::<DocumentRefs>("Documents_DeleteDocuments", &mut unknown),
             of::<DocumentsDefinition>("Documents_PutDocuments", &mut unknown),
+            of::<crate::html_definition::HtmlDefinitionInput>(
+                "ResponsiveHtml_PostResponsiveHtmlPreview",
+                &mut unknown,
+            ),
+            of::<crate::html_definition::HtmlDefinitionInput>(
+                "ResponsiveHtml_PostDocumentResponsiveHtmlPreview",
+                &mut unknown,
+            ),
             of::<EnvelopeDefinition>("Envelopes_PostEnvelopes", &mut unknown),
             of::<EnvelopeUpdate>("Envelopes_PutEnvelope", &mut unknown),
             of::<EnvelopeIdsRequest>("Envelopes_PutStatus", &mut unknown),

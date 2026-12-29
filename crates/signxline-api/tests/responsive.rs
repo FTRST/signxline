@@ -352,6 +352,17 @@ async fn an_html_source_is_sent() {
     let docs = e.read_documents(id).await;
     assert_eq!(docs[0].source.as_ref().unwrap().file_extension, "html");
     assert!(docs[0].reflow.is_some());
+    // A sent envelope answers its definitions and previews too.
+    let got = e
+        .on_envelope(DEFS, id, "/html_definitions", &token, None)
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    assert_eq!(
+        got.1["htmlDefinitions"][0]["htmlDefinition"]["source"],
+        FORM
+    );
+    let all = previews(&preview(&e, &token, id, None, json!({})).await);
+    assert!(all[0].contains("<h1>Terms</h1>"), "{}", all[0]);
 }
 
 // ------------------------------------------------ PUT …/documents (Task 6)
@@ -531,4 +542,239 @@ async fn a_source_without_a_usable_name() {
         let stored: Value = serde_json::from_slice(&stored.document).unwrap();
         assert_eq!(stored["filled"]["title"], title);
     }
+}
+
+// ------------------------------------------------- htmlDefinitions (Task 7)
+
+const DEFS: (&str, Method) = ("ResponsiveHtml_GetEnvelopeHtmlDefinitions", Method::GET);
+const DOC_DEFS: (&str, Method) = (
+    "ResponsiveHtml_GetEnvelopeDocumentHtmlDefinitions",
+    Method::GET,
+);
+const PREVIEW: (&str, Method) = ("ResponsiveHtml_PostResponsiveHtmlPreview", Method::POST);
+const DOC_PREVIEW: (&str, Method) = (
+    "ResponsiveHtml_PostDocumentResponsiveHtmlPreview",
+    Method::POST,
+);
+
+/// A draft with an HTML source as document 1 and a PDF as document 2.
+async fn mixed_draft(e: &Env, token: &str) -> EnvelopeId {
+    let definition = json!({"source": FORM, "maxScreenWidth": 640, "headerLabel": "Read me",
+        "removeEmptyTags": "p", "showMobileOptimizedToggle": false});
+    let mut body = draft(html_doc(definition));
+    body["documents"]
+        .as_array_mut()
+        .unwrap()
+        .push(inline_doc(2, &pdf(100)));
+    envelope_id(&create(e, token, &body).await)
+}
+
+/// The preview's opening tags for the stored settings of [`mixed_draft`].
+const STORED_OPEN: &str = "<section data-max-screen-width=\"640\" \
+    data-show-mobile-optimized-toggle=\"false\"><header>Read me</header><h1>Terms</h1><div lang=\"en\">";
+
+#[tokio::test]
+async fn html_definitions_answer_the_source_as_sent() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = mixed_draft(&e, &token).await;
+    let expected = json!({"htmlDefinitions": [{"documentId": "1", "htmlDefinition": {
+        "source": FORM, "maxScreenWidth": "640", "showMobileOptimizedToggle": "false",
+        "headerLabel": "Read me", "removeEmptyTags": "p"}}]});
+    let got = e
+        .on_envelope(DEFS, id, "/html_definitions", &token, None)
+        .await;
+    assert_eq!(got, (StatusCode::OK, expected.clone()));
+    let got = e
+        .on_envelope(DOC_DEFS, id, "/documents/1/html_definitions", &token, None)
+        .await;
+    assert_eq!(got, (StatusCode::OK, expected));
+    // A document without a reflowed view, or none at all: `{}`.
+    for doc in ["2", "99", "abc"] {
+        let rest = format!("/documents/{doc}/html_definitions");
+        let got = e.on_envelope(DOC_DEFS, id, &rest, &token, None).await;
+        assert_eq!(got, (StatusCode::OK, json!({})), "{doc}");
+    }
+    // An envelope without one: an empty list.
+    let plain = pdf_draft(&e, &token).await;
+    let got = e
+        .on_envelope(DEFS, plain, "/html_definitions", &token, None)
+        .await;
+    assert_eq!(got, (StatusCode::OK, json!({"htmlDefinitions": []})));
+    // An envelope the caller can't see.
+    let other = EnvelopeId::new();
+    for (op, rest) in [
+        (DEFS, "/html_definitions"),
+        (DOC_DEFS, "/documents/1/html_definitions"),
+    ] {
+        let got = e.on_envelope(op, other, rest, &token, None).await;
+        assert_eq!(error_code(&got.1), "ENVELOPE_DOES_NOT_EXIST", "{}", got.1);
+    }
+}
+
+async fn preview(
+    e: &Env,
+    token: &str,
+    id: EnvelopeId,
+    doc: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    match doc {
+        None => {
+            e.on_envelope(PREVIEW, id, "/responsive_html_preview", token, Some(&body))
+                .await
+        }
+        Some(doc) => {
+            let rest = format!("/documents/{doc}/responsive_html_preview");
+            e.on_envelope(DOC_PREVIEW, id, &rest, token, Some(&body))
+                .await
+        }
+    }
+}
+
+fn previews(got: &(StatusCode, Value)) -> Vec<String> {
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+    got.1["htmlDefinitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn previews_from_the_resolved_document() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = mixed_draft(&e, &token).await;
+    let all = previews(&preview(&e, &token, id, None, json!({})).await);
+    assert_eq!(all.len(), 2);
+    assert!(all[0].starts_with(STORED_OPEN), "{}", all[0]);
+    assert!(all[0].ends_with("</div></section>"), "{}", all[0]);
+    // The fields are named, never the sender's tags.
+    assert!(all[0].contains("data-tab-label=\"city\""), "{}", all[0]);
+    assert!(!all[0].contains("<input"), "{}", all[0]);
+    assert_eq!(all[1], "", "a document without a reflowed view");
+    // The body's settings change this answer only.
+    let body = json!({"maxScreenWidth": "320", "showMobileOptimizedToggle": "true",
+        "headerLabel": "Other", "removeEmptyTags": " P ", "displayOrder": "3"});
+    let changed = previews(&preview(&e, &token, id, Some("1"), body).await);
+    assert_eq!(changed.len(), 1);
+    assert!(
+        changed[0].starts_with(
+            "<section data-max-screen-width=\"320\" data-show-mobile-optimized-toggle=\"true\">\
+             <header>Other</header><h1>Terms</h1>"
+        ),
+        "{}",
+        changed[0]
+    );
+    assert_eq!(
+        changed[0][changed[0].find("<div").unwrap()..],
+        all[0][all[0].find("<div").unwrap()..]
+    );
+    let again = previews(&preview(&e, &token, id, Some("1"), json!({})).await);
+    assert_eq!(again, [all[0].clone()]);
+    let pdf_only = previews(&preview(&e, &token, id, Some("2"), json!({})).await);
+    assert_eq!(pdf_only, [""]);
+}
+
+#[tokio::test]
+async fn previews_refuse_by_name() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = mixed_draft(&e, &token).await;
+    for (doc, body, code, field) in [
+        (None, json!({"source": "<p>x</p>"}), BAD, "source"),
+        (Some("1"), json!({"source": "document"}), BAD, "source"),
+        (Some("1"), json!({"documentId": "2"}), BAD, "documentId"),
+        (None, json!({"maxScreenWidth": "0"}), BAD, "maxScreenWidth"),
+        (None, json!({"headerLabel": "<b>x</b>"}), BAD, "headerLabel"),
+        (
+            None,
+            json!({"removeEmptyTags": "img"}),
+            BAD,
+            "removeEmptyTags",
+        ),
+        (
+            None,
+            json!({"removeEmptyTags": "h1"}),
+            NOT_BUILT,
+            "removeEmptyTags",
+        ),
+        (
+            Some("1"),
+            json!({"displayAnchors": [{"startAnchor": "x"}]}),
+            NOT_BUILT,
+            "displayAnchors",
+        ),
+    ] {
+        let got = preview(&e, &token, id, doc, body.clone()).await;
+        refused(&got, code, field);
+    }
+    let got = preview(&e, &token, id, Some("99"), json!({})).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert_eq!(error_code(&got.1), "DOCUMENT_DOES_NOT_EXIST", "{}", got.1);
+    // `removeEmptyTags` the PDF document doesn't have: nothing to change.
+    let got = preview(&e, &token, id, Some("2"), json!({"removeEmptyTags": "h1"})).await;
+    assert_eq!(previews(&got), [""]);
+    // The envelope's preview ignores `documentId`.
+    let got = preview(&e, &token, id, None, json!({"documentId": "7"})).await;
+    assert_eq!(previews(&got).len(), 2);
+    let got = preview(&e, &token, EnvelopeId::new(), None, json!({})).await;
+    assert_eq!(error_code(&got.1), "ENVELOPE_DOES_NOT_EXIST", "{}", got.1);
+}
+
+/// A document whose reflowed view comes from a template's resolved document
+/// (the store's `template` kind, written here by hand) answers the HTML
+/// written from it as its source.
+#[tokio::test]
+async fn a_template_document_answers_generated_html() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = mixed_draft(&e, &token).await;
+    let mut row = e.read_documents(id).await.remove(0);
+    let stored = reflow_of(&e, id).await.unwrap();
+    let pdf = e.read_content(&row).await;
+    let meta = e
+        .api
+        .blobs
+        .put(&e.a, "application/pdf", &pdf)
+        .await
+        .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    tx.insert_blob_meta(&meta).await.unwrap();
+    row.blob_id = meta.id;
+    row.size = meta.size;
+    row.sha256 = meta.sha256;
+    row.source = None;
+    let mut settings = stored.settings.clone();
+    settings.kind = signxline_store::ReflowKind::Template;
+    row.reflow = Some(signxline_store::DocumentReflow {
+        settings,
+        document: Some(stored.document.clone()),
+    });
+    tx.replace_document(e.a.id, &e.admin_viewer(), id, &row)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let got = e
+        .on_envelope(DOC_DEFS, id, "/documents/1/html_definitions", &token, None)
+        .await;
+    assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    let definition = &got.1["htmlDefinitions"][0]["htmlDefinition"];
+    let source = definition["source"].as_str().unwrap();
+    let all = previews(&preview(&e, &token, id, None, json!({})).await);
+    assert!(
+        source.starts_with("<div lang=\"en\"><h1>Terms</h1>"),
+        "{source}"
+    );
+    assert!(
+        all[0].ends_with(&format!("{source}</section>")),
+        "{}",
+        all[0]
+    );
+    assert_ne!(source, FORM);
+    assert_eq!(definition["maxScreenWidth"], "640");
 }

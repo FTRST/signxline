@@ -68,10 +68,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 92);
+    assert_eq!(ROUTES.len(), 96);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 92);
+    assert_eq!(ops.len(), 96);
 }
 
 #[tokio::test]

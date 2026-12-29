@@ -1777,6 +1777,28 @@ fn case(op: Operation) -> Case {
             Envelope,
         )
         .pdf(),
+        Operation::ResponsiveHtmlGetEnvelopeHtmlDefinitions => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/html_definitions",
+            Envelope,
+        ),
+        Operation::ResponsiveHtmlGetEnvelopeDocumentHtmlDefinitions => Case::new(
+            Method::GET,
+            "/envelopes/{envelopeId}/documents/{documentId}/html_definitions",
+            Envelope,
+        ),
+        Operation::ResponsiveHtmlPostResponsiveHtmlPreview => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/responsive_html_preview",
+            Envelope,
+        )
+        .body(|_: &str| json!({"maxScreenWidth": "640"})),
+        Operation::ResponsiveHtmlPostDocumentResponsiveHtmlPreview => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/documents/{documentId}/responsive_html_preview",
+            Envelope,
+        )
+        .body(|_: &str| json!({"maxScreenWidth": "640"})),
         Operation::RecipientsDeleteRecipients => Case::new(
             Method::DELETE,
             "/envelopes/{envelopeId}/recipients",

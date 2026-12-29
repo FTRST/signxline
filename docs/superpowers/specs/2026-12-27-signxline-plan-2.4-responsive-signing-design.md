@@ -372,6 +372,23 @@ is 404. Previews work in every state of the envelope, a draft too. An
 envelope that isn't a draft, sent or completed answers the preview too: it is
 made from the stored source.
 
+Settled in Task 7: a preview is written in the server process by
+`signxline_templates::preview` from the stored resolved document, not read
+from the source again in the worker, so no sender HTML is parsed for it:
+`<section data-max-screen-width="…" data-show-mobile-optimized-toggle="…">`,
+`<header>` with the header label when there is one, `<h1>` with the
+document's title, then `html(&Filled)`, everything escaped. The body is read
+as a `documentHtmlDefinition`: `maxScreenWidth`, `showMobileOptimizedToggle`
+and `headerLabel` with the create's rules (named without a document path);
+`source` (even `"document"`) and, on a document preview, a `documentId`
+other than the path's are `INVALID_REQUEST_PARAMETER`; the envelope preview
+ignores and logs `documentId`; `removeEmptyTags` names are checked, and a
+set other than the stored is `NOT_IMPLEMENTED_IN_THIS_RELEASE` (it would
+need the source read and laid out again); a document without a reflow
+ignores it. A document preview of a document the envelope lacks is
+`DOCUMENT_DOES_NOT_EXIST`; the definitions answer `{}` for it, as the
+public description says. An empty body is `{}`.
+
 Not offered: `ResponsiveHtml_GetTemplateHtmlDefinitions`,
 `…GetTemplateDocumentHtmlDefinitions`, `…PostTemplateResponsiveHtmlPreview`,
 `…PostTemplateDocumentResponsiveHtmlPreview` — out of scope (§1.2); Plan

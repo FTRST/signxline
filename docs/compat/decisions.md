@@ -2941,11 +2941,25 @@ explicit opt-out.
 ## D-0243: The `htmlDefinitions` operations
 
 - **Basis:** The pinned schema has envelope and template operations.
-- **Status:** Planned in Plan 2.4, not built yet.
+- **Status:** Built in Plan 2.4.
 - **Decision:** Offer the four envelope operations; leave out the template
   ones. Answer an HTML document's original source, and generated HTML for a
-  template document.
-- **Rationale:** The server keeps no native templates (D-0219).
+  template document, with the stored settings as strings. A preview is
+  written by signxline from the stored layout, never from the sender's HTML
+  again: a `section` with `data-max-screen-width` and
+  `data-show-mobile-optimized-toggle`, a `header` with the header label, the
+  document's name as `h1`, then the reflowed text. The body's
+  `maxScreenWidth`, `showMobileOptimizedToggle` and `headerLabel` change that
+  answer only; `source` and a `documentId` other than the path's are
+  `INVALID_REQUEST_PARAMETER`; a `removeEmptyTags` other than the stored is
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`, since it would need the source read and
+  laid out again; the envelope's preview ignores and logs `documentId`. A
+  `documentId` that names none of the envelope's documents is `{}` on the
+  definitions, as the public description says, and
+  `DOCUMENT_DOES_NOT_EXIST` on a document preview.
+- **Rationale:** The server keeps no native templates (D-0219). The public
+  pages don't show a preview's HTML; one written from the stored layout
+  shows what the signer will get and parses no sender HTML in the server.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §5 and §13.3.
 
 ## D-0244: The phone-friendly view

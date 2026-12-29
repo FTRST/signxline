@@ -16,7 +16,7 @@ mod values;
 
 pub use draw::{PlacedSpot, Rendered, render, render_draft};
 pub use fill::*;
-pub use html::{html, reflow_tree};
+pub use html::{PreviewSettings, html, preview, reflow_tree};
 pub use html_source::{
     HtmlDocument, HtmlRecipient, HtmlSettings, HtmlTab, MAX_SOURCE, MarkerTab, REMOVABLE, read_html,
 };

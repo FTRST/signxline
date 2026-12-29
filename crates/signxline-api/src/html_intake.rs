@@ -175,6 +175,27 @@ struct StoredDocument<'a> {
     spots: Vec<StoredSpot<'a>>,
 }
 
+/// The stored resolved document, as read back.
+#[derive(serde::Deserialize)]
+struct ReadDocument {
+    version: u8,
+    filled: signxline_templates::Filled,
+}
+
+/// The resolved document of a stored `reflow_document`. A row the server
+/// can't read is an internal error: it wrote every one.
+pub fn stored_filled(bytes: &[u8]) -> Result<signxline_templates::Filled, ApiError> {
+    let read: ReadDocument =
+        serde_json::from_slice(bytes).map_err(|e| ApiError::internal("reflow document", &e))?;
+    if read.version != REFLOW_VERSION {
+        return Err(ApiError::internal(
+            "reflow document",
+            &"an unknown version of the resolved document",
+        ));
+    }
+    Ok(read.filled)
+}
+
 /// The settings of a row from a checked `htmlDefinition`.
 pub fn settings(spec: &HtmlSpec) -> ReflowSettings {
     ReflowSettings {

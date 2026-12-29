@@ -128,3 +128,32 @@ fn number_spot_only_in_the_resolved_document() {
         (&json!("n"), &json!("Amount"), &json!("false"), &json!("80"))
     );
 }
+
+#[test]
+fn preview_names_its_settings_and_escapes_them() {
+    let mut f = every_node();
+    f.title = "<T&C>".into();
+    let body = html(&f).unwrap();
+    let settings = PreviewSettings {
+        max_screen_width: Some(640),
+        toggle: false,
+        header_label: Some("Read \"this\" <b>"),
+    };
+    assert_eq!(
+        preview(&f, &settings).unwrap(),
+        format!(
+            "<section data-max-screen-width=\"640\" data-show-mobile-optimized-toggle=\"false\">\
+             <header>Read &quot;this&quot; &lt;b&gt;</header><h1>&lt;T&amp;C&gt;</h1>{body}</section>"
+        )
+    );
+    let bare = PreviewSettings {
+        toggle: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        preview(&f, &bare).unwrap(),
+        format!(
+            "<section data-show-mobile-optimized-toggle=\"true\"><h1>&lt;T&amp;C&gt;</h1>{body}</section>"
+        )
+    );
+}

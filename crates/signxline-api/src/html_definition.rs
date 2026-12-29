@@ -192,10 +192,11 @@ fn has_tag(text: &str) -> bool {
 pub fn check(
     index: usize,
     document_id: u32,
-    input: HtmlDefinitionInput,
+    mut input: HtmlDefinitionInput,
 ) -> Result<Intake, ApiError> {
     let source = input
         .source
+        .take()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| at(index, "source"))?;
     if source.trim().eq_ignore_ascii_case("document") {
@@ -209,6 +210,28 @@ pub fn check(
     {
         return Err(at(index, "documentId"));
     }
+    let toggle = input.show_mobile_optimized_toggle;
+    let shared = shared(&input, &|field| at(index, field))?;
+    Ok(Intake::Source(HtmlSpec {
+        source,
+        max_screen_width: shared.max_screen_width,
+        toggle,
+        header_label: shared.header_label,
+        remove_empty_tags: shared.remove_empty_tags.unwrap_or_default(),
+    }))
+}
+
+/// The fields a document's definition and a preview's body read alike.
+struct Shared {
+    max_screen_width: Option<u16>,
+    header_label: Option<String>,
+    /// `None` when absent or blank.
+    remove_empty_tags: Option<Vec<String>>,
+}
+
+/// Reads the fields of [`Shared`], refusing by `at(field)`, in the order the
+/// module documentation gives.
+fn shared(input: &HtmlDefinitionInput, at: &dyn Fn(&str) -> ApiError) -> Result<Shared, ApiError> {
     if asks(&input.display_anchors) {
         return Err(ApiError::NotImplementedInThisRelease {
             field: "displayAnchors",
@@ -234,15 +257,15 @@ pub fn check(
             raw.parse::<u16>()
                 .ok()
                 .filter(|w| (1..=MAX_SCREEN_WIDTH).contains(w))
-                .ok_or_else(|| at(index, "maxScreenWidth"))?,
+                .ok_or_else(|| at("maxScreenWidth"))?,
         ),
     };
-    let header_label = match input.header_label {
+    let header_label = match input.header_label.clone() {
         None => None,
         Some(label) if label.trim().is_empty() => None,
         Some(label) => {
             if label.chars().count() > MAX_HEADER_LABEL || has_tag(&label) {
-                return Err(at(index, "headerLabel"));
+                return Err(at("headerLabel"));
             }
             Some(label)
         }
@@ -255,13 +278,73 @@ pub fn check(
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
-    Ok(Intake::Source(HtmlSpec {
-        source,
+    Ok(Shared {
         max_screen_width,
-        toggle: input.show_mobile_optimized_toggle,
         header_label,
-        remove_empty_tags: remove_empty_tags.into_iter().collect(),
-    }))
+        remove_empty_tags: (!remove_empty_tags.is_empty())
+            .then(|| remove_empty_tags.into_iter().collect()),
+    })
+}
+
+/// What a preview's body asks to change for this answer (spec §5): `None`
+/// keeps the stored setting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewOverrides {
+    pub max_screen_width: Option<u16>,
+    pub toggle: Option<bool>,
+    pub header_label: Option<String>,
+    /// Lower case, without repeats, sorted.
+    pub remove_empty_tags: Option<Vec<String>>,
+}
+
+/// Reads the body of a preview. `source` asks to change a document's
+/// source: `400` naming it. `documentId`, when `document_id` is the one
+/// previewed, must name it; the preview of every document ignores and logs
+/// it. The other fields are read as on a document's definition, named
+/// without a document's path.
+pub fn check_preview(
+    input: HtmlDefinitionInput,
+    document_id: Option<u32>,
+) -> Result<PreviewOverrides, ApiError> {
+    let at = |field: &str| ApiError::InvalidParameterAt {
+        path: field.to_owned(),
+    };
+    if input
+        .source
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(at("source"));
+    }
+    if let Some(raw) = input
+        .document_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        match document_id {
+            Some(id) if caller_id(raw.trim()).ok() != Some(id) => return Err(at("documentId")),
+            Some(_) => {}
+            None => tracing::info!(field = "documentId", "ignored a field of a preview"),
+        }
+    }
+    let shared = shared(&input, &at)?;
+    if let Some(tags) = &shared.remove_empty_tags
+        && tags
+            .iter()
+            .any(|t| !signxline_templates::REMOVABLE.contains(&t.as_str()))
+    {
+        return Err(at("removeEmptyTags"));
+    }
+    Ok(PreviewOverrides {
+        max_screen_width: shared.max_screen_width,
+        toggle: input.show_mobile_optimized_toggle,
+        header_label: shared.header_label,
+        remove_empty_tags: shared.remove_empty_tags,
+    })
+}
+
+impl crate::names::RequestBody for HtmlDefinitionInput {
+    const CONTRACT: crate::names::ContractType = crate::names::ContractType::DocumentHtmlDefinition;
 }
 
 #[cfg(test)]

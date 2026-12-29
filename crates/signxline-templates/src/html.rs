@@ -103,6 +103,44 @@ pub fn html(filled: &Filled) -> Result<String, RenderError> {
     Ok(out)
 }
 
+/// The settings a preview shows beside the document (Plan 2.4 spec §5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreviewSettings<'a> {
+    /// `maxScreenWidth`: the widest screen the reflowed view opens on.
+    pub max_screen_width: Option<u16>,
+    /// `showMobileOptimizedToggle`: whether the signer may switch views.
+    pub toggle: bool,
+    /// `headerLabel`: the text of the bar above the document.
+    pub header_label: Option<&'a str>,
+}
+
+/// A preview of the reflowed view of a document: a `section` naming the
+/// settings in `data-` attributes, the header label in a `header` when there
+/// is one, the document's title as its heading and then [`html`]. The same
+/// document and settings always give the same bytes.
+pub fn preview(filled: &Filled, settings: &PreviewSettings<'_>) -> Result<String, RenderError> {
+    let mut out = String::from("<section");
+    if let Some(width) = settings.max_screen_width {
+        let _ = write!(out, " data-max-screen-width=\"{width}\"");
+    }
+    let _ = write!(
+        out,
+        " data-show-mobile-optimized-toggle=\"{}\">",
+        settings.toggle
+    );
+    if let Some(label) = settings.header_label {
+        out.push_str("<header>");
+        escape(&mut out, label);
+        out.push_str("</header>");
+    }
+    out.push_str("<h1>");
+    escape(&mut out, &filled.title);
+    out.push_str("</h1>");
+    out.push_str(&html(filled)?);
+    out.push_str("</section>");
+    Ok(out)
+}
+
 fn open(out: &mut String, tag: &str, align: Option<Align>) {
     out.push('<');
     out.push_str(tag);

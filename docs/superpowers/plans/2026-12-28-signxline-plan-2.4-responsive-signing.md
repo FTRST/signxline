@@ -137,10 +137,11 @@
 - Test: `crates/signxline-api/tests/responsive.rs`
 
 **Interfaces — Produces:**
-- the four operations of spec §5 with `getEnvelope`'s access; previews made in the worker from the stored source with the body's overrides
+- the four operations of spec §5 with `getEnvelope`'s access; previews written in the server process from the stored resolved document with the body's overrides (no sender HTML parsed)
 
-- [ ] **Step 1: Failing tests.** Shapes of each answer; draft and sent; hidden envelope or document → 404; preview overrides; `source` in a preview body → 400; `""` and `{}` for a document without a reflow; a `template` kind (written by the store test helper) gives the generated HTML; `make api-check`.
-- [ ] **Step 2:** FAIL; implement; PASS. Commit: `feat(api): the envelope htmlDefinitions operations (Plan 2.4)`.
+- [x] **Step 1: Failing tests.** Shapes of each answer; draft and sent; hidden envelope or document → 404; preview overrides; `source` in a preview body → 400; `""` and `{}` for a document without a reflow; a `template` kind (written by the store test helper) gives the generated HTML; `make api-check`.
+- [x] **Step 2:** FAIL; implement; PASS. Commit: `feat(api): the envelope htmlDefinitions operations (Plan 2.4)`.
+- Progress: done. `responsive.rs` (four handlers), `html_definition::check_preview`, `html_intake::stored_filled`, `signxline_templates::preview`; previews are written from the stored resolved document in the server process, no worker (spec §5, "Settled in Task 7"); D-0243 is marked built and the matrix has a "Responsive HTML" row. `tests/responsive.rs` 17, 10 breaks caught.
 
 ### Task 8: The signing API — the tree per document
 
