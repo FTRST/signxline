@@ -221,7 +221,9 @@ pub fn resolve(
         }
     }
     if let Some(docs) = template.get("documents").filter(|v| !v.is_null()) {
-        definition.insert("documents".to_owned(), docs.clone());
+        let mut docs = docs.clone();
+        drop_assignments(&mut docs, &recipients)?;
+        definition.insert("documents".to_owned(), docs);
     }
     definition.insert("recipients".to_owned(), recipients);
     match merge_custom_fields(template.get("customFields"), request.get("customFields")) {
@@ -672,6 +674,41 @@ fn sequence(v: &Value, path: &str) -> Result<u64, FromTemplateError> {
         .ok_or_else(|| invalid(format!("{path}.sequence")))
 }
 
+/// Whether a signer is left whom preparation could give a document's fields.
+fn has_signer(recipients: Option<&Map<String, Value>>) -> bool {
+    ["signers", "inPersonSigners"].iter().any(|list| {
+        recipients
+            .and_then(|r| r.get(*list))
+            .and_then(Value::as_array)
+            .is_some_and(|people| !people.is_empty())
+    })
+}
+
+/// A document of a single template loses the assignment to a role that was
+/// left out. If its fields would then go to another signer, the request is
+/// refused, as in a composite (D-0215).
+fn drop_assignments(documents: &mut Value, recipients: &Value) -> Result<(), FromTemplateError> {
+    let ids: BTreeSet<String> = RECIPIENT_LISTS
+        .iter()
+        .filter_map(|list| recipients.get(*list)?.as_array())
+        .flatten()
+        .filter_map(|r| text(r.get("recipientId")))
+        .collect();
+    let field = "assignTabsToRecipientId";
+    for (j, d) in documents.as_array_mut().into_iter().flatten().enumerate() {
+        if text(d.get(field)).is_none_or(|id| id.is_empty() || ids.contains(&id)) {
+            continue;
+        }
+        if is_true(d.get("transformPdfFields")) && has_signer(recipients.as_object()) {
+            return Err(invalid(format!("documents[{j}].{field}")));
+        }
+        if let Some(d) = d.as_object_mut() {
+            d.remove(field);
+        }
+    }
+    Ok(())
+}
+
 /// One item of `compositeTemplates` put together on its own.
 struct Item {
     // All IDs a role had before later overlays replaced its recipientId.
@@ -832,12 +869,7 @@ fn resolve_composite(
     }
     // Without an assignment, preparation would pick a different signer.
     if let Some(path) = dropped_transform
-        && ["signers", "inPersonSigners"].iter().any(|key| {
-            joined
-                .get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|v| !v.is_empty())
-        })
+        && has_signer(Some(&joined))
     {
         return Err(invalid(path));
     }

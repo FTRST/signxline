@@ -3903,7 +3903,7 @@ impl Tx for PgTx {
     ) -> Result<bool, StoreError> {
         let done = visible_query(
             format!(
-                "UPDATE template SET last_used_at = $6
+                "UPDATE template SET last_used_at = GREATEST(last_used_at, $6)
              WHERE envelope_id = $7
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = template.envelope_id AND e.folder <> 'recyclebin' AND {VISIBLE})"

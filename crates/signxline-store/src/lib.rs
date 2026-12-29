@@ -944,7 +944,7 @@ pub trait Tx:
         kind: EnvelopeKind,
         row: &TemplateRow,
     ) -> Result<bool, StoreError>;
-    /// Writes only `last_used_at` on use. False if hidden or in the recycle bin.
+    /// Writes only `last_used_at` on use, and never an earlier time than it has. False if hidden or in the recycle bin.
     async fn use_template(
         &mut self,
         account: AccountId,

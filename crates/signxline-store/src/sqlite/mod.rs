@@ -3856,7 +3856,7 @@ impl Tx for SqliteTx {
     ) -> Result<bool, StoreError> {
         let done = bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE template SET last_used_at = ?
+                "UPDATE template SET last_used_at = MAX(COALESCE(last_used_at, 0), ?)
                  WHERE envelope_id = ?
                    AND EXISTS (SELECT 1 FROM envelope e
                                WHERE e.id = template.envelope_id AND e.folder <> 'recyclebin' AND {VISIBLE})"
