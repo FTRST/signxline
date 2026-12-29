@@ -439,6 +439,17 @@ impl RenderPool {
         }
     }
 
+    /// The slot of an HTML source read for an API request: a `Send` slot,
+    /// within the account's share, wherever the process takes requests; a
+    /// `Job` slot only in a process that runs background jobs alone.
+    fn html_slot(&self) -> Slot {
+        if self.send.is_some() {
+            Slot::Send
+        } else {
+            Slot::Job
+        }
+    }
+
     /// Why a file worker gave no answer. Its pipes are closed by now, so it ends
     /// by itself. A limit it ran into is the file's fault, a crash is not.
     async fn file_failure(
@@ -479,6 +490,7 @@ impl RenderPool {
         &self,
         download: bool,
         shares: usize,
+        slot: Slot,
     ) -> Result<(Running, Instant), RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         // A wall deadline alone cannot bound the memory used by a file.
@@ -501,10 +513,7 @@ impl RenderPool {
         } else {
             shares
         };
-        let permits = self
-            .acquire(self.file_slot(download))
-            .await
-            .map_err(error)?;
+        let permits = self.acquire(slot).await.map_err(error)?;
         let (cpu, wall) = self.limits(RenderKind::Prepare);
         let held = Held {
             _slot: permits.slot,
@@ -529,7 +538,9 @@ impl RenderPool {
         // A combined file takes as long as all its parts together. The check
         // makes the file again and draws the pages of the parts and the file.
         let shares = job.parts.len().max(1) * if bytes.is_some() { 3 } else { 1 };
-        let (mut running, deadline) = self.file_worker(job.space == 0, shares).await?;
+        let (mut running, deadline) = self
+            .file_worker(job.space == 0, shares, self.file_slot(job.space == 0))
+            .await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -890,7 +901,11 @@ impl Renderer for RenderPool {
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         let error = |failure| RenderError { at: 0, failure };
         let (mut running, deadline) = self
-            .file_worker(signxline_api::render::downloading(), 1)
+            .file_worker(
+                signxline_api::render::downloading(),
+                1,
+                self.file_slot(signxline_api::render::downloading()),
+            )
             .await?;
         let child = running
             .child()
@@ -920,7 +935,8 @@ impl Renderer for RenderPool {
             return Ok(HtmlRead::Refused(problems));
         }
         let error = |failure| RenderError { at: 0, failure };
-        let (mut running, deadline) = self.file_worker(false, 1).await?;
+        let slot = self.html_slot();
+        let (mut running, deadline) = self.file_worker(false, 1, slot).await?;
         let child = running
             .child()
             .ok_or_else(|| error(RenderFailure::Unavailable))?;
@@ -930,15 +946,12 @@ impl Renderer for RenderPool {
             Ok(Some(Err(failure))) => {
                 end(child).await;
                 let failed = Failed::new(0, failure);
-                note_failure(RenderKind::Prepare.label(), self.file_slot(false), &failed);
+                note_failure(RenderKind::Prepare.label(), slot, &failed);
                 Err(failed.into_error())
             }
-            failure => {
-                let slot = self.file_slot(false);
-                Err(self
-                    .file_failure(&mut running, failure.is_err(), deadline, slot)
-                    .await)
-            }
+            failure => Err(self
+                .file_failure(&mut running, failure.is_err(), deadline, slot)
+                .await),
         }
     }
     async fn verify_file(&self, job: &FileJob, bytes: &[u8]) -> Result<Space, RenderError> {

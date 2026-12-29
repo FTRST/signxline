@@ -2326,6 +2326,16 @@ async fn html_through_the_pool() {
         "no child for a source over 2 MiB"
     );
     assert_normal(&pool).await;
+    // A process of background jobs alone has no send slots: it reads on a
+    // job slot, with no account named.
+    let worker = RenderPool::new(
+        &RenderConfig::default(),
+        WorkerExe::given(EXE),
+        DOCUMENT_MAX,
+        ServeRole::Worker,
+    );
+    let read = worker.read_html(&job).await.expect("a job slot");
+    assert!(matches!(read, HtmlRead::Laid(_)));
 }
 
 /// A reply over its cap ends the child at once; a child that dies is a

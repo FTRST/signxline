@@ -17,6 +17,8 @@
 !apps/console/vite.config.ts
 !apps/console/src
 !crates
+# signxline-templates compiles its schema in (include_str!).
+!docs/template-format/v1.schema.json
 crates/*/fuzz
 crates/*/corpus
 apps/signing-ui/dist

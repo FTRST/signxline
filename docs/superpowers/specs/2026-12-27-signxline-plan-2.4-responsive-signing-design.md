@@ -744,8 +744,11 @@ Each step names its tests; the plan's tasks follow this order.
    template carries its PDF and resolved document, §13.1). The request
    follows `flatten`'s pattern, its own first frame `{"html":1}`, rather than
    new calls of the PDF protocol, whose calls all open a PDF. It takes a file
-   worker on the send slot (the job slot in a worker process), so the caller
-   names the account with `for_account` as a send does. A source over 2 MiB
+   worker on the send slot wherever the process takes requests, also in a
+   process that runs jobs too (`file_slot` would pick the job slot there, so
+   the read has its own `html_slot`); only a process of background jobs
+   alone uses the job slot. The caller names the account with `for_account`
+   as a send does. A source over 2 MiB
    is refused before a child starts. The reply is `{"refused": problems}` or
    `{"laid": {document, pages, spots}}` and a `B` frame with the PDF, read
    with unknown fields refused under caps of 32 MiB (JSON: the resolved
