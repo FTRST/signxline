@@ -119,6 +119,52 @@ it("progress shows a prepared file by itself, never over unsaved changes", async
   }
 });
 
+it("progress keeps looking for a prepared file after a failed look", async () => {
+  vi.useFakeTimers();
+  const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
+  let state = "waiting";
+  let down = false;
+  const fetch = vi.fn(async (url: string) => ({ ok: !(down && url.endsWith("/history")), status: down ? 500 : 200, json: async () => url.endsWith("/history")
+    ? { version: "1", events: [] } : url.includes("/pages") ? { pages: [] }
+    : { id: "a", version: "1", revision: "1", subject: "Lease", message: "", owner: "Pat", status: "created", rights: ["save", "files", "people", "messages", "notices", "place", "send", "history"], turns: [],
+      locks: [], people: [], dependencies: [], held: [], missing: [], fields: [], fieldTypes: [], files: [], completion: "none", notice: none, defaults: none,
+      workflow: { phase: "draft", waits: [], visits: [], pauses: [], branches: [], due: [] },
+      documents: [{ id: "1", name: "Lease.pdf", revision: state, state, pages: state === "ready" ? 1 : 0 }] } }));
+  vi.stubGlobal("fetch", fetch);
+  accept({ account: "42", scope: "one", csrf: "t", rights: ["list"] } as unknown as Session);
+  keep("one", 600000);
+  const app = createApp(Progress, { id: "a" });
+  const root = document.createElement("div");
+  try {
+    document.body.append(root);
+    app.mount(root);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(root.textContent).toContain("Lease.pdf · Waiting");
+    down = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    const alert = root.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain("Retry");
+    expect(root.textContent).toContain("Lease.pdf · Waiting");
+    // Still the same one, so a screen reader says it once.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(root.querySelector('[role="alert"]')).toBe(alert);
+    alert.querySelector("button")!.focus();
+    down = false;
+    state = "ready";
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(root.textContent).toContain("Lease.pdf · Ready");
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(document.activeElement).toBe(root.querySelector("h2"));
+  } finally {
+    app.unmount();
+    root.remove();
+    keep();
+    clearSession();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
 it("progress tells a scheduled, paused and invited envelope apart", async () => {
   const none = { defaults: true, remind: false, delay: 0, repeat: 0, expire: false, days: 0, warn: 0 };
   let workflow = { phase: "armed", waits: ["schedule", "pause"], visits: [], pauses: [], branches: [], due: [] };
