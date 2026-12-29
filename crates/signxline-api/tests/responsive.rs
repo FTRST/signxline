@@ -456,6 +456,49 @@ async fn worker_failures() {
     assert_eq!(e.blob_count(), 0);
 }
 
+/// One `api.send_budget_secs` holds for every HTML read of a call (review
+/// finding 6): a read still running at its end fails its document with
+/// `UNABLE_TO_LOAD_DOCUMENT`, and a later read of the same call is never
+/// started. The reads here never answer, so the call waits out the budget
+/// however fast the machine is.
+#[tokio::test]
+async fn html_reads_keep_to_the_call_budget() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let e = env_with(signxline_api::config::ApiConfig {
+        send_budget_secs: 1,
+        ..Default::default()
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = pdf_draft(&e, &token).await;
+    let blobs = e.blob_count();
+    e.renderer.html_hangs.store(true, SeqCst);
+
+    let reads = e.renderer.html_reads.load(SeqCst);
+    let mut two = draft(html_doc(json!({"source": FORM})));
+    let mut second = html_doc(json!({"source": HTML}));
+    second["documentId"] = json!("2");
+    two["documents"].as_array_mut().unwrap().push(second);
+    let got = create(&e, &token, &two).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert_eq!(error_code(&got.1), "UNABLE_TO_LOAD_DOCUMENT");
+    assert_eq!(e.renderer.html_reads.load(SeqCst) - reads, 1);
+
+    let reads = e.renderer.html_reads.load(SeqCst);
+    let docs = json!([
+        {"documentId": "2", "htmlDefinition": {"source": HTML}},
+        {"documentId": "3", "htmlDefinition": {"source": HTML}},
+    ]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for n in 0..2 {
+        assert_eq!(item_error(&body, n).0, "UNABLE_TO_LOAD_DOCUMENT", "{body}");
+    }
+    assert_eq!(e.renderer.html_reads.load(SeqCst) - reads, 1, "{body}");
+    assert_eq!(e.read_documents(id).await.len(), 1);
+    assert_eq!(e.blob_count(), blobs);
+}
+
 /// An envelope with an HTML source can be created and sent at once: the
 /// send prepares the laid-out PDF, never converts the HTML.
 #[tokio::test]

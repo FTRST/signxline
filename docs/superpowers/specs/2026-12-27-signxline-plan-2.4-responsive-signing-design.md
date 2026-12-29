@@ -682,6 +682,16 @@ beside that definition (`from_templates::Used::reflows`, by the copy's
 - Parsing and layout of the HTML run in the render worker child process with
   the limits of §4.2 and of 1.4b; the server process never parses a
   stranger's HTML.
+- One call can carry many HTML documents, each read up to the child's own
+  limits. All the reads of one call share one `api.send_budget_secs`, as the
+  worker work of `POST …/recipients` does (review finding 6): a read still
+  running at its end is dropped, which ends its child, and its document fails
+  with `UNABLE_TO_LOAD_DOCUMENT`; a later read of the call is not started
+  (`html_reads_keep_to_the_call_budget`). Known limit: html5ever's tokenizer
+  checks a tag's attributes for repeats one by one, so a tag with a very large
+  number of attributes costs time that grows with their square. The child's
+  CPU limit and this budget bound it; signxline adds no cap of its own on
+  attributes per tag.
 - HTML-source documents are like any document: visibility, signing sessions,
   access codes, revision and completion as today.
 

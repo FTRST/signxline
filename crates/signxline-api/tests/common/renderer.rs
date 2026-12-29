@@ -169,6 +169,10 @@ pub struct LocalRenderer {
     pub together: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     /// The send slots it reports, if not 2.
     pub send_slots: Mutex<Option<usize>>,
+    /// HTML reads never answer while set, as a child past its limits.
+    pub html_hangs: std::sync::atomic::AtomicBool,
+    /// How many HTML reads it was asked for.
+    pub html_reads: std::sync::atomic::AtomicUsize,
     log: Log,
 }
 
@@ -270,8 +274,13 @@ impl Renderer for LocalRenderer {
         &self,
         job: &signxline_api::render::HtmlJob,
     ) -> Result<signxline_api::render::HtmlRead, RenderError> {
+        self.html_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(failure) = self.failure.lock().unwrap().take() {
             return Err(RenderError { at: 0, failure });
+        }
+        if self.html_hangs.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         let fonts = signxline_fonts::Fonts::load(None).expect("the bundled fonts");
         Ok(convert::read_html(job, &fonts))

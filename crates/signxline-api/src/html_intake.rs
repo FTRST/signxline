@@ -363,10 +363,17 @@ pub fn html_recipients<'a>(
 /// render worker and lays it out, with `items` (its marker tabs; `signers`
 /// are the IDs their `signer` indexes name). The PDF is taken out of the
 /// layout and returned beside it.
+///
+/// Every read of one call ends by `deadline`, the call's one
+/// `api.send_budget_secs` (as for the worker work of `POST …/recipients`):
+/// a read still running then is dropped, which ends its child, and the
+/// document fails with `UNABLE_TO_LOAD_DOCUMENT`; a read due after it is
+/// never started.
 #[allow(clippy::too_many_arguments)]
 pub async fn read_source(
     state: &ApiState,
     account: AccountId,
+    deadline: tokio::time::Instant,
     index: usize,
     document_id: u32,
     name: &str,
@@ -399,9 +406,17 @@ pub async fn read_source(
     if let Some(problems) = html_too_large(&job) {
         return Err(refused(index, &problems, items));
     }
-    let read = for_account(account, state.renderer.read_html(&job))
-        .await
-        .map_err(|e| worker_error(document_id, e.failure))?;
+    let late = ApiError::UnableToLoadDocument { document_id };
+    if tokio::time::Instant::now() >= deadline {
+        return Err(late);
+    }
+    let read = tokio::time::timeout_at(
+        deadline,
+        for_account(account, state.renderer.read_html(&job)),
+    )
+    .await
+    .map_err(|_| late)?
+    .map_err(|e| worker_error(document_id, e.failure))?;
     let mut laid = match read {
         HtmlRead::Laid(laid) => laid,
         HtmlRead::Refused(problems) => return Err(refused(index, &problems, items)),
@@ -527,6 +542,7 @@ pub async fn read_sources(
     planned: &TabWrites,
     made_at: OffsetDateTime,
 ) -> Result<(Vec<Option<axum::body::Bytes>>, TabWrites), ApiError> {
+    let deadline = call_deadline(state);
     let mut pdfs = vec![None; received.len()];
     let mut added = TabWrites::default();
     let html_recipients = html_recipients(
@@ -552,6 +568,7 @@ pub async fn read_sources(
         let (pdf, laid) = read_source(
             state,
             account,
+            deadline,
             index,
             document_id,
             &doc.name,
@@ -576,6 +593,11 @@ pub async fn read_sources(
         pdfs[index] = Some(pdf);
     }
     Ok((pdfs, added))
+}
+
+/// The end of a call's one `api.send_budget_secs` for its HTML reads.
+pub fn call_deadline(state: &ApiState) -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(state.config.send_budget_secs)
 }
 
 /// A tab rule's refusal of a tab made from an HTML tag: the item's path

@@ -3203,7 +3203,11 @@ explicit opt-out.
   and log `displayOrder`, `displayPageNumber` and `documentGuid`. Ignore
   `source: "document"`, or no `source`, beside document bytes, as before,
   and refuse it without them. The PDF that HTML lays out counts against the
-  document and envelope size limits like bytes sent. Refuse HTML beside `documentBase64`, a multipart part or a
+  document and envelope size limits like bytes sent. Every HTML read of one
+  call shares one `api.send_budget_secs`, as the worker work of
+  `POST …/recipients` does: a read still running at its end fails its
+  document with `UNABLE_TO_LOAD_DOCUMENT`, and a later read is not started.
+  Refuse HTML beside `documentBase64`, a multipart part or a
   `fileExtension`, and refuse `displayAnchors` and `displayAnchorPrefix` when
   they ask for something. On `PUT …/documents`, a refused document gets its
   own `errorDetails` and the others are saved; a busy worker fails the call

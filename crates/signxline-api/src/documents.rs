@@ -409,6 +409,8 @@ pub(crate) async fn put_documents_of(
     let mut shown = Vec::with_capacity(listed.len());
     let mut documents = Vec::with_capacity(listed.len());
     let now = crate::envelopes::now_millis(&*state.oauth.clock);
+    // One budget for every HTML read of the call.
+    let deadline = crate::html_intake::call_deadline(state);
     for (i, item) in listed.into_iter().enumerate() {
         // Also that of a document refused already: text that is not base64
         // is an error of the body.
@@ -421,7 +423,7 @@ pub(crate) async fn put_documents_of(
             // An HTML source is read and laid out first: its content is the
             // PDF of the layout.
             Ok(mut spec) if spec.html.is_some() => {
-                match read_html(state, caller, i, &mut spec, &recipients, now).await {
+                match read_html(state, caller, deadline, i, &mut spec, &recipients, now).await {
                     Ok(pdf) => with_content(spec, pdf),
                     Err(e @ (ApiError::Busy | ApiError::Internal)) => return Err(e),
                     Err(e) => Err(e),
@@ -711,6 +713,7 @@ fn recipient_keys(fresh: &Fresh) -> RecipientKeys {
 async fn read_html(
     state: &ApiState,
     caller: &Caller,
+    deadline: tokio::time::Instant,
     index: usize,
     spec: &mut Spec,
     recipients: &RecipientKeys,
@@ -728,6 +731,7 @@ async fn read_html(
     let (pdf, laid) = crate::html_intake::read_source(
         state,
         caller.account.id,
+        deadline,
         index,
         spec.document_id,
         &name,
