@@ -16,7 +16,7 @@ use common::{Answer, Browser, Signing, signer, signing};
 use serde_json::{Value, json};
 use signxline_core::EnvelopeId;
 
-const SOURCE: &str = "<h1>Terms</h1>\
+const SOURCE: &str = "<html lang=\"de\"><h1>Terms</h1>\
 <p>Sign: <ds-signature data-ds-recipient-id=\"1\"></ds-signature></p>\
 <p>City: <input data-ds-type=\"text\" name=\"city\" data-ds-recipient-id=\"1\"></p>\
 <p>Witness: <ds-signature data-ds-recipient-id=\"2\"></ds-signature></p>";
@@ -132,6 +132,7 @@ async fn the_tree_holds_the_signers_fields() {
     assert_eq!(reflow["maxScreenWidth"], 600);
     assert_eq!(reflow["toggle"], false);
     assert_eq!(reflow["headerLabel"], "Read me");
+    assert_eq!(reflow["language"], "de");
     assert_eq!(
         reflow["blocks"][0],
         json!({"type": "heading", "level": 1, "content": [{"text": "Terms"}]})

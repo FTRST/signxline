@@ -492,6 +492,18 @@ another signer: <kind>". Our choices:
   documents changed (a revised envelope opens by the width rule).
 - The tree is fetched again each time a document is switched to text.
 
+**Settled in Task 9, part 2.** The tree's answer also carries `language`, the
+resolved document's language (`<html lang>` of the source, else `en`). The
+text sits in an element with that `lang`, and with `dir="rtl"` when the first
+subtag is a language written right to left (`ar`, `arc`, `ckb`, `dv`, `fa`,
+`he`, `iw`, `ks`, `ku`, `ps`, `sd`, `ug`, `ur`, `yi`); screen readers then read
+a German or Hebrew contract in its language inside an English page (WCAG
+3.1.2). A `language` that isn't a language tag shows the pages. The browser
+tests (`e2e/reflow.spec.ts`) sign an HTML envelope to the end at 390×844,
+carry one value across both views, and run axe on the text at 320 pixels in
+English, German and Hebrew, light and dark. They need the render worker, so
+they run on Linux (CI), not on a Mac.
+
 **Which view opens.** A document with a reflow opens reflowed when
 `maxScreenWidth` is absent or the viewport is at most it; wider screens open
 the page view. Plan 1.5's mode switch adds the other view of the same document

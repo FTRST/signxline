@@ -76,6 +76,8 @@ pub(crate) async fn reflow(
     };
     let mut answer = settings(&reflow.settings);
     answer["blocks"] = blocks;
+    // The text is read out in its own language, which can differ from the page's.
+    answer["language"] = json!(read.filled.language);
     Ok(Json(json!({ "reflow": answer })))
 }
 

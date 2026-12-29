@@ -133,6 +133,23 @@ test.each([
   expect(buttons(place).some(b => b?.includes("view of"))).toBe(false);
 });
 
+test.each([
+  ["he", "rtl"],
+  ["de-CH", null],
+])("the text carries its language %s", async (language, dir) => {
+  const { place } = await open(390, html(), { body: { reflow: { ...SETTINGS, blocks: BLOCKS, language } } });
+  const text = place.querySelector<HTMLElement>("[data-reflow='7'] [lang]")!;
+  expect(text.getAttribute("lang")).toBe(language);
+  expect(text.getAttribute("dir")).toBe(dir);
+  expect(text.querySelector('[data-field="Town"] input')).toBeTruthy();
+});
+
+test("the pages when the language isn't a language tag", async () => {
+  const { place } = await open(390, html(), { body: { reflow: { ...SETTINGS, blocks: BLOCKS, language: "en\" onclick=\"x" } } });
+  expect(place.querySelector("[data-reflow]")).toBeNull();
+  expect(place.querySelector('.sheet [data-field="Town"] input')).toBeTruthy();
+});
+
 test("Next goes to the next field in the text, Finish ends", async () => {
   const content = html([field("Town"), { ...field("Note", "text", 200), required: false }]);
   const blocks: Block[] = [{ type: "paragraph", content: [{ field: "Town" }, { field: "Note" }] }];

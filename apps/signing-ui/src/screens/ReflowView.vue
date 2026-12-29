@@ -4,7 +4,7 @@
 import { onMounted, shallowRef } from "vue";
 import { reflowTree, type Reflow } from "../api.ts";
 import Blocks from "../reflow/Blocks.ts";
-import { checked, drawn } from "../reflow/tree.ts";
+import { checked, direction, drawn } from "../reflow/tree.ts";
 import { useSession } from "../session.ts";
 import { t } from "../strings.ts";
 
@@ -32,12 +32,12 @@ onMounted(async () => {
 <template>
   <section class="reflow" :data-reflow="document">
     <h2>{{ name }}</h2>
-    <template v-if="tree">
+    <div v-if="tree" :lang="tree.language" :dir="direction(tree.language)">
       <p v-if="tree.headerLabel" class="label">{{ tree.headerLabel }}</p>
       <Blocks :blocks="tree.blocks">
         <template #field="{ id }"><slot name="field" :id="id" /></template>
       </Blocks>
-    </template>
+    </div>
     <p v-else>{{ t("wait") }}</p>
   </section>
 </template>

@@ -19,6 +19,13 @@ const WITH_BLOCKS: Record<string, string[]> = {
 const MARKS = new Set(["bold", "italic", "underline"]);
 const ALIGN = new Set(["left", "center", "right", "justify"]);
 const STYLES = new Set(["1", "a", "A", "i", "I"]);
+const LANGUAGE = /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/;
+/** Languages written right to left, by their first subtag. */
+const RTL = new Set(["ar", "arc", "ckb", "dv", "fa", "he", "iw", "ks", "ku", "ps", "sd", "ug", "ur", "yi"]);
+
+/** The direction of text in `language`, when it is right to left. */
+export const direction = (language: string | undefined) =>
+  language && RTL.has(language.split("-")[0].toLowerCase()) ? "rtl" : undefined;
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -55,6 +62,7 @@ function block(node: unknown, fields: Set<string>, allowed: string[]): boolean {
 /** The tree, if every node is one this page can show and every field is the signer's. */
 export function checked(reflow: unknown, fields: Set<string>): Reflow | undefined {
   if (!isObject(reflow) || !Array.isArray(reflow.blocks)) return;
+  if (reflow.language !== undefined && !(typeof reflow.language === "string" && LANGUAGE.test(reflow.language))) return;
   return reflow.blocks.every(child => block(child, fields, FLOW)) ? reflow as unknown as Reflow : undefined;
 }
 

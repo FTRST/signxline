@@ -155,6 +155,8 @@ export interface Block {
 
 export interface Reflow extends ReflowSettings {
   blocks: Block[];
+  /** The language of the text, a BCP 47 tag; it can differ from the page's. */
+  language?: string;
 }
 
 /**
