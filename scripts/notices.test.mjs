@@ -49,13 +49,14 @@ test("signing notices need the build list and include the packages it names", (t
     writeFileSync(join(folder, "index.js"), "");
     return `node_modules/${name}/index.js`;
   });
-  writeFileSync(join(root, "page-modules.json"), JSON.stringify(["src/main.ts", ...modules.slice(0, 2), "\0vite/preload-helper.js", "\0plugin-vue:export-helper"]));
+  writeFileSync(join(root, "page-modules.json"), JSON.stringify(["src/main.ts", "../page-layout/index.ts", ...modules.slice(0, 2), "\0vite/preload-helper.js", "\0plugin-vue:export-helper"]));
   const problems = [];
   const packages = signingPackages(problems, root);
   assert.deepEqual(problems, []);
   assert.deepEqual(packages.map((item) => item.name), ["vue", "@vue/shared", "vite", "@vitejs/plugin-vue"]);
   assert.ok(packages.every((item) => item.isNpm && item.texts.length));
-  writeFileSync(join(root, "page-modules.json"), JSON.stringify(["\0unknown"]));
+  writeFileSync(join(root, "page-modules.json"), JSON.stringify(["\0unknown", "../page-layout/other.ts"]));
   signingPackages(problems, root);
   assert.match(problems.join(), /unknown/);
+  assert.match(problems.join(), /other\.ts/);
 });

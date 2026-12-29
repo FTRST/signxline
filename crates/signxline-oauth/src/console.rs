@@ -1,0 +1,252 @@
+//! First-party sign-in uses the login session without an OAuth client.
+use crate::{
+    OAuthState,
+    authorize::{REQUEST_LIFETIME, continue_request},
+    csrf,
+    pages::{LoginPage, PageError, server_error},
+    random,
+    session::{CookieKind, read_cookie},
+};
+use axum::{
+    Router,
+    extract::State,
+    http::{HeaderMap, HeaderValue, header},
+    response::{AppendHeaders, IntoResponse, Redirect, Response},
+    routing::get,
+};
+use signxline_core::Secret;
+use signxline_store::{ConsoleGrant, LoginSession, StoreError, Tx, UserStatus};
+use std::sync::Arc;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+pub(crate) const HOME: &str = "/console/";
+const COOKIE: &str = "__Host-signxline_console";
+
+pub fn login_router(state: Arc<OAuthState>) -> Router {
+    Router::new()
+        .route("/console/login", get(login))
+        .with_state(state)
+}
+
+async fn login(
+    State(state): State<Arc<OAuthState>>,
+    headers: HeaderMap,
+) -> Result<Response, PageError> {
+    let now = state.clock.now();
+    let session = CookieKind::Session.read(&headers, state.dev_http);
+    let pre = random::token();
+    let request = random::token();
+    let bind = async {
+        let mut tx = state.store.begin().await?;
+        let live = match &session {
+            Some(s) => tx
+                .get_login_session(random::hash(s.expose()), now)
+                .await?
+                .is_some(),
+            None => false,
+        };
+        let binding = session.as_ref().filter(|_| live).unwrap_or(&pre);
+        tx.insert_console_pending(
+            random::hash(request.expose()),
+            random::hash(binding.expose()),
+            now + REQUEST_LIFETIME,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, StoreError>(live)
+    }
+    .await
+    .map_err(|e| server_error("store", &e))?;
+    if let Some(session) = session.filter(|_| bind) {
+        return Ok(continue_request(&state, request.expose(), &session).await);
+    }
+    let set = CookieKind::PreLogin
+        .set(state.dev_http, &pre)
+        .map_err(|e| server_error("cookie", &e))?;
+    let page = LoginPage {
+        key_name: "signxline",
+        request_id: request.expose(),
+        csrf: csrf::token(&state.keyring, pre.expose()).expose(),
+        email: "",
+        failed: false,
+        redirect_uri: HOME,
+    }
+    .render();
+    Ok((AppendHeaders([(header::SET_COOKIE, set)]), page).into_response())
+}
+
+pub fn credential(headers: &HeaderMap) -> Option<Secret> {
+    read_cookie(headers, COOKIE)
+}
+
+const VISIT_COOKIE: &str = "__Secure-signxline_visit";
+
+pub fn visit_credential(headers: &HeaderMap) -> Option<Secret> {
+    read_cookie(headers, VISIT_COOKIE)
+}
+
+/// Its path is the visit's own, so that two visits and the login don't meet.
+/// It outlasts the visit by the time in which the way back can be asked for.
+/// In a frame of another site a browser sends no `Lax` cookie.
+pub fn visit_cookie(visit: Uuid, secret: &Secret, framed: bool) -> Option<HeaderValue> {
+    let site = if framed {
+        "SameSite=None; Partitioned"
+    } else {
+        "SameSite=Lax"
+    };
+    let mut cookie = HeaderValue::from_str(&format!(
+        "{VISIT_COOKIE}={}; Path=/console/visit/{visit}/; Max-Age=7500; Secure; HttpOnly; {site}",
+        secret.expose()
+    ))
+    .ok()?;
+    cookie.set_sensitive(true);
+    Some(cookie)
+}
+
+pub fn csrf_token(state: &OAuthState, secret: &Secret) -> Secret {
+    csrf::token(&state.keyring, &format!("console:{}", secret.expose()))
+}
+
+pub fn verify_csrf(state: &OAuthState, secret: &Secret, given: &str) -> bool {
+    csrf::verify(
+        &state.keyring,
+        &format!("console:{}", secret.expose()),
+        given,
+    )
+}
+
+pub fn deleted_cookies(dev_http: bool) -> [HeaderValue; 2] {
+    [
+        CookieKind::Session.delete(dev_http),
+        HeaderValue::from_static(
+            "__Host-signxline_console=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax",
+        ),
+    ]
+}
+
+pub async fn checked_grant(
+    tx: &mut dyn Tx,
+    secret: &Secret,
+    now: OffsetDateTime,
+) -> Result<Option<ConsoleGrant>, StoreError> {
+    let hash = random::hash(secret.expose());
+    // Logout deletes the login first and cascades to the grant.
+    let Some(binding) = tx.console_binding(hash).await? else {
+        return Ok(None);
+    };
+    let Some(login) = checked_login(tx, binding, now).await? else {
+        return Ok(None);
+    };
+    Ok(tx.console_grant(hash, now).await?.filter(|grant| {
+        grant.session_hash == binding
+            && grant.user_id == login.user_id
+            && grant.expires_at == login.expires_at
+    }))
+}
+
+async fn checked_login(
+    tx: &mut dyn Tx,
+    binding: [u8; 32],
+    now: OffsetDateTime,
+) -> Result<Option<LoginSession>, StoreError> {
+    let Some(login) = tx.hold_console_login(binding, now).await? else {
+        return Ok(None);
+    };
+    let user = login.user_id;
+    if !tx
+        .get_user(user)
+        .await?
+        .is_some_and(|u| u.status == UserStatus::Active)
+        || (!login.totp_passed && tx.get_totp(user).await?.is_some())
+    {
+        return Ok(None);
+    }
+    Ok(Some(login))
+}
+
+pub fn grant_cookie(secret: &Secret) -> Option<HeaderValue> {
+    let mut cookie = HeaderValue::from_str(&format!(
+        "{COOKIE}={}; Secure; HttpOnly; SameSite=Lax; Path=/",
+        secret.expose()
+    ))
+    .ok()?;
+    cookie.set_sensitive(true);
+    Some(cookie)
+}
+
+pub(crate) async fn issue(
+    state: &OAuthState,
+    request: [u8; 32],
+    session: &LoginSession,
+) -> Response {
+    let secret = random::token();
+    let Some(cookie) = grant_cookie(&secret) else {
+        return PageError::ServerError.into_response();
+    };
+    match grant(state, request, session, &secret).await {
+        Ok(true) => (
+            AppendHeaders([(header::SET_COOKIE, cookie)]),
+            Redirect::to(HOME),
+        )
+            .into_response(),
+        Ok(false) => PageError::Expired.into_response(),
+        Err(e) => server_error("store", &e).into_response(),
+    }
+}
+
+async fn grant(
+    state: &OAuthState,
+    request: [u8; 32],
+    session: &LoginSession,
+    secret: &Secret,
+) -> Result<bool, StoreError> {
+    let mut tx = state.store.begin().await?;
+    let now = state.clock.now();
+    let user = session.user_id;
+    let binding = session.session_hash;
+    let Some(login) = checked_login(&mut *tx, binding, now).await? else {
+        return Ok(false);
+    };
+    if login.user_id != user {
+        return Ok(false);
+    }
+    let Some(deadline) = tx.take_console_pending(request, binding, now).await? else {
+        return Ok(false);
+    };
+    let account_id = tx
+        .memberships_for_user(user)
+        .await?
+        .into_iter()
+        .min_by_key(|m| (!m.is_default, m.account_id))
+        .map(|m| m.account_id);
+    if let Some(id) = account_id
+        && !tx.hold_member(id, user).await?
+    {
+        return Ok(false);
+    }
+    tx.insert_console_grant(
+        random::hash(secret.expose()),
+        &ConsoleGrant {
+            scope: random::token().expose().to_owned(),
+            session_hash: binding,
+            user_id: user,
+            account_id,
+            expires_at: login.expires_at,
+        },
+    )
+    .await?;
+    // Lock waits count against both deadlines.
+    let now = state.clock.now();
+    if deadline <= now || login.expires_at <= now {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Regenerate a staged file reference without storing a bearer handle.
+pub fn upload_handle(state: &OAuthState, scope: &str, request: &str) -> Secret {
+    csrf::token(&state.keyring, &format!("upload:{scope}:{request}"))
+}

@@ -206,7 +206,7 @@ pub struct DisclosureRow {
 
 /// What `list_envelopes` returns (spec §8.2). Each `Some` narrows the list;
 /// `None` does not filter. An empty list (`Some(vec![])`) matches nothing.
-/// `from` is inclusive and `to` exclusive, both on `last_status_at`: the
+/// `from` is inclusive and `to` exclusive, on the selected ordering timestamp. The
 /// spec does not say, and a half-open range lets two lists split at one time
 /// without overlap. Envelopes in the recycle bin are listed only when
 /// `folders` names `recyclebin` (D-0004). The list starts at `start` (from
@@ -216,6 +216,8 @@ pub struct DisclosureRow {
 pub struct EnvelopeFilter {
     /// Envelopes or templates; a list never mixes them.
     pub kind: EnvelopeKind,
+    /// Console lists order, filter and display by last change, including edits.
+    pub newest_first: bool,
     pub from: Option<OffsetDateTime>,
     pub to: Option<OffsetDateTime>,
     pub statuses: Option<Vec<EnvelopeStatus>>,
@@ -247,6 +249,16 @@ pub struct TemplateFilter {
     pub descending: bool,
     pub start: u32,
     pub count: u32,
+}
+
+impl EnvelopeFilter {
+    pub(crate) fn list_time(&self) -> &'static str {
+        if self.newest_first {
+            "CASE WHEN edit_changed_at > last_status_at THEN edit_changed_at ELSE last_status_at END"
+        } else {
+            "last_status_at"
+        }
+    }
 }
 
 /// The result of `purge_draft`.

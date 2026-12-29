@@ -57,6 +57,7 @@ fn client(url: &str, max_output_bytes: u64) -> Gotenberg {
         gotenberg_url: Some(url.to_owned()),
         timeout_secs: 1,
         max_output_bytes,
+        ..ConvertConfig::default()
     };
     Gotenberg::new(config.base_url().unwrap().unwrap(), &config).unwrap()
 }
@@ -66,6 +67,22 @@ fn input(file_extension: &str) -> ConvertInput {
         file_extension: file_extension.to_owned(),
         bytes: Bytes::from_static(b"CONTENT\r\n--signxline-\r\n"),
     }
+}
+
+#[test]
+fn an_upgrade_changes_the_identity() {
+    let identity = |version: Option<&str>| {
+        let config = ConvertConfig {
+            gotenberg_version: version.map(str::to_owned),
+            ..ConvertConfig::default()
+        };
+        Gotenberg::new("http://gotenberg:3000".to_owned(), &config)
+            .unwrap()
+            .identity()
+    };
+    assert_eq!(identity(Some("8.1")), identity(Some("8.1")));
+    assert_ne!(identity(Some("8.1")), identity(Some("8.2")));
+    assert_ne!(identity(None), identity(Some("8.1")));
 }
 
 #[tokio::test]

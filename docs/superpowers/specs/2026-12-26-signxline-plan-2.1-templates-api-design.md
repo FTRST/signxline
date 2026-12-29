@@ -602,8 +602,8 @@ One migration, both drivers:
   plan's migration adds none for it — the two specs agree that only one of the
   two migrations adds it.
 
-The migration is `0020_templates.sql` (0019 went to Plan 3.5's account
-settings, which merged first). Its first line is `-- oldest-server: this`, as
+The migration is `0027_templates.sql` (0019 went to Plan 3.5's account
+settings and 0020 to 0026 to Plan 2.3's sending console, which merged first). Its first line is `-- oldest-server: this`, as
 agreed. Migrations 0011 to 0018
 on main already say `this` and came after v0.1.0-rc.2, so that upgrade stops all
 servers anyway; templates in the same release cost no extra stop. A server

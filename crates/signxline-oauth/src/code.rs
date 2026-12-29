@@ -153,7 +153,9 @@ async fn store_code(
     let key_holds_uri = tx
         .get_integration_key(request.integration_key_id)
         .await?
-        .is_some_and(|key| redirect_uri_registered(&key.redirect_uris, &request.redirect_uri));
+        .is_some_and(|key| {
+            !key.disabled && redirect_uri_registered(&key.redirect_uris, &request.redirect_uri)
+        });
     if !key_holds_uri {
         tx.rollback().await?;
         return Ok(Issue::BadKey);
@@ -261,6 +263,7 @@ mod tests {
             redirect_uris: vec![REDIRECT.to_owned()],
             allowed_scopes: vec!["signature".to_owned()],
             created_at: t0(),
+            disabled: false,
         })
         .await
         .unwrap();

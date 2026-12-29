@@ -660,7 +660,7 @@ fn definition(status: &str, signers: &[u32]) -> Value {
 async fn drain(e: &Env) -> Vec<DeliveryRow> {
     let mut sent = Vec::new();
     loop {
-        let lease = Duration::from_secs(60);
+        let lease = Duration::from_secs(3600);
         let kinds = [CONNECT_DELIVER_KIND];
         let jobs = e.store.claim_jobs("w", &kinds, 100, lease).await.unwrap();
         if jobs.is_empty() {

@@ -92,6 +92,7 @@ fn message(action: &str, details: &BTreeMap<String, String>) -> String {
         "add_document" => "Document added",
         "replace_document" => "Document replaced",
         "delete_document" => "Document deleted",
+        "order_document" => "Document moved",
         "add_custom_field" => "Custom field added",
         "update_custom_field" => "Custom field changed",
         "delete_custom_field" => "Custom field deleted",

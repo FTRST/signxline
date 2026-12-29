@@ -233,6 +233,13 @@ it.
   a loopback address in `dev` mode. The signing pages answer only on its host.
   `link_days` (120) says how long the link in a mail works and
   `session_idle_minutes` (20) when a session without a request ends.
+- **Console in a frame.** Applications can open an envelope for its sender
+  (`POST …/envelopes/{envelopeId}/views/sender`, `edit` or `correct`). A page
+  of yours may show it in a frame only if `console.frame_ancestors` lists the
+  page's exact origin, as `[https://app.example.com]`; the list is empty by
+  default and takes no wildcards. The login and the pages of a whole account
+  are never framed. A browser that blocks partitioned cookies in frames needs
+  the link in a tab of its own.
 - **TLS.** `serve` terminates TLS itself (TLS 1.2 and 1.3, with HSTS), from
   `server.tls.cert_file` and `server.tls.key_file`. Without `server.tls` it
   refuses to start, except in `dev` mode on a loopback address, which
@@ -355,7 +362,9 @@ it.
   needs Docker 28 or later, documents can still reach what the Docker host
   itself serves. `make test-convert` shows such a set-up. HTML that links to a
   picture or style sheet elsewhere can then not be converted; it must hold them
-  as `data:` URIs. `convert` also sets the time per document (`timeout_secs`,
+  as `data:` URIs. Set `convert.gotenberg_version` to its version, in any
+  form, and change it when you upgrade Gotenberg: drafts are then converted
+  again, not sent with pages the old version made. `convert` also sets the time per document (`timeout_secs`,
   30) and the largest PDF taken (`max_output_bytes`, 50 MiB). For more time per
   document raise Gotenberg's own `--api-timeout` (30 s) and
   `api.send_budget_secs` too: a send has that budget plus 20 s for each document

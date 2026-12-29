@@ -55,10 +55,13 @@ pub(crate) async fn consent(
         return refused(PageError::Forbidden, "TOTP not passed").into_response();
     }
 
+    let Some(client) = flow.client else {
+        return refused(PageError::Forbidden, "no client").into_response();
+    };
     match param(&params, "decision") {
         Param::One("allow") => {
             let user = flow.session.user_id;
-            let widened = widen(&*state.store, &flow.request, user, now).await;
+            let widened = widen(&*state.store, &client.request, user, now).await;
             if let Err(e) = widened {
                 return server_error("store", &e).into_response();
             }
@@ -66,7 +69,7 @@ pub(crate) async fn consent(
         }
         Param::One("deny") => {
             let session_hash = flow.session.session_hash;
-            match take(&*state.store, flow.request.id_hash, session_hash, now).await {
+            match take(&*state.store, client.request.id_hash, session_hash, now).await {
                 Err(e) => server_error("store", &e).into_response(),
                 Ok(Taken::Gone) => {
                     refused(PageError::Expired, "no pending request").into_response()
@@ -137,7 +140,9 @@ async fn take(
     let key_holds_uri = tx
         .get_integration_key(request.integration_key_id)
         .await?
-        .is_some_and(|key| redirect_uri_registered(&key.redirect_uris, &request.redirect_uri));
+        .is_some_and(|key| {
+            !key.disabled && redirect_uri_registered(&key.redirect_uris, &request.redirect_uri)
+        });
     if !key_holds_uri {
         tx.rollback().await?;
         return Ok(Taken::BadKey);

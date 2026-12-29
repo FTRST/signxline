@@ -201,7 +201,19 @@ pub trait Tx:
     /// A default membership clears the user's other default.
     async fn upsert_membership(&mut self, membership: &Membership) -> Result<(), StoreError>;
     /// The default first, then by account name.
-    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError>;
+    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError> {
+        Ok(self
+            .named_memberships(user)
+            .await?
+            .into_iter()
+            .map(|(m, _)| m)
+            .collect())
+    }
+    /// Read each membership and its account name in one statement.
+    async fn named_memberships(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<(Membership, String)>, StoreError>;
     /// Whether `user` is active and a member of `account`. If so, neither can
     /// end before this transaction does.
     async fn hold_member(&mut self, account: AccountId, user: UserId) -> Result<bool, StoreError>;
@@ -255,11 +267,23 @@ pub trait Tx:
         &mut self,
         id: IntegrationKeyId,
     ) -> Result<Option<IntegrationKey>, StoreError>;
+    /// The same, and nobody disables it before the end of the transaction.
+    async fn hold_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError>;
     /// Deletes the key with everything that goes with it: its client
     /// secrets, RSA keys, consents, pending authorization requests,
     /// authorization codes and refresh tokens (the schema cascades them).
     /// False if there was none.
     async fn delete_integration_key(&mut self, id: IntegrationKeyId) -> Result<bool, StoreError>;
+    /// Disabling also ends what was opened through the key. Returns whether
+    /// there is such a key.
+    async fn set_integration_key_disabled(
+        &mut self,
+        id: IntegrationKeyId,
+        disabled: bool,
+    ) -> Result<bool, StoreError>;
 
     /// Stores the SHA-256 `hash` of a client secret of `key`. Fails with
     /// `Conflict` if any key already has a secret with that hash.
@@ -336,6 +360,128 @@ pub trait Tx:
     //
     // Every expiry check in this section reads "valid while `expires_at >
     // now`": at `expires_at` itself a row has expired.
+
+    async fn insert_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        expiry: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    async fn rebind_console_pending(
+        &mut self,
+        request: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+    ) -> Result<bool, StoreError>;
+    async fn take_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError>;
+    /// Hold the login and its user's status and factor settings until commit.
+    async fn hold_console_login(
+        &mut self,
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError>;
+    async fn delete_console_grant(&mut self, secret: [u8; 32]) -> Result<bool, StoreError>;
+    async fn insert_console_grant(
+        &mut self,
+        secret: [u8; 32],
+        grant: &ConsoleGrant,
+    ) -> Result<(), StoreError>;
+    async fn insert_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        file: &crate::ConsoleUpload,
+    ) -> Result<(), StoreError>;
+    async fn console_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+        consume: bool,
+    ) -> Result<Option<crate::ConsoleUpload>, StoreError>;
+    /// How many files that can still be used the scope of `key` has staged, and
+    /// their bytes.
+    async fn staged_uploads(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<(u64, u64), StoreError>;
+    async fn expire_upload(
+        &mut self,
+        account: AccountId,
+        blob: BlobId,
+        now: OffsetDateTime,
+    ) -> Result<Option<BlobMeta>, StoreError>;
+    async fn console_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<Option<crate::ConsoleReceipt>, StoreError>;
+    async fn save_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        row: &crate::ConsoleReceipt,
+        expires: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn append_console_access(&mut self, event: &ConsoleAccess) -> Result<(), StoreError>;
+    async fn insert_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+        ticket: &ConsoleTicket,
+    ) -> Result<(), StoreError>;
+    /// Spends the ticket. Only one caller gets it, however late it is.
+    async fn take_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+    ) -> Result<Option<ConsoleTicket>, StoreError>;
+    async fn set_visit_step(&mut self, id: Uuid, step: &str) -> Result<(), StoreError>;
+    /// Where the holder of a visit that has ended may go until `deadline`.
+    async fn insert_console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        deadline: OffsetDateTime,
+        redirect: &str,
+    ) -> Result<(), StoreError>;
+    async fn console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, StoreError>;
+    async fn insert_console_visit(&mut self, visit: &ConsoleVisit) -> Result<(), StoreError>;
+    /// Holds the visit, its issuer and its client until commit. `None` also if
+    /// the issuer isn't active or the client is disabled.
+    async fn hold_console_visit(&mut self, id: Uuid) -> Result<Option<ConsoleVisit>, StoreError>;
+    async fn touch_console_visit(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    /// Ends the visit for whoever knows its secret.
+    async fn end_console_visit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+    ) -> Result<Option<ConsoleVisit>, StoreError>;
+    /// Read without locking the child so logout can cascade from the login.
+    async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError>;
+    async fn console_grant(
+        &mut self,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<ConsoleGrant>, StoreError>;
 
     /// Stores a validated authorization request, bound to the session whose
     /// ID hashes to `request.session_hash`. Fails with `Conflict` if its
@@ -493,6 +639,9 @@ pub trait Tx:
             .await?
             .map(|(row, _)| row))
     }
+    async fn consistent_list(&mut self) -> Result<(), StoreError> {
+        Ok(())
+    }
     async fn versioned_envelope(
         &mut self,
         account: AccountId,
@@ -514,6 +663,8 @@ pub trait Tx:
         self.update_with_policy(account, viewer, envelope, expected, None)
             .await
     }
+    /// For a change whose time is `last_status_at`. Any other change names its
+    /// time through [`Tx::update_versioned`].
     async fn update_with_policy(
         &mut self,
         account: AccountId,
@@ -521,7 +672,35 @@ pub trait Tx:
         envelope: &EnvelopeRow,
         expected: u64,
         policy: Option<&WorkflowRow>,
+    ) -> Result<bool, StoreError> {
+        self.update_versioned(
+            account,
+            viewer,
+            envelope,
+            expected,
+            policy,
+            Some(envelope.last_status_at),
+        )
+        .await
+    }
+    /// `edited` is the time of the change; the stored one never goes back.
+    /// Only preparation passes None. It still advances the storage version.
+    async fn update_versioned(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: &EnvelopeRow,
+        expected: u64,
+        policy: Option<&WorkflowRow>,
+        edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError>;
+    async fn edit_revision(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+        kind: EnvelopeKind,
+    ) -> Result<Option<u64>, StoreError>;
 
     /// The envelope's recipients by routing order, then recipient ID.
     async fn recipients(
@@ -586,6 +765,16 @@ pub trait Tx:
         viewer: &Viewer,
         envelope: EnvelopeId,
         document: &DocumentRow,
+        kind: EnvelopeKind,
+    ) -> Result<bool, StoreError>;
+    /// Moves a document to another place in the envelope's order.
+    async fn order_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        order: u32,
         kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
     /// Points the document with the row's ID at the row's blob and metadata,
@@ -729,6 +918,13 @@ pub trait Tx:
         kind: EnvelopeKind,
         at: OffsetDateTime,
     ) -> Result<bool, StoreError>;
+    /// People still expected to act at the current routing order.
+    async fn next_people(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        ids: &[EnvelopeId],
+    ) -> Result<Vec<(EnvelopeId, String)>, StoreError>;
 
     /// The account's envelopes visible to `viewer` that match `filter`
     /// (see [`EnvelopeFilter`]), by `last_status_at`, then ID, from
@@ -937,6 +1133,17 @@ pub trait Tx:
         detach: Detach,
         kind: EnvelopeKind,
     ) -> Result<bool, StoreError>;
+    /// Gives a fixed tab another holder. A group's radios are moved one by
+    /// one with it.
+    async fn move_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+        recipient_id: u32,
+        kind: EnvelopeKind,
+    ) -> Result<bool, StoreError>;
     /// Deletes the tab (a group with its radios). A tab placed from a
     /// source that leaves no tab placed from it sets the source `deleted`;
     /// a radio that leaves its group without radios deletes the group too,
@@ -1108,5 +1315,118 @@ pub async fn store_from_url(url: &str) -> Result<Arc<dyn Store>, StoreError> {
         Some("sqlite") => Ok(Arc::new(sqlite::SqliteStore::open(url).await?)),
         Some("postgres" | "postgresql") => Ok(Arc::new(postgres::PgStore::open(url).await?)),
         _ => Err(StoreError::Db("unsupported store url scheme".into())),
+    }
+}
+
+pub struct ConsoleGrant {
+    pub scope: String,
+    pub session_hash: [u8; 32],
+    pub user_id: UserId,
+    pub account_id: Option<AccountId>,
+    pub expires_at: OffsetDateTime,
+}
+
+/// What an application may open the console for, once.
+pub struct ConsoleTicket {
+    pub issuer: UserId,
+    pub client: IntegrationKeyId,
+    pub account: AccountId,
+    pub kind: String,
+    pub target: Option<EnvelopeId>,
+    /// JSON.
+    pub settings: String,
+    pub return_url: Option<String>,
+    pub expires_at: OffsetDateTime,
+}
+
+/// A browser that came in with a ticket.
+pub struct ConsoleVisit {
+    pub id: Uuid,
+    pub secret_hash: [u8; 32],
+    pub issuer: UserId,
+    pub client: IntegrationKeyId,
+    pub account: AccountId,
+    pub kind: String,
+    pub target: Option<EnvelopeId>,
+    /// JSON.
+    pub settings: String,
+    pub return_url: Option<String>,
+    pub start_step: String,
+    pub current_step: String,
+    pub started_at: OffsetDateTime,
+    pub last_active_at: OffsetDateTime,
+}
+
+impl ConsoleVisit {
+    /// When it ends unless somebody does something in it.
+    pub fn ends_at(&self) -> OffsetDateTime {
+        (self.last_active_at + VISIT_IDLE).min(self.started_at + VISIT_LIMIT)
+    }
+
+    /// The record of its end by time.
+    pub fn timed_out(&self) -> ConsoleAccess {
+        let kinds = ["sender", "edit", "correct", "console"];
+        ConsoleAccess {
+            owner: None,
+            client: Some(self.client),
+            visit_kind: kinds.into_iter().find(|kind| *kind == self.kind),
+            envelope: self.target,
+            affected_ids: vec![],
+            version: None,
+            request_id: None,
+            at: self.ends_at(),
+            kind: "sessionEnd",
+            outcome: "success",
+            actor: Some(self.issuer),
+            account: Some(self.account),
+        }
+    }
+}
+
+/// Without a change that long, a visit is over.
+pub const VISIT_IDLE: time::Duration = time::Duration::minutes(30);
+/// For so long after its end a visit's holder can ask for the way back.
+pub const VISIT_EXIT: time::Duration = time::Duration::minutes(5);
+/// No visit lasts longer, whatever happens in it.
+pub const VISIT_LIMIT: time::Duration = time::Duration::hours(2);
+
+pub struct ReceiptKey {
+    pub actor: UserId,
+    pub account: AccountId,
+    pub scope: String,
+    pub request: String,
+}
+pub struct ConsoleUpload {
+    pub envelope: Option<EnvelopeId>,
+    pub meta: BlobMeta,
+    pub name: String,
+    pub extension: String,
+    pub expires: OffsetDateTime,
+}
+pub struct ConsoleReceipt {
+    pub digest: Vec<u8>,
+    pub kind: String,
+    pub id: String,
+    pub revision: Option<String>,
+}
+pub struct ConsoleAccess {
+    pub owner: Option<UserId>,
+    pub client: Option<IntegrationKeyId>,
+    pub visit_kind: Option<&'static str>,
+    pub envelope: Option<EnvelopeId>,
+    pub affected_ids: Vec<String>,
+    pub version: Option<u64>,
+    pub request_id: Option<String>,
+    pub at: OffsetDateTime,
+    pub kind: &'static str,
+    pub outcome: &'static str,
+    pub actor: Option<UserId>,
+    pub account: Option<AccountId>,
+}
+
+impl ConsoleAccess {
+    fn affected_json(&self) -> Result<String, StoreError> {
+        serde_json::to_string(&self.affected_ids)
+            .map_err(|_| StoreError::Db("invalid affected IDs".into()))
     }
 }

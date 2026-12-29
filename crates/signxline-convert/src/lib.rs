@@ -53,9 +53,37 @@ pub enum ConvertError {
     TooLarge,
 }
 
+impl ConvertError {
+    /// Whether it says nothing about the document, so that a later try can
+    /// succeed. A sidecar that is busy or starting answers `429` or `5xx`.
+    pub fn is_temporary(self) -> bool {
+        match self {
+            Self::TimedOut | Self::Unreachable => true,
+            Self::Status(status) => status == 429 || status >= 500,
+            Self::Unsupported | Self::NotPdf | Self::TooLarge => false,
+        }
+    }
+}
+
+#[test]
+fn only_the_service_is_tried_again() {
+    use ConvertError::*;
+    for error in [TimedOut, Unreachable, Status(429), Status(503)] {
+        assert!(error.is_temporary(), "{error}");
+    }
+    for error in [Unsupported, NotPdf, TooLarge, Status(400), Status(409)] {
+        assert!(!error.is_temporary(), "{error}");
+    }
+}
+
 /// Turns documents into PDFs.
 #[async_trait]
 pub trait Converter: Send + Sync {
+    /// Change this when the conversion service or its options change.
+    fn identity(&self) -> String {
+        std::any::type_name::<Self>().to_owned()
+    }
+
     /// Whether it takes documents of this extension (lower case, without the
     /// dot). Never for `pdf`, which needs no conversion.
     fn accepts(&self, file_extension: &str) -> bool;

@@ -14,7 +14,7 @@ use signxline_store::BlobConfig;
 
 pub use crate::render::config::RenderConfig;
 pub use crate::seal::SealConfig;
-pub use signxline_api::ApiConfig;
+pub use signxline_api::{ApiConfig, ConsoleConfig};
 pub use signxline_connect::ConnectConfig;
 pub use signxline_convert::ConvertConfig;
 pub use signxline_mail::EmailConfig;
@@ -47,6 +47,9 @@ pub struct Config {
     /// [`check_render`] checks their ranges; `serve` runs it for every
     /// role, as the worker role starts children too: once at the CLI's
     /// start-up and again in `server::run`.
+    /// The page where senders work.
+    #[serde(default)]
+    pub console: ConsoleConfig,
     #[serde(default)]
     pub render: RenderConfig,
     /// How webhook messages are delivered (Plan 1.7 spec §9).
@@ -238,6 +241,7 @@ impl Default for Config {
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
             api: ApiConfig::default(),
+            console: ConsoleConfig::default(),
             render: RenderConfig::default(),
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
@@ -333,6 +337,12 @@ pub fn check_serve_config(config: &Config) -> Result<(), ConfigError> {
              be served"
                 .into(),
         ));
+    }
+    if let Err(origin) = config.console.origins() {
+        return Err(ConfigError::Invalid(format!(
+            "console.frame_ancestors has {origin:?}; it takes exact origins, as \
+             https://app.example.com"
+        )));
     }
     match config.server.mode {
         _ if config.server.tls.is_some() => {}

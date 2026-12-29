@@ -298,7 +298,7 @@ impl Env {
 
     /// Runs the jobs that are due, and those they lead to.
     async fn drain(&self) {
-        let lease = Duration::from_secs(60);
+        let lease = Duration::from_secs(3600);
         loop {
             let kinds = [CONNECT_DELIVER_KIND];
             let jobs = self.store.claim_jobs("w", &kinds, 10, lease).await.unwrap();

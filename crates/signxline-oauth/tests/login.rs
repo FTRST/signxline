@@ -167,6 +167,7 @@ async fn add_key(
         redirect_uris: redirect_uris.iter().map(|u| (*u).to_owned()).collect(),
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -775,6 +776,19 @@ async fn unknown_client_never_redirects() {
     let p = without(params(key, &[]), "client_id");
     let res = send(&e.app, get_auth(&p, &[])).await;
     assert_error_page(&res, StatusCode::BAD_REQUEST, "no client_id");
+
+    // A disabled key is as good as unknown.
+    start(&e, &params(key, &[]), &[]).await;
+    for disabled in [true, false] {
+        let mut tx = e.store.begin().await.unwrap();
+        let done = tx.set_integration_key_disabled(key, disabled).await;
+        assert!(done.unwrap());
+        tx.commit().await.unwrap();
+        if disabled {
+            let res = send(&e.app, get_auth(&params(key, &[]), &[])).await;
+            assert_error_page(&res, StatusCode::BAD_REQUEST, "a disabled key");
+        }
+    }
 
     // A key deleted since: unknown.
     start(&e, &params(key, &[]), &[]).await;

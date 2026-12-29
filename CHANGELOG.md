@@ -25,6 +25,10 @@ The desktop app has versions and releases of its own.
   migrating. To roll back before reopening traffic, restore the backup. Once
   writes resume, fix forward. Existing envelopes are of kind `envelope` and
   keep their previous behaviour.
+- **Sending console: the same goes for its migrations.** Stop all servers and
+  workers, take a backup, then migrate. One migration adds two columns to the
+  envelope table and reads every row of it once. Older versions refuse to start
+  afterwards, so going back means restoring the backup.
 - **Account settings: replace all servers and workers first, then change settings.** An
   older server ignores them: it doesn't add the account's custom fields to envelopes,
   and lets through what an admin has turned off. An older `signxline seed` can also undo
@@ -49,6 +53,26 @@ The desktop app has versions and releases of its own.
     name, with a name other than the template's, or required and left empty.
   - Sharing templates, and the template settings for locks, notification and
     workflow, aren't offered yet.
+- **Sending console.** Open `/console/` on the OAuth host. Sign in with
+  your password and, when enabled, your second factor. Upload documents,
+  prepare a draft, place fields, send, track progress and download files.
+  Drafts follow account defaults. If a required account field is empty,
+  review names it so an application or administrator can fill it in.
+  Restore deleted drafts before the worker purges them after
+  `api.draft_retention_days` (30 days by default).
+- **Sending views.** Applications can open sender, edit, correct and account
+  console views. A console link grants the sender's account rights even when
+  it opens one envelope. Only envelope views allow framing. Set
+  `console.frame_ancestors` to trusted HTTPS origins to enable it. A browser that
+  keeps no cookies for a site in a frame, as some versions of Safari, shows how to
+  open the view in a tab of its own instead.
+- **Limits of the console.** Files that were uploaded and not used take at most four
+  times `api.envelope_max_bytes` for each login or view, until they expire. The lists
+  of an envelope have at most 10,000 options together. An account's reviews before
+  sending run one after the other.
+- **Integration keys.** Use `signxline integration-key disable --key ID` to
+  stop access through a key and `signxline integration-key enable --key ID`
+  to allow it again.
 - **Account settings over the API,** for the account's admins. Without a change
   everything stays as it was. Settings that would have no effect are refused by name, so
   a client that sends a full settings object from DocuSign gets an error
@@ -97,6 +121,11 @@ The desktop app has versions and releases of its own.
 
 ### Changed
 
+- The worker converts and prepares Office and other documents of a draft soon after
+  they arrive, also for drafts made over the API. Before, only the send did. The
+  worker therefore needs to reach the converter. While it can't, it tries again. A
+  document that can't be converted doesn't stop the draft from being changed, and a
+  send tries once more by itself.
 - Newly sent envelopes expire after 120 days by default. Set
   `api.default_expiry_days` to 1–3650 days to change the default or 0 to
   turn it off. Envelopes sent before the upgrade keep no deadline.
@@ -124,6 +153,10 @@ The desktop app has versions and releases of its own.
 
 ### Fixed
 
+- On a touch screen, the first tap on a signature could do nothing, because the page
+  moved the field into the middle before the tap had ended.
+- A converted document counts with the size of its PDF against
+  `api.envelope_max_bytes` when another document is added later.
 - **Security:** the signing page showed text that a PDF puts very far outside the
   page, and other PDF viewers don't. A sender could have shown signers something
   that isn't visible in the signed file. Such text now stays outside. The fault

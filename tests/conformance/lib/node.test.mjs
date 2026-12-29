@@ -26,8 +26,8 @@ test("each suite of Node runs exactly the pinned test, and doesn't pass without 
 });
 
 test("Node's driver tells an error as its answer", async (t) => {
-  const { status, lines } = await inRunner(t, "node", ["driver", "22", "{}"]);
-  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 22" }]);
+  const { status, lines } = await inRunner(t, "node", ["driver", "24", "{}"]);
+  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 24" }]);
 });
 
 test("Node supplies the page inputs to each workflow example", async () => {
@@ -37,6 +37,7 @@ test("Node supplies the page inputs to each workflow example", async () => {
   const code = readFileSync(join(harness, "node/driver.js"), "utf8");
   const person = name => ({ name, email: name + "@example.test" });
   const page = {
+    startingView: "tagging",
     returnUrl: "https://app.example.test/ds-return", envelopeId: "paused", date: "2030-04-05",
     signer: person("one"), second: person("two"), alternate: person("three"),
     copy: person("copy"), copy2: person("other"), host: person("sender"),
@@ -44,6 +45,7 @@ test("Node supplies the page inputs to each workflow example", async () => {
   const methods = [
     "bulkSendEnvelopes", "pauseSignatureWorkflow", "unpauseSignatureWorkflow", "useConditionalRecipients",
     "scheduleEnvelope", "SendEnvelopeWithDelayedRouting", "sendEnvelopeForInPersonSigning", "sendEnvelope",
+    "sendEnvelopeUsingEmbeddedSending", "createEmbeddedConsoleView",
   ];
   const inputs = [];
   for (const [i, method] of methods.entries()) {
@@ -68,4 +70,6 @@ test("Node supplies the page inputs to each workflow example", async () => {
   assert.equal(inputs[5].envelopeArgs.delay, "12");
   assert.equal(inputs[6].envelopeArgs.hostName, page.host.name);
   assert.match(inputs[7].envelopeArgs.doc2File, /\.docx$/);
+  assert.equal(inputs[8].envelopeArgs.startingView, "tagging");
+  assert.equal(inputs[9].dsReturnUrl, page.returnUrl);
 });

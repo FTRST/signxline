@@ -226,14 +226,14 @@ pub(crate) fn file_extension(given: Option<&str>, name: &str) -> String {
 }
 
 /// The decoded bytes counted so far, against the two limits.
-struct Budget {
+pub(crate) struct Budget {
     document_max: u64,
     envelope_max: u64,
     total: u64,
 }
 
 impl Budget {
-    fn new(config: &ApiConfig) -> Budget {
+    pub(crate) fn new(config: &ApiConfig) -> Budget {
         Budget {
             document_max: config.document_max_bytes,
             envelope_max: config.envelope_max_bytes,
@@ -242,7 +242,7 @@ impl Budget {
     }
 
     /// Whether one more document of `len` bytes fits.
-    fn fits(&self, len: u64) -> Result<(), ApiError> {
+    pub(crate) fn fits(&self, len: u64) -> Result<(), ApiError> {
         if len > self.document_max || self.total.saturating_add(len) > self.envelope_max {
             return Err(ApiError::RequestTooLarge);
         }

@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, type O
 
 import { ApiError, finish, imageLoaded, pageImage, type Content, type Field } from "../api.ts";
 import FieldControl from "../fields/FieldControl.vue";
-import { imageWidth, layout, sheets } from "../fields/layout.ts";
+import { imageWidth } from "../../../page-layout/index.ts";
+import { layout, sheets } from "../fields/layout.ts";
 import { label, pageName } from "../fields/order.ts";
 import { useFields } from "../fields/store.ts";
 import ModeSwitch from "../parts/ModeSwitch.vue";
@@ -195,11 +196,30 @@ function onFocus(event: FocusEvent, field: Field) {
       target.addEventListener("focusout", () => target.classList.remove("up"), { once: true });
     }
   });
-  // Moving a button between pointer down and up can cancel its click.
-  const center = () => target.scrollIntoView({ block: "center" });
-  if (target.matches(":active")) target.addEventListener("pointerup", center, { once: true });
+  // Moving a button before its click can cancel that. A finger brings the focus
+  // after `pointerup` and still before the click, so wait for the whole gesture.
+  const center = () => setTimeout(() => {
+    if (target.contains(document.activeElement)) target.scrollIntoView({ block: "center" });
+  });
+  if (pressed) released = center;
   else center();
 }
+
+let pressed = false;
+let released: (() => void) | undefined;
+function press({ type, target }: Event) {
+  // Leaving the window can hide how a press ends. A field's own blur is not that.
+  if (type === "blur" && target instanceof Node) return;
+  if (type === "pointerup") released?.();
+  released = undefined;
+  pressed = type === "pointerdown";
+}
+const presses = ["pointerdown", "pointerup", "pointercancel", "blur"];
+onMounted(() => presses.forEach(type => window.addEventListener(type, press, true)));
+onBeforeUnmount(() => {
+  released = undefined;
+  presses.forEach(type => window.removeEventListener(type, press, true));
+});
 
 const Adopt = shallowRef<typeof import("../adopt/Adopt.vue").default>();
 const adopting = ref<Field>();

@@ -266,7 +266,7 @@ impl Signing {
 
     /// Claims the mail jobs that are due.
     pub async fn jobs(&self) -> Vec<Job> {
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let claimed = self
             .env
             .store
@@ -469,7 +469,7 @@ impl Signing {
 
     /// Takes the webhook messages that are due, and says how many.
     pub async fn messages(&self) -> usize {
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let store = &self.env.store;
         let claimed = store.claim_jobs("w", &[CONNECT_DELIVER_KIND], 20, lease);
         claimed.await.unwrap().len()

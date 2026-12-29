@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use tokio::task::JoinError;
 
-/// Every code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
+/// Every public REST code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
 /// §11.2): the codes the public pages list, the one a public DocuSign
 /// repository shows, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
@@ -108,6 +108,7 @@ pub enum ApiError {
     EnvelopeCannotVoidInvalidState,
     /// `INVALID_REQUEST_PARAMETER`.
     InvalidRequestParameter,
+    InvalidSetting(String),
     /// `INVALID_RECIPIENT_ID`, with the ID the caller sent.
     InvalidRecipientId {
         recipient_id: String,
@@ -246,6 +247,11 @@ pub enum ApiError {
     /// No render worker slot was free in time: `503` with `Retry-After` and
     /// an empty body, as for a page image (Plan 1.4b spec §8.4, D-0149).
     Busy,
+    RevisionRequired,
+    ReceiptConflict,
+    RevisionChanged,
+    /// What would happen isn't what the caller has confirmed.
+    ReviewChanged,
     /// A server fault: `500` with an empty body. Make it with
     /// [`ApiError::internal`], which logs the cause.
     Internal,
@@ -270,9 +276,9 @@ impl ApiError {
             ApiError::TemplateDoesNotExist => "TEMPLATE_DOES_NOT_EXIST",
             ApiError::EnvelopeInvalidStatus => "ENVELOPE_INVALID_STATUS",
             ApiError::EnvelopeCannotVoidInvalidState => "ENVELOPE_CANNOT_VOID_INVALID_STATE",
-            ApiError::InvalidRequestParameter | ApiError::ValueOfOtherViewers { .. } => {
-                "INVALID_REQUEST_PARAMETER"
-            }
+            ApiError::InvalidSetting(_)
+            | ApiError::InvalidRequestParameter
+            | ApiError::ValueOfOtherViewers { .. } => "INVALID_REQUEST_PARAMETER",
             ApiError::InvalidRecipientId { .. } => "INVALID_RECIPIENT_ID",
             ApiError::InvalidEmailAddressForRecipient { .. } => {
                 "INVALID_EMAIL_ADDRESS_FOR_RECIPIENT"
@@ -337,6 +343,10 @@ impl ApiError {
             ApiError::AnchorTabStringNotFound { .. } => "ANCHOR_TAB_STRING_NOT_FOUND",
             ApiError::TabDoesNotExist { .. } => "TAB_DOES_NOT_EXIST",
             ApiError::InvalidParameterAt { .. } => "INVALID_REQUEST_PARAMETER",
+            ApiError::RevisionRequired => "REVISION_REQUIRED",
+            ApiError::ReceiptConflict => "REQUEST_ID_REUSED",
+            ApiError::ReviewChanged => "REVIEW_CHANGED",
+            ApiError::RevisionChanged => "REVISION_CHANGED",
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => INTERNAL_CODE,
         }
     }
@@ -351,12 +361,16 @@ impl ApiError {
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unprintable(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::RevisionRequired => StatusCode::PRECONDITION_REQUIRED,
+            ApiError::ReceiptConflict | ApiError::ReviewChanged => StatusCode::CONFLICT,
+            ApiError::RevisionChanged => StatusCode::PRECONDITION_FAILED,
             ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::EnvelopeDoesNotExist
             | ApiError::EnvelopeInvalidStatus
             | ApiError::EnvelopeCannotVoidInvalidState
             | ApiError::InvalidRequestParameter
+            | ApiError::InvalidSetting(_)
             | ApiError::ValueOfOtherViewers { .. }
             | ApiError::InvalidRecipientId { .. }
             | ApiError::InvalidEmailAddressForRecipient { .. }
@@ -444,6 +458,7 @@ impl ApiError {
                 "A form field of document {document_id} fills a tab in a document with other \
                  viewers."
             ),
+            ApiError::InvalidSetting(path) => format!("Invalid setting: {path}"),
             ApiError::InvalidRequestParameter => {
                 "A request parameter is missing or not valid.".to_owned()
             }
@@ -557,6 +572,10 @@ impl ApiError {
             ApiError::InvalidParameterAt { path } => {
                 format!("A request parameter is missing or not valid: {path}")
             }
+            ApiError::RevisionRequired => "Supply the edit revision.".into(),
+            ApiError::ReceiptConflict => "Request ID already used.".into(),
+            ApiError::ReviewChanged => "The effects differ from the ones confirmed.".into(),
+            ApiError::RevisionChanged => "The envelope has changed.".into(),
             ApiError::Unprintable(_) | ApiError::Busy | ApiError::Internal => {
                 "The server could not complete the request.".to_owned()
             }

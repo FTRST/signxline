@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 21, or settings>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <1 to 23, or settings>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -747,8 +747,8 @@ function parse(args) {
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[01])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 21, and there is ${Object.keys(OWN).join(", ")}`);
+  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[0-3])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 23, and there is ${Object.keys(OWN).join(", ")}`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");

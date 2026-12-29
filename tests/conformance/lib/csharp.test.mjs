@@ -34,9 +34,9 @@ test("C# runs the pinned tests and refuses missing and skipped tests", async (t)
     assert.equal(result.name, name);
     assert.equal(result.result, status ? "fail" : "pass");
   }
-  const answer = run(["driver", "22", "{}"]);
+  const answer = run(["driver", "24", "{}"]);
   assert.equal(answer.status, 1);
-  assert.match(JSON.parse(answer.lines.join("\n")).error, /scenario 22/);
+  assert.match(JSON.parse(answer.lines.join("\n")).error, /scenario 24/);
 });
 
 test("the C# image contains exactly the packages in the list with their hashes", async (t) => {

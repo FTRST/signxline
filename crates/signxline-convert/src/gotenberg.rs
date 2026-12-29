@@ -25,6 +25,7 @@ const OFFICE: &[&str] = &[
 pub struct Gotenberg {
     http: reqwest::Client,
     base_url: String,
+    version: Option<String>,
     max_output_bytes: u64,
 }
 
@@ -47,6 +48,7 @@ impl Gotenberg {
         Ok(Gotenberg {
             http: http.build()?,
             base_url,
+            version: config.gotenberg_version.clone(),
             max_output_bytes: config.max_output_bytes,
         })
     }
@@ -54,6 +56,13 @@ impl Gotenberg {
 
 #[async_trait]
 impl Converter for Gotenberg {
+    fn identity(&self) -> String {
+        format!(
+            "gotenberg-v1:{:?}",
+            (&self.base_url, &self.version, self.max_output_bytes)
+        )
+    }
+
     fn accepts(&self, file_extension: &str) -> bool {
         HTML.contains(&file_extension) || OFFICE.contains(&file_extension)
     }

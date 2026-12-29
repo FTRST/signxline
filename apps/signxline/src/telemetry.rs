@@ -19,6 +19,11 @@ use crate::config::{LogConfig, LogFormat};
 /// Fields dropped from every log line, in events and in spans.
 pub const REDACTED: &[&str] = &[
     "authorization",
+    "cookie",
+    "set-cookie",
+    "cookies",
+    "query",
+    "uri",
     "password",
     "master_key",
     "documentBase64",

@@ -53,6 +53,26 @@ impl ApiConfig {
     }
 }
 
+/// `console`: the page where senders make and send envelopes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsoleConfig {
+    /// The sites that may show an envelope's page in a frame, each exactly as
+    /// `https://app.example.com`. Whoever is listed could mislead a sender
+    /// into clicking, so list only your own applications.
+    pub frame_ancestors: Vec<String>,
+}
+
+impl ConsoleConfig {
+    /// The origins as a browser writes them, or the first that isn't one.
+    pub fn origins(&self) -> Result<Vec<String>, String> {
+        let given = self.frame_ancestors.iter();
+        given
+            .map(|text| crate::views::origin(text, false).ok_or_else(|| text.clone()))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ApiConfig;
@@ -65,5 +85,29 @@ mod tests {
             ..ApiConfig::default()
         };
         assert_eq!(small.body_limit(), 1_052_576);
+    }
+
+    #[test]
+    fn frame_origins_are_exact() {
+        let origins = |text: &str| {
+            let frame_ancestors = vec!["https://app.example".into(), text.into()];
+            super::ConsoleConfig { frame_ancestors }.origins()
+        };
+        for good in ["https://APP2.example:8443", "https://127.0.0.1:9"] {
+            assert_eq!(origins(good).unwrap()[1], good.to_lowercase());
+        }
+        for bad in [
+            "https://*.example",
+            "*",
+            "'self'",
+            "http://localhost",
+            "https://app.example/",
+            "https://app.example/finish",
+            "app.example",
+            "https://a.example https://b.example",
+            "",
+        ] {
+            assert_eq!(origins(bad), Err(bad.to_owned()));
+        }
     }
 }

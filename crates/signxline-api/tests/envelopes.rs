@@ -540,6 +540,7 @@ async fn cancelled_commit_keeps_blobs() {
             &e.admin_viewer(),
             &EnvelopeFilter {
                 kind: signxline_store::EnvelopeKind::Envelope,
+                newest_first: false,
                 from: None,
                 to: None,
                 statuses: None,

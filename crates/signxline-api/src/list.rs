@@ -177,6 +177,7 @@ pub(crate) fn common_filter(
 ) -> Result<EnvelopeFilter, ApiError> {
     Ok(EnvelopeFilter {
         kind: EnvelopeKind::Envelope,
+        newest_first: false,
         from: from.map(parse_date).transpose()?,
         to: to.map(parse_date).transpose()?,
         statuses: match status {
@@ -472,6 +473,7 @@ mod tests {
             f,
             EnvelopeFilter {
                 kind: EnvelopeKind::Envelope,
+                newest_first: false,
                 from: Some(day()),
                 to: None,
                 statuses: None,

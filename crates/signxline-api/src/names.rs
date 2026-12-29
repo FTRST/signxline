@@ -881,6 +881,10 @@ mod tests {
                 "CustomFields_DeleteTemplateCustomFields",
                 &mut unknown,
             ),
+            of::<crate::views::ConsoleView>("Views_PostAccountConsoleView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeSenderView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeEditView", &mut unknown),
+            of::<crate::views::EnvelopeView>("Views_PostEnvelopeCorrectView", &mut unknown),
             of::<super::AccountSettings>("Settings_PutSettings", &mut unknown),
             of::<super::TabSettings>("TabSettings_PutSettings", &mut unknown),
             of::<super::PasswordRules>(

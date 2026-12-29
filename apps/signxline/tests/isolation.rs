@@ -161,6 +161,7 @@ async fn add_client(app: &App, account: AccountId, redirect: &'static str) -> Cl
         redirect_uris: vec![redirect.to_owned()],
         allowed_scopes: vec!["signature".to_owned(), "impersonation".to_owned()],
         created_at: t0(),
+        disabled: false,
     })
     .await
     .unwrap();
@@ -1303,6 +1304,10 @@ fn sent_definition() -> Value {
     definition
 }
 
+fn console_view(_: &str) -> Value {
+    json!({"returnUrl": "https://app.example/", "viewAccess": "envelope"})
+}
+
 /// A new envelope of `definition` in `account`, created by the owner of
 /// `token`: its ID.
 async fn create(e: &Env, account: AccountId, token: &str, definition: &Value) -> String {
@@ -1846,6 +1851,26 @@ fn case(op: Operation) -> Case {
                 "userName": "Person 1",
             })
         }),
+        Operation::ViewsPostEnvelopeSenderView => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/views/sender",
+            Envelope,
+        )
+        .body(console_view),
+        Operation::ViewsPostEnvelopeEditView => {
+            Case::new(Method::POST, "/envelopes/{envelopeId}/views/edit", Envelope)
+                .body(console_view)
+        }
+        Operation::ViewsPostEnvelopeCorrectView => Case::new(
+            Method::POST,
+            "/envelopes/{envelopeId}/views/correct",
+            Envelope,
+        )
+        .on(sent_definition)
+        .body(console_view),
+        Operation::ViewsPostAccountConsoleView => {
+            Case::new(Method::POST, "/views/console", AccountRead)
+        }
         Operation::FoldersGetFolders => Case::new(Method::GET, "/folders", AccountRead),
         Operation::FoldersGetFolderItems => {
             Case::new(Method::GET, "/folders/{folderId}", Filtered).folder("draft")

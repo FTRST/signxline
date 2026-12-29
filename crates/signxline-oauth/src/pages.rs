@@ -316,7 +316,7 @@ impl ConsentPage<'_> {
 /// safely.
 fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
     let origin = form_origin(redirect_uri);
-    if origin.is_none() {
+    if origin.is_none() && redirect_uri != crate::console::HOME {
         tracing::warn!(
             "the redirect URI has no origin a policy can name; \
              the page allows form-action 'self' only"

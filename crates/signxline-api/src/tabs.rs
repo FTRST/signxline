@@ -145,6 +145,16 @@ pub struct TabItem {
 }
 
 impl TabItem {
+    /// An item that is alone in its list, as the console makes one.
+    pub(crate) fn one(tab_type: TabType, input: TabInput) -> TabItem {
+        TabItem {
+            tab_type,
+            index: 0,
+            input,
+            bad_long_currency: false,
+        }
+    }
+
     /// The item's path in the request (`textTabs[2]`).
     pub fn path(&self) -> String {
         format!("{}[{}]", self.tab_type.list_name(), self.index)
@@ -2970,9 +2980,22 @@ struct ById<'a> {
 
 impl<'a> ById<'a> {
     fn of(held: &'a Held) -> ById<'a> {
-        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending;
+        ById::only(held, |_| true)
+    }
+
+    /// Those that `item` names, for one item among many held.
+    fn named(held: &'a Held, item: &TabItem) -> ById<'a> {
+        let radios = item.input.radios.iter().map(|r| r.tab_id.as_deref());
+        let ids = radios.chain([item.input.tab_id.as_deref()]);
+        let ids: BTreeSet<TabId> = ids.flatten().filter_map(parse_id).collect();
+        ById::only(held, |id| ids.contains(&id))
+    }
+
+    fn only(held: &'a Held, wanted: impl Fn(TabId) -> bool) -> ById<'a> {
+        let pending = |s: &&AnchorSourceRow| s.state == SourceState::Pending && wanted(s.source_id);
+        let tabs = held.tabs.iter().filter(|t| wanted(t.tab_id));
         ById {
-            tabs: held.tabs.iter().map(|t| (t.tab_id, t)).collect(),
+            tabs: tabs.map(|t| (t.tab_id, t)).collect(),
             sources: held
                 .sources
                 .iter()
@@ -3049,7 +3072,7 @@ fn find_group<'a>(tabs: &'a [TabRow], holder: u32, item: &TabItem) -> Option<&'a
 
 /// The details of the one audit event of a `PUT` or `DELETE`: the recipient
 /// and each tab the call wrote as `tabId:type`, as `add_tabs` names them.
-fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
+pub(crate) fn edit_details(holder: u32, written: &[(TabId, TabKind)]) -> BTreeMap<String, String> {
     let tabs: Vec<String> = written
         .iter()
         .map(|(id, kind)| format!("{id}:{}", kind_name(*kind)))
@@ -3687,6 +3710,14 @@ impl Put<'_> {
                 .field_documents
                 .clone_from(&shown.props.field_documents);
         }
+        // A dimension that isn't sent keeps how it came about: a text placed
+        // without one is drawn on one line, also after a move.
+        if !present_text(&item.input.width) {
+            props.auto_width = shown.props.auto_width;
+        }
+        if !present_text(&item.input.height) {
+            props.one_line = shown.props.one_line;
+        }
         let mut staged = Staged::default();
         match found {
             Found::Row(row) => {
@@ -4109,6 +4140,71 @@ fn put_change(
         change.edit_tabs(UPDATE_TABS_ACTION, edit_details(holder, &written), edits);
     }
     Ok(change)
+}
+
+/// A stored tab as a request would give it, to make another one like it. A
+/// size that nobody gave stays one that nobody gave.
+pub(crate) fn copied(row: &TabRow) -> TabInput {
+    let mut input = stored_input(&Shown::row(row, &[]));
+    if let Some((width, height)) = row.props.unscaled {
+        input.width = Some(width.to_string());
+        input.height = Some(height.to_string());
+    }
+    if row.props.auto_width {
+        input.width = None;
+    }
+    if row.props.one_line {
+        input.height = None;
+    }
+    input
+}
+
+/// One change of a draft's field as `PUT …/tabs` makes it, but refused as a
+/// whole: the rows it leaves, and whether it clears the marks of forms. A
+/// radio is named in an item of its group.
+pub(crate) fn edit_one(
+    fresh: &Fresh,
+    held: &Held,
+    holder: u32,
+    item: &TabItem,
+) -> Result<(Vec<TabRow>, bool), ApiError> {
+    let row = signer_of(fresh, &holder.to_string())?;
+    let put = Put {
+        holder,
+        guid: row.recipient_id_guid.to_string(),
+        documents: document_ids(fresh),
+        pages: &held.pages,
+        opened: BTreeSet::new(),
+        open_errors: None,
+        draft: true,
+        held,
+        by_id: ById::named(held, item),
+        seen: BTreeSet::new(),
+        edits: TabEdits::default(),
+        written: Vec::new(),
+        corners: BTreeMap::new(),
+    };
+    let staged = if item.tab_type == TabType::RadioGroup {
+        let missing = || ApiError::TabDoesNotExist { path: item.path() };
+        let group = find_group(&held.tabs, holder, item).ok_or_else(missing)?;
+        let mut staged = Staged::default();
+        for (j, sent) in item.input.radios.iter().enumerate() {
+            let found = put.by_id.radio(group, sent.tab_id.as_deref());
+            put.radio(
+                item,
+                j,
+                group,
+                found.ok_or_else(missing)?,
+                sent,
+                &mut staged,
+            )?;
+        }
+        staged
+    } else {
+        put.tab(item)?.0
+    };
+    let rows = staged.updated.into_iter().map(|(row, _)| row).collect();
+    Ok((rows, staged.clears))
 }
 
 // ---------------------------------------------------------------- DELETE

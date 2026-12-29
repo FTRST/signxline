@@ -809,6 +809,7 @@ pub(crate) async fn get_batch_envelopes(
     let page = crate::list::common_filter(None, None, None, count.as_deref(), start.as_deref())?;
     let filter = signxline_store::EnvelopeFilter {
         kind: signxline_store::EnvelopeKind::Envelope,
+        newest_first: false,
         from: None,
         to: None,
         statuses: None,

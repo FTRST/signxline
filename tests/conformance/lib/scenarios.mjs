@@ -227,6 +227,7 @@ async function settings(call, api) {
 }
 
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if (number === 22 || number === 23) return consoleExamples(number, call, api, language);
   if (number === "settings") return settings(call, api);
   if (number >= 14 && number <= 21) return workflow(number, call, api, made, browser, returnUrl, language);
   if ([1, 2, 10, 11].includes(number)) return signed(number, call, api, browser, returnUrl);
@@ -262,6 +263,15 @@ export async function runScenario(number, call, api, made, browser, returnUrl = 
 // What a driver answered: the last line it printed. `status` is how it ended.
 export function answerOf(stdout, status, scenario) {
   const line = stdout.trim().split("\n").at(-1);
+  if (scenario === 22 || scenario === 23) {
+    // Even malformed output can contain a working ticket.
+    let result;
+    try { result = JSON.parse(line); } catch { /* Omit the raw line. */ }
+    if (status !== 0 || typeof result?.url !== "string" || !result.url || result.error) {
+      throw new Error("console example failed");
+    }
+    return result;
+  }
   let answer;
   try {
     answer = JSON.parse(line);
@@ -471,4 +481,98 @@ async function workflow(number, call, api, made, browser, returnUrl, language) {
     await quiet(second);
   }
   await api.put(path, { status: "voided", voidedReason: "Conformance check finished" });
+}
+
+// Runs inside the plain request client. Only the target and checks leave it.
+export async function checkConsoleView(url, expectedStart, expectedScope, target = {}) {
+  const origin = "https://account-d.docusign.com";
+  const fail = reason => { throw new Error(reason); };
+  if (!/^https:\/\/account-d\.docusign\.com\/console\/open\/[\w-]+(?:\?send=[01])?$/.test(url)) fail("invalid ticket");
+  const open = await fetch(url, { redirect: "manual" });
+  const path = open.headers.get("location");
+  const cookie = open.headers.get("set-cookie")?.split(";")[0];
+  if (open.status !== 303 || !cookie || !/^\/console\/visit\/[\w-]+\/$/.test(path)) fail("could not open visit");
+  const headers = { cookie };
+  const request = (name, method = "GET", body, extra) => fetch(origin + path + "api/" + name, {
+    method, redirect: "error", body: JSON.stringify(body),
+    headers: { ...headers, ...extra, ...(body && {
+      origin, "Content-Type": "application/json", "X-Request-ID": crypto.randomUUID(),
+    }) },
+  });
+  async function read(...args) {
+    const response = await request(...args);
+    if (!response.ok) fail("visit request failed");
+    return response.json();
+  }
+  const session = await read("session");
+  const { start, kind, targetId } = session.visit;
+  const scope = kind === "console" ? "account" : kind === "sender" ? "envelope" : undefined;
+  if (start !== expectedStart || scope !== expectedScope) fail("wrong visit");
+  if (start === "list" ? targetId != null : !/^[\w-]+$/.test(targetId ?? "")) fail("wrong target");
+  target.id = targetId;
+  if (scope === "account") {
+    if (!session.rights?.includes("list")) fail("missing list access");
+    return { start, scope, anchorCount: 0, restricted: false };
+  }
+  if (session.step !== start) fail("wrong step");
+  Object.assign(headers, { "X-Console-Account": session.account, "X-Console-Scope": session.scope,
+    "X-Console-CSRF": session.csrf });
+  const name = "envelopes/" + targetId;
+  let draft = await read(name);
+  while (draft.documents.some(d => d.state === "waiting")) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    draft = await read(name);
+  }
+  if (draft.documents.length !== 3 || !draft.documents.every(d => d.state === "ready" && d.pages > 0)) {
+    fail("conversion failed");
+  }
+  const anchorCount = draft.fields.filter(f => f.source === "anchor" && f.page > 0 &&
+    draft.documents.some(d => d.id === f.documentId && f.page <= d.pages)).length;
+  if (!anchorCount) fail("no resolved anchor");
+  // A valid write distinguishes a denied edit from a bad CSRF header.
+  const direction = start === "Prepare" ? "forward" : "activity";
+  const next = await read("step", "POST", { direction });
+  if (next.step !== "Tagger") fail("could not reach Tagger");
+  headers["X-Console-CSRF"] = next.csrf;
+  headers["X-Console-Scope"] = next.scope;
+  const denied = await request(name, "PATCH", { edits: [{ op: "setSubject", value: "Restricted change" }] },
+    { "If-Match": '"' + draft.revision + '"' });
+  if (denied.status !== 403 || (await denied.json()).errorCode !== "USER_LACKS_PERMISSIONS") fail("expected refusal");
+  if ((await read(name)).revision !== draft.revision) fail("draft changed");
+  return { start, scope, anchorCount, restricted: true };
+}
+
+async function consoleExamples(number, call, api, language) {
+  const launch = async (startingView, start, status, envelopeId) => {
+    const answer = await call({ startingView, envelopeId, returnUrl: "https://return.example.test/ds-return" });
+    const scope = number === 22 ? "envelope" : "account";
+    let url = answer.url;
+    if (number === 22) {
+      // Try both inert hints and an untouched link. C# changes 1 to 0 for recipient entry.
+      const recipient = language === "csharp" && startingView === "recipient";
+      if (!url.includes("?")) {
+        if (recipient || language === "python") url += "?send=0";
+        else if (language === "node") url += "?send=1";
+      }
+      if (recipient && !url.endsWith("?send=0")) throw new Error("unexpected recipient hint");
+    }
+    const id = await api.consoleView(checkConsoleView, url, start, scope);
+    if ((number === 23 && id !== envelopeId) || (answer.envelopeId && id !== answer.envelopeId)) {
+      throw new Error("wrong console target");
+    }
+    if (status) same("envelope status", (await api.get("/envelopes/" + id)).status, status);
+  };
+  if (number === 22) {
+    await launch("recipient", "Prepare", "created");
+    await launch("tagging", "Tagger", "created");
+    return;
+  }
+  await launch("console", "list");
+  for (const status of ["created", "sent"]) {
+    const { envelopeId } = await api.post("/envelopes", {
+      emailSubject: "Console example", status, documents: [pdf("1", "Console")],
+      recipients: { signers: [{ ...signer, email: "console@example.test" }] },
+    });
+    await launch("envelope", status === "created" ? "draft" : "documents", status, envelopeId);
+  }
 }
