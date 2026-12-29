@@ -6,8 +6,15 @@ use signxline_core::rights::Builtin;
 
 on_both_databases! {
     list_filters_and_pages,
+    only_requested_rows,
+    names_and_duplicates,
+    bounded_legacy_answers,
+    audit_both_directions,
+    echoed_groups_on_demotion,
+
     profile_and_group_changes,
     invitation_identity,
+    the_old_id_still_works,
     a_member_sees_little_of_others,
     closing_ends_access,
     and_opening_again_revives_no_visit,
@@ -331,12 +338,13 @@ async fn authorizations(e: &Env, insert: bool) {
             let pool = $pool;
             if insert {
                 sqlx::query(
-                    "INSERT INTO user_authorization(id,account_id,principal_id,agent_id,permission)
-                     VALUES('from',$1,$2,$3,'send'),('to',$1,$3,$2,'edit')",
+                    "INSERT INTO user_authorization(id,account_id,principal_id,agent_id,permission,start_at,end_at)
+                     VALUES('from',$1,$2,$3,'send',$4,$5),('to',$1,$3,$2,'edit',NULL,NULL)",
                 )
                 .bind(e.a.id.to_string())
                 .bind(e.sender_a.id.to_string())
                 .bind(e.admin_a.id.to_string())
+                .bind(common::t0()).bind(common::t0()+time::Duration::days(1))
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -509,4 +517,262 @@ async fn invitation_identity() {
     assert_eq!(v["userStatus"], "Closed");
     assert_eq!(v["userId"], id);
     assert_eq!(v["userName"], "Updated");
+    e.clock.advance(time::Duration::minutes(1));
+    let mut tx = e.store.begin().await.unwrap();
+    let viewer = tx
+        .profiles(e.a.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "DS Viewer")
+        .unwrap()
+        .id;
+    tx.rollback().await.unwrap();
+    request(
+        &e,
+        &t,
+        Method::PUT,
+        &path,
+        json!({"permissionProfileId":viewer.to_string()}),
+        200,
+    )
+    .await;
+    let sql = "SELECT closed_at FROM invitation WHERE id=$1";
+    let closed: time::OffsetDateTime = if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        sqlx::query_scalar(sql)
+            .bind(&id)
+            .fetch_one(&sqlx::PgPool::connect(&url).await.unwrap())
+            .await
+            .unwrap()
+    } else {
+        let url = format!(
+            "sqlite://{}",
+            e.blob_dir.parent().unwrap().join("db.sqlite").display()
+        );
+        sqlx::query_scalar(sql)
+            .bind(&id)
+            .fetch_one(&sqlx::SqlitePool::connect(&url).await.unwrap())
+            .await
+            .unwrap()
+    };
+    assert_eq!(closed, common::t0());
+}
+async fn the_old_id_still_works() {
+    let e = env().await;
+    let id = signxline_core::UserId::new().to_string();
+    let sql = "INSERT INTO invitation(id,account_id,user_id,name,email,profile_id,added_at)
+ SELECT $1,account_id,$4,'Guest','guest@example.org',id,$2 FROM permission_profile
+ WHERE account_id=$3 AND builtin='sender'";
+    if let Ok(url) = common::POSTGRES.try_with(Clone::clone) {
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(sql)
+            .bind(&id)
+            .bind(common::t0())
+            .bind(e.a.id.to_string())
+            .bind(e.admin_a.id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    } else {
+        let url = format!(
+            "sqlite://{}",
+            e.blob_dir.parent().unwrap().join("db.sqlite").display()
+        );
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        sqlx::query(sql)
+            .bind(&id)
+            .bind(common::t0())
+            .bind(e.a.id.to_string())
+            .bind(e.admin_a.id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    let t = e.token_a(&e.admin_a).await;
+    let v = request(&e, &t, Method::GET, &format!("/{id}"), Value::Null, 200).await;
+    assert_eq!(v["userId"], e.admin_a.id.to_string());
+    let v = request(
+        &e,
+        &t,
+        Method::PUT,
+        "",
+        json!({"users":[{"userId":id}]}),
+        200,
+    )
+    .await;
+    assert_eq!(v["users"][0]["userId"], e.admin_a.id.to_string());
+    let v = request(
+        &e,
+        &t,
+        Method::PUT,
+        "",
+        json!({"users":[
+            {"userId":id},{"userId":e.admin_a.id.to_string(),"userName":"Duplicate"}
+        ]}),
+        200,
+    )
+    .await;
+    assert!(v["users"][1]["errorDetails"].is_object());
+}
+async fn only_requested_rows() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let path = format!("/{}", e.sender_a.id);
+    use std::sync::atomic::Ordering::SeqCst;
+    let single = json!({"users":[{"userId":e.sender_a.id.to_string()}]});
+    let both =
+        json!({"users":[{"userId":e.sender_a.id.to_string()},{"userId":e.admin_a.id.to_string()}]});
+    for (m, url, body, n) in [
+        (Method::GET, path.as_str(), Value::Null, 1),
+        (Method::GET, "?count=1", Value::Null, 1),
+        (Method::GET, "?count=2", Value::Null, 2),
+        (Method::PUT, "", single, 1),
+        (Method::PUT, "", both, 2),
+    ] {
+        request(&e, &t, m, url, body, 200).await;
+        assert_eq!(e.faults.directory_rows.swap(0, SeqCst), n);
+        assert_eq!(e.faults.directory_groups.swap(0, SeqCst), 2);
+        assert_eq!(e.faults.directory_profiles.swap(0, SeqCst), n);
+        assert_eq!(e.faults.directory_reads.swap(0, SeqCst), 3);
+    }
+}
+async fn names_and_duplicates() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let id = e.sender_a.id.to_string();
+    let name = format!("É%_İΟΣ {}", "x".repeat(93));
+    let body = json!({"users":[
+        {"userId":e.admin_a.id.to_string(),"userName":format!("{name}x")},
+        {"userId":id,"userName":name},
+        {"userId":id,"userName":"duplicate"}
+    ]});
+    let v = request(&e, &t, Method::PUT, "", body, 200).await;
+    assert!(
+        v["users"][0]["errorDetails"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("100")
+    );
+    assert_eq!(v["users"][1]["userName"], name);
+    for i in [0, 2] {
+        assert_eq!(
+            v["users"][i]["errorDetails"]["errorCode"],
+            "INVALID_REQUEST_PARAMETER"
+        );
+    }
+    for (needle, n) in [
+        ("%C3%A9%25_", "1"),
+        ("i%CC%87%CE%BF%CF%82", "1"),
+        ("%25z", "0"),
+        ("_%25", "0"),
+    ] {
+        let v = request(
+            &e,
+            &t,
+            Method::GET,
+            &format!("?user_name_substring={needle}"),
+            Value::Null,
+            200,
+        )
+        .await;
+        assert_eq!(v["totalSetSize"], n);
+    }
+}
+async fn audit_both_directions() {
+    let e = env().await;
+    authorizations(&e, true).await;
+    close(&e).await;
+    let mut tx = e.store.begin().await.unwrap();
+    let changes = tx.account_changes(e.a.id).await.unwrap();
+    let removed: Vec<_> = changes
+        .iter()
+        .filter(|(_, c)| c.action == "authorization.delete")
+        .collect();
+    assert_eq!(removed.len(), 2);
+    for (i, id, p, a, right) in [
+        (0, "from", e.sender_a.id, e.admin_a.id, "send"),
+        (1, "to", e.admin_a.id, e.sender_a.id, "edit"),
+    ] {
+        let d = &removed[i].1.details;
+        assert_eq!(d["authorizationId"], id);
+        assert_eq!(d["old"]["principalId"], p.to_string());
+        assert_eq!(d["old"]["agentId"], a.to_string());
+        assert_eq!(d["old"]["permission"], right);
+        for k in ["startAt", "endAt"] {
+            assert_eq!(d["old"][k].is_string(), i == 0);
+        }
+        assert_eq!(d.get("new"), Some(&Value::Null));
+    }
+}
+async fn echoed_groups_on_demotion() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let path = format!("/{}", e.sender_a.id);
+    let sender = request(&e, &t, Method::GET, &path, Value::Null, 200).await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Admin).await;
+    let mut record = request(&e, &t, Method::GET, &path, Value::Null, 200).await;
+    record["permissionProfileId"] = sender["permissionProfileId"].clone();
+    let back = request(&e, &t, Method::PUT, &path, record, 200).await;
+    assert_eq!(back["isAdmin"], "false");
+    assert_eq!(back["groupList"], sender["groupList"]);
+}
+
+async fn bounded_legacy_answers() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let mut rows = vec![];
+    // These names predate the limit. JSON escapes each control character.
+    let name = "\u{1}".repeat(20_000);
+    for i in 0..9 {
+        let u = e.add_user(&name, &format!("legacy{i}@example.org")).await;
+        e.add_member(u.id, e.a.id, Builtin::Sender).await;
+        rows.push(json!({"userId":u.id.to_string()}));
+    }
+    let last = rows[8]["userId"].as_str().unwrap().to_owned();
+    let mut tx = e.store.begin().await.unwrap();
+    let viewer = tx
+        .profiles(e.a.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.name == "DS Viewer")
+        .unwrap()
+        .id;
+    tx.rollback().await.unwrap();
+    rows[8]["permissionProfileId"] = json!(viewer.to_string());
+    rows.push(json!({"userId":e.sender_a.id.to_string(),"userName":"Small"}));
+    let v = request(&e, &t, Method::PUT, "", json!({"users":rows}), 200).await;
+    assert_eq!(v["users"][0]["userName"], name);
+    assert_eq!(
+        v["users"][8]["errorDetails"]["errorCode"],
+        "REQUEST_TOO_LARGE"
+    );
+    assert_eq!(v["users"][9]["userName"], "Small");
+    assert!(serde_json::to_vec(&v).unwrap().len() <= 1024 * 1024);
+    let v = request(&e, &t, Method::GET, &format!("/{last}"), Value::Null, 200).await;
+    assert_eq!(v["permissionProfileName"], "DS Sender");
+    let v = request(
+        &e,
+        &t,
+        Method::GET,
+        "?email_substring=legacy",
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(v["totalSetSize"], "9");
+    assert_eq!(v["resultSetSize"], "8");
+    let next = request(
+        &e,
+        &t,
+        Method::GET,
+        v["nextUri"].as_str().unwrap(),
+        Value::Null,
+        200,
+    )
+    .await;
+    assert_eq!(next["resultSetSize"], "1");
 }

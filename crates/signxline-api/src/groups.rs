@@ -2,11 +2,11 @@
 use crate::{
     envelopes::store_error,
     error::ApiError,
-    users::{BAD, Directory, Options, contains, entries, failure, number, page},
+    users::{BAD, Directory, Options, entries, failure, number, page},
 };
 use axum::http::Method;
 use serde_json::{Value, json};
-use signxline_store::{DirectoryGroup as Group, RightsLock, Tx};
+use signxline_store::{DirectoryGroup as Group, DirectoryPage, DirectoryQuery, RightsLock, Tx};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn kind(g: &Group) -> &str {
@@ -23,27 +23,40 @@ pub(crate) fn show(g: &Group) -> Value {
     }
     v
 }
-pub(crate) fn list(d: &Directory, q: &Options) -> Result<Value, ApiError> {
-    let groups = d.groups.values().filter(|g| {
-        contains(q, "search_text", &g.name)
-            && q.get("group_type")
-                .is_none_or(|s| s.split(',').any(|k| k.eq_ignore_ascii_case(kind(g))))
-    });
-    page(q, "groups", 100, groups, |g| {
-        let mut v = show(g);
-        if q.get("include_usercount")
-            .is_none_or(|s| !s.eq_ignore_ascii_case("false"))
+pub(crate) fn filters(query: &mut DirectoryQuery, q: &Options) {
+    query.search = q.get("search_text").map(|s| s.to_lowercase());
+    query.counts = q
+        .get("include_usercount")
+        .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+    for (kind, key) in [
+        ("everyoneGroup", "everyone"),
+        ("adminGroup", "administrators"),
+        ("customGroup", "custom"),
+    ] {
+        if q.get("group_type")
+            .is_none_or(|s| s.split(',').any(|v| v.eq_ignore_ascii_case(kind)))
         {
-            v["usersCount"] = json!(
-                d.users
-                    .values()
-                    .filter(|u| d.belongs(u, g))
-                    .count()
-                    .to_string()
-            );
+            query.kinds.push(key.into());
         }
-        Ok(v)
-    })
+    }
+}
+pub(crate) fn list(
+    groups: DirectoryPage<(Group, Option<i64>)>,
+    q: &Options,
+) -> Result<Value, ApiError> {
+    page(
+        q,
+        "groups",
+        100,
+        groups.total,
+        groups.rows.iter().map(|(g, members)| {
+            let mut v = show(g);
+            if let Some(n) = members {
+                v["usersCount"] = json!(n.to_string());
+            }
+            Ok(v)
+        }),
+    )
 }
 fn edit(d: &Directory, v: &Value, old: Option<&Group>) -> Option<Group> {
     let mut g = old.cloned().unwrap_or(Group {
@@ -74,7 +87,7 @@ fn edit(d: &Directory, v: &Value, old: Option<&Group>) -> Option<Group> {
             None
         } else {
             let id = number(p)?;
-            if d.profiles.get(&id)?.settings.allow_account_management {
+            if d.profiles.get(&id)?.admin {
                 return None;
             }
             Some(id)
@@ -94,7 +107,11 @@ pub(crate) async fn write(
         .values()
         .map(|g| (g.name.to_lowercase(), g.id))
         .collect();
-    let mut own = d.groups.values().filter(|g| g.builtin.is_none()).count();
+    let mut own = if m == Method::POST {
+        tx.custom_groups(lock).await.map_err(store_error)?
+    } else {
+        0
+    };
     let mut seen = BTreeSet::new();
     let mut deleted = vec![];
     let mut saved = vec![];

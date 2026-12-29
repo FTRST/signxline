@@ -11,6 +11,7 @@ on_both_databases! {
     deleting_a_group_takes_its_rights,
     members_each_alone,
     limits_by_count,
+    filtered_pages,
 }
 
 async fn call(e: &Env, m: Method, id: &str, body: Value, status: u16) -> Value {
@@ -243,4 +244,59 @@ async fn membership_limits_and_audit() {
         c.details["new"]["groups"],
         json!([id.parse::<i64>().unwrap()])
     );
+}
+
+async fn filtered_pages() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let made = call(
+        &e,
+        Method::POST,
+        "",
+        json!({"groups":[
+            {"groupName":"É%_1"},{"groupName":"É%_2"},{"groupName":"Éab"}
+        ]}),
+        201,
+    )
+    .await;
+    let id = made["groups"][1]["groupId"].as_str().unwrap();
+    let users =
+        json!({"users":[{"userId":e.sender_a.id.to_string()},{"userId":e.admin_a.id.to_string()}]});
+    call(&e, Method::PUT, id, users, 200).await;
+    let get = async |op: &str, path: String| {
+        let (s, _, v) = e
+            .call(
+                op,
+                Method::GET,
+                &account_path(e.a.id, &path),
+                Some(&t),
+                None,
+            )
+            .await;
+        assert_eq!(s.as_u16(), 200, "{v}");
+        v
+    };
+    use std::sync::atomic::Ordering;
+    e.faults.directory_rows.store(0, Ordering::SeqCst);
+    e.faults.directory_groups.store(0, Ordering::SeqCst);
+    let v = get(
+        "Groups_GetGroups",
+        "/groups?search_text=%C3%A9%25_&group_type=customGroup&start_position=1&count=1".into(),
+    )
+    .await;
+    assert_eq!(v["totalSetSize"], "2");
+    assert_eq!(v["groups"][0]["groupId"], id);
+    assert_eq!(v["groups"][0]["usersCount"], "2");
+    assert_eq!(e.faults.directory_rows.load(Ordering::SeqCst), 0);
+    assert_eq!(e.faults.directory_groups.load(Ordering::SeqCst), 1);
+    let v = get(
+        "Groups_GetGroupUsers",
+        format!("/groups/{id}/users?count=1"),
+    )
+    .await;
+    assert_eq!(v["totalSetSize"], "2");
+    assert_eq!(e.faults.directory_rows.load(Ordering::SeqCst), 1);
+    let v = get("Groups_GetGroups", "/groups?start_position=100".into()).await;
+    assert_eq!(v["totalSetSize"], "5");
+    assert_eq!(v["groups"], json!([]));
 }

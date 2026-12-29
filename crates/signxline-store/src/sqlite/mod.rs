@@ -213,6 +213,17 @@ impl SqliteStore {
     pub async fn open(url: &str) -> Result<SqliteStore, StoreError> {
         let options = SqliteConnectOptions::from_str(url)
             .map_err(|_| StoreError::Db("invalid SQLite store url".into()))?
+            .collation("directory_lower", |a, b| {
+                a.to_lowercase().cmp(&b.to_lowercase())
+            })
+            .collation("directory_search", |a, b| {
+                // Order by the needle and whether the value contains it.
+                fn key(s: &str) -> (&str, bool) {
+                    let (needle, value) = s.split_once('\0').unwrap_or_default();
+                    (needle, value.to_lowercase().contains(needle))
+                }
+                key(a).cmp(&key(b))
+            })
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
             .busy_timeout(BUSY_WAIT);
@@ -4845,4 +4856,4 @@ mod tests {
         }
     }
 }
-crate::directory::directory_tx!(SqliteTx, Sqlite, millis);
+crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);

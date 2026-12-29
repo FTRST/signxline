@@ -13,7 +13,9 @@ mod jobs;
 mod migrate;
 mod model;
 mod profiles;
-pub use directory::{DirectoryGroup, DirectoryTx, DirectoryUser};
+pub use directory::{
+    DirectoryGroup, DirectoryPage, DirectoryProfile, DirectoryQuery, DirectoryTx, DirectoryUser,
+};
 pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;
 pub use rights::{Builtin, Held, MemberStatus, Profile, RightsLock, RightsTx, Scope};

@@ -1150,6 +1150,10 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    pub directory_reads: AtomicUsize,
+    pub directory_groups: AtomicUsize,
+    pub directory_profiles: AtomicUsize,
+    pub directory_rows: AtomicUsize,
     pub advance_on_login: Mutex<Option<(Arc<FixedClock>, Duration)>>,
     /// Simulate commits between the first and last reads of a draft.
     pub changing_versions: AtomicUsize,
@@ -1245,6 +1249,10 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            directory_reads: AtomicUsize::new(0),
+            directory_groups: AtomicUsize::new(0),
+            directory_profiles: AtomicUsize::new(0),
+            directory_rows: AtomicUsize::new(0),
             advance_on_login: Mutex::new(None),
             changing_versions: AtomicUsize::new(0),
             changing_policy: AtomicUsize::new(0),
@@ -1724,10 +1732,10 @@ use signxline_store::{RevokedCertificate, SealAuthority, SealCrl, SealKey};
 
 /// Forward transaction methods, counting writes of files and links.
 macro_rules! forward_tx {
-    ($trait:ident, $({$extra:item})? $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+    ($trait:ident, $({$($extra:item)*})? $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         #[async_trait]
         impl<'a> signxline_store::$trait for FaultTx<'a> {
-            $($extra)?
+            $($($extra)*)?
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
                     self.faults.pause(stringify!($name)).await;
@@ -2164,8 +2172,34 @@ pub async fn link(e: &Env, row: &RecipientRow) -> String {
     token
 }
 forward_tx! {DirectoryTx,
-directory_any_status(account:AccountId)->Result<Vec<signxline_store::DirectoryUser>,StoreError>;
-directory_groups(account:AccountId)->Result<Vec<signxline_store::DirectoryGroup>,StoreError>;
+{
+    async fn directory_any_status(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
+        -> Result<signxline_store::DirectoryPage<signxline_store::DirectoryUser>,StoreError> {
+        let page=self.inner.directory_any_status(account,query).await?;
+        self.faults.directory_reads.fetch_add(1,Ordering::SeqCst);
+        self.faults.directory_rows.fetch_add(page.rows.len(),Ordering::SeqCst);
+        Ok(page)
+    }
+    async fn directory_groups(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
+        -> Result<signxline_store::DirectoryPage<(signxline_store::DirectoryGroup,Option<i64>)>,StoreError> {
+        let page=self.inner.directory_groups(account,query).await?;
+        self.faults.directory_reads.fetch_add(1,Ordering::SeqCst);
+        self.faults.directory_groups.fetch_add(page.rows.len(),Ordering::SeqCst);
+        Ok(page)
+    }
+    async fn directory_profiles(&mut self, account:AccountId, query:&signxline_store::DirectoryQuery)
+        -> Result<Vec<signxline_store::DirectoryProfile>,StoreError> {
+        let rows=self.inner.directory_profiles(account,query).await?;
+        self.faults.directory_reads.fetch_add(1,Ordering::SeqCst);
+        self.faults.directory_profiles.fetch_add(rows.len(),Ordering::SeqCst);
+        Ok(rows)
+    }
+}
+invitation_aliases(account:AccountId,ids:&[String])->Result<Vec<(String,String)>,StoreError>;
+resolve_user(account:AccountId,given:signxline_core::UserId)->Result<Option<signxline_core::UserId>,StoreError>;
+active_admins(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;
+custom_groups(lock:&signxline_store::RightsLock)->Result<i64,StoreError>;
+remove_authorizations(lock:&signxline_store::RightsLock,ids:&[String],change:&signxline_store::AccountChange)->Result<(),StoreError>;
 save_users(lock:&RightsLock,rows:&[signxline_store::DirectoryUser],renamed:&[String],at:OffsetDateTime)->Result<(),StoreError>;
 save_groups(lock:&RightsLock,rows:&[signxline_store::DirectoryGroup],deleted:&[i64])->Result<Vec<(String,i64)>,StoreError>;
 audit_directory(lock:&RightsLock,changes:&[signxline_store::AccountChange])->Result<(),StoreError>;
