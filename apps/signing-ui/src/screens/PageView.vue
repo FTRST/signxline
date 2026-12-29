@@ -82,10 +82,21 @@ async function afterChange() {
   observePages();
 }
 
-function fallBack(document: number) {
+/** A field to focus once its document's text view has read its tree. */
+let pending: string | undefined;
+
+function onReady(document: number) {
+  const field = fields.fields.find(f => f.id === pending);
+  if (field?.places[0].document !== document) return;
+  pending = undefined;
+  void focus(field);
+}
+
+async function fallBack(document: number) {
   noText.value.add(document);
   asText.value.delete(document);
-  void afterChange();
+  await afterChange();
+  onReady(document);
 }
 
 async function switchText(document: number) {
@@ -248,6 +259,8 @@ async function focus(field: Field) {
   if (!root.value) return;
   const target = [...root.value.querySelectorAll<HTMLElement>("[data-field]")]
     .find(el => el.dataset.field === field.id);
+  // A text view still reading its tree has no control yet: focus it when ready.
+  pending = !target && asText.value.has(document) ? field.id : undefined;
   target?.querySelector<HTMLElement>("input, textarea, select, button, output")?.focus({ preventScroll: true });
 }
 
@@ -381,7 +394,7 @@ defineExpose({ proceed: fields.proceed, fields, current, focus });
         <button v-if="canSwitch(page.document)" type="button" :data-view="page.document" :aria-disabled="blocked"
           @click="!blocked && switchText(page.document)">{{ t("reflow.pages", { document: page.name }) }}</button>
         <component :is="ReflowView" v-if="ReflowView" :document="page.document" :name="page.name"
-          :fields="fieldsOn(page.document)" @fallback="fallBack(page.document)">
+          :fields="fieldsOn(page.document)" @fallback="fallBack(page.document)" @ready="onReady(page.document)">
           <template #field="{ id }">
             <span v-for="field in fields.fields.filter(f => f.id === id)" :key="id" @focusin="onTextFocus($event, field)">
               <FieldControl placement="card" :field="field" :document-name="page.name"

@@ -183,3 +183,29 @@ test("a field that gets the focus in the text comes into view", async () => {
   expect(seen).toHaveBeenCalledWith({ block: "center" });
   expect(seen.mock.contexts[0]).toBe(town.closest("[data-field] > span"));
 });
+
+test("coming back from simple mode focuses the field once the text is read again", async () => {
+  const { place } = await open(390, html(), tree(), tree());
+  await press(place, "Simple mode");
+  await vi.dynamicImportSettled();
+  expect(place.querySelector("[data-reflow]")).toBeNull();
+  await press(place, "Page view");
+  await vi.dynamicImportSettled();
+  await settle();
+  const town = place.querySelector<HTMLInputElement>('[data-reflow] [data-field="Town"] input')!;
+  expect(town).toBeTruthy();
+  expect(document.activeElement).toBe(town);
+});
+
+test("coming back from simple mode focuses the field on the pages when the text can't be read", async () => {
+  const { place } = await open(390, html(), tree(), { status: 404, body: { error: "not_found" } });
+  await press(place, "Simple mode");
+  await vi.dynamicImportSettled();
+  await press(place, "Page view");
+  await vi.dynamicImportSettled();
+  await settle();
+  expect(place.querySelector("[data-reflow]")).toBeNull();
+  const town = place.querySelector<HTMLInputElement>('[data-page] [data-field="Town"] input')!;
+  expect(town).toBeTruthy();
+  expect(document.activeElement).toBe(town);
+});

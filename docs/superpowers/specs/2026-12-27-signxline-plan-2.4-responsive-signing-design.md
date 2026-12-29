@@ -568,6 +568,13 @@ views. In one envelope each document keeps its own way.
 saves and revision as the page view: a field has one ID and one value whichever
 way it is shown, and changing view mid-way loses nothing.
 
+**Focus while the text is read (review finding 10).** A text view reads its
+tree each time it is drawn, so coming back from simple mode, or a finish that
+names a missing field, can ask for the focus before the field's control
+exists. The page view then keeps the field and focuses it when the text view
+says it is ready, or on the pages if the text can't be read
+(`ReflowView.test.ts`, both cases).
+
 **Accessibility.** Real text, headings, lists and tables: screen readers get
 the contract's words, not page images. axe reports no WCAG 2.2 AA failure on
 the reflowed view at 320 pixels in English, German and Hebrew (light and dark).
