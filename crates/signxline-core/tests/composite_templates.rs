@@ -529,3 +529,40 @@ fn composite_documents_and_recipients_are_bounded() {
     let item = json!({"inlineTemplates":[{"sequence":1,"recipients":{"signers":people}}]});
     assert!(compose(vec![item, inline_item("1")]).is_err());
 }
+
+#[test]
+fn single_template_drops_the_assignment_of_a_left_out_role() {
+    let make = |assign: &str, transform: bool, roles: Value| {
+        let template = json!({
+            "documents": [
+                {"documentId": "1", "name": "a.pdf"},
+                {"documentId": "2", "name": "b.pdf", "transformPdfFields": transform,
+                 "assignTabsToRecipientId": assign}
+            ],
+            "recipients": {"signers": [
+                {"recipientId": "1", "roleName": "Buyer"},
+                {"recipientId": "2", "roleName": "Witness"}
+            ]}
+        });
+        resolve(
+            &json!({"templateId": T1, "templateRoles": roles}),
+            &BTreeMap::from([(T1.to_owned(), template)]),
+        )
+    };
+    let buyer = json!([{"roleName": "Buyer", "name": "A", "email": "a@example.test"}]);
+    let assigned = |r: Resolved| r.definition["documents"][1]["assignTabsToRecipientId"].clone();
+    assert_eq!(assigned(make("1", true, buyer.clone()).unwrap()), "1");
+    assert_eq!(
+        assigned(make("2", false, buyer.clone()).unwrap()),
+        Value::Null
+    );
+    // The buyer would get the fields meant for the witness.
+    assert_eq!(
+        make("2", true, buyer).unwrap_err(),
+        FromTemplateError::InvalidRequestParameter {
+            path: "documents[1].assignTabsToRecipientId".into()
+        }
+    );
+    // Nobody is left who could get them.
+    assert_eq!(assigned(make("2", true, json!([])).unwrap()), Value::Null);
+}

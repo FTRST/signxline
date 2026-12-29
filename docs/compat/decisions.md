@@ -2835,7 +2835,7 @@ explicit opt-out.
   document before later overlays. Stored custom fields get fresh IDs.
   A document's `assignTabsToRecipientId` follows its recipient through role
   changes and joining. An unknown or ambiguous ID is `INVALID_REQUEST_PARAMETER`
-  at that field. An omitted role loses its assignment unless `transformPdfFields`
+  at that field. With or without composites, an omitted role loses its assignment unless `transformPdfFields`
   is true and another signer remains. Then the request is refused because
   preparation would give the fields to signer 1 or the first signer by routing
   order and ID. A joined recipient's `excludedDocuments` are united after

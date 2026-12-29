@@ -8890,18 +8890,21 @@ async fn template_rows_are_kept(store: Arc<dyn Store>) {
     assert_eq!(read.changed_by, t.admin.id);
     assert_eq!(read.changed_at, at + ms(1));
     assert_eq!(read.last_used_at, None);
-    // Use writes only last_used_at.
-    assert!(
-        tx.use_template(
-            t.account.id,
-            &t.sender(),
-            tpl.id,
-            crate::EnvelopeKind::Template,
-            at + ms(2)
-        )
-        .await
-        .unwrap()
-    );
+    // Use writes only last_used_at. A slower create that began earlier
+    // doesn't put it back.
+    for used in [at + ms(2), at + ms(1)] {
+        assert!(
+            tx.use_template(
+                t.account.id,
+                &t.sender(),
+                tpl.id,
+                crate::EnvelopeKind::Template,
+                used
+            )
+            .await
+            .unwrap()
+        );
+    }
     let read = tx
         .template_row(
             t.account.id,
