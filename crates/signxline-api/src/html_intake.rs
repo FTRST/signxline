@@ -34,7 +34,7 @@ use crate::error::ApiError;
 use crate::html_definition::HtmlSpec;
 use crate::intake::Received;
 use crate::recipients::NewRecipient;
-use crate::render::{HtmlJob, HtmlRead, RenderFailure, for_account, html_too_large};
+use crate::render::{HtmlJob, HtmlLaid, HtmlRead, RenderFailure, for_account, html_too_large};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
@@ -50,6 +50,14 @@ pub fn html_page() -> Page {
         font: Font::Serif,
         font_size: 11.,
     }
+}
+
+/// The title of the resolved document of `document_id`: its name, when it
+/// can be a title (`signxline_templates::document_title`), else
+/// `Document <id>`. A document's `name` is optional and free text: our
+/// choice, as the public pages are silent.
+pub fn html_title(name: &str, document_id: u32) -> String {
+    signxline_templates::document_title(name).unwrap_or_else(|| format!("Document {document_id}"))
 }
 
 /// The language of a source without `<html lang>`.
@@ -263,6 +271,164 @@ fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> Tab
     input
 }
 
+/// The recipients a source's tags may name: each recipient's ID, role and
+/// whether it signs.
+pub fn html_recipients<'a>(
+    recipients: impl IntoIterator<Item = (u32, Option<&'a str>, RecipientKind)>,
+) -> Vec<HtmlRecipient> {
+    recipients
+        .into_iter()
+        .map(|(id, role_name, kind)| HtmlRecipient {
+            id: id.to_string(),
+            role_name: role_name.map(str::to_owned),
+            signer: kind == RecipientKind::Signer,
+        })
+        .collect()
+}
+
+/// Reads the HTML `source` of the `index`th document of the request in the
+/// render worker and lays it out, with `items` (its marker tabs; `signers`
+/// are the IDs their `signer` indexes name). The PDF is taken out of the
+/// layout and returned beside it.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_source(
+    state: &ApiState,
+    account: AccountId,
+    index: usize,
+    document_id: u32,
+    name: &str,
+    source: &[u8],
+    spec: &HtmlSpec,
+    recipients: &[HtmlRecipient],
+    items: &[MarkerItem],
+    signers: &[u32],
+    made_at: OffsetDateTime,
+) -> Result<(axum::body::Bytes, HtmlLaid), ApiError> {
+    let mut tabs = Vec::with_capacity(items.len());
+    for m in items {
+        let holder = *signers
+            .get(m.signer)
+            .ok_or_else(|| ApiError::internal("html source", &"a tab of no signer"))?;
+        tabs.push(marker_tab(m, holder)?);
+    }
+    let job = HtmlJob {
+        source: source.to_vec(),
+        settings: HtmlSettings {
+            title: html_title(name, document_id),
+            language: DEFAULT_LANGUAGE.to_owned(),
+            page: html_page(),
+            remove_empty_tags: spec.remove_empty_tags.clone(),
+        },
+        recipients: recipients.to_vec(),
+        tabs,
+        made_at,
+    };
+    if let Some(problems) = html_too_large(&job) {
+        return Err(refused(index, &problems, items));
+    }
+    let read = for_account(account, state.renderer.read_html(&job))
+        .await
+        .map_err(|e| worker_error(document_id, e.failure))?;
+    let mut laid = match read {
+        HtmlRead::Laid(laid) => laid,
+        HtmlRead::Refused(problems) => return Err(refused(index, &problems, items)),
+    };
+    if !laid.document.ignored.is_empty() {
+        tracing::info!(
+            document = document_id,
+            ignored = ?laid.document.ignored,
+            "an HTML source's tags and attributes were passed over"
+        );
+    }
+    let pdf = axum::body::Bytes::from(std::mem::take(&mut laid.rendered.pdf));
+    Ok((pdf, laid))
+}
+
+/// The tab rows of the tabs `laid` placed in the `index`th document
+/// (`document_id`), planned on `envelope` after `planned`, and the row's
+/// reflow. Each tab goes through the tab rules as the same tab sent as JSON
+/// would; `items` are the document's marker tabs as [`read_source`] got them.
+pub fn place_source(
+    index: usize,
+    document_id: u32,
+    spec: &HtmlSpec,
+    laid: &HtmlLaid,
+    items: &[MarkerItem],
+    envelope: &EnvelopeTabs<'_>,
+    planned: &TabWrites,
+) -> Result<(TabWrites, DocumentReflow), ApiError> {
+    let mut added = TabWrites::default();
+    let by_id: BTreeMap<&str, &PlacedSpot> = laid
+        .rendered
+        .spots
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let mut stored = Vec::with_capacity(laid.document.tabs.len());
+    for tab in &laid.document.tabs {
+        let spot = by_id
+            .get(tab.spot.as_str())
+            .ok_or_else(|| ApiError::internal("html source", &"a tab without its spot"))?;
+        let holder: u32 = tab
+            .recipient_id
+            .parse()
+            .map_err(|_| ApiError::internal("html source", &"a tab of no recipient"))?;
+        let item = match tab.marker {
+            Some(n) => {
+                let m = items
+                    .get(n)
+                    .ok_or_else(|| ApiError::internal("html source", &"an unknown marker"))?;
+                let mut item = m.item.clone();
+                item.input = placed_input(item.input, document_id, spot);
+                item
+            }
+            None => TabItem::one(
+                tab_type(tab.kind),
+                placed_input(tab.input.clone(), document_id, spot),
+            ),
+        };
+        let label = item.input.tab_label.clone().unwrap_or_default();
+        let parsed = ParsedTabs {
+            items: vec![item],
+            tooltip: false,
+        };
+        let mut all = planned.clone();
+        all.extend(added.clone());
+        let writes = crate::tabs::plan(envelope, &all, holder, &parsed, false).map_err(|e| {
+            match tab.marker {
+                Some(_) => e,
+                None => tag_error(index, &tab.spot, e),
+            }
+        })?;
+        added.extend(writes);
+        stored.push((spot, label, tab.recipient_id.clone()));
+    }
+    let document = StoredDocument {
+        version: REFLOW_VERSION,
+        filled: &laid.document.filled,
+        spots: stored
+            .iter()
+            .map(|(s, label, recipient)| StoredSpot {
+                id: &s.id,
+                tab_label: label,
+                recipient_id: recipient,
+                page: s.page,
+                x: s.x,
+                y: s.y,
+                width: s.width,
+                height: s.height,
+            })
+            .collect(),
+    };
+    let document =
+        serde_json::to_vec(&document).map_err(|e| ApiError::internal("html source", &e))?;
+    let reflow = DocumentReflow {
+        settings: settings(spec),
+        document: Some(document),
+    };
+    Ok((added, reflow))
+}
+
 /// Reads each HTML source of `received` in the render worker, sets each
 /// such document's reflow and returns its PDF by index, and the tab rows of
 /// the tabs placed in them, planned after `planned` (the other tabs).
@@ -281,14 +447,11 @@ pub async fn read_sources(
 ) -> Result<(Vec<Option<axum::body::Bytes>>, TabWrites), ApiError> {
     let mut pdfs = vec![None; received.len()];
     let mut added = TabWrites::default();
-    let html_recipients: Vec<HtmlRecipient> = recipients
-        .iter()
-        .map(|r| HtmlRecipient {
-            id: r.recipient_id.to_string(),
-            role_name: r.role_name.clone(),
-            signer: r.kind == RecipientKind::Signer,
-        })
-        .collect();
+    let html_recipients = html_recipients(
+        recipients
+            .iter()
+            .map(|r| (r.recipient_id, r.role_name.as_deref(), r.kind)),
+    );
     let no_markers = Vec::new();
     for (index, doc) in received.iter_mut().enumerate() {
         let Some(spec) = doc.html.take() else {
@@ -296,112 +459,27 @@ pub async fn read_sources(
         };
         let document_id = doc.document_id;
         let items = markers.get(&document_id).unwrap_or(&no_markers);
-        let mut tabs = Vec::with_capacity(items.len());
-        for m in items {
-            let holder = *signers
-                .get(m.signer)
-                .ok_or_else(|| ApiError::internal("html source", &"a tab of no signer"))?;
-            tabs.push(marker_tab(m, holder)?);
-        }
-        let job = HtmlJob {
-            source: doc.bytes.to_vec(),
-            settings: HtmlSettings {
-                title: doc.name.clone(),
-                language: DEFAULT_LANGUAGE.to_owned(),
-                page: html_page(),
-                remove_empty_tags: spec.remove_empty_tags.clone(),
-            },
-            recipients: html_recipients.clone(),
-            tabs,
+        let (pdf, laid) = read_source(
+            state,
+            account,
+            index,
+            document_id,
+            &doc.name,
+            &doc.bytes,
+            &spec,
+            &html_recipients,
+            items,
+            signers,
             made_at,
-        };
-        if let Some(problems) = html_too_large(&job) {
-            return Err(refused(index, &problems, items));
-        }
-        let read = for_account(account, state.renderer.read_html(&job))
-            .await
-            .map_err(|e| worker_error(document_id, e.failure))?;
-        let laid = match read {
-            HtmlRead::Laid(laid) => laid,
-            HtmlRead::Refused(problems) => return Err(refused(index, &problems, items)),
-        };
-        if !laid.document.ignored.is_empty() {
-            tracing::info!(
-                document = document_id,
-                ignored = ?laid.document.ignored,
-                "an HTML source's tags and attributes were passed over"
-            );
-        }
-        let by_id: BTreeMap<&str, &PlacedSpot> = laid
-            .rendered
-            .spots
-            .iter()
-            .map(|s| (s.id.as_str(), s))
-            .collect();
-        let mut stored = Vec::with_capacity(laid.document.tabs.len());
-        for tab in &laid.document.tabs {
-            let spot = by_id
-                .get(tab.spot.as_str())
-                .ok_or_else(|| ApiError::internal("html source", &"a tab without its spot"))?;
-            let holder: u32 = tab
-                .recipient_id
-                .parse()
-                .map_err(|_| ApiError::internal("html source", &"a tab of no recipient"))?;
-            let item = match tab.marker {
-                Some(n) => {
-                    let m = items
-                        .get(n)
-                        .ok_or_else(|| ApiError::internal("html source", &"an unknown marker"))?;
-                    let mut item = m.item.clone();
-                    item.input = placed_input(item.input, document_id, spot);
-                    item
-                }
-                None => TabItem::one(
-                    tab_type(tab.kind),
-                    placed_input(tab.input.clone(), document_id, spot),
-                ),
-            };
-            let label = item.input.tab_label.clone().unwrap_or_default();
-            let parsed = ParsedTabs {
-                items: vec![item],
-                tooltip: false,
-            };
-            let mut all = planned.clone();
-            all.extend(added.clone());
-            let writes =
-                crate::tabs::plan(envelope, &all, holder, &parsed, false).map_err(|e| match tab
-                    .marker
-                {
-                    Some(_) => e,
-                    None => tag_error(index, &tab.spot, e),
-                })?;
-            added.extend(writes);
-            stored.push((spot, label, tab.recipient_id.clone()));
-        }
-        let document = StoredDocument {
-            version: REFLOW_VERSION,
-            filled: &laid.document.filled,
-            spots: stored
-                .iter()
-                .map(|(s, label, recipient)| StoredSpot {
-                    id: &s.id,
-                    tab_label: label,
-                    recipient_id: recipient,
-                    page: s.page,
-                    x: s.x,
-                    y: s.y,
-                    width: s.width,
-                    height: s.height,
-                })
-                .collect(),
-        };
-        let document =
-            serde_json::to_vec(&document).map_err(|e| ApiError::internal("html source", &e))?;
-        doc.reflow = Some(DocumentReflow {
-            settings: settings(&spec),
-            document: Some(document),
-        });
-        pdfs[index] = Some(axum::body::Bytes::from(laid.rendered.pdf));
+        )
+        .await?;
+        let mut all = planned.clone();
+        all.extend(added.clone());
+        let (placed, reflow) =
+            place_source(index, document_id, &spec, &laid, items, envelope, &all)?;
+        added.extend(placed);
+        doc.reflow = Some(reflow);
+        pdfs[index] = Some(pdf);
     }
     Ok((pdfs, added))
 }

@@ -54,6 +54,7 @@ use crate::envelopes::{
 use crate::error::{ApiError, ErrorDetails};
 use crate::fields::check_documents_fields_of;
 use crate::guard::Caller;
+use crate::html_definition::HtmlSpec;
 use crate::intake::{self, OTHER_CONTENT_TYPE, PDF_CONTENT_TYPE};
 use crate::json::{Body, content_type_is, parse_json};
 use crate::model::{
@@ -62,9 +63,11 @@ use crate::model::{
     envelope_uri, failed_id,
 };
 use crate::names::RequestBody;
+use crate::render::HtmlLaid;
 use crate::state::ApiState;
 use crate::write::{
-    Change, DocumentFlags, DocumentWrite, Fresh, Retry, Target, WriteError, write_envelope,
+    Change, DocumentFlags, DocumentWrite, Fresh, Held, Retry, Target, WriteError, write_envelope,
+    write_envelope_with,
 };
 
 /// The path parameter that names a document.
@@ -309,7 +312,10 @@ pub async fn put_documents(
         .into_iter()
         .flatten()
         .zip(assigned)
-        .map(|(document, assigned)| Listed::new(document, assigned, &mut seen, &*state.converter))
+        .enumerate()
+        .map(|(i, (document, assigned))| {
+            Listed::new(i, document, assigned, &mut seen, &*state.converter)
+        })
         .collect();
     check_count(&listed)?;
 
@@ -317,6 +323,8 @@ pub async fn put_documents(
     let target = Target::new(&state, &writer, envelope_id, client_ip);
     let fresh = Fresh::load(&target).await?;
     fresh.check_documents_open()?;
+    // The recipients an HTML source's tags may name, as the read saw them.
+    let recipients = recipient_keys(&fresh);
     // A document without content replaces none.
     let replaced: HashSet<u32> = listed
         .iter()
@@ -333,6 +341,7 @@ pub async fn put_documents(
 
     let mut shown = Vec::with_capacity(listed.len());
     let mut documents = Vec::with_capacity(listed.len());
+    let now = crate::envelopes::now_millis(&*state.oauth.clock);
     for (i, item) in listed.into_iter().enumerate() {
         // Also that of a document refused already: text that is not base64
         // is an error of the body.
@@ -341,10 +350,19 @@ pub async fn put_documents(
             .map(|text| intake::decode(&text, i))
             .transpose()?;
         shown.push(item.shown);
-        documents.push(
-            item.spec
-                .and_then(|spec| with_content(spec, bytes.unwrap_or_default().into())),
-        );
+        let document = match item.spec {
+            // An HTML source is read and laid out first: its content is the
+            // PDF of the layout.
+            Ok(mut spec) if spec.html.is_some() => {
+                match read_html(&state, &caller, i, &mut spec, &recipients, now).await {
+                    Ok(pdf) => with_content(spec, pdf),
+                    Err(e @ (ApiError::Busy | ApiError::Internal)) => return Err(e),
+                    Err(e) => Err(e),
+                }
+            }
+            spec => spec.and_then(|spec| with_content(spec, bytes.unwrap_or_default().into())),
+        };
+        documents.push(document);
     }
     // Nor does one whose content was refused: the stored one stays.
     let (replaced, sizes): (HashSet<u32>, Vec<u64>) = documents
@@ -353,7 +371,7 @@ pub async fn put_documents(
         .map(|(spec, bytes)| (spec.document_id, bytes.len() as u64))
         .unzip();
     check_limits(&state, &fresh.documents, &replaced, &sizes)?;
-    let outcomes = store(target, documents).await?;
+    let outcomes = store(target, documents, &recipients).await?;
     let mut envelope_documents = Vec::with_capacity(outcomes.len());
     for (shown, outcome) in shown.into_iter().zip(outcomes) {
         envelope_documents.push(answered(shown, outcome)?);
@@ -399,12 +417,13 @@ pub async fn put_document(
         file_extension,
         order: None,
         flags: None,
+        html: None,
     };
     let bytes = binary_body(req).await?;
     let replaced = HashSet::from([document_id]);
     check_limits(&state, &fresh.documents, &replaced, &[bytes.len() as u64])?;
     let document = with_content(spec, bytes)?;
-    store(target, vec![Ok(document)])
+    store(target, vec![Ok(document)], &recipient_keys(&fresh))
         .await?
         .pop()
         .unwrap_or_else(|| Err(ApiError::internal("documents", &"no outcome")))
@@ -480,6 +499,18 @@ struct Spec {
     /// The document's preparation state as sent; `None` keeps the stored
     /// one (the binary `PUT`).
     flags: Option<DocumentFlags>,
+    /// An HTML source (`htmlDefinition`, Plan 2.4 spec §3): read and laid
+    /// out before the write ([`read_html`]).
+    html: Option<HtmlSource>,
+}
+
+/// An HTML source of `PUT …/documents`: what was checked, and once read,
+/// the source as sent and its layout.
+struct HtmlSource {
+    /// The document's index in the request, for the paths of its errors.
+    index: usize,
+    spec: HtmlSpec,
+    laid: Option<Box<HtmlLaid>>,
 }
 
 impl Spec {
@@ -487,15 +518,37 @@ impl Spec {
     /// envelope; `assigned` is its `assignTabsToRecipientId`, checked as
     /// the create checks it ([`assigned_recipients`]).
     fn new(
+        index: usize,
         document: DocumentInput,
         assigned: Option<u32>,
         seen: &mut HashSet<u32>,
         converter: &dyn Converter,
+        has_bytes: bool,
     ) -> Result<Spec, ApiError> {
         let document_id = checked_id(document.document_id.as_deref(), seen)?;
         let name = document.name.as_deref().unwrap_or_default();
-        let file_extension = intake::file_extension(document.file_extension.as_deref(), name);
-        intake::check_extension(converter, &file_extension)?;
+        // As on create (Plan 2.4 spec §3): `source: "document"` with bytes is
+        // ignored; an HTML source has no bytes or extension of its own.
+        let html = match document.html_definition {
+            Some(def) => {
+                crate::html_definition::check(index, document_id, def)?.resolve(index, has_bytes)?
+            }
+            None => None,
+        };
+        let file_extension = if html.is_some() {
+            if document
+                .file_extension
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+            {
+                return Err(crate::html_definition::beside(index, "fileExtension"));
+            }
+            intake::PDF.to_owned()
+        } else {
+            let file_extension = intake::file_extension(document.file_extension.as_deref(), name);
+            intake::check_extension(converter, &file_extension)?;
+            file_extension
+        };
         let order = match document.order.as_deref() {
             None | Some("") => None,
             Some(raw) => Some(caller_id(raw).map_err(|_| ApiError::InvalidRequestParameter)?),
@@ -508,6 +561,11 @@ impl Spec {
             flags: Some(DocumentFlags {
                 transform_pdf_fields: document.transform_pdf_fields.unwrap_or(false),
                 assign_tabs_to_recipient_id: assigned,
+            }),
+            html: html.map(|spec| HtmlSource {
+                index,
+                spec,
+                laid: None,
             }),
         })
     }
@@ -524,18 +582,72 @@ struct Listed {
 
 impl Listed {
     fn new(
+        index: usize,
         mut document: DocumentInput,
         assigned: Option<u32>,
         seen: &mut HashSet<u32>,
         converter: &dyn Converter,
     ) -> Listed {
-        let base64 = document.document_base64.take();
+        let base64 = document
+            .document_base64
+            .take()
+            .filter(|text| !text.is_empty());
         Listed {
             shown: failed_id(document.document_id.as_deref()),
-            spec: Spec::new(document, assigned, seen, converter),
-            base64: base64.filter(|text| !text.is_empty()),
+            spec: Spec::new(index, document, assigned, seen, converter, base64.is_some()),
+            base64,
         }
     }
+}
+
+/// The recipients of `fresh` as an HTML source's tags see them: ID, role
+/// and kind.
+type RecipientKeys = Vec<(u32, Option<String>, signxline_core::envelope::RecipientKind)>;
+
+fn recipient_keys(fresh: &Fresh) -> RecipientKeys {
+    fresh
+        .recipients
+        .iter()
+        .map(|r| (r.recipient_id, r.role_name.clone(), r.kind))
+        .collect()
+}
+
+/// Reads the HTML source of `spec` in the render worker with the
+/// envelope's `recipients` and keeps the layout in it; gives the PDF. A
+/// request of `PUT …/documents` has no tabs, so it has no marker tabs.
+async fn read_html(
+    state: &ApiState,
+    caller: &Caller,
+    index: usize,
+    spec: &mut Spec,
+    recipients: &RecipientKeys,
+    now: time::OffsetDateTime,
+) -> Result<Bytes, ApiError> {
+    let Some(html) = spec.html.as_mut() else {
+        return Err(ApiError::internal("documents", &"not an HTML source"));
+    };
+    let readers = crate::html_intake::html_recipients(
+        recipients
+            .iter()
+            .map(|(id, role, kind)| (*id, role.as_deref(), *kind)),
+    );
+    let name = spec.name.clone().unwrap_or_default();
+    let (pdf, laid) = crate::html_intake::read_source(
+        state,
+        caller.account.id,
+        index,
+        spec.document_id,
+        &name,
+        html.spec.source.as_bytes(),
+        &html.spec,
+        &readers,
+        &[],
+        &[],
+        now,
+    )
+    .await?;
+    html.laid = Some(Box::new(laid));
+    Ok(pdf)
 }
 
 /// `spec` with its content, which must be there and start as its format does.
@@ -592,6 +704,7 @@ type Outcomes = Vec<Result<EnvelopeDocumentResponse, ApiError>>;
 async fn store(
     mut target: Target<'_>,
     documents: Vec<Result<(Spec, Bytes), ApiError>>,
+    recipients: &RecipientKeys,
 ) -> Result<Outcomes, ApiError> {
     let blobs = &target.state.blobs;
     let mut metas = Vec::new();
@@ -599,18 +712,30 @@ async fn store(
     for document in documents {
         items.push(match document {
             Ok((spec, bytes)) => {
-                let content_type = intake::content_type(&spec.file_extension);
-                let put = blobs.put(target.account(), content_type, &bytes);
-                match put.await {
-                    Ok(meta) => {
-                        metas.push(meta.clone());
-                        Ok((spec, meta))
+                // An HTML source's PDF, then the source as sent.
+                let mut contents = vec![(intake::content_type(&spec.file_extension), bytes)];
+                if let Some(html) = &spec.html {
+                    let source = Bytes::from(html.spec.source.clone().into_bytes());
+                    contents.push((intake::content_type(HTML_EXTENSION), source));
+                }
+                let mut put = Vec::with_capacity(contents.len());
+                for (content_type, bytes) in contents {
+                    match blobs.put(target.account(), content_type, &bytes).await {
+                        Ok(meta) => {
+                            metas.push(meta.clone());
+                            put.push(meta);
+                        }
+                        Err(e) => {
+                            let err = ApiError::internal("blob put", &e);
+                            intake::discard(blobs, &metas).await;
+                            return Err(err);
+                        }
                     }
-                    Err(e) => {
-                        let err = ApiError::internal("blob put", &e);
-                        intake::discard(blobs, &metas).await;
-                        return Err(err);
-                    }
+                }
+                let mut put = put.into_iter();
+                match (put.next(), put.next()) {
+                    (Some(meta), source) => Ok(Stored { spec, meta, source }),
+                    (None, _) => return Err(ApiError::internal("blob put", &"no blob")),
                 }
             }
             Err(e) => Err(e),
@@ -618,8 +743,9 @@ async fn store(
     }
 
     target.stamp();
-    let written = write_envelope(&target, Retry::Fresh, |fresh: &Fresh| {
-        put(target.state, &items, fresh)
+    let read_held = items.iter().flatten().any(|item| item.spec.html.is_some());
+    let written = write_envelope_with(&target, Retry::Fresh, read_held, |fresh, held| {
+        put(target.state, &items, fresh, held, recipients)
     })
     .await;
     match written {
@@ -635,15 +761,52 @@ async fn store(
     }
 }
 
+/// The extension an HTML source is kept under.
+const HTML_EXTENSION: &str = "html";
+
+/// A document of a write with its blobs put: the content, and for an HTML
+/// source the source as sent.
+struct Stored {
+    spec: Spec,
+    meta: BlobMeta,
+    source: Option<BlobMeta>,
+}
+
 /// Adds or replaces the documents of `items` that can be. A new document
 /// beyond the [`MAX_ITEMS`] of the envelope is `INVALID_REQUEST_PARAMETER`.
 /// Gives what became of each, and the blobs of those not applied.
+///
+/// An HTML source's tabs are placed where its layout put them, through the
+/// tab rules ([`crate::html_intake::place_source`]); one that replaces a
+/// document takes the place of the fixed tabs on it (Plan 2.4 spec §13.4
+/// item 6). The source was read with the envelope's `recipients`: if they
+/// changed since, the call is `503` and can be sent again.
 fn put(
     state: &ApiState,
-    items: &[Result<(Spec, BlobMeta), ApiError>],
+    items: &[Result<Stored, ApiError>],
     fresh: &Fresh,
+    held: &Held,
+    recipients: &RecipientKeys,
 ) -> Result<Change<(Outcomes, Vec<BlobMeta>)>, ApiError> {
     fresh.check_documents_open()?;
+    let has_html = items.iter().flatten().any(|item| item.spec.html.is_some());
+    if has_html && recipient_keys(fresh) != *recipients {
+        return Err(ApiError::Busy);
+    }
+    // The fixed tabs that stay, and the pages that do: those of a document
+    // put go.
+    let put_ids: HashSet<u32> = items
+        .iter()
+        .flatten()
+        .map(|item| item.spec.document_id)
+        .collect();
+    let mut kept_tabs = held.tabs.clone();
+    let pages: BTreeMap<u32, Vec<signxline_core::geometry::PageBox>> = held
+        .pages
+        .iter()
+        .filter(|(document, _)| !put_ids.contains(document))
+        .map(|(document, boxes)| (*document, boxes.clone()))
+        .collect();
     let mut rows = fresh.documents.clone();
     // Where each document is in `rows`.
     let mut index: HashMap<u32, usize> = rows
@@ -655,7 +818,7 @@ fn put(
     let mut outcomes = Vec::with_capacity(items.len());
     let mut unused = Vec::new();
     for item in items {
-        let (spec, meta) = match item {
+        let Stored { spec, meta, source } = match item {
             Ok(item) => item,
             Err(e) => {
                 outcomes.push(Err(e.clone()));
@@ -670,14 +833,70 @@ fn put(
         } else {
             next_row(spec, meta, fresh.envelope.id, &rows, at)
         };
-        let row = match row {
+        let row = row.and_then(|row| match (&spec.html, source) {
+            (Some(html), Some(source)) => {
+                let mut documents: Vec<u32> = rows.iter().map(|r| r.document_id).collect();
+                if at.is_none() {
+                    documents.push(spec.document_id);
+                }
+                let replaced_tabs = replaced_tabs(&kept_tabs, spec.document_id);
+                let staying: Vec<_> = kept_tabs
+                    .iter()
+                    .filter(|t| !replaced_tabs.contains(&t.tab_id))
+                    .cloned()
+                    .collect();
+                let envelope = crate::tabs::EnvelopeTabs {
+                    envelope_id: fresh.envelope.id,
+                    draft: fresh.envelope.status == EnvelopeStatus::Created,
+                    documents,
+                    pages: &pages,
+                    tabs: &staying,
+                    sources: &held.sources,
+                    switches: fresh.rules()?.tabs,
+                };
+                let laid = html
+                    .laid
+                    .as_deref()
+                    .ok_or_else(|| ApiError::internal("documents", &"an HTML source not read"))?;
+                let (placed, reflow) = crate::html_intake::place_source(
+                    html.index,
+                    spec.document_id,
+                    &html.spec,
+                    laid,
+                    &[],
+                    &envelope,
+                    &change.tabs,
+                )?;
+                Ok((
+                    DocumentRow {
+                        source: Some(signxline_store::SourceDocument {
+                            blob_id: source.id,
+                            file_extension: HTML_EXTENSION.to_owned(),
+                        }),
+                        reflow: Some(reflow),
+                        ..row
+                    },
+                    Some((placed, replaced_tabs)),
+                ))
+            }
+            (Some(_), None) => Err(ApiError::internal("documents", &"an HTML source not put")),
+            (None, _) => Ok((row, None)),
+        });
+        let (row, html_tabs) = match row {
             Ok(row) => row,
+            Err(e @ ApiError::Internal) => return Err(e),
             Err(e) => {
                 unused.push(meta.clone());
+                unused.extend(source.clone());
                 outcomes.push(Err(e));
                 continue;
             }
         };
+        if let Some((placed, replaced_tabs)) = html_tabs {
+            kept_tabs.retain(|t| !replaced_tabs.contains(&t.tab_id));
+            change.tab_edits.deleted.extend(replaced_tabs);
+            change.tabs.extend(placed);
+        }
         let action = match at {
             Some(at) => {
                 rows[at] = row.clone();
@@ -695,6 +914,7 @@ fn put(
         change.documents.push(DocumentWrite::Put {
             row,
             meta: Some(Box::new(meta.clone())),
+            source: source.clone().map(Box::new),
             flags: spec.flags,
         });
     }
@@ -703,6 +923,21 @@ fn put(
         check_sum(state, rows.iter().map(|row| row.size))?;
     }
     Ok(change.with((outcomes, unused)))
+}
+
+/// The fixed tabs of `tabs` on the document `document_id` that an HTML
+/// source put in its place replaces: their places were on the old pages.
+/// A radio group's row goes with its last radio (`delete_tab`); tabs that
+/// an anchor or a form field placed go with the document's change anyway.
+fn replaced_tabs(tabs: &[signxline_store::TabRow], document_id: u32) -> Vec<signxline_core::TabId> {
+    tabs.iter()
+        .filter(|t| t.document_id == Some(document_id))
+        .filter(|t| matches!(t.origin, signxline_store::TabOrigin::Fixed))
+        .filter(|t| {
+            t.tab_type != signxline_store::TabKind::Tab(signxline_core::tabs::TabType::RadioGroup)
+        })
+        .map(|t| t.tab_id)
+        .collect()
 }
 
 /// The row of `spec` with the content `meta`, in place of `rows[at]` or
@@ -826,6 +1061,7 @@ pub(crate) fn edit_files<T>(
             file_extension: file.extension,
             order: None,
             flags: None,
+            html: None,
         };
         let row = next_row(&spec, &file.meta, fresh.envelope.id, &rows, at)?;
         match at {
@@ -841,6 +1077,7 @@ pub(crate) fn edit_files<T>(
         change.documents.push(DocumentWrite::Put {
             row,
             meta: None,
+            source: None,
             flags: None,
         });
     }
@@ -893,10 +1130,13 @@ mod tests {
             // The ID was sent before, though that document failed.
             json!({"documentId": 2}),
             json!({"documentId": "3", "order": "0"}),
-        ] {
-            let document = serde_json::from_value(document).unwrap();
-            errors
-                .push(Spec::new(document, None, &mut seen, &signxline_convert::NoConverter).err());
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (index, document) = (document.0, serde_json::from_value(document.1).unwrap());
+            let converter = &signxline_convert::NoConverter;
+            errors.push(Spec::new(index, document, None, &mut seen, converter, true).err());
         }
         assert_eq!(
             errors,

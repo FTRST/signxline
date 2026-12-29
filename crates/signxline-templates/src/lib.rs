@@ -22,7 +22,7 @@ pub use html_source::{
 };
 pub use line::RenderError;
 pub use model::*;
-pub use parse::parse;
+pub use parse::{document_title, parse};
 pub use problem::{Code, Problem, Problems};
 pub use schema::schema_check;
 pub use tabs::RoleId;

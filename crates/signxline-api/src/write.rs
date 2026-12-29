@@ -1026,6 +1026,9 @@ pub(crate) enum DocumentWrite {
     Put {
         row: DocumentRow,
         meta: Option<Box<BlobMeta>>,
+        /// The blob of the row's source (an HTML source as sent), whose
+        /// object is there already.
+        source: Option<Box<BlobMeta>>,
         flags: Option<DocumentFlags>,
     },
     /// Gives a document another place in the order.
@@ -3470,9 +3473,14 @@ async fn write_documents(
     let mut changed = false;
     for write in writes {
         match write {
-            DocumentWrite::Put { row, meta, flags } => {
+            DocumentWrite::Put {
+                row,
+                meta,
+                source,
+                flags,
+            } => {
                 changed = true;
-                if let Some(meta) = meta {
+                for meta in [meta, source].into_iter().flatten() {
                     tx.insert_blob_meta(meta).await.map_err(store_error)?;
                 }
                 let replacing = stored.iter().any(|d| d.document_id == row.document_id);

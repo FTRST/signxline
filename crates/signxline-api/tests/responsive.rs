@@ -353,3 +353,182 @@ async fn an_html_source_is_sent() {
     assert_eq!(docs[0].source.as_ref().unwrap().file_extension, "html");
     assert!(docs[0].reflow.is_some());
 }
+
+// ------------------------------------------------ PUT …/documents (Task 6)
+
+/// `PUT …/documents` with `documents`.
+async fn put_documents(e: &Env, token: &str, id: EnvelopeId, docs: Value) -> (StatusCode, Value) {
+    e.on_envelope(
+        ("Documents_PutDocuments", Method::PUT),
+        id,
+        "/documents",
+        token,
+        Some(&json!({"documents": docs})),
+    )
+    .await
+}
+
+/// The error code and message of the `n`th document of a `PUT …/documents`
+/// answer.
+fn item_error(body: &Value, n: usize) -> (&str, &str) {
+    let details = &body["envelopeDocuments"][n]["errorDetails"];
+    (
+        details["errorCode"].as_str().unwrap_or_default(),
+        details["message"].as_str().unwrap_or_default(),
+    )
+}
+
+/// A draft whose document 1 is a PDF with a fixed sign tab of recipient 1.
+async fn pdf_draft(e: &Env, token: &str) -> EnvelopeId {
+    let mut body = draft(inline_doc(1, &pdf(100)));
+    body["recipients"]["signers"][0]["tabs"] = json!({"signHereTabs": [{
+        "documentId": "1", "pageNumber": "1", "xPosition": "300", "yPosition": "400",
+        "tabLabel": "old",
+    }]});
+    envelope_id(&create(e, token, &body).await)
+}
+
+/// A draft's documents read `htmlDefinition` as the create does: a new
+/// document and a replaced one are laid out and stored as converted, and
+/// the replaced one's fixed tabs give way to the source's.
+#[tokio::test]
+async fn put_documents_reads_html_sources() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = pdf_draft(&e, &token).await;
+    let docs = json!([
+        {"documentId": "1", "name": "Terms", "htmlDefinition": {"source": FORM,
+            "headerLabel": "Terms"}},
+        {"documentId": "2", "name": "More", "htmlDefinition":
+            {"source": "<p>Initial: <ds-signature></ds-signature></p>"}},
+    ]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for n in 0..2 {
+        assert_eq!(item_error(&body, n).0, "", "{body}");
+    }
+    let stored = e.read_documents(id).await;
+    assert_eq!(stored.len(), 2);
+    for doc in &stored {
+        assert_eq!(doc.file_extension, "pdf");
+        assert_eq!(
+            doc.source.as_ref().expect("a source").file_extension,
+            "html"
+        );
+        assert!(e.read_content(doc).await.starts_with(b"%PDF-"));
+        assert!(doc.reflow.is_some());
+    }
+    let resolved = reflow_of(&e, id).await.expect("the resolved document");
+    let resolved: Value = serde_json::from_slice(&resolved.document).unwrap();
+    assert_eq!(resolved["spots"].as_array().unwrap().len(), 2, "{resolved}");
+
+    let tabs = tabs_of(&e, &token, id).await;
+    let signs = tabs["signHereTabs"].as_array().unwrap();
+    assert_eq!(signs.len(), 2, "one per source: {tabs}");
+    assert!(signs.iter().all(|t| t["tabLabel"] != "old"), "{tabs}");
+    assert!(signs.iter().any(|t| t["documentId"] == "2"), "{tabs}");
+    assert_eq!(tabs["textTabs"][0]["tabLabel"], "city", "{tabs}");
+    assert_eq!(tabs["textTabs"][0]["documentId"], "1", "{tabs}");
+
+    // Replacing it with bytes makes it an ordinary document again; its
+    // tabs stay where they are.
+    let headers = [(axum::http::header::CONTENT_TYPE, "application/pdf")];
+    let (status, body) = e.put_binary(&token, id, "1", &headers, pdf(120)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored = e.read_documents(id).await;
+    let one = stored.iter().find(|d| d.document_id == 1).unwrap();
+    assert!(one.source.is_none() && one.reflow.is_none(), "{one:?}");
+    let tabs = tabs_of(&e, &token, id).await;
+    assert_eq!(tabs["textTabs"][0]["tabLabel"], "city", "{tabs}");
+}
+
+/// Each document's own refusal is its item's error; the others are
+/// written. A busy worker is the call's `503`, and nothing is written.
+#[tokio::test]
+async fn put_documents_refuses_by_document() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = pdf_draft(&e, &token).await;
+    let blobs = e.blob_count();
+    let mut with_bytes = inline_doc(4, &pdf(100));
+    with_bytes["htmlDefinition"] = json!({"source": HTML});
+    let mut ignored = inline_doc(5, &pdf(100));
+    ignored["htmlDefinition"] = json!({"source": "document"});
+    let docs = json!([
+        {"documentId": "2", "htmlDefinition": {"source": "<p>10<sup>2</sup></p>"}},
+        {"documentId": "3", "htmlDefinition": {"source": "document"}},
+        with_bytes,
+        ignored,
+        {"documentId": "6", "fileExtension": "docx", "htmlDefinition": {"source": HTML}},
+        {"documentId": "7", "htmlDefinition": {"source": HTML, "maxScreenWidth": "0"}},
+        // Refused by a tab rule once laid out: its blobs are put by then.
+        {"documentId": "8", "htmlDefinition": {"source":
+            "<p><input data-ds-type=\"text\" name=\"n\" maxlength=\"lots\"></p>"}},
+    ]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (n, named) in [
+        (0, "<sup>"),
+        (1, "documents[1].htmlDefinition.source"),
+        (
+            2,
+            "documents[2].htmlDefinition.source, documents[2].documentBase64",
+        ),
+        (
+            4,
+            "documents[4].htmlDefinition.source, documents[4].fileExtension",
+        ),
+        (5, "documents[5].htmlDefinition.maxScreenWidth"),
+        (
+            6,
+            "documents[6].htmlDefinition.source field \"n\".maxLength",
+        ),
+    ] {
+        let (code, message) = item_error(&body, n);
+        assert_eq!(code, BAD, "{body}");
+        assert!(message.contains(named), "{message} should name {named}");
+    }
+    // `source: "document"` with bytes: the bytes, no reflow.
+    assert_eq!(item_error(&body, 3).0, "", "{body}");
+    let stored = e.read_documents(id).await;
+    let ids: Vec<u32> = stored.iter().map(|d| d.document_id).collect();
+    assert_eq!(ids, [1, 5]);
+    assert!(stored.iter().all(|d| d.reflow.is_none()));
+    assert_eq!(e.blob_count(), blobs + 1);
+
+    *e.renderer.failure.lock().unwrap() = Some(RenderFailure::Busy);
+    let docs = json!([{"documentId": "1", "htmlDefinition": {"source": FORM}}]);
+    let (status, body) = put_documents(&e, &token, id, docs.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    *e.renderer.failure.lock().unwrap() = Some(RenderFailure::Wall);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(item_error(&body, 0).0, "UNABLE_TO_LOAD_DOCUMENT", "{body}");
+    assert_eq!(e.blob_count(), blobs + 1);
+    let tabs = tabs_of(&e, &token, id).await;
+    assert_eq!(tabs["signHereTabs"][0]["tabLabel"], "old", "{tabs}");
+}
+
+/// A document's name is optional and free text: without one, or with one
+/// that can't be a title, the resolved document is `Document <id>`.
+#[tokio::test]
+async fn a_source_without_a_usable_name() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let long = "n".repeat(300);
+    for (name, title) in [
+        (None, "Document 1"),
+        (Some("  \u{202e}evil  "), "Document 1"),
+        (Some(long.as_str()), &long[..200]),
+        (Some("  Lease  "), "Lease"),
+    ] {
+        let mut doc = json!({"documentId": "1", "htmlDefinition": {"source": FORM}});
+        if let Some(name) = name {
+            doc["name"] = json!(name);
+        }
+        let id = envelope_id(&create(&e, &token, &draft(doc)).await);
+        let stored = reflow_of(&e, id).await.expect("the resolved document");
+        let stored: Value = serde_json::from_slice(&stored.document).unwrap();
+        assert_eq!(stored["filled"]["title"], title);
+    }
+}

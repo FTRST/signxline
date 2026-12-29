@@ -811,8 +811,26 @@ Each step names its tests; the plan's tasks follow this order.
    "recipientId", "page", "x", "y", "width", "height"}]}`; tags and
    attributes passed over are logged by name at `info`. A tab without
    `documentId` and with an `anchorString` is searched on the laid-out PDF
-   as on any other document. `Documents_PutDocuments` and a draft's
-   documents are the next step of Task 6.
+   as on any other document. A document without a `name`, or with one that
+   can't be a title (control or direction characters), is titled
+   `Document <id>`; a longer name is cut to 200 characters.
+
+   Settled in Task 6, a draft's documents (`crates/signxline-api/src/documents.rs`;
+   our choices where the public pages are silent): documents can be changed
+   only on a draft, so `Documents_PutDocuments` is how a draft's documents
+   take `htmlDefinition`; the console's uploads are files and take none.
+   Each document is checked and read as on create, with the envelope's
+   recipients as the read found them and no marker tabs (`documents[].tabs`
+   is refused there already). A document's own refusal (a field, a tag, a
+   tab rule, a layout past its limits) is that document's `errorDetails`
+   and the other documents are written, as for any other document error of
+   this call; a busy worker is the call's `503`. An HTML source that
+   replaces a document takes the place of the fixed tabs on it, since their
+   places were on the old pages; anchor-placed and transformed tabs go with
+   the document's change as for any replace. If the envelope's recipients
+   change between the read and the write, the call is `503` and can be sent
+   again. `Documents_PutDocument` (bytes) makes the document an ordinary one
+   again: the store clears its source and reflow, and its tabs stay.
 7. **The four operations.** `api/operations.yaml`, `make api`, routes, the
    route count in `tests/http.rs`, an arm each in
    `apps/signxline/tests/isolation.rs`. Tests: shapes; draft and sent; hidden
