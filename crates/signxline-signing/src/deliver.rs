@@ -159,10 +159,7 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
         return Ok(None);
     };
     // The server itself sees every envelope.
-    let viewer = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let viewer = Viewer::new(UserId::new(), true);
     if !tx
         .lock_envelope(account.id, &viewer, place.envelope)
         .await?

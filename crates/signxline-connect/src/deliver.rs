@@ -297,10 +297,7 @@ impl Deliverer {
         let (account_id, envelope_id) = (delivery.account_id, delivery.envelope_id);
         // The worker acts for no user: it sees the account's envelopes as an
         // admin does.
-        let viewer = Viewer {
-            user: UserId::new(),
-            admin: true,
-        };
+        let viewer = Viewer::new(UserId::new(), true);
         let account = tx.get_account(account_id).await?;
         let account = account.ok_or_else(|| unreadable("the account"))?;
         let policy = tx.workflow(account_id, envelope_id).await?;

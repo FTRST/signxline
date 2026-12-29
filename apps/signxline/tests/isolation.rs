@@ -2057,7 +2057,7 @@ async fn signer_tabs(e: &Env, envelope: &str) -> Value {
     let id: EnvelopeId = envelope.parse().expect("an envelope ID");
     let mut tx = e._app.store.begin().await.unwrap();
     for (account, user) in [(e.a, e.a1.id), (e.b, e.b1.id)] {
-        let viewer = Viewer { user, admin: true };
+        let viewer = Viewer::new(user, true);
         if tx
             .get_envelope(account, id, &viewer)
             .await
@@ -2504,10 +2504,7 @@ async fn cached_image_not_served_across_accounts() {
     // The cache holds it: a row for page 1 of the document's bytes at the
     // default width.
     let id: EnvelopeId = ea.parse().expect("an envelope ID");
-    let viewer = Viewer {
-        user: e.a1.id,
-        admin: true,
-    };
+    let viewer = Viewer::new(e.a1.id, true);
     let mut tx = e._app.store.begin().await.unwrap();
     let documents = tx.documents(e.a, &viewer, id).await.unwrap();
     assert_eq!(documents.len(), 1, "ea's documents");

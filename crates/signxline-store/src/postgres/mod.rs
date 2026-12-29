@@ -351,6 +351,7 @@ impl Store for PgStore {
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
         Ok(Box::new(PgTx {
+            locks: Default::default(),
             tx: self.pool.begin().await?,
         }))
     }
@@ -616,6 +617,7 @@ async fn enqueue(conn: &mut PgConnection, job: NewJob) -> Result<JobId, StoreErr
 }
 
 struct PgTx {
+    locks: crate::rights::Locks,
     tx: Transaction<'static, Postgres>,
 }
 
@@ -884,8 +886,8 @@ fn visible_query(
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(account.to_string())
         .bind(envelope.to_string())
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
 }
 
 fn order_from_db(n: Option<i32>) -> Result<Option<u32>, StoreError> {
@@ -1091,9 +1093,9 @@ fn push_list_where(
     q.push(" WHERE account_id = ")
         .push_bind(account.to_string())
         .push(" AND (")
-        .push_bind(viewer.admin)
+        .push_bind(viewer.is_admin())
         .push(" OR sender_user_id = ")
-        .push_bind(viewer.user.to_string())
+        .push_bind(viewer.owner.to_string())
         .push(")");
     if let Some(from) = f.from {
         q.push(" AND ")
@@ -1407,6 +1409,46 @@ async fn insert_signing_key(
 
 #[async_trait]
 impl RightsTx for PgTx {
+    fn check_lock(&self, lock: &crate::RightsLock) -> Result<(), StoreError> {
+        self.locks.check(lock)
+    }
+    async fn share_rights(&mut self, account: AccountId) -> Result<crate::RightsLock, StoreError> {
+        let lock = self.locks.take(account, false)?;
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1 FOR SHARE")
+            .bind(account.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok(lock)
+    }
+    async fn change_rights(&mut self, account: AccountId) -> Result<crate::RightsLock, StoreError> {
+        let lock = self.locks.take(account, true)?;
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1 FOR UPDATE")
+            .bind(account.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok(lock)
+    }
+    async fn read_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<Option<signxline_core::rights::Rights>, StoreError> {
+        use signxline_core::rights::Rights;
+        let rows = sqlx::query(crate::rights::PROFILE_SETTINGS)
+            .bind(account.to_string())
+            .bind(actor.to_string())
+            .fetch_all(&mut *self.tx)
+            .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut rights = Rights::default();
+        for r in rows {
+            let settings = r.try_get::<Json<_>, _>("settings")?.0;
+            rights = rights.union(Rights::of(&settings));
+        }
+        Ok(Some(rights))
+    }
     async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError> {
         let account = account.to_string();
         let inserted = sqlx::query(
@@ -2111,6 +2153,14 @@ impl Tx for PgTx {
     }
 
     async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError> {
+        // Lock rights before the credential or membership.
+        sqlx::query(
+            "SELECT 1 FROM account_rights r JOIN console_grant t ON t.account_id=r.account_id
+              WHERE t.secret_hash=$1 FOR SHARE OF r",
+        )
+        .bind(secret.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
         sqlx::query_scalar("SELECT session_hash FROM console_grant WHERE secret_hash = $1")
             .bind(secret.to_vec())
             .fetch_optional(&mut *self.tx)
@@ -2291,6 +2341,14 @@ impl Tx for PgTx {
         &mut self,
         hash: [u8; 32],
     ) -> Result<Option<crate::ConsoleTicket>, StoreError> {
+        // Lock rights before the credential or membership.
+        sqlx::query(
+            "SELECT 1 FROM account_rights r JOIN console_ticket t ON t.account_id=r.account_id
+              WHERE t.ticket_hash=$1 FOR SHARE OF r",
+        )
+        .bind(hash.to_vec())
+        .fetch_optional(&mut *self.tx)
+        .await?;
         // The key and the membership first, as whoever ends one of them does.
         sqlx::query(
             "SELECT 1 FROM console_ticket t JOIN integration_key k ON k.id = t.client_id
@@ -2348,6 +2406,14 @@ impl Tx for PgTx {
         &mut self,
         id: Uuid,
     ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
+        // Lock rights before the credential or membership.
+        sqlx::query(
+            "SELECT 1 FROM account_rights r JOIN console_visit t ON t.account_id=r.account_id
+              WHERE t.id=$1 FOR SHARE OF r",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?;
         // The key and the membership first, as whoever ends one of them does.
         sqlx::query(
             "SELECT 1 FROM console_visit t JOIN integration_key k ON k.id = t.client_id
@@ -3593,9 +3659,9 @@ impl Tx for PgTx {
         );
         q.push_bind(account.to_string())
             .push(" AND (")
-            .push_bind(viewer.admin)
+            .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
-            .push_bind(viewer.user.to_string())
+            .push_bind(viewer.owner.to_string())
             .push(")");
         push_in(&mut q, "e.id", ids.iter().map(ToString::to_string));
         q.push(" ORDER BY e.id, r.recipient_id");
@@ -3984,9 +4050,9 @@ impl Tx for PgTx {
             .push(" AND e.id = ")
             .push_bind(envelope.to_string())
             .push(" AND (")
-            .push_bind(viewer.admin)
+            .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
-            .push_bind(viewer.user.to_string())
+            .push_bind(viewer.owner.to_string())
             .push(")");
         if let Some(r) = filter.recipient {
             q.push(" AND t.recipient_id = ").push_bind(u32_to_i32(r)?);

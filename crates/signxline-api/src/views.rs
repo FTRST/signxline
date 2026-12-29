@@ -109,6 +109,7 @@ pub(crate) async fn create_recipient_view(
     let target = Target::new(&state, &writer, envelope_id, client_ip);
     let token = random::token();
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     // Until the commit nobody changes the recipient, and the trail can't fork.
     let visible = tx
         .lock_envelope(writer.account.id, &writer.viewer, envelope_id)
@@ -122,7 +123,7 @@ pub(crate) async fn create_recipient_view(
         crate::timers::Gate::Live => {}
         crate::timers::Gate::Blocked => return Err(ApiError::EnvelopeInvalidStatus),
         crate::timers::Gate::Expired => {
-            tx.commit().await.map_err(store_error)?;
+            tx.commit_for(held).await.map_err(store_error)?;
             return Err(ApiError::EnvelopeInvalidStatus);
         }
     }
@@ -156,7 +157,7 @@ pub(crate) async fn create_recipient_view(
     details.extend(said.map(|said| (said.detail.to_owned(), said.value)));
     let event = audit_effect("view_created", details);
     append_audit(&mut *tx, &target, vec![(event, fresh.envelope.status)]).await?;
-    tx.commit()
+    tx.commit_for(held)
         .await
         .map_err(|e| ApiError::internal("store commit", &e))?;
 
@@ -277,7 +278,7 @@ async fn issued(
     caller: &Caller,
     asked: TicketInput<'_>,
 ) -> Result<Created, ApiError> {
-    let url = issue_visit(state, caller.viewer.user, asked).await?;
+    let url = issue_visit(state, caller.viewer.actor, asked).await?;
     let no_store = [(header::CACHE_CONTROL, "no-store")];
     Ok((StatusCode::CREATED, no_store, Json(EnvelopeViews { url })))
 }

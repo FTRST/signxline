@@ -756,7 +756,7 @@ pub struct Secrets {
 // ----------------------------------------------------------- operations
 
 fn admin_only(caller: &Caller) -> Result<(), ApiError> {
-    if caller.viewer.admin {
+    if caller.viewer.is_admin() {
         Ok(())
     } else {
         Err(ApiError::UserLacksPermissions)
@@ -827,12 +827,13 @@ pub async fn create_config(
     let allow_private = state.connect.allow_private_targets;
     let mut row = input.into_row(caller.account.id, None, at, allow_private)?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     row.connect_id = tx
         .insert_connect_config(&row, MAX_CONFIGS)
         .await
         .map_err(store_error)?
         .ok_or(ApiError::InvalidRequestParameter)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok((StatusCode::CREATED, Json(response(&row)?)))
 }
 
@@ -848,6 +849,7 @@ pub async fn update_config(
     let id = number(input.connect_id.as_deref().unwrap_or_default())?;
     let account = caller.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     // Locked: two updates at once must not undo each other.
     let old = tx.lock_connect_config(account, id).await;
     let old = old
@@ -860,7 +862,7 @@ pub async fn update_config(
     if !tx.update_connect_config(&row).await.map_err(store_error)? {
         return Err(ApiError::InvalidRequestParameter);
     }
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok(Json(response(&row)?))
 }
 
@@ -873,11 +875,12 @@ pub async fn delete_config(
     admin_only(&caller)?;
     let id = path_number(&params, "connectId")?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     let deleted = tx.delete_connect_config(caller.account.id, id).await;
     if !deleted.map_err(store_error)? {
         return Err(ApiError::InvalidRequestParameter);
     }
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok(StatusCode::OK)
 }
 
@@ -918,11 +921,12 @@ pub async fn create_secret(
         created_at: now_millis(&*state.oauth.clock),
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     let added = tx.insert_hmac_key(&row, MAX_HMAC_KEYS).await;
     if !added.map_err(store_error)? {
         return Err(ApiError::InvalidRequestParameter);
     }
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     let secrets = vec![secret];
     let no_store = [(header::CACHE_CONTROL, "no-store")];
     Ok((StatusCode::CREATED, no_store, Json(Secrets { secrets })))
@@ -938,11 +942,12 @@ pub async fn delete_secret(
     admin_only(&caller)?;
     let index = path_number(&params, "keyId")?;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     let deleted = tx.delete_hmac_key(caller.account.id, index).await;
     if !deleted.map_err(store_error)? {
         return Err(ApiError::InvalidRequestParameter);
     }
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     Ok(StatusCode::OK)
 }
 

@@ -335,10 +335,7 @@ async fn locked<'a>(
     at: &signxline_store::RecipientAt,
 ) -> Result<Option<Box<dyn Tx + 'a>>, crate::write::WriteError> {
     use crate::write::WriteError;
-    let viewer = signxline_store::Viewer {
-        user: signxline_core::UserId::new(),
-        admin: true,
-    };
+    let viewer = signxline_store::Viewer::new(signxline_core::UserId::new(), true);
     if !tx
         .lock_envelope(at.account, &viewer, at.envelope)
         .await

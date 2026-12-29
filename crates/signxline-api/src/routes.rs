@@ -802,7 +802,7 @@ fn inner(state: Arc<ApiState>) -> Router {
         .fold(not_offered, |router, (_, path, op)| {
             router.route(
                 &format!("{ACCOUNT_PREFIX}{path}"),
-                handler_for(*op, body_limit, document_limit),
+                handler_for(*op, body_limit, document_limit).layer(axum::Extension(*op)),
             )
         })
         .fallback(resource_not_found)

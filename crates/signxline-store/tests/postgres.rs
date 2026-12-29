@@ -154,10 +154,7 @@ async fn stored_envelope(
         hash: audit_hash(&record).unwrap(),
         record,
     };
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     if let Some(url) = legacy {
         storetest::legacy_account(url, &account).await;
     }
@@ -285,7 +282,7 @@ async fn an_older_audit_event_still_verifies() {
     .bind(account.to_string())
     .bind(r.envelope_id.to_string())
     .bind(r.at)
-    .bind(viewer.user.to_string())
+    .bind(viewer.owner.to_string())
     .bind(&r.action)
     .bind(r.prev_hash.to_vec())
     .bind(event.hash.to_vec())
@@ -453,10 +450,7 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
         ..draft(true)
     };
     let envelopes = [draft(true), draft(true), draft(false), sent];
-    let viewer = Viewer {
-        user: user.id,
-        admin: false,
-    };
+    let viewer = Viewer::new(user.id, false);
     let blob = || {
         let id = BlobId::new();
         BlobMeta {

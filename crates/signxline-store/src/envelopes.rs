@@ -18,9 +18,21 @@ use crate::{BlobMeta, StoreError};
 /// and to the account's admins; to anyone else it does not exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewer {
-    pub user: UserId,
-    /// Whether the user is an admin of the account.
-    pub admin: bool,
+    pub actor: UserId,
+    pub owner: UserId,
+    pub scope: crate::Scope,
+}
+impl Viewer {
+    pub fn new(user: UserId, admin: bool) -> Self {
+        Self {
+            actor: user,
+            owner: user,
+            scope: crate::Scope::for_admin(admin),
+        }
+    }
+    pub fn is_admin(self) -> bool {
+        self.scope == crate::Scope::Account
+    }
 }
 
 /// An envelope. `version` is the compare-and-set counter: a new envelope

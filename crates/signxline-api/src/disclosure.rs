@@ -322,7 +322,7 @@ pub async fn put_disclosure(
     params: Result<RawPathParams, RawPathParamsRejection>,
     req: Request,
 ) -> Result<Json<ConsumerDisclosure>, ApiError> {
-    if !caller.viewer.admin {
+    if !caller.viewer.is_admin() {
         return Err(ApiError::UserLacksPermissions);
     }
     let lang = path_lang(&params)?;
@@ -342,9 +342,10 @@ pub async fn put_disclosure(
         updated_at: now_millis(&*state.oauth.clock),
     };
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     let written = tx.put_disclosure(account, &row).await;
     written.map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     disclosure.language_code = Some(lang);
     Ok(Json(disclosure))
 }

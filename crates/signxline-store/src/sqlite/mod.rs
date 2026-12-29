@@ -380,6 +380,7 @@ impl Store for SqliteStore {
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
         Ok(Box::new(SqliteTx {
+            locks: Default::default(),
             tx: self.pool.begin_with(BEGIN).await?,
         }))
     }
@@ -655,6 +656,7 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
 }
 
 struct SqliteTx {
+    locks: crate::rights::Locks,
     tx: Transaction<'static, Sqlite>,
 }
 
@@ -936,8 +938,8 @@ fn bind_visible<'q>(
 ) -> SqliteQuery<'q> {
     q.bind(account.to_string())
         .bind(envelope.to_string())
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
 }
 
 fn opt_millis(t: Option<OffsetDateTime>) -> Option<i64> {
@@ -1162,9 +1164,9 @@ fn push_list_where(
     q.push(" WHERE account_id = ")
         .push_bind(account.to_string())
         .push(" AND (")
-        .push_bind(viewer.admin)
+        .push_bind(viewer.is_admin())
         .push(" OR sender_user_id = ")
-        .push_bind(viewer.user.to_string())
+        .push_bind(viewer.owner.to_string())
         .push(")");
     if let Some(from) = f.from {
         q.push(" AND ")
@@ -1477,6 +1479,46 @@ async fn insert_signing_key(
 
 #[async_trait]
 impl RightsTx for SqliteTx {
+    fn check_lock(&self, lock: &crate::RightsLock) -> Result<(), StoreError> {
+        self.locks.check(lock)
+    }
+    async fn share_rights(&mut self, account: AccountId) -> Result<crate::RightsLock, StoreError> {
+        let lock = self.locks.take(account, false)?;
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1")
+            .bind(account.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok(lock)
+    }
+    async fn change_rights(&mut self, account: AccountId) -> Result<crate::RightsLock, StoreError> {
+        let lock = self.locks.take(account, true)?;
+        sqlx::query("SELECT account_id FROM account_rights WHERE account_id=$1")
+            .bind(account.to_string())
+            .fetch_one(&mut *self.tx)
+            .await?;
+        Ok(lock)
+    }
+    async fn read_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<Option<signxline_core::rights::Rights>, StoreError> {
+        use signxline_core::rights::Rights;
+        let rows = sqlx::query(crate::rights::PROFILE_SETTINGS)
+            .bind(account.to_string())
+            .bind(actor.to_string())
+            .fetch_all(&mut *self.tx)
+            .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut rights = Rights::default();
+        for r in rows {
+            let settings = json(&r.try_get::<String, _>("settings")?)?;
+            rights = rights.union(Rights::of(&settings));
+        }
+        Ok(Some(rights))
+    }
     async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError> {
         let account = account.to_string();
         let inserted = sqlx::query(
@@ -2949,8 +2991,8 @@ impl Tx for SqliteTx {
         )))
         .bind(account.to_string())
         .bind(envelope.to_string())
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
         .fetch_optional(&mut *self.tx)
         .await?
         .as_ref()
@@ -2964,7 +3006,7 @@ impl Tx for SqliteTx {
         id: EnvelopeId,
         viewer: &Viewer,
     ) -> Result<Option<u64>, StoreError> {
-        sqlx::query("SELECT edit_revision FROM envelope WHERE account_id=? AND id=? AND (? OR sender_user_id=?)").bind(account.to_string()).bind(id.to_string()).bind(viewer.admin).bind(viewer.user.to_string()).fetch_optional(&mut *self.tx).await?.map(|row|u64_from_db(row.try_get("edit_revision")?)).transpose()
+        sqlx::query("SELECT edit_revision FROM envelope WHERE account_id=? AND id=? AND (? OR sender_user_id=?)").bind(account.to_string()).bind(id.to_string()).bind(viewer.is_admin()).bind(viewer.owner.to_string()).fetch_optional(&mut *self.tx).await?.map(|row|u64_from_db(row.try_get("edit_revision")?)).transpose()
     }
 
     async fn update_versioned(
@@ -3011,8 +3053,8 @@ impl Tx for SqliteTx {
         .bind(account.to_string())
         .bind(e.id.to_string())
         .bind(u64_to_db(expected)?)
-        .bind(viewer.admin)
-        .bind(viewer.user.to_string())
+        .bind(viewer.is_admin())
+        .bind(viewer.owner.to_string())
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {
@@ -3586,9 +3628,9 @@ impl Tx for SqliteTx {
         );
         q.push_bind(account.to_string())
             .push(" AND (")
-            .push_bind(viewer.admin)
+            .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
-            .push_bind(viewer.user.to_string())
+            .push_bind(viewer.owner.to_string())
             .push(")");
         push_in(&mut q, "e.id", ids.iter().map(ToString::to_string));
         q.push(" ORDER BY e.id, r.recipient_id");
@@ -3943,9 +3985,9 @@ impl Tx for SqliteTx {
             .push(" AND e.id = ")
             .push_bind(envelope.to_string())
             .push(" AND (")
-            .push_bind(viewer.admin)
+            .push_bind(viewer.is_admin())
             .push(" OR e.sender_user_id = ")
-            .push_bind(viewer.user.to_string())
+            .push_bind(viewer.owner.to_string())
             .push(")");
         if let Some(r) = filter.recipient {
             q.push(" AND t.recipient_id = ").push_bind(i64::from(r));

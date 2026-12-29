@@ -305,6 +305,7 @@ pub async fn put_password_rules(
     let PasswordRulesBody(body) = parse_json(&body_of(req).await?)?;
     let account = caller.account.id;
     let mut tx = state.store.begin().await.map_err(store_error)?;
+    let held = caller.hold(&mut *tx).await?;
     // Before anything is read, so that no other admin's change is lost.
     let locked = tx.lock_account_settings(account).await;
     locked.map_err(store_error)?;
@@ -331,7 +332,7 @@ pub async fn put_password_rules(
         })
         .await;
     recorded.map_err(store_error)?;
-    tx.commit().await.map_err(store_error)?;
+    tx.commit_for(held).await.map_err(store_error)?;
     tracing::info!(%account, user = %user.id, "password rules changed");
     Ok(Json(new.answer()))
 }

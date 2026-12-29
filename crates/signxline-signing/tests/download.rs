@@ -141,6 +141,26 @@ async fn protected_download() {
     };
     let sent = from_sender().await;
     assert_eq!(sent.body["step"], "ready");
+    let member = async |profile: signxline_store::Builtin, status| {
+        let mut tx = s.state.api.store.begin().await.unwrap();
+        let mut m = tx
+            .memberships_any_status(sender.id)
+            .await
+            .unwrap()
+            .remove(0);
+        (m.profile, m.status) = (profile.into(), status);
+        tx.upsert_membership(&m).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    use signxline_store::{Builtin, MemberStatus};
+    // Whoever may only read still gets the files. Someone closed gets none.
+    member(Builtin::Viewer, MemberStatus::Active).await;
+    assert_eq!(from_sender().await.body["step"], "ready");
+    assert_eq!(file(&sent.cookie(), "1").await.status, 200);
+    member(Builtin::Sender, MemberStatus::Closed).await;
+    assert_eq!(from_sender().await.error(), "unknown_link");
+    assert_eq!(file(&sent.cookie(), "1").await.status, 401);
+    member(Builtin::Sender, MemberStatus::Active).await;
     sender.email = "changed@example.test".into();
     let mut tx = s.state.api.store.begin().await.unwrap();
     tx.upsert_user(&sender).await.unwrap();
@@ -178,7 +198,7 @@ async fn protected_download() {
         assert_eq!(result.headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(result.headers[header::CONTENT_TYPE], "application/pdf");
     }
-    assert_eq!(s.count(envelope, "downloaded").await, 3);
+    assert_eq!(s.count(envelope, "downloaded").await, 4);
     for record in s
         .trail(envelope)
         .await

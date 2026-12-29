@@ -115,10 +115,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         .await
         .map_err(fault)?
         .ok_or(gone.clone())?;
-    let viewer = Viewer {
-        user: UserId::new(),
-        admin: true,
-    };
+    let viewer = Viewer::new(UserId::new(), true);
     if !tx.lock_envelope(a, &viewer, id).await.map_err(fault)? {
         return Err(gone);
     }
@@ -150,14 +147,17 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                 .map_err(fault)?
                 .filter(|u| *user == e.sender_user_id && u.email == *address && !own)
                 .ok_or(gone.clone())?;
-            Writer::user(
-                account,
-                Viewer {
-                    user: *user,
-                    admin: false,
-                },
-                u.name,
-            )
+            // Access ends with the membership, also for links in old mails.
+            if !tx
+                .memberships_for_user(*user)
+                .await
+                .map_err(fault)?
+                .iter()
+                .any(|m| m.account_id == a)
+            {
+                return Err(gone);
+            }
+            Writer::by_link(account, *user, u.name)
         }
         DownloadTarget::Recipient { guid, version } => {
             let r = tx

@@ -118,12 +118,18 @@ impl Confirm {
         entry.action(self.seal.action, None)?;
         let (user, account) = (self.key.actor, self.key.account);
         if (grant.user_id, grant.account_id, &grant.scope) != (user, Some(account), &self.key.scope)
-            || !tx.hold_member(account, user).await.map_err(store_error)?
         {
             return Err(ApiError::UserAuthenticationFailed);
         }
-        let memberships = tx.memberships_for_user(user).await.map_err(store_error)?;
-        if crate::guard::viewer(user, account, &memberships) != writer.viewer {
+        // write_once already holds the account lock.
+        let rights = tx
+            .read_rights(account, user)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::UserAuthenticationFailed)?;
+        if !rights.has(signxline_core::rights::Right::Send)
+            || rights.has(signxline_core::rights::Right::Admin) != writer.viewer.is_admin()
+        {
             return Err(ApiError::UserLacksPermissions);
         }
         *self.expires.lock().map_err(|_| ApiError::Internal)? = grant.expires_at;

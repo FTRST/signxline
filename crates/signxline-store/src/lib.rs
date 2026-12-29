@@ -12,7 +12,7 @@ mod jobs;
 mod migrate;
 mod model;
 mod rights;
-pub use rights::{Builtin, MemberStatus, Profile, RightsTx};
+pub use rights::{Builtin, Held, MemberStatus, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
 pub mod postgres;
 mod seal;
@@ -1213,6 +1213,10 @@ pub trait Tx:
         blobs: &[(AccountId, BlobId)],
     ) -> Result<HashSet<BlobId>, StoreError>;
 
+    async fn commit_for(self: Box<Self>, held: Held) -> Result<(), StoreError> {
+        self.check_lock(&held.lock)?;
+        self.commit().await
+    }
     async fn commit(self: Box<Self>) -> Result<(), StoreError>;
     async fn rollback(self: Box<Self>) -> Result<(), StoreError>;
 }

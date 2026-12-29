@@ -116,6 +116,9 @@ pub(super) async fn apply_batch(
         return Err(invalid());
     }
     for edit in &batch.edits {
+        if !super::permissions::offered(ctx.rights, edit.right()) {
+            return Err(ApiError::UserLacksPermissions);
+        }
         ctx.entry.require(edit.right())?
     }
     let codes: Vec<Secret> = batch

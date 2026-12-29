@@ -69,8 +69,47 @@ impl Profile {
         }
     }
 }
+// Everyone is implicit. Join the active member before looking up any group.
+pub(crate) const PROFILE_SETTINGS: &str = "SELECT p.settings FROM membership m
+     JOIN app_user u ON u.id = m.user_id AND u.status = 'active'
+     JOIN permission_profile p ON p.account_id = m.account_id
+     WHERE m.account_id = $1 AND m.user_id = $2 AND m.status = 'active'
+       AND (p.id = m.profile_id OR p.id IN (
+           SELECT g.profile_id FROM user_group g
+           WHERE g.account_id = m.account_id
+             AND (g.builtin = 'everyone' OR EXISTS (
+                 SELECT 1 FROM group_member gm
+                 WHERE gm.account_id = g.account_id AND gm.group_id = g.id
+                   AND gm.user_id = m.user_id))))";
+
 #[async_trait::async_trait]
 pub trait RightsTx: Send {
+    fn check_lock(&self, lock: &RightsLock) -> Result<(), StoreError>;
+    async fn share_rights(&mut self, account: AccountId) -> Result<RightsLock, StoreError>;
+    async fn change_rights(&mut self, account: AccountId) -> Result<RightsLock, StoreError>;
+    async fn read_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<Option<signxline_core::rights::Rights>, StoreError>;
+    async fn rights_of(
+        &mut self,
+        lock: &RightsLock,
+        actor: UserId,
+        owner: UserId,
+    ) -> Result<Option<Held>, StoreError> {
+        self.check_lock(lock)?;
+        if actor != owner {
+            return Ok(None);
+        }
+        Ok(self.read_rights(lock.0, actor).await?.map(|rights| Held {
+            actor,
+            owner,
+            rights,
+            scope: Scope::for_admin(rights.has(Right::Admin)),
+            lock: lock.clone(),
+        }))
+    }
     async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError>;
     async fn memberships_any_status(&mut self, user: UserId)
     -> Result<Vec<Membership>, StoreError>;
@@ -78,4 +117,55 @@ pub trait RightsTx: Send {
         &mut self,
         account: AccountId,
     ) -> Result<Vec<Membership>, StoreError>;
+}
+
+// The allocation identifies the transaction even after its connection is reused.
+#[derive(Clone)]
+pub struct RightsLock(AccountId, std::sync::Arc<()>);
+
+#[derive(Default)]
+pub(crate) struct Locks {
+    transaction: std::sync::Arc<()>,
+    shared: Vec<AccountId>,
+}
+impl Locks {
+    pub fn check(&self, lock: &RightsLock) -> Result<(), StoreError> {
+        if std::sync::Arc::ptr_eq(&self.transaction, &lock.1) {
+            Ok(())
+        } else {
+            Err(StoreError::Db("rights held in another transaction".into()))
+        }
+    }
+    pub fn take(&mut self, account: AccountId, exclusive: bool) -> Result<RightsLock, StoreError> {
+        if exclusive && self.shared.contains(&account) {
+            return Err(StoreError::Db("cannot upgrade a shared rights lock".into()));
+        }
+        if !exclusive && !self.shared.contains(&account) {
+            self.shared.push(account);
+        }
+        Ok(RightsLock(account, self.transaction.clone()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Own,
+    Account,
+}
+impl Scope {
+    pub fn for_admin(admin: bool) -> Self {
+        if admin { Self::Account } else { Self::Own }
+    }
+}
+pub struct Held {
+    pub actor: UserId,
+    pub owner: UserId,
+    pub rights: Rights,
+    pub scope: Scope,
+    pub(crate) lock: RightsLock,
+}
+impl Held {
+    pub fn account(&self) -> AccountId {
+        self.lock.0
+    }
 }

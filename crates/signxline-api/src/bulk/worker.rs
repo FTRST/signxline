@@ -42,10 +42,7 @@ pub(crate) async fn finish_copy(
     error: Option<&str>,
 ) -> Result<(), ApiError> {
     let owner = batch.owner;
-    let viewer = Viewer {
-        user: owner.user,
-        admin: false,
-    };
+    let viewer = Viewer::new(owner.user, false);
     let account = owner.account;
     let source = batch.source;
     // Serialize the last-copy check with other settlements and new batches.
@@ -81,10 +78,7 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
         return Ok(());
     };
     let owner = batch.owner;
-    let viewer = Viewer {
-        user: owner.user,
-        admin: false,
-    };
+    let viewer = Viewer::new(owner.user, false);
     let existing = tx
         .get_envelope(owner.account, child, &viewer)
         .await
@@ -264,7 +258,7 @@ async fn stage_and_insert(
     {
         return Ok(false);
     }
-    if !tx.hold_member(a, v.user).await.map_err(store_error)? {
+    if !tx.hold_member(a, v.actor).await.map_err(store_error)? {
         return Err(ApiError::UserLacksPermissions.into());
     }
     let f = &mut rows.fresh;

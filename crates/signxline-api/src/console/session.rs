@@ -43,7 +43,7 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     let mut accounts = Vec::new();
     for (m, name) in ctx
         .tx
-        .named_memberships(auth.viewer.user)
+        .named_memberships(auth.viewer.actor)
         .await
         .map_err(store_error)?
     {
@@ -54,10 +54,15 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
         accounts.push(MembershipInfo {
             id: m.account_id,
             name,
-            role: if m.profile.is_admin() {
-                "admin"
-            } else {
-                "sender"
+            role: match m.profile {
+                signxline_store::Profile::Builtin(profile) => profile.as_str(),
+                profile if profile.is_admin() => "admin",
+                signxline_store::Profile::Own { rights, .. }
+                    if rights.has(signxline_core::rights::Right::Send) =>
+                {
+                    "sender"
+                }
+                signxline_store::Profile::Own { .. } => "viewer",
             },
         });
     }
@@ -66,6 +71,8 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
     if selected.is_some() {
         rights.push(Operation::List.name());
         rights.push(Operation::Create.name());
+        rights.extend_from_slice(super::permissions::OTHER);
+        rights.extend_from_slice(super::permissions::EDIT);
     }
     if accounts.len() > usize::from(selected.is_some()) {
         rights.push("switch");
@@ -76,12 +83,11 @@ pub(super) async fn session(ctx: &mut Context<'_>, (): ()) -> Result<Session, Ap
             if selected.is_none() {
                 return Err(ApiError::UserAuthenticationFailed);
             }
-            rights.extend_from_slice(super::permissions::OTHER);
-            rights.extend_from_slice(super::permissions::EDIT);
             rights.retain(|r| ctx.entry.allows(r));
             Some(step)
         }
     };
+    rights.retain(|r| super::permissions::offered(ctx.rights, r));
     let visit = match (step, selected) {
         (Some(_), Some(account)) => super::visit::info(ctx, &account.name).await?,
         _ => None,
@@ -142,12 +148,33 @@ pub(super) async fn switch_account(
         },
     )
     .await?;
-    if ctx.grant.account_id == Some(choice.account_id)
-        || !ctx
-            .tx
-            .hold_member(choice.account_id, ctx.grant.user_id)
-            .await
-            .map_err(store_error)?
+    if ctx.grant.account_id == Some(choice.account_id) {
+        return Err(ApiError::UserLacksPermissions);
+    }
+    if !ctx
+        .tx
+        .memberships_for_user(ctx.grant.user_id)
+        .await
+        .map_err(store_error)?
+        .iter()
+        .any(|m| m.account_id == choice.account_id)
+    {
+        return Err(ApiError::UserLacksPermissions);
+    }
+    *ctx.held = Some(
+        crate::access::Check::console(crate::access::Need::Member)
+            .hold(
+                ctx.tx,
+                choice.account_id,
+                signxline_store::Viewer::new(ctx.grant.user_id, false),
+            )
+            .await?,
+    );
+    if !ctx
+        .tx
+        .hold_member(choice.account_id, ctx.grant.user_id)
+        .await
+        .map_err(store_error)?
     {
         return Err(ApiError::UserLacksPermissions);
     }

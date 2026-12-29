@@ -26,6 +26,19 @@ pub(super) const OTHER: &[&str] = &[
     "void", "correct",
 ];
 
+pub(super) fn offered(rights: signxline_core::rights::Rights, action: &str) -> bool {
+    match action {
+        "list" | "logout" | "switch" | "history" | "download" | "snapshot" | "pages" => {
+            Operation::List.check()
+        }
+        "files" => Operation::Upload(None).check(),
+        "create" => Operation::Create.check(),
+        _ => crate::access::Check::console(crate::access::Need::Right(
+            signxline_core::rights::Right::Send,
+        )),
+    }
+    .allows(rights)
+}
 impl Entry {
     pub fn allows(self, right: &str) -> bool {
         let Self::Visit {

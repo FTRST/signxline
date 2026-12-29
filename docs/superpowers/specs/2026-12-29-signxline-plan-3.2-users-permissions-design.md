@@ -176,6 +176,10 @@ adding someone to a group never takes a right away.
 today and nobody should lose a right in the upgrade. Everyone who can read may do so
 without a right: their own envelopes, and all of the account for an admin (D-0130).
 
+Send is needed for every change of an envelope, also of a draft, and Upload besides for new
+documents. Whoever may read may download, also by the link in the mail to the sender, as
+long as the membership is active.
+
 A profile with Admin has all rights: another enforced setting that contradicts it is
 `INVALID_REQUEST_PARAMETER`. Such a profile can't be on a group. This is checked when a group
 gets a profile, when a profile that a group has changes, and for `move_users_to`.
@@ -213,8 +217,8 @@ in the same transaction.
 1. *Before the body.* `guard.rs::Caller` and `authorize_console` read the rights in one
    statement. A table names the least right of every REST and console operation; a test
    fails when one has no row. The refusal is `403` `USER_LACKS_PERMISSIONS`.
-2. *After the body.* Handlers ask for what the request really does: a create or an update
-   that sends, documents in a create, a move with an effect (§5).
+2. *After the body.* Handlers ask for what the request really does: documents in a create,
+   a move with an effect (§5).
 3. *In the transaction that commits.* Each write that a person starts takes the account's
    rights lock first and checks steps 1 and 2 again under it: `write.rs`, creating
    envelopes, bulk lists, views, account settings, Connect, disclosures and uploads, also
@@ -229,8 +233,8 @@ and neither can become the other, so two admins can't wait for each other:
   after it.
 
 Both return a `RightsLock`. `rights_of(&lock, actor, owner)` reads a person's rights and gives
-a `Held`. `Tx` methods that write for a person take the `Held`, so the compiler finds a path
-without it. Work of the system and of a recipient (expiry, preparation, signing) has a
+a `Held`. A transaction in which a person writes ends with `commit_for(held)`, which checks
+that the lock is its own. A test goes through the write paths. Work of the system and of a recipient (expiry, preparation, signing) has a
 writer of its own and takes no `Held`.
 
 The order is: account rights, bulk copy, envelope, the rest as today. Someone who seeds

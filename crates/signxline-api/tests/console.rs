@@ -30,6 +30,7 @@ on_both_databases! {
     removed_membership,
     logout_binding,
     session_names,
+    viewer_console, upload_right_taken, console_without_api,
     old_tab, anonymous,
     factor_gate,
     issue_deadlines,
@@ -801,7 +802,7 @@ async fn old_tab() {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let mut tx = pool.begin().await.unwrap();
         let pid: i32 = sqlx::query_scalar(
-            "UPDATE membership SET role='sender' WHERE user_id=$1 AND account_id=$2
+            "UPDATE membership SET profile_id=(SELECT id FROM permission_profile WHERE account_id=$2 AND builtin='sender') WHERE user_id=$1 AND account_id=$2
              RETURNING pg_backend_pid()",
         )
         .bind(e.sender_a.id.to_string())
@@ -3024,10 +3025,7 @@ async fn bulk_lock() {
     let before = console_snapshot(&app, &c, &s, source).await;
     let revision = before["revision"].as_str();
     let mut tx = e.store.begin().await.unwrap();
-    let viewer = signxline_store::Viewer {
-        user: e.sender_a.id,
-        admin: false,
-    };
+    let viewer = signxline_store::Viewer::new(e.sender_a.id, false);
     assert!(tx.lock_envelope(e.a.id, &viewer, source).await.unwrap());
     tx.insert_batch(&batch).await.unwrap();
     tx.insert_copy(&batch, 1, copy, "{}").await.unwrap();
@@ -3112,10 +3110,7 @@ async fn workflow_kept() {
         let mut people = tx
             .recipients(
                 e.a.id,
-                &signxline_store::Viewer {
-                    user: e.sender_a.id,
-                    admin: false,
-                },
+                &signxline_store::Viewer::new(e.sender_a.id, false),
                 id,
             )
             .await
@@ -3643,10 +3638,7 @@ async fn field_box() {
     );
     let one_line = async || {
         let mut tx = e.store.begin().await.unwrap();
-        let viewer = signxline_store::Viewer {
-            user: e.sender_a.id,
-            admin: false,
-        };
+        let viewer = signxline_store::Viewer::new(e.sender_a.id, false);
         let rows = tx
             .tabs(e.a.id, &viewer, id, &Default::default())
             .await
@@ -4711,10 +4703,7 @@ async fn correct_mail() {
         told.sort_unstable();
         assert_eq!(told, if resend { vec![1, 2, 3] } else { vec![1, 3] });
         let mut tx = e.store.begin().await.unwrap();
-        let viewer = signxline_store::Viewer {
-            user: e.sender_a.id,
-            admin: false,
-        };
+        let viewer = signxline_store::Viewer::new(e.sender_a.id, false);
         let tabs = tx
             .tabs(e.a.id, &viewer, id, &Default::default())
             .await
@@ -6177,8 +6166,9 @@ async fn visit_ends() {
     for path in ["session", "exit"] {
         let link = ticket_by(&e, admin, client, Sender, Some(id), &json!({})).await;
         let (c, s) = enter(&app, &link.unwrap()).await;
-        let role =
-            |role| format!("UPDATE membership SET role='{role}' WHERE user_id='{admin}'").leak();
+        let role = |role| {
+            format!("UPDATE membership SET profile_id=(SELECT id FROM permission_profile WHERE account_id=membership.account_id AND builtin='{role}') WHERE user_id='{admin}'").leak()
+        };
         execute(&e, role("sender")).await;
         let r = send(&app, &format!("{}/{path}", base(&s)), &c, None, Some(&s)).await;
         if path == "exit" {
@@ -6613,4 +6603,109 @@ async fn crowded_draft() {
     )
     .await;
     assert_eq!(states().await, ["ready", "ready"]);
+}
+
+async fn viewer_console() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, _) = signed_in(&e, &app).await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(
+            &token,
+            &json!({"status":"created","documents":[common::inline_doc(1,&common::pdf(100))]}),
+        )
+        .await;
+    e.add_member(e.sender_a.id, e.a.id, Builtin::Viewer).await;
+    let s: Value =
+        serde_json::from_str(&body(send(&app, "/console/api/session", &c, None, None).await).await)
+            .unwrap();
+    let rights = s["rights"].as_array().unwrap();
+    assert!(rights.contains(&json!("list")));
+    assert!(!rights.contains(&json!("create")));
+    assert!(!rights.contains(&json!("send")));
+
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    let buttons = snap["rights"].as_array().unwrap();
+    assert!(buttons.contains(&json!("history")));
+    assert!(!buttons.contains(&json!("send")));
+    assert!(!buttons.contains(&json!("save")));
+    assert_eq!(snap["documents"].as_array().unwrap().len(), 1);
+    // The record of a download asks for no right to send.
+    let file = format!("/console/api/envelopes/{id}/files/1");
+    let r = send(&app, &file, &c, None, Some(&s)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        write(&app, &c, &s, "POST", "envelopes", None, &json!({}))
+            .await
+            .status(),
+        403
+    );
+}
+
+async fn upload_right_taken() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let store = e.store.clone();
+    let account = e.a.id;
+    let user = e.sender_a.id;
+    e.api.blobs.before_next_put(async move {
+        let mut tx = store.begin().await.unwrap();
+        tx.change_rights(account).await.unwrap();
+        let mut member = tx.memberships_for_user(user).await.unwrap().remove(0);
+        member.profile = Builtin::Viewer.into();
+        tx.upsert_membership(&member).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    let response = write(
+        &app,
+        &c,
+        &s,
+        "POST",
+        "uploads",
+        None,
+        &json!({"file":"%PDF-1.4"}),
+    )
+    .await;
+    assert_eq!(response.status(), 403);
+    assert_eq!(e.blob_count(), 0);
+}
+
+async fn console_without_api() {
+    let e = env().await;
+    let app = routes(&e);
+    let (c, _) = signed_in(&e, &app).await;
+    let token = e.token_a(&e.sender_a).await;
+    let query = if common::POSTGRES.try_with(Clone::clone).is_ok() {
+        "UPDATE permission_profile SET settings=jsonb_set(settings,'{allowApiAccess}','false') WHERE builtin='sender'"
+    } else {
+        "UPDATE permission_profile SET settings=json_set(settings,'$.allowApiAccess',json('false')) WHERE builtin='sender'"
+    };
+    execute(&e, query).await;
+    let (status, _, _) = e
+        .send(
+            common::REST_HOST,
+            axum::http::Method::GET,
+            &common::account_path(e.a.id, ""),
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 403);
+    let s: Value =
+        serde_json::from_str(&body(send(&app, "/console/api/session", &c, None, None).await).await)
+            .unwrap();
+    assert!(s["rights"].as_array().unwrap().contains(&json!("create")));
+    let r = write(
+        &app,
+        &c,
+        &s,
+        "POST",
+        "uploads",
+        None,
+        &json!({"file":"%PDF-1.4"}),
+    )
+    .await;
+    assert!(r.status().is_success());
 }

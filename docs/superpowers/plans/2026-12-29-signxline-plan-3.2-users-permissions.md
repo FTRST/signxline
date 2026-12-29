@@ -92,12 +92,12 @@ both drivers, `apps/console/src` where a button depends on a right.
   `enum Need { Member, Right(Right) }`
 
 **Tests:** `every_operation_has_a_need`; `rights_matrix` (admin, sender, viewer, closed,
-stranger × every operation, with an expected table of its own); `sending_in_a_create_needs_send`;
-`documents_need_upload`; `a_right_taken_before_the_commit` on each write path of spec §4.4,
+stranger × every operation, with an expected table of its own); `create_body_rights`;
+`documents_need_send_and_upload`; `a_right_taken_before_the_commit` on each write path of spec §4.4,
 with a held transaction; `two_changes_of_rights` (no deadlock); a viewer's console has no
 buttons to send.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 3: Jobs and routing
 

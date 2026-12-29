@@ -60,6 +60,37 @@ pub(super) enum Operation {
 }
 
 impl Operation {
+    pub fn least(self) -> crate::access::Need {
+        use crate::access::Need;
+        use signxline_core::rights::Right;
+        match self {
+            Self::Upload(_) => Need::Right(Right::Upload),
+            Self::Create
+            | Self::Save(_)
+            | Self::Prepare(_)
+            | Self::Review(_)
+            | Self::Act(_)
+            | Self::Step(_)
+            | Self::Finish(_) => Need::Right(Right::Send),
+            Self::Receipt
+            | Self::Snapshot(_)
+            | Self::History(_)
+            | Self::Download(_)
+            | Self::Pages(_)
+            | Self::Image(_)
+            | Self::Session
+            | Self::List
+            | Self::Folders
+            | Self::Logout
+            | Self::Switch(_) => Need::Member,
+        }
+    }
+    pub fn check(self) -> crate::access::Check {
+        // An upload is for a draft, and a draft here starts with an upload.
+        let mut check = crate::access::Check::console(self.least());
+        check.send = matches!(self, Self::Upload(_));
+        check.body(matches!(self, Self::Create))
+    }
     pub fn writes(self) -> bool {
         match self {
             Self::Upload(_)
@@ -253,11 +284,56 @@ pub(super) async fn authorize_console(
     }
     ctx.entry.request(input.operation, input.envelope_id)?;
     let user = ctx.grant.user_id;
+    let mut viewer = Viewer::new(user, false);
+    if input.operation == Operation::Logout
+        && let Some(id) = ctx.grant.account_id
+    {
+        let lock = ctx.tx.share_rights(id).await.map_err(store_error)?;
+        // Logout remains available after the membership ends.
+        *ctx.held = ctx
+            .tx
+            .rights_of(&lock, user, user)
+            .await
+            .map_err(store_error)?;
+    }
+    if input.operation == Operation::Session
+        && let Some(id) = ctx.grant.account_id
+    {
+        ctx.rights = ctx
+            .tx
+            .read_rights(id, user)
+            .await
+            .map_err(store_error)?
+            .unwrap_or_default();
+    }
+    if let Some(id) = ctx.grant.account_id
+        && !matches!(
+            input.operation,
+            Operation::Session | Operation::Switch(_) | Operation::Logout
+        )
+    {
+        let lock = ctx.tx.share_rights(id).await.map_err(store_error)?;
+        let held = ctx
+            .tx
+            .rights_of(&lock, user, user)
+            .await
+            .map_err(store_error)?
+            .ok_or(ApiError::UserAuthenticationFailed)?;
+        input.operation.check().require(held.rights)?;
+        ctx.rights = held.rights;
+        viewer.scope = held.scope;
+        *ctx.held = Some(held);
+    }
     // Discovery omits the account header's value after membership removal.
     if matches!(input.operation, Operation::Logout | Operation::Switch(_))
         && !ctx.headers.contains_key("x-console-account")
         && let Some(id) = ctx.grant.account_id
-        && ctx.tx.hold_member(id, user).await.map_err(store_error)?
+        && ctx
+            .tx
+            .read_rights(id, user)
+            .await
+            .map_err(store_error)?
+            .is_some()
     {
         return Err(ApiError::UserLacksPermissions);
     }
@@ -269,22 +345,13 @@ pub(super) async fn authorize_console(
     {
         return Err(ApiError::UserAuthenticationFailed);
     }
-    let mut viewer = Viewer { user, admin: false };
+
     let mut account = None;
     if !matches!(
         input.operation,
         Operation::Session | Operation::Logout | Operation::Switch(_)
     ) && let Some(id) = ctx.grant.account_id
     {
-        if !ctx.tx.hold_member(id, user).await.map_err(store_error)? {
-            return Err(ApiError::UserAuthenticationFailed);
-        }
-        let memberships = ctx
-            .tx
-            .memberships_for_user(user)
-            .await
-            .map_err(store_error)?;
-        viewer = crate::guard::viewer(user, id, &memberships);
         account = Some(
             ctx.tx
                 .get_account(id)

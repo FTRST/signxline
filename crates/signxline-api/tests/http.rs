@@ -318,8 +318,8 @@ async fn caller_viewer_admin_from_role() {
             "/restapi/v2.1/accounts/{accountId}/probe",
             get(|c: Caller| async move {
                 Json(json!({
-                    "user": c.viewer.user.to_string(),
-                    "admin": c.viewer.admin,
+                    "user": c.viewer.actor.to_string(),
+                    "admin": c.viewer.is_admin(),
                     "account": c.account.id.to_string(),
                 }))
             }),
@@ -332,6 +332,7 @@ async fn caller_viewer_admin_from_role() {
     for (user, admin) in [(&e.admin_a, true), (&e.sender_a, false), (&mixed, false)] {
         let token = e.token_a(user).await;
         let req = Request::get(account_path(e.a.id, "/probe"))
+            .extension(signxline_api::Operation::AccountsGetAccount)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .body(Body::empty())
             .unwrap();

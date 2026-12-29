@@ -25,28 +25,38 @@ use crate::write::Writer;
 #[derive(Clone)]
 pub struct Caller {
     pub guard: AccountGuard,
+    pub(crate) check: crate::access::Check,
+    pub(crate) rights: signxline_core::rights::Rights,
     /// The user, and whether the user is an admin of the account.
     pub viewer: Viewer,
     pub account: Account,
 }
 
 impl Caller {
+    pub(crate) async fn hold(
+        &self,
+        tx: &mut dyn signxline_store::Tx,
+    ) -> Result<signxline_store::Held, ApiError> {
+        self.check.hold(tx, self.account.id, self.viewer).await
+    }
     /// The user as the writer of an envelope.
     pub(crate) fn writer(&self) -> Writer {
-        Writer::user(
+        let mut writer = Writer::user(
             self.account.clone(),
             self.viewer,
             self.guard.principal.user.name.clone(),
-        )
+        );
+        writer.check = Some(self.check);
+        writer
     }
 }
 
 impl fmt::Debug for Caller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Caller")
-            .field("user", &self.viewer.user.to_string())
+            .field("user", &self.viewer.actor.to_string())
             .field("account", &self.account.id.to_string())
-            .field("admin", &self.viewer.admin)
+            .field("admin", &self.viewer.is_admin())
             .finish_non_exhaustive()
     }
 }
@@ -100,16 +110,27 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
         if !guard.principal.scopes.contains(Scope::Signature.as_str()) {
             return Err(ApiError::UserAuthenticationFailed.into());
         }
-        let account = read_account(&*state.store, guard.account_id)
-            .await
-            .map_err(|e| ApiError::internal("store", &e))?
-            .ok_or(ApiError::UserAuthenticationFailed)?;
-        let viewer = viewer(
+        let (account, rights) =
+            read_account(&*state.store, guard.account_id, guard.principal.user.id)
+                .await
+                .map_err(|e| ApiError::internal("store", &e))?;
+        let account = account.ok_or(ApiError::UserAuthenticationFailed)?;
+        let rights = rights.ok_or(ApiError::UserLacksPermissions)?;
+        let check = crate::access::Check::rest(
+            parts
+                .extensions
+                .get::<crate::Operation>()
+                .copied()
+                .ok_or(ApiError::Internal)?,
+        );
+        check.require(rights)?;
+        let viewer = Viewer::new(
             guard.principal.user.id,
-            guard.account_id,
-            &guard.principal.accounts,
+            rights.has(signxline_core::rights::Right::Admin),
         );
         Ok(Caller {
+            check,
+            rights,
             guard,
             viewer,
             account,
@@ -118,24 +139,16 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
 }
 
 /// The account `id`, in one transaction that ends before this returns.
-async fn read_account(store: &dyn Store, id: AccountId) -> Result<Option<Account>, StoreError> {
+async fn read_account(
+    store: &dyn Store,
+    id: AccountId,
+    user: signxline_core::UserId,
+) -> Result<(Option<Account>, Option<signxline_core::rights::Rights>), StoreError> {
     let mut tx = store.begin().await?;
     let account = tx.get_account(id).await?;
+    let rights = tx.read_rights(id, user).await?;
     tx.rollback().await?;
-    Ok(account)
-}
-
-pub(crate) fn viewer(
-    user: signxline_core::UserId,
-    account: AccountId,
-    memberships: &[signxline_store::Membership],
-) -> Viewer {
-    Viewer {
-        user,
-        admin: memberships
-            .iter()
-            .any(|m| m.account_id == account && m.profile.is_admin()),
-    }
+    Ok((account, rights))
 }
 
 #[cfg(test)]
@@ -172,6 +185,8 @@ mod tests {
             created_at: at,
         };
         let caller = Caller {
+            check: crate::access::Check::rest(crate::Operation::AccountsGetAccount),
+            rights: Default::default(),
             guard: AccountGuard {
                 principal: Principal {
                     user: user.clone(),
@@ -189,10 +204,7 @@ mod tests {
                 },
                 account_id: account.id,
             },
-            viewer: Viewer {
-                user: user.id,
-                admin: true,
-            },
+            viewer: Viewer::new(user.id, true),
             account: account.clone(),
         };
         let shown = format!("{caller:?}");

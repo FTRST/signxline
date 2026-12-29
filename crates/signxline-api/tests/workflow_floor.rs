@@ -73,14 +73,7 @@ async fn legacy_upgrade() {
     ));
     let mut tx = store.begin().await.unwrap();
     let got = tx
-        .get_envelope(
-            account.id,
-            row.id,
-            &Viewer {
-                user: user.id,
-                admin: false,
-            },
-        )
+        .get_envelope(account.id, row.id, &Viewer::new(user.id, false))
         .await
         .unwrap();
     assert_eq!(tx.workflow(account.id, row.id).await.unwrap(), None);

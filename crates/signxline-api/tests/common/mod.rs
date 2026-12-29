@@ -675,10 +675,7 @@ impl Env {
 
     /// An admin of account A, who sees every envelope of A.
     pub fn admin_viewer(&self) -> Viewer {
-        Viewer {
-            user: self.admin_a.id,
-            admin: true,
-        }
+        Viewer::new(self.admin_a.id, true)
     }
 
     /// How many envelopes account A has, read from the real store.
@@ -1725,7 +1722,13 @@ replace_bulk_list(owner: signxline_store::Owner, id: Uuid, name: &str, copies: &
 delete_bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<bool, StoreError>;
 audit_bulk(owner: signxline_store::Owner, object: Uuid, action: &str, at: i64) -> Result<(), StoreError>;
 }
+use signxline_store::{Held, RightsLock};
 forward_tx! { RightsTx,
+{fn check_lock(&self,lock:&RightsLock)->Result<(),StoreError>{self.inner.check_lock(lock)}}
+share_rights(account: AccountId) -> Result<RightsLock, StoreError>;
+change_rights(account: AccountId) -> Result<RightsLock, StoreError>;
+read_rights(account: AccountId, actor: UserId) -> Result<Option<signxline_core::rights::Rights>, StoreError>;
+rights_of(lock: &RightsLock, actor: UserId, owner: UserId) -> Result<Option<Held>, StoreError>;
 create_account_rights(account: AccountId) -> Result<(), StoreError>;
 memberships_any_status(user:UserId) -> Result<Vec<Membership>,StoreError>;
 account_memberships_any_status(account:AccountId) -> Result<Vec<Membership>,StoreError>;

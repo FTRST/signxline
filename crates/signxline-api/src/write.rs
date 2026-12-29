@@ -245,6 +245,7 @@ struct JobScope {
 /// Who writes: a user, the system, or a recipient who signs.
 #[derive(Clone)]
 pub struct Writer {
+    pub(crate) check: Option<crate::access::Check>,
     pub(crate) account: Account,
     /// What SQL limits every read and write to.
     pub(crate) viewer: Viewer,
@@ -263,13 +264,24 @@ impl Writer {
             account,
             viewer,
             actor: Actor::User {
-                id: viewer.user,
+                id: viewer.actor,
                 name,
             },
+            check: Some(crate::access::Check::console(crate::access::Need::Right(
+                signxline_core::rights::Right::Send,
+            ))),
             bulk: false,
             job: None,
             signer: None,
             guard: None,
+        }
+    }
+
+    /// The sender who came by the link in a mail: no right to send is needed.
+    pub fn by_link(account: Account, sender: UserId, name: String) -> Self {
+        Self {
+            check: None,
+            ..Self::user(account, Viewer::new(sender, false), name)
         }
     }
 
@@ -295,14 +307,12 @@ impl Writer {
     pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: sender,
-                admin: false,
-            },
+            viewer: Viewer::new(sender, false),
             actor: Actor::Recipient {
                 guid: grant.at.guid,
                 name: name.to_owned(),
             },
+            check: None,
             bulk: false,
             job: None,
             signer: Some(grant),
@@ -319,11 +329,9 @@ impl Writer {
     ) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: sender,
-                admin: false,
-            },
+            viewer: Viewer::new(sender, false),
             actor: Actor::System,
+            check: None,
             bulk: false,
             job: Some(JobScope { id, version }),
             signer: None,
@@ -335,11 +343,9 @@ impl Writer {
     pub(crate) fn system(account: Account) -> Writer {
         Writer {
             account,
-            viewer: Viewer {
-                user: UserId::new(),
-                admin: true,
-            },
+            viewer: Viewer::new(UserId::new(), true),
             actor: Actor::System,
+            check: None,
             bulk: false,
             job: None,
             signer: None,
@@ -1456,7 +1462,7 @@ impl<T> Change<T> {
                 return false;
             };
             if (job.id, job.version) != (fresh.envelope.id, fresh.envelope.version)
-                || target.writer.viewer.user != fresh.envelope.sender_user_id
+                || target.writer.viewer.actor != fresh.envelope.sender_user_id
             {
                 return false;
             }
@@ -1976,6 +1982,10 @@ where
     let envelope_id = target.envelope_id;
 
     let mut tx = target.state.store.begin().await.map_err(store_error)?;
+    let authority = match target.writer.check {
+        Some(check) if !target.writer.bulk => Some(check.hold(&mut *tx, account, viewer).await?),
+        _ => None,
+    };
     if let Some(guard) = &target.writer.guard {
         guard.first(&mut *tx, target).await?;
     }
@@ -1991,7 +2001,7 @@ where
             .ok_or(ApiError::EnvelopeInvalidStatus)?
             .0;
         if !tx
-            .hold_member(account, viewer.user)
+            .hold_member(account, viewer.actor)
             .await
             .map_err(store_error)?
         {
@@ -2442,9 +2452,11 @@ where
     if let Some(batch) = bulk_batch {
         crate::bulk::finish_copy(&mut *tx, target.state, &batch, envelope_id, None).await?;
     }
-    tx.commit()
-        .await
-        .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
+    match authority {
+        Some(held) => tx.commit_for(held).await,
+        None => tx.commit().await,
+    }
+    .map_err(|e| WriteError::AtCommit(ApiError::internal("store commit", &e)))?;
     intake::discard(&target.state.blobs, &discard).await;
     Ok(Pass::Done(change.value))
 }

@@ -210,10 +210,7 @@ async fn independent_children() {
         let tabs = tx
             .tabs(
                 e.a.id,
-                &signxline_store::Viewer {
-                    user: e.sender_a.id,
-                    admin: false,
-                },
+                &signxline_store::Viewer::new(e.sender_a.id, false),
                 id,
                 &Default::default(),
             )
@@ -559,10 +556,7 @@ async fn prepared_workflow() {
                 .unwrap()
                 .is_some()
         );
-        let viewer = signxline_store::Viewer {
-            user: e.sender_a.id,
-            admin: false,
-        };
+        let viewer = signxline_store::Viewer::new(e.sender_a.id, false);
         let pages = tx.pages(e.a.id, &viewer, source, 1).await.unwrap();
         let copied = tx.pages(e.a.id, &viewer, child, 1).await.unwrap();
         assert_ne!(pages[0].page_id, copied[0].page_id);

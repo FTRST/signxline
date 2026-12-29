@@ -15,6 +15,7 @@
 //! or `signxline-pdf` (its tests use `signxline-pdf` and `png` for an
 //! in-process renderer, as dev-dependencies only).
 
+mod access;
 pub mod account;
 pub mod account_fields;
 pub mod account_settings;

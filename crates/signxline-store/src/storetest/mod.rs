@@ -402,6 +402,9 @@ async fn one_default_membership_per_user(store: Arc<dyn Store>) {
         .await
         .unwrap();
     }
+    let lock = tx.share_rights(a.id).await.unwrap();
+    let held = tx.rights_of(&lock, u.id, u.id).await.unwrap().unwrap();
+    assert!(held.rights.has(signxline_core::rights::Right::Send));
     let ms = tx.memberships_for_user(u.id).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(ms.len(), 2);
@@ -2795,24 +2798,15 @@ struct Team {
 
 impl Team {
     fn sender(&self) -> Viewer {
-        Viewer {
-            user: self.sender.id,
-            admin: false,
-        }
+        Viewer::new(self.sender.id, false)
     }
 
     fn admin(&self) -> Viewer {
-        Viewer {
-            user: self.admin.id,
-            admin: true,
-        }
+        Viewer::new(self.admin.id, true)
     }
 
     fn other(&self) -> Viewer {
-        Viewer {
-            user: self.other.id,
-            admin: false,
-        }
+        Viewer::new(self.other.id, false)
     }
 }
 
