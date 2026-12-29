@@ -26,7 +26,8 @@ same session step as the password. The store maps issuer and subject to a user.
   `crates/signxline-api/tests/common/mod.rs`.
 - No new dependency besides `reqwest`, `rustls-native-certs` and `url`, which the
   workspace has, for `signxline-oauth`.
-- Without `oidc` in the configuration, every page and answer is byte for byte as before.
+- Without `oidc` in the configuration, every page and answer is byte for byte as before,
+  except for unused rules in the stylesheet.
 - Each task is test first, ends with its own tests and `make lint`, then one signed-off
   commit with "Part of #17."
 
@@ -152,7 +153,7 @@ off; an invitation accepted by a new and an existing person each way; an address
 identity is asked to sign in; no password is ever set when passwords are off, nor with a
 form shown before the user got an identity, nor through `user activate`.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 6: zeroauthy in the harness
 

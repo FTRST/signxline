@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     authorize::{Param, continue_request, param},
-    csrf, login,
+    login,
     session::{SESSION_LIFETIME, set_cookies_first},
 };
 use axum::extract::ConnectInfo;
@@ -22,7 +22,7 @@ pub(super) async fn callback(
         Ok(Ok(Answer::Claims(claims, until))) => (claims, until),
         Ok(Ok(Answer::Page(page))) => return Ok(page),
         Ok(Err(error)) => return Err(error),
-        Err(_) => return Ok(provider(&b.client, OidcError::Late)),
+        Err(_) => return provider(&state, &b, OidcError::Late).await,
     };
     let old = CookieKind::Session
         .read(req.headers(), state.dev_http)
@@ -78,7 +78,7 @@ async fn ask(state: &OAuthState, b: &Browser, deadline: Instant) -> Result<Answe
         Param::Absent if !b.params.iter().any(|(k, _)| k == "iss") => {
             let metadata = match b.client.metadata().await {
                 Ok(m) => m,
-                Err(error) => return Ok(Answer::Page(provider(&b.client, error))),
+                Err(error) => return Ok(Answer::Page(provider(state, b, error).await?)),
             };
             if metadata.iss_required {
                 return Err(PageError::Forbidden);
@@ -98,20 +98,7 @@ async fn ask(state: &OAuthState, b: &Browser, deadline: Instant) -> Result<Answe
     b.pending(&mut *tx, state.clock.now()).await?;
     tx.commit().await.map_err(db)?;
     if b.params.iter().any(|(k, _)| k == "error") {
-        let (key, redirect) =
-            login::read_request(&*state.store, b.hash, b.binding, state.clock.now())
-                .await
-                .map_err(db)?
-                .ok_or(PageError::Expired)?;
-        let page = crate::pages::LoginPage {
-            key_name: &key,
-            request_id: b.id.expose(),
-            csrf: csrf::token(&state.keyring, b.pre.expose()).expose(),
-            email: "",
-            failed: true,
-            redirect_uri: &redirect,
-        }
-        .render_message("Sign-in did not finish. Try again.");
+        let page = b.retry(state, "Sign-in did not finish. Try again.").await?;
         return Ok(Answer::Page(page));
     }
     let Param::One(code) = param(&b.params, "code") else {
@@ -133,7 +120,7 @@ async fn ask(state: &OAuthState, b: &Browser, deadline: Instant) -> Result<Answe
         .await
     {
         Ok(claims) => Ok(Answer::Claims(claims, until)),
-        Err(error) => Ok(Answer::Page(provider(&b.client, error))),
+        Err(error) => Ok(Answer::Page(provider(state, b, error).await?)),
     }
 }
 

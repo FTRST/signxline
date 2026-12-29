@@ -112,3 +112,33 @@ test("accessibility: accepting an account invitation", async ({ page, server }) 
   await expect(page.getByText(/You have joined/)).toBeVisible();
   await audit(page);
 });
+
+for (const login of ["password", "both", "provider"]) {
+  test.describe(login, () => {
+    const variant = test.extend({ login: [login, { scope: "worker" }] });
+    variant("accessibility: sign-in choices and invitation", async ({ page, server }) => {
+      await page.goto(server.origin + "/console/login");
+      const provider = page.getByRole("link", { name: "Continue with Example & Co" });
+      await expect(provider).toHaveCount(login === "password" ? 0 : 1);
+      await expect(page.getByLabel("Password")).toHaveCount(login === "provider" ? 0 : 1);
+      if (login !== "password") {
+        if (login === "both") await expect(page.getByLabel("Email address")).toBeFocused();
+        await page.keyboard.press(login === "both" ? "Shift+Tab" : "Tab");
+        await expect(provider).toBeFocused();
+        await expect(provider).toHaveCSS("outline-style", "solid");
+      }
+      await audit(page);
+      if (login === "password") return;
+      const email = `guest-${crypto.randomUUID()}@example.test`;
+      const result = await server.call("POST", "/users", {
+        newUsers: [{ email, userName: "Guest", activationAccessCode: "Orchard" }],
+      });
+      const link = new URL(server.cli("user", "activate", "--account",
+        "0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01", "--user", result.newUsers[0].userId).trim());
+      await page.goto(server.origin + link.pathname + link.hash);
+      await expect(page.getByRole("link", { name: /Sign in with Example & Co/ })).toBeVisible();
+      await expect(page.getByLabel("Choose a password")).toHaveCount(login === "both" ? 1 : 0);
+      await audit(page);
+    });
+  });
+}

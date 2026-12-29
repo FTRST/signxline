@@ -2788,6 +2788,9 @@ mod federation {
             } else {
                 assert_eq!(r.status, 502);
                 assert!(
+                    r.body.contains("Continue with Test") && r.body.contains("current-password")
+                );
+                assert!(
                     r.body
                         .contains("Sign-in with Test did not work. Try again later.")
                 );
@@ -2815,6 +2818,7 @@ mod federation {
         assert_eq!(r.status, 200);
         assert!(!r.body.contains("private"));
         assert!(r.body.contains("Sign-in did not finish"));
+        assert!(r.body.contains("Continue with Test") && r.body.contains("current-password"));
         assert_eq!(
             send(&e.app, oidc_get(&format!("{path}&iss={ISSUER}"), &c))
                 .await

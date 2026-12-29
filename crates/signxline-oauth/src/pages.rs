@@ -178,6 +178,7 @@ pub(crate) fn signed_out() -> Response {
 /// The login form of one pending request. Holds the request ID and the CSRF
 /// token, so it has no `Debug`.
 pub(crate) struct LoginPage<'a> {
+    pub oidc: Option<&'a crate::oidc::Oidc>,
     /// The integration key's name, shown to the user.
     pub key_name: &'a str,
     pub request_id: &'a str,
@@ -204,11 +205,20 @@ impl LoginPage<'_> {
         } else {
             String::new()
         };
-        let main = format!(
+        let mut main = format!(
             "<h1>Sign in</h1>\n\
              <p class=\"lead\">to continue to <strong>{key}</strong></p>\n\
-             {alert}\
-             <form method=\"post\" action=\"/oauth/login\">\n\
+             {alert}",
+            key = escape(self.key_name)
+        );
+        if let Some(provider) = self.oidc {
+            main.push_str(&format!(r#"<p><a class="provider" href="/oauth/oidc/start?request_id={}">Continue with {}</a></p>"#,escape(self.request_id),escape(&provider.name)));
+            if !provider.password_login() {
+                return client_page("Sign in", &main, self.redirect_uri);
+            }
+        }
+        main.push_str(&format!(
+            "<form method=\"post\" action=\"/oauth/login\">\n\
              <input type=\"hidden\" name=\"request_id\" value=\"{request_id}\">\n\
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\n\
              <label for=\"email\">Email address</label>\n\
@@ -219,11 +229,10 @@ impl LoginPage<'_> {
              autocomplete=\"current-password\" maxlength=\"1024\" required>\n\
              <button type=\"submit\">Sign in</button>\n\
              </form>\n",
-            key = escape(self.key_name),
             request_id = escape(self.request_id),
             csrf = escape(self.csrf),
             email = escape(self.email),
-        );
+        ));
         client_page("Sign in", &main, self.redirect_uri)
     }
 }
@@ -344,15 +353,6 @@ fn client_page(title: &str, main: &str, redirect_uri: &str) -> Response {
         );
     }
     html(StatusCode::OK, document(title, main), origin.as_deref())
-}
-
-pub(crate) fn provider_failure(name: &str) -> Response {
-    let title = "Sign-in failed";
-    let main = format!(
-        "<h1>{title}</h1><p>Sign-in with {} did not work. Try again later.</p>",
-        escape(name)
-    );
-    html(StatusCode::BAD_GATEWAY, document(title, &main), None)
 }
 
 /// A whole page around `main`.

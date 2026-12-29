@@ -35,10 +35,16 @@ pub fn login_router(state: Arc<OAuthState>) -> Router {
 
 async fn login(
     State(state): State<Arc<OAuthState>>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Result<Response, PageError> {
     let now = state.clock.now();
-    let session = CookieKind::Session.read(&headers, state.dev_http);
+    // An invitation may belong to someone else. Keep the old session
+    // until a successful sign-in replaces it.
+    let switch = state.oidc.is_some() && uri.query() == Some("switch=1");
+    let session = CookieKind::Session
+        .read(&headers, state.dev_http)
+        .filter(|_| !switch);
     let pre = random::token();
     let request = crate::oidc::request_id(&state, pre.expose());
     let bind = async {
@@ -69,6 +75,7 @@ async fn login(
         .set(state.dev_http, &pre)
         .map_err(|e| server_error("cookie", &e))?;
     let page = LoginPage {
+        oidc: state.oidc.as_deref(),
         key_name: "signxline",
         request_id: request.expose(),
         csrf: csrf::token(&state.keyring, pre.expose()).expose(),

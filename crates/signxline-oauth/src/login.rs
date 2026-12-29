@@ -60,6 +60,9 @@ pub(crate) async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: Request,
 ) -> Result<Response, PageError> {
+    if state.oidc.as_ref().is_some_and(|p| !p.password_login()) {
+        return Err(PageError::Forbidden);
+    }
     let dev_http = state.dev_http;
     let per_minute = state.limits.login_per_minute;
 
@@ -138,6 +141,7 @@ pub(crate) async fn login(
         // The email may be shown again, escaped; the password never.
         let shown = email.filter(|e| e.len() <= MAX_EMAIL_LEN).unwrap_or("");
         return Ok(LoginPage {
+            oidc: state.oidc.as_deref(),
             key_name: &key_name,
             request_id,
             csrf: csrf.expose(),

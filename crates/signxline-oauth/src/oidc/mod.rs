@@ -106,9 +106,23 @@ fn db(_: StoreError) -> PageError {
     tracing::error!(kind = "store", "OIDC failed");
     PageError::ServerError
 }
-fn provider(client: &Client, error: OidcError) -> Response {
+async fn provider(
+    state: &OAuthState,
+    b: &Browser,
+    error: OidcError,
+) -> Result<Response, PageError> {
     tracing::info!(step="provider",kind=%error,"OIDC failed");
-    crate::pages::provider_failure(&client.config.name)
+    let mut page = b
+        .retry(
+            state,
+            &format!(
+                "Sign-in with {} did not work. Try again later.",
+                b.client.config.name
+            ),
+        )
+        .await?;
+    *page.status_mut() = axum::http::StatusCode::BAD_GATEWAY;
+    Ok(page)
 }
 struct Browser {
     pre: Secret,
@@ -119,6 +133,24 @@ struct Browser {
     client: Client,
 }
 impl Browser {
+    async fn retry(&self, state: &OAuthState, message: &str) -> Result<Response, PageError> {
+        let (key, redirect) =
+            crate::login::read_request(&*state.store, self.hash, self.binding, state.clock.now())
+                .await
+                .map_err(db)?
+                .ok_or(PageError::Expired)?;
+        Ok(crate::pages::LoginPage {
+            oidc: state.oidc.as_deref(),
+            key_name: &key,
+            request_id: self.id.expose(),
+            csrf: crate::csrf::token(&state.keyring, self.pre.expose()).expose(),
+            email: "",
+            failed: true,
+            redirect_uri: &redirect,
+        }
+        .render_message(message))
+    }
+
     fn read(
         state: &OAuthState,
         peer: SocketAddr,

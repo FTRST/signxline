@@ -17,6 +17,9 @@ on_both_databases! {
  expiry_at_rebind,
  unlink_wins,
  acceptance_wins,
+ provider_invite,
+ linked_invite,
+ provider_wins,
 }
 
 const EMAIL: &str = "invited@example.org";
@@ -28,10 +31,14 @@ struct Flow {
 }
 impl Flow {
     async fn new(e: &Env, email: &str) -> Self {
+        Self::configured(e, email, true).await
+    }
+    async fn configured(e: &Env, email: &str, password_login: bool) -> Self {
         let mut state = common::oauth_state(e.api.store.clone(), e.ring.clone(), e.clock.clone());
         Arc::get_mut(&mut state).unwrap().oidc = Some(Arc::new(
             OidcConfig {
-                name: "Test".into(),
+                name: "Test & Co".into(),
+                password_login,
                 issuer: ISSUER.into(),
                 client_id: ID.into(),
                 client_secret: Some(Secret("secret".into())),
@@ -45,6 +52,8 @@ impl Flow {
             .merge(signxline_oauth::console::login_router(state))
             .layer(axum::Extension(p.clone()));
         let page = send(&app, "/console/login", "", None, None).await;
+        let policy = page.headers()["content-security-policy"].to_str().unwrap();
+        assert!(policy.contains("form-action 'self';") && !policy.contains(ISSUER));
         let pre = cookie(&page, "signxline_pre=")
             .split(';')
             .next()
@@ -52,11 +61,16 @@ impl Flow {
             .to_owned();
         let html =
             String::from_utf8(to_bytes(page.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
-        let url = format!(
-            "/oauth/oidc/start?request_id={}",
-            hidden(&html, "request_id")
-        );
-        let r = send(&app, &url, &pre, None, None).await;
+        assert!(html.contains("Continue with Test &amp; Co"));
+        assert_eq!(html.contains("name=\"password\""), password_login);
+        let url = html
+            .split("href=\"")
+            .find(|s| s.starts_with("/oauth/oidc/start?request_id="))
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let r = send(&app, url, &pre, None, None).await;
         let params = url::Url::parse(r.headers()["location"].to_str().unwrap())
             .unwrap()
             .query_pairs()
@@ -92,6 +106,9 @@ impl Flow {
     }
 }
 async fn invite(e: &Env) {
+    invite_with_access(e, None).await;
+}
+async fn invite_with_access(e: &Env, access: Option<Secret>) {
     let mut tx = e.store.begin().await.unwrap();
     let lock = tx.change_rights(e.a.id).await.unwrap();
     let profile = tx
@@ -122,7 +139,7 @@ async fn invite(e: &Env) {
             user,
             nonce: "test".into(),
             hash: random::hash("join"),
-            access: None,
+            access,
         }],
         e.clock.now(),
         true,
@@ -317,4 +334,136 @@ async fn acceptance_wins() {
     let user = tx.find_user_by_email(EMAIL).await.unwrap().unwrap();
     assert!(user.password_hash.is_some());
     assert!(tx.identities_of(user.id).await.unwrap().is_empty());
+}
+
+async fn review(app: &Router, session: &str) -> (String, String) {
+    let page = send(app, "/oauth/activate", "", None, None).await;
+    let c = cookie(&page, "signxline_activation=")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let c = if session.is_empty() {
+        c
+    } else {
+        format!("{c}; {session}")
+    };
+    let form = format!("link=join&csrf={}", hidden(&body(page).await, "csrf"));
+    let html = body(send(app, "/oauth/activate", &c, Some(&form), None).await).await;
+    (c, html)
+}
+async fn provider_invite() {
+    accept_linked(false).await;
+}
+async fn linked_invite() {
+    accept_linked(true).await;
+}
+async fn accept_linked(password_login: bool) {
+    let e = env().await;
+    let access = signxline_oauth::password::hash_password(&Secret("orchard".into())).unwrap();
+    invite_with_access(&e, Some(access)).await;
+    let a = Flow::configured(&e, EMAIL, password_login).await;
+    if !password_login {
+        for _ in 0..40 {
+            assert_eq!(
+                send(&a.app, "/oauth/login", "", Some(""), None)
+                    .await
+                    .status(),
+                403
+            );
+        }
+        let (_, html) = review(&a.app, "").await;
+        assert!(html.contains("Sign in with Test &amp; Co"));
+        assert!(!html.contains("Choose a password"));
+    }
+    let r = a.run().await;
+    if password_login {
+        let (_, prompt) = review(&a.app, "").await;
+        assert!(prompt.contains("Sign in with Test") && !prompt.contains("Choose a password"));
+    }
+    let session = cookie(&r, "signxline_session=")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let wrong = login_cookie(&e, Duration::hours(1)).await;
+    let (_, wrong_page) = review(&a.app, &wrong).await;
+    assert!(wrong_page.contains("/console/login?switch=1"));
+    let switch = send(&a.app, "/console/login?switch=1", &wrong, None, None).await;
+    assert_eq!(switch.status(), 200);
+    let switch = String::from_utf8(
+        to_bytes(switch.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(switch.contains("Continue with Test"));
+    let (c, page) = review(&a.app, &session).await;
+    assert!(!page.contains("Choose a password"));
+    let form = format!(
+        "link=join&csrf={}&accept=true&code=Orchard&password=GreatDays123!",
+        hidden(&page, "csrf")
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    let id = tx.find_user_by_email(EMAIL).await.unwrap().unwrap().id;
+    let sealed = e.ring.seal_secret(
+        signxline_core::SecretPurpose::Totp,
+        &id.to_string(),
+        &random::bytes::<20>(),
+    );
+    assert!(tx.set_totp_secret(id, Some(&sealed)).await.unwrap());
+    tx.commit().await.unwrap();
+    let blocked = body(send(&a.app, "/oauth/activate", &c, Some(&form), None).await).await;
+    assert!(blocked.contains("Sign in with Test"));
+    let mut tx = e.store.begin().await.unwrap();
+    tx.mark_totp_passed(random::hash(session.split_once('=').unwrap().1))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    let wrong = form.replace("Orchard", "Wrong");
+    let retry = body(send(&a.app, "/oauth/activate", &c, Some(&wrong), None).await).await;
+    assert!(retry.contains("Check your access code") && !retry.contains("Choose a password"));
+    assert!(
+        body(send(&a.app, "/oauth/activate", &c, Some(&form), None).await)
+            .await
+            .contains("You have joined")
+    );
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.find_user_by_email(EMAIL)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .is_none()
+    );
+}
+async fn provider_wins() {
+    let e = env().await;
+    invite(&e).await;
+    let a = Flow::new(&e, EMAIL).await;
+    let (c, html) = review(&a.app, "").await;
+    assert!(html.contains("Sign in with Test &amp; Co instead"));
+    let form = format!(
+        "link=join&csrf={}&accept=true&password=GreatDays123!",
+        hidden(&html, "csrf")
+    );
+    let app = a.app.clone();
+    e.faults.set_after_rollback(0, async move {
+        assert_eq!(a.run().await.status(), 303);
+    });
+    let page = body(send(&app, "/oauth/activate", &c, Some(&form), None).await).await;
+    assert!(page.contains("Sign in with Test &amp; Co"));
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.find_user_by_email(EMAIL)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .is_none()
+    );
+    assert!(tx.invitation(random::hash("join")).await.unwrap().is_some());
 }

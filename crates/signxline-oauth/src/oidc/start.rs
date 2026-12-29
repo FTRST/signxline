@@ -30,7 +30,7 @@ pub(super) async fn start(
         .await
     {
         Ok(url) => url,
-        Err(error) => return Ok(provider(&b.client, error)),
+        Err(error) => return provider(&state, &b, error).await,
     };
     Ok(Redirect::to(url.as_str()).into_response())
 }
