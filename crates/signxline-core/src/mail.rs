@@ -101,6 +101,12 @@ impl<'a> MailSide<'a> {
     }
 }
 
+/// The recipient's own text, if they have one, in place of the envelope's.
+pub fn own_or(own: &Option<String>, common: &str) -> String {
+    let own = own.as_deref().filter(|own| !own.trim().is_empty());
+    own.unwrap_or(common).to_owned()
+}
+
 /// The net of one committed change, whatever number of actions it took.
 /// `before` is `None` for a create. `resend` is the one thing a state can't
 /// show.

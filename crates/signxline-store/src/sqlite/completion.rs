@@ -62,6 +62,10 @@ impl CompletionTx for SqliteTx {
             .transpose()
     }
 
+    async fn keyed_job(&mut self, key: &str) -> Result<Option<(String, i64)>, StoreError> {
+        Ok(sqlx::query_as("SELECT status, CAST(attempts AS BIGINT) FROM job WHERE dedupe_key=$1 AND status IN ('queued','running','failed') ORDER BY CASE WHEN status='failed' THEN 1 ELSE 0 END, created_at DESC LIMIT 1")
+    .bind(key).fetch_optional(&mut *self.tx).await?)
+    }
     async fn completion_candidates(
         &mut self,
         limit: u32,

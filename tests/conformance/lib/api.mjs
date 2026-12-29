@@ -56,6 +56,24 @@ export async function connect(container, app, key) {
     });
   return {
     token,
+    async consoleView(check, url, start, scope) {
+      // Keep both addresses out of process arguments, diagnostics and logs.
+      const script = `
+        let input = "";
+        for await (const part of process.stdin) input += part;
+        const target = {};
+        try {
+          await (${check})(...JSON.parse(input), target);
+          console.log(JSON.stringify(target));
+        } catch { process.exitCode = 1; }`;
+      try {
+        const args = ["exec", "-i", container, "node", "--input-type=module", "-e", script];
+        const result = await run("docker", args, { input: JSON.stringify([url, start, scope]), timeout: 300_000 });
+        return JSON.parse(result.stdout.toString()).id;
+      } catch {
+        throw new Error("console check failed at " + start);
+      }
+    },
     observer: () => connect(container, { ...app, user: app.observer }, key),
     put: (path, body) => call("PUT", path, body),
     file: (path) => call("GET", path, undefined, true),

@@ -36,8 +36,7 @@
 //! reading the envelope as its sender (a `Viewer` that is no admin): it
 //! ends at once, writing nothing, when the envelope is gone, no longer a
 //! draft, in the recycle bin, of another version than the payload's,
-//! blocked, holding a stored error, or holding a document that is not a
-//! PDF; otherwise it runs the preparer on the `Job` slot within
+//! blocked or holding a stored error. It converts inputs and prepares them within
 //! [`PREPARE_BUDGET`], and writes the result at the payload's
 //! version with a compare-and-set, audited as `Actor::System`. An error that
 //! is the document's is stored instead, by a write at that version with
@@ -118,6 +117,16 @@ pub fn draft_retention(config: &ApiConfig) -> Duration {
     Duration::from_secs(u64::from(config.draft_retention_days) * SECONDS_PER_DAY)
 }
 
+pub(crate) fn purge_at(
+    deleted_at: OffsetDateTime,
+    retention: Duration,
+) -> Result<OffsetDateTime, StoreError> {
+    time::Duration::try_from(retention)
+        .ok()
+        .and_then(|r| deleted_at.checked_add(r))
+        .ok_or_else(|| StoreError::Db("the purge time is out of range".into()))
+}
+
 /// Enqueues in `tx` the purge of the draft `envelope` of `account`, moved to
 /// the recycle bin at `deleted_at`: at `deleted_at` plus `retention`, with no
 /// dedupe key (spec §8.5) and [`PURGE_MAX_ATTEMPTS`] attempts. The caller
@@ -130,10 +139,7 @@ pub(crate) async fn schedule_purge(
     deleted_at: OffsetDateTime,
     retention: Duration,
 ) -> Result<(), StoreError> {
-    let run_at = time::Duration::try_from(retention)
-        .ok()
-        .and_then(|r| deleted_at.checked_add(r))
-        .ok_or_else(|| StoreError::Db("the purge time is out of range".into()))?;
+    let run_at = purge_at(deleted_at, retention)?;
     let deleted = deleted_at
         .format(&Rfc3339)
         .map_err(|_| StoreError::Db("the deletion time cannot be written".into()))?;
@@ -188,12 +194,16 @@ pub(crate) async fn schedule_prepare(
             "senderUserId": sender.to_string(),
             "version": version,
         }),
-        dedupe_key: dedupe.then(|| format!("prepare:{envelope}:{version}")),
+        dedupe_key: dedupe.then(|| prepare_key(envelope, version)),
         lane: Some(format!("prepare:{account}")),
         ..NewJob::default()
     })
     .await?;
     Ok(())
+}
+
+pub(crate) fn prepare_key(envelope: EnvelopeId, version: u64) -> String {
+    format!("prepare:{envelope}:{version}")
 }
 
 /// The payload of a prepare job, as [`schedule_prepare`] writes it.
@@ -249,7 +259,7 @@ pub async fn prepare_job_within(
         return Ok(());
     };
     // The sender's own view, never an admin's (spec §9.2).
-    let writer = Writer::job(account.clone(), job.sender_user_id, envelope_id, version);
+    let writer = Writer::preparation_job(account.clone(), job.sender_user_id, envelope_id, version);
     let mut target = Target::new(state, &writer, envelope_id, None);
     let gathered = match Gathered::read(&target).await {
         Ok(gathered) => gathered,
@@ -272,18 +282,11 @@ pub async fn prepare_job_within(
     {
         return Ok(());
     }
-    // READING: a document that is not a PDF (Plan 1.7) is converted only
-    // by the send, which then prepares every document itself. The job never
-    // opens one with the worker, and stores no error and no block for it.
-    if fresh.documents.iter().any(|d| d.file_extension != PDF) {
-        return Ok(());
-    }
-
     let rules = fresh.rules();
     let rules = rules.map_err(|_| prepare_retry(envelope_id, "has no settings"))?;
     let switches = rules.tabs;
     let mut documents = Vec::with_capacity(fresh.documents.len());
-    for plan in gathered.documents(state.build.as_str()) {
+    for plan in gathered.documents(state) {
         let Some(source) = &plan.source else {
             return Err(prepare_retry(
                 envelope_id,
@@ -299,6 +302,31 @@ pub async fn prepare_job_within(
         };
         documents.push(plan.work(Bytes::from(bytes)));
     }
+    let start = Instant::now();
+    let deadline = start + budget;
+    let inputs = documents.iter_mut().map(|doc| &mut doc.input).collect();
+    let conversion = crate::envelopes::convert(state, inputs, start);
+    match tokio::time::timeout_at(deadline, conversion).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(failure)) if failure.temporary => {
+            return Err(prepare_retry(envelope_id, "could not reach the converter"));
+        }
+        Ok(Err(crate::envelopes::Unconverted { err, .. })) => {
+            let id = match &err {
+                ApiError::UnableToLoadDocument { document_id } => *document_id,
+                _ => fresh
+                    .documents
+                    .iter()
+                    .find(|d| {
+                        d.file_extension != PDF && !state.converter.accepts(&d.file_extension)
+                    })
+                    .map_or(0, |d| d.document_id),
+            };
+            target.stamp();
+            return store_failed(&target, version, switches, &err, id).await;
+        }
+        Err(_) => return Err(prepare_retry(envelope_id, "conversion timed out")),
+    }
     let work = build_work(
         PrepareMode::Job,
         documents,
@@ -308,7 +336,6 @@ pub async fn prepare_job_within(
         switches,
         None,
     );
-    let deadline = Instant::now() + budget;
     let prepared = match run_until(deadline, state.preparer.prepare(&work)).await {
         Ok(Ok(prepared)) => prepared,
         Ok(Err((err, document_id))) => {
@@ -337,7 +364,7 @@ pub async fn prepare_job_within(
         sources: &gathered.sources,
         working: &copies,
     };
-    let write = match plan_write(&input, &work, &prepared) {
+    let mut write = match plan_write(&input, &work, &prepared) {
         Ok(write) => write,
         Err((err, document_id)) => {
             discard_copies(state, &copies).await;
@@ -345,6 +372,20 @@ pub async fn prepare_job_within(
             return store_failed(&target, version, switches, &err, document_id).await;
         }
     };
+    for change in &mut write.documents {
+        if change.pages.is_some()
+            && let Some(doc) = fresh
+                .documents
+                .iter()
+                .find(|d| d.document_id == change.prep.document_id)
+        {
+            change.prep.prepared_build = Some(crate::envelopes::preparation_build(
+                state,
+                doc,
+                &change.prep,
+            ));
+        }
+    }
     if write.is_empty() {
         discard_copies(state, &copies).await;
         return Ok(());
@@ -371,7 +412,12 @@ pub async fn prepare_job_within(
             discard_copies(state, &copies).await;
             store_failed(&target, version, switches, &err, document_id).await
         }
-        Err(WriteError::Refused(_) | WriteError::SessionOver | WriteError::Barred(_)) => {
+        Err(
+            WriteError::Refused(_)
+            | WriteError::SessionOver
+            | WriteError::Barred(_)
+            | WriteError::Stopped,
+        ) => {
             discard_copies(state, &copies).await;
             Err(prepare_retry(envelope_id, "could not be written"))
         }
@@ -614,6 +660,56 @@ pub(crate) async fn schedule_completion(
         ..NewJob::default()
     })
     .await?;
+    Ok(())
+}
+
+pub const UPLOAD_EXPIRY: &str = "console.upload.expire";
+
+pub async fn expire_upload(
+    store: &dyn Store,
+    blobs: &Blobs,
+    payload: &Value,
+    now: OffsetDateTime,
+) -> Result<(), JobFailure> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Expiry {
+        account_id: AccountId,
+        blob_id: signxline_core::BlobId,
+    }
+    let expiry: Expiry = serde_json::from_value(payload.clone())
+        .map_err(|_| JobFailure::Permanent("Invalid upload expiry".into()))?;
+    let (account, blob) = (expiry.account_id, expiry.blob_id);
+    let mut tx = store.begin().await.map_err(store_failure)?;
+    let expired = tx
+        .expire_upload(account, blob, now)
+        .await
+        .map_err(store_failure)?;
+    let kept = tx
+        .get_blob_meta(account, blob)
+        .await
+        .map_err(store_failure)?;
+    tx.rollback().await.map_err(store_failure)?;
+    // The rows go last: a deletion that fails is tried again. Nothing uses an
+    // expired upload in between. Without rows the server stopped while it
+    // stored the object. Rows that stay belong to an envelope.
+    let deleted = match (&expired, kept) {
+        (Some(meta), _) => blobs.delete(meta).await,
+        (None, None) => blobs.delete_unrecorded(account, blob).await,
+        (None, Some(_)) => return Ok(()),
+    };
+    if deleted.is_err() {
+        return Err(JobFailure::Retry(format!(
+            "could not delete the expired upload {blob}"
+        )));
+    }
+    if expired.is_some() {
+        let mut tx = store.begin().await.map_err(store_failure)?;
+        tx.expire_upload(account, blob, now)
+            .await
+            .map_err(store_failure)?;
+        tx.commit().await.map_err(store_failure)?;
+    }
     Ok(())
 }
 

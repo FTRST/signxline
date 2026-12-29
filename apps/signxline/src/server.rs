@@ -57,7 +57,7 @@ pub fn api_state(app: &App, setup: &RenderSetup) -> Arc<ApiState> {
 
 /// The API's routes, with request IDs and request metrics: `/healthz` and
 /// `/readyz` and the seal authorities' files (`/seal/…`) on every host, the
-/// OAuth routes on the OAuth hosts only, the
+/// OAuth and console routes on the OAuth hosts only, the
 /// REST routes (`/restapi`) on the REST hosts only, the signing routes on the
 /// host of `signing.url` only. All use `state`, and its one OAuth state
 /// (`state.oauth`).
@@ -65,6 +65,7 @@ pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
     telemetry::metrics_handle();
     let oauth = signxline_oauth::router(state.oauth.clone());
     let api = signxline_api::router(state.clone());
+    let console = signxline_api::console_router(state.clone());
     let signing = match signing_config(&app.config) {
         Ok(config) => signxline_signing::router(Arc::new(SigningState {
             api: state,
@@ -82,6 +83,7 @@ pub fn router_with(app: Arc<App>, state: Arc<ApiState>) -> Router {
         .merge(crate::seal::router())
         .with_state::<()>(app)
         .merge(oauth)
+        .merge(console)
         .merge(api)
         .merge(signing)
         .route_layer(middleware::from_fn(keep_route))
@@ -112,6 +114,8 @@ fn plain_state(app: &App, renderer: Arc<dyn Renderer>, build: BuildId) -> ApiSta
     if let Ok(fonts) = app.fonts() {
         state.fonts = fonts.clone();
     }
+    // `check_serve_config` has refused what isn't an origin.
+    state.console_frames = app.config.console.origins().unwrap_or_default();
     state.dev = app.config.server.mode == Mode::Dev;
     state
 }
@@ -211,7 +215,9 @@ fn request_id(given: Option<&HeaderValue>) -> String {
 /// The path as the log shows it. A link's or a view's token opens an envelope,
 /// so those show their route only.
 fn logged_path(path: &str) -> &str {
-    if path.starts_with("/s/") {
+    if path.starts_with("/console/open/") {
+        "/console/open/{ticket}"
+    } else if path.starts_with("/s/") {
         "/s/{token}"
     } else if path.starts_with("/signing/d/") {
         "/signing/d/{token}"
@@ -531,5 +537,9 @@ async fn cancel_on_signal(shutdown: CancellationToken) {
 
 #[test]
 fn redact_download() {
+    assert_eq!(
+        logged_path("/console/open/private"),
+        "/console/open/{ticket}"
+    );
     assert_eq!(logged_path("/signing/d/private"), "/signing/d/{token}");
 }

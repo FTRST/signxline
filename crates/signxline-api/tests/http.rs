@@ -68,16 +68,19 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 88);
+    assert_eq!(ROUTES.len(), 92);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 88);
+    assert_eq!(ops.len(), 92);
 }
 
 #[tokio::test]
 async fn every_route_is_served() {
     let e = env().await;
-    let token = e.token_a(&e.sender_a).await;
+    // Only a registered key can open the console.
+    let client = e.integration_key().await;
+    let scopes = ["signature"];
+    let token = e.token_for(&e.sender_a, e.a.id, &scopes, client).await;
     // Both report routes deliberately return 404 for a missing batch.
     let batch = signxline_store::BulkBatch {
         id: uuid::Uuid::new_v4(),
@@ -355,6 +358,7 @@ fn listed(e: &ApiError) {
         | ApiError::EnvelopeInvalidStatus
         | ApiError::EnvelopeCannotVoidInvalidState
         | ApiError::InvalidRequestParameter
+        | ApiError::InvalidSetting(_)
         | ApiError::InvalidRecipientId { .. }
         | ApiError::InvalidEmailAddressForRecipient { .. }
         | ApiError::EnvelopeHasDuplicateRecipients
@@ -402,6 +406,10 @@ fn listed(e: &ApiError) {
         | ApiError::AnchorTabStringNotFound { .. }
         | ApiError::TabDoesNotExist { .. }
         | ApiError::InvalidParameterAt { .. }
+        | ApiError::RevisionRequired
+        | ApiError::ReceiptConflict
+        | ApiError::RevisionChanged
+        | ApiError::ReviewChanged
         | ApiError::Busy
         | ApiError::Unprintable(_)
         | ApiError::Internal => {}
@@ -425,6 +433,11 @@ async fn error_codes_listed() {
         (
             ApiError::EnvelopeCannotVoidInvalidState,
             "ENVELOPE_CANNOT_VOID_INVALID_STATE",
+            bad,
+        ),
+        (
+            ApiError::InvalidSetting("settings.startingScreen".into()),
+            "INVALID_REQUEST_PARAMETER",
             bad,
         ),
         (
@@ -693,6 +706,18 @@ async fn error_codes_listed() {
         assert_eq!(body, json!({"errorCode": code, "message": message}));
     }
     assert_eq!(seen, distinct, "a code of ALL_CODES has no variant listed");
+
+    // Console preconditions are private to the browser API.
+    for (error, status) in [
+        (ApiError::RevisionRequired, 428),
+        (ApiError::ReceiptConflict, 409),
+        (ApiError::RevisionChanged, 412),
+        (ApiError::ReviewChanged, 409),
+    ] {
+        listed(&error);
+        assert!(!distinct.contains(error.code()));
+        assert_eq!(error.into_response().status(), status);
+    }
 
     // A server fault: 500 with an empty body, and a code that is never sent.
     listed(&ApiError::Internal);

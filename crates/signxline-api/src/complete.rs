@@ -77,6 +77,35 @@ async fn owner(tx: &mut dyn Tx, id: EnvelopeId) -> Result<Account> {
     tx.get_account(account).await?.context("unknown account")
 }
 
+pub(crate) async fn progress(
+    tx: &mut dyn Tx,
+    fresh: &Fresh,
+) -> Result<&'static str, crate::ApiError> {
+    let row = &fresh.envelope;
+    if row.status == EnvelopeStatus::Completed {
+        return Ok("completed");
+    }
+    if fresh.failed() {
+        return Ok("operator");
+    }
+    if !fresh.state().all_acted() {
+        return Ok("none");
+    }
+    Ok(
+        match tx
+            .keyed_job(&format!("complete:{}:{}", row.id, row.version))
+            .await
+            .map_err(crate::envelopes::store_error)?
+        {
+            Some((status, _)) if status == "failed" => "operator",
+            Some((status, attempts)) if attempts > 1 || (status == "queued" && attempts > 0) => {
+                "retrying"
+            }
+            _ => "pending",
+        },
+    )
+}
+
 async fn snapshot(tx: &mut dyn Tx, t: &Target<'_>, trial: bool) -> Result<Option<Input>> {
     let (a, v, id) = (t.account().id, t.viewer(), t.envelope_id);
     ensure!(tx.lock_envelope(a, &v, id).await?, "missing envelope");
@@ -305,7 +334,7 @@ pub async fn complete(
                 crate::write::set_phase(p, &input.fresh.steps, &change.state)?;
             }
             ensure!(
-                tx.update_with_policy(a, &v, &after, row.version, policy.as_ref())
+                tx.update_versioned(a, &v, &after, row.version, policy.as_ref(), Some(t.now))
                     .await?,
                 "lost envelope"
             );
@@ -453,6 +482,12 @@ pub fn download_token(ring: &KeyRing, account: &Account, id: Uuid) -> Result<Str
         .encode(hmac::sign(&key, format!("signxline/download/{id}").as_bytes()).as_ref()))
 }
 
+/// Whether they get the completed files by mail. A guest who signed in person
+/// may have given no address.
+pub(crate) fn gets_copy(r: &RecipientRow) -> bool {
+    r.client_user_id.is_none() && !r.email.is_empty()
+}
+
 async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
     let sender = (
         MailTarget::Sender(t.envelope_id),
@@ -465,8 +500,7 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
         .fresh
         .recipients
         .iter()
-        // A guest who signed in person may have given no address.
-        .filter(|r| r.client_user_id.is_none() && !r.email.is_empty())
+        .filter(|r| gets_copy(r))
         .map(|r| {
             (
                 MailTarget::Recipient(r.recipient_id_guid),
@@ -1678,6 +1712,83 @@ fn trial_reservation(base: u32, workers: usize) -> (usize, u32) {
     (1 + extra, base + FRAME_MIB * extra as u32)
 }
 
+/// What a field of this type gets from the person or the day.
+fn own_value(kind: TabType, r: &RecipientRow, printed: &str) -> String {
+    let mut words = r.name.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    match kind {
+        TabType::FullName => r.name.clone(),
+        TabType::FirstName => first.into(),
+        TabType::LastName => words.next_back().unwrap_or_default().into(),
+        TabType::EmailAddress => r.email.clone(),
+        _ => printed.to_owned(),
+    }
+}
+
+/// Layout reads only the selected item. Copy the other properties once.
+fn choices(tab: &TabRow) -> impl Iterator<Item = TabRow> + '_ {
+    let mut base = tab.clone();
+    base.props.list_items.clear();
+    tab.props.list_items.iter().map(move |item| {
+        let mut sample = base.clone();
+        sample.value = item.value.clone();
+        let mut selected = item.clone();
+        selected.selected = true;
+        sample.props.list_items.push(selected);
+        sample
+    })
+}
+
+/// The fields whose text, as far as it is known before the signing, doesn't
+/// fit even in the smallest size.
+pub(crate) fn unfit(
+    fonts: &Fonts,
+    tabs: &[TabRow],
+    pages: &BTreeMap<u32, Vec<PageRow>>,
+    people: &[RecipientRow],
+    dates: &signxline_store::DateSettings,
+    now: OffsetDateTime,
+) -> Result<Vec<signxline_core::TabId>, ApiError> {
+    let printed = date(dates, now).map_err(|_| ApiError::Internal)?;
+    let places: Areas = pages.values().flat_map(|p| areas(tabs, p)).collect();
+    let mut found = Vec::new();
+    for tab in tabs {
+        let Some(doc) = tab.document_id else { continue };
+        // One off its pages is for the preparation to refuse.
+        if !places.contains_key(&tab.tab_id.0) {
+            continue;
+        }
+        let samples: Vec<TabRow> = match tab.tab_type {
+            TabKind::Radio
+            | TabKind::Tab(
+                TabType::SignHere | TabType::InitialHere | TabType::Checkbox | TabType::RadioGroup,
+            ) => continue,
+            TabKind::Tab(TabType::List) => choices(tab).collect(),
+            TabKind::Tab(
+                kind @ (TabType::FullName
+                | TabType::FirstName
+                | TabType::LastName
+                | TabType::EmailAddress
+                | TabType::DateSigned),
+            ) => {
+                let person = people.iter().find(|r| r.recipient_id == tab.recipient_id);
+                let mut sample = tab.clone();
+                sample.value = own_value(kind, person.ok_or(ApiError::Internal)?, &printed);
+                vec![sample]
+            }
+            TabKind::Tab(_) => vec![tab.clone()],
+        };
+        let fits = |sample: &TabRow| {
+            let rows = std::slice::from_ref(sample);
+            layout_values(rows, doc, &places, &Images::new(), fonts, &[]).is_ok()
+        };
+        if !samples.iter().all(fits) {
+            found.push(tab.tab_id);
+        }
+    }
+    Ok(found)
+}
+
 async fn run_trial(
     mut input: Input,
     t: &Target<'_>,
@@ -1798,15 +1909,7 @@ async fn run_trial(
                 | TabType::EmailAddress
                 | TabType::DateSigned),
             ) => {
-                let mut words = r.name.split_whitespace();
-                let first = words.next().unwrap_or_default();
-                tab.value = match kind {
-                    TabType::FullName => r.name.clone(),
-                    TabType::FirstName => first.into(),
-                    TabType::LastName => words.next_back().unwrap_or_default().into(),
-                    TabType::EmailAddress => r.email.clone(),
-                    _ => printed.clone(),
-                };
+                tab.value = own_value(kind, r, &printed);
                 check(tab).map_err(|_| {
                     // Only echo identifiers. Free-form labels may contain
                     // private text, and the value itself is never returned.
@@ -1827,12 +1930,7 @@ async fn run_trial(
                 })?;
             }
             TabKind::Tab(TabType::List) => {
-                for item in &tab.props.list_items {
-                    let mut sample = tab.clone();
-                    sample.value = item.value.clone();
-                    for i in &mut sample.props.list_items {
-                        i.selected = i.value == item.value;
-                    }
+                for sample in choices(tab) {
                     check(&sample).map_err(|_| invalid(doc))?;
                 }
                 for item in &mut tab.props.list_items {

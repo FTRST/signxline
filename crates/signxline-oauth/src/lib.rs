@@ -18,6 +18,7 @@ pub mod clock;
 mod code;
 pub mod code_grant;
 mod consent;
+pub mod console;
 mod csrf;
 pub mod error;
 pub mod host;

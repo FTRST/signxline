@@ -550,7 +550,8 @@ reject foreign handles even if their IDs are known.
 Keep envelope effects in A/write.rs. Include actor, account, owner,
 client when present, visit kind, request ID, affected IDs and version.
 Record view issue, redemption, exit, denials, switches and downloads in
-an append-only access log. Bind successful mutations to their audit rows
+an append-only access log. Record console denials only when a recognised
+grant identifies the actor. Bind successful mutations to their audit rows
 in the same transaction. No secrets, field values, mail bodies or file
 contents in diagnostics. A failed transaction cannot claim success.
 

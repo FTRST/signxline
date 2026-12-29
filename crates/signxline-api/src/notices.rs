@@ -107,6 +107,26 @@ fn next_notice(c: &NoticeCursor, p: &Policy, now: i64) -> Option<(NoticeKind, i6
     reminder.map(|at| (NoticeKind::Reminder, at, c.next_index))
 }
 
+pub(crate) async fn upcoming(
+    tx: &mut dyn Tx,
+    w: &WorkflowRow,
+    r: &RecipientRow,
+    now: i64,
+) -> Result<Option<(&'static str, i64)>, ApiError> {
+    if !active(r) || w.notification.is_none() {
+        return Ok(None);
+    }
+    let Some(cursor) = tx
+        .notice_cursor(w.account_id, w.envelope_id, r.recipient_id_guid)
+        .await
+        .map_err(store_error)?
+    else {
+        return Ok(None);
+    };
+    let policy = Policy::read(w).map_err(store_error)?;
+    Ok(next_notice(&cursor, &policy, now).map(|(kind, at, _)| (kind.name(), at)))
+}
+
 fn active(r: &RecipientRow) -> bool {
     r.client_user_id.is_none()
         && r.kind.can_act()
@@ -556,7 +576,7 @@ fn stored(value: Option<&Value>) -> Result<Option<EffectiveNotification>, ApiErr
 
 /// The settings that hold for an envelope: those stored by its send, and for a
 /// draft with those of the account now.
-fn effective(
+pub(crate) fn effective(
     w: Option<&WorkflowRow>,
     account: &NotificationDefaults,
     sent: bool,
@@ -577,6 +597,76 @@ fn effective(
     })
 }
 
+/// The notices as the console shows and edits them.
+#[derive(Clone, Copy, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Notice {
+    defaults: bool,
+    remind: bool,
+    /// Days to the first reminder.
+    delay: u16,
+    /// Days between the next ones. 0: there is only one.
+    repeat: u16,
+    /// Whether the envelope has a deadline of its own.
+    expire: bool,
+    days: u16,
+    /// Days before the deadline. 0: no warning.
+    warn: u16,
+}
+
+impl From<EffectiveNotification> for Notice {
+    fn from(of: EffectiveNotification) -> Self {
+        Self {
+            defaults: of.defaults || of.nothing,
+            remind: of.delay.is_some(),
+            delay: of.delay.unwrap_or_default(),
+            repeat: of.frequency,
+            expire: of.explicit,
+            days: of.lifetime,
+            warn: of.warning,
+        }
+    }
+}
+
+impl Notice {
+    fn resolve(self) -> Result<EffectiveNotification, ApiError> {
+        let input = NotificationInput {
+            use_account_defaults: Some(self.defaults),
+            reminders: Some(Reminders {
+                reminder_enabled: Some(self.remind),
+                reminder_delay: Some(self.delay.to_string()),
+                reminder_frequency: Some(self.repeat.to_string()),
+                ..Reminders::default()
+            }),
+            expirations: Some(Expirations {
+                expire_enabled: Some(self.expire),
+                expire_after: Some(self.days.to_string()),
+                expire_warn: Some(self.warn.to_string()),
+            }),
+            neutral: false,
+        };
+        resolve_notification(input)
+    }
+}
+
+/// Changes the notices of a draft, unless they are the same already.
+pub(crate) fn edit_notices(
+    fresh: &crate::write::Fresh,
+    notice: Notice,
+    change: &mut Change<()>,
+) -> Result<(), ApiError> {
+    let default = &fresh.rules()?.notification;
+    let next = notice.resolve()?.with(default);
+    let current = effective(fresh.workflow.as_ref(), default, false)?;
+    if Notice::from(next) != Notice::from(current) {
+        change.notice = Some(next);
+        change.events.push((
+            audit_effect("notification_updated", Default::default()),
+            fresh.envelope.status,
+        ));
+    }
+    Ok(())
+}
 /// The settings that an envelope was sent with, whatever it got since.
 fn as_sent(
     w: Option<&WorkflowRow>,

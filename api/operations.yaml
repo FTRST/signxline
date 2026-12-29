@@ -54,6 +54,22 @@
   method: post
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/recipient
   docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createrecipient/
+- operationId: Views_PostEnvelopeSenderView
+  method: post
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/sender
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createsender/
+- operationId: Views_PostEnvelopeEditView
+  method: post
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/edit
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createedit/
+- operationId: Views_PostEnvelopeCorrectView
+  method: post
+  path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/views/correct
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createcorrect/
+- operationId: Views_PostAccountConsoleView
+  method: post
+  path: /v2.1/accounts/{accountId}/views/console
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createconsole/
 - operationId: Documents_GetDocuments
   method: get
   path: /v2.1/accounts/{accountId}/envelopes/{envelopeId}/documents

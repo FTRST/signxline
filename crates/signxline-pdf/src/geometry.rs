@@ -193,6 +193,28 @@ mod tests {
         }
     }
 
+    /// The pages in the browser place fields with the same vectors.
+    #[test]
+    fn shared_vectors() {
+        let text = include_str!("../../../apps/page-layout/vectors.json");
+        let all: Vec<serde_json::Value> = serde_json::from_str(text).expect("vectors");
+        assert_eq!(all.len(), 4);
+        for v in all {
+            let n = |value: &serde_json::Value| value.as_f64().expect("a number");
+            let crop = [0, 1, 2, 3].map(|i| n(&v["crop"][i]));
+            let rotate = v["rotate"].as_i64().expect("a rotation");
+            let frame = Frame::new(&pdf(crop, rotate).pages()[0]).expect("a frame");
+            let info = frame.page_info(1);
+            assert_close(
+                point(info.width, info.height),
+                point(n(&v["width"]), n(&v["height"])),
+            );
+            let corner = point(n(&v["box"]["x"]), n(&v["box"]["y"]));
+            let printed = point(n(&v["printed"][0]), n(&v["printed"][1]));
+            assert_close(frame.to_user(corner), printed);
+        }
+    }
+
     #[test]
     fn to_user_inverts_to_displayed() {
         for rotate in [0, 90, 180, 270] {

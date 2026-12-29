@@ -313,6 +313,9 @@ fn redaction_drops_secret_fields() {
             let _g = span.enter();
             tracing::info!(
                 authorization = "Bearer abc",
+                cookie = "session-secret",
+                uri = "/callback?code=secret",
+                query = "code=secret",
                 master_key = "mk",
                 accessCode = "ac",
                 documentBase64 = "JVBERi0",
@@ -322,7 +325,7 @@ fn redaction_drops_secret_fields() {
             );
         });
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        for secret in ["abc", "mk\"", "\"ac\"", "JVBERi0", "pw"] {
+        for secret in ["secret", "abc", "mk\"", "\"ac\"", "JVBERi0", "pw"] {
             assert!(!out.contains(secret), "{format:?} leaked {secret}: {out}");
         }
         assert!(

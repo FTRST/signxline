@@ -63,6 +63,8 @@ pub struct ApiState {
     /// `signing.url`, where recipient views open. Without it none can be made;
     /// `serve` refuses to start then.
     pub signing_url: Option<Url>,
+    /// The origins that may frame an envelope's page of the console.
+    pub console_frames: Vec<String>,
     /// `server.mode` is `dev`: a view's addresses may be `http` on loopback.
     pub dev: bool,
     /// The ignored fields already logged in this process (D-0005).
@@ -98,6 +100,7 @@ impl ApiState {
             converter: Arc::new(NoConverter),
             session_idle: SESSION_IDLE,
             signing_url: None,
+            console_frames: Vec::new(),
             dev: false,
             ignored: IgnoredFieldLog::default(),
             fonts: signxline_fonts::Fonts::load(None).expect("bundled fonts"),

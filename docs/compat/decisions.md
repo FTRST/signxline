@@ -2756,6 +2756,133 @@ explicit opt-out.
 - **Sources:** `esignature.rest.swagger-v2.1.json` in
   `docusign/OpenAPI-Specifications`, read on 2026-12-26.
 
+## D-0230: Separate sending and signing pages
+
+- **Basis:** signxline's own delivery model.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Embed the console separately on the OAuth origin. Share page
+  geometry with the signer. Keep scripts, routes and credentials separate.
+- **Rationale:** A signer should download only what signing needs.
+- **Sources:** [Sending console design](../superpowers/specs/2026-12-26-signxline-plan-2.3-sending-console-design.md), §2.
+
+## D-0231: Console login
+
+- **Basis:** The server already authenticates people for OAuth.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Use the same password and second factor checks for the console.
+  Give the browser a first-party grant bound to its login. Check membership
+  again and change the scope when the person switches accounts.
+- **Rationale:** A tab left open on the first account must never write to the next.
+- **Sources:** Sending console design §2 and signxline's OAuth login.
+
+## D-0232: Browser operations
+
+- **Basis:** REST requires the caller's token and signature scope.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Give the browser private same-origin operations. Share the Rust
+  checks on the actor, affected rows, audit and mail with the public API.
+  Senders see their own work and administrators see the account.
+- **Rationale:** A browser session must confer no REST token or arbitrary API access.
+- **Sources:** Sending console design §3 and the [Envelopes resource](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/).
+
+## D-0233: Save and review
+
+- **Basis:** A draft may also change through REST.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Apply named edits together against the browser's revision.
+  Preparation alone leaves that revision unchanged. Check the prepared pages,
+  account rules, changes and mail again at confirmation. Keep request receipts for 24 hours.
+- **Rationale:** Retrying after a lost reply must never send twice or overwrite
+  another editor's work.
+- **Sources:** Sending console design §3 and [Envelopes update](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/update/).
+
+## D-0234: Place fields on prepared pages
+
+- **Basis:** An anchor can place several fields. Imported forms also produce fields.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Use the server's converted pages and displayed coordinates.
+  Keep originals. Protect fields derived from anchors and forms during edits.
+- **Rationale:** A position chosen on a rotated page must agree with signing
+  and the completed PDF. Moving a derived field could lose its source.
+- **Sources:** D-0149, sending console design §4 and [Tabs](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/tabs/).
+
+## D-0235: Preserve workflows
+
+- **Basis:** Routing can depend on people, documents and fields.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Allow draft reminders and expiry. Show existing routing and
+  schedules. Protect their dependencies and freeze bulk sources and queued
+  copies while work is pending. Recheck scheduled delivery before sending.
+- **Rationale:** Editing a draft must preserve who receives which documents and when.
+- **Sources:** Sending console design §4, D-0250 through D-0259 and
+  [Notification settings](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/updatenotificationsettings/).
+
+## D-0236: Rights of a sending view
+
+- **Basis:** The published view descriptions make edit a sender alias and
+  give console access to the account. The envelope request describes two
+  required strings even though the body is optional in the schema.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Require `viewAccess: "envelope"` and `returnUrl` for sender,
+  edit and correct. Refuse legacy bodies. Sender and edit can send a draft.
+  Correct is limited to pending recipients on a sent or delivered envelope.
+  For console, an optional envelope ID picks the first screen only. Keep the
+  issuer's rights in that account. An unknown envelope gets 400
+  `ENVELOPE_DOES_NOT_EXIST`. Ignore unknown top-level names and null settings.
+  Refuse unknown settings. Enforce the stored step and allowed changes on the server.
+- **Rationale:** Ignoring a restriction could give a visitor extra rights.
+  Use a dedicated sender with the least access needed.
+- **Sources:** DocuSign's MIT [v2.1 schema](https://github.com/docusign/OpenAPI-Specifications/blob/858a3ae59b0edbc8beea4fa3a6d7fe803833dd68/esignature.rest.swagger-v2.1.json),
+  `envelopeViewRequest`, `envelopeViewSettings`, `consoleViewRequest` and
+  [sender](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createsender/),
+  [edit](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createedit/),
+  [correct](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createcorrect/),
+  [console](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopeviews/createconsole/).
+  See also the [pinned examples](../../tests/conformance/pins.toml) eg011 and eg012.
+
+## D-0237: Opening and leaving a view
+
+- **Basis:** The published operations give the caller a URL. Lifetime,
+  isolation and the following return extensions are signxline choices.
+- **Status:** Built in Plan 2.3.
+- **Decision:** All four operations issue a one-use ticket valid for ten
+  minutes. A link scanner can spend it. Visits last 30 minutes without a
+  change and at most two hours. Recheck the issuer and integration key.
+  Only envelope visits may be framed, only by exact HTTPS origins in
+  `console.frame_ancestors` and by none by default. Never frame an account.
+  Keep the OAuth origin exclusive to signxline. Trust each listed site with
+  the confirmation screen.
+  `previousPage` goes back internally or cancels. Return only to HTTPS
+  addresses (plain HTTP loopback in development without TLS). Envelope
+  returns replace `event` with `send`, `save`, `cancel`, `error` or
+  `sessionEnd`. Send and save also replace `envelopeId`. Preserve the other
+  query parts and fragment. Account returns use the supplied address
+  unchanged, automatically on leaving a draft or explicitly from list and
+  document starts. Revocation stops locally.
+- **Rationale:** Browser history could lead elsewhere. The application must
+  authenticate callbacks and verify the actual outcome through REST.
+- **Sources:** D-0236, the published view operations above and sending
+  console design §5.
+
+## D-0238: One layout for keyboard and touch
+
+- **Basis:** signxline's own interaction design.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Keep one reading order at all widths. Offer a field list
+  and keyboard controls alongside direct placement on the page.
+- **Rationale:** Sending must be possible without a mouse or precision dragging.
+- **Sources:** Sending console design §6 and [WCAG 2.2](https://www.w3.org/TR/WCAG22/).
+
+## D-0239: Protect console data
+
+- **Basis:** The OAuth origin serves private account data and document images.
+- **Status:** Built in Plan 2.3.
+- **Decision:** Serve local assets, mark private responses no-store, render
+  supplied names as text and check origin, scope and CSRF on writes. Bound
+  uploads and page rendering. Keep credentials out of browser storage and logs.
+- **Rationale:** An uploaded document or stale tab must never act as the sender.
+- **Sources:** Sending console design §6 and D-0230 through D-0232.
+
 ## D-0250 Routing and completion
 
 A held order has no current recipient. Its actors stay created until release.

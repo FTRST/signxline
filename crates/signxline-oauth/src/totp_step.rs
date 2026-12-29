@@ -98,14 +98,7 @@ pub(crate) async fn totp_step(
     };
     let old = flow.session.session_hash;
     let Some(step) = step else {
-        return wrong_code(
-            &state,
-            &flow.request.redirect_uri,
-            &request_id,
-            &session,
-            old,
-        )
-        .await;
+        return wrong_code(&state, flow.redirect_uri(), &request_id, &session, old).await;
     };
 
     // A new session with a new ID, which expires when the old one would.
@@ -122,19 +115,12 @@ pub(crate) async fn totp_step(
         totp_passed: true,
         totp_failures: 0,
     };
-    let request_hash = flow.request.id_hash;
+    let request_hash = random::hash(&request_id);
     match pass(&*state.store, user, step, old, &new, request_hash).await {
         Err(e) => server_error("store", &e).into_response(),
         Ok(Pass::Used) => {
             // A step accepted before: a wrong code.
-            wrong_code(
-                &state,
-                &flow.request.redirect_uri,
-                &request_id,
-                &session,
-                old,
-            )
-            .await
+            wrong_code(&state, flow.redirect_uri(), &request_id, &session, old).await
         }
         Ok(Pass::Gone) => refused(PageError::Expired, "session or request gone").into_response(),
         Ok(Pass::Done(email)) => {
@@ -190,9 +176,14 @@ async fn pass(
         return Ok(Pass::Gone);
     }
     tx.insert_login_session(new).await?;
-    if !tx
-        .rebind_auth_request(request_hash, old, new.session_hash)
-        .await?
+    if !crate::login::rebind(
+        &mut *tx,
+        request_hash,
+        old,
+        new.session_hash,
+        new.created_at,
+    )
+    .await?
     {
         tx.rollback().await?;
         return Ok(Pass::Gone);

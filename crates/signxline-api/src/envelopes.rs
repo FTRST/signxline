@@ -350,7 +350,7 @@ fn check_definition(
     if d.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    check_blurb(d.email_blurb.as_deref())?;
+    check_text(d.email_subject.as_deref(), d.email_blurb.as_deref())?;
     let documents = intake::check_documents(d.documents.unwrap_or_default(), converter)?;
     let recipients = crate::recipients::check_new(d.recipients, slot)?;
     let custom_fields = crate::custom_fields::check_new(d.custom_fields)?;
@@ -423,16 +423,24 @@ fn document_preps(
     Ok(documents
         .iter()
         .zip(assigned)
-        .map(|(doc, assigned)| DocumentPrepRow {
-            document_id: doc.document_id,
-            transform_pdf_fields: doc.transform_pdf_fields,
-            assign_tabs_to_recipient_id: *assigned,
-            working_blob_id: None,
-            omitted_files: None,
-            prepared_build: None,
-            page_count: None,
-        })
+        .map(|(doc, assigned)| document_prep(doc.document_id, doc.transform_pdf_fields, *assigned))
         .collect())
+}
+
+fn document_prep(
+    document_id: u32,
+    transform_pdf_fields: bool,
+    assign_tabs_to_recipient_id: Option<u32>,
+) -> DocumentPrepRow {
+    DocumentPrepRow {
+        document_id,
+        transform_pdf_fields,
+        assign_tabs_to_recipient_id,
+        working_blob_id: None,
+        omitted_files: None,
+        prepared_build: None,
+        page_count: None,
+    }
 }
 
 /// The rows of the signers' tabs of a checked definition: the signers are
@@ -481,9 +489,16 @@ fn definition_tabs(
 /// The most characters of an `emailBlurb`, as the public reference has it.
 const MAX_BLURB: usize = 10_000;
 
+pub(crate) fn check_text(subject: Option<&str>, blurb: Option<&str>) -> Result<(), ApiError> {
+    if subject.is_some_and(|s| s.contains('\0')) {
+        return Err(ApiError::InvalidRequestParameter);
+    }
+    check_blurb(blurb)
+}
+
 /// A longer blurb is `INVALID_REQUEST_PARAMETER`.
 pub(crate) fn check_blurb(blurb: Option<&str>) -> Result<(), ApiError> {
-    if blurb.is_some_and(|b| b.chars().nth(MAX_BLURB).is_some()) {
+    if blurb.is_some_and(|b| b.contains('\0') || b.chars().nth(MAX_BLURB).is_some()) {
         return Err(ApiError::InvalidRequestParameter);
     }
     Ok(())
@@ -707,7 +722,8 @@ async fn commit_new(
     hashes: Vec<Option<Secret>>,
 ) -> Result<EnvelopeSummary, Failure> {
     let envelope_id = new.envelope_id;
-    let mut rows = Rows::build(caller, envelope_id, &new, received, metas, pdfs, hashes)?;
+    let writer = caller.writer();
+    let mut rows = Rows::build(&writer, envelope_id, &new, received, metas, pdfs, hashes)?;
     rows.preparation = new.preparation.take().filter(|p| !p.is_empty());
     // A draft with work to prepare (spec §9.2, reading 3).
     rows.enqueue = new.sent.is_none()
@@ -723,7 +739,6 @@ async fn commit_new(
         status_date_time: date_time(rows.envelope.last_status_at)?,
         uri: envelope_uri(envelope_id),
     };
-    let writer = caller.writer();
     let target = Target {
         state,
         writer: &writer,
@@ -854,13 +869,20 @@ fn is_pdf(doc: &PreparedInput) -> bool {
 /// converted ones included: a few bytes of HTML can make a PDF of many
 /// megabytes. The document that goes over fails like one that can't be
 /// converted.
-async fn convert(
+/// A send answers with `err` either way. A job tries a temporary one again
+/// and doesn't blame the document.
+pub(crate) async fn convert(
     state: &ApiState,
     mut inputs: Vec<&mut PreparedInput>,
     start: Instant,
-) -> Result<(Vec<Option<Bytes>>, Instant), ApiError> {
+) -> Result<(Vec<Option<Bytes>>, Instant), Unconverted> {
     for doc in &inputs {
-        intake::check_extension(&*state.converter, &doc.file_extension)?;
+        intake::check_extension(&*state.converter, &doc.file_extension).map_err(|err| {
+            Unconverted {
+                err,
+                temporary: false,
+            }
+        })?;
     }
     let to_convert = inputs.iter().filter(|doc| !is_pdf(doc)).count();
     let deadline = start + send_budget(&state.config, to_convert);
@@ -895,11 +917,25 @@ async fn convert(
             Err(e) => {
                 let file_extension = input.file_extension;
                 tracing::warn!(document_id, file_extension, error = %e, "a document was not converted");
-                return Err(ApiError::UnableToLoadDocument { document_id });
+                return Err(Unconverted {
+                    err: ApiError::UnableToLoadDocument { document_id },
+                    temporary: e.is_temporary(),
+                });
             }
         }
     }
     Ok((pdfs, deadline))
+}
+
+pub(crate) struct Unconverted {
+    pub(crate) err: ApiError,
+    pub(crate) temporary: bool,
+}
+
+impl From<Unconverted> for ApiError {
+    fn from(e: Unconverted) -> ApiError {
+        e.err
+    }
 }
 
 /// Runs the preparer on the work by `deadline`, the end of the send's
@@ -1002,7 +1038,7 @@ struct Rows {
 
 impl Rows {
     fn build(
-        caller: &Caller,
+        caller: &crate::write::Writer,
         envelope_id: EnvelopeId,
         new: &NewEnvelope,
         received: &[Received],
@@ -1634,7 +1670,7 @@ fn check_update(
     if body.allow_reassign == Some(true) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    check_blurb(body.email_blurb.as_deref())?;
+    check_text(body.email_subject.as_deref(), body.email_blurb.as_deref())?;
     let resend = match query.resend_envelope.as_deref() {
         None => false,
         Some(raw) if raw.eq_ignore_ascii_case("true") => true,
@@ -1792,9 +1828,9 @@ pub(crate) struct Gathered {
 pub(crate) struct DocumentPlan {
     document_id: u32,
     file_extension: String,
-    transform: bool,
+    pub(crate) transform: bool,
     assign_to: Option<u32>,
-    prepared: bool,
+    pub(crate) prepared: bool,
     pages: Option<Vec<PageBox>>,
     /// The blob the work reads: the working copy, else the original.
     /// `None` when its `blob` row is missing.
@@ -1816,6 +1852,84 @@ impl DocumentPlan {
             pages: self.pages,
         }
     }
+}
+
+/// A converted working copy depends on the original and conversion options.
+pub(crate) fn preparation_build(
+    state: &ApiState,
+    doc: &DocumentRow,
+    prep: &DocumentPrepRow,
+) -> String {
+    use sha2::{Digest, Sha256};
+    if doc.file_extension == PDF {
+        return state.build.as_str().to_owned();
+    }
+    let mut hash = Sha256::new();
+    hash.update(doc.sha256);
+    hash.update(doc.blob_id.to_string());
+    hash.update(format!(
+        "{:?}",
+        (
+            doc.file_extension.as_str(),
+            prep.transform_pdf_fields,
+            prep.assign_tabs_to_recipient_id,
+            state.converter.identity(),
+            state.config.envelope_max_bytes
+        )
+    ));
+    use base64::Engine;
+    format!(
+        "{}:{}",
+        state.build.as_str(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finalize())
+    )
+}
+
+/// Whether a document's working copy can be shown, downloaded and sent as it
+/// is: the copy and its whole page list are stored, and on a draft this
+/// build made them from this source with these options.
+pub(crate) fn is_prepared(
+    state: &ApiState,
+    draft: bool,
+    doc: &DocumentRow,
+    prep: &DocumentPrepRow,
+    pages: &[PageRow],
+    copy: bool,
+) -> bool {
+    copy && prep.working_blob_id.is_some()
+        && !pages.is_empty()
+        && prep.page_count == u32::try_from(pages.len()).ok()
+        && pages.iter().zip(1..).all(|(row, n)| row.page == n)
+        && (!draft
+            || prep.omitted_files.is_some()
+                && prep.prepared_build.as_deref()
+                    == Some(preparation_build(state, doc, prep).as_str()))
+}
+
+/// [`is_prepared`], with the pages and the copy read in `tx`.
+pub(crate) async fn read_prepared(
+    tx: &mut (dyn Tx + '_),
+    state: &ApiState,
+    viewer: &signxline_store::Viewer,
+    envelope: &EnvelopeRow,
+    doc: &DocumentRow,
+    prep: &DocumentPrepRow,
+) -> Result<bool, ApiError> {
+    let Some(blob) = prep.working_blob_id else {
+        return Ok(false);
+    };
+    let account = envelope.account_id;
+    let pages = tx
+        .pages(account, viewer, envelope.id, doc.document_id)
+        .await
+        .map_err(store_error)?;
+    let copy = tx
+        .get_blob_meta(account, blob)
+        .await
+        .map_err(store_error)?
+        .is_some();
+    let draft = envelope.status == EnvelopeStatus::Created;
+    Ok(is_prepared(state, draft, doc, prep, &pages, copy))
 }
 
 impl Gathered {
@@ -1911,17 +2025,42 @@ impl Gathered {
         }))
     }
 
-    /// Each document, in order, as a preparation by the build `build`
-    /// takes it.
-    pub(crate) fn documents(&self, build: &str) -> Vec<DocumentPlan> {
+    /// Use the same working copies for display, preparation and send.
+    pub(crate) fn documents(&self, state: &ApiState) -> Vec<DocumentPlan> {
         let fresh = &self.fresh;
         let mut plans = Vec::with_capacity(fresh.documents.len());
+        let prep_of = |doc: &DocumentRow| {
+            let mut preps = self.preps.iter();
+            preps.find(|p| p.document_id == doc.document_id)
+        };
+        let copy_of = |doc: &DocumentRow| {
+            let copy = self.working.get(&doc.document_id);
+            copy.and_then(Option::as_ref)
+        };
+        let ready = |doc: &DocumentRow| {
+            let pages = self.pages.get(&doc.document_id);
+            let pages = pages.map_or(&[][..], Vec::as_slice);
+            let draft = fresh.envelope.status == EnvelopeStatus::Created;
+            prep_of(doc)
+                .is_some_and(|p| is_prepared(state, draft, doc, p, pages, copy_of(doc).is_some()))
+        };
+        // A document that was added later can leave too little room for a stored
+        // conversion. That one doesn't count then, and `convert` refuses its
+        // document. The others stay as they are.
+        let size = |doc: &DocumentRow| match copy_of(doc) {
+            Some(copy) if ready(doc) => copy.size,
+            _ => doc.size,
+        };
+        let is_pdf = |doc: &&DocumentRow| doc.file_extension == PDF;
+        let given = fresh.documents.iter().filter(is_pdf).map(size);
+        let given = given.fold(0, u64::saturating_add);
+        let mut left = state.config.envelope_max_bytes.saturating_sub(given);
         for (doc, meta) in fresh.documents.iter().zip(&self.metas) {
             // `transformPdfFields` is the document's own (spec §7.1): the
             // create and `PUT …/documents` store it in its preparation
             // state. Only a document without that state takes the
             // envelope's flag (fail closed), as in `create_work`.
-            let prep = self.preps.iter().find(|p| p.document_id == doc.document_id);
+            let prep = prep_of(doc);
             let transform = prep.map_or(fresh.envelope.transform_pdf_fields, |p| {
                 p.transform_pdf_fields
             });
@@ -1929,19 +2068,13 @@ impl Gathered {
                 .pages
                 .get(&doc.document_id)
                 .map_or(&[][..], Vec::as_slice);
-            // A document counts as prepared on a draft only by this build,
-            // and only with its whole page list stored (fail closed).
-            // READING: a document that is not a PDF is converted by the
-            // send, so nothing stored of it counts (fail closed).
-            let pdf = doc.file_extension == PDF;
-            let prepared = pdf
-                && prep.is_some_and(|p| {
-                    p.prepared_build.as_deref() == Some(build)
-                        && p.omitted_files.is_some()
-                        && p.working_blob_id.is_some()
-                        && !stored.is_empty()
-                        && p.page_count == u32::try_from(stored.len()).ok()
-                });
+            let mut prepared = ready(doc);
+            if prepared && !is_pdf(&doc) {
+                match left.checked_sub(size(doc)) {
+                    Some(rest) => left = rest,
+                    None => prepared = false,
+                }
+            }
             let source = match self.working.get(&doc.document_id) {
                 None => meta.clone(),
                 Some(_) if !prepared => meta.clone(),
@@ -1950,7 +2083,11 @@ impl Gathered {
             };
             plans.push(DocumentPlan {
                 document_id: doc.document_id,
-                file_extension: doc.file_extension.clone(),
+                file_extension: if prepared {
+                    PDF.to_owned()
+                } else {
+                    doc.file_extension.clone()
+                },
                 transform,
                 assign_to: prep.and_then(|p| p.assign_tabs_to_recipient_id),
                 prepared,
@@ -1985,16 +2122,19 @@ impl Gathered {
     }
 }
 
-pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> {
-    let update = check_update(
+fn sending(target: &Target<'_>) -> Result<Update, ApiError> {
+    check_update(
         &UpdateQuery::default(),
         EnvelopeUpdate {
             status: Some("sent".into()),
             ..Default::default()
         },
         target.now,
-    )?;
-    send_draft(target, &update).await.map(|_| ())
+    )
+}
+
+pub(crate) async fn dispatch_child(target: &Target<'_>) -> Result<(), ApiError> {
+    send_draft(target, &sending(target)?).await.map(|_| ())
 }
 
 /// Sends a draft: at most [`SEND_ATTEMPTS`] runs of [`send_once`], each on
@@ -2006,12 +2146,22 @@ async fn send_draft(
 ) -> Result<EnvelopeUpdateSummary, ApiError> {
     let start = Instant::now();
     for _ in 0..SEND_ATTEMPTS {
-        match Box::pin(send_once(target, update, start)).await {
+        match Box::pin(send_once(target, update, start, None)).await {
             Err(WriteError::Lost) => {}
             done => return done.map_err(ApiError::from),
         }
     }
     Err(ApiError::EnvelopeInvalidStatus)
+}
+
+/// Sends a draft that still has this version, once. A guard of its writer has
+/// the last word.
+pub(crate) async fn send_checked(
+    target: &Target<'_>,
+    version: u64,
+) -> Result<EnvelopeUpdateSummary, WriteError> {
+    let update = sending(target)?;
+    send_once(target, &update, Instant::now(), Some(version)).await
 }
 
 async fn prepare_send(
@@ -2023,7 +2173,7 @@ async fn prepare_send(
     let account = target.account();
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
-    let plans = gathered.documents(state.build.as_str());
+    let plans = gathered.documents(state);
     let mut documents = Vec::with_capacity(plans.len());
     for plan in plans {
         let Some(source) = &plan.source else {
@@ -2048,7 +2198,15 @@ async fn prepare_send(
         return Err(err.clone().into());
     }
     let inputs = documents.iter_mut().map(|doc| &mut doc.input).collect();
-    let (pdfs, deadline) = convert(state, inputs, start).await?;
+    let (mut pdfs, deadline) = convert(state, inputs, start)
+        .await
+        .map_err(ApiError::from)?;
+    // A sent document keeps its original beside the PDF even on a cache hit.
+    for ((pdf, doc), row) in pdfs.iter_mut().zip(&documents).zip(&fresh.documents) {
+        if doc.prepared && row.file_extension != PDF {
+            *pdf = Some(doc.input.bytes.clone());
+        }
+    }
     let work = build_work(
         PrepareMode::Send,
         documents,
@@ -2114,6 +2272,7 @@ async fn send_once(
     target: &Target<'_>,
     update: &Update,
     start: Instant,
+    expected: Option<u64>,
 ) -> Result<EnvelopeUpdateSummary, WriteError> {
     let state = target.state;
     let account = target.account();
@@ -2124,6 +2283,9 @@ async fn send_once(
     }
     let fresh = &gathered.fresh;
     let version = fresh.envelope.version;
+    if expected.is_some_and(|v| v != version) {
+        return Err(WriteError::Lost);
+    }
     let slot = crate::workflow::open_slot(&fresh.steps)?;
     require_ordinary_send(
         fresh.custom_fields.iter().map(|f| f.name.as_str()),
@@ -2195,7 +2357,11 @@ async fn send_once(
     })
     .await;
     if let Err(
-        WriteError::Lost | WriteError::SessionOver | WriteError::Barred(_) | WriteError::Refused(_),
+        WriteError::Lost
+        | WriteError::SessionOver
+        | WriteError::Barred(_)
+        | WriteError::Refused(_)
+        | WriteError::Stopped,
     ) = &written
     {
         discard_working(state, &copies).await;
@@ -2217,6 +2383,80 @@ async fn unreadable(
         Ok(_) => ApiError::internal("blob get", &cause).into(),
         Err(e) => e.into(),
     }
+}
+
+pub(crate) async fn create_staged(
+    tx: &mut dyn Tx,
+    target: &Target<'_>,
+    file: signxline_store::ConsoleUpload,
+) -> Result<(), ApiError> {
+    let doc = Received {
+        document_id: 1,
+        name: file.name.clone(),
+        file_extension: file.extension,
+        order: 1,
+        transform_pdf_fields: false,
+        bytes: Bytes::new(),
+    };
+    let new = NewEnvelope {
+        workflow: None,
+        notice: None,
+        visibility: None,
+        deadline: None,
+        envelope_id: target.envelope_id,
+        now: target.now,
+        client_ip: None,
+        email_subject: file.name,
+        email_blurb: String::new(),
+        transform_pdf_fields: false,
+        envelope_id_stamping: None,
+        switches: TabSwitches::ON,
+        recipients: vec![],
+        custom_fields: vec![],
+        document_preps: vec![document_prep(1, false, None)],
+        tabs: TabWrites::default(),
+        notification: None,
+        preparation: None,
+        draft: EnvelopeState::draft(true, vec![]),
+        sent: None,
+    };
+    let received = [doc];
+    let mut rows = Rows::build(
+        target.writer,
+        target.envelope_id,
+        &new,
+        &received,
+        &[file.meta],
+        &[None],
+        vec![],
+    )?;
+    rows.enqueue = true;
+    let audit = audit_events(target, &new, &received, None, vec![])?;
+    // Staging already inserted the blob metadata.
+    write_rows(tx, target, &new, &rows, None, &[], &audit).await?;
+    commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[])
+        .await
+        .map(|_| ())
+}
+
+pub(crate) fn draft_text(
+    fresh: &Fresh,
+    email_subject: Option<String>,
+    email_blurb: Option<String>,
+    now: OffsetDateTime,
+) -> Result<Change<()>, ApiError> {
+    fresh.check_open()?;
+    Update {
+        workflow: None,
+        notice: None,
+        action: None,
+        expects_draft: true,
+        email_subject,
+        email_blurb,
+        envelope_id_stamping: None,
+    }
+    .change(fresh, now)
+    .map(|c| c.with(()))
 }
 
 #[cfg(test)]

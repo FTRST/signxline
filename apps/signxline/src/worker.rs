@@ -475,6 +475,7 @@ pub fn handlers(api: &ApiConfig) -> HashMap<&'static str, Arc<dyn JobHandler>> {
     let mut handlers: HashMap<&'static str, Arc<dyn JobHandler>> = HashMap::new();
     handlers.insert(CLEANUP_KIND, Arc::new(CleanupHandler));
     handlers.insert(PURGE_KIND, Arc::new(PurgeHandler));
+    handlers.insert(jobs::UPLOAD_EXPIRY, Arc::new(UploadExpiry));
     handlers.insert(REPAIR_KIND, Arc::new(RepairHandler));
     handlers.insert(CONNECT_CLEANUP_KIND, Arc::new(ConnectCleanupHandler));
     handlers.insert(jobs::RESCUE_KIND, Arc::new(RescueHandler));
@@ -820,5 +821,20 @@ impl JobHandler for BulkHandler {
         jobs::bulk_job(&self.0, &job.payload, job.attempts >= job.max_attempts)
             .await
             .map_err(job_error)
+    }
+}
+
+struct UploadExpiry;
+#[async_trait]
+impl JobHandler for UploadExpiry {
+    async fn run(&self, app: &App, job: &Job) -> Result<(), JobError> {
+        jobs::expire_upload(
+            &*app.store,
+            &app.blobs,
+            &job.payload,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .map_err(job_error)
     }
 }

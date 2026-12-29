@@ -104,15 +104,11 @@ impl FromRequestParts<Arc<ApiState>> for Caller {
             .await
             .map_err(|e| ApiError::internal("store", &e))?
             .ok_or(ApiError::UserAuthenticationFailed)?;
-        let admin = guard
-            .principal
-            .accounts
-            .iter()
-            .any(|m| m.account_id == guard.account_id && m.role == Role::Admin);
-        let viewer = Viewer {
-            user: guard.principal.user.id,
-            admin,
-        };
+        let viewer = viewer(
+            guard.principal.user.id,
+            guard.account_id,
+            &guard.principal.accounts,
+        );
         Ok(Caller {
             guard,
             viewer,
@@ -127,6 +123,19 @@ async fn read_account(store: &dyn Store, id: AccountId) -> Result<Option<Account
     let account = tx.get_account(id).await?;
     tx.rollback().await?;
     Ok(account)
+}
+
+pub(crate) fn viewer(
+    user: signxline_core::UserId,
+    account: AccountId,
+    memberships: &[signxline_store::Membership],
+) -> Viewer {
+    Viewer {
+        user,
+        admin: memberships
+            .iter()
+            .any(|m| m.account_id == account && m.role == Role::Admin),
+    }
 }
 
 #[cfg(test)]

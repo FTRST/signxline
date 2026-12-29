@@ -23,6 +23,9 @@ mod bulk;
 pub mod complete;
 pub mod config;
 pub mod connect;
+mod console;
+pub use console::console_router;
+pub use console::{TicketInput, VisitKind, issue_visit};
 #[rustfmt::skip] // generated
 pub mod contract_names;
 pub mod custom_fields;
@@ -59,7 +62,7 @@ pub mod timers;
 pub mod views;
 pub mod write;
 
-pub use config::ApiConfig;
+pub use config::{ApiConfig, ConsoleConfig};
 pub use error::{ALL_CODES, ApiError};
 pub use fields::IgnoredFieldLog;
 pub use guard::{Caller, CallerRejection};

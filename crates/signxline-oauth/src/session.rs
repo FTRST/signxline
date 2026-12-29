@@ -86,6 +86,36 @@ pub enum CookieKind {
     Device,
 }
 
+pub(crate) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<Secret> {
+    let name = name.as_bytes();
+    let mut found: Option<&[u8]> = None;
+    for value in headers.get_all(header::COOKIE) {
+        for pair in value.as_bytes().split(|&b| b == b';') {
+            let Some(eq) = pair.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            if pair[..eq].trim_ascii() != name {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(pair[eq + 1..].trim_ascii());
+        }
+    }
+    let value = found?;
+    let ok = !value.is_empty()
+        && value.len() <= MAX_VALUE_LEN
+        && value
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !ok {
+        return None;
+    }
+    // Only ASCII is left, so this cannot fail.
+    String::from_utf8(value.to_vec()).ok().map(Secret)
+}
+
 impl CookieKind {
     /// The cookie's name; without `__Host-` when `dev_http`.
     pub fn name(self, dev_http: bool) -> &'static str {
@@ -114,33 +144,7 @@ impl CookieKind {
     /// two values is ours cannot be told), or when the value is empty, longer
     /// than 128 characters or not base64url (no value this server sets).
     pub fn read(self, headers: &HeaderMap, dev_http: bool) -> Option<Secret> {
-        let name = self.name(dev_http).as_bytes();
-        let mut found: Option<&[u8]> = None;
-        for value in headers.get_all(header::COOKIE) {
-            for pair in value.as_bytes().split(|&b| b == b';') {
-                let Some(eq) = pair.iter().position(|&b| b == b'=') else {
-                    continue;
-                };
-                if pair[..eq].trim_ascii() != name {
-                    continue;
-                }
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(pair[eq + 1..].trim_ascii());
-            }
-        }
-        let value = found?;
-        let ok = !value.is_empty()
-            && value.len() <= MAX_VALUE_LEN
-            && value
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        if !ok {
-            return None;
-        }
-        // Only ASCII is left, so this cannot fail.
-        String::from_utf8(value.to_vec()).ok().map(Secret)
+        read_cookie(headers, self.name(dev_http))
     }
 
     /// A `Set-Cookie` value that sets the cookie to `value` for its

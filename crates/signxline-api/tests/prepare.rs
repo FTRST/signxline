@@ -661,6 +661,42 @@ async fn converted_documents_prepared_on_send() {
     }
 }
 
+/// A document that is added after another one was converted counts with the
+/// PDF of that one, not with its smaller original.
+#[tokio::test]
+async fn stored_conversion_keeps_to_the_envelope_limit() {
+    let (big, small) = (two_pages(), letter_hello());
+    // Room for each of them, also as the worker rewrites it, but not for both.
+    let limit = (big.len() / 2 + small.len()) as u64;
+    let e = env_pdf_with(|state| {
+        state.converter = Arc::new(ToPdf(two_pages()));
+        state.config.envelope_max_bytes = limit;
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let word = as_docx(inline_doc(1, b"PK\x03\x04word text"));
+    let id = created_id(&create(&e, &token, &definition("created", vec![word], json!({}))).await);
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    assert_eq!(page_list(&e, id).await.len(), 2);
+    let path = account_path(e.a.id, &format!("/envelopes/{id}/documents"));
+    let body = json!({"documents": [inline_doc(2, &small)]});
+    let (status, _, got) = e
+        .call(
+            "Documents_PutDocuments",
+            Method::PUT,
+            &path,
+            Some(&token),
+            Some(&body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let (status, got) = send(&e, &token, id).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{got}");
+    assert_eq!(got["errorCode"], "UNABLE_TO_LOAD_DOCUMENT");
+    assert!(message(&got).contains("Document 1"), "{got}");
+    assert_eq!(e.read_envelope(id).await.status, EnvelopeStatus::Created);
+}
+
 /// A refusal of the preparation's write, after the converted PDF and the
 /// working copy were put, deletes both and stores nothing, on create and by
 /// `PUT`: the transformed radio group clashes with one its recipient holds

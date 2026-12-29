@@ -75,7 +75,7 @@ test("the combined pages must contain this envelope's documents and certificate"
 
 test("unpause runs after pause even when requested alone", () => {
   assert.deepEqual(orderOf("16"), [15, 16]);
-  assert.deepEqual(orderOf().slice(-8), [14, 15, 16, 17, 18, 19, 20, 21]);
+  assert.deepEqual(orderOf().slice(-10), [14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
 });
 
 test("a faulty example is kept as such, and nothing else is", async () => {

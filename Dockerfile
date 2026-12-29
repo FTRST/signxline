@@ -19,6 +19,15 @@ COPY apps/signing-ui/package.json apps/signing-ui/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY apps/signing-ui/index.html apps/signing-ui/tsconfig.json apps/signing-ui/vite.config.ts ./
 COPY apps/signing-ui/src ./src
+# Both pages import it as a neighbour of their own folder.
+COPY apps/page-layout /page-layout
+RUN npm run build
+
+FROM page AS console
+WORKDIR /console
+COPY apps/console/package.json apps/console/package-lock.json ./
+RUN npm ci --ignore-scripts --no-audit --no-fund
+COPY apps/console/ ./
 RUN npm run build
 
 # --- The server
@@ -46,6 +55,7 @@ RUN set -eu; \
 	echo "$target" > /target
 COPY . .
 COPY --from=page /page/dist apps/signing-ui/dist
+COPY --from=console /console/dist apps/console/dist
 # Only what cargo downloads is cached. A cached target folder would be shared by
 # every checkout, as they all lie in /src here, and cargo goes by the files'
 # times: an older checkout would silently get another one's program.

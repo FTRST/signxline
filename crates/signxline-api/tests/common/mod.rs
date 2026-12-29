@@ -418,13 +418,44 @@ impl Env {
     /// A token for `user` with `scopes`, naming `account`, issued now and
     /// valid for an hour, signed by the live key as the server signs one.
     pub async fn token(&self, user: &User, account: AccountId, scopes: &[&str]) -> String {
+        self.token_for(user, account, scopes, IntegrationKeyId::new())
+            .await
+    }
+
+    /// A new integration key of account A.
+    pub async fn integration_key(&self) -> IntegrationKeyId {
+        let id = IntegrationKeyId::new();
+        let mut tx = self.store.begin().await.unwrap();
+        tx.insert_integration_key(&signxline_store::IntegrationKey {
+            id,
+            account_id: self.a.id,
+            name: "App".into(),
+            redirect_uris: vec![],
+            allowed_scopes: vec!["signature".into()],
+            created_at: self.clock.now(),
+            disabled: false,
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// The same, issued to this integration key.
+    pub async fn token_for(
+        &self,
+        user: &User,
+        account: AccountId,
+        scopes: &[&str],
+        client_id: IntegrationKeyId,
+    ) -> String {
         let claims = AccessClaims {
             iss: ISS.to_owned(),
             sub: user.id,
             scope: scopes.join(" "),
             iat: self.clock.now(),
             exp: self.clock.now() + Duration::hours(1),
-            client_id: IntegrationKeyId::new(),
+            client_id,
             jti: signxline_oauth::random::token().expose().to_owned(),
             accounts: vec![account],
         };
@@ -1027,7 +1058,7 @@ impl Env {
     /// each job's result, in that order.
     pub async fn run_jobs(&self) -> Vec<Result<(), signxline_api::jobs::JobFailure>> {
         use signxline_api::jobs::{JobFailure, PREPARE_KIND, prepare_job};
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         let mut jobs = self
             .store
             .claim_jobs("test-worker", &[PREPARE_KIND], 1000, lease)
@@ -1067,7 +1098,7 @@ impl Env {
     /// none, or last.
     pub async fn due_prepare_jobs(&self) -> usize {
         use signxline_api::jobs::PREPARE_KIND;
-        let lease = StdDuration::from_secs(60);
+        let lease = StdDuration::from_secs(3600);
         self.store
             .claim_jobs("test-count", &[PREPARE_KIND], 1000, lease)
             .await
@@ -1098,6 +1129,7 @@ type AfterRollback = (usize, Pin<Box<dyn Future<Output = ()> + Send>>);
 
 /// The hooks of a [`FaultStore`]. Off until a test sets them.
 pub struct Faults {
+    pub advance_on_login: Mutex<Option<(Arc<FixedClock>, Duration)>>,
     /// Simulate commits between the first and last reads of a draft.
     pub changing_versions: AtomicUsize,
     pub changing_policy: AtomicUsize,
@@ -1106,6 +1138,7 @@ pub struct Faults {
     /// Change one event on read, leaving its stored hash alone.
     pub change_event: AtomicBool,
     pub revoke_download_on_read: AtomicUsize,
+    pub forbid_account_lookup: AtomicBool,
     pub forbid_delivery_reads: AtomicBool,
     after_rollback: Mutex<Option<AfterRollback>>,
     after_account_read: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
@@ -1176,11 +1209,13 @@ impl Faults {
     }
     fn new(blob_dir: PathBuf) -> Faults {
         Faults {
+            advance_on_login: Mutex::new(None),
             changing_versions: AtomicUsize::new(0),
             changing_policy: AtomicUsize::new(0),
             fail_write: AtomicUsize::new(0),
             change_event: AtomicBool::new(false),
             revoke_download_on_read: AtomicUsize::new(0),
+            forbid_account_lookup: AtomicBool::new(false),
             forbid_delivery_reads: AtomicBool::new(false),
             after_rollback: Mutex::new(None),
             after_account_read: Mutex::new(None),
@@ -1353,6 +1388,8 @@ macro_rules! fault_tx {
         impl<'a> Tx for FaultTx<'a> {
             $(
                 async fn $name(&mut self, $($arg: $ty),*) -> $ret {
+                    if stringify!($name) == "next_people" {self.faults.pause("next_people").await;}
+                    if stringify!($name) == "get_account" { assert!(!self.faults.forbid_account_lookup.load(Ordering::SeqCst)); }
                     if matches!(stringify!($name),"get_connect_snapshot"|"get_blob_meta"|"sealed_files"|"documents"){assert!(!self.faults.forbid_delivery_reads.load(Ordering::SeqCst));}
                     if matches!(stringify!($name),"insert_blob_meta"|"update_recipient"|"append_audit_event"|"fill_tabs"|"delete_signing_values"|"insert_signing_link"){self.faults.writing()?;}
                     let read = self.inner.$name($($arg),*).await;
@@ -1360,6 +1397,18 @@ macro_rules! fault_tx {
                     read
                 }
             )*
+
+            async fn hold_console_login(
+                &mut self,
+                binding: [u8; 32],
+                now: OffsetDateTime,
+            ) -> Result<Option<LoginSession>, StoreError> {
+                let login = self.inner.hold_console_login(binding, now).await?;
+                if let Some((clock, delta)) = self.faults.advance_on_login.lock().unwrap().take() {
+                    clock.advance(delta);
+                }
+                Ok(login)
+            }
 
             async fn versioned_envelope(
                 &mut self,
@@ -1407,12 +1456,12 @@ macro_rules! fault_tx {
                 self.inner.insert_envelope(account, envelope).await
             }
 
-            async fn update_with_policy(
+            async fn update_versioned(
                 &mut self,
                 account: AccountId,
                 viewer: &Viewer,
                 envelope: &EnvelopeRow,
-expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, StoreError> {
+expected:u64,policy:Option<&signxline_store::WorkflowRow>,edited:Option<OffsetDateTime>,) -> Result<bool, StoreError> {
                 self.faults.writing()?;
                 let left = self.faults.lose_updates.load(Ordering::SeqCst);
                 if left > 0 {
@@ -1423,7 +1472,7 @@ expected:u64,policy:Option<&signxline_store::WorkflowRow>,) -> Result<bool, Stor
                     return Ok(false);
                 }
                 self.inner
-                    .update_with_policy(account,viewer,envelope,expected,policy)
+                    .update_versioned(account,viewer,envelope,expected,policy,edited)
                     .await
             }
 
@@ -1664,6 +1713,7 @@ bulk_report(owner:signxline_store::Owner,batch:Uuid)->Result<Option<(signxline_s
 missing_copies(limit:i64)->Result<Vec<(AccountId,EnvelopeId)>,StoreError>;
 
 bulk_frozen(account: AccountId,source:EnvelopeId)->Result<bool,StoreError>;
+bulk_origin(account: AccountId,envelope:EnvelopeId)->Result<Option<String>,StoreError>;
 bulk_queued(account: AccountId)->Result<i64,StoreError>;
 bulk_lists(owner: signxline_store::Owner) -> Result<Vec<signxline_store::BulkListSummary>, StoreError>;
 bulk_list(owner: signxline_store::Owner, id: Uuid) -> Result<Option<signxline_store::BulkList>, StoreError>;
@@ -1713,6 +1763,7 @@ forward_tx! { CompletionTx,
         }
     }
     envelope_account(envelope: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
+    keyed_job(key:&str)->Result<Option<(String,i64)>,StoreError>;
     completion_candidates(limit: u32) -> Result<Vec<(EnvelopeId, u64)>, StoreError>;
     insert_sealed_files(files: &[SealedFile]) -> Result<(), StoreError>;
     sealed_files(envelope: EnvelopeId) -> Result<Vec<SealedFile>, StoreError>;
@@ -1747,12 +1798,15 @@ forward_tx! { SealTx,
 }
 
 fault_tx! {
+    move_tab(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,tab_id:TabId,recipient_id:u32)->Result<bool,StoreError>;
+    order_document(account:AccountId,viewer:&Viewer,envelope:EnvelopeId,document_id:u32,order:u32)->Result<bool,StoreError>;
     upsert_account(account: &Account) -> Result<(), StoreError>;
     get_account(id: AccountId) -> Result<Option<Account>, StoreError>;
     upsert_user(user: &User) -> Result<(), StoreError>;
     get_user(id: UserId) -> Result<Option<User>, StoreError>;
     find_user_by_email(email: &str) -> Result<Option<User>, StoreError>;
     upsert_membership(membership: &Membership) -> Result<(), StoreError>;
+    named_memberships(user: UserId) -> Result<Vec<(Membership,String)>, StoreError>;
     memberships_for_user(user: UserId) -> Result<Vec<Membership>, StoreError>;
     hold_member(account: AccountId, user: UserId) -> Result<bool, StoreError>;
     insert_blob_meta(meta: &BlobMeta) -> Result<(), StoreError>;
@@ -1763,7 +1817,18 @@ fault_tx! {
     accept_totp_step(user: UserId, step: u64) -> Result<bool, StoreError>;
     insert_integration_key(key: &IntegrationKey) -> Result<(), StoreError>;
     get_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
+    hold_integration_key(id: IntegrationKeyId) -> Result<Option<IntegrationKey>, StoreError>;
     delete_integration_key(id: IntegrationKeyId) -> Result<bool, StoreError>;
+    set_integration_key_disabled(id: IntegrationKeyId, disabled: bool) -> Result<bool, StoreError>;
+    insert_console_ticket(hash:[u8;32],ticket:&signxline_store::ConsoleTicket)->Result<(),StoreError>;
+    take_console_ticket(hash:[u8;32])->Result<Option<signxline_store::ConsoleTicket>,StoreError>;
+    set_visit_step(id:uuid::Uuid,step:&str)->Result<(),StoreError>;
+    insert_console_exit(id:uuid::Uuid,secret:[u8;32],deadline:OffsetDateTime,redirect:&str)->Result<(),StoreError>;
+    console_exit(id:uuid::Uuid,secret:[u8;32],now:OffsetDateTime)->Result<Option<String>,StoreError>;
+    insert_console_visit(visit:&signxline_store::ConsoleVisit)->Result<(),StoreError>;
+    hold_console_visit(id:uuid::Uuid)->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
+    touch_console_visit(id:uuid::Uuid,now:OffsetDateTime)->Result<(),StoreError>;
+    end_console_visit(id:uuid::Uuid,secret:[u8;32])->Result<Option<signxline_store::ConsoleVisit>,StoreError>;
     add_client_secret(key: IntegrationKeyId, id: Uuid, hash: [u8; 32], now: OffsetDateTime)
         -> Result<(), StoreError>;
     remove_client_secret(key: IntegrationKeyId, id: Uuid) -> Result<bool, StoreError>;
@@ -1782,6 +1847,22 @@ fault_tx! {
     signing_keys(purpose: KeyPurpose) -> Result<Vec<SigningKey>, StoreError>;
     insert_first_signing_key(key: &SigningKey) -> Result<bool, StoreError>;
     rotate_signing_key(key: &SigningKey, now: OffsetDateTime) -> Result<(), StoreError>;
+    insert_console_pending(request:[u8;32], binding:[u8;32], expiry:OffsetDateTime)->Result<(),StoreError>;
+    console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<bool,StoreError>;
+    rebind_console_pending(request:[u8;32], old:[u8;32], new:[u8;32])->Result<bool,StoreError>;
+    take_console_pending(request:[u8;32], binding:[u8;32], now:OffsetDateTime)->Result<Option<OffsetDateTime>,StoreError>;
+    console_binding(secret:[u8;32])->Result<Option<[u8;32]>,StoreError>;
+    insert_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],file:&signxline_store::ConsoleUpload)->Result<(),StoreError>;
+    console_upload(key:&signxline_store::ReceiptKey,hash:[u8;32],now:OffsetDateTime,consume:bool)->Result<Option<signxline_store::ConsoleUpload>,StoreError>;
+    staged_uploads(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<(u64,u64),StoreError>;
+    expire_upload(account:AccountId,blob:BlobId,now:OffsetDateTime)->Result<Option<BlobMeta>,StoreError>;
+    console_receipt(key:&signxline_store::ReceiptKey,now:OffsetDateTime)->Result<Option<signxline_store::ConsoleReceipt>,StoreError>;
+    save_receipt(key:&signxline_store::ReceiptKey,row:&signxline_store::ConsoleReceipt,expires:OffsetDateTime)->Result<(),StoreError>;
+    append_console_access(event:&signxline_store::ConsoleAccess)->Result<(),StoreError>;
+    delete_console_grant(secret:[u8;32])->Result<bool,StoreError>;
+    insert_console_grant(secret:[u8;32], grant:&signxline_store::ConsoleGrant)->Result<(),StoreError>;
+    console_grant(secret:[u8;32], now:OffsetDateTime)->Result<Option<signxline_store::ConsoleGrant>,StoreError>;
+
     insert_auth_request(request: &AuthRequest) -> Result<(), StoreError>;
     get_auth_request(id_hash: [u8; 32], session: [u8; 32], now: OffsetDateTime)
         -> Result<Option<AuthRequest>, StoreError>;
@@ -1863,6 +1944,9 @@ fault_tx! {
     last_audit_event(account: AccountId, viewer: &Viewer, envelope: EnvelopeId)
         -> Result<Option<AuditEventRow>, StoreError>;
 
+    edit_revision(account:AccountId,id:EnvelopeId,viewer:&Viewer)->Result<Option<u64>,StoreError>;
+    consistent_list()->Result<(),StoreError>;
+    next_people(account:AccountId,viewer:&Viewer,ids:&[EnvelopeId])->Result<Vec<(EnvelopeId,String)>,StoreError>;
     list_envelopes(account: AccountId, viewer: &Viewer, filter: &EnvelopeFilter)
         -> Result<(Vec<EnvelopeRow>, u64), StoreError>;
     get_disclosure(account: AccountId, lang: &str) -> Result<Option<DisclosureRow>, StoreError>;

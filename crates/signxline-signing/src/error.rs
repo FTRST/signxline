@@ -79,6 +79,7 @@ impl From<WriteError> for SigningError {
             WriteError::Lost => SigningError::Conflict,
             WriteError::SessionOver => SigningError::SessionOver,
             WriteError::Barred(_) => SigningError::WrongStep,
+            WriteError::Stopped => SigningError::Fault(StatusCode::INTERNAL_SERVER_ERROR),
             WriteError::Refused(e) | WriteError::AtCommit(e) => e.into(),
         }
     }

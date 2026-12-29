@@ -14,6 +14,9 @@ pub struct ConvertConfig {
     /// The sidecar's base URL, as `http://gotenberg:3000`. Without one only
     /// PDFs are accepted.
     pub gotenberg_url: Option<String>,
+    /// The sidecar's version, in any form. Change it with every upgrade, so
+    /// that drafts are converted again.
+    pub gotenberg_version: Option<String>,
     /// Seconds one document may take.
     pub timeout_secs: u64,
     /// The largest PDF taken from the sidecar, in bytes (50 MiB).
@@ -24,6 +27,7 @@ impl Default for ConvertConfig {
     fn default() -> Self {
         ConvertConfig {
             gotenberg_url: None,
+            gotenberg_version: None,
             timeout_secs: 30,
             max_output_bytes: 52_428_800,
         }
@@ -34,6 +38,7 @@ impl fmt::Debug for ConvertConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConvertConfig")
             .field("gotenberg_url", &self.base_url())
+            .field("gotenberg_version", &self.gotenberg_version)
             .field("timeout_secs", &self.timeout_secs)
             .field("max_output_bytes", &self.max_output_bytes)
             .finish()

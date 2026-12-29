@@ -396,6 +396,7 @@ pub async fn create_integration_key(
         redirect_uris,
         allowed_scopes,
         created_at: OffsetDateTime::now_utc(),
+        disabled: false,
     })
     .await?;
     tx.commit().await?;
@@ -421,6 +422,21 @@ pub async fn add_client_secret(
     .await?;
     tx.commit().await?;
     Ok((id, secret))
+}
+
+/// Refuses the key everywhere and ends what was opened through it, or lets it
+/// in again.
+pub async fn set_key_disabled(
+    app: &App,
+    key: IntegrationKeyId,
+    disabled: bool,
+) -> Result<(), AdminError> {
+    let mut tx = app.store.begin().await?;
+    if !tx.set_integration_key_disabled(key, disabled).await? {
+        return Err(AdminError::NoIntegrationKey(key));
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Removes the client secret `secret` of `key`.

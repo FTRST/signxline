@@ -46,6 +46,22 @@ def embedded(controller, given):
     return made(controller.worker(args))
 
 
+def sending(given):
+    from app.ds_config import DS_CONFIG
+
+    controller = example("eg011_embedded_sending").Eg011EmbeddedSendingController
+    args = controller.get_args()
+    args["ds_return_url"] = given["returnUrl"]
+    return made(controller.worker(args, DS_CONFIG["doc_docx"], DS_CONFIG["doc_pdf"]))
+
+
+def console(given):
+    controller = example("eg012_embedded_console").Eg012EmbeddedConsoleController
+    args = controller.get_args()
+    args["ds_return_url"] = given["returnUrl"]
+    return {"url": controller.worker(args)["redirect_url"]}
+
+
 def via_email(_):
     from app.ds_config import DS_CONFIG
     from app.eSignature.views.eg002_signing_via_email import get_args
@@ -147,6 +163,8 @@ def settings(given):
 
 
 SCENARIOS = {
+    "22": sending,
+    "23": console,
     "settings": settings,
     "14": workflow(14, "eg031_bulk_send", "Eg031BulkSendController"),
     "15": workflow(15, "eg032_pause_signature_workflow", "Eg032PauseSignatureWorkflowController"),
@@ -200,7 +218,9 @@ def main(scenario, text):
         "accessCode": given.get("accessCode"),
         "document_id": given.get("documentId"),
     }
-    if scenario.isdigit() and int(scenario) >= 14:
+    if scenario in ("22", "23"):
+        form["starting_view"] = given["startingView"]
+    elif scenario.isdigit() and int(scenario) >= 14:
         form.update(workflow_form(given))
     from app import app
     from flask import session

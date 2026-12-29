@@ -39,9 +39,9 @@ test("a wrong answer of an example fails the run, and the other cells are still 
   assert.match(out, /^node 5 .*not run: scenario 1 didn't pass/m);
   assert.equal(status, 1);
   const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
-  assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 21 }, (_, i) => i + 1));
+  assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 23 }, (_, i) => i + 1));
   assert.deepEqual(verdicts(report, report.pins).filter(({ result }) => result === "pass"), []);
-  assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 21);
+  assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 23);
   assert.deepEqual(report.own.map(({ check, language, result }) => [check, language, result]), [["settings", "node", "fail"]]);
 });
 

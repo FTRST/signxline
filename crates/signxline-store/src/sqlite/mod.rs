@@ -45,12 +45,12 @@ use crate::tabs::{
 use crate::time_text::{format, id, json, parse, to_json};
 use crate::{
     Account, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest, BlobMeta, CodeUse, Consent,
-    CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow, Driver,
-    EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo, IntegrationKey, Job,
-    JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob, PageImageRow, PageRow,
-    Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role, RsaPublicKey, SchemaState,
-    SigningKey, SourceState, Store, StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow,
-    Tx, User, UserStatus, Viewer,
+    ConsoleGrant, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow, DocumentRow,
+    Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, InstanceInfo,
+    IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, NewJob,
+    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
+    RsaPublicKey, SchemaState, SigningKey, SourceState, Store, StoreError, TabFilter, TabKind,
+    TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer,
 };
 
 /// This driver's migrations, in order. `tests/migration_files.rs` checks them
@@ -150,6 +150,41 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 19,
         name: "account_settings",
         sql: include_str!("../../migrations/sqlite/0019_account_settings.sql"),
+    },
+    Migration {
+        version: 20,
+        name: "console_login",
+        sql: include_str!("../../migrations/sqlite/0020_console_login.sql"),
+    },
+    Migration {
+        version: 21,
+        name: "console_access",
+        sql: include_str!("../../migrations/sqlite/0021_console_access.sql"),
+    },
+    Migration {
+        version: 22,
+        name: "console_revision",
+        sql: include_str!("../../migrations/sqlite/0022_console_revision.sql"),
+    },
+    Migration {
+        version: 23,
+        name: "console_receipt",
+        sql: include_str!("../../migrations/sqlite/0023_console_receipt.sql"),
+    },
+    Migration {
+        version: 24,
+        name: "console_upload",
+        sql: include_str!("../../migrations/sqlite/0024_console_upload.sql"),
+    },
+    Migration {
+        version: 25,
+        name: "console_visit",
+        sql: include_str!("../../migrations/sqlite/0025_console_visit.sql"),
+    },
+    Migration {
+        version: 26,
+        name: "console_exit",
+        sql: include_str!("../../migrations/sqlite/0026_console_exit.sql"),
     },
 ];
 
@@ -669,7 +704,7 @@ fn blob_row(r: &SqliteRow) -> Result<BlobMeta, StoreError> {
 const USER_COLUMNS: &str = "id, email, name, password_hash, status, created_at";
 
 const INTEGRATION_KEY_COLUMNS: &str =
-    "id, account_id, name, redirect_uris, allowed_scopes, created_at";
+    "id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled";
 
 const SIGNING_KEY_COLUMNS: &str =
     "kid, purpose, alg, private_key, public_key, created_at, retired_at";
@@ -684,6 +719,31 @@ fn totp_row(r: &SqliteRow) -> Result<Option<(SealedSecret, Option<u64>)>, StoreE
     }
 }
 
+const VISIT_COLUMNS: &str =
+    "id, secret_hash, issuer_id, client_id, account_id, kind, target_id, settings, return_url,
+     start_step, current_step, started_at, last_active_at";
+
+fn console_visit_row(r: &SqliteRow) -> Result<crate::ConsoleVisit, StoreError> {
+    Ok(crate::ConsoleVisit {
+        id: id(&r.try_get::<String, _>("id")?)?,
+        secret_hash: hash32(r.try_get("secret_hash")?)?,
+        issuer: id(&r.try_get::<String, _>("issuer_id")?)?,
+        client: id(&r.try_get::<String, _>("client_id")?)?,
+        account: id(&r.try_get::<String, _>("account_id")?)?,
+        kind: r.try_get("kind")?,
+        target: r
+            .try_get::<Option<String>, _>("target_id")?
+            .map(|s| id(&s))
+            .transpose()?,
+        settings: r.try_get("settings")?,
+        return_url: r.try_get("return_url")?,
+        start_step: r.try_get("start_step")?,
+        current_step: r.try_get("current_step")?,
+        started_at: from_millis(r.try_get("started_at")?)?,
+        last_active_at: from_millis(r.try_get("last_active_at")?)?,
+    })
+}
+
 fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
     Ok(IntegrationKey {
         id: id(&r.try_get::<String, _>("id")?)?,
@@ -692,6 +752,7 @@ fn integration_key_row(r: &SqliteRow) -> Result<IntegrationKey, StoreError> {
         redirect_uris: json(&r.try_get::<String, _>("redirect_uris")?)?,
         allowed_scopes: json(&r.try_get::<String, _>("allowed_scopes")?)?,
         created_at: from_millis(r.try_get("created_at")?)?,
+        disabled: r.try_get("disabled")?,
     })
 }
 
@@ -1085,10 +1146,16 @@ fn push_list_where(
         .push_bind(viewer.user.to_string())
         .push(")");
     if let Some(from) = f.from {
-        q.push(" AND last_status_at >= ").push_bind(millis(from));
+        q.push(" AND ")
+            .push(f.list_time())
+            .push(" >= ")
+            .push_bind(millis(from));
     }
     if let Some(to) = f.to {
-        q.push(" AND last_status_at < ").push_bind(millis(to));
+        q.push(" AND ")
+            .push(f.list_time())
+            .push(" < ")
+            .push_bind(millis(to));
     }
     if let Some(statuses) = &f.statuses {
         push_in(q, "status", statuses.iter().map(|s| s.as_str().to_owned()));
@@ -1480,9 +1547,12 @@ impl Tx for SqliteTx {
         Ok(())
     }
 
-    async fn memberships_for_user(&mut self, user: UserId) -> Result<Vec<Membership>, StoreError> {
+    async fn named_memberships(
+        &mut self,
+        user: UserId,
+    ) -> Result<Vec<(Membership, String)>, StoreError> {
         sqlx::query(
-            "SELECT m.user_id, m.account_id, m.is_default, m.role
+            "SELECT m.user_id, m.account_id, m.is_default, m.role, a.name
              FROM membership m JOIN account a ON a.id = m.account_id
              WHERE m.user_id = ?
              ORDER BY m.is_default DESC, a.name, a.id",
@@ -1491,7 +1561,7 @@ impl Tx for SqliteTx {
         .fetch_all(&mut *self.tx)
         .await?
         .iter()
-        .map(membership_row)
+        .map(|r| Ok((membership_row(r)?, r.try_get("name")?)))
         .collect()
     }
 
@@ -1605,8 +1675,8 @@ impl Tx for SqliteTx {
 
     async fn insert_integration_key(&mut self, k: &IntegrationKey) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO integration_key (id, account_id, name, redirect_uris, allowed_scopes, created_at, disabled)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(k.id.to_string())
         .bind(k.account_id.to_string())
@@ -1614,6 +1684,7 @@ impl Tx for SqliteTx {
         .bind(to_json(&k.redirect_uris))
         .bind(to_json(&k.allowed_scopes))
         .bind(millis(k.created_at))
+        .bind(k.disabled)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1632,6 +1703,37 @@ impl Tx for SqliteTx {
         .as_ref()
         .map(integration_key_row)
         .transpose()
+    }
+
+    async fn hold_integration_key(
+        &mut self,
+        key: IntegrationKeyId,
+    ) -> Result<Option<IntegrationKey>, StoreError> {
+        // A transaction here is the only one that writes.
+        self.get_integration_key(key).await
+    }
+
+    async fn set_integration_key_disabled(
+        &mut self,
+        key: IntegrationKeyId,
+        disabled: bool,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query("UPDATE integration_key SET disabled = ? WHERE id = ?")
+            .bind(disabled)
+            .bind(key.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        if disabled {
+            for table in ["console_ticket", "console_visit"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE client_id = ?"
+                )))
+                .bind(key.to_string())
+                .execute(&mut *self.tx)
+                .await?;
+            }
+        }
+        Ok(done.rows_affected() == 1)
     }
 
     async fn delete_integration_key(&mut self, key: IntegrationKeyId) -> Result<bool, StoreError> {
@@ -1850,6 +1952,497 @@ impl Tx for SqliteTx {
         )
         .await?;
         Ok(())
+    }
+
+    async fn insert_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        expiry: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_pending (id_hash, session_hash, expires_at, destination)
+             VALUES (?, ?, ?, 'console')",
+        )
+        .bind(request.to_vec())
+        .bind(binding.to_vec())
+        .bind(millis(expiry));
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(
+            "SELECT 1 FROM console_pending
+             WHERE id_hash = ? AND session_hash = ?
+             AND expires_at > ? AND destination = 'console'",
+        )
+        .bind(request.to_vec())
+        .bind(binding.to_vec())
+        .bind(millis(now));
+        Ok(q.fetch_optional(&mut *self.tx).await?.is_some())
+    }
+
+    async fn rebind_console_pending(
+        &mut self,
+        request: [u8; 32],
+        old: [u8; 32],
+        new: [u8; 32],
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(
+            "UPDATE console_pending SET session_hash = ?
+             WHERE id_hash = ? AND session_hash = ? AND destination = 'console'",
+        )
+        .bind(new.to_vec())
+        .bind(request.to_vec())
+        .bind(old.to_vec());
+        Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
+    }
+
+    async fn take_console_pending(
+        &mut self,
+        request: [u8; 32],
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<OffsetDateTime>, StoreError> {
+        let q = sqlx::query_scalar(
+            "DELETE FROM console_pending
+             WHERE id_hash = ? AND session_hash = ?
+             AND expires_at > ? AND destination = 'console' RETURNING expires_at",
+        )
+        .bind(request.to_vec())
+        .bind(binding.to_vec())
+        .bind(millis(now));
+        q.fetch_optional(&mut *self.tx)
+            .await?
+            .map(from_millis)
+            .transpose()
+    }
+
+    async fn hold_console_login(
+        &mut self,
+        binding: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<LoginSession>, StoreError> {
+        let q = sqlx::query(
+            "SELECT l.* FROM login_session l JOIN app_user u ON u.id = l.user_id
+             WHERE l.session_hash = ? AND l.expires_at > ?",
+        )
+        .bind(binding.to_vec())
+        .bind(millis(now));
+        q.fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(login_session_row)
+            .transpose()
+    }
+
+    async fn delete_console_grant(&mut self, secret: [u8; 32]) -> Result<bool, StoreError> {
+        Ok(
+            sqlx::query("DELETE FROM console_grant WHERE secret_hash = ?")
+                .bind(secret.to_vec())
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected()
+                == 1,
+        )
+    }
+
+    async fn insert_console_grant(
+        &mut self,
+        secret: [u8; 32],
+        grant: &ConsoleGrant,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_grant (secret_hash, scope, session_hash, user_id, account_id, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(secret.to_vec())
+        .bind(&grant.scope)
+        .bind(grant.session_hash.to_vec())
+        .bind(grant.user_id.to_string())
+        .bind(grant.account_id.map(|id| id.to_string()))
+        .bind(millis(grant.expires_at));
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_binding(&mut self, secret: [u8; 32]) -> Result<Option<[u8; 32]>, StoreError> {
+        sqlx::query_scalar("SELECT session_hash FROM console_grant WHERE secret_hash = ?")
+            .bind(secret.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .map(hash32)
+            .transpose()
+    }
+
+    async fn insert_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        file: &crate::ConsoleUpload,
+    ) -> Result<(), StoreError> {
+        self.insert_blob_meta(&file.meta).await?;
+        sqlx::query(
+            "INSERT INTO console_upload(handle_hash,actor_id,account_id,scope,envelope_id,
+             blob_id,name,file_extension,media_type,byte_count,expires_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(hash.to_vec())
+        .bind(key.actor.to_string())
+        .bind(key.account.to_string())
+        .bind(&key.scope)
+        .bind(file.envelope.map(|e| e.to_string()))
+        .bind(file.meta.id.to_string())
+        .bind(&file.name)
+        .bind(&file.extension)
+        .bind(&file.meta.content_type)
+        .bind(file.meta.size as i64)
+        .bind(millis(file.expires))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+    async fn console_upload(
+        &mut self,
+        key: &crate::ReceiptKey,
+        hash: [u8; 32],
+        now: OffsetDateTime,
+        consume: bool,
+    ) -> Result<Option<crate::ConsoleUpload>, StoreError> {
+        let sql = if consume {
+            "DELETE FROM console_upload WHERE handle_hash=? AND actor_id=? AND account_id=? AND scope=? AND expires_at>? RETURNING envelope_id,blob_id,name,file_extension,expires_at"
+        } else {
+            "SELECT envelope_id,blob_id,name,file_extension,expires_at FROM console_upload WHERE handle_hash=? AND actor_id=? AND account_id=? AND scope=? AND expires_at>?"
+        };
+        let Some(r) = sqlx::query(sql)
+            .bind(hash.to_vec())
+            .bind(key.actor.to_string())
+            .bind(key.account.to_string())
+            .bind(&key.scope)
+            .bind(millis(now))
+            .fetch_optional(&mut *self.tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = self
+            .get_blob_meta(key.account, id(&r.try_get::<String, _>(1)?)?)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(crate::ConsoleUpload {
+            envelope: r
+                .try_get::<Option<String>, _>(0)?
+                .as_deref()
+                .map(id)
+                .transpose()?,
+            meta,
+            name: r.try_get(2)?,
+            extension: r.try_get(3)?,
+            expires: from_millis(r.try_get(4)?)?,
+        }))
+    }
+    async fn staged_uploads(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<(u64, u64), StoreError> {
+        let (files, bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*),COALESCE(SUM(byte_count),0) FROM console_upload WHERE account_id=? AND actor_id=? AND scope=? AND expires_at>?",
+        )
+        .bind(key.account.to_string())
+        .bind(key.actor.to_string())
+        .bind(&key.scope)
+.bind(millis(now))
+.fetch_one(&mut *self.tx)
+        .await?;
+        Ok((files as u64, bytes as u64))
+    }
+    async fn expire_upload(
+        &mut self,
+        account: AccountId,
+        blob: BlobId,
+        now: OffsetDateTime,
+    ) -> Result<Option<BlobMeta>, StoreError> {
+        let removed = sqlx::query(
+            "DELETE FROM console_upload WHERE account_id=? AND blob_id=? AND expires_at<=?",
+        )
+        .bind(account.to_string())
+        .bind(blob.to_string())
+        .bind(millis(now))
+        .execute(&mut *self.tx)
+        .await?;
+        if removed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let meta = self.get_blob_meta(account, blob).await?;
+        delete_blob_row(&mut self.tx, account, blob).await?;
+        Ok(meta)
+    }
+    async fn console_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        now: OffsetDateTime,
+    ) -> Result<Option<crate::ConsoleReceipt>, StoreError> {
+        let row = sqlx::query(
+            "SELECT digest,result_kind,result_id,revision FROM console_receipt
+             WHERE actor_id=? AND account_id=? AND scope=? AND request_id=? AND expires_at>?",
+        )
+        .bind(key.actor.to_string())
+        .bind(key.account.to_string())
+        .bind(&key.scope)
+        .bind(&key.request)
+        .bind(millis(now))
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|r| {
+            Ok(crate::ConsoleReceipt {
+                digest: r.try_get(0)?,
+                kind: r.try_get(1)?,
+                id: r.try_get(2)?,
+                revision: r.try_get(3)?,
+            })
+        })
+        .transpose()
+    }
+    async fn save_receipt(
+        &mut self,
+        key: &crate::ReceiptKey,
+        row: &crate::ConsoleReceipt,
+        expires: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO console_receipt(actor_id,account_id,scope,request_id,digest,result_kind,result_id,revision,expires_at)
+             VALUES (?,?,?,?,?,?,?,?,?)
+             ON CONFLICT(actor_id,account_id,scope,request_id) DO UPDATE SET
+                digest=excluded.digest, result_kind=excluded.result_kind,
+                result_id=excluded.result_id, revision=excluded.revision,
+                expires_at=excluded.expires_at")
+        .bind(key.actor.to_string()).bind(key.account.to_string()).bind(&key.scope).bind(&key.request).bind(&row.digest).bind(&row.kind).bind(&row.id).bind(&row.revision).bind(millis(expires)).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+    async fn insert_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+        t: &crate::ConsoleTicket,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_ticket (ticket_hash, issuer_id, client_id, account_id, kind, target_id, settings, return_url, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(hash.to_vec())
+        .bind(t.issuer.to_string())
+        .bind(t.client.to_string())
+        .bind(t.account.to_string())
+        .bind(&t.kind)
+        .bind(t.target.map(|id| id.to_string()))
+        .bind(&t.settings)
+        .bind(&t.return_url)
+        .bind(millis(t.expires_at));
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn take_console_ticket(
+        &mut self,
+        hash: [u8; 32],
+    ) -> Result<Option<crate::ConsoleTicket>, StoreError> {
+        let row = sqlx::query("DELETE FROM console_ticket WHERE ticket_hash = ? RETURNING *")
+            .bind(hash.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?;
+        row.map(|r| {
+            Ok(crate::ConsoleTicket {
+                issuer: id(&r.try_get::<String, _>("issuer_id")?)?,
+                client: id(&r.try_get::<String, _>("client_id")?)?,
+                account: id(&r.try_get::<String, _>("account_id")?)?,
+                kind: r.try_get("kind")?,
+                target: r
+                    .try_get::<Option<String>, _>("target_id")?
+                    .map(|s| id(&s))
+                    .transpose()?,
+                settings: r.try_get("settings")?,
+                return_url: r.try_get("return_url")?,
+                expires_at: from_millis(r.try_get("expires_at")?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn insert_console_visit(&mut self, v: &crate::ConsoleVisit) -> Result<(), StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO console_visit ({VISIT_COLUMNS})
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )))
+        .bind(v.id.to_string())
+        .bind(v.secret_hash.to_vec())
+        .bind(v.issuer.to_string())
+        .bind(v.client.to_string())
+        .bind(v.account.to_string())
+        .bind(&v.kind)
+        .bind(v.target.map(|id| id.to_string()))
+        .bind(&v.settings)
+        .bind(&v.return_url)
+        .bind(&v.start_step)
+        .bind(&v.current_step)
+        .bind(millis(v.started_at))
+        .bind(millis(v.last_active_at));
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn hold_console_visit(
+        &mut self,
+        id: Uuid,
+    ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
+        sqlx::query(
+            "SELECT v.* FROM console_visit v
+             JOIN app_user u ON u.id = v.issuer_id JOIN integration_key k ON k.id = v.client_id
+             WHERE v.id = ? AND u.status = 'active' AND NOT k.disabled",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .as_ref()
+        .map(console_visit_row)
+        .transpose()
+    }
+
+    async fn touch_console_visit(
+        &mut self,
+        id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE console_visit SET last_active_at = ? WHERE id = ?")
+            .bind(millis(now))
+            .bind(id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn end_console_visit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+    ) -> Result<Option<crate::ConsoleVisit>, StoreError> {
+        sqlx::query("DELETE FROM console_visit WHERE id = ? AND secret_hash = ? RETURNING *")
+            .bind(id.to_string())
+            .bind(secret.to_vec())
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .as_ref()
+            .map(console_visit_row)
+            .transpose()
+    }
+
+    async fn set_visit_step(&mut self, id: Uuid, step: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE console_visit SET current_step = ? WHERE id = ?")
+            .bind(step)
+            .bind(id.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        deadline: OffsetDateTime,
+        redirect: &str,
+    ) -> Result<(), StoreError> {
+        let q = sqlx::query(
+            "INSERT INTO console_exit (visit_id, secret_hash, deadline, redirect)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(secret.to_vec())
+        .bind(millis(deadline))
+        .bind(redirect);
+        q.execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn console_exit(
+        &mut self,
+        id: Uuid,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<String>, StoreError> {
+        let q = sqlx::query_scalar(
+            "SELECT redirect FROM console_exit
+             WHERE visit_id = ? AND secret_hash = ? AND deadline > ?",
+        )
+        .bind(id.to_string())
+        .bind(secret.to_vec())
+        .bind(millis(now));
+        Ok(q.fetch_optional(&mut *self.tx).await?)
+    }
+
+    async fn append_console_access(
+        &mut self,
+        event: &crate::ConsoleAccess,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO console_access
+             (event_id, at, kind, outcome, actor_id, account_id, request_id,
+              visit_kind, affected_ids, owner_id, client_id, envelope_id, version)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(millis(event.at))
+        .bind(event.kind)
+        .bind(event.outcome)
+        .bind(event.actor.map(|id| id.to_string()))
+        .bind(event.account.map(|id| id.to_string()))
+        .bind(&event.request_id)
+        .bind(event.visit_kind)
+        .bind(event.affected_json()?)
+        .bind(event.owner.map(|id| id.to_string()))
+        .bind(event.client.map(|id| id.to_string()))
+        .bind(event.envelope.map(|id| id.to_string()))
+        .bind(event.version.map(u64_to_db).transpose()?)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn console_grant(
+        &mut self,
+        secret: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<ConsoleGrant>, StoreError> {
+        let q = sqlx::query(
+            "SELECT scope, session_hash, user_id, account_id, expires_at
+             FROM console_grant
+             WHERE secret_hash = ?
+             AND expires_at > ?",
+        )
+        .bind(secret.to_vec())
+        .bind(millis(now));
+        q.fetch_optional(&mut *self.tx)
+            .await?
+            .map(|r| {
+                Ok(ConsoleGrant {
+                    scope: r.try_get("scope")?,
+                    session_hash: hash32(r.try_get("session_hash")?)?,
+                    user_id: id(&r.try_get::<String, _>("user_id")?)?,
+                    account_id: r
+                        .try_get::<Option<String>, _>("account_id")?
+                        .as_deref()
+                        .map(id)
+                        .transpose()?,
+                    expires_at: from_millis(r.try_get("expires_at")?)?,
+                })
+            })
+            .transpose()
     }
 
     async fn insert_auth_request(&mut self, a: &AuthRequest) -> Result<(), StoreError> {
@@ -2169,6 +2762,40 @@ impl Tx for SqliteTx {
             .execute(&mut *self.tx)
             .await?
             .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_pending WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_exit WHERE deadline <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        deleted += sqlx::query("DELETE FROM console_ticket WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
+        // For as long after its end somebody can ask for the way back.
+        let since = |life: time::Duration| (life + crate::VISIT_EXIT).whole_seconds() * 1000;
+        let ended = sqlx::query(
+            "DELETE FROM console_visit WHERE started_at <= ? OR last_active_at <= ? RETURNING *",
+        )
+        .bind(now - since(crate::VISIT_LIMIT))
+        .bind(now - since(crate::VISIT_IDLE))
+        .fetch_all(&mut *self.tx)
+        .await?;
+        for row in &ended {
+            let event = console_visit_row(row)?.timed_out();
+            self.append_console_access(&event).await?;
+            deleted += 1;
+        }
+        deleted += sqlx::query("DELETE FROM console_receipt WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
         deleted += sqlx::query(
             "DELETE FROM refresh_token WHERE expires_at <= ? OR revoked_at IS NOT NULL",
         )
@@ -2234,13 +2861,23 @@ impl Tx for SqliteTx {
         .transpose()
     }
 
-    async fn update_with_policy(
+    async fn edit_revision(
+        &mut self,
+        account: AccountId,
+        id: EnvelopeId,
+        viewer: &Viewer,
+    ) -> Result<Option<u64>, StoreError> {
+        sqlx::query("SELECT edit_revision FROM envelope WHERE account_id=? AND id=? AND (? OR sender_user_id=?)").bind(account.to_string()).bind(id.to_string()).bind(viewer.admin).bind(viewer.user.to_string()).fetch_optional(&mut *self.tx).await?.map(|row|u64_from_db(row.try_get("edit_revision")?)).transpose()
+    }
+
+    async fn update_versioned(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         e: &EnvelopeRow,
         expected: u64,
         policy: Option<&crate::WorkflowRow>,
+        edited: Option<OffsetDateTime>,
     ) -> Result<bool, StoreError> {
         check_account(e.account_id, account)?;
         let done = sqlx::query(
@@ -2249,6 +2886,9 @@ impl Tx for SqliteTx {
                 completed_at = ?, declined_at = ?, voided_at = ?, last_status_at = ?,
                 email_subject = ?, email_blurb = ?, current_routing_order = ?,
                 voided_reason = ?, purge_state = ?, transform_pdf_fields = ?,
+                edit_revision = edit_revision + ?,
+                edit_changed_at = CASE WHEN edit_changed_at > ? THEN edit_changed_at
+                    ELSE COALESCE(?, edit_changed_at) END,
                 version = version + 1
              WHERE account_id = ? AND id = ? AND version = ?
                AND (? OR sender_user_id = ?)",
@@ -2268,6 +2908,9 @@ impl Tx for SqliteTx {
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
+        .bind(i64::from(edited.is_some()))
+        .bind(opt_millis(edited))
+        .bind(opt_millis(edited))
         .bind(account.to_string())
         .bind(e.id.to_string())
         .bind(u64_to_db(expected)?)
@@ -2511,6 +3154,29 @@ impl Tx for SqliteTx {
         let done = bind_visible(q, account, envelope, viewer)
             .bind(&source)
             .bind(&source)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn order_document(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        document_id: u32,
+        order: u32,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE document SET doc_order = ?
+             WHERE envelope_id = ? AND document_id = ?
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = document.envelope_id AND {VISIBLE})"
+        )))
+        .bind(i64::from(order))
+        .bind(envelope.to_string())
+        .bind(i64::from(document_id));
+        let done = bind_visible(q, account, envelope, viewer)
             .execute(&mut *self.tx)
             .await?;
         Ok(done.rows_affected() == 1)
@@ -2809,15 +3475,51 @@ impl Tx for SqliteTx {
         .collect()
     }
 
+    async fn next_people(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        ids: &[EnvelopeId],
+    ) -> Result<Vec<(EnvelopeId, String)>, StoreError> {
+        let mut q = QueryBuilder::<Sqlite>::new(
+            "SELECT e.id, r.name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
+             WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
+             AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
+             AND e.account_id = ",
+        );
+        q.push_bind(account.to_string())
+            .push(" AND (")
+            .push_bind(viewer.admin)
+            .push(" OR e.sender_user_id = ")
+            .push_bind(viewer.user.to_string())
+            .push(")");
+        push_in(&mut q, "e.id", ids.iter().map(ToString::to_string));
+        q.push(" ORDER BY e.id, r.recipient_id");
+        q.build()
+            .fetch_all(&mut *self.tx)
+            .await?
+            .iter()
+            .map(|r| Ok((id(&r.try_get::<String, _>("id")?)?, r.try_get("name")?)))
+            .collect()
+    }
+
     async fn list_envelopes(
         &mut self,
         account: AccountId,
         viewer: &Viewer,
         filter: &EnvelopeFilter,
     ) -> Result<(Vec<EnvelopeRow>, u64), StoreError> {
-        let mut q = QueryBuilder::<Sqlite>::new(format!("SELECT {ENVELOPE_COLUMNS} FROM envelope"));
+        let mut q = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT {ENVELOPE_COLUMNS}, {} AS changed_at FROM envelope",
+            filter.list_time()
+        ));
         push_list_where(&mut q, account, viewer, filter);
-        q.push(" ORDER BY last_status_at, id LIMIT ")
+        if filter.newest_first {
+            q.push(" ORDER BY changed_at DESC");
+        } else {
+            q.push(" ORDER BY last_status_at");
+        }
+        q.push(", id LIMIT ")
             .push_bind(i64::from(filter.count))
             .push(" OFFSET ")
             .push_bind(i64::from(filter.start));
@@ -2826,7 +3528,13 @@ impl Tx for SqliteTx {
             .fetch_all(&mut *self.tx)
             .await?
             .iter()
-            .map(envelope_row)
+            .map(|r| {
+                let mut row = envelope_row(r)?;
+                if filter.newest_first {
+                    row.last_status_at = from_millis(r.try_get("changed_at")?)?;
+                }
+                Ok::<_, StoreError>(row)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         // `BEGIN IMMEDIATE` holds the write lock, so the count sees the same
         // rows as the list.
@@ -3372,6 +4080,29 @@ impl Tx for SqliteTx {
             delete_unplaced_source(&mut self.tx, envelope, &now).await?;
         }
         Ok(done)
+    }
+
+    async fn move_tab(
+        &mut self,
+        account: AccountId,
+        viewer: &Viewer,
+        envelope: EnvelopeId,
+        tab_id: TabId,
+        recipient_id: u32,
+    ) -> Result<bool, StoreError> {
+        let q = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tab SET recipient_id = ?
+             WHERE envelope_id = ? AND tab_id = ? AND origin = 'fixed'
+               AND EXISTS (SELECT 1 FROM envelope e
+                           WHERE e.id = tab.envelope_id AND {VISIBLE})"
+        )))
+        .bind(i64::from(recipient_id))
+        .bind(envelope.to_string())
+        .bind(tab_id.to_string());
+        let done = bind_visible(q, account, envelope, viewer)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(done.rows_affected() == 1)
     }
 
     async fn delete_tab(

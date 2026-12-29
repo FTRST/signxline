@@ -191,6 +191,18 @@ pub enum IntegrationKeyCommand {
         #[arg(long)]
         scope: Vec<String>,
     },
+    /// Refuses the key: no new tokens, and what it opened in the console
+    /// ends. Access tokens already given out last until they expire. During
+    /// an upgrade it counts once every server has been replaced.
+    Disable {
+        #[arg(long)]
+        key: IntegrationKeyId,
+    },
+    /// Lets a disabled key in again.
+    Enable {
+        #[arg(long)]
+        key: IntegrationKeyId,
+    },
     /// Manages the key's client secrets.
     Secret {
         #[command(subcommand)]
@@ -653,6 +665,12 @@ async fn integration_key(app: &App, command: IntegrationKeyCommand) -> Result<()
                 .map_err(Failure::other)?;
             println!("{id}");
         }
+        IntegrationKeyCommand::Disable { key } => admin::set_key_disabled(app, key, true)
+            .await
+            .map_err(Failure::other)?,
+        IntegrationKeyCommand::Enable { key } => admin::set_key_disabled(app, key, false)
+            .await
+            .map_err(Failure::other)?,
         IntegrationKeyCommand::Secret {
             command: SecretCommand::Add { key },
         } => {

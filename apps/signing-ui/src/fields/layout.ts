@@ -1,3 +1,4 @@
+import { scale } from "../../../page-layout/index.ts";
 import type { Content, Field, Place } from "../api.ts";
 
 interface Item {
@@ -24,13 +25,10 @@ export function sheets(content: Content) {
 type Sheet = ReturnType<typeof sheets>[number];
 
 export function layout(sheet: Sheet, width: number) {
-  const scale = width / sheet.width;
-  const height = sheet.height * scale;
+  const factor = width / sheet.width;
+  const height = sheet.height * factor;
   const targets = sheet.items.map(({ field, place }) => {
-    const left = place.x * scale;
-    const top = place.y * scale;
-    const w = place.width * scale;
-    const h = place.height * scale;
+    const { x: left, y: top, width: w, height: h } = scale(place, factor);
     let before = Math.min(left, Math.max(0, (24 - w) / 2));
     let after = Math.min(width - left - w, Math.max(0, (24 - w) / 2));
     let above = Math.min(top, Math.max(0, (24 - h) / 2));
@@ -44,13 +42,13 @@ export function layout(sheet: Sheet, width: number) {
       const dy = other.y - place.y;
       const gapX = dx >= 0 ? dx - place.width : -dx - other.width;
       const gapY = dy >= 0 ? dy - place.height : -dy - other.height;
-      if (Math.max(gapX, gapY) * scale >= 24) continue;
+      if (Math.max(gapX, gapY) * factor >= 24) continue;
       if (gapX >= gapY && gapX >= 0) {
-        if (dx > 0) after = Math.min(after, gapX * scale / 2);
-        else before = Math.min(before, gapX * scale / 2);
+        if (dx > 0) after = Math.min(after, gapX * factor / 2);
+        else before = Math.min(before, gapX * factor / 2);
       } else if (gapY >= 0) {
-        if (dy > 0) below = Math.min(below, gapY * scale / 2);
-        else above = Math.min(above, gapY * scale / 2);
+        if (dy > 0) below = Math.min(below, gapY * factor / 2);
+        else above = Math.min(above, gapY * factor / 2);
       }
     }
     const style = {
@@ -61,18 +59,13 @@ export function layout(sheet: Sheet, width: number) {
       "--cx": `${w / 2}px`,
       "--cy": `${h / 2}px`,
       // A point of the PDF, as large as the page is shown.
-      "--point": `${scale}px`,
+      "--point": `${factor}px`,
       "--column": `${width}px`,
       "--room": `${width - left}px`,
     };
     return { field, place, style };
   });
   return { ...sheet, height, targets };
-}
-
-export function imageWidth(width: number, ratio: number) {
-  const pixels = width * ratio;
-  return pixels <= 480 ? 480 : pixels <= 960 ? 960 : 1600;
 }
 
 export function clipped(width: number, height: number, scrollWidth: number, scrollHeight: number) {

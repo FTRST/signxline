@@ -32,7 +32,7 @@
 //! added, replaced or deleted clears of the draft's preparation is
 //! `write.rs`'s (spec §9.2).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -44,7 +44,9 @@ use serde::Serialize;
 use signxline_convert::Converter;
 use signxline_core::envelope::{CALLER_ID_MAX, EnvelopeStatus, caller_id};
 use signxline_core::{AccountId, EnvelopeId};
-use signxline_store::{BlobMeta, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer};
+use signxline_store::{
+    BlobMeta, ConsoleUpload, DocumentRow, EnvelopePrepRow, EnvelopeRow, PageRow, Tx, Viewer,
+};
 
 use crate::envelopes::{
     assigned_recipients, client_ip, optional_json_body, path_envelope_id, path_param, store_error,
@@ -692,7 +694,7 @@ fn put(
         outcomes.push(Ok(document_response(&row)));
         change.documents.push(DocumentWrite::Put {
             row,
-            meta: Box::new(meta.clone()),
+            meta: Some(Box::new(meta.clone())),
             flags: spec.flags,
         });
     }
@@ -743,6 +745,105 @@ fn next_row(
         sha256: meta.sha256,
         source: None,
     })
+}
+
+/// One change of a draft's documents from the console.
+pub(crate) enum FileEdit {
+    Add(ConsoleUpload),
+    Replace(u32, ConsoleUpload),
+    Remove(u32),
+    /// The IDs in their new order.
+    Order(Vec<u32>),
+}
+
+/// Adds `edits` to `change`, in order. `change` is of `fresh`.
+pub(crate) fn edit_files<T>(
+    state: &ApiState,
+    fresh: &Fresh,
+    edits: Vec<FileEdit>,
+    change: &mut Change<T>,
+) -> Result<(), ApiError> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    fresh.check_documents_open()?;
+    let mut rows = fresh.documents.clone();
+    // A removed document's ID isn't given to another one of the same batch.
+    let mut last = rows.iter().map(|row| row.document_id).max().unwrap_or(0);
+    let place = |rows: &[DocumentRow], id: u32| {
+        rows.iter()
+            .position(|row| row.document_id == id)
+            .ok_or(ApiError::DocumentDoesNotExist { document_id: id })
+    };
+    for edit in edits {
+        let (at, file) = match edit {
+            FileEdit::Remove(id) => {
+                place(&fresh.documents, id)?;
+                rows.remove(place(&rows, id)?);
+                change.audit_item("delete_document", DOCUMENT_ID_DETAIL, id);
+                change.documents.push(DocumentWrite::Delete(id));
+                continue;
+            }
+            FileEdit::Order(ids) => {
+                let known: BTreeSet<u32> = rows.iter().map(|row| row.document_id).collect();
+                if ids.len() != rows.len() || BTreeSet::from_iter(ids.iter().copied()) != known {
+                    return Err(ApiError::InvalidRequestParameter);
+                }
+                for (document_id, order) in ids.into_iter().zip(1..) {
+                    let at = place(&rows, document_id)?;
+                    if rows[at].order != order {
+                        rows[at].order = order;
+                        change.audit_item("order_document", DOCUMENT_ID_DETAIL, document_id);
+                        let write = DocumentWrite::Order { document_id, order };
+                        change.documents.push(write);
+                    }
+                }
+                continue;
+            }
+            FileEdit::Replace(id, file) => {
+                place(&fresh.documents, id)?;
+                (Some(place(&rows, id)?), file)
+            }
+            FileEdit::Add(file) => (None, file),
+        };
+        if at.is_none() && rows.len() >= MAX_ITEMS {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        let document_id = match at {
+            Some(at) => rows[at].document_id,
+            None => {
+                last += 1;
+                last
+            }
+        };
+        if document_id > CALLER_ID_MAX {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        let spec = Spec {
+            document_id,
+            name: Some(file.name),
+            file_extension: file.extension,
+            order: None,
+            flags: None,
+        };
+        let row = next_row(&spec, &file.meta, fresh.envelope.id, &rows, at)?;
+        match at {
+            Some(at) => rows[at] = row.clone(),
+            None => rows.push(row.clone()),
+        }
+        let action = if at.is_some() {
+            "replace_document"
+        } else {
+            "add_document"
+        };
+        change.audit_item(action, DOCUMENT_ID_DETAIL, document_id);
+        change.documents.push(DocumentWrite::Put {
+            row,
+            meta: None,
+            flags: None,
+        });
+    }
+    check_sum(state, rows.iter().map(|row| row.size))
 }
 
 /// Deletes the documents of `items` that the envelope has.

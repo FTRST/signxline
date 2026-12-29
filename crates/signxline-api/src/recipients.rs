@@ -249,6 +249,17 @@ pub struct RecipientInput {
 }
 
 impl RecipientInput {
+    /// What the console says of a person.
+    pub(crate) fn person(name: String, email: String, order: u32, code: Option<String>) -> Self {
+        RecipientInput {
+            name: Some(name),
+            email: Some(email),
+            routing_order: Some(order.to_string()),
+            access_code: code,
+            ..RecipientInput::default()
+        }
+    }
+
     /// What only a guest who signs in person has, checked.
     fn check_hosted(&self) -> Result<(), ApiError> {
         if !self.hosted {
@@ -2005,6 +2016,79 @@ fn decide<'a>(item: &'a UpdateItem, fresh: &'a Fresh) -> Result<Decided<'a>, Api
         Ok(own) => Ok(Decided::Change(row, own)),
         Err(e) => Err(e.clone()),
     }
+}
+
+/// One change of a draft's people from the console.
+pub(crate) enum PersonEdit {
+    /// `None`: a new person. The code is hashed already.
+    Put(
+        Option<u32>,
+        RecipientKind,
+        Box<RecipientInput>,
+        Option<Secret>,
+    ),
+    Remove(u32),
+}
+
+/// Adds `edits` to `change`, in order. `change` is of `fresh`, a draft. Each
+/// person is named once at most.
+pub(crate) fn edit_people(
+    fresh: &Fresh,
+    edits: Vec<PersonEdit>,
+    change: &mut Change<()>,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    // A removed person's ID isn't given to somebody else.
+    let ids = fresh.recipients.iter().map(|row| row.recipient_id);
+    let mut last = ids.max().unwrap_or(0);
+    let mut seen = HashSet::new();
+    for edit in edits {
+        let (id, kind, mut input, hash) = match edit {
+            PersonEdit::Remove(recipient_id) => {
+                known(fresh, recipient_id)?;
+                if !seen.insert(recipient_id) {
+                    return Err(ApiError::InvalidRequestParameter);
+                }
+                let action = Action::RemoveRecipient { recipient_id };
+                change.take(step(&change.state, &action, now)??);
+                change.recipients_removed.push(recipient_id);
+                continue;
+            }
+            PersonEdit::Put(id, kind, input, hash) => (id, kind, input, hash),
+        };
+        // An answer says this in place of a code.
+        if input.access_code.as_deref() == Some(OMITTED) {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        let Some(recipient_id) = id else {
+            last += 1;
+            input.recipient_id = Some(last.to_string());
+            let row = new_row(fresh.envelope.id, check_one(kind, *input)?, hash)?;
+            add_row(change, &row, now)??;
+            continue;
+        };
+        let row = known(fresh, recipient_id)?;
+        if row.kind != kind || !seen.insert(recipient_id) {
+            return Err(ApiError::InvalidRequestParameter);
+        }
+        let (mut own, _) = check_change(recipient_id, *input)?;
+        if let Some(hash) = hash {
+            own.access_code = CodeChange::Set(hash);
+        }
+        let action = Action::ChangeRecipient {
+            recipient_id,
+            routing_order: own.routing_order.filter(|n| *n != row.routing_order),
+        };
+        let next = step(&change.state, &action, now)??;
+        let after = own.applied_to(row);
+        if after != *row {
+            change.recipients_changed.push(after.clone());
+        }
+        if after != *row || next.state != change.state {
+            change.take(next);
+        }
+    }
+    Ok(())
 }
 
 /// Removes the recipients of `items` that can be removed.

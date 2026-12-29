@@ -261,7 +261,7 @@ fn check_amount(field: &Field, text: &str) -> Result<(), ValueError> {
 }
 
 /// A day of the calendar as `MM/dd/yyyy`, from the year 1 on.
-fn is_date(text: &str) -> bool {
+pub fn is_date(text: &str) -> bool {
     let parts: Vec<&str> = text.split('/').collect();
     let &[month, day, year] = parts.as_slice() else {
         return false;
