@@ -114,20 +114,29 @@ pub struct Field {
 }
 
 impl Field {
+    /// The export value of the choice that is shown, which need not be one of
+    /// the options. Of several selected ones it is the first.
+    pub fn export(&self) -> Option<&str> {
+        let Kind::Choice { options, .. } = &self.kind else {
+            return None;
+        };
+        let value = self.value.as_deref()?;
+        // The whole value first: one option can have several lines.
+        if options.iter().any(|option| option.export == value) {
+            return Some(value);
+        }
+        Some(value.split_once('\n').map_or(value, |(first, _)| first))
+    }
+
     /// The text that is drawn for the field's value. Of several selected
     /// choices it is the first.
     pub fn shown(&self) -> Option<&str> {
-        let value = self.value.as_deref()?;
         let text = match &self.kind {
-            Kind::Text { .. } => value,
+            Kind::Text { .. } => self.value.as_deref()?,
             Kind::Choice { options, .. } => {
-                let shown = |export: &str| {
-                    let chosen = options.iter().find(|option| option.export == export);
-                    chosen.map(|option| option.display.as_str())
-                };
-                let first = value.split_once('\n').map_or(value, |(first, _)| first);
-                // The whole value first: one option can have several lines.
-                shown(value).or_else(|| shown(first)).unwrap_or(first)
+                let export = self.export()?;
+                let chosen = options.iter().find(|option| option.export == export);
+                chosen.map_or(export, |option| option.display.as_str())
             }
             Kind::CheckBox { .. } | Kind::Radio { .. } | Kind::Signature => return None,
         };

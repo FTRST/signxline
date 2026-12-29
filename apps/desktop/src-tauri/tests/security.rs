@@ -5,16 +5,26 @@
 //! Only debug builds of Tauri name the missing permission in a refusal, so these
 //! tests don't pass with `--release`.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
+use lopdf::{Document, Object, dictionary};
 use serde_json::{Value, json};
+use signxline_desktop_lib::Hooks;
+use signxline_desktop_lib::dialogs::Dialogs;
+use signxline_desktop_lib::worker::WORKER_FLAG;
+use signxline_desktop_lib::workers::{Deadlines, WorkerCommand};
 use tauri::ipc::{CallbackFn, CapabilityBuilder, InvokeBody};
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
 use tauri::utils::config::{AppDirectoriesOverride, AppDirectoryOverrides};
 use tauri::webview::InvokeRequest;
-use tauri::{App, Config, Context, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    App, AppHandle, Config, Context, Manager, Runtime, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 use tempfile::TempDir;
 
 const OWN_ADDRESS: &str = if cfg!(windows) {
@@ -228,6 +238,48 @@ static LOGS: LazyLock<PathBuf> = LazyLock::new(|| {
     dir
 });
 
+/// A file with one empty Letter page.
+fn one_page() -> Vec<u8> {
+    let mut file = Document::with_version("1.7");
+    let tree = file.new_object_id();
+    let page = file.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => tree,
+        "MediaBox" => [0, 0, 612, 792].map(Object::from).to_vec(),
+    });
+    let kids = dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page.into()] };
+    file.set_object(tree, kids);
+    let root = file.add_object(dictionary! { "Type" => "Catalog", "Pages" => tree });
+    file.trailer.set("Root", root);
+    let mut bytes = Vec::new();
+    file.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+/// Dialogs that show nothing: the person always chooses this file.
+struct TestDialogs {
+    pdf: PathBuf,
+}
+
+impl<R: Runtime> Dialogs<R> for TestDialogs {
+    fn pick_pdf(&self, _app: &AppHandle<R>) -> Option<PathBuf> {
+        Some(self.pdf.clone())
+    }
+}
+
+/// The built app as the worker, with deadlines that are long enough for any
+/// machine.
+fn hooks(pdf: PathBuf) -> Hooks<MockRuntime> {
+    Hooks {
+        worker: WorkerCommand {
+            program: env!("CARGO_BIN_EXE_signxline-desktop").into(),
+            args: vec![OsString::from(WORKER_FLAG)],
+        },
+        deadlines: Deadlines::all(Duration::from_secs(600)),
+        dialogs: Arc::new(TestDialogs { pdf }),
+    }
+}
+
 struct TestApp {
     app: App<MockRuntime>,
     /// The addresses that would have been opened in the browser.
@@ -293,10 +345,13 @@ impl TestApp {
 
         let opened = Arc::new(Mutex::new(Vec::new()));
         let recorder = opened.clone();
-        let builder = signxline_desktop_lib::configure(mock_builder(), move |_, url| {
+        let open_url = move |_: &AppHandle<MockRuntime>, url: &str| {
             recorder.lock().unwrap().push(url.to_owned());
             true
-        });
+        };
+        let pdf = dir.path().join("test-form.pdf");
+        fs::write(&pdf, one_page()).unwrap();
+        let builder = signxline_desktop_lib::configure(mock_builder(), open_url, hooks(pdf));
 
         // One after the other, so that nothing is logged while the first app
         // sets the log.
@@ -361,11 +416,18 @@ fn call(
         })
 }
 
+/// Arguments that every command takes when all are called in the order of the
+/// list: a document is open once `open_document` was called.
 fn args(command: &str) -> Value {
     match command {
+        "close_document" => json!({ "force": false }),
         "page_error" => json!({ "text": "from a test" }),
+        "page_image" => json!({ "page": 1, "width": 100 }),
         "set_auto_check" => json!({ "enabled": true }),
+        "set_signature" => json!({ "which": "signature", "png": [1, 2, 3] }),
+        "set_values" => json!({ "document": 1, "values": { "fields": {}, "placed": [] } }),
         "install_update" => json!({ "version": "1.3.0" }),
+        "watch" => json!({ "channel": "__CHANNEL__:7" }),
         _ => json!({}),
     }
 }
@@ -399,6 +461,56 @@ fn commands_answer() {
     // It is saved, and in the test's own folder.
     let file = fs::read_to_string(app.config_dir.join("settings.json")).unwrap();
     assert!(file.contains(r#""auto_check": false"#), "{file}");
+}
+
+#[test]
+fn document_commands_answer() {
+    let app = TestApp::start();
+    let no_document = Err(r#"{"kind":"noDocument"}"#.to_owned());
+    assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+    let image = json!({ "page": 1, "width": 100 });
+    assert_eq!(app.call("page_image", image.clone()), no_document);
+
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let view = app.call("document", json!({})).unwrap();
+    // The name without its folder.
+    assert_eq!(view["name"], json!("test-form.pdf"));
+    assert_eq!(view["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(view["unsaved"], json!(false));
+    let png = app.call("page_image", image).unwrap();
+    let start = json!([0x89, 0x50, 0x4E, 0x47]);
+    assert_eq!(png.as_array().unwrap()[..4], start.as_array().unwrap()[..]);
+
+    // What can't be read is refused without quoting it.
+    assert_eq!(view["id"], json!(1));
+    let bad = json!({ "fields": { "a": "secret-value-1" }, "placed": [] });
+    let bad = json!({ "document": 1, "values": bad });
+    let refused = Err(r#"{"kind":"refused"}"#.to_owned());
+    assert_eq!(app.call("set_values", bad), refused);
+
+    let check = json!({
+        "page": 1,
+        "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
+        "kind": "check",
+    });
+    let values = json!({ "document": 1, "values": { "fields": {}, "placed": [check] } });
+    assert_eq!(app.call("set_values", values), Ok(Value::Null));
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("unsaved")));
+    let close = |force: bool| app.call("close_document", json!({ "force": force }));
+    assert_eq!(close(false), Ok(json!("unsaved")));
+    assert_eq!(close(true), Ok(json!("closed")));
+    assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+
+    let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
+    for end in [
+        "page_image failed: NoDocument",
+        "set_values failed: Refused",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
+    for content in ["test-form", "secret-value-1"] {
+        assert!(!log.contains(content), "{content} is in the log");
+    }
 }
 
 #[test]
@@ -500,6 +612,19 @@ fn plugin_commands_are_refused() {
     let app = TestApp::start_with_updater();
     // The arguments are wrong, so that nothing happens when the call is allowed.
     for (command, name, permission, args) in [
+        // Without their options, neither dialog is even made.
+        (
+            "plugin:dialog|open",
+            "dialog.open",
+            "dialog:allow-open",
+            json!({}),
+        ),
+        (
+            "plugin:dialog|save",
+            "dialog.save",
+            "dialog:allow-save",
+            json!({}),
+        ),
         (
             "plugin:opener|open_url",
             "opener.open_url",

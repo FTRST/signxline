@@ -1,0 +1,1821 @@
+//! The open document: what the person filled in and placed, and whether that is
+//! saved (Plan 4.2 spec §3 and §7.1).
+//!
+//! The app keeps the prepared file and the values. The page gets a name without
+//! a folder, sizes, fields and images, and never a path or the bytes of a file.
+//! No `Debug` here shows a name, a value or an image, only how much there is.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use same_file::Handle;
+use serde::{Deserialize, Serialize};
+
+use crate::commands::one_line;
+use crate::items::{Field, Kind, PageSize, Rect};
+use crate::worker_protocol::{Answer, CAP, Reason, Reply, Request, WorkerFailure};
+use crate::workers::{Deadline, Workers};
+
+/// The most bytes of a file, which goes to the worker in one frame.
+const MAX_BYTES: u64 = CAP;
+/// The most bytes of the signature's PNG, and of the initials'.
+const MAX_IMAGE: usize = 4 << 20;
+/// The most characters of a file name that the page gets.
+const MAX_NAME_CHARS: usize = 255;
+/// How far a placed item may lie over the edge of its page, in points: as far as
+/// the PDF engine allows.
+const SLACK: f64 = 0.01;
+
+/// One variant for each message that the person can get. The display form is the
+/// name only, so it can be logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum DocumentError {
+    #[error("Password")]
+    Password,
+    #[error("Signed")]
+    Signed,
+    #[error("Damaged")]
+    Damaged,
+    #[error("TooLarge")]
+    TooLarge,
+    #[error("TooComplex")]
+    TooComplex,
+    #[error("Layers")]
+    Layers,
+    /// A field or an annotation.
+    #[error("CannotDraw")]
+    CannotDraw,
+    /// The system doesn't let the app read the file.
+    #[error("Unreadable")]
+    Unreadable,
+    /// The worker didn't answer.
+    #[error("Crashed")]
+    Crashed,
+    #[error("NoDocument")]
+    NoDocument,
+    /// The page asked for something that can't be, such as a page that isn't
+    /// there.
+    #[error("Refused")]
+    Refused,
+    /// An update is replacing the app, which then starts again.
+    #[error("Updating")]
+    Updating,
+}
+
+impl From<WorkerFailure> for DocumentError {
+    fn from(failure: WorkerFailure) -> Self {
+        let WorkerFailure::Refused(reason) = failure else {
+            return Self::Crashed;
+        };
+        match reason {
+            Reason::Password => Self::Password,
+            Reason::Signed => Self::Signed,
+            Reason::Damaged => Self::Damaged,
+            Reason::TooLarge => Self::TooLarge,
+            Reason::TooComplex => Self::TooComplex,
+            Reason::Layers => Self::Layers,
+            Reason::CannotDraw => Self::CannotDraw,
+            // Only a build has items, and none is asked for here.
+            Reason::Unusable { .. } => Self::Crashed,
+        }
+    }
+}
+
+/// The error itself isn't kept, because it could name the file.
+impl From<io::Error> for DocumentError {
+    fn from(_: io::Error) -> Self {
+        Self::Unreadable
+    }
+}
+
+/// What became of a request to open a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum OpenOutcome {
+    Opened,
+    /// The person chose no file.
+    Cancelled,
+    /// There is unsaved work, which stays as it is.
+    Unsaved,
+}
+
+/// What became of a request to close the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CloseOutcome {
+    Closed,
+    /// There is unsaved work, which stays as it is.
+    Unsaved,
+    /// A copy is being written.
+    Saving,
+}
+
+/// The two images that the person makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Which {
+    Signature,
+    Initials,
+}
+
+// ------------------------------------------------------------------ values
+
+/// The value of a group of fields.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum FieldValue {
+    Text(String),
+    /// The state that is on, of check boxes and of radio buttons alike: every
+    /// button of the group with this state is on and all others are off, as in
+    /// other PDF programs.
+    Button(Option<String>),
+    /// The export value of the option.
+    Choice(Option<String>),
+    /// Whether the signature is drawn there.
+    Signature(bool),
+}
+
+/// The name of the variant only.
+impl fmt::Debug for FieldValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Text(_) => "Text",
+            Self::Button(_) => "Button",
+            Self::Choice(_) => "Choice",
+            Self::Signature(_) => "Signature",
+        })
+    }
+}
+
+impl FieldValue {
+    /// What the file has at one place of a field.
+    fn of(field: &Field) -> Self {
+        match &field.kind {
+            Kind::Text { .. } => Self::Text(field.value.clone().unwrap_or_default()),
+            Kind::CheckBox { on_state, checked } | Kind::Radio { on_state, checked } => {
+                Self::Button(checked.then(|| on_state.clone()))
+            }
+            Kind::Choice { .. } => {
+                let export = field.export().filter(|export| !export.is_empty());
+                Self::Choice(export.map(str::to_owned))
+            }
+            // One that is signed isn't opened.
+            Kind::Signature => Self::Signature(false),
+        }
+    }
+
+    /// What the file has for a group. `None` if its places aren't of one kind:
+    /// one name is one field in a PDF.
+    fn of_group(group: &[&Field]) -> Option<Self> {
+        let mut values = group.iter().map(|field| Self::of(field));
+        let mut found = values.next()?;
+        for value in values {
+            if !value.is_like(&found) {
+                return None;
+            }
+            if found.is_empty() {
+                found = value;
+            }
+        }
+        Some(found)
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        mem::discriminant(self) == mem::discriminant(other)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Button(state) => state.is_none(),
+            Self::Choice(export) => export.is_none(),
+            Self::Signature(is_drawn) => !is_drawn,
+        }
+    }
+
+    /// Whether a group whose value in the file is `own` can have this one.
+    fn is_allowed(&self, own: &Self, group: &[&Field]) -> bool {
+        // Whatever the file has can stay, also a text that is too long.
+        if self == own {
+            return true;
+        }
+        if !self.is_like(own) || group.iter().any(|field| field.read_only) {
+            return false;
+        }
+        match self {
+            Self::Text(text) => {
+                let lengths = group.iter().filter_map(|field| match field.kind {
+                    Kind::Text { max_length, .. } => max_length,
+                    _ => None,
+                });
+                let shortest = lengths.min();
+                shortest.is_none_or(|most| text.chars().count() as u64 <= u64::from(most))
+            }
+            Self::Button(None) | Self::Choice(None) | Self::Signature(_) => true,
+            Self::Button(Some(state)) => group.iter().any(|field| match &field.kind {
+                Kind::CheckBox { on_state, .. } | Kind::Radio { on_state, .. } => on_state == state,
+                _ => false,
+            }),
+            Self::Choice(Some(export)) => group.iter().any(|field| match &field.kind {
+                Kind::Choice { options, .. } => {
+                    options.iter().any(|option| option.export == *export)
+                }
+                _ => false,
+            }),
+        }
+    }
+}
+
+/// Everything that the person filled in and placed. The page always sends all of
+/// it.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Values {
+    /// By the group of the field.
+    pub(crate) fields: BTreeMap<String, FieldValue>,
+    /// In the order in which they are drawn.
+    pub(crate) placed: Vec<Placed>,
+}
+
+/// The numbers only: a group has the name of its field in it.
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Values")
+            .field("fields", &self.fields.len())
+            .field("placed", &self.placed.len())
+            .finish()
+    }
+}
+
+/// An item that the person placed on a page.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Placed {
+    /// Starts at 1.
+    pub(crate) page: u32,
+    pub(crate) rect: Rect,
+    pub(crate) kind: PlacedKind,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum PlacedKind {
+    /// A date is a text too.
+    Text {
+        value: String,
+        multiline: bool,
+    },
+    Check,
+    Signature,
+    Initials,
+}
+
+/// The name of the variant only.
+impl fmt::Debug for PlacedKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Text { .. } => "Text",
+            Self::Check => "Check",
+            Self::Signature => "Signature",
+            Self::Initials => "Initials",
+        })
+    }
+}
+
+/// Whether the rectangle is a place on the page.
+fn is_on(rect: Rect, page: &PageSize) -> bool {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = rect;
+    [x, y, width, height].iter().all(|part| part.is_finite())
+        && width > 0.0
+        && height > 0.0
+        && x >= -SLACK
+        && y >= -SLACK
+        && x + width <= page.width + SLACK
+        && y + height <= page.height + SLACK
+}
+
+// ------------------------------------------------------------ the document
+
+/// The places of each field, by group.
+fn groups(fields: &[Field]) -> BTreeMap<&str, Vec<&Field>> {
+    let mut groups: BTreeMap<&str, Vec<&Field>> = BTreeMap::new();
+    for field in fields {
+        groups.entry(field.group.as_str()).or_default().push(field);
+    }
+    groups
+}
+
+struct Open {
+    /// Another number for each document that is opened.
+    id: u32,
+    /// Without its folder. The path isn't kept.
+    name: String,
+    /// Tells later whether another path is the same file.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a copy is never written over the original")
+    )]
+    original: Handle,
+    prepared: Arc<Vec<u8>>,
+    pages: Vec<PageSize>,
+    fields: Vec<Field>,
+    /// The groups whose value in the file can't be drawn.
+    unusable: BTreeSet<String>,
+    /// The file's own values.
+    first: BTreeMap<String, FieldValue>,
+    values: Values,
+    unsaved: bool,
+}
+
+impl fmt::Debug for Open {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Open")
+            .field("prepared", &self.prepared.len())
+            .field("pages", &self.pages.len())
+            .field("fields", &self.fields.len())
+            .field("unusable", &self.unusable.len())
+            .field("values", &self.values)
+            .field("unsaved", &self.unsaved)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Open {
+    /// The document as the file has it. `unusable` are the places in `fields`
+    /// whose value can't be drawn.
+    fn new(
+        name: String,
+        original: Handle,
+        prepared: Vec<u8>,
+        pages: Vec<PageSize>,
+        fields: Vec<Field>,
+        unusable: &[usize],
+    ) -> Result<Self, DocumentError> {
+        let groups = groups(&fields);
+        let mut first = BTreeMap::new();
+        for (group, places) in &groups {
+            let value = FieldValue::of_group(places).ok_or(DocumentError::Damaged)?;
+            first.insert((*group).to_owned(), value);
+        }
+        let unusable: BTreeSet<String> = unusable
+            .iter()
+            .filter_map(|index| fields.get(*index))
+            .map(|field| field.group.clone())
+            .collect();
+        // Nobody could change such a value, so the file could never be saved.
+        let is_fixed = |group: &String| {
+            let places = groups.get(group.as_str());
+            places.is_some_and(|places| places.iter().any(|field| field.read_only))
+        };
+        if unusable.iter().any(is_fixed) {
+            return Err(DocumentError::CannotDraw);
+        }
+        let values = Values {
+            fields: first.clone(),
+            placed: Vec::new(),
+        };
+        Ok(Self {
+            id: 0,
+            name,
+            original,
+            prepared: Arc::new(prepared),
+            pages,
+            fields,
+            unusable,
+            first,
+            values,
+            unsaved: false,
+        })
+    }
+
+    fn page(&self, number: u32) -> Option<&PageSize> {
+        let index = usize::try_from(number).ok()?.checked_sub(1)?;
+        self.pages.get(index)
+    }
+
+    /// Whether these can be the values of this document.
+    fn accepts(&self, values: &Values) -> bool {
+        let groups = groups(&self.fields);
+        // As many groups, and each of them is there: so there is no other one.
+        groups.len() == values.fields.len()
+            && groups.iter().all(|(group, places)| {
+                let (value, own) = (values.fields.get(*group), self.first.get(*group));
+                let both = value.zip(own);
+                both.is_some_and(|(value, own)| value.is_allowed(own, places))
+            })
+            && values.placed.iter().all(|placed| {
+                let page = self.page(placed.page);
+                page.is_some_and(|page| is_on(placed.rect, page))
+            })
+    }
+
+    /// Whether this image is drawn somewhere.
+    fn uses(&self, which: Which) -> bool {
+        let kind = match which {
+            Which::Signature => PlacedKind::Signature,
+            Which::Initials => PlacedKind::Initials,
+        };
+        let mut fields = self.values.fields.values();
+        self.values.placed.iter().any(|placed| placed.kind == kind)
+            || (which == Which::Signature
+                && fields.any(|value| *value == FieldValue::Signature(true)))
+    }
+}
+
+#[derive(Default)]
+struct State {
+    open: Option<Open>,
+    /// How many documents were opened.
+    opened: u32,
+    /// The two PNGs, for this run of the app and not for one document.
+    signature: Option<Vec<u8>>,
+    initials: Option<Vec<u8>>,
+    /// A copy is being written.
+    saving: bool,
+    /// An update is replacing the app, so no work may begin.
+    held: bool,
+    /// The person wanted to end the app while there was unsaved work, and the
+    /// page asks what to do with it.
+    close_asked: bool,
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("State")
+            .field("open", &self.open)
+            .field("signature", &self.signature.as_ref().map(Vec::len))
+            .field("initials", &self.initials.as_ref().map(Vec::len))
+            .field("saving", &self.saving)
+            .field("held", &self.held)
+            .field("close_asked", &self.close_asked)
+            .finish()
+    }
+}
+
+impl State {
+    fn is_unsaved(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.unsaved)
+    }
+
+    fn may_close(&self) -> bool {
+        !self.saving && !self.is_unsaved()
+    }
+
+    fn check_held(&self) -> Result<(), DocumentError> {
+        if self.held {
+            return Err(DocumentError::Updating);
+        }
+        Ok(())
+    }
+}
+
+/// The one document that can be open, and the person's signature and initials.
+#[derive(Debug, Default)]
+pub(crate) struct Documents {
+    state: Mutex<State>,
+    /// Held while a page is drawn.
+    drawing: tokio::sync::Mutex<()>,
+}
+
+impl Documents {
+    /// Each change is made in one step after all checks, so what is in the lock
+    /// is always whole. It is never held while a worker or the disk is waited
+    /// for.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the file and opens it.
+    pub(crate) async fn open_file(
+        &self,
+        workers: &Workers,
+        path: PathBuf,
+    ) -> Result<OpenOutcome, DocumentError> {
+        let read = tauri::async_runtime::spawn_blocking(move || read_file(&path)).await;
+        let (name, original, bytes) = read.unwrap_or(Err(DocumentError::Unreadable))?;
+        self.open_bytes(workers, name, original, bytes).await
+    }
+
+    /// Has the file prepared, and opens it unless there is unsaved work by then.
+    pub(crate) async fn open_bytes(
+        &self,
+        workers: &Workers,
+        name: String,
+        original: Handle,
+        bytes: Vec<u8>,
+    ) -> Result<OpenOutcome, DocumentError> {
+        let Answer { reply, mut bytes } = workers
+            .call(Request::Prepare, vec![bytes], Deadline::Prepare)
+            .await?;
+        let prepared = bytes.pop().ok_or(DocumentError::Crashed)?;
+        let Reply::Prepared {
+            pages,
+            fields,
+            unusable,
+        } = reply
+        else {
+            return Err(DocumentError::Crashed);
+        };
+        let mut open = Open::new(name, original, prepared, pages, fields, &unusable)?;
+
+        let mut state = self.lock();
+        state.check_held()?;
+        if !state.may_close() {
+            return Ok(OpenOutcome::Unsaved);
+        }
+        state.opened = state.opened.wrapping_add(1);
+        open.id = state.opened;
+        state.open = Some(open);
+        // That was about the document before.
+        state.close_asked = false;
+        Ok(OpenOutcome::Opened)
+    }
+
+    /// Keeps what the person filled in and placed. If any of it can't be, nothing
+    /// is changed. `document` is the ID that the page has: what was meant for
+    /// another document, a signature perhaps, must not get on this one.
+    pub(crate) fn set_values(&self, document: u32, values: Values) -> Result<(), DocumentError> {
+        let mut state = self.lock();
+        state.check_held()?;
+        let open = state.open.as_mut().filter(|open| open.id == document);
+        let open = open.ok_or(DocumentError::NoDocument)?;
+        if !open.accepts(&values) {
+            return Err(DocumentError::Refused);
+        }
+        if open.values != values {
+            open.values = values;
+            open.unsaved = true;
+        }
+        // The person went on working.
+        state.close_asked = false;
+        Ok(())
+    }
+
+    /// Keeps an image until the app ends. A worker decodes it, not the app.
+    pub(crate) fn set_signature(&self, which: Which, png: Vec<u8>) -> Result<(), DocumentError> {
+        if png.is_empty() || png.len() > MAX_IMAGE {
+            return Err(DocumentError::Refused);
+        }
+        let mut state = self.lock();
+        state.check_held()?;
+        let state = &mut *state;
+        let kept = match which {
+            Which::Signature => &mut state.signature,
+            Which::Initials => &mut state.initials,
+        };
+        if kept.as_ref() == Some(&png) {
+            return Ok(());
+        }
+        *kept = Some(png);
+        if let Some(open) = &mut state.open
+            && open.uses(which)
+        {
+            open.unsaved = true;
+        }
+        Ok(())
+    }
+
+    /// A page as a PNG, this many pixels wide.
+    pub(crate) async fn page_image(
+        &self,
+        workers: &Workers,
+        page: u32,
+        width: u32,
+    ) -> Result<Vec<u8>, DocumentError> {
+        // The worker takes one request at a time. So only the one whose turn it is
+        // has a copy of the file.
+        let _turn = self.drawing.lock().await;
+        let request = Request::Render { page, width };
+        let prepared = {
+            let state = self.lock();
+            let open = state.open.as_ref().ok_or(DocumentError::NoDocument)?;
+            // Else it would look as if the worker had crashed.
+            if open.page(page).is_none() || !request.is_valid() {
+                return Err(DocumentError::Refused);
+            }
+            Arc::clone(&open.prepared)
+        };
+        let mut answer = workers
+            .call(request, vec![prepared.to_vec()], Deadline::Render)
+            .await?;
+        answer.bytes.pop().ok_or(DocumentError::Crashed)
+    }
+
+    /// Drops the document and its values. The two images stay. Also returns
+    /// whether the person wanted to end the app, which can end now.
+    ///
+    /// Without `force`, unsaved work stays. That is also how the page says that
+    /// the person doesn't want to end the app after all.
+    pub(crate) fn close(&self, force: bool) -> (CloseOutcome, bool) {
+        let mut state = self.lock();
+        if state.saving {
+            state.close_asked &= force;
+            return (CloseOutcome::Saving, false);
+        }
+        if state.is_unsaved() && !force {
+            state.close_asked = false;
+            return (CloseOutcome::Unsaved, false);
+        }
+        state.open = None;
+        (CloseOutcome::Closed, mem::take(&mut state.close_asked))
+    }
+
+    /// Whether another document may take the place of this one: nothing would be
+    /// lost.
+    pub(crate) fn may_open(&self) -> Result<bool, DocumentError> {
+        let state = self.lock();
+        state.check_held()?;
+        Ok(state.may_close())
+    }
+
+    /// Whether an update may replace the app now. If so, no work can begin until
+    /// [`Self::release`].
+    pub(crate) fn hold(&self) -> bool {
+        let mut state = self.lock();
+        state.held = state.may_close();
+        state.held
+    }
+
+    pub(crate) fn release(&self) {
+        self.lock().held = false;
+    }
+
+    pub(crate) fn is_close_asked(&self) -> bool {
+        self.lock().close_asked
+    }
+
+    /// Whether the app may end now. If not, it is remembered that the person
+    /// wanted it.
+    pub(crate) fn ask_to_close(&self) -> bool {
+        let mut state = self.lock();
+        let may_close = state.may_close();
+        if !may_close {
+            state.close_asked = true;
+        }
+        may_close
+    }
+
+    /// What the page shows.
+    pub(crate) fn view(&self) -> Option<View> {
+        let state = self.lock();
+        let open = state.open.as_ref()?;
+        let fields = open.fields.iter();
+        Some(View {
+            id: open.id,
+            name: open.name.clone(),
+            pages: open.pages.clone(),
+            fields: fields.map(|field| ViewField::new(field, open)).collect(),
+            values: open.values.clone(),
+            unsaved: open.unsaved,
+            has_signature: state.signature.is_some(),
+            has_initials: state.initials.is_some(),
+        })
+    }
+}
+
+// ------------------------------------------------------------------- files
+
+/// Opens a file only if it is a regular one. Anything else, such as a pipe or a
+/// device, could have no end or let the app wait for ever.
+fn open_regular(path: &Path) -> Result<File, DocumentError> {
+    // Looking at a pipe doesn't wait, but opening it does.
+    if !fs::metadata(path)?.is_file() {
+        return Err(DocumentError::Damaged);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // Another file can be there by now.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(DocumentError::Damaged);
+    }
+    Ok(file)
+}
+
+/// The file's name for the page, what identifies the file, and its bytes.
+fn read_file(path: &Path) -> Result<(String, Handle, Vec<u8>), DocumentError> {
+    let file = open_regular(path)?;
+    if file.metadata()?.len() > MAX_BYTES {
+        return Err(DocumentError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    // It can grow while it is read.
+    (&file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(DocumentError::TooLarge);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = one_line(&name, MAX_NAME_CHARS);
+    Ok((name, Handle::from_file(file)?, bytes))
+}
+
+// ---------------------------------------------------------------- the page
+
+/// What the page shows of the document. `src/api.ts` has the same names.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct View {
+    id: u32,
+    name: String,
+    pages: Vec<PageSize>,
+    fields: Vec<ViewField>,
+    values: Values,
+    unsaved: bool,
+    has_signature: bool,
+    has_initials: bool,
+}
+
+/// A field at one of its places. Not the type of the worker's answer, so that a
+/// change of one doesn't change the other.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewField {
+    group: String,
+    page: u32,
+    bounds: Rect,
+    read_only: bool,
+    required: bool,
+    /// The value in the file can't be drawn.
+    unusable: bool,
+    #[serde(flatten)]
+    kind: ViewKind,
+}
+
+#[derive(Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum ViewKind {
+    Text {
+        multiline: bool,
+        max_length: Option<u32>,
+    },
+    CheckBox {
+        on_state: String,
+    },
+    Radio {
+        on_state: String,
+    },
+    Choice {
+        options: Vec<ViewOption>,
+        combo: bool,
+        multi_select: bool,
+    },
+    Signature,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewOption {
+    export: String,
+    display: String,
+}
+
+impl ViewField {
+    fn new(field: &Field, open: &Open) -> Self {
+        let kind = match &field.kind {
+            Kind::Text {
+                multiline,
+                max_length,
+            } => ViewKind::Text {
+                multiline: *multiline,
+                max_length: *max_length,
+            },
+            Kind::CheckBox { on_state, .. } => ViewKind::CheckBox {
+                on_state: on_state.clone(),
+            },
+            Kind::Radio { on_state, .. } => ViewKind::Radio {
+                on_state: on_state.clone(),
+            },
+            Kind::Choice {
+                options,
+                combo,
+                multi_select,
+            } => {
+                let options = options.iter().map(|option| ViewOption {
+                    export: option.export.clone(),
+                    display: option.display.clone(),
+                });
+                ViewKind::Choice {
+                    options: options.collect(),
+                    combo: *combo,
+                    multi_select: *multi_select,
+                }
+            }
+            Kind::Signature => ViewKind::Signature,
+        };
+        Self {
+            group: field.group.clone(),
+            page: field.page,
+            bounds: field.bounds,
+            read_only: field.read_only,
+            required: field.required,
+            unusable: open.unusable.contains(&field.group),
+            kind,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use lopdf::{Dictionary, Object, dictionary};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::items::Choice;
+    use crate::test_pdfs::{Page, add_field, add_form, document, save_classic};
+    use crate::worker::tests::workers;
+
+    const LETTER: PageSize = PageSize {
+        width: 612.0,
+        height: 792.0,
+        rotation: 0,
+    };
+
+    // ------------------------------------------------------------- the files
+
+    fn one_page() -> lopdf::Document {
+        document(&[Page::default()])
+    }
+
+    fn string(text: &str) -> Object {
+        Object::string_literal(text)
+    }
+
+    /// The value of a field flag. The lowest bit is 1.
+    fn bit(number: u32) -> u32 {
+        1 << (number - 1)
+    }
+
+    /// The appearances of a button that is on in this state.
+    fn states(doc: &mut lopdf::Document, on: &str) -> Dictionary {
+        let mut states = Dictionary::new();
+        for name in ["Off", on] {
+            let form = add_form(doc, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], "");
+            states.set(name, form);
+        }
+        dictionary! { "N" => states }
+    }
+
+    /// Two buttons of one name, with the states `A` and `B`. `B` is on.
+    fn add_buttons(doc: &mut lopdf::Document, name: &str, flags: u32) {
+        let group = doc.add_object(dictionary! {
+            "FT" => "Btn", "Ff" => flags, "T" => string(name), "V" => "B",
+        });
+        for (state, shown) in [("A", "Off"), ("B", "B")] {
+            let look = states(doc, state);
+            let entries = dictionary! { "Parent" => group, "AS" => shown, "AP" => look };
+            add_field(doc, 1, entries);
+        }
+    }
+
+    /// U+4E2D U+6587, which the app's fonts don't have.
+    fn chinese() -> Object {
+        Object::string_literal(b"\xFE\xFF\x4E\x2D\x65\x87".to_vec())
+    }
+
+    /// A file in a folder of its own.
+    fn saved(bytes: &[u8]) -> (TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("form.pdf");
+        fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    /// For a document that didn't come from a file.
+    fn original() -> Handle {
+        Handle::from_file(tempfile::tempfile().unwrap()).unwrap()
+    }
+
+    /// Opens a document with a real worker.
+    async fn open(
+        documents: &Documents,
+        doc: lopdf::Document,
+    ) -> Result<OpenOutcome, DocumentError> {
+        let (name, bytes) = ("form.pdf".to_owned(), save_classic(doc));
+        let workers = workers();
+        documents
+            .open_bytes(&workers, name, original(), bytes)
+            .await
+    }
+
+    async fn opened(doc: lopdf::Document) -> Documents {
+        let documents = Documents::default();
+        let outcome = open(&documents, doc).await;
+        assert_eq!(outcome, Ok(OpenOutcome::Opened));
+        documents
+    }
+
+    // ------------------------------------------- documents without a worker
+
+    fn field(group: &str, kind: Kind, value: Option<&str>) -> Field {
+        Field {
+            index: 0,
+            name: group.into(),
+            group: group.into(),
+            kind,
+            page: 1,
+            bounds: rect(100.0, 100.0, 100.0, 20.0),
+            value: value.map(str::to_owned),
+            read_only: false,
+            required: false,
+        }
+    }
+
+    fn read_only(field: Field) -> Field {
+        Field {
+            read_only: true,
+            ..field
+        }
+    }
+
+    fn line(max_length: Option<u32>) -> Kind {
+        Kind::Text {
+            multiline: false,
+            max_length,
+        }
+    }
+
+    fn check_box(on_state: &str, checked: bool) -> Kind {
+        Kind::CheckBox {
+            on_state: on_state.into(),
+            checked,
+        }
+    }
+
+    fn list(exports: &[&str]) -> Kind {
+        let option = |export: &&str| Choice {
+            export: (*export).into(),
+            display: format!("shown {export}"),
+        };
+        Kind::Choice {
+            options: exports.iter().map(option).collect(),
+            combo: true,
+            multi_select: false,
+        }
+    }
+
+    fn new(fields: Vec<Field>, unusable: &[usize]) -> Result<Open, DocumentError> {
+        let (name, prepared) = ("form.pdf".to_owned(), b"%PDF-".to_vec());
+        Open::new(name, original(), prepared, vec![LETTER], fields, unusable)
+    }
+
+    /// A page with these fields.
+    fn with(fields: Vec<Field>) -> Documents {
+        let documents = Documents::default();
+        documents.lock().open = Some(new(fields, &[]).unwrap());
+        documents
+    }
+
+    /// A field of each kind.
+    fn form() -> Documents {
+        with(vec![
+            field("name", line(Some(5)), None),
+            read_only(field("number", line(None), Some("17"))),
+            field("agree", check_box("A", false), None),
+            field("agree", check_box("B", true), None),
+            field("colour", list(&["r", "b"]), Some("other")),
+            field("sign", Kind::Signature, None),
+            read_only(field("stamp", Kind::Signature, None)),
+        ])
+    }
+
+    /// A document with work that isn't saved.
+    pub(crate) fn unsaved() -> Documents {
+        let documents = form();
+        change(&documents, "name", text("Ada")).unwrap();
+        documents
+    }
+
+    // ------------------------------------------------------------ the values
+
+    const fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn text(value: &str) -> FieldValue {
+        FieldValue::Text(value.into())
+    }
+
+    fn button(state: Option<&str>) -> FieldValue {
+        FieldValue::Button(state.map(str::to_owned))
+    }
+
+    fn choice(export: Option<&str>) -> FieldValue {
+        FieldValue::Choice(export.map(str::to_owned))
+    }
+
+    fn kept(documents: &Documents) -> Values {
+        documents.view().unwrap().values
+    }
+
+    /// The values that are kept, with another one for this group.
+    fn changed(documents: &Documents, group: &str, value: FieldValue) -> Values {
+        let mut values = kept(documents);
+        values.fields.insert(group.into(), value);
+        values
+    }
+
+    /// As the page does for the document that is open.
+    fn set(documents: &Documents, values: Values) -> Result<(), DocumentError> {
+        let id = documents.view().unwrap().id;
+        documents.set_values(id, values)
+    }
+
+    fn change(documents: &Documents, group: &str, value: FieldValue) -> Result<(), DocumentError> {
+        set(documents, changed(documents, group, value))
+    }
+
+    /// The values that are kept, with one item more.
+    fn placed(documents: &Documents, page: u32, rect: Rect, kind: PlacedKind) -> Values {
+        let mut values = kept(documents);
+        values.placed.push(Placed { page, rect, kind });
+        values
+    }
+
+    /// The values are refused, and the ones before are still there.
+    fn assert_refused(documents: &Documents, values: Values, why: &str) {
+        let before = kept(documents);
+        let result = set(documents, values);
+        assert_eq!(result, Err(DocumentError::Refused), "{why}");
+        assert!(kept(documents) == before, "{why}: the values changed");
+    }
+
+    fn is_unsaved(documents: &Documents) -> bool {
+        documents.lock().is_unsaved()
+    }
+
+    /// As after a copy was written.
+    fn mark_saved(documents: &Documents) {
+        documents.lock().open.as_mut().unwrap().unsaved = false;
+    }
+
+    fn may_close(documents: &Documents) -> bool {
+        documents.lock().may_close()
+    }
+
+    fn close_asked(documents: &Documents) -> bool {
+        documents.lock().close_asked
+    }
+
+    // --------------------------------------------------------------- opening
+
+    #[tokio::test]
+    async fn document_is_none_at_start() {
+        let documents = Documents::default();
+        assert!(documents.view().is_none());
+        assert!(may_close(&documents));
+        let result = documents.set_values(1, Values::default());
+        assert_eq!(result, Err(DocumentError::NoDocument));
+        let workers = workers();
+        let result = documents.page_image(&workers, 1, 100).await;
+        assert_eq!(result, Err(DocumentError::NoDocument));
+        assert_eq!(workers.started(), 0);
+        assert_eq!(documents.close(false), (CloseOutcome::Closed, false));
+    }
+
+    #[tokio::test]
+    async fn open_reads_and_prepares() {
+        let mut doc = one_page();
+        let entries = dictionary! { "FT" => "Tx", "T" => string("city"), "V" => string("Berlin") };
+        add_field(&mut doc, 1, entries);
+        let (_dir, path) = saved(&save_classic(doc));
+        let documents = Documents::default();
+        let result = documents.open_file(&workers(), path.clone()).await;
+        assert_eq!(result, Ok(OpenOutcome::Opened));
+
+        let view = documents.view().unwrap();
+        assert_eq!(view.name, "form.pdf");
+        assert_eq!(view.pages, [LETTER]);
+        assert_eq!(view.fields.len(), 1);
+        assert!(view.values.fields["=city"] == text("Berlin"));
+        assert!(!view.unsaved && !view.has_signature && !view.has_initials);
+        let state = documents.lock();
+        let open = state.open.as_ref().unwrap();
+        assert!(open.prepared.starts_with(b"%PDF-"));
+        assert!(open.original == Handle::from_path(&path).unwrap());
+        assert!(open.original != original());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_used_says_why() {
+        let (dir, path) = saved(b"not a PDF");
+        let folder = dir.path().to_owned();
+        for (path, expected) in [
+            (path, DocumentError::Damaged),
+            (folder.join("missing.pdf"), DocumentError::Unreadable),
+            (folder, DocumentError::Damaged),
+        ] {
+            let documents = Documents::default();
+            let result = documents.open_file(&workers(), path).await;
+            assert_eq!(result, Err(expected));
+            assert!(documents.view().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn too_large_is_refused() {
+        let (_dir, path) = saved(b"");
+        // Only the length: nothing is written.
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(256 * 1024 * 1024 + 1).unwrap();
+        let workers = workers();
+        let result = Documents::default().open_file(&workers, path).await;
+        assert_eq!(result, Err(DocumentError::TooLarge));
+        assert_eq!(workers.started(), 0);
+    }
+
+    /// Opening the pipe would wait for ever, because nobody writes to it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.pdf");
+        // `rustix` can't make one on macOS.
+        let mut command = std::process::Command::new("mkfifo");
+        assert!(command.arg(&path).status().unwrap().success());
+        let workers = workers();
+        let result = Documents::default().open_file(&workers, path).await;
+        assert_eq!(result, Err(DocumentError::Damaged));
+        assert_eq!(workers.started(), 0);
+    }
+
+    #[tokio::test]
+    async fn values_start_from_the_file() {
+        let mut doc = one_page();
+        for entries in [
+            dictionary! { "FT" => "Tx", "T" => string("city"), "V" => string("Berlin") },
+            dictionary! { "FT" => "Tx", "T" => string("empty") },
+            dictionary! {
+                "FT" => "Ch", "T" => string("colour"), "V" => string("b"),
+                "Opt" => vec![string("r"), string("b")],
+            },
+            dictionary! { "FT" => "Ch", "T" => string("none"), "Opt" => vec![string("r")] },
+            dictionary! { "FT" => "Sig", "T" => string("sign") },
+        ] {
+            add_field(&mut doc, 1, entries);
+        }
+        add_buttons(&mut doc, "agree", 0);
+        add_buttons(&mut doc, "size", bit(16));
+
+        let values = kept(&opened(doc).await);
+        let expected = [
+            ("=agree", button(Some("B"))),
+            ("=city", text("Berlin")),
+            ("=colour", choice(Some("b"))),
+            ("=empty", text("")),
+            ("=none", choice(None)),
+            ("=sign", FieldValue::Signature(false)),
+            ("=size", button(Some("B"))),
+        ];
+        assert_eq!(values.fields.len(), expected.len());
+        for (group, value) in expected {
+            assert!(values.fields[group] == value, "{group}");
+        }
+        assert!(values.placed.is_empty());
+    }
+
+    #[test]
+    fn a_group_starts_with_the_first_value_there_is() {
+        let documents = with(vec![
+            field("text", line(None), None),
+            field("text", line(None), Some("one")),
+            field("text", line(None), Some("two")),
+            field("box", check_box("A", true), None),
+            field("box", check_box("B", true), None),
+        ]);
+        let values = kept(&documents);
+        assert!(values.fields["text"] == text("one"));
+        assert!(values.fields["box"] == button(Some("A")));
+
+        // What is shown of a choice, as the export value.
+        for (value, expected) in [
+            (Some("b"), Some("b")),
+            (Some("r\nb"), Some("r")),
+            (Some("b\nr"), Some("b\nr")),
+            (Some("other\nr"), Some("other")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            let documents = with(vec![field("list", list(&["r", "b", "b\nr"]), value)]);
+            let values = kept(&documents);
+            assert!(values.fields["list"] == choice(expected), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn two_kinds_under_one_name_are_refused() {
+        for (one, other) in [
+            (line(None), Kind::Signature),
+            (list(&["r"]), line(None)),
+            (check_box("A", false), list(&["r"])),
+        ] {
+            let fields = vec![field("same", one, None), field("same", other, None)];
+            assert_eq!(new(fields, &[]).err(), Some(DocumentError::Damaged));
+        }
+        // Check boxes and radio buttons are both buttons.
+        let radio = Kind::Radio {
+            on_state: "B".into(),
+            checked: false,
+        };
+        let one = field("same", check_box("A", false), None);
+        assert!(new(vec![one, field("same", radio, None)], &[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_only_value_that_cannot_be_drawn_is_refused_at_open() {
+        let with_flags = |flags: u32| {
+            let mut doc = one_page();
+            let entries = dictionary! { "FT" => "Tx", "Ff" => flags, "V" => chinese() };
+            add_field(&mut doc, 1, entries);
+            doc
+        };
+        let documents = Documents::default();
+        let result = open(&documents, with_flags(bit(1))).await;
+        assert_eq!(result, Err(DocumentError::CannotDraw));
+        assert!(documents.view().is_none());
+
+        // One that can be changed is only marked.
+        let documents = opened(with_flags(0)).await;
+        assert!(documents.view().unwrap().fields[0].unusable);
+    }
+
+    /// The value belongs to all places of the name, so one read-only place is
+    /// enough.
+    #[test]
+    fn an_unusable_value_that_another_place_fixes_is_refused() {
+        let fields = || {
+            let one = field("same", line(None), Some("x"));
+            vec![one.clone(), read_only(one)]
+        };
+        assert_eq!(new(fields(), &[0]).err(), Some(DocumentError::CannotDraw));
+        assert!(new(fields(), &[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_over_unsaved_is_refused() {
+        let documents = unsaved();
+        let before = kept(&documents);
+        let result = open(&documents, one_page()).await;
+        assert_eq!(result, Ok(OpenOutcome::Unsaved));
+        assert!(kept(&documents) == before);
+
+        // Nor while a copy is written.
+        mark_saved(&documents);
+        documents.lock().saving = true;
+        let result = open(&documents, one_page()).await;
+        assert_eq!(result, Ok(OpenOutcome::Unsaved));
+        assert!(kept(&documents) == before);
+
+        documents.lock().saving = false;
+        documents.lock().close_asked = true;
+        let result = open(&documents, one_page()).await;
+        assert_eq!(result, Ok(OpenOutcome::Opened));
+        assert!(kept(&documents) == Values::default());
+        assert!(!close_asked(&documents));
+    }
+
+    #[tokio::test]
+    async fn values_of_another_document_are_refused() {
+        let documents = opened(one_page()).await;
+        let first = documents.view().unwrap().id;
+        let place = rect(10.0, 10.0, 50.0, 20.0);
+        // It would fit on the next document as well.
+        let values = placed(&documents, 1, place, PlacedKind::Signature);
+        assert_eq!(open(&documents, one_page()).await, Ok(OpenOutcome::Opened));
+        let result = documents.set_values(first, values.clone());
+        assert_eq!(result, Err(DocumentError::NoDocument));
+        assert!(kept(&documents) == Values::default());
+        assert!(!is_unsaved(&documents));
+        assert_eq!(set(&documents, values), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn no_work_begins_while_the_app_is_replaced() {
+        let updating = Err(DocumentError::Updating);
+        let documents = form();
+        let before = kept(&documents);
+        assert!(documents.hold());
+        assert_eq!(change(&documents, "name", text("Ada")), updating);
+        let signature = documents.set_signature(Which::Signature, vec![1]);
+        assert_eq!(signature, updating);
+        let result = open(&documents, one_page()).await;
+        assert_eq!(result, Err(DocumentError::Updating));
+        assert!(kept(&documents) == before);
+        assert!(!documents.view().unwrap().has_signature);
+
+        documents.release();
+        assert_eq!(change(&documents, "name", text("Ada")), Ok(()));
+        assert!(!documents.hold(), "unsaved work");
+        assert_eq!(change(&documents, "name", text("Bo")), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn page_image_is_png() {
+        let documents = opened(one_page()).await;
+        let workers = workers();
+        let png = documents.page_image(&workers, 1, 100).await.unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(png[16..20], 100_u32.to_be_bytes());
+        assert_eq!(workers.started(), 1);
+
+        for (page, width) in [(0, 100), (2, 100), (1, 0), (1, 8193)] {
+            let result = documents.page_image(&workers, page, width).await;
+            assert_eq!(result, Err(DocumentError::Refused), "{page}, {width}");
+        }
+        assert_eq!(workers.started(), 1);
+    }
+
+    // ---------------------------------------------------------------- values
+
+    #[test]
+    fn set_values_marks_unsaved() {
+        let documents = form();
+        set(&documents, kept(&documents)).unwrap();
+        assert!(!is_unsaved(&documents), "the same values");
+
+        for (group, value) in [
+            ("name", text("Ada")),
+            ("agree", button(Some("A"))),
+            ("agree", button(None)),
+            ("colour", choice(Some("r"))),
+            ("colour", choice(None)),
+            ("sign", FieldValue::Signature(true)),
+        ] {
+            let documents = form();
+            change(&documents, group, value.clone()).unwrap();
+            assert!(kept(&documents).fields[group] == value, "{group}");
+            assert!(documents.view().unwrap().unsaved, "{group}");
+        }
+
+        let place = rect(10.0, 10.0, 50.0, 20.0);
+        let values = placed(&documents, 1, place, PlacedKind::Check);
+        set(&documents, values.clone()).unwrap();
+        assert!(kept(&documents) == values);
+        assert!(is_unsaved(&documents));
+    }
+
+    #[test]
+    fn set_values_refuses_unknown_groups_pages_and_rectangles_off_the_page() {
+        let documents = unsaved();
+        let unknown = changed(&documents, "unknown", text(""));
+        assert_refused(&documents, unknown, "an unknown group");
+        let mut missing = kept(&documents);
+        missing.fields.remove("sign");
+        assert_refused(&documents, missing.clone(), "a missing group");
+        missing.fields.insert("unknown".into(), text(""));
+        assert_refused(&documents, missing, "another group");
+        for (group, value) in [
+            ("name", FieldValue::Signature(true)),
+            ("sign", text("")),
+            ("agree", choice(None)),
+            ("agree", button(Some("C"))),
+            ("colour", choice(Some("g"))),
+        ] {
+            let values = changed(&documents, group, value);
+            assert_refused(&documents, values, group);
+        }
+
+        let good = rect(10.0, 10.0, 50.0, 20.0);
+        for page in [0, 2, u32::MAX] {
+            let values = placed(&documents, page, good, PlacedKind::Check);
+            assert_refused(&documents, values, &format!("page {page}"));
+        }
+        for bad in [
+            rect(-0.02, 10.0, 50.0, 20.0),
+            rect(10.0, -0.02, 50.0, 20.0),
+            rect(562.02, 10.0, 50.0, 20.0),
+            rect(10.0, 772.02, 50.0, 20.0),
+            rect(10.0, 10.0, 0.0, 20.0),
+            rect(10.0, 10.0, 50.0, -1.0),
+            rect(f64::NAN, 10.0, 50.0, 20.0),
+            rect(10.0, f64::NEG_INFINITY, 50.0, 20.0),
+            rect(10.0, 10.0, f64::INFINITY, 20.0),
+            rect(10.0, 10.0, 50.0, f64::NAN),
+            rect(f64::MAX, 10.0, f64::MAX, 20.0),
+        ] {
+            let values = placed(&documents, 1, bad, PlacedKind::Check);
+            assert_refused(&documents, values, &format!("{bad:?}"));
+        }
+
+        // The whole page, and as far over its edge as the engine allows.
+        for good in [
+            rect(0.0, 0.0, 612.0, 792.0),
+            rect(-0.005, -0.005, 612.01, 792.01),
+        ] {
+            let values = placed(&documents, 1, good, PlacedKind::Check);
+            assert_eq!(set(&documents, values), Ok(()), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_value_cannot_change() {
+        let documents = unsaved();
+        let values = changed(&documents, "number", text("18"));
+        assert_refused(&documents, values, "a read-only text");
+        let values = changed(&documents, "stamp", FieldValue::Signature(true));
+        assert_refused(&documents, values, "a read-only signature");
+        assert_eq!(change(&documents, "number", text("17")), Ok(()));
+
+        // One read-only place fixes the value of all of them.
+        let one = field("same", line(None), Some("x"));
+        let documents = with(vec![one.clone(), read_only(one)]);
+        let values = changed(&documents, "same", text("y"));
+        assert_refused(&documents, values, "a read-only place");
+    }
+
+    #[test]
+    fn max_length_is_enforced() {
+        let documents = form();
+        // Characters, not bytes.
+        assert_eq!(change(&documents, "name", text("ééééé")), Ok(()));
+        let values = changed(&documents, "name", text("123456"));
+        assert_refused(&documents, values, "too long");
+        assert!(kept(&documents).fields["name"] == text("ééééé"));
+
+        // The shortest of all places counts.
+        let documents = with(vec![
+            field("same", line(Some(9)), None),
+            field("same", line(Some(3)), None),
+            field("same", line(None), None),
+        ]);
+        assert_eq!(change(&documents, "same", text("123")), Ok(()));
+        let values = changed(&documents, "same", text("1234"));
+        assert_refused(&documents, values, "too long for one place");
+    }
+
+    #[test]
+    fn a_longer_text_of_the_file_can_stay() {
+        let documents = with(vec![
+            field("long", line(Some(3)), Some("12345")),
+            field("other", line(None), None),
+        ]);
+        assert_eq!(change(&documents, "other", text("x")), Ok(()));
+        assert_eq!(change(&documents, "long", text("")), Ok(()));
+        // Back to what the file has.
+        assert_eq!(change(&documents, "long", text("12345")), Ok(()));
+        let values = changed(&documents, "long", text("12346"));
+        assert_refused(&documents, values, "another long text");
+    }
+
+    #[test]
+    fn check_boxes_of_one_name_have_one_state() {
+        let documents = form();
+        assert!(kept(&documents).fields["agree"] == button(Some("B")));
+        for state in [Some("A"), None, Some("B")] {
+            assert_eq!(change(&documents, "agree", button(state)), Ok(()));
+            assert!(kept(&documents).fields["agree"] == button(state));
+        }
+        for state in ["C", "Off", "", "a"] {
+            let values = changed(&documents, "agree", button(Some(state)));
+            assert_refused(&documents, values, state);
+        }
+    }
+
+    #[test]
+    fn a_choice_that_is_no_option_can_stay() {
+        let documents = form();
+        assert_eq!(change(&documents, "colour", choice(Some("r"))), Ok(()));
+        assert_eq!(change(&documents, "colour", choice(Some("other"))), Ok(()));
+        // The text of an option isn't its value.
+        let values = changed(&documents, "colour", choice(Some("shown r")));
+        assert_refused(&documents, values, "a text that is shown");
+    }
+
+    // --------------------------------------------------- signature, initials
+
+    #[test]
+    fn signature_has_a_size() {
+        let documents = Documents::default();
+        let set = |png: Vec<u8>| documents.set_signature(Which::Signature, png);
+        assert_eq!(set(vec![1; 4 * 1024 * 1024]), Ok(()));
+        for bad in [Vec::new(), vec![2; 4 * 1024 * 1024 + 1]] {
+            assert_eq!(set(bad), Err(DocumentError::Refused));
+        }
+        let state = documents.lock();
+        assert_eq!(state.signature.as_ref().unwrap()[0], 1);
+        assert!(state.initials.is_none());
+    }
+
+    #[test]
+    fn signature_outlasts_the_document() {
+        let documents = form();
+        documents.set_signature(Which::Signature, vec![1]).unwrap();
+        documents.set_signature(Which::Initials, vec![2]).unwrap();
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, false));
+        assert!(documents.view().is_none());
+
+        documents.lock().open = Some(new(Vec::new(), &[]).unwrap());
+        let view = documents.view().unwrap();
+        assert!(view.has_signature && view.has_initials);
+        let state = documents.lock();
+        assert_eq!(state.signature.as_deref(), Some([1].as_slice()));
+        assert_eq!(state.initials.as_deref(), Some([2].as_slice()));
+    }
+
+    #[test]
+    fn a_new_signature_changes_a_document_that_uses_it() {
+        let place = rect(10.0, 10.0, 50.0, 20.0);
+        let by_field = form();
+        change(&by_field, "sign", FieldValue::Signature(true)).unwrap();
+        let by_item = form();
+        let values = placed(&by_item, 1, place, PlacedKind::Signature);
+        set(&by_item, values).unwrap();
+        let initials = form();
+        let values = placed(&initials, 1, place, PlacedKind::Initials);
+        set(&initials, values).unwrap();
+
+        for (documents, used, other) in [
+            (by_field, Which::Signature, Which::Initials),
+            (by_item, Which::Signature, Which::Initials),
+            (initials, Which::Initials, Which::Signature),
+        ] {
+            mark_saved(&documents);
+            documents.set_signature(other, vec![1]).unwrap();
+            assert!(!is_unsaved(&documents), "{other:?} isn't used");
+            documents.set_signature(used, vec![1]).unwrap();
+            assert!(is_unsaved(&documents), "{used:?}");
+            mark_saved(&documents);
+            documents.set_signature(used, vec![1]).unwrap();
+            assert!(!is_unsaved(&documents), "the same {used:?}");
+            documents.set_signature(used, vec![2]).unwrap();
+            assert!(is_unsaved(&documents), "another {used:?}");
+        }
+    }
+
+    // --------------------------------------------------------------- closing
+
+    #[test]
+    fn close_refused_while_unsaved() {
+        let documents = unsaved();
+        let before = kept(&documents);
+        assert_eq!(documents.close(false), (CloseOutcome::Unsaved, false));
+        assert!(kept(&documents) == before);
+
+        // One that is saved closes.
+        mark_saved(&documents);
+        assert_eq!(documents.close(false), (CloseOutcome::Closed, false));
+        assert!(documents.view().is_none());
+    }
+
+    #[test]
+    fn close_forced() {
+        let documents = unsaved();
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, false));
+        assert!(documents.view().is_none());
+
+        // The person wanted to end the app. It is told once.
+        let documents = unsaved();
+        assert!(!documents.ask_to_close());
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, true));
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, false));
+    }
+
+    #[test]
+    fn nothing_closes_while_saving() {
+        let documents = form();
+        documents.lock().saving = true;
+        assert!(!may_close(&documents));
+        assert!(!documents.ask_to_close());
+        for force in [true, false] {
+            assert_eq!(documents.close(force), (CloseOutcome::Saving, false));
+            assert!(documents.view().is_some());
+            // Without force, the person doesn't want to end the app after all.
+            assert_eq!(close_asked(&documents), force);
+        }
+    }
+
+    #[test]
+    fn may_close_follows_the_document() {
+        let documents = form();
+        assert!(may_close(&documents) && documents.ask_to_close());
+        assert!(!close_asked(&documents));
+        change(&documents, "name", text("Ada")).unwrap();
+        assert!(!may_close(&documents));
+        assert!(!close_asked(&documents), "nobody asked yet");
+        assert!(!documents.ask_to_close());
+        assert!(close_asked(&documents));
+        mark_saved(&documents);
+        assert!(may_close(&documents) && documents.ask_to_close());
+    }
+
+    #[test]
+    fn going_on_takes_the_wish_to_end_back() {
+        // The person cancelled, and later closes the document only.
+        let documents = unsaved();
+        assert!(!documents.ask_to_close());
+        assert_eq!(documents.close(false), (CloseOutcome::Unsaved, false));
+        assert!(!close_asked(&documents));
+        assert_eq!(documents.close(true), (CloseOutcome::Closed, false));
+
+        // The person went on working, also if nothing is different.
+        let documents = unsaved();
+        assert!(!documents.ask_to_close());
+        set(&documents, kept(&documents)).unwrap();
+        assert!(!close_asked(&documents));
+
+        // Refused values change nothing.
+        assert!(!documents.ask_to_close());
+        let values = changed(&documents, "unknown", text(""));
+        assert_refused(&documents, values, "an unknown group");
+        assert!(close_asked(&documents));
+    }
+
+    // -------------------------------------------------------- names and texts
+
+    /// `src/api.ts` has the same names.
+    #[test]
+    fn view_has_fixed_names() {
+        let documents = unsaved();
+        let place = rect(10.0, 10.5, 50.0, 20.0);
+        let note = PlacedKind::Text {
+            value: "note".into(),
+            multiline: true,
+        };
+        set(&documents, placed(&documents, 1, place, note)).unwrap();
+        documents.set_signature(Which::Signature, vec![1]).unwrap();
+        let view = serde_json::to_value(documents.view()).unwrap();
+
+        let field = |group: &str, read_only: bool, rest: serde_json::Value| {
+            let mut field = json!({
+                "group": group,
+                "page": 1,
+                "bounds": { "x": 100.0, "y": 100.0, "width": 100.0, "height": 20.0 },
+                "readOnly": read_only,
+                "required": false,
+                "unusable": false,
+            });
+            let rest = rest.as_object().unwrap().clone();
+            field.as_object_mut().unwrap().extend(rest);
+            field
+        };
+        let line = |max_length: Option<u32>| json!({ "kind": "text", "multiline": false, "maxLength": max_length });
+        let options = json!([
+            { "export": "r", "display": "shown r" },
+            { "export": "b", "display": "shown b" },
+        ]);
+        let list = json!({
+            "kind": "choice", "options": options, "combo": true, "multiSelect": false,
+        });
+        let expected = json!({
+            "id": 0,
+            "name": "form.pdf",
+            "pages": [{ "width": 612.0, "height": 792.0, "rotation": 0 }],
+            "fields": [
+                field("name", false, line(Some(5))),
+                field("number", true, line(None)),
+                field("agree", false, json!({ "kind": "checkBox", "onState": "A" })),
+                field("agree", false, json!({ "kind": "checkBox", "onState": "B" })),
+                field("colour", false, list),
+                field("sign", false, json!({ "kind": "signature" })),
+                field("stamp", true, json!({ "kind": "signature" })),
+            ],
+            "values": {
+                "fields": {
+                    "name": { "kind": "text", "value": "Ada" },
+                    "number": { "kind": "text", "value": "17" },
+                    "agree": { "kind": "button", "value": "B" },
+                    "colour": { "kind": "choice", "value": "other" },
+                    "sign": { "kind": "signature", "value": false },
+                    "stamp": { "kind": "signature", "value": false },
+                },
+                "placed": [{
+                    "page": 1,
+                    "rect": { "x": 10.0, "y": 10.5, "width": 50.0, "height": 20.0 },
+                    "kind": { "text": { "value": "note", "multiline": true } },
+                }],
+            },
+            "unsaved": true,
+            "hasSignature": true,
+            "hasInitials": false,
+        });
+        assert_eq!(view, expected);
+
+        // The page sends the values back in the same form.
+        let values: Values = serde_json::from_value(expected["values"].clone()).unwrap();
+        assert!(values == kept(&documents));
+    }
+
+    #[test]
+    fn values_have_no_unknown_parts() {
+        let read = |fields: serde_json::Value, kind: serde_json::Value| {
+            let rect = json!({ "x": 1, "y": 1, "width": 1, "height": 1 });
+            let placed = json!([{ "page": 1, "rect": rect, "kind": kind }]);
+            let values = json!({ "fields": fields, "placed": placed });
+            serde_json::from_value::<Values>(values).is_ok()
+        };
+        let off = json!({ "a": { "kind": "button", "value": null } });
+        for kind in ["check", "signature", "initials"] {
+            assert!(read(off.clone(), json!(kind)), "{kind}");
+        }
+        assert!(!read(off, json!("other")));
+        for fields in [
+            json!({ "a": { "kind": "button", "value": null, "more": 1 } }),
+            json!({ "a": { "kind": "other", "value": null } }),
+            json!({ "a": { "kind": "text", "value": null } }),
+        ] {
+            assert!(!read(fields.clone(), json!("check")), "{fields}");
+        }
+        let more = json!({ "fields": {}, "placed": [], "more": 1 });
+        assert!(serde_json::from_value::<Values>(more).is_err());
+    }
+
+    /// The log and the page get nothing but the name.
+    #[test]
+    fn errors_have_fixed_names() {
+        for (error, name, kind) in [
+            (DocumentError::Password, "Password", "password"),
+            (DocumentError::Signed, "Signed", "signed"),
+            (DocumentError::Damaged, "Damaged", "damaged"),
+            (DocumentError::TooLarge, "TooLarge", "tooLarge"),
+            (DocumentError::TooComplex, "TooComplex", "tooComplex"),
+            (DocumentError::Layers, "Layers", "layers"),
+            (DocumentError::CannotDraw, "CannotDraw", "cannotDraw"),
+            (DocumentError::Unreadable, "Unreadable", "unreadable"),
+            (DocumentError::Crashed, "Crashed", "crashed"),
+            (DocumentError::NoDocument, "NoDocument", "noDocument"),
+            (DocumentError::Refused, "Refused", "refused"),
+            (DocumentError::Updating, "Updating", "updating"),
+        ] {
+            assert_eq!(error.to_string(), name);
+            let json = serde_json::to_value(error).unwrap();
+            assert_eq!(json, json!({ "kind": kind }));
+        }
+    }
+
+    #[test]
+    fn each_reason_has_its_error() {
+        for (reason, expected) in [
+            (Reason::Password, DocumentError::Password),
+            (Reason::Signed, DocumentError::Signed),
+            (Reason::Damaged, DocumentError::Damaged),
+            (Reason::TooLarge, DocumentError::TooLarge),
+            (Reason::TooComplex, DocumentError::TooComplex),
+            (Reason::Layers, DocumentError::Layers),
+            (Reason::CannotDraw, DocumentError::CannotDraw),
+            (Reason::Unusable { item: 0 }, DocumentError::Crashed),
+        ] {
+            let failure = WorkerFailure::Refused(reason);
+            assert_eq!(DocumentError::from(failure), expected);
+        }
+        let crashed = DocumentError::from(WorkerFailure::Crashed);
+        assert_eq!(crashed, DocumentError::Crashed);
+    }
+
+    #[test]
+    fn document_debug_shows_no_content() {
+        const SECRET: &str = "secret-value-1";
+        let documents = with(vec![
+            field(SECRET, line(None), Some(SECRET)),
+            field("box", check_box(SECRET, true), None),
+            field("list", list(&[SECRET]), Some(SECRET)),
+        ]);
+        let note = PlacedKind::Text {
+            value: SECRET.into(),
+            multiline: false,
+        };
+        let values = placed(&documents, 1, rect(1.0, 1.0, 9.0, 9.0), note);
+        set(&documents, values.clone()).unwrap();
+        let png = SECRET.as_bytes().to_vec();
+        documents.set_signature(Which::Signature, png).unwrap();
+        documents.lock().open.as_mut().unwrap().name = SECRET.into();
+
+        let (fields, items) = (values.fields.values(), &values.placed);
+        let shown = format!("{documents:?} {values:?} {fields:?} {items:?}");
+        assert!(!shown.contains(SECRET), "{shown}");
+        // Nor as numbers: these are the first two bytes.
+        assert!(!shown.contains("115, 101"), "{shown}");
+        // It shows the size of the image.
+        assert!(shown.contains("signature: Some(14)"), "{shown}");
+    }
+}

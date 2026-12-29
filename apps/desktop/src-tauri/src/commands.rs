@@ -10,13 +10,20 @@
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::Serialize;
+use serde_json::Value;
+use tauri::ipc::{Channel, Response};
 use tauri::{AppHandle, Manager, Runtime, State};
 
+use crate::dialogs::Dialogs;
+use crate::document::{CloseOutcome, DocumentError, Documents, OpenOutcome, View, Which};
+use crate::notice::{Notice, Notices};
 use crate::settings::SettingsStore;
 use crate::update::{UpdateError, UpdateInfo, UpdateState, Updates};
+use crate::workers::Workers;
 
 /// The release that always links to the current version.
 pub(crate) const DOWNLOAD_PAGE: &str =
@@ -277,6 +284,116 @@ fn read_licences(dir: &Path) -> io::Result<Option<String>> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Logs the name of the error, which says nothing about the document.
+fn logged<T>(
+    log: &PageLog,
+    command: &str,
+    result: Result<T, DocumentError>,
+) -> Result<T, DocumentError> {
+    if let Err(error) = &result {
+        log.warning(&format!("{command} failed: {error}"));
+    }
+    result
+}
+
+/// Asks the person for a file and opens it. The page gets no path, not even of
+/// a file that can't be opened.
+#[tauri::command]
+pub(crate) async fn open_document<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<OpenOutcome, DocumentError> {
+    let result = pick_and_open(&app).await;
+    logged(&app.state::<PageLog>(), "open_document", result)
+}
+
+async fn pick_and_open<R: Runtime>(app: &AppHandle<R>) -> Result<OpenOutcome, DocumentError> {
+    let documents = app.state::<Documents>();
+    let workers = app.state::<Workers>();
+    if !documents.may_open()? {
+        return Ok(OpenOutcome::Unsaved);
+    }
+    let dialogs = app.state::<Arc<dyn Dialogs<R>>>().inner().clone();
+    let handle = app.clone();
+    // On a thread of its own, because it waits for the person.
+    let picked = tauri::async_runtime::spawn_blocking(move || dialogs.pick_pdf(&handle)).await;
+    match picked {
+        Ok(Some(path)) => documents.open_file(&workers, path).await,
+        Ok(None) => Ok(OpenOutcome::Cancelled),
+        Err(_) => Err(DocumentError::Unreadable),
+    }
+}
+
+/// None if no document is open. Not on the window's thread, because it copies
+/// every field.
+#[tauri::command(async)]
+pub(crate) fn document(documents: State<'_, Documents>) -> Option<View> {
+    documents.view()
+}
+
+/// The page as a PNG, in bytes and not as JSON.
+#[tauri::command]
+pub(crate) async fn page_image(
+    documents: State<'_, Documents>,
+    workers: State<'_, Workers>,
+    log: State<'_, PageLog>,
+    page: u32,
+    width: u32,
+) -> Result<Response, DocumentError> {
+    let result = documents.page_image(&workers, page, width).await;
+    logged(&log, "page_image", result).map(Response::new)
+}
+
+/// `document` is the ID in the view. `values` is read here and not by Tauri,
+/// whose error would quote what the person typed.
+#[tauri::command(async)]
+pub(crate) fn set_values(
+    documents: State<'_, Documents>,
+    log: State<'_, PageLog>,
+    document: u32,
+    values: Value,
+) -> Result<(), DocumentError> {
+    let values = serde_json::from_value(values).map_err(|_| DocumentError::Refused);
+    let result = values.and_then(|values| documents.set_values(document, values));
+    logged(&log, "set_values", result)
+}
+
+#[tauri::command(async)]
+pub(crate) fn set_signature(
+    documents: State<'_, Documents>,
+    log: State<'_, PageLog>,
+    which: Which,
+    png: Vec<u8>,
+) -> Result<(), DocumentError> {
+    let result = documents.set_signature(which, png);
+    logged(&log, "set_signature", result)
+}
+
+/// Also ends the app if that is what the person wanted when the page asked
+/// about unsaved work.
+#[tauri::command(async)]
+pub(crate) fn close_document<R: Runtime>(
+    app: AppHandle<R>,
+    documents: State<'_, Documents>,
+    force: bool,
+) -> CloseOutcome {
+    let (outcome, end) = documents.close(force);
+    if end {
+        app.exit(0);
+    }
+    outcome
+}
+
+/// The page calls this once, after it is ready for notices. A second call
+/// replaces the first, as after the page is loaded again.
+#[tauri::command(async)]
+pub(crate) fn watch(
+    documents: State<'_, Documents>,
+    notices: State<'_, Notices>,
+    channel: Channel<Notice>,
+) {
+    notices.watch(channel, documents.is_close_asked());
 }
 
 #[cfg(test)]

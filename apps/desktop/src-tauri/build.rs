@@ -4,14 +4,21 @@
 const COMMANDS: &[&str] = &[
     "app_info",
     "check_for_update",
+    "close_document",
+    "document",
     "get_settings",
     "get_update_state",
     "install_update",
     "licences",
+    "open_document",
     "open_download_page",
     "page_error",
+    "page_image",
     "page_ready",
     "set_auto_check",
+    "set_signature",
+    "set_values",
+    "watch",
 ];
 
 fn main() {

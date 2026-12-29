@@ -1,6 +1,6 @@
 // The app's commands, one function for each. Only this file imports
 // @tauri-apps/api. The Rust side is src-tauri/src/commands.rs.
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export interface AppInfo {
   version: string;
@@ -42,6 +42,105 @@ export type UpdateState =
   | { state: "installing" }
   | { state: "failed"; error: UpdateError }
   | { state: "unfinished" };
+
+// In points of 1/72 inch from the top left corner of the page as it is shown.
+export interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PageSize {
+  width: number;
+  height: number;
+  // 0, 90, 180 or 270 degrees clockwise. The width and the height include it.
+  rotation: number;
+}
+
+// A field at one of its places. All places of one group have one value.
+export type DocumentField = {
+  group: string;
+  // Starts at 1.
+  page: number;
+  bounds: Rect;
+  readOnly: boolean;
+  required: boolean;
+  // The value in the file can't be drawn, so it must be changed or cleared.
+  unusable: boolean;
+} & (
+  | { kind: "text"; multiline: boolean; maxLength: number | null }
+  | { kind: "checkBox"; onState: string }
+  | { kind: "radio"; onState: string }
+  | {
+      kind: "choice";
+      options: { export: string; display: string }[];
+      combo: boolean;
+      multiSelect: boolean;
+    }
+  | { kind: "signature" }
+);
+
+export type FieldValue =
+  | { kind: "text"; value: string }
+  // The onState of the buttons that are on, for check boxes and radio buttons.
+  | { kind: "button"; value: string | null }
+  // The export value of an option.
+  | { kind: "choice"; value: string | null }
+  // Whether the signature is drawn there.
+  | { kind: "signature"; value: boolean };
+
+// An item that the user placed.
+export interface Placed {
+  // Starts at 1.
+  page: number;
+  rect: Rect;
+  kind: { text: { value: string; multiline: boolean } } | "check" | "signature" | "initials";
+}
+
+export interface Values {
+  // By group. Every group must be there.
+  fields: Record<string, FieldValue>;
+  placed: Placed[];
+}
+
+export interface DocumentView {
+  // Another number for each document that is opened.
+  id: number;
+  // Without its folder.
+  name: string;
+  pages: PageSize[];
+  fields: DocumentField[];
+  values: Values;
+  unsaved: boolean;
+  hasSignature: boolean;
+  hasInitials: boolean;
+}
+
+// What open_document, page_image, set_values and set_signature throw.
+export interface DocumentError {
+  kind:
+    | "password"
+    | "signed"
+    | "damaged"
+    | "tooLarge"
+    | "tooComplex"
+    | "layers"
+    | "cannotDraw"
+    | "unreadable"
+    | "crashed"
+    | "noDocument"
+    | "refused"
+    // An update is replacing the app, which then starts again.
+    | "updating";
+}
+
+export type OpenOutcome = "opened" | "cancelled" | "unsaved";
+
+export type CloseOutcome = "closed" | "unsaved" | "saving";
+
+// The user wants to end the app, and there is unsaved work.
+export type Notice = { kind: "closeAsked" };
 
 export function pageReady(): Promise<void> {
   return invoke("page_ready");
@@ -85,6 +184,44 @@ export function openDownloadPage(): Promise<void> {
 // file: only a package has it.
 export function licences(): Promise<string | null> {
   return invoke("licences");
+}
+
+// Shows the system's dialog. "unsaved" means that there is unsaved work, which
+// closeDocument(true) gives up.
+export function openDocument(): Promise<OpenOutcome> {
+  return invoke("open_document");
+}
+
+// null if no document is open.
+export function getDocument(): Promise<DocumentView | null> {
+  return invoke("document");
+}
+
+// A PNG of a page, this many pixels wide. Pages start at 1.
+export function pageImage(page: number, width: number): Promise<ArrayBuffer> {
+  return invoke("page_image", { page, width });
+}
+
+// `document` is the id of the view that the values belong to.
+export function setValues(document: number, values: Values): Promise<void> {
+  return invoke("set_values", { document, values });
+}
+
+// The app keeps the image until it ends. At most 4 MiB.
+export function setSignature(which: "signature" | "initials", png: Uint8Array): Promise<void> {
+  return invoke("set_signature", { which, png: Array.from(png) });
+}
+
+// Without `force`, unsaved work stays. After "closeAsked", this is also the
+// answer: with `force` the app ends, without it the app goes on.
+export function closeDocument(force: boolean): Promise<CloseOutcome> {
+  return invoke("close_document", { force });
+}
+
+// Called once, when the page can show notices. What the app had to say before is
+// sent then.
+export function watch(onNotice: (notice: Notice) => void): Promise<void> {
+  return invoke("watch", { channel: new Channel<Notice>(onNotice) });
 }
 
 // Writes an error to the app's log. Never fails: an error in here would be

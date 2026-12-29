@@ -21,6 +21,8 @@ update-test = []
 
 [dependencies]
 png = "0.18"
+# Whether two paths are one file, so that a copy never replaces its original.
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 semver = "1"
 serde_json = "1"
@@ -30,6 +32,8 @@ signxline-fonts = { path = "../../../crates/signxline-fonts" }
 signxline-pdf = { path = "../../../crates/signxline-pdf" }
 signxline-seal = { path = "../../../crates/signxline-seal", default-features = false }
 tauri = { version = "2.13", features = [] }
+# Called from Rust only: the page has none of its permissions.
+tauri-plugin-dialog = "2.9"
 tauri-plugin-opener = "2"
 # The minor version is fixed because `configure_client` hands out the plugin's
 # own HTTP client. Without the default feature `zip`: it only unpacks zipped
@@ -46,7 +50,7 @@ url = "2"
 # root workspace's versions and features.
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["signal"] }
-rustix = { version = "1.1", features = ["process", "thread"] }
+rustix = { version = "1.1", features = ["fs", "process", "thread"] }
 
 [dev-dependencies]
 lopdf = { version = "0.47", default-features = false }

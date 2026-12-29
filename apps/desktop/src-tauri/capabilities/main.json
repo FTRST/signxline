@@ -7,13 +7,20 @@
   "permissions": [
     "allow-app-info",
     "allow-check-for-update",
+    "allow-close-document",
+    "allow-document",
     "allow-get-settings",
     "allow-get-update-state",
     "allow-install-update",
     "allow-licences",
+    "allow-open-document",
     "allow-open-download-page",
     "allow-page-error",
+    "allow-page-image",
     "allow-page-ready",
-    "allow-set-auto-check"
+    "allow-set-auto-check",
+    "allow-set-signature",
+    "allow-set-values",
+    "allow-watch"
   ]
 }

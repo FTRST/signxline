@@ -474,7 +474,9 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   `save_target`, each returning `Option<PathBuf>`). `run()` passes the real
   dialogs (`tauri-plugin-dialog`, from Rust); tests pass stubs.
 - Commands: `open_document()`, `document()`, `page_image(page, width)`
-  (`tauri::ipc::Response` with the PNG), `set_values(values)`,
+  (`tauri::ipc::Response` with the PNG), `set_values(document, values)`
+  (`document` is the `id` in the view: values meant for the document before
+  must not get on this one),
   `set_signature(which: Which, png: Vec<u8>)` (at most 4 MiB; not decoded
   here), `close_document(force: bool)`, `watch(channel)`.
 - `open_document` asks `Dialogs::pick_pdf` (the real one calls
@@ -491,12 +493,17 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   sends only `CloseAsked`; Task 9 adds `Arrived`. Notices sent before
   `watch` is called (a file given at start, a drop during load) are kept, at
   most 8, and sent in order when `watch` is called.
-- `may_close` becomes a closure in the updater's options (`Arc<dyn Fn() ->
-  bool + Send + Sync>`) that reads `DocumentState`: `false` while unsaved or
-  `saving`. The test in `update.rs` that sets it keeps its assertion.
-- The window's `CloseRequested`, and `RunEvent::ExitRequested` (macOS Cmd+Q,
-  in `run()`): while unsaved, `prevent_close()` or `prevent_exit()`, and send
-  `CloseAsked`. `close_document(true)` after a `CloseAsked` closes the
+- `may_close` becomes a closure in the updater's options that reads
+  `DocumentState`: `None` while unsaved or `saving`. Otherwise it returns a
+  guard, and until that is dropped (the update failed) or the app starts
+  again, opening and changing a document answer `Updating`. The test in
+  `update.rs` that sets it keeps its assertion.
+- The window's `CloseRequested`, and `RunEvent::ExitRequested` without a code
+  (in `run()`): while unsaved, `prevent_close()` or `prevent_exit()`, and send
+  `CloseAsked`. The second is a precaution: with Tauri 2.13 it comes only
+  after the window is gone. On macOS neither comes before Cmd+Q ends the app, so the
+  app's menu has a Quit of its own that asks in the same way. Quit in the
+  Dock and logging out can't be stopped with Tauri 2.13. `close_document(true)` after a `CloseAsked` closes the
   window (or exits) as well.
 - `build.rs` `COMMANDS`, `generate_handler!` and `main.json` list the new
   commands. The capability grants none of the dialog plugin's permissions.
@@ -519,9 +526,9 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   - With the mock runtime and a test `WorkerCommand`:
     `document_is_none_at_start`; `open_reads_and_prepares` (an internal
     `open_bytes(name, bytes)`, which `open_document` calls after the dialog);
-    `too_large_is_refused_before_reading` (a file of 256 MiB + 1 by
-    `set_len`, sparse); `a_fifo_is_refused` (Linux, macOS; made with `rustix::fs::mknodat`, which
-    needs no new feature; refused without blocking);
+    `too_large_is_refused` (a file of 256 MiB + 1 by
+    `set_len`, sparse); `a_fifo_is_refused` (Linux, macOS; made with the program `mkfifo`,
+    because `rustix` can't on macOS; refused without blocking);
     `values_start_from_the_file`; `set_values_marks_unsaved`;
     `set_values_refuses_unknown_groups_pages_and_rectangles_off_the_page`;
     `read_only_value_cannot_change`; `max_length_is_enforced`;
