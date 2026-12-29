@@ -1108,6 +1108,39 @@ mod tests {
         assert_eq!(workers.started(), 0);
     }
 
+    /// Also when the copy is to be sealed. The closure answers as the one of the command
+    /// does without a passphrase.
+    #[tokio::test]
+    async fn other_reasons_come_before_a_wrong_passphrase() {
+        let workers = workers();
+        let refused = async |documents: &Documents| {
+            let unlock: Unlock = Box::new(|| Err(KeyError::WrongPassphrase));
+            let id = id(documents);
+            let result = save_copy(documents, &workers, id, Some(unlock), no_dialog).await;
+            result.unwrap_err()
+        };
+        let documents = form();
+        assert!(documents.hold());
+        assert_eq!(refused(&documents).await, SaveError::Updating);
+        documents.release();
+
+        let copying = documents.begin_copy(id(&documents)).unwrap();
+        assert_eq!(refused(&documents).await, SaveError::Saving);
+        drop(copying);
+
+        let signed = form();
+        change(&signed, "sign", FieldValue::Signature(true)).unwrap();
+        let which = Which::Signature;
+        assert_eq!(refused(&signed).await, SaveError::NoImage { which });
+
+        // Nothing else is wrong with this one.
+        assert_eq!(
+            refused(&documents).await,
+            SaveError::from(KeyError::WrongPassphrase)
+        );
+        assert_eq!(workers.started(), 0);
+    }
+
     /// The page has work that the copy would lack.
     #[tokio::test]
     async fn refused_values_are_not_left_out() {

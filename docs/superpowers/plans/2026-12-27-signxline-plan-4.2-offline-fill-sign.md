@@ -64,8 +64,9 @@ plan's commit makes in the spec too.
 - `CLEAN_ROOM.md` applies to every Rust and npm package. A licence that isn't
   in its list stops the task.
 - Nothing outside `apps/desktop` changes, except `crates/signxline-seal`
-  (Task 1), the root `Makefile` (Task 1: one test and one clippy run), `CHANGELOG.md`, `README.md` and `docs/` (Task 13). `signxline-pdf`, `signxline-fonts` and
-  `signxline-core` don't change. No change in `.github/`, `scripts/`, any
+  (Task 1), the root `Makefile` (Task 1: one test and one clippy run; Task 9: a second
+  line in `desktop-start-test`), `CHANGELOG.md`, `README.md` and `docs/` (Task 13).
+  `signxline-pdf`, `signxline-fonts` and `signxline-core` don't change. No change in `.github/`, `scripts/`, any
   `deny.toml` or `rust-toolchain.toml`.
 - `make lint`, `make deny` and `make test` behave as before, plus the test
   and the clippy run that Task 1 adds.
@@ -793,6 +794,8 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
   - `wrong_passphrase_builds_nothing`: no worker is started (the count of
     Task 3).
   - `expired_key_is_refused_at_seal`.
+  - `other_reasons_come_before_a_wrong_passphrase` (unit): `updating`, `saving` and
+    `noImage`, also when the copy is to be sealed.
   - `seal_without_passphrase_is_refused` (`tests/security.rs`): no dialog, no file, and
     `noDocument` and `refused` come first. That no worker starts is shown by
     `wrong_passphrase_builds_nothing`: both answers come from the same place.
@@ -812,15 +815,19 @@ Spec §4.1 steps 3 and 4, §6.3. Safety-critical: signatures.
 Spec §7.3, §8 points 1 and 2.
 
 **Files:**
-- Create: `src-tauri/src/arrivals.rs`, `src-tauri/installer.nsh`
+- Create: `src-tauri/src/arrivals.rs`, `src-tauri/installer.nsh`,
+  `release/open-test.mjs` and its test
 - Modify: `lib.rs`, `commands.rs`, `notice.rs`, `build.rs`, `main.json`,
   `tauri.conf.json` (`bundle.fileAssociations`, `installerHooks`), `Cargo.toml`
   (`tauri-plugin-single-instance`), `document.rs` (`OpenOutcome::Gone`), `src/api.ts`
   (`openDropped`, the outcome `gone`, the notice `arrived`), `tests/security.rs`
-  (`args()` gets an entry for `open_dropped`; new tests), `release/start-test.mjs` and
-  `start-test.test.mjs` (the start without a session bus)
+  (`args()` gets an entry for `open_dropped`; new tests), `release/start-test.mjs`,
+  `start-test.test.mjs`, `lib/app.mjs`, `update-test.mjs` (the session bus, and a step
+  after `page ready` for `startTest`), the root
+  `Makefile` (`desktop-start-test` also runs the new script), `apps/desktop/README.md`
+  (what the start tests need)
 
-The start test gets its sample PDF in Task 10: only the page fetches page images, and
+`open-test.mjs` gets its sample PDF in Task 10: only the page fetches page images, and
 it doesn't do that before.
 
 **Interfaces:**
@@ -831,17 +838,24 @@ it doesn't do that before.
   file before use; a key the schema lacks is left out and named in the
   pull request. On Windows, `name` is the key of the file type in the registry, so it
   must be the app's own.
-- **Not the default on Windows** (spec §7.3). `rank` is for macOS only, and the template of
-  Tauri's installer (`FileAssociation.nsh`) makes the app the user's default for `.pdf`.
+- **Not the default on Windows** (spec §7.3). `rank` is for macOS only. The template of
+  Tauri's installer (`FileAssociation.nsh`) writes `signxline.pdf` into the default value
+  of `Software\Classes\.pdf`, and what was there into the value `signxline.pdf_backup`.
+  Windows uses that default value where the user has made no choice of their own; such a
+  choice ranks above it, and the template doesn't touch it.
   So `src-tauri/installer.nsh` (`bundle.windows.nsis.installerHooks` in the base
-  configuration, which `check-config.mjs` allows) gives that back:
-  - after the installation, the default value of `Software\Classes\.pdf` is what the
-    template found there (its value `signxline.pdf_backup`), or is deleted if there was
-    none, or only `signxline.pdf` from an installation that broke off; that backup is deleted; and `OpenWithProgids` gets `signxline.pdf`, so that
-    the app is offered under "Open with";
-  - before the uninstallation, the backup is written from the current default value, so
-    that the template restores what is there now, and not something old;
-  - after it, the backup, the entry in `OpenWithProgids` and a default value that is
+  configuration, which `check-config.mjs` allows) gives the value back. *Giving back*
+  means: if the default value is `signxline.pdf`, it becomes the backup again, or is
+  deleted if the backup is missing, empty or `signxline.pdf` too. Any other default value
+  stays.
+  - Before the installation: give back. It changes something only if an earlier
+    installation broke off between the template and the hook. Without this, the template
+    would now write `signxline.pdf` over the backup, and the earlier value would be lost.
+  - After it: give back, and delete the backup. `OpenWithProgids` gets `signxline.pdf`,
+    so that the app is offered under "Open with".
+  - Before the uninstallation: give back, then write the backup from the default value,
+    so that the template restores what is there now, and not something old.
+  - After it: the backup, the entry in `OpenWithProgids` and a default value that is
     empty or `signxline.pdf` are deleted.
 
   Only the Windows job of `desktop.yml` can build it, and nothing tests the registry. The
@@ -856,21 +870,48 @@ it doesn't do that before.
   shown and focused either way. The file is looked at on a thread of its own, because
   the callback can run on the window's thread.
 - **Not on macOS.** The system itself brings the running app to the front, and hands files
-  over as below. The plugin would use a socket at a fixed place in `/tmp`, which
-  another user of the computer could take first: the app would then give that user
-  its arguments, and end.
-- On Linux, `start-test.mjs` starts the app once more without a session bus, and expects
-  the same `page ready`. `DBUS_SESSION_BUS_ADDRESS` is then a socket that isn't there: with
-  the variable only removed, `zbus` looks in `XDG_RUNTIME_DIR`. No other test reaches the
-  plugin, because it is registered in `run()` only.
-- The first start's own arguments are handled the same way.
+  over as below. That holds for the Finder, the Dock and `open`. Whoever starts the
+  program inside the bundle, or uses `open -n`, gets a second app (spec §8 point 2). The
+  plugin would use a socket at a fixed place in `/tmp`, which another user of the computer
+  could take first: the app would then give that user its arguments, and end.
+- **The built app and the plugin.** The plugin is registered in `run()` only, so only the
+  tests that start the built app reach it. A signxline that is running already would take
+  such a start, and the tested app would end:
+  - On Linux, `start-test.mjs` and `update-test.mjs` (also in its call of `startTest`) give
+    the app a dead `DBUS_SESSION_BUS_ADDRESS`: a socket that isn't there. With the variable
+    only removed, `zbus` looks in `XDG_RUNTIME_DIR`. So they also show that the app works
+    without a session bus.
+  - `startTest` gets an option `whenReady`: a step that runs once `page ready` is there, while
+    the app is watched on, and that gives back problems. It can read the lines that were
+    added to the log since the start. Without it nothing changes.
+  - `open-test.mjs <executable>` (new) starts the app with `startTest`, and in that step the
+    same program again. The second must end by itself with
+    exit code 0, and the first must go on. On Linux, the plugin gives that code only once
+    the first app has the arguments. On Windows also if they didn't arrive, so there only
+    Task 10 shows that they do. It is a script of its own, because the tests of
+    `start-test.mjs` stay as they are and expect one start. The target `desktop-start-test`
+    of the root `Makefile` runs it after `start-test.mjs`, so it runs in CI without a change
+    there.
+  - On Linux, both starts get a session bus of the test's own: `/usr/bin/dbus-daemon` with a
+    configuration that names no folders for services, and with a socket in the test's
+    folder. The test ends it afterwards. Without that program the test fails and says so.
+  - On Windows there is no such separation. So signxline must not be running there, which
+    the README already asks for. On macOS the script only says that there is nothing to
+    test yet, and succeeds; Task 10 gives it something to do there.
+- The first start's own arguments are handled the same way. After an update, the new
+  version is started with the arguments of the old one. So a file that was given at the
+  start can open again, if the argument still leads to it: the working folder isn't kept.
+  That is fine: an update waits for unsaved work, and a file that isn't found is ignored.
 - macOS: `RunEvent::Opened { urls }`: the first `file:` URL that converts
   to a path is handed on.
 - Drops: `WindowEvent::DragDrop(DragDropEvent::Drop { paths, .. })`: exactly
   one path, else ignored.
 - `Arrivals` (Tauri state): a map from an opaque token (32 hex digits,
   `rand`) to a path, at most 8 entries, oldest dropped first. Handing on a
-  path stores it and sends `Notice::Arrived { token }`.
+  path stores it and sends `Notice::Arrived { token }`. If the same path is still waiting,
+  it isn't stored again, and the notice has its token once more. macOS may give the app a
+  path from the command line in both ways, as an argument and as `Opened`: the page then
+  opens it once, and gets `Gone` for the second notice.
 - `open_dropped(token)`: with unsaved work it answers `Ok(Unsaved)`, and during an
   update `Updating`, as `open_document` does, and the token still works after that.
   Else it takes the path out of the map (a token works once), and opens it as
@@ -878,16 +919,18 @@ it doesn't do that before.
   and can still answer `Unsaved` or `Updating`: then the token goes back into the map,
   because the page asks and calls again. An unknown token, or one the bound has
   dropped, answers `Ok(Gone)`, a new "nothing to do" outcome (Task 5), so
-  `every_listed_command_is_allowed` holds. That also comes before `Unsaved`: else the
-  person could give up work for a file that can't be opened any more.
+  `every_listed_command_is_allowed` holds. That also comes before `Unsaved` and
+  `Updating`: else the person could give up work, or the page wait for the end of an
+  update, for a file that can't be opened any more.
 - The app logs `document ready` once per start, when the first page image has been made
-  for the page (no name, no content). The start test of Task 10 waits for that line.
+  for the page (no name, no content). `open-test.mjs` waits for that line from Task 10 on.
 - The page's side comes with Tasks 10 and 11. Until then nothing calls `watch`, and
   the app keeps the notices.
 
 - [ ] **Step 1: Write failing tests.**
   - `capability_is_exactly_the_commands` covers `open_dropped`.
-  - Unit: `forwarded_arguments` (one file, a relative one with a `cwd`, a
+  - Unit: `a_path_that_waits_keeps_its_token` (two notices, one token, one file; a new
+    token once it was taken); `forwarded_arguments` (one file, a relative one with a `cwd`, a
     `file://` URL → handed on; two files, a flag, a folder, a missing
     file → ignored); `token_works_once`;
     `unknown_token_is_gone`; `tokens_are_bounded`;
@@ -896,12 +939,17 @@ it doesn't do that before.
     the notice opens the file, once; with unsaved work it answers `Unsaved`, and the
     token works after `close(true)`, also if the work came while the file was being
     prepared; an unknown one is `Gone` also with unsaved
-    work; during an update it is `Updating`, and works after that. No name, path or
-    token is in the log. `document ready` is logged once.
-  - `tests/security.rs`: `open_dropped` answers `gone`, and the log has `document ready`
-    after a page image.
-  - `start-test.test.mjs`: on Linux there is a second start with a dead bus address, and a
-    second start that fails is a failure.
+    work and during an update; a known one is `Updating` then, and works after that. No
+    name, path or token is in the log. `document ready` is logged once.
+  - Unit, with the mock runtime and a worker: the command `page_image` logs `document
+    ready` when it gives an image, and not when it fails. Not in `tests/security.rs`: its
+    log is that of all its apps, so the line could come from another test.
+  - `tests/security.rs`: `open_dropped` answers `gone`.
+  - `start-test.test.mjs`: on Linux the app gets a dead bus address, not the caller's.
+  - `open-test.test.mjs`, with made-up apps: a second start that stays, that ends
+    with another exit code, or after which the first app ends, is a failure each, and so
+    is a missing `dbus-daemon`. On Linux, both have the same bus, which is not the
+    caller's and is gone after the test.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run again. Expected: PASS. All checks, and
@@ -912,6 +960,8 @@ it doesn't do that before.
   `.deb`'s desktop file lists `application/pdf` in `MimeType`, and its
   `Exec` line ends in `%f`, `%F`, `%u` or `%U`; if it doesn't, stop and look
   at Tauri's bundler template before going on.
+  By hand on Linux, with the built app under `dbus-run-session`: a second start with a
+  PDF ends, and the first window comes to the front.
 - [ ] **Step 5:** Risk review. **Commit** `feat(desktop): open PDFs from the file manager, a second start and drops`
 
 ### Task 10: The page: document, fields and placed items
@@ -923,7 +973,7 @@ Spec §3 steps 2 and 3, §7.2.
   `FieldInput.vue`, `PlacedItem.vue`, `Toolbar.vue`, `geometry.ts`,
   `values.ts`, and a test file beside each `.vue` and `.ts`
 - Modify: `src/App.vue`, `src/strings.ts`, `src/api.ts`, `App.test.ts`,
-  `release/start-test.mjs`, `start-test.test.mjs`
+  `release/open-test.mjs`, `open-test.test.mjs`
 - Create: `apps/desktop/release/sample.pdf` (a one-page PDF with one text
   field, made by the test builder once and committed, with the command that
   made it in `release/README` or the file's own comment)
@@ -935,10 +985,12 @@ Spec §3 steps 2 and 3, §7.2.
   saved or closed first; the question is in Task 11. `gone` changes nothing. On
   `closeAsked` the same message is shown, because the window stays open; Task 11 makes a
   question of it too.
-- The start test gives the app the sample PDF, and waits for `document ready` after
-  `page ready`. So a file given at the start, the notice, `open_dropped`, a worker and
-  the page all work in the built app. The script finds the sample beside itself, so the
-  root `Makefile` doesn't change. The second start without a bus (Task 9) expects the same.
+- `open-test.mjs` (Task 9) gives the sample PDF to the second start, and waits for
+  `document ready` of the first app. So a start that hands its file over, the notice,
+  `open_dropped`, a worker and the page all work in the built app. On macOS there is one
+  start, which gets the sample itself, and `document ready` has to follow. The script finds
+  the sample beside itself, so the root `Makefile` doesn't change. `start-test.mjs` and its
+  tests stay as they are.
 - Saving calls `saveCopy(id, false, null)`. The choice to seal comes with Task 11.
 - `geometry.ts`: `toPixels(rect, pageWidthPt, canvasWidthPx)` and back; one
   scale per page, no rotation (the worker's sizes include it).
@@ -997,8 +1049,9 @@ Spec §3 steps 2 and 3, §7.2.
   - `App.test.ts`: `arrived` opens the file; with the answer `unsaved` the document
     stays and the message is shown; `gone` changes nothing; `closeAsked` shows the
     message.
-  - `start-test.test.mjs`: the sample PDF is passed on, also to the second start; without
-    `document ready` the test fails.
+  - `open-test.test.mjs`: the sample PDF is passed on, to the second start only, on macOS to
+    the only one; without `document ready` the test fails, also if an older one is in the
+    log.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement. Components that the signing page has
   (`apps/signing-ui/src/fields/FieldControl.vue`, `layout.ts`) are copied
@@ -1036,7 +1089,7 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
   here: `unusable` is a key that can't seal, `wrongPassphrase` asks to type it again,
   and `io` isn't a wrong passphrase. `noKey` says that the key is gone, `expired` and
   `notYetValid` name the certificate and the computer's clock, and `rsaNotSupported`
-  says that only ECDSA keys work. `badSeal` says that the sealed copy failed its check
+  says that only ECDSA keys on the curves P-256 and P-384 work. `badSeal` says that the sealed copy failed its check
   and that nothing was written. The choice to seal is also there when
   `seal_key()` calls the key `unusable`.
 - `SealKey`: shows `seal_key()`; make (name, email, passphrase twice, at
@@ -1146,10 +1199,10 @@ Spec §8 point 4.
 | Spec §1.1 | Shown by |
 |---|---|
 | Open, fill, sign, save flattened, with or without a key, with no network | Tasks 4 to 8, 10, 11; by hand with the network off (Task 11 Step 4) |
-| Open from the app, a drop, the file manager, the command line | Tasks 5, 9 |
+| Open from the app, a drop, the file manager, the command line | Tasks 5, 9, and 10 for the page's part; the command line by `open-test.mjs` |
 | No form fields left; looks as shown; pyHanko B-B | Tasks 4, 6, 13 |
 | A hostile PDF ends only a worker | Task 3 (`a_panic_is_crashed`, `a_killed_worker_is_crashed_and_the_next_works`), Task 4 |
-| The four points of 4.1 §1.3 | Tasks 5 (`may_close`), 9 (file manager, second start), 12 (errors) |
+| The four points of 4.1 §1.3 | Tasks 5 (`may_close`), 9 (file manager; second start, on Linux and Windows by `open-test.mjs` once Task 10 gives it a file, with the exceptions of spec §8 point 2), 12 (errors) |
 
 The pull request lists what was never run: macOS and Windows outside CI,
 real installation of the file association on macOS and Windows, and any

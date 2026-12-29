@@ -393,12 +393,14 @@ itself (4.1 §4.3).
 
 - **File type.** The packages register the app for `application/pdf` (`.pdf`) as an
   alternative handler, not the default (Tauri's `fileAssociations`, role `Viewer`). On Windows,
-  Tauri's installer would make it the default, so the app's installer hook gives that back.
+  Tauri's installer writes the app's file type into the default value of
+  `Software\Classes\.pdf`, which counts where the user has made no choice of their own. The
+  app's installer hook gives the earlier value back.
 - **Second start.** `tauri-plugin-single-instance` on Linux and Windows: a second start hands its
   arguments to the first window and ends. The first window takes only a single path to a file
-  from them, and comes to the front. On macOS the system does that itself, and files arrive as
-  `RunEvent::Opened`. The plugin isn't used there: its socket has a fixed place in `/tmp`, which
-  another user of the computer could take first.
+  from them, and comes to the front. On macOS the system does that itself for the Finder, the
+  Dock and `open`, and files arrive as `RunEvent::Opened`. The plugin isn't used there: its
+  socket has a fixed place in `/tmp`, which another user of the computer could take first.
 - **Drop.** Tauri's drag-and-drop event carries the path to Rust. The app keeps the
   path and gives the page an opaque token over the `watch` channel, which `open_dropped` takes.
   A file from the file manager or a second start gets a token the same way.
@@ -407,7 +409,10 @@ itself (4.1 §4.3).
 ## 8. The four points of 4.1
 
 1. **Opening from the file manager:** §7.3.
-2. **Second start:** goes to the first window (§7.3).
+2. **Second start:** goes to the first window (§7.3). Two exceptions: on macOS, starting the
+   program inside the bundle or `open -n` gives a second app, and so does every start on Linux
+   where there is no session bus. Each app has its own document. They share the
+   settings and the seal key, and each of those files is only ever replaced as a whole.
 3. **`may_close()`:** returns `false` while the open document is unsaved or a
    copy is being saved. An update then waits, as 4.1 §5.2 describes for `false`.
    Closing the window over unsaved work asks first.
@@ -468,7 +473,9 @@ itself (4.1 §4.3).
   - that an error report carries no message text.
 - **macOS and Windows:** the worker's unit tests, its limits included, run there through the
   `--lib` run of `desktop.yml`'s platform job. No change to `desktop.yml` is needed.
-- **Start test:** opens a sample PDF given on the command line and waits for its first page.
+- **Start tests of the built app:** one starts it as before, on Linux without a session bus. A
+  second one opens a sample PDF given on the command line, on Linux and Windows of a second start,
+  and waits for its first page.
 - **`signxline-seal`:** its tests run with the default features as before, plus a build and the
   tests that apply with `--no-default-features`.
 - `make desktop-lint`, `desktop-test` and `desktop-deny` run the app's tests.
