@@ -82,7 +82,10 @@ pub async fn account_lock_lets_envelopes_through(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id: a.id,
             is_default: true,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();

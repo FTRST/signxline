@@ -161,7 +161,8 @@ async fn seal(failed: bool) {
         policy(&s, id, true).await;
     }
     let mut tx = e.store.begin().await.unwrap();
-    assert!(tx.lock_due(&key).await.unwrap().is_none());
+    let lock = tx.share_rights(key.account).await.unwrap();
+    assert!(tx.lock_due(&lock, &key).await.unwrap().is_none());
     tx.rollback().await.unwrap();
     e.clock.set(common::rest::t0() + time::Duration::SECOND);
     let keys =
@@ -395,7 +396,12 @@ async fn waiting_requests() {
             let mut holder = s.env.store.begin().await.unwrap();
             assert!(
                 holder
-                    .lock_envelope(s.env.a.id, &s.env.admin_viewer(), id)
+                    .lock_envelope(
+                        s.env.a.id,
+                        &s.env.admin_viewer(),
+                        id,
+                        signxline_store::EnvelopeKind::Envelope
+                    )
                     .await
                     .unwrap()
             );

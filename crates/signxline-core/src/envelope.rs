@@ -11,6 +11,12 @@ use time::OffsetDateTime;
 
 use crate::connect::{self, ConnectEvent};
 
+/// The most recipients, documents or custom fields one request may name in an
+/// operation on an existing envelope; the most recipients and the most custom
+/// fields one envelope may have; and the most documents an operation on an
+/// existing envelope lets it have.
+pub const MAX_ITEMS: usize = 1000;
+
 /// The largest caller-supplied ID (`documentId`, `recipientId`, a
 /// caller's `fieldId`): the largest signed 32-bit integer.
 pub const CALLER_ID_MAX: u32 = 2_147_483_647;
@@ -62,6 +68,30 @@ pub fn caller_id(s: &str) -> Result<u32, CallerIdError> {
         return Err(CallerIdError::OutOfRange);
     }
     u32::try_from(value).map_err(|_| CallerIdError::OutOfRange)
+}
+
+/// Whether a row of `envelope` is an envelope or a template (Plan 2.1, D-0210).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnvelopeKind {
+    Envelope,
+    Template,
+}
+
+impl EnvelopeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Envelope => "envelope",
+            Self::Template => "template",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "envelope" => Self::Envelope,
+            "template" => Self::Template,
+            _ => return None,
+        })
+    }
 }
 
 /// An envelope's status (design §6.1).
@@ -240,6 +270,11 @@ pub struct RecipientState {
     pub routing_order: u32,
     pub status: RecipientStatus,
     pub status_times: RecipientTimes,
+    /// The role a recipient of a template fills, unique in its template byte
+    /// for byte (spec §4). An envelope keeps the role it was made with.
+    pub role_name: Option<String>,
+    /// Whether the role must be filled when the template is used (spec §5.1).
+    pub template_required: Option<bool>,
 }
 
 impl RecipientState {
@@ -252,6 +287,8 @@ impl RecipientState {
             routing_order: routing_order.unwrap_or(1),
             status: RecipientStatus::Created,
             status_times: RecipientTimes::default(),
+            role_name: None,
+            template_required: None,
         }
     }
 }
@@ -259,6 +296,7 @@ impl RecipientState {
 /// What the state machine knows of an envelope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeState {
+    pub kind: EnvelopeKind,
     pub route_plan: crate::workflow::RoutePlan,
     pub status: EnvelopeStatus,
     pub folder: Folder,
@@ -281,6 +319,27 @@ impl EnvelopeState {
             r.status_times = RecipientTimes::default();
         }
         Self {
+            kind: EnvelopeKind::Envelope,
+            status: EnvelopeStatus::Created,
+            route_plan: Default::default(),
+            folder: Folder::Draft,
+            deleted_at: None,
+            current_routing_order: None,
+            has_documents,
+            recipients,
+            status_times: StatusTimes::default(),
+            voided_reason: None,
+        }
+    }
+
+    /// A new template: a draft of kind `template`, never sent (spec §2.1).
+    pub fn template(has_documents: bool, mut recipients: Vec<RecipientState>) -> Self {
+        for r in &mut recipients {
+            r.status = RecipientStatus::Created;
+            r.status_times = RecipientTimes::default();
+        }
+        Self {
+            kind: EnvelopeKind::Template,
             status: EnvelopeStatus::Created,
             route_plan: Default::default(),
             folder: Folder::Draft,
@@ -397,6 +456,13 @@ pub enum TransitionError {
     /// `INVALID_REQUEST_PARAMETER`: a folder move spec §8.5 does not name.
     #[error("the envelope cannot be moved to that folder")]
     BadMove,
+    /// A recipient of a template needs a role name (spec §4).
+    #[error("a recipient of a template needs a role name")]
+    RoleNameRequired,
+    /// No two recipients of one template have the same role name, byte for
+    /// byte (spec §4).
+    #[error("another recipient of the template has that role name")]
+    DuplicateRoleName,
 }
 
 /// Applies `action` to `state` at time `now`.
@@ -432,6 +498,22 @@ fn apply_inner(
         && !matches!(action, Action::Move(_))
     {
         return Err(TransitionError::InvalidStatus);
+    }
+    // A template is never sent: only its recipients and its place in the
+    // recycle bin change (spec §2.1).
+    if state.kind == EnvelopeKind::Template {
+        let allowed = match action {
+            Action::AddRecipient(_)
+            | Action::ChangeRecipient { .. }
+            | Action::RemoveRecipient { .. } => true,
+            Action::Move(target) => {
+                *target == Folder::RecycleBin || state.folder == Folder::RecycleBin
+            }
+            _ => false,
+        };
+        if !allowed {
+            return Err(TransitionError::InvalidStatus);
+        }
     }
     if state.status.is_open()
         && (!state.route_plan.gates.is_empty()
@@ -473,7 +555,12 @@ fn apply_inner(
                 )],
             ));
         }
-        Action::AddRecipient(recipient) => add_recipient(&mut next, recipient, now, &mut effects)?,
+        Action::AddRecipient(recipient) => {
+            if state.kind == EnvelopeKind::Template {
+                check_role(&state.recipients, None, recipient.role_name.as_deref())?;
+            }
+            add_recipient(&mut next, recipient, now, &mut effects)?
+        }
         Action::ChangeRecipient {
             recipient_id,
             routing_order,
@@ -521,6 +608,26 @@ fn audit<const N: usize>(action: &'static str, details: [(&str, String); N]) -> 
 
 fn order_text(order: Option<u32>) -> String {
     order.map(|o| o.to_string()).unwrap_or_default()
+}
+
+/// A role name a template's recipient can have: present and not taken by
+/// another recipient of the template, byte for byte (spec §4). `own_id` is the
+/// recipient being changed, which may keep its own role.
+pub fn check_role(
+    recipients: &[RecipientState],
+    own_id: Option<u32>,
+    role_name: Option<&str>,
+) -> Result<(), TransitionError> {
+    let Some(role) = role_name.filter(|r| !r.trim().is_empty()) else {
+        return Err(TransitionError::RoleNameRequired);
+    };
+    if recipients
+        .iter()
+        .any(|r| Some(r.recipient_id) != own_id && r.role_name.as_deref() == Some(role))
+    {
+        return Err(TransitionError::DuplicateRoleName);
+    }
+    Ok(())
 }
 
 fn find(state: &EnvelopeState, recipient_id: u32) -> Result<usize, TransitionError> {

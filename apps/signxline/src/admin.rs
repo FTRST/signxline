@@ -10,7 +10,7 @@ use signxline_core::password_rules::BrokenRule;
 use signxline_core::{AccountId, IntegrationKeyId, Secret, SecretPurpose, UserId};
 use signxline_oauth::{PasswordError, RsaKeyError};
 use signxline_store::{
-    Account, IntegrationKey, Membership, Role, RsaPublicKey, StoreError, Tx, User, UserStatus,
+    Account, Builtin, IntegrationKey, Membership, RsaPublicKey, StoreError, Tx, User, UserStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -112,19 +112,58 @@ pub async fn create_account(
 ) -> Result<AccountId, AdminError> {
     let id = id.unwrap_or_else(AccountId::new);
     let mut tx = app.store.begin().await?;
-    if tx.get_account(id).await?.is_some() {
+    if !tx
+        .insert_account(&Account {
+            id,
+            name: name.to_owned(),
+            wrapped_key: app.keys.new_account_key().1,
+            settings: serde_json::json!({}),
+            created_at: OffsetDateTime::now_utc(),
+        })
+        .await?
+    {
         return Err(AdminError::AccountExists(id));
     }
-    tx.upsert_account(&Account {
-        id,
-        name: name.to_owned(),
-        wrapped_key: app.keys.new_account_key().1,
-        settings: serde_json::json!({}),
-        created_at: OffsetDateTime::now_utc(),
-    })
-    .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+/// Finishes a membership that the operator made or named again: an open
+/// invitation to it ends, and the account's audit log tells what changed.
+/// `added` is the profile of a new membership.
+pub(crate) async fn settle_member(
+    tx: &mut dyn signxline_store::Tx,
+    lock: &signxline_store::RightsLock,
+    user: UserId,
+    added: Option<Builtin>,
+    at: OffsetDateTime,
+) -> Result<(), StoreError> {
+    let (invitation, old) = match tx.settle_invitation(lock, user).await? {
+        Some((id, closed)) => (
+            Some(id),
+            Some(if closed { "Closed" } else { "ActivationSent" }),
+        ),
+        None if added.is_none() => return Ok(()),
+        None => (None, None),
+    };
+    let (action, new) = match added {
+        Some(p) => (
+            "user.add",
+            serde_json::json!({"status": "Active", "profile": p.as_str()}),
+        ),
+        None => ("user.invitation_end", serde_json::json!({"userId": user})),
+    };
+    let change = signxline_store::AccountChange {
+        account_id: lock.account(),
+        at,
+        actor: None,
+        client_ip: None,
+        action: action.into(),
+        details: serde_json::json!({
+            "userId": user, "invitationId": invitation, "old": old, "new": new,
+        }),
+    };
+    tx.audit_directory(lock, &[change]).await
 }
 
 /// A new active user, with an optional password and an optional membership,
@@ -134,14 +173,22 @@ pub async fn create_user_with_password(
     email: &str,
     name: &str,
     password: Option<Secret>,
-    membership: Option<(AccountId, Role)>,
+    membership: Option<(AccountId, Builtin)>,
 ) -> Result<UserId, AdminError> {
     check_email(email)?;
     let password_hash = password.as_ref().map(hash_password).transpose()?;
     let mut tx = app.store.begin().await?;
+    let mut added = None;
+    if let Some((account, role)) = membership {
+        if tx.get_account(account).await?.is_none() {
+            return Err(AdminError::NoAccount(account));
+        }
+        added = Some((tx.change_rights(account).await?, role));
+    }
     if tx.find_user_by_email(email).await?.is_some() {
         return Err(AdminError::UserExists(email.to_owned()));
     }
+    let now = signxline_oauth::Clock::now(&signxline_oauth::SystemClock);
     let id = UserId::new();
     tx.upsert_user(&User {
         id,
@@ -149,23 +196,26 @@ pub async fn create_user_with_password(
         name: name.to_owned(),
         password_hash,
         status: UserStatus::Active,
-        created_at: OffsetDateTime::now_utc(),
+        created_at: now,
     })
     .await?;
     if let Some((account, role)) = membership {
-        if tx.get_account(account).await?.is_none() {
-            return Err(AdminError::NoAccount(account));
-        }
         tx.upsert_membership(&Membership {
             user_id: id,
             account_id: account,
             is_default: true,
-            role,
+            profile: role.into(),
+            status: signxline_store::MemberStatus::Active,
+            added_at: Some(now),
+            closed_at: None,
         })
         .await?;
     }
     if let Some(password) = &password {
         check_password(&mut *tx, id, email, password).await?;
+    }
+    if let Some((lock, role)) = added {
+        settle_member(&mut *tx, &lock, id, Some(role), now).await?;
     }
     tx.commit().await?;
     Ok(id)

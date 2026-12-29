@@ -7,6 +7,13 @@ import com.docusign.controller.eSignature.services.UseConditionalRecipientsServi
 import com.docusign.controller.eSignature.services.UnpauseSignatureWorkflowService;
 import com.docusign.controller.eSignature.services.PauseSignatureWorkflowService;
 import com.docusign.controller.eSignature.services.BulkSendEnvelopesService;
+import com.docusign.controller.eSignature.services.PermissionChangeSingleSettingService;
+import com.docusign.controller.eSignature.services.PermissionCreateService;
+import com.docusign.controller.eSignature.services.PermissionDeleteService;
+import com.docusign.controller.eSignature.services.PermissionSetUserGroupsService;
+import com.docusign.controller.eSignature.services.SharedAccessService;
+import com.docusign.esign.api.UsersApi;
+import com.docusign.esign.client.ApiException;
 import com.docusign.esign.api.AccountsApi;
 import com.docusign.esign.api.BulkEnvelopesApi;
 import com.docusign.common.WorkArguments;
@@ -123,6 +130,32 @@ public final class Driver {
         return URI.create(text("returnUrl")).resolve("/").toString();
     }
 
+    private void sharedAccess() throws Exception {
+        SharedAccessService service = new SharedAccessService();
+        switch (text("step")) {
+            case "invite":
+                UsersApi users = new UsersApi(client);
+                var found = service.getUserInfo(users, account, text("email"));
+                if (found != null) read(found);
+                else read(service.createAgent(users, account, text("email"), text("userName"),
+                        text("accessCode")).getNewUsers().get(0));
+                break;
+            case "authorize":
+                try {
+                    service.activateAgent(new AccountsApi(client), account, text("userId"), text("agentUserId"));
+                    read(json.createObjectNode());
+                } catch (ApiException error) {
+                    ObjectNode body = (ObjectNode) json.readTree(error.getResponseBody());
+                    read(body.put("status", error.getCode()));
+                }
+                break;
+            case "list":
+                client.addDefaultHeader("X-DocuSign-Act-On-Behalf", text("userId"));
+                read(service.getEnvelopeInfo(envelopes, account));
+                break;
+        }
+    }
+
     private void run(String scenario) throws Exception {
         WorkArguments form = form();
         String secondName = given.at("/second/name").textValue();
@@ -172,6 +205,23 @@ public final class Driver {
                         InPersonSigningService.makeRecipientViewRequest(hostEmail, hostName, site)).getUrl());
                 break;
             }
+            case "24":
+                read(PermissionCreateService.createNewProfile(new AccountsApi(client), account, text("profileName")));
+                break;
+            case "25":
+                read(PermissionSetUserGroupsService.permissionSetUserGroups(client, text("groupId"), text("profileId"), account));
+                break;
+            case "26":
+                read(PermissionChangeSingleSettingService.permissionChangeSingleSetting(
+                        new AccountsApi(client), account, text("profileId")));
+                break;
+            case "27":
+                PermissionDeleteService.permissionDelete(new AccountsApi(client), account, text("profileId"));
+                read(json.createObjectNode());
+                break;
+            case "28":
+                sharedAccess();
+                break;
             case "22": {
                 String draft = EmbeddedSendingService.createEnvelopeWithDraftStatus(envelopes, email, name,
                         form.getCcEmail(), form.getCcName(), EnvelopeHelpers.ENVELOPE_STATUS_CREATED, form, account)
@@ -361,6 +411,9 @@ public final class Driver {
             Driver driver = new Driver(args[1]);
             driver.run(args[0]);
             said = driver.answer;
+        } catch (ApiException error) {
+            said = new ObjectMapper().createObjectNode().put("error", error.getCode() + " " + error.getResponseBody());
+            status = 1;
         } catch (Throwable error) {
             // Also a class that can't be loaded, which is no Exception.
             said = new ObjectMapper().createObjectNode().put("error", error instanceof Refused ? error.getMessage() : error.toString());

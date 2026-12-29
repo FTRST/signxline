@@ -32,12 +32,13 @@ use uuid::Uuid;
 
 use crate::{
     Account, AccountChange, AccountFieldRow, AnchorSourceRow, AuditEventRow, AuthCode, AuthRequest,
-    BlobMeta, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow, DocumentPrepRow,
-    DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow, InsertPages, IntegrationKey,
-    Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration, MismatchReason, NewJob,
-    PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken, RefreshUse, Role,
-    RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store, StoreError, TabFilter,
-    TabKind, TabOrigin, TabPosition, TabRow, Tx, User, UserStatus, Viewer, migration_checksum,
+    BlobMeta, Builtin, CodeUse, Consent, CustomFieldRow, Derived, Detach, DisclosureRow,
+    DocumentPrepRow, DocumentRow, Driver, EnvelopeFilter, EnvelopePrepRow, EnvelopeRow,
+    InsertPages, IntegrationKey, Job, JobStatus, KeyPurpose, LoginSession, Membership, Migration,
+    MismatchReason, NewJob, PageImageRow, PageRow, Placed, Purge, RecipientRow, RefreshToken,
+    RefreshUse, RsaPublicKey, SchemaState, SigningKey, SourceFields, SourceState, Store,
+    StoreError, TabFilter, TabKind, TabOrigin, TabPosition, TabRow, TemplateRow, Tx, User,
+    UserStatus, Viewer, migration_checksum,
 };
 
 use account_settings::*;
@@ -56,6 +57,9 @@ macro_rules! cases {
 }
 
 const CASES: &[(&str, Case)] = cases![
+    a_template_is_not_an_envelope,
+    template_rows_are_kept,
+    templates_are_listed,
     account_roundtrip,
     account_rename_keeps_settings,
     account_settings_are_locked,
@@ -398,11 +402,17 @@ async fn one_default_membership_per_user(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id,
             is_default: true,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
     }
+    let lock = tx.share_rights(a.id).await.unwrap();
+    let held = tx.rights_of(&lock, u.id, u.id).await.unwrap().unwrap();
+    assert!(held.rights.has(signxline_core::rights::Right::Send));
     let ms = tx.memberships_for_user(u.id).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(ms.len(), 2);
@@ -420,15 +430,18 @@ async fn memberships_ordered_default_first(store: Arc<dyn Store>) {
     put_user(&store, &u).await;
     let mut tx = store.begin().await.unwrap();
     for (x, is_default, role) in [
-        (&a, false, Role::Sender),
-        (&z, true, Role::Admin),
-        (&m, false, Role::Sender),
+        (&a, false, Builtin::Sender),
+        (&z, true, Builtin::Admin),
+        (&m, false, Builtin::Sender),
     ] {
         tx.upsert_membership(&Membership {
             user_id: u.id,
             account_id: x.id,
             is_default,
-            role,
+            profile: role.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -446,9 +459,16 @@ async fn memberships_ordered_default_first(store: Arc<dyn Store>) {
         .await
         .unwrap()
         .iter()
-        .map(|m| m.role)
+        .map(|m| m.profile)
         .collect();
-    assert_eq!(roles, [Role::Admin, Role::Sender, Role::Sender]);
+    assert_eq!(
+        roles,
+        [
+            Builtin::Admin.into(),
+            Builtin::Sender.into(),
+            Builtin::Sender.into()
+        ]
+    );
 }
 
 async fn blob_meta_scoped_to_account(store: Arc<dyn Store>) {
@@ -1023,9 +1043,11 @@ async fn stale_claim_by_the_same_worker_is_lease_lost(store: Arc<dyn Store>) {
 
 // ------------------------------------------------------------------ OAuth
 
-/// `n` seconds from `now()`.
+/// `n` seconds from the first call: the same time for the same `n`, also when
+/// a second passes between two calls.
 fn secs(n: i64) -> OffsetDateTime {
-    now() + time::Duration::seconds(n)
+    static START: std::sync::OnceLock<OffsetDateTime> = std::sync::OnceLock::new();
+    *START.get_or_init(now) + time::Duration::seconds(n)
 }
 
 /// Throwaway bytes in the shape of a sealed secret; no real key or secret.
@@ -1116,7 +1138,10 @@ async fn integration_key_disable_ends_visits(store: Arc<dyn Store>) {
         user_id: u.id,
         account_id: a.id,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: crate::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     };
     let mut tx = store.begin().await.unwrap();
     tx.upsert_membership(&member).await.unwrap();
@@ -1615,7 +1640,10 @@ async fn delete_membership_removes_one(store: Arc<dyn Store>) {
             user_id: u.id,
             account_id,
             is_default,
-            role: Role::Sender,
+            profile: Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         })
         .await
         .unwrap();
@@ -2780,24 +2808,15 @@ struct Team {
 
 impl Team {
     fn sender(&self) -> Viewer {
-        Viewer {
-            user: self.sender.id,
-            admin: false,
-        }
+        Viewer::new(self.sender.id, false)
     }
 
     fn admin(&self) -> Viewer {
-        Viewer {
-            user: self.admin.id,
-            admin: true,
-        }
+        Viewer::new(self.admin.id, true)
     }
 
     fn other(&self) -> Viewer {
-        Viewer {
-            user: self.other.id,
-            admin: false,
-        }
+        Viewer::new(self.other.id, false)
     }
 }
 
@@ -2819,6 +2838,7 @@ async fn team(store: &Arc<dyn Store>, name: &str) -> Team {
 /// A draft with every optional field empty.
 fn envelope(t: &Team, at: OffsetDateTime) -> EnvelopeRow {
     EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         id: EnvelopeId::new(),
         account_id: t.account.id,
         sender_user_id: t.sender.id,
@@ -2850,6 +2870,7 @@ async fn put_envelope(store: &Arc<dyn Store>, e: &EnvelopeRow) {
 
 fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> RecipientRow {
     RecipientRow {
+        template_required: None,
         envelope_id: envelope,
         recipient_id,
         recipient_id_guid: RecipientIdGuid::new(),
@@ -2994,18 +3015,29 @@ async fn envelope_roundtrip(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.get_envelope(t.account.id, full.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            full.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             version: 1,
             ..full.clone()
         })
     );
     assert_eq!(
-        tx.get_envelope(t.account.id, empty.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            empty.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(empty.clone())
     );
     // A row of another account than the call's is refused.
@@ -3032,15 +3064,22 @@ async fn envelope_reads_filter_by_viewer(store: Arc<dyn Store>) {
         (o.account.id, t.sender(), false),
     ] {
         assert_eq!(
-            tx.get_envelope(account, e.id, &viewer).await.unwrap(),
+            tx.get_envelope(account, e.id, &viewer, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             visible.then(|| e.clone()),
             "{viewer:?}"
         );
     }
     assert_eq!(
-        tx.get_envelope(t.account.id, EnvelopeId::new(), &t.admin())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            EnvelopeId::new(),
+            &t.admin(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         None
     );
 }
@@ -3069,13 +3108,19 @@ async fn envelope_version_cas(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     let v2 = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         version: 2,
         ..sent.clone()
     };
     assert_eq!(
-        tx.get_envelope(t.account.id, e.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            e.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(v2.clone())
     );
     let mut third = sent.clone();
@@ -3092,6 +3137,7 @@ async fn envelope_version_cas(store: Arc<dyn Store>) {
             .unwrap()
     );
     let foreign = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         account_id: o.account.id,
         ..third.clone()
     };
@@ -3101,9 +3147,14 @@ async fn envelope_version_cas(store: Arc<dyn Store>) {
             .unwrap()
     );
     assert_eq!(
-        tx.get_envelope(t.account.id, e.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            e.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(v2)
     );
     // An admin may; the sender and the creation time never change.
@@ -3116,10 +3167,16 @@ async fn envelope_version_cas(store: Arc<dyn Store>) {
             .unwrap()
     );
     assert_eq!(
-        tx.get_envelope(t.account.id, e.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            e.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             version: 3,
             sender_user_id: t.sender.id,
             created_at: e.created_at,
@@ -3161,10 +3218,26 @@ async fn children(store: &Arc<dyn Store>, name: &str) -> Children {
     tx.insert_envelope(a, &c.envelope).await.unwrap();
     tx.insert_blob_meta(&c.blob).await.unwrap();
     tx.insert_blob_meta(&c.spare).await.unwrap();
-    assert!(tx.insert_recipient(a, &v, e, &c.recipient).await.unwrap());
-    assert!(tx.insert_document(a, &v, e, &c.document).await.unwrap());
-    assert!(tx.insert_custom_field(a, &v, e, &c.field).await.unwrap());
-    assert!(tx.append_audit_event(a, &v, &c.event).await.unwrap());
+    assert!(
+        tx.insert_recipient(a, &v, e, &c.recipient, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_document(a, &v, e, &c.document, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_custom_field(a, &v, e, &c.field, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.append_audit_event(a, &v, &c.event, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     c
 }
@@ -3174,23 +3247,33 @@ async fn assert_children_unchanged(store: &Arc<dyn Store>, c: &Children) {
     let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.recipients(a, &v, e).await.unwrap(),
+        tx.recipients(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.recipient)
     );
     assert_eq!(
-        tx.documents(a, &v, e).await.unwrap(),
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.document)
     );
     assert_eq!(
-        tx.custom_fields(a, &v, e).await.unwrap(),
+        tx.custom_fields(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.field)
     );
     assert_eq!(
-        tx.audit_events(a, &v, e).await.unwrap(),
+        tx.audit_events(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.event)
     );
     assert_eq!(
-        tx.last_audit_event(a, &v, e).await.unwrap(),
+        tx.last_audit_event(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(c.event.clone())
     );
     assert_eq!(
@@ -3202,7 +3285,9 @@ async fn assert_children_unchanged(store: &Arc<dyn Store>, c: &Children) {
         Some(c.spare.clone())
     );
     assert_eq!(
-        tx.get_envelope(a, e, &v).await.unwrap(),
+        tx.get_envelope(a, e, &v, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(c.envelope.clone())
     );
     tx.commit().await.unwrap();
@@ -3218,77 +3303,119 @@ async fn assert_children_hidden(
 ) {
     let e = c.envelope.id;
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.recipients(account, &viewer, e).await.unwrap().is_empty());
-    assert!(tx.documents(account, &viewer, e).await.unwrap().is_empty());
     assert!(
-        tx.custom_fields(account, &viewer, e)
+        tx.recipients(account, &viewer, e, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        tx.audit_events(account, &viewer, e)
+        tx.documents(account, &viewer, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tx.custom_fields(account, &viewer, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tx.audit_events(account, &viewer, e, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        tx.last_audit_event(account, &viewer, e).await.unwrap(),
+        tx.last_audit_event(account, &viewer, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         None
     );
 
     let new_recipient = recipient(e, 2, 1);
     assert!(
-        !tx.insert_recipient(account, &viewer, e, &new_recipient)
-            .await
-            .unwrap()
+        !tx.insert_recipient(
+            account,
+            &viewer,
+            e,
+            &new_recipient,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let mut renamed = c.recipient.clone();
     renamed.name = "Changed".to_owned();
     assert!(
-        !tx.update_recipient(account, &viewer, e, &renamed)
+        !tx.update_recipient(account, &viewer, e, &renamed, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
-    assert!(!tx.delete_recipient(account, &viewer, e, 1).await.unwrap());
+    assert!(
+        !tx.delete_recipient(account, &viewer, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
 
     assert!(
-        !tx.insert_document(account, &viewer, e, &document(e, 2, 2, &c.spare))
-            .await
-            .unwrap()
+        !tx.insert_document(
+            account,
+            &viewer,
+            e,
+            &document(e, 2, 2, &c.spare),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(
-        tx.replace_document(account, &viewer, e, &document(e, 1, 1, &c.spare))
+        tx.replace_document(
+            account,
+            &viewer,
+            e,
+            &document(e, 1, 1, &c.spare),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.delete_document(account, &viewer, e, 1, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         None
     );
-    assert_eq!(
-        tx.delete_document(account, &viewer, e, 1).await.unwrap(),
-        None
-    );
 
     assert!(
-        !tx.insert_custom_field(account, &viewer, e, &custom_field(e, 2, "Other"))
-            .await
-            .unwrap()
+        !tx.insert_custom_field(
+            account,
+            &viewer,
+            e,
+            &custom_field(e, 2, "Other"),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let mut changed = c.field.clone();
     changed.value = "changed".to_owned();
     assert!(
-        !tx.update_custom_field(account, &viewer, e, &changed)
+        !tx.update_custom_field(account, &viewer, e, &changed, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     assert!(
-        !tx.delete_custom_field(account, &viewer, e, 1)
+        !tx.delete_custom_field(account, &viewer, e, 1, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
 
     let next = system_event(account, e, Some(&c.event));
     assert!(
-        !tx.append_audit_event(account, &viewer, &next)
+        !tx.append_audit_event(account, &viewer, &next, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
@@ -3316,19 +3443,27 @@ async fn children_filter_by_viewer(store: Arc<dyn Store>) {
     let (a, v, e) = (c.team.account.id, c.team.admin(), c.envelope.id);
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.recipients(a, &v, e).await.unwrap(),
+        tx.recipients(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.recipient)
     );
     assert_eq!(
-        tx.documents(a, &v, e).await.unwrap(),
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.document)
     );
     assert_eq!(
-        tx.custom_fields(a, &v, e).await.unwrap(),
+        tx.custom_fields(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.field)
     );
     assert_eq!(
-        tx.audit_events(a, &v, e).await.unwrap(),
+        tx.audit_events(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&c.event)
     );
     tx.commit().await.unwrap();
@@ -3343,32 +3478,59 @@ async fn recipient_ids_unique_in_envelope(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e1).await.unwrap();
     tx.insert_envelope(a, &e2).await.unwrap();
-    assert!(tx.insert_recipient(a, &v, e1.id, &first).await.unwrap());
+    assert!(
+        tx.insert_recipient(a, &v, e1.id, &first, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
 
     // Each conflict in a transaction of its own: on PostgreSQL an error
     // ends the transaction.
     let mut tx = store.begin().await.unwrap();
     let result = tx
-        .insert_recipient(a, &v, e1.id, &recipient(e1.id, 1, 2))
+        .insert_recipient(
+            a,
+            &v,
+            e1.id,
+            &recipient(e1.id, 1, 2),
+            crate::EnvelopeKind::Envelope,
+        )
         .await;
     assert!(is_conflict(&result), "same recipient ID: {result:?}");
     tx.rollback().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     let same_guid = RecipientRow {
+        template_required: None,
         recipient_id_guid: first.recipient_id_guid,
         ..recipient(e2.id, 7, 1)
     };
-    let result = tx.insert_recipient(a, &v, e2.id, &same_guid).await;
+    let result = tx
+        .insert_recipient(a, &v, e2.id, &same_guid, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(is_conflict(&result), "same GUID: {result:?}");
     tx.rollback().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     let elsewhere = recipient(e2.id, 1, 1);
-    assert!(tx.insert_recipient(a, &v, e2.id, &elsewhere).await.unwrap());
-    assert_eq!(tx.recipients(a, &v, e2.id).await.unwrap(), [elsewhere]);
-    assert_eq!(tx.recipients(a, &v, e1.id).await.unwrap(), [first]);
+    assert!(
+        tx.insert_recipient(a, &v, e2.id, &elsewhere, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.recipients(a, &v, e2.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [elsewhere]
+    );
+    assert_eq!(
+        tx.recipients(a, &v, e1.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [first]
+    );
     tx.commit().await.unwrap();
 }
 
@@ -3385,11 +3547,17 @@ async fn recipient_update_and_delete(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e).await.unwrap();
     for r in [&r1, &r2, &r3] {
-        assert!(tx.insert_recipient(a, &v, e.id, r).await.unwrap());
+        assert!(
+            tx.insert_recipient(a, &v, e.id, r, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
     }
     // By routing order, then recipient ID.
     assert_eq!(
-        tx.recipients(a, &v, e.id).await.unwrap(),
+        tx.recipients(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [r2.clone(), r3.clone(), r1.clone()]
     );
 
@@ -3417,27 +3585,53 @@ async fn recipient_update_and_delete(store: Arc<dyn Store>) {
     // The store counts these.
     changed.auth_version = 7;
     changed.link_version = 7;
-    assert!(tx.update_recipient(a, &v, e.id, &changed).await.unwrap());
+    assert!(
+        tx.update_recipient(a, &v, e.id, &changed, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     // The GUID stays.
     let updated = RecipientRow {
+        template_required: None,
         recipient_id_guid: r1.recipient_id_guid,
         auth_version: 2,
         link_version: 2,
         ..changed.clone()
     };
     assert_eq!(
-        tx.recipients(a, &v, e.id).await.unwrap(),
+        tx.recipients(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [updated.clone(), r2.clone(), r3.clone()]
     );
     assert!(
-        !tx.update_recipient(a, &v, e.id, &recipient(e.id, 9, 1))
+        !tx.update_recipient(
+            a,
+            &v,
+            e.id,
+            &recipient(e.id, 9, 1),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+
+    assert!(
+        tx.delete_recipient(a, &v, e.id, 2, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
-
-    assert!(tx.delete_recipient(a, &v, e.id, 2).await.unwrap());
-    assert!(!tx.delete_recipient(a, &v, e.id, 2).await.unwrap());
-    assert_eq!(tx.recipients(a, &v, e.id).await.unwrap(), [updated, r3]);
+    assert!(
+        !tx.delete_recipient(a, &v, e.id, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.recipients(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [updated, r3]
+    );
     tx.commit().await.unwrap();
 }
 
@@ -3458,72 +3652,145 @@ async fn document_insert_replace_delete(store: Arc<dyn Store>) {
     for b in [&b1, &b2, &b3, &foreign] {
         tx.insert_blob_meta(b).await.unwrap();
     }
-    assert!(tx.insert_document(a, &v, e.id, &d1).await.unwrap());
-    assert!(tx.insert_document(a, &v, e.id, &d2).await.unwrap());
-    // A blob of another account is never a document of this one.
     assert!(
-        !tx.insert_document(a, &v, e.id, &document(e.id, 3, 3, &foreign))
+        tx.insert_document(a, &v, e.id, &d1, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
+    assert!(
+        tx.insert_document(a, &v, e.id, &d2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    // A blob of another account is never a document of this one.
+    assert!(
+        !tx.insert_document(
+            a,
+            &v,
+            e.id,
+            &document(e.id, 3, 3, &foreign),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
     // By order, then document ID.
     assert_eq!(
-        tx.documents(a, &v, e.id).await.unwrap(),
+        tx.documents(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [d2.clone(), d1.clone()]
     );
 
-    assert!(tx.order_document(a, &v, e.id, 1, 1).await.unwrap());
-    assert!(tx.order_document(a, &v, e.id, 2, 2).await.unwrap());
-    assert!(!tx.order_document(a, &v, e.id, 9, 1).await.unwrap());
-    let ids = |rows: Vec<DocumentRow>| rows.iter().map(|d| d.document_id).collect::<Vec<_>>();
-    assert_eq!(ids(tx.documents(a, &v, e.id).await.unwrap()), [1, 2]);
-    for d in [&d1, &d2] {
-        tx.order_document(a, &v, e.id, d.document_id, d.order)
+    assert!(
+        tx.order_document(a, &v, e.id, 1, 1, crate::EnvelopeKind::Envelope)
             .await
-            .unwrap();
+            .unwrap()
+    );
+    assert!(
+        tx.order_document(a, &v, e.id, 2, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.order_document(a, &v, e.id, 9, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    let ids = |rows: Vec<DocumentRow>| rows.iter().map(|d| d.document_id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(tx
+            .documents(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()),
+        [1, 2]
+    );
+    for d in [&d1, &d2] {
+        tx.order_document(
+            a,
+            &v,
+            e.id,
+            d.document_id,
+            d.order,
+            crate::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     }
 
     let mut new1 = document(e.id, 1, 3, &b3);
     new1.name = "Replaced".to_owned();
     new1.file_extension = "docx".to_owned();
     assert_eq!(
-        tx.replace_document(a, &v, e.id, &new1).await.unwrap(),
+        tx.replace_document(a, &v, e.id, &new1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![b1.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, b1.id).await.unwrap(), None);
     assert_eq!(
-        tx.documents(a, &v, e.id).await.unwrap(),
+        tx.documents(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [d2.clone(), new1.clone()]
     );
     assert_eq!(
-        tx.replace_document(a, &v, e.id, &document(e.id, 9, 1, &b1))
-            .await
-            .unwrap(),
+        tx.replace_document(
+            a,
+            &v,
+            e.id,
+            &document(e.id, 9, 1, &b1),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         None
     );
     // A new blob of another account: nothing changes.
     assert_eq!(
-        tx.replace_document(a, &v, e.id, &document(e.id, 2, 1, &foreign))
-            .await
-            .unwrap(),
+        tx.replace_document(
+            a,
+            &v,
+            e.id,
+            &document(e.id, 2, 1, &foreign),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         None
     );
     assert_eq!(tx.get_blob_meta(a, b2.id).await.unwrap(), Some(b2.clone()));
 
     assert_eq!(
-        tx.delete_document(a, &v, e.id, 2).await.unwrap(),
+        tx.delete_document(a, &v, e.id, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![b2.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, b2.id).await.unwrap(), None);
-    assert_eq!(tx.delete_document(a, &v, e.id, 2).await.unwrap(), None);
-    assert_eq!(tx.delete_document(a, &v, e.id, 9).await.unwrap(), None);
     assert_eq!(
-        tx.documents(a, &v, e.id).await.unwrap(),
+        tx.delete_document(a, &v, e.id, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.delete_document(a, &v, e.id, 9, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.documents(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&new1)
     );
     assert_eq!(tx.get_blob_meta(a, b3.id).await.unwrap(), Some(b3.clone()));
     // Replacing a document with the blob it has is refused.
-    let result = tx.replace_document(a, &v, e.id, &new1).await;
+    let result = tx
+        .replace_document(a, &v, e.id, &new1, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
 }
 
@@ -3536,14 +3803,26 @@ async fn custom_field_name_unique(store: Arc<dyn Store>) {
     tx.insert_envelope(a, &e1).await.unwrap();
     tx.insert_envelope(a, &e2).await.unwrap();
     assert!(
-        tx.insert_custom_field(a, &v, e1.id, &custom_field(e1.id, 1, "Color"))
-            .await
-            .unwrap()
+        tx.insert_custom_field(
+            a,
+            &v,
+            e1.id,
+            &custom_field(e1.id, 1, "Color"),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     assert!(
-        tx.insert_custom_field(a, &v, e1.id, &custom_field(e1.id, 2, "Size"))
-            .await
-            .unwrap()
+        tx.insert_custom_field(
+            a,
+            &v,
+            e1.id,
+            &custom_field(e1.id, 2, "Size"),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 
@@ -3552,13 +3831,21 @@ async fn custom_field_name_unique(store: Arc<dyn Store>) {
         (custom_field(e1.id, 1, "Weight"), "same field ID"),
     ] {
         let mut tx = store.begin().await.unwrap();
-        let result = tx.insert_custom_field(a, &v, e1.id, &field).await;
+        let result = tx
+            .insert_custom_field(a, &v, e1.id, &field, crate::EnvelopeKind::Envelope)
+            .await;
         assert!(is_conflict(&result), "{what}: {result:?}");
         tx.rollback().await.unwrap();
     }
     let mut tx = store.begin().await.unwrap();
     let result = tx
-        .update_custom_field(a, &v, e1.id, &custom_field(e1.id, 2, "Color"))
+        .update_custom_field(
+            a,
+            &v,
+            e1.id,
+            &custom_field(e1.id, 2, "Color"),
+            crate::EnvelopeKind::Envelope,
+        )
         .await;
     assert!(is_conflict(&result), "renamed to a taken name: {result:?}");
     tx.rollback().await.unwrap();
@@ -3566,9 +3853,15 @@ async fn custom_field_name_unique(store: Arc<dyn Store>) {
     // The same name and ID in another envelope are free.
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.insert_custom_field(a, &v, e2.id, &custom_field(e2.id, 1, "Color"))
-            .await
-            .unwrap()
+        tx.insert_custom_field(
+            a,
+            &v,
+            e2.id,
+            &custom_field(e2.id, 1, "Color"),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 }
@@ -3582,10 +3875,20 @@ async fn custom_field_update_and_delete(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e).await.unwrap();
     // Inserted out of order: they read back by field ID.
-    assert!(tx.insert_custom_field(a, &v, e.id, &f2).await.unwrap());
-    assert!(tx.insert_custom_field(a, &v, e.id, &f1).await.unwrap());
+    assert!(
+        tx.insert_custom_field(a, &v, e.id, &f2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_custom_field(a, &v, e.id, &f1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        tx.custom_fields(a, &v, e.id).await.unwrap(),
+        tx.custom_fields(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [f1.clone(), f2.clone()]
     );
 
@@ -3598,19 +3901,44 @@ async fn custom_field_update_and_delete(store: Arc<dyn Store>) {
         list_items: vec!["x".to_owned(), "y".to_owned()],
         ..f1.clone()
     };
-    assert!(tx.update_custom_field(a, &v, e.id, &changed).await.unwrap());
     assert!(
-        !tx.update_custom_field(a, &v, e.id, &custom_field(e.id, 9, "Z"))
+        tx.update_custom_field(a, &v, e.id, &changed, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.update_custom_field(
+            a,
+            &v,
+            e.id,
+            &custom_field(e.id, 9, "Z"),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        tx.custom_fields(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [changed.clone(), f2.clone()]
+    );
+    assert!(
+        tx.delete_custom_field(a, &v, e.id, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.delete_custom_field(a, &v, e.id, 2, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     assert_eq!(
-        tx.custom_fields(a, &v, e.id).await.unwrap(),
-        [changed.clone(), f2.clone()]
+        tx.custom_fields(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [changed]
     );
-    assert!(tx.delete_custom_field(a, &v, e.id, 2).await.unwrap());
-    assert!(!tx.delete_custom_field(a, &v, e.id, 2).await.unwrap());
-    assert_eq!(tx.custom_fields(a, &v, e.id).await.unwrap(), [changed]);
     tx.commit().await.unwrap();
 }
 
@@ -3649,12 +3977,19 @@ async fn audit_roundtrip_in_order(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e).await.unwrap();
     for ev in [&ev2, &ev1, &ev3] {
-        assert!(tx.append_audit_event(a, &v, ev).await.unwrap());
+        assert!(
+            tx.append_audit_event(a, &v, ev, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
     }
     tx.commit().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
-    let events = tx.audit_events(a, &v, e.id).await.unwrap();
+    let events = tx
+        .audit_events(a, &v, e.id, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     assert_eq!(events, [ev1, ev2, ev3]);
     let chain: Vec<_> = events.iter().map(|r| (r.record.clone(), r.hash)).collect();
     assert_eq!(verify_chain(&chain), Ok(()));
@@ -3678,16 +4013,36 @@ async fn last_audit_event_is_highest_seq(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e).await.unwrap();
     tx.insert_envelope(a, &other).await.unwrap();
-    assert_eq!(tx.last_audit_event(a, &v, e.id).await.unwrap(), None);
+    assert_eq!(
+        tx.last_audit_event(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
     for ev in [&ev1, &ev3, &ev2] {
-        assert!(tx.append_audit_event(a, &v, ev).await.unwrap());
+        assert!(
+            tx.append_audit_event(a, &v, ev, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
     }
     for ev in &others {
-        assert!(tx.append_audit_event(a, &v, ev).await.unwrap());
+        assert!(
+            tx.append_audit_event(a, &v, ev, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
     }
-    assert_eq!(tx.last_audit_event(a, &v, e.id).await.unwrap(), Some(ev3));
     assert_eq!(
-        tx.last_audit_event(a, &v, other.id).await.unwrap(),
+        tx.last_audit_event(a, &v, e.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        Some(ev3)
+    );
+    assert_eq!(
+        tx.last_audit_event(a, &v, other.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         others.last().cloned()
     );
     tx.commit().await.unwrap();
@@ -3702,7 +4057,11 @@ async fn audit_seq_unique(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e1).await.unwrap();
     tx.insert_envelope(a, &e2).await.unwrap();
-    assert!(tx.append_audit_event(a, &v, &first).await.unwrap());
+    assert!(
+        tx.append_audit_event(a, &v, &first, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
 
     // Another event with seq 1 on the same envelope.
@@ -3716,15 +4075,31 @@ async fn audit_seq_unique(store: Arc<dyn Store>) {
     );
     assert_eq!(again.record.seq, 1);
     let mut tx = store.begin().await.unwrap();
-    let result = tx.append_audit_event(a, &v, &again).await;
+    let result = tx
+        .append_audit_event(a, &v, &again, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(is_conflict(&result), "{result:?}");
     tx.rollback().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     let elsewhere = system_event(a, e2.id, None);
-    assert!(tx.append_audit_event(a, &v, &elsewhere).await.unwrap());
-    assert_eq!(tx.audit_events(a, &v, e1.id).await.unwrap(), [first]);
-    assert_eq!(tx.audit_events(a, &v, e2.id).await.unwrap(), [elsewhere]);
+    assert!(
+        tx.append_audit_event(a, &v, &elsewhere, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.audit_events(a, &v, e1.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [first]
+    );
+    assert_eq!(
+        tx.audit_events(a, &v, e2.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [elsewhere]
+    );
     tx.commit().await.unwrap();
 }
 
@@ -3745,14 +4120,24 @@ async fn envelope_times_compare_across_fractions(store: Arc<dyn Store>) {
     tx.insert_envelope(t.account.id, &early).await.unwrap();
     let read = |e: Option<EnvelopeRow>| e.unwrap().last_status_at;
     let got_early = read(
-        tx.get_envelope(t.account.id, early.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            early.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap(),
     );
     let got_late = read(
-        tx.get_envelope(t.account.id, late.id, &t.sender())
-            .await
-            .unwrap(),
+        tx.get_envelope(
+            t.account.id,
+            late.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(got_early, early.last_status_at);
     assert_eq!(got_late, late.last_status_at);
@@ -3776,22 +4161,42 @@ async fn document_blob_used_once(store: Arc<dyn Store>) {
     tx.insert_envelope(a, &y).await.unwrap();
     tx.insert_blob_meta(&blob_a).await.unwrap();
     tx.insert_blob_meta(&blob_b).await.unwrap();
-    assert!(tx.insert_document(a, &v, x.id, &in_x).await.unwrap());
-    assert!(tx.insert_document(a, &v, y.id, &in_y).await.unwrap());
+    assert!(
+        tx.insert_document(a, &v, x.id, &in_x, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_document(a, &v, y.id, &in_y, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
 
     // Each conflict in a transaction of its own: on PostgreSQL an error
     // ends the transaction.
     let mut tx = store.begin().await.unwrap();
     let result = tx
-        .insert_document(a, &v, y.id, &document(y.id, 2, 2, &blob_a))
+        .insert_document(
+            a,
+            &v,
+            y.id,
+            &document(y.id, 2, 2, &blob_a),
+            crate::EnvelopeKind::Envelope,
+        )
         .await;
     assert!(is_conflict(&result), "insert: {result:?}");
     tx.rollback().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     let result = tx
-        .replace_document(a, &v, y.id, &document(y.id, 1, 1, &blob_a))
+        .replace_document(
+            a,
+            &v,
+            y.id,
+            &document(y.id, 1, 1, &blob_a),
+            crate::EnvelopeKind::Envelope,
+        )
         .await;
     assert!(is_conflict(&result), "replace: {result:?}");
     tx.rollback().await.unwrap();
@@ -3805,8 +4210,18 @@ async fn document_blob_used_once(store: Arc<dyn Store>) {
         tx.get_blob_meta(a, blob_a.id).await.unwrap(),
         Some(blob_a.clone())
     );
-    assert_eq!(tx.documents(a, &v, y.id).await.unwrap(), [in_y]);
-    assert_eq!(tx.documents(a, &v, x.id).await.unwrap(), [in_x]);
+    assert_eq!(
+        tx.documents(a, &v, y.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [in_y]
+    );
+    assert_eq!(
+        tx.documents(a, &v, x.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [in_x]
+    );
     tx.commit().await.unwrap();
 }
 
@@ -3815,8 +4230,15 @@ async fn document_blob_used_once(store: Arc<dyn Store>) {
 /// Every envelope outside the recycle bin, up to 100.
 fn all() -> EnvelopeFilter {
     EnvelopeFilter {
+        kind: crate::EnvelopeKind::Envelope,
+        newest_first: false,
+        from: None,
+        to: None,
+        statuses: None,
+        ids: None,
+        folders: None,
+        start: 0,
         count: 100,
-        ..EnvelopeFilter::default()
     }
 }
 
@@ -3840,6 +4262,7 @@ async fn list_filters_by_viewer_in_sql(store: Arc<dyn Store>) {
     let s1 = envelope(&t, base + ms(100));
     let s2 = envelope(&t, base + ms(200));
     let by_admin = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         sender_user_id: t.admin.id,
         ..envelope(&t, base + ms(300))
     };
@@ -3939,6 +4362,7 @@ async fn list_filters_dates_status_ids_folders(store: Arc<dyn Store>) {
     let base = now();
     let at = |n| base + ms(n);
     let state = |n, status, folder| EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status,
         folder,
         ..envelope(&t, at(n))
@@ -3949,6 +4373,7 @@ async fn list_filters_dates_status_ids_folders(store: Arc<dyn Store>) {
     let completed = state(2_000, EnvelopeStatus::Completed, Folder::SentItems);
     let restored = state(3_000, EnvelopeStatus::Voided, Folder::Inbox);
     let in_bin = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         deleted_at: Some(at(1_000)),
         ..state(1_000, EnvelopeStatus::Created, Folder::RecycleBin)
     };
@@ -4068,11 +4493,13 @@ async fn list_hides_bin_unless_named(store: Arc<dyn Store>) {
     let base = now();
     let draft = envelope(&t, base + ms(100));
     let bin_draft = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         folder: Folder::RecycleBin,
         deleted_at: Some(base + ms(200)),
         ..envelope(&t, base + ms(200))
     };
     let bin_voided = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Voided,
         folder: Folder::RecycleBin,
         voided_at: Some(base + ms(300)),
@@ -4187,6 +4614,7 @@ async fn envelope_version_cas_once_concurrently(store: Arc<dyn Store>) {
             .map(|n| {
                 let (store, gate) = (store.clone(), gate.clone());
                 let row = EnvelopeRow {
+                    kind: crate::EnvelopeKind::Envelope,
                     email_subject: format!("version {version}, writer {n}"),
                     ..e.clone()
                 };
@@ -4213,7 +4641,11 @@ async fn envelope_version_cas_once_concurrently(store: Arc<dyn Store>) {
         }
         assert_eq!(winners.len(), 1, "version {version}: {winners:?}");
         let mut tx = store.begin().await.unwrap();
-        let stored = tx.get_envelope(a, e.id, &v).await.unwrap().unwrap();
+        let stored = tx
+            .get_envelope(a, e.id, &v, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(
             (stored.version, &stored.email_subject),
@@ -4233,7 +4665,11 @@ async fn custom_field_edits_cas_once_concurrently(store: Arc<dyn Store>) {
     let (a, v) = (t.account.id, t.sender());
     let mut tx = store.begin().await.unwrap();
     tx.insert_envelope(a, &e).await.unwrap();
-    assert!(tx.insert_custom_field(a, &v, e.id, &field).await.unwrap());
+    assert!(
+        tx.insert_custom_field(a, &v, e.id, &field, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     for version in 1..=5u64 {
         let gate = overlap_gate(&store);
@@ -4249,7 +4685,11 @@ async fn custom_field_edits_cas_once_concurrently(store: Arc<dyn Store>) {
                     if let Some(gate) = gate {
                         gate.wait().await;
                     }
-                    assert!(tx.update_custom_field(a, &v, row.id, &edit).await.unwrap());
+                    assert!(
+                        tx.update_custom_field(a, &v, row.id, &edit, crate::EnvelopeKind::Envelope)
+                            .await
+                            .unwrap()
+                    );
                     let won = tx
                         .update_envelope_if_version(a, &v, &row, version)
                         .await
@@ -4273,14 +4713,20 @@ async fn custom_field_edits_cas_once_concurrently(store: Arc<dyn Store>) {
         assert_eq!(winners.len(), 1, "version {version}: {winners:?}");
         let mut tx = store.begin().await.unwrap();
         assert_eq!(
-            tx.custom_fields(a, &v, e.id).await.unwrap(),
+            tx.custom_fields(a, &v, e.id, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             [CustomFieldRow {
                 value: winners[0].clone(),
                 ..field.clone()
             }]
         );
         assert_eq!(
-            tx.get_envelope(a, e.id, &v).await.unwrap().unwrap().version,
+            tx.get_envelope(a, e.id, &v, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
             version + 1
         );
         tx.commit().await.unwrap();
@@ -4359,6 +4805,7 @@ fn due(deleted_at: OffsetDateTime) -> OffsetDateTime {
 async fn binned(store: &Arc<dyn Store>, name: &str, deleted_at: OffsetDateTime) -> Children {
     let mut c = children(store, name).await;
     let moved = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         folder: Folder::RecycleBin,
         deleted_at: Some(deleted_at),
         ..c.envelope.clone()
@@ -4371,6 +4818,7 @@ async fn binned(store: &Arc<dyn Store>, name: &str, deleted_at: OffsetDateTime) 
     );
     tx.commit().await.unwrap();
     c.envelope = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         version: 2,
         ..moved
     };
@@ -4427,7 +4875,12 @@ async fn purge_needs_bin_draft_and_age(store: Arc<dyn Store>) {
         "exactly due"
     );
     let mut tx = store.begin().await.unwrap();
-    assert_eq!(tx.get_envelope(a, e, &v).await.unwrap(), None);
+    assert_eq!(
+        tx.get_envelope(a, e, &v, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
     tx.commit().await.unwrap();
     assert_eq!(
         purge(&store, a, e, d, due(d)).await,
@@ -4442,14 +4895,17 @@ async fn purge_needs_bin_draft_and_age(store: Arc<dyn Store>) {
     let kept = [
         envelope(t, now()),
         EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             deleted_at: Some(d),
             ..envelope(t, now())
         },
         EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             folder: Folder::RecycleBin,
             ..envelope(t, now())
         },
         EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             status: EnvelopeStatus::Voided,
             folder: Folder::RecycleBin,
             deleted_at: Some(d),
@@ -4458,6 +4914,7 @@ async fn purge_needs_bin_draft_and_age(store: Arc<dyn Store>) {
             ..envelope(t, now())
         },
         EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             status: EnvelopeStatus::Completed,
             folder: Folder::RecycleBin,
             deleted_at: Some(d),
@@ -4469,7 +4926,12 @@ async fn purge_needs_bin_draft_and_age(store: Arc<dyn Store>) {
         put_envelope(&store, x).await;
         assert_eq!(purge(&store, a, x.id, d, late).await, Purge::Gone, "{x:?}");
         let mut tx = store.begin().await.unwrap();
-        assert_eq!(tx.get_envelope(a, x.id, &v).await.unwrap(), Some(x.clone()));
+        assert_eq!(
+            tx.get_envelope(a, x.id, &v, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            Some(x.clone())
+        );
         tx.commit().await.unwrap();
     }
 }
@@ -4488,24 +4950,36 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&second_blob).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 2, 2, &second_blob))
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 2, &second_blob),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1), crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     assert!(
-        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1))
-            .await
-            .unwrap()
-    );
-    assert!(
-        tx.insert_custom_field(a, &v, e, &custom_field(e, 2, "Other"))
-            .await
-            .unwrap()
+        tx.insert_custom_field(
+            a,
+            &v,
+            e,
+            &custom_field(e, 2, "Other"),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.insert_envelope(a, &other).await.unwrap();
     tx.insert_blob_meta(&other_blob).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, other.id, &other_doc)
+        tx.insert_document(a, &v, other.id, &other_doc, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
@@ -4519,7 +4993,12 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
         Purge::Purged(vec![c.blob.clone(), second_blob.clone()])
     );
     let mut tx = store.begin().await.unwrap();
-    assert_eq!(tx.get_envelope(a, e, &v).await.unwrap(), None);
+    assert_eq!(
+        tx.get_envelope(a, e, &v, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
     assert_eq!(tx.get_blob_meta(a, c.blob.id).await.unwrap(), None);
     assert_eq!(tx.get_blob_meta(a, second_blob.id).await.unwrap(), None);
     // The account's unused blob and the other envelope's stay.
@@ -4531,16 +5010,37 @@ async fn purge_removes_children_and_blob_rows(store: Arc<dyn Store>) {
         tx.get_blob_meta(a, other_blob.id).await.unwrap(),
         Some(other_blob.clone())
     );
-    assert_eq!(tx.documents(a, &v, other.id).await.unwrap(), [other_doc]);
+    assert_eq!(
+        tx.documents(a, &v, other.id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [other_doc]
+    );
     // An envelope with the purged ID has no children: they went with it.
     let same_id = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         id: e,
         ..envelope(&c.team, now())
     };
     tx.insert_envelope(a, &same_id).await.unwrap();
-    assert!(tx.recipients(a, &v, e).await.unwrap().is_empty());
-    assert!(tx.documents(a, &v, e).await.unwrap().is_empty());
-    assert!(tx.custom_fields(a, &v, e).await.unwrap().is_empty());
+    assert!(
+        tx.recipients(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tx.custom_fields(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(tx.get_event_notification(a, e).await.unwrap(), None);
     tx.rollback().await.unwrap();
 }
@@ -4553,8 +5053,16 @@ async fn purge_keeps_audit_events(store: Arc<dyn Store>) {
     let ev2 = system_event(a, e, Some(&c.event));
     let ev3 = system_event(a, e, Some(&ev2));
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.append_audit_event(a, &v, &ev2).await.unwrap());
-    assert!(tx.append_audit_event(a, &v, &ev3).await.unwrap());
+    assert!(
+        tx.append_audit_event(a, &v, &ev2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.append_audit_event(a, &v, &ev3, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
 
     assert_eq!(
@@ -4563,15 +5071,24 @@ async fn purge_keeps_audit_events(store: Arc<dyn Store>) {
     );
     let mut tx = store.begin().await.unwrap();
     // Without the envelope no read finds them...
-    assert!(tx.audit_events(a, &v, e).await.unwrap().is_empty());
+    assert!(
+        tx.audit_events(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // ...but they are stored still: an envelope with the same ID in the
     // same account reads them back, unchanged and still a valid chain.
     let same_id = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         id: e,
         ..envelope(&c.team, now())
     };
     tx.insert_envelope(a, &same_id).await.unwrap();
-    let events = tx.audit_events(a, &v, e).await.unwrap();
+    let events = tx
+        .audit_events(a, &v, e, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     assert_eq!(events, [c.event.clone(), ev2, ev3]);
     let chain: Vec<_> = events.iter().map(|r| (r.record.clone(), r.hash)).collect();
     assert_eq!(verify_chain(&chain), Ok(()));
@@ -4588,6 +5105,7 @@ async fn restore_races_purge(store: Arc<dyn Store>) {
     let c = binned(&store, "A", d).await;
     let (a, v, e) = (c.team.account.id, c.team.sender(), c.envelope.id);
     let restored = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         folder: Folder::Draft,
         deleted_at: None,
         ..c.envelope.clone()
@@ -4624,6 +5142,7 @@ async fn restore_races_purge(store: Arc<dyn Store>) {
     // The draft is back, with every child and blob row.
     let back = Children {
         envelope: EnvelopeRow {
+            kind: crate::EnvelopeKind::Envelope,
             version: 3,
             ..restored
         },
@@ -4831,7 +5350,12 @@ fn sign_here() -> TabKind {
 async fn put_tabs(store: &Arc<dyn Store>, (a, v, e): Ids, tabs: &[&TabRow]) {
     let mut tx = store.begin().await.unwrap();
     for t in tabs {
-        assert!(tx.insert_tab(a, &v, e, t).await.unwrap(), "{t:?}");
+        assert!(
+            tx.insert_tab(a, &v, e, t, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            "{t:?}"
+        );
     }
     tx.commit().await.unwrap();
 }
@@ -4839,21 +5363,38 @@ async fn put_tabs(store: &Arc<dyn Store>, (a, v, e): Ids, tabs: &[&TabRow]) {
 async fn put_sources(store: &Arc<dyn Store>, (a, v, e): Ids, sources: &[&AnchorSourceRow]) {
     let mut tx = store.begin().await.unwrap();
     for s in sources {
-        assert!(tx.insert_anchor_source(a, &v, e, s).await.unwrap(), "{s:?}");
+        assert!(
+            tx.insert_anchor_source(a, &v, e, s, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            "{s:?}"
+        );
     }
     tx.commit().await.unwrap();
 }
 
 async fn read_tabs(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<TabRow> {
     let mut tx = store.begin().await.unwrap();
-    let tabs = tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap();
+    let tabs = tx
+        .tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default(),
+        )
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     tabs
 }
 
 async fn read_sources(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<AnchorSourceRow> {
     let mut tx = store.begin().await.unwrap();
-    let sources = tx.anchor_sources(a, &v, e).await.unwrap();
+    let sources = tx
+        .anchor_sources(a, &v, e, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     sources
 }
@@ -4871,7 +5412,10 @@ async fn state_of(store: &Arc<dyn Store>, ids: Ids, source: TabId) -> Option<Sou
 
 async fn read_pages(store: &Arc<dyn Store>, (a, v, e): Ids, document: u32) -> Vec<PageRow> {
     let mut tx = store.begin().await.unwrap();
-    let pages = tx.pages(a, &v, e, document).await.unwrap();
+    let pages = tx
+        .pages(a, &v, e, document, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     pages
 }
@@ -4884,7 +5428,10 @@ async fn read_image(
     page: u32,
 ) -> Option<PageImageRow> {
     let mut tx = store.begin().await.unwrap();
-    let image = tx.page_image(a, &v, e, rendered, page, 800).await.unwrap();
+    let image = tx
+        .page_image(a, &v, e, rendered, page, 800, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     image
 }
@@ -4898,7 +5445,10 @@ async fn read_blob(store: &Arc<dyn Store>, a: AccountId, id: BlobId) -> Option<B
 
 async fn read_document_preps(store: &Arc<dyn Store>, (a, v, e): Ids) -> Vec<DocumentPrepRow> {
     let mut tx = store.begin().await.unwrap();
-    let preps = tx.document_preps(a, &v, e).await.unwrap();
+    let preps = tx
+        .document_preps(a, &v, e, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     preps
 }
@@ -4965,7 +5515,7 @@ async fn insert_image(
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&blob).await.unwrap();
     let stored = tx
-        .insert_page_image_if_current(a, &v, e, &image)
+        .insert_page_image_if_current(a, &v, e, &image, crate::EnvelopeKind::Envelope)
         .await
         .unwrap();
     hold(ready).await;
@@ -4985,7 +5535,11 @@ async fn set_working(store: &Arc<dyn Store>, (a, v, e): Ids, w: &BlobMeta) {
         working_blob_id: Some(w.id),
         ..bare_prep(1)
     };
-    assert!(tx.set_document_prep(a, &v, e, &prep).await.unwrap());
+    assert!(
+        tx.set_document_prep(a, &v, e, &prep, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
 }
 
@@ -4994,7 +5548,7 @@ async fn set_working(store: &Arc<dyn Store>, (a, v, e): Ids, w: &BlobMeta) {
 /// copy `next`. Returns the metas it took.
 async fn prepare(tx: &mut (dyn Tx + '_), (a, v, e): Ids, next: &BlobMeta) -> Vec<BlobMeta> {
     let taken = tx
-        .take_derived_blobs(a, &v, e, 1, Derived::All)
+        .take_derived_blobs(a, &v, e, 1, Derived::All, crate::EnvelopeKind::Envelope)
         .await
         .unwrap();
     tx.insert_blob_meta(next).await.unwrap();
@@ -5002,7 +5556,11 @@ async fn prepare(tx: &mut (dyn Tx + '_), (a, v, e): Ids, next: &BlobMeta) -> Vec
         working_blob_id: Some(next.id),
         ..bare_prep(1)
     };
-    assert!(tx.set_document_prep(a, &v, e, &prep).await.unwrap());
+    assert!(
+        tx.set_document_prep(a, &v, e, &prep, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     taken
 }
 
@@ -5029,7 +5587,7 @@ async fn read_inserts_pages(
 ) -> InsertPages {
     let mut tx = store.begin().await.unwrap();
     let done = tx
-        .insert_pages_if_none(a, &v, e, 1, opened, &pages)
+        .insert_pages_if_none(a, &v, e, 1, opened, &pages, crate::EnvelopeKind::Envelope)
         .await
         .unwrap();
     hold(ready).await;
@@ -5049,10 +5607,17 @@ async fn prep_rows_roundtrip(store: Arc<dyn Store>) {
     tx.insert_blob_meta(&foreign).await.unwrap();
     // A new draft and document: nothing set.
     assert_eq!(
-        tx.envelope_prep(a, &v, e).await.unwrap(),
+        tx.envelope_prep(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(EnvelopePrepRow::default())
     );
-    assert_eq!(tx.document_preps(a, &v, e).await.unwrap(), [bare_prep(1)]);
+    assert_eq!(
+        tx.document_preps(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [bare_prep(1)]
+    );
 
     let env = EnvelopePrepRow {
         envelope_id_stamping: true,
@@ -5060,8 +5625,17 @@ async fn prep_rows_roundtrip(store: Arc<dyn Store>) {
         preparation_blocked: true,
         completion_budget: Some(100),
     };
-    assert!(tx.set_envelope_prep(a, &v, e, &env).await.unwrap());
-    assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env.clone()));
+    assert!(
+        tx.set_envelope_prep(a, &v, e, &env, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.envelope_prep(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        Some(env.clone())
+    );
     let doc = DocumentPrepRow {
         document_id: 1,
         transform_pdf_fields: true,
@@ -5071,63 +5645,118 @@ async fn prep_rows_roundtrip(store: Arc<dyn Store>) {
         prepared_build: Some("build-1".to_owned()),
         page_count: Some(3),
     };
-    assert!(tx.set_document_prep(a, &v, e, &doc).await.unwrap());
+    assert!(
+        tx.set_document_prep(a, &v, e, &doc, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        tx.document_preps(a, &v, e).await.unwrap(),
+        tx.document_preps(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&doc)
     );
     // No such document; a working copy of another account.
-    assert!(!tx.set_document_prep(a, &v, e, &bare_prep(9)).await.unwrap());
+    assert!(
+        !tx.set_document_prep(a, &v, e, &bare_prep(9), crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     let foreign_copy = DocumentPrepRow {
         working_blob_id: Some(foreign.id),
         ..doc.clone()
     };
-    assert!(!tx.set_document_prep(a, &v, e, &foreign_copy).await.unwrap());
+    assert!(
+        !tx.set_document_prep(a, &v, e, &foreign_copy, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     // The document's own original is never its working copy.
     let own_original = DocumentPrepRow {
         working_blob_id: Some(c.blob.id),
         ..doc.clone()
     };
-    assert!(!tx.set_document_prep(a, &v, e, &own_original).await.unwrap());
+    assert!(
+        !tx.set_document_prep(a, &v, e, &own_original, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        tx.document_preps(a, &v, e).await.unwrap(),
+        tx.document_preps(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&doc)
     );
 
     // Another member and another account read nothing and change nothing.
     for (account, viewer) in [(a, c.team.other()), (o.account.id, o.admin())] {
-        assert_eq!(tx.envelope_prep(account, &viewer, e).await.unwrap(), None);
+        assert_eq!(
+            tx.envelope_prep(account, &viewer, e, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            None
+        );
         assert!(
-            tx.document_preps(account, &viewer, e)
+            tx.document_preps(account, &viewer, e, crate::EnvelopeKind::Envelope)
                 .await
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            !tx.set_envelope_prep(account, &viewer, e, &EnvelopePrepRow::default())
-                .await
-                .unwrap()
+            !tx.set_envelope_prep(
+                account,
+                &viewer,
+                e,
+                &EnvelopePrepRow::default(),
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !tx.set_document_prep(account, &viewer, e, &bare_prep(1))
-                .await
-                .unwrap()
+            !tx.set_document_prep(
+                account,
+                &viewer,
+                e,
+                &bare_prep(1),
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
     }
-    assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env));
+    assert_eq!(
+        tx.envelope_prep(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        Some(env)
+    );
 
     // Cleared again; the admin reads them.
     assert!(
-        tx.set_envelope_prep(a, &v, e, &EnvelopePrepRow::default())
-            .await
-            .unwrap()
+        tx.set_envelope_prep(
+            a,
+            &v,
+            e,
+            &EnvelopePrepRow::default(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     let admin = c.team.admin();
     assert_eq!(
-        tx.envelope_prep(a, &admin, e).await.unwrap(),
+        tx.envelope_prep(a, &admin, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(EnvelopePrepRow::default())
     );
-    assert_eq!(tx.document_preps(a, &admin, e).await.unwrap(), [doc]);
+    assert_eq!(
+        tx.document_preps(a, &admin, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [doc]
+    );
     tx.commit().await.unwrap();
 }
 
@@ -5141,53 +5770,122 @@ async fn pages_replace_and_cascade(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&b2).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
-            .await
-            .unwrap()
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 2, &b2),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
-    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
-    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &first).await.unwrap());
     assert!(
-        tx.keep_or_replace_pages(a, &v, e, 2, &second)
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 1, &first, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
-    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), first);
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 2, &second, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        first
+    );
     // Other sizes replace the list.
     let changed = page_list(1, &[LETTER, A4, A4]);
     assert!(
-        tx.keep_or_replace_pages(a, &v, e, 1, &changed)
+        tx.keep_or_replace_pages(a, &v, e, 1, &changed, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
-    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), changed);
+    assert_eq!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        changed
+    );
     // A list of the wrong shape; a document that is not there.
-    let result = tx.keep_or_replace_pages(a, &v, e, 1, &[]).await;
+    let result = tx
+        .keep_or_replace_pages(a, &v, e, 1, &[], crate::EnvelopeKind::Envelope)
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
-    let result = tx.keep_or_replace_pages(a, &v, e, 1, &second).await;
+    let result = tx
+        .keep_or_replace_pages(a, &v, e, 1, &second, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
     assert!(
-        !tx.keep_or_replace_pages(a, &v, e, 9, &page_list(9, &[A4]))
+        !tx.keep_or_replace_pages(
+            a,
+            &v,
+            e,
+            9,
+            &page_list(9, &[A4]),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.pages(a, &v, e, 9, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
+            .is_empty()
     );
-    assert!(tx.pages(a, &v, e, 9).await.unwrap().is_empty());
-    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), changed);
+    assert_eq!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        changed
+    );
 
     // Pages go with their document.
     assert_eq!(
-        tx.delete_document(a, &v, e, 1).await.unwrap(),
+        tx.delete_document(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![c.blob.clone()])
     );
-    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
-    assert_eq!(tx.pages(a, &v, e, 2).await.unwrap(), second);
-    // A new document with the same ID has none.
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 1, 1, &c.spare))
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
+            .is_empty()
     );
-    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    assert_eq!(
+        tx.pages(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        second
+    );
+    // A new document with the same ID has none.
+    assert!(
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 1, 1, &c.spare),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     tx.commit().await.unwrap();
 }
 
@@ -5234,16 +5932,28 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1))
+        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1), crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     for t in &made {
         // The row's own seq is not stored.
-        assert!(tx.insert_tab(a, &v, e, &with_seq(t, 99)).await.unwrap());
+        assert!(
+            tx.insert_tab(a, &v, e, &with_seq(t, 99), crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
     }
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         stored
     );
     let filter = |recipient, document, pages| TabFilter {
@@ -5252,51 +5962,91 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
         pages,
     };
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(Some(2), None, None))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(Some(2), None, None)
+        )
+        .await
+        .unwrap(),
         [stored[0].clone()]
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(Some(1), Some(1), None))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(Some(1), Some(1), None)
+        )
+        .await
+        .unwrap(),
         &stored[1..]
     );
     assert!(
-        tx.tabs(a, &v, e, &filter(None, Some(2), None))
-            .await
-            .unwrap()
-            .is_empty()
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, Some(2), None)
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     // A tab on one of the pages, and a group with a radio on one.
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(None, None, Some(vec![3])))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, None, Some(vec![3]))
+        )
+        .await
+        .unwrap(),
         &stored[3..]
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &filter(None, None, Some(vec![1, 2])))
-            .await
-            .unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, None, Some(vec![1, 2]))
+        )
+        .await
+        .unwrap(),
         &stored[..3]
     );
     assert!(
-        tx.tabs(a, &v, e, &filter(None, None, Some(Vec::new())))
-            .await
-            .unwrap()
-            .is_empty()
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &filter(None, None, Some(Vec::new()))
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert_eq!(
-        tx.find_radio_group(a, &v, e, 1, "Choice", 1).await.unwrap(),
+        tx.find_radio_group(a, &v, e, 1, "Choice", 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(stored[3].clone())
     );
     tx.commit().await.unwrap();
 
     // A repeated tab ID is a conflict.
     let mut tx = store.begin().await.unwrap();
-    let result = tx.insert_tab(a, &v, e, &made[0]).await;
+    let result = tx
+        .insert_tab(a, &v, e, &made[0], crate::EnvelopeKind::Envelope)
+        .await;
     assert!(is_conflict(&result), "{result:?}");
     tx.rollback().await.unwrap();
 
@@ -5315,12 +6065,18 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
         ..radio(&made[3], 1, TabOrigin::Fixed)
     };
     for bad in [&unplaced, &placed_group, &parentless] {
-        let result = tx.insert_tab(a, &v, e, bad).await;
+        let result = tx
+            .insert_tab(a, &v, e, bad, crate::EnvelopeKind::Envelope)
+            .await;
         assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
     }
     // A radio of a group that is not a tab of the envelope stores nothing.
     let orphan = radio(&radio_group(e, 1, 1, "Elsewhere"), 1, TabOrigin::Fixed);
-    assert!(!tx.insert_tab(a, &v, e, &orphan).await.unwrap());
+    assert!(
+        !tx.insert_tab(a, &v, e, &orphan, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
 
     // An update writes the fields; the seq and the origin stay.
     let moved = TabRow {
@@ -5336,21 +6092,52 @@ async fn tabs_roundtrip_in_seq(store: Arc<dyn Store>) {
         locked: Some(true),
         ..stored[0].clone()
     };
-    assert!(tx.update_tab(a, &v, e, &moved, Detach::No).await.unwrap());
+    assert!(
+        tx.update_tab(a, &v, e, &moved, Detach::No, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     let kept = TabRow {
         value: "x".to_owned(),
         ..stored[2].clone()
     };
-    assert!(tx.update_tab(a, &v, e, &kept, Detach::No).await.unwrap());
     assert!(
-        !tx.update_tab(a, &v, e, &fixed_tab(e, TabType::Text, 1, 1), Detach::No)
+        tx.update_tab(a, &v, e, &kept, Detach::No, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
-    assert!(tx.delete_tab(a, &v, e, stored[1].tab_id).await.unwrap());
-    assert!(!tx.delete_tab(a, &v, e, stored[1].tab_id).await.unwrap());
+    assert!(
+        !tx.update_tab(
+            a,
+            &v,
+            e,
+            &fixed_tab(e, TabType::Text, 1, 1),
+            Detach::No,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.delete_tab(a, &v, e, stored[1].tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.delete_tab(a, &v, e, stored[1].tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [moved, kept, stored[3].clone(), stored[4].clone()]
     );
     tx.commit().await.unwrap();
@@ -5368,25 +6155,46 @@ async fn tabs_filter_by_viewer(store: Arc<dyn Store>) {
     put_tabs(&store, (a, v, e), &[&tab, &group]).await;
     put_sources(&store, (a, v, e), &[&source]).await;
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &pages).await.unwrap());
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 1, &pages, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     let stored = vec![with_seq(&tab, 1), with_seq(&group, 2)];
 
     for viewer in [c.team.sender(), c.team.admin()] {
         let mut tx = store.begin().await.unwrap();
         assert_eq!(
-            tx.tabs(a, &viewer, e, &TabFilter::default()).await.unwrap(),
+            tx.tabs(
+                a,
+                &viewer,
+                e,
+                crate::EnvelopeKind::Envelope,
+                &TabFilter::default()
+            )
+            .await
+            .unwrap(),
             stored
         );
         assert_eq!(
-            tx.find_radio_group(a, &viewer, e, 1, "G", 1).await.unwrap(),
+            tx.find_radio_group(a, &viewer, e, 1, "G", 1, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             Some(stored[1].clone())
         );
         assert_eq!(
-            tx.anchor_sources(a, &viewer, e).await.unwrap(),
+            tx.anchor_sources(a, &viewer, e, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             std::slice::from_ref(&source)
         );
-        assert_eq!(tx.pages(a, &viewer, e, 1).await.unwrap(), pages);
+        assert_eq!(
+            tx.pages(a, &viewer, e, 1, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            pages
+        );
         tx.commit().await.unwrap();
     }
 
@@ -5400,51 +6208,95 @@ async fn tabs_filter_by_viewer(store: Arc<dyn Store>) {
     for (account, viewer) in hidden {
         let mut tx = store.begin().await.unwrap();
         assert!(
-            tx.tabs(account, &viewer, e, &TabFilter::default())
-                .await
-                .unwrap()
-                .is_empty()
+            tx.tabs(
+                account,
+                &viewer,
+                e,
+                crate::EnvelopeKind::Envelope,
+                &TabFilter::default()
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         assert_eq!(
-            tx.find_radio_group(account, &viewer, e, 1, "G", 1)
-                .await
-                .unwrap(),
+            tx.find_radio_group(
+                account,
+                &viewer,
+                e,
+                1,
+                "G",
+                1,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap(),
             None
         );
         assert!(
-            tx.anchor_sources(account, &viewer, e)
+            tx.anchor_sources(account, &viewer, e, crate::EnvelopeKind::Envelope)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert!(tx.pages(account, &viewer, e, 1).await.unwrap().is_empty());
         assert!(
-            !tx.insert_tab(account, &viewer, e, &fixed_tab(e, TabType::Text, 1, 1))
+            tx.pages(account, &viewer, e, 1, crate::EnvelopeKind::Envelope)
                 .await
                 .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !tx.insert_tab(
+                account,
+                &viewer,
+                e,
+                &fixed_tab(e, TabType::Text, 1, 1),
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         let changed = TabRow {
             value: "changed".to_owned(),
             ..stored[0].clone()
         };
         assert!(
-            !tx.update_tab(account, &viewer, e, &changed, Detach::No)
-                .await
-                .unwrap()
+            !tx.update_tab(
+                account,
+                &viewer,
+                e,
+                &changed,
+                Detach::No,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !tx.delete_tab(account, &viewer, e, tab.tab_id)
-                .await
-                .unwrap()
+            !tx.delete_tab(
+                account,
+                &viewer,
+                e,
+                tab.tab_id,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !tx.delete_tab(account, &viewer, e, group.tab_id)
-                .await
-                .unwrap()
+            !tx.delete_tab(
+                account,
+                &viewer,
+                e,
+                group.tab_id,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         for placed in [Placed::Anchors, Placed::Transform(1), Placed::AllTransform] {
             assert_eq!(
-                tx.delete_placed_tabs(account, &viewer, e, placed)
+                tx.delete_placed_tabs(account, &viewer, e, placed, crate::EnvelopeKind::Envelope)
                     .await
                     .unwrap(),
                 0
@@ -5452,38 +6304,84 @@ async fn tabs_filter_by_viewer(store: Arc<dyn Store>) {
         }
         let new_source = source_row(e, None, sign_here(), SourceState::Pending);
         assert!(
-            !tx.insert_anchor_source(account, &viewer, e, &new_source)
-                .await
-                .unwrap()
+            !tx.insert_anchor_source(
+                account,
+                &viewer,
+                e,
+                &new_source,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !tx.update_anchor_source(account, &viewer, e, source.source_id, &source)
-                .await
-                .unwrap()
+            !tx.update_anchor_source(
+                account,
+                &viewer,
+                e,
+                source.source_id,
+                &source,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !tx.set_anchor_source_state(account, &viewer, e, source.source_id, SourceState::Placed)
-                .await
-                .unwrap()
+            !tx.set_anchor_source_state(
+                account,
+                &viewer,
+                e,
+                source.source_id,
+                SourceState::Placed,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert!(
-            !tx.delete_anchor_source(account, &viewer, e, source.source_id)
-                .await
-                .unwrap()
+            !tx.delete_anchor_source(
+                account,
+                &viewer,
+                e,
+                source.source_id,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         let other_pages = page_list(1, &[LETTER]);
         assert!(
-            !tx.keep_or_replace_pages(account, &viewer, e, 1, &other_pages)
-                .await
-                .unwrap()
+            !tx.keep_or_replace_pages(
+                account,
+                &viewer,
+                e,
+                1,
+                &other_pages,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(
-            tx.insert_pages_if_none(account, &viewer, e, 1, c.blob.id, &other_pages)
-                .await
-                .unwrap(),
+            tx.insert_pages_if_none(
+                account,
+                &viewer,
+                e,
+                1,
+                c.blob.id,
+                &other_pages,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap(),
             InsertPages::BlobNotCurrent
         );
-        assert_eq!(tx.delete_pages(account, &viewer, e, 1).await.unwrap(), 0);
+        assert_eq!(
+            tx.delete_pages(account, &viewer, e, 1, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            0
+        );
         tx.commit().await.unwrap();
     }
 
@@ -5498,7 +6396,7 @@ async fn tabs_cascade_with_recipient(store: Arc<dyn Store>) {
     let (a, v, e) = ids(&c);
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1))
+        tx.insert_recipient(a, &v, e, &recipient(e, 2, 1), crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
@@ -5519,7 +6417,11 @@ async fn tabs_cascade_with_recipient(store: Arc<dyn Store>) {
     put_sources(&store, (a, v, e), &[&my_source, &their_source]).await;
 
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_recipient(a, &v, e, 2).await.unwrap());
+    assert!(
+        tx.delete_recipient(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&mine, 1)]);
     assert_eq!(read_sources(&store, (a, v, e)).await, [my_source]);
@@ -5533,9 +6435,15 @@ async fn fixed_tabs_cascade_with_document(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&b2).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
-            .await
-            .unwrap()
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 2, &b2),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     let kept = fixed_tab(e, TabType::SignHere, 1, 1);
@@ -5555,7 +6463,9 @@ async fn fixed_tabs_cascade_with_document(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.delete_document(a, &v, e, 2).await.unwrap(),
+        tx.delete_document(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![b2])
     );
     tx.commit().await.unwrap();
@@ -5574,7 +6484,11 @@ async fn radio_children_cascade_with_group(store: Arc<dyn Store>) {
     );
     put_tabs(&store, (a, v, e), &[&other, &group, &r1, &r2]).await;
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, group.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, group.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&other, 1)]);
 
@@ -5587,14 +6501,22 @@ async fn radio_children_cascade_with_group(store: Arc<dyn Store>) {
     );
     put_tabs(&store, (a, v, e), &[&g2, &r3, &r4]).await;
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, r3.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, r3.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(
         read_tabs(&store, (a, v, e)).await,
         [with_seq(&other, 1), with_seq(&g2, 2), with_seq(&r4, 4)]
     );
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, r4.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, r4.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, (a, v, e)).await, [with_seq(&other, 1)]);
 }
@@ -5607,9 +6529,15 @@ async fn delete_placed_anchors_and_transform(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&b2).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
-            .await
-            .unwrap()
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 2, &b2),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     let fixed = fixed_tab(e, TabType::SignHere, 1, 1);
@@ -5629,48 +6557,88 @@ async fn delete_placed_anchors_and_transform(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Transform(1))
-            .await
-            .unwrap(),
+        tx.delete_placed_tabs(
+            a,
+            &v,
+            e,
+            Placed::Transform(1),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         1
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [fixed.clone(), placed.clone(), t2]
     );
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::AllTransform)
-            .await
-            .unwrap(),
+        tx.delete_placed_tabs(
+            a,
+            &v,
+            e,
+            Placed::AllTransform,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         1
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [fixed.clone(), placed]
     );
     assert_eq!(
-        tx.anchor_sources(a, &v, e).await.unwrap(),
+        tx.anchor_sources(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         std::slice::from_ref(&source)
     );
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         [fixed]
     );
     assert_eq!(
-        tx.anchor_sources(a, &v, e).await.unwrap(),
+        tx.anchor_sources(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [AnchorSourceRow {
             state: SourceState::Pending,
             ..source
         }]
     );
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         0
@@ -5687,9 +6655,15 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&b2).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
-            .await
-            .unwrap()
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 2, &b2),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 
@@ -5712,7 +6686,7 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         2
@@ -5734,16 +6708,35 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     for s in [&s1, &s2] {
         assert!(
-            tx.set_anchor_source_state(a, &v, e, s.source_id, SourceState::Placed)
-                .await
-                .unwrap()
+            tx.set_anchor_source_state(
+                a,
+                &v,
+                e,
+                s.source_id,
+                SourceState::Placed,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
     }
-    assert!(tx.insert_tab(a, &v, e, &r3).await.unwrap());
-    assert!(tx.insert_tab(a, &v, e, &r4).await.unwrap());
+    assert!(
+        tx.insert_tab(a, &v, e, &r3, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_tab(a, &v, e, &r4, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, r3.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, r3.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(
         state_of(&store, ids, s1.source_id).await,
@@ -5759,7 +6752,11 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
         [with_seq(&group, 1), with_seq(&r4, 3)]
     );
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, r4.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, r4.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert!(read_tabs(&store, ids).await.is_empty());
     assert!(read_sources(&store, ids).await.is_empty());
@@ -5780,7 +6777,9 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
     put_tabs(&store, ids, &[&r5]).await;
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.delete_document(a, &v, e, 2).await.unwrap(),
+        tx.delete_document(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![b2])
     );
     tx.commit().await.unwrap();
@@ -5793,19 +6792,25 @@ async fn anchored_radio_group_lifecycle(store: Arc<dyn Store>) {
     put_tabs(&store, ids, &[&g3]).await;
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.find_radio_group(a, &v, e, 1, "g", 1).await.unwrap(),
+        tx.find_radio_group(a, &v, e, 1, "g", 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
-        tx.find_radio_group(a, &v, e, 1, "G", 2).await.unwrap(),
+        tx.find_radio_group(a, &v, e, 1, "G", 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
-        tx.find_radio_group(a, &v, e, 2, "G", 1).await.unwrap(),
+        tx.find_radio_group(a, &v, e, 2, "G", 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
-        tx.find_radio_group(a, &v, e, 1, "G", 1)
+        tx.find_radio_group(a, &v, e, 1, "G", 1, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
             .map(|t| t.tab_id),
@@ -5824,16 +6829,29 @@ async fn pages_deleted_after_document_update(store: Arc<dyn Store>) {
     let (a, v, e) = ids;
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &page_list(1, &[A4]))
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            1,
+            c.blob.id,
+            &page_list(1, &[A4]),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::Inserted
     );
     tx.commit().await.unwrap();
     let mut current = blob_meta(&c.team.account);
     let mut tx = store.begin().await.unwrap();
     prepare(&mut *tx, ids, &current).await;
-    assert_eq!(tx.delete_pages(a, &v, e, 1).await.unwrap(), 1);
+    assert_eq!(
+        tx.delete_pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        1
+    );
     tx.commit().await.unwrap();
     assert!(read_pages(&store, ids, 1).await.is_empty());
 
@@ -5845,7 +6863,10 @@ async fn pages_deleted_after_document_update(store: Arc<dyn Store>) {
             async move {
                 let mut tx = store.begin().await.unwrap();
                 prepare(&mut *tx, ids, &next).await;
-                let deleted = tx.delete_pages(a, &v, e, 1).await.unwrap();
+                let deleted = tx
+                    .delete_pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap();
                 hold(ready).await;
                 tx.commit().await.unwrap();
                 deleted
@@ -5884,7 +6905,13 @@ async fn rendered_blob_delete_refused_while_images(store: Arc<dyn Store>) {
     // image still names: the database refuses.
     let mut tx = store.begin().await.unwrap();
     let result = tx
-        .replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
+        .replace_document(
+            a,
+            &v,
+            e,
+            &document(e, 1, 1, &c.spare),
+            crate::EnvelopeKind::Envelope,
+        )
         .await;
     // The foreign key of `page_image.rendered_blob_id`, which the store
     // maps to a `Db` error ("FOREIGN KEY constraint failed" on SQLite,
@@ -5898,15 +6925,21 @@ async fn rendered_blob_delete_refused_while_images(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.take_derived_blobs(a, &v, e, 1, Derived::Images)
+        tx.take_derived_blobs(a, &v, e, 1, Derived::Images, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         std::slice::from_ref(&png)
     );
     assert_eq!(
-        tx.replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
-            .await
-            .unwrap(),
+        tx.replace_document(
+            a,
+            &v,
+            e,
+            &document(e, 1, 1, &c.spare),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(vec![c.blob.clone()])
     );
     tx.commit().await.unwrap();
@@ -5944,14 +6977,20 @@ async fn anchor_sources_state(store: Arc<dyn Store>) {
 
     // A repeated source ID is a conflict.
     let mut tx = store.begin().await.unwrap();
-    let result = tx.insert_anchor_source(a, &v, e, &plain).await;
+    let result = tx
+        .insert_anchor_source(a, &v, e, &plain, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(is_conflict(&result), "{result:?}");
     tx.rollback().await.unwrap();
 
     let mut tx = store.begin().await.unwrap();
     // A source of a group that is not a tab of the envelope stores nothing.
     let orphan = source_row(e, Some(TabId::new()), TabKind::Radio, SourceState::Pending);
-    assert!(!tx.insert_anchor_source(a, &v, e, &orphan).await.unwrap());
+    assert!(
+        !tx.insert_anchor_source(a, &v, e, &orphan, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     for state in [
         SourceState::Placed,
         SourceState::Absent,
@@ -5960,24 +6999,48 @@ async fn anchor_sources_state(store: Arc<dyn Store>) {
         SourceState::Deleted,
     ] {
         assert!(
-            tx.set_anchor_source_state(a, &v, e, plain.source_id, state)
-                .await
-                .unwrap()
+            tx.set_anchor_source_state(
+                a,
+                &v,
+                e,
+                plain.source_id,
+                state,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
-        let read = tx.anchor_sources(a, &v, e).await.unwrap();
+        let read = tx
+            .anchor_sources(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap();
         let found = read.iter().find(|s| s.source_id == plain.source_id);
         assert_eq!(found.map(|s| s.state), Some(state));
     }
     // A deleted source stays deleted.
     assert!(
-        !tx.set_anchor_source_state(a, &v, e, plain.source_id, SourceState::Pending)
-            .await
-            .unwrap()
+        !tx.set_anchor_source_state(
+            a,
+            &v,
+            e,
+            plain.source_id,
+            SourceState::Pending,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     assert!(
-        !tx.set_anchor_source_state(a, &v, e, TabId::new(), SourceState::Placed)
-            .await
-            .unwrap()
+        !tx.set_anchor_source_state(
+            a,
+            &v,
+            e,
+            TabId::new(),
+            SourceState::Placed,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     assert_eq!(
@@ -6003,13 +7066,13 @@ async fn derived_blobs_taken_in_order(store: Arc<dyn Store>) {
 
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.take_derived_blobs(a, &v, e, 1, Derived::All)
+        tx.take_derived_blobs(a, &v, e, 1, Derived::All, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         [p1.clone(), p2.clone(), w.clone()]
     );
     assert!(
-        tx.take_derived_blobs(a, &v, e, 1, Derived::All)
+        tx.take_derived_blobs(a, &v, e, 1, Derived::All, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
             .is_empty()
@@ -6050,7 +7113,7 @@ async fn page_image_insert_only_for_current_blob(store: Arc<dyn Store>) {
     for own in [&c.blob, &w] {
         let row = image(e, 1, w.id, 3, own);
         assert!(
-            !tx.insert_page_image_if_current(a, &v, e, &row)
+            !tx.insert_page_image_if_current(a, &v, e, &row, crate::EnvelopeKind::Envelope)
                 .await
                 .unwrap()
         );
@@ -6086,7 +7149,7 @@ async fn page_image_insert_once(store: Arc<dyn Store>) {
                     gate.wait().await;
                 }
                 let stored = tx
-                    .insert_page_image_if_current(a, &v, e, &row)
+                    .insert_page_image_if_current(a, &v, e, &row, crate::EnvelopeKind::Envelope)
                     .await
                     .unwrap();
                 if stored {
@@ -6124,9 +7187,17 @@ async fn page_image_rows_filter_by_viewer(store: Arc<dyn Store>) {
     for viewer in [c.team.sender(), c.team.admin()] {
         let mut tx = store.begin().await.unwrap();
         assert_eq!(
-            tx.page_image(a, &viewer, e, c.blob.id, 1, 800)
-                .await
-                .unwrap(),
+            tx.page_image(
+                a,
+                &viewer,
+                e,
+                c.blob.id,
+                1,
+                800,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap(),
             Some(stored.clone())
         );
         tx.commit().await.unwrap();
@@ -6139,9 +7210,17 @@ async fn page_image_rows_filter_by_viewer(store: Arc<dyn Store>) {
     for (account, viewer) in hidden {
         let mut tx = store.begin().await.unwrap();
         assert_eq!(
-            tx.page_image(account, &viewer, e, c.blob.id, 1, 800)
-                .await
-                .unwrap(),
+            tx.page_image(
+                account,
+                &viewer,
+                e,
+                c.blob.id,
+                1,
+                800,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap(),
             None
         );
         let other = png_meta(&c.team.account);
@@ -6151,16 +7230,24 @@ async fn page_image_rows_filter_by_viewer(store: Arc<dyn Store>) {
                 account,
                 &viewer,
                 e,
-                &image(e, 1, c.blob.id, 2, &other)
+                &image(e, 1, c.blob.id, 2, &other),
+                crate::EnvelopeKind::Envelope
             )
             .await
             .unwrap()
         );
         assert!(
-            tx.take_derived_blobs(account, &viewer, e, 1, Derived::All)
-                .await
-                .unwrap()
-                .is_empty()
+            tx.take_derived_blobs(
+                account,
+                &viewer,
+                e,
+                1,
+                Derived::All,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         tx.rollback().await.unwrap();
     }
@@ -6197,8 +7284,16 @@ async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
             if let Some(gate) = gate {
                 gate.wait().await;
             }
-            assert!(tx.set_document_prep(a, &v, e, &prepared).await.unwrap());
-            assert!(tx.set_envelope_prep(a, &v, e, &stamped).await.unwrap());
+            assert!(
+                tx.set_document_prep(a, &v, e, &prepared, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                tx.set_envelope_prep(a, &v, e, &stamped, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap()
+            );
             let won = tx.update_envelope_if_version(a, &v, &row, 1).await.unwrap();
             if won {
                 tx.commit().await.unwrap();
@@ -6216,7 +7311,11 @@ async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
             if let Some(gate) = gate {
                 gate.wait().await;
             }
-            assert!(tx.insert_tab(a, &v, e, &tab).await.unwrap());
+            assert!(
+                tx.insert_tab(a, &v, e, &tab, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap()
+            );
             let won = tx.update_envelope_if_version(a, &v, &row, 1).await.unwrap();
             if won {
                 tx.commit().await.unwrap();
@@ -6237,7 +7336,14 @@ async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
     assert!(prep_won != tab_won, "preparation {prep_won}, tab {tab_won}");
 
     let mut tx = store.begin().await.unwrap();
-    assert_eq!(tx.get_envelope(a, e, &v).await.unwrap().unwrap().version, 2);
+    assert_eq!(
+        tx.get_envelope(a, e, &v, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        2
+    );
     let (doc, env, tabs) = if prep_won {
         (prepared, stamped, Vec::new())
     } else {
@@ -6247,10 +7353,28 @@ async fn preparation_cas_races_tab_change(store: Arc<dyn Store>) {
             vec![with_seq(&tab, 1)],
         )
     };
-    assert_eq!(tx.document_preps(a, &v, e).await.unwrap(), [doc]);
-    assert_eq!(tx.envelope_prep(a, &v, e).await.unwrap(), Some(env));
     assert_eq!(
-        tx.tabs(a, &v, e, &TabFilter::default()).await.unwrap(),
+        tx.document_preps(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [doc]
+    );
+    assert_eq!(
+        tx.envelope_prep(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        Some(env)
+    );
+    assert_eq!(
+        tx.tabs(
+            a,
+            &v,
+            e,
+            crate::EnvelopeKind::Envelope,
+            &TabFilter::default()
+        )
+        .await
+        .unwrap(),
         tabs
     );
     tx.commit().await.unwrap();
@@ -6290,17 +7414,33 @@ async fn pages_inserted_once(store: Arc<dyn Store>) {
     let second = page_list(1, &[A4, LETTER]);
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &first)
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            1,
+            c.blob.id,
+            &first,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::Inserted
     );
     tx.commit().await.unwrap();
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &second)
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            1,
+            c.blob.id,
+            &second,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::ListExists
     );
     tx.commit().await.unwrap();
@@ -6320,17 +7460,31 @@ async fn pages_insert_for_old_blob_is_refused(store: Arc<dyn Store>) {
     // Replaced after the open.
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.replace_document(a, &v, e, &document(e, 1, 1, &c.spare))
-            .await
-            .unwrap(),
+        tx.replace_document(
+            a,
+            &v,
+            e,
+            &document(e, 1, 1, &c.spare),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         Some(vec![c.blob.clone()])
     );
     tx.commit().await.unwrap();
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &pages)
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            1,
+            c.blob.id,
+            &pages,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::BlobNotCurrent
     );
     tx.commit().await.unwrap();
@@ -6341,27 +7495,53 @@ async fn pages_insert_for_old_blob_is_refused(store: Arc<dyn Store>) {
     set_working(&store, ids, &w).await;
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.spare.id, &pages)
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            1,
+            c.spare.id,
+            &pages,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::BlobNotCurrent
     );
-    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    assert!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // A document that is not there.
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 9, w.id, &page_list(9, &[A4]))
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            9,
+            w.id,
+            &page_list(9, &[A4]),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::BlobNotCurrent
     );
     // The current blob's list is stored.
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, w.id, &pages)
+        tx.insert_pages_if_none(a, &v, e, 1, w.id, &pages, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         InsertPages::Inserted
     );
-    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), pages);
+    assert_eq!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        pages
+    );
     tx.commit().await.unwrap();
 }
 
@@ -6381,12 +7561,21 @@ async fn pages_insert_races_document_change(store: Arc<dyn Store>) {
             async move {
                 let mut tx = store.begin().await.unwrap();
                 assert_eq!(
-                    tx.replace_document(a, &v, e, &document(e, 1, 1, &spare))
-                        .await
-                        .unwrap(),
+                    tx.replace_document(
+                        a,
+                        &v,
+                        e,
+                        &document(e, 1, 1, &spare),
+                        crate::EnvelopeKind::Envelope
+                    )
+                    .await
+                    .unwrap(),
                     Some(vec![old])
                 );
-                let deleted = tx.delete_pages(a, &v, e, 1).await.unwrap();
+                let deleted = tx
+                    .delete_pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap();
                 hold(ready).await;
                 tx.commit().await.unwrap();
                 deleted
@@ -6422,34 +7611,72 @@ async fn pages_kept_when_they_match(store: Arc<dyn Store>) {
     let stored = page_list(1, &[A4, A4]);
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &stored)
-            .await
-            .unwrap(),
+        tx.insert_pages_if_none(
+            a,
+            &v,
+            e,
+            1,
+            c.blob.id,
+            &stored,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
         InsertPages::Inserted
     );
     // An A4 page reads back with the exact `f64`s.
-    let read = tx.pages(a, &v, e, 1).await.unwrap();
+    let read = tx
+        .pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     assert_eq!(read, stored);
     assert_eq!(read[0].width.to_bits(), 595.28f64.to_bits());
     assert_eq!(read[0].height.to_bits(), 841.89f64.to_bits());
     // The same count and sizes with new IDs: kept, IDs unchanged.
     assert!(
-        !tx.keep_or_replace_pages(a, &v, e, 1, &page_list(1, &[A4, A4]))
-            .await
-            .unwrap()
+        !tx.keep_or_replace_pages(
+            a,
+            &v,
+            e,
+            1,
+            &page_list(1, &[A4, A4]),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(
-        page_ids(&tx.pages(a, &v, e, 1).await.unwrap()),
+        page_ids(
+            &tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        ),
         page_ids(&stored)
     );
     // Another count: replaced, with the new IDs.
     let three = page_list(1, &[A4, A4, LETTER]);
-    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &three).await.unwrap());
-    assert_eq!(tx.pages(a, &v, e, 1).await.unwrap(), three);
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 1, &three, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        three
+    );
     // A width one unit in the last place off: replaced.
     let off = page_list(1, &[(595.2800000000001, 841.89), A4, LETTER]);
-    assert!(tx.keep_or_replace_pages(a, &v, e, 1, &off).await.unwrap());
-    let read = tx.pages(a, &v, e, 1).await.unwrap();
+    assert!(
+        tx.keep_or_replace_pages(a, &v, e, 1, &off, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    let read = tx
+        .pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+        .await
+        .unwrap();
     assert_eq!(read, off);
     assert_eq!(read[0].width.to_bits(), 595.2800000000001f64.to_bits());
     tx.commit().await.unwrap();
@@ -6547,15 +7774,23 @@ async fn page_image_insert_races_document_change(store: Arc<dyn Store>) {
             async move {
                 let mut tx = store.begin().await.unwrap();
                 let taken = tx
-                    .take_derived_blobs(a, &v, e, 1, Derived::All)
+                    .take_derived_blobs(a, &v, e, 1, Derived::All, crate::EnvelopeKind::Envelope)
                     .await
                     .unwrap();
                 let old = if replace {
-                    tx.replace_document(a, &v, e, &document(e, 1, 1, &spare))
+                    tx.replace_document(
+                        a,
+                        &v,
+                        e,
+                        &document(e, 1, 1, &spare),
+                        crate::EnvelopeKind::Envelope,
+                    )
+                    .await
+                    .unwrap()
+                } else {
+                    tx.delete_document(a, &v, e, 1, crate::EnvelopeKind::Envelope)
                         .await
                         .unwrap()
-                } else {
-                    tx.delete_document(a, &v, e, 1).await.unwrap()
                 };
                 hold(ready).await;
                 tx.commit().await.unwrap();
@@ -6613,7 +7848,8 @@ async fn tab_detached_from_source(store: Arc<dyn Store>) {
             &moved,
             Detach::Yes {
                 new_source_id: new_id
-            }
+            },
+            crate::EnvelopeKind::Envelope
         )
         .await
         .unwrap()
@@ -6637,7 +7873,7 @@ async fn tab_detached_from_source(store: Arc<dyn Store>) {
     );
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         1
@@ -6685,7 +7921,8 @@ async fn tab_detached_from_source(store: Arc<dyn Store>) {
             &moved,
             Detach::Yes {
                 new_source_id: TabId::new()
-            }
+            },
+            crate::EnvelopeKind::Envelope
         )
         .await
         .unwrap()
@@ -6727,8 +7964,15 @@ async fn pages_insert_races_preparation(store: Arc<dyn Store>) {
                     page_count: Some(2),
                     ..bare_prep(1)
                 };
-                assert!(tx.set_document_prep(a, &v, e, &prep).await.unwrap());
-                let replaced = tx.keep_or_replace_pages(a, &v, e, 1, &pages).await.unwrap();
+                assert!(
+                    tx.set_document_prep(a, &v, e, &prep, crate::EnvelopeKind::Envelope)
+                        .await
+                        .unwrap()
+                );
+                let replaced = tx
+                    .keep_or_replace_pages(a, &v, e, 1, &pages, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap();
                 hold(ready).await;
                 tx.commit().await.unwrap();
                 replaced
@@ -6774,9 +8018,16 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
     };
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.update_anchor_source(a, &v, e, pending.source_id, &changed)
-            .await
-            .unwrap()
+        tx.update_anchor_source(
+            a,
+            &v,
+            e,
+            pending.source_id,
+            &changed,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     assert_eq!(
@@ -6785,19 +8036,26 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
     );
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.delete_anchor_source(a, &v, e, pending.source_id)
+        tx.delete_anchor_source(a, &v, e, pending.source_id, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     assert!(
-        !tx.delete_anchor_source(a, &v, e, pending.source_id)
+        !tx.delete_anchor_source(a, &v, e, pending.source_id, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
     );
     assert!(
-        !tx.update_anchor_source(a, &v, e, pending.source_id, &pending)
-            .await
-            .unwrap()
+        !tx.update_anchor_source(
+            a,
+            &v,
+            e,
+            pending.source_id,
+            &pending,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     assert_eq!(
@@ -6817,9 +8075,16 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
     placed.fields.label = "Changed".to_owned();
     let mut tx = store.begin().await.unwrap();
     assert!(
-        tx.update_anchor_source(a, &v, e, placed.source_id, &placed)
-            .await
-            .unwrap()
+        tx.update_anchor_source(
+            a,
+            &v,
+            e,
+            placed.source_id,
+            &placed,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     assert_eq!(
@@ -6828,14 +8093,22 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
     );
     assert_eq!(read_tabs(&store, ids).await, before);
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, t1.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, t1.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(
         state_of(&store, ids, placed.source_id).await,
         Some(SourceState::Placed)
     );
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, t2.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, t2.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(
         state_of(&store, ids, placed.source_id).await,
@@ -6857,12 +8130,17 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
             &t3,
             Detach::Yes {
                 new_source_id: TabId::new()
-            }
+            },
+            crate::EnvelopeKind::Envelope
         )
         .await
         .unwrap()
     );
-    assert!(tx.delete_tab(a, &v, e, t4.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, t4.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(
         state_of(&store, ids, third.source_id).await,
@@ -6884,9 +8162,16 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     for tab in [&t6, &t7] {
         assert!(
-            tx.update_tab(a, &v, e, tab, Detach::Yes { new_source_id })
-                .await
-                .unwrap()
+            tx.update_tab(
+                a,
+                &v,
+                e,
+                tab,
+                Detach::Yes { new_source_id },
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
     }
     tx.commit().await.unwrap();
@@ -6906,7 +8191,7 @@ async fn anchor_source_lifecycle(store: Arc<dyn Store>) {
     put_tabs(&store, ids, &[&t5]).await;
     let mut tx = store.begin().await.unwrap();
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         1
@@ -6982,11 +8267,20 @@ async fn radios_and_sources_need_a_radio_group(store: Arc<dyn Store>) {
         ..radio(&group, 1, TabOrigin::Fixed)
     };
     for bad in [&of_plain, &other_recipient, &other_document] {
-        assert!(!tx.insert_tab(a, &v, e, bad).await.unwrap(), "{bad:?}");
+        assert!(
+            !tx.insert_tab(a, &v, e, bad, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
+            "{bad:?}"
+        );
     }
     // A source whose group is a tab of another type.
     let source = source_row(e, Some(plain.tab_id), TabKind::Radio, SourceState::Pending);
-    assert!(!tx.insert_anchor_source(a, &v, e, &source).await.unwrap());
+    assert!(
+        !tx.insert_anchor_source(a, &v, e, &source, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, ids).await, stored);
     assert!(read_sources(&store, ids).await.is_empty());
@@ -6996,7 +8290,11 @@ async fn radios_and_sources_need_a_radio_group(store: Arc<dyn Store>) {
     let one = radio(&group, 1, TabOrigin::Fixed);
     put_tabs(&store, ids, &[&one]).await;
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.delete_tab(a, &v, e, one.tab_id).await.unwrap());
+    assert!(
+        tx.delete_tab(a, &v, e, one.tab_id, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, ids).await, [stored[0].clone()]);
 }
@@ -7015,7 +8313,9 @@ async fn radio_group_never_anchor_placed(store: Arc<dyn Store>) {
         ..radio_group(e, 1, 1, "G")
     };
     let mut tx = store.begin().await.unwrap();
-    let result = tx.insert_tab(a, &v, e, &anchored_group).await;
+    let result = tx
+        .insert_tab(a, &v, e, &anchored_group, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
     tx.commit().await.unwrap();
     assert!(read_tabs(&store, ids).await.is_empty());
@@ -7037,10 +8337,19 @@ async fn radio_group_never_anchor_placed(store: Arc<dyn Store>) {
         origin: anchored_group.origin,
         ..with_seq(&group, 1)
     };
-    let result = tx.update_tab(a, &v, e, &to_anchored, Detach::No).await;
+    let result = tx
+        .update_tab(
+            a,
+            &v,
+            e,
+            &to_anchored,
+            Detach::No,
+            crate::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
     assert_eq!(
-        tx.delete_placed_tabs(a, &v, e, Placed::Anchors)
+        tx.delete_placed_tabs(a, &v, e, Placed::Anchors, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         1
@@ -7067,9 +8376,16 @@ async fn group_of_absent_radios_deleted(store: Arc<dyn Store>) {
     for (source, left) in [(&s1, 3), (&s3, 3), (&s2, 2)] {
         let mut tx = store.begin().await.unwrap();
         assert!(
-            tx.set_anchor_source_state(a, &v, e, source.source_id, SourceState::Absent)
-                .await
-                .unwrap()
+            tx.set_anchor_source_state(
+                a,
+                &v,
+                e,
+                source.source_id,
+                SourceState::Absent,
+                crate::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         tx.commit().await.unwrap();
         assert_eq!(read_tabs(&store, ids).await.len(), left);
@@ -7132,7 +8448,9 @@ async fn update_tab_keeps_the_stored_shape(store: Arc<dyn Store>) {
         &other_group,
     ] {
         assert!(
-            !tx.update_tab(a, &v, e, bad, Detach::No).await.unwrap(),
+            !tx.update_tab(a, &v, e, bad, Detach::No, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap(),
             "{bad:?}"
         );
     }
@@ -7145,7 +8463,18 @@ async fn update_tab_keeps_the_stored_shape(store: Arc<dyn Store>) {
         ..stored[0].clone()
     };
     let mut tx = store.begin().await.unwrap();
-    assert!(tx.update_tab(a, &v, e, &changed, Detach::No).await.unwrap());
+    assert!(
+        tx.update_tab(
+            a,
+            &v,
+            e,
+            &changed,
+            Detach::No,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
     tx.commit().await.unwrap();
     assert_eq!(read_tabs(&store, ids).await[0], changed);
 }
@@ -7177,14 +8506,23 @@ async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
     ];
     let mut tx = store.begin().await.unwrap();
     for bad in [&from_two, &gap, &reversed, &same_id] {
-        let result = tx.keep_or_replace_pages(a, &v, e, 1, bad).await;
+        let result = tx
+            .keep_or_replace_pages(a, &v, e, 1, bad, crate::EnvelopeKind::Envelope)
+            .await;
         assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
-        let result = tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, bad).await;
+        let result = tx
+            .insert_pages_if_none(a, &v, e, 1, c.blob.id, bad, crate::EnvelopeKind::Envelope)
+            .await;
         assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
     }
-    assert!(tx.pages(a, &v, e, 1).await.unwrap().is_empty());
+    assert!(
+        tx.pages(a, &v, e, 1, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &good)
+        tx.insert_pages_if_none(a, &v, e, 1, c.blob.id, &good, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         InsertPages::Inserted
@@ -7192,9 +8530,15 @@ async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
     let b2 = blob_meta(&c.team.account);
     tx.insert_blob_meta(&b2).await.unwrap();
     assert!(
-        tx.insert_document(a, &v, e, &document(e, 2, 2, &b2))
-            .await
-            .unwrap()
+        tx.insert_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 2, &b2),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 
@@ -7203,9 +8547,670 @@ async fn page_lists_of_wrong_shape_refused(store: Arc<dyn Store>) {
     let mut clash = page_list(2, &[A4, A4]);
     clash[1].page_id = good[0].page_id;
     let mut tx = store.begin().await.unwrap();
-    let result = tx.keep_or_replace_pages(a, &v, e, 2, &clash).await;
+    let result = tx
+        .keep_or_replace_pages(a, &v, e, 2, &clash, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(is_conflict(&result), "{result:?}");
     tx.rollback().await.unwrap();
     assert!(read_pages(&store, ids, 2).await.is_empty());
     assert_eq!(read_pages(&store, ids, 1).await, good);
+}
+
+pub async fn new_account_rights(store: Arc<dyn Store>) {
+    let a = account("A");
+    put_account(&store, &a).await;
+    put_account(&store, &a).await;
+    let u = user("member@example.test");
+    put_user(&store, &u).await;
+    let mut tx = store.begin().await.unwrap();
+    for builtin in [
+        crate::Builtin::Admin,
+        crate::Builtin::Sender,
+        crate::Builtin::Viewer,
+    ] {
+        let m = Membership {
+            account_id: a.id,
+            user_id: u.id,
+            is_default: true,
+            status: crate::MemberStatus::Active,
+            profile: builtin.into(),
+            added_at: Some(now()),
+            closed_at: None,
+        };
+        tx.upsert_membership(&m).await.unwrap();
+        assert_eq!(tx.memberships_for_user(u.id).await.unwrap(), [m]);
+    }
+}
+
+pub async fn closed_host(store: Arc<dyn Store>) {
+    a_host_who_leaves_ends_the_visit(store).await;
+}
+
+/// Upgrade fixtures need an account before the rights tables exist.
+pub async fn legacy_account(url: &str, a: &Account) {
+    use sqlx::Connection;
+    const INSERT: &str = "INSERT INTO account (id, name, wrapped_key, settings, created_at)
+                   VALUES ($1, $2, $3, $4, $5)";
+    if url.starts_with("sqlite:") {
+        let mut conn = sqlx::SqliteConnection::connect(url).await.unwrap();
+        sqlx::query(INSERT)
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(crate::time_text::to_json(&a.wrapped_key))
+            .bind(crate::time_text::to_json(&a.settings))
+            .bind(crate::time_text::format(a.created_at))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    } else {
+        let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+        sqlx::query(INSERT)
+            .bind(a.id.to_string())
+            .bind(&a.name)
+            .bind(sqlx::types::Json(&a.wrapped_key))
+            .bind(sqlx::types::Json(&a.settings))
+            .bind(a.created_at)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+}
+/// Plan 2.1 §11: a template is a row of `envelope` with kind `template`.
+/// Envelope checks and reads find nothing for it; a template list finds it;
+/// its status never changes; a live one is not purged.
+async fn a_template_is_not_an_envelope(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let at = now();
+    let draft = envelope(&t, at);
+    let mut tpl = envelope(&t, at + ms(1));
+    tpl.kind = crate::EnvelopeKind::Template;
+
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &draft).await.unwrap();
+    tx.insert_envelope(t.account.id, &tpl).await.unwrap();
+    let (a, v, e, k) = (t.account.id, t.sender(), tpl.id, tpl.kind);
+    let blob = blob_meta(&t.account);
+    tx.insert_blob_meta(&blob).await.unwrap();
+    assert!(
+        tx.insert_recipient(a, &v, e, &recipient(e, 1, 1), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_document(a, &v, e, &document(e, 1, 1, &blob), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_custom_field(a, &v, e, &custom_field(e, 1, "Field"), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_tab(a, &v, e, &fixed_tab(e, TabType::Text, 1, 1), k)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.append_audit_event(a, &v, &system_event(a, e, None), k)
+            .await
+            .unwrap()
+    );
+    let own = TemplateRow {
+        envelope_id: e,
+        name: "Contract".into(),
+        description: String::new(),
+        changed_by: v.actor,
+        changed_at: at,
+        last_used_at: None,
+    };
+    assert!(tx.insert_template_row(a, &v, e, k, &own).await.unwrap());
+    tx.commit().await.unwrap();
+
+    // The CHECK refuses a template with any status but created.
+    let mut sent = tpl.clone();
+    sent.id = EnvelopeId::new();
+    assert_ne!(sent.id, tpl.id);
+    sent.status = EnvelopeStatus::Sent;
+    let mut tx = store.begin().await.unwrap();
+    let Err(StoreError::Db(message)) = tx.insert_envelope(t.account.id, &sent).await else {
+        panic!("expected a CHECK violation")
+    };
+    assert!(
+        message.to_lowercase().contains("check constraint"),
+        "{message}"
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    // The visibility check takes the kind: each finds only its own.
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            tpl.id,
+            &t.sender(),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            tpl.id,
+            &t.sender(),
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            draft.id,
+            &t.sender(),
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let wrong = crate::EnvelopeKind::Envelope;
+    assert_eq!(tx.recipients(a, &v, e, k).await.unwrap().len(), 1);
+    assert_eq!(tx.documents(a, &v, e, k).await.unwrap().len(), 1);
+    assert_eq!(tx.custom_fields(a, &v, e, k).await.unwrap().len(), 1);
+    assert_eq!(tx.audit_events(a, &v, e, k).await.unwrap().len(), 1);
+    assert!(tx.last_audit_event(a, &v, e, k).await.unwrap().is_some());
+    assert_eq!(
+        tx.tabs(a, &v, e, k, &TabFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(tx.custom_fields(a, &v, e, wrong).await.unwrap().is_empty());
+    assert!(
+        tx.last_audit_event(a, &v, e, wrong)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        tx.tabs(a, &v, e, wrong, &TabFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Child reads and locks find nothing under the wrong kind.
+    assert!(
+        tx.recipients(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        tx.documents(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        tx.audit_events(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        !tx.lock_envelope(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.lock_envelope(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+    );
+    // A template's status cannot change through update_with_policy.
+    let mut moved = tpl.clone();
+    moved.status = EnvelopeStatus::Sent;
+    assert!(
+        !tx.update_with_policy(t.account.id, &t.sender(), &moved, 1, None)
+            .await
+            .unwrap()
+    );
+    // A live template is not purged.
+    let live = tx
+        .purge_draft(t.account.id, tpl.id, at, Duration::ZERO, at + ms(3))
+        .await
+        .unwrap();
+    assert!(matches!(live, Purge::Gone));
+    tx.commit().await.unwrap();
+
+    // Lists never mix the kinds.
+    let envelope_filter = EnvelopeFilter {
+        kind: crate::EnvelopeKind::Envelope,
+        ..all()
+    };
+    let template_filter = EnvelopeFilter {
+        kind: crate::EnvelopeKind::Template,
+        ..all()
+    };
+    let (ids, total) = list_ids(&store, t.account.id, &t.sender(), &envelope_filter).await;
+    assert_eq!((ids, total), (vec![draft.id], 1));
+    let (ids, total) = list_ids(&store, t.account.id, &t.sender(), &template_filter).await;
+    assert_eq!((ids, total), (vec![tpl.id], 1));
+
+    // A template moves to the bin like a draft (D-0212).
+    let mut tx = store.begin().await.unwrap();
+    let mut binned = tpl.clone();
+    binned.folder = Folder::RecycleBin;
+    binned.deleted_at = Some(at + ms(2));
+    assert!(
+        tx.update_with_policy(t.account.id, &t.sender(), &binned, 1, None)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+
+    // A template in the bin is purged as a draft (D-0212).
+    let mut tx = store.begin().await.unwrap();
+    assert!(!tx.use_template(a, &v, e, k, at + ms(3)).await.unwrap());
+    assert!(
+        tx.template_row(a, &v, e, k)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_none()
+    );
+    let purged = tx
+        .purge_draft(t.account.id, tpl.id, at + ms(2), Duration::ZERO, at + ms(3))
+        .await
+        .unwrap();
+    assert!(matches!(purged, Purge::Purged(_)));
+    tx.commit().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert!(
+        tx.get_envelope(
+            t.account.id,
+            tpl.id,
+            &t.sender(),
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tx.rollback().await.unwrap();
+}
+
+/// Plan 2.1 §4, §7: the `template` row is written on create, read back, its
+/// fields updated without `last_used_at`, and only `last_used_at` on use.
+async fn template_rows_are_kept(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let o = team(&store, "B").await;
+    let at = now();
+    let mut tpl = envelope(&t, at);
+    tpl.kind = crate::EnvelopeKind::Template;
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &tpl).await.unwrap();
+    let row = TemplateRow {
+        envelope_id: tpl.id,
+        name: "Contract".to_owned(),
+        description: String::new(),
+        changed_by: t.sender.id,
+        changed_at: at,
+        last_used_at: None,
+    };
+    // The wrong kind finds nothing and writes nothing.
+    assert!(
+        !tx.insert_template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope,
+            &row
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        tx.template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        tx.insert_template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+            &row
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        tx.template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap(),
+        Some(row.clone())
+    );
+    // An update writes name, description, who changed it and when, never
+    // last_used_at.
+    let mut edited = row.clone();
+    edited.name = "Contract 2".to_owned();
+    edited.description = "A description".to_owned();
+    edited.changed_by = t.admin.id;
+    edited.changed_at = at + ms(1);
+    edited.last_used_at = Some(at + ms(99));
+    assert!(
+        tx.update_template_row(
+            t.account.id,
+            &t.admin(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+            &edited
+        )
+        .await
+        .unwrap()
+    );
+    let read = tx
+        .template_row(
+            t.account.id,
+            &t.admin(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.name, "Contract 2");
+    assert_eq!(read.description, "A description");
+    assert_eq!(read.changed_by, t.admin.id);
+    assert_eq!(read.changed_at, at + ms(1));
+    assert_eq!(read.last_used_at, None);
+    // Use writes only last_used_at. A slower create that began earlier
+    // doesn't put it back.
+    for used in [at + ms(2), at + ms(1)] {
+        assert!(
+            tx.use_template(
+                t.account.id,
+                &t.sender(),
+                tpl.id,
+                crate::EnvelopeKind::Template,
+                used
+            )
+            .await
+            .unwrap()
+        );
+    }
+    let read = tx
+        .template_row(
+            t.account.id,
+            &t.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.last_used_at, Some(at + ms(2)));
+    assert_eq!(read.name, "Contract 2");
+    assert_eq!(read.changed_at, at + ms(1));
+    // Another account sees nothing.
+    assert!(
+        tx.template_row(
+            o.account.id,
+            &o.sender(),
+            tpl.id,
+            crate::EnvelopeKind::Template
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn templates_are_listed(store: Arc<dyn Store>) {
+    use crate::{TemplateFilter, TemplateOrder};
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let o = team(&store, "B").await;
+    let at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    // (name, changed, used, in the bin, account)
+    let specs: [(&str, i64, Option<i64>, bool, &Team); 6] = [
+        ("Beta NDA", 3, Some(5), false, &t),
+        ("alpha nda", 1, None, false, &t),
+        ("Gamma", 2, Some(9), false, &t),
+        ("Nda Ünïcode", 4, None, false, &t),
+        ("Deleted NDA", 5, None, true, &t),
+        ("Other NDA", 6, None, false, &o),
+    ];
+    // An envelope is never listed as a template.
+    let plain = envelope(&t, at);
+    let mut ids = Vec::new();
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_envelope(t.account.id, &plain).await.unwrap();
+    for (name, changed, used, bin, team) in specs {
+        let mut tpl = envelope(team, at);
+        tpl.kind = crate::EnvelopeKind::Template;
+        if bin {
+            tpl.folder = Folder::RecycleBin;
+            tpl.deleted_at = Some(at);
+        }
+        tx.insert_envelope(team.account.id, &tpl).await.unwrap();
+        let row = TemplateRow {
+            envelope_id: tpl.id,
+            name: name.to_owned(),
+            description: String::new(),
+            changed_by: team.sender.id,
+            changed_at: at + ms(changed),
+            last_used_at: used.map(|u| at + ms(u)),
+        };
+        assert!(
+            tx.insert_template_row(
+                team.account.id,
+                &team.sender(),
+                tpl.id,
+                crate::EnvelopeKind::Template,
+                &row
+            )
+            .await
+            .unwrap()
+        );
+        ids.push(tpl.id);
+    }
+    let filter = |search: Option<&str>, order, descending, bin| TemplateFilter {
+        search: search.map(str::to_owned),
+        recycle_bin: bin,
+        order,
+        descending,
+        start: 0,
+        count: 100,
+    };
+    let names = |rows: &[(EnvelopeRow, TemplateRow)]| {
+        rows.iter().map(|(_, r)| r.name.clone()).collect::<Vec<_>>()
+    };
+    // By name, byte by byte: capitals first.
+    let (rows, total) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Name, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&rows),
+        ["Beta NDA", "Gamma", "Nda Ünïcode", "alpha nda"]
+    );
+    assert_eq!(total, 4);
+    assert!(
+        rows.iter()
+            .all(|(e, r)| e.id == r.envelope_id && e.kind == crate::EnvelopeKind::Template)
+    );
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Name, true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&rows),
+        ["alpha nda", "Nda Ünïcode", "Gamma", "Beta NDA"]
+    );
+    // By change, and by use with never used last in both directions.
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Modified, true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&rows),
+        ["Nda Ünïcode", "Beta NDA", "Gamma", "alpha nda"]
+    );
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Used, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows)[..2], ["Beta NDA", "Gamma"]);
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Used, true, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows)[..2], ["Gamma", "Beta NDA"]);
+    // Search: ASCII letters in any case, the text taken as it is (no
+    // wildcards), only outside the bin unless the bin is asked for.
+    let (rows, total) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(Some("nDa"), TemplateOrder::Name, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Beta NDA", "Nda Ünïcode", "alpha nda"]);
+    assert_eq!(total, 3);
+    for nothing in ["%", "_", "ÜNÏ", "nda%"] {
+        let (rows, total) = tx
+            .list_templates(
+                t.account.id,
+                &t.sender(),
+                &filter(Some(nothing), TemplateOrder::Name, false, false),
+            )
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "{nothing}");
+        assert_eq!(total, 0);
+    }
+    let (rows, _) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(Some("Ünï"), TemplateOrder::Name, false, false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Nda Ünïcode"]);
+    let (rows, total) = tx
+        .list_templates(
+            t.account.id,
+            &t.sender(),
+            &filter(None, TemplateOrder::Name, false, true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Deleted NDA"]);
+    assert_eq!(total, 1);
+    // start and count; the total ignores them.
+    let mut paged = filter(None, TemplateOrder::Name, false, false);
+    paged.start = 1;
+    paged.count = 2;
+    let (rows, total) = tx
+        .list_templates(t.account.id, &t.sender(), &paged)
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Gamma", "Nda Ünïcode"]);
+    assert_eq!(total, 4);
+    // Another member sees none of the sender's; an admin sees all; another
+    // account sees only its own.
+    let all = filter(None, TemplateOrder::Name, false, false);
+    let (rows, total) = tx
+        .list_templates(t.account.id, &t.other(), &all)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(total, 0);
+    let (_, total) = tx
+        .list_templates(t.account.id, &t.admin(), &all)
+        .await
+        .unwrap();
+    assert_eq!(total, 4);
+    let (rows, _) = tx
+        .list_templates(o.account.id, &o.sender(), &all)
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Other NDA"]);
+    let (rows, _) = tx
+        .list_templates(o.account.id, &t.sender(), &all)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(ids.len(), 6);
+    tx.commit().await.unwrap();
 }

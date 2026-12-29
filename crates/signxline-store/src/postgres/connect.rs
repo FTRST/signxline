@@ -26,7 +26,7 @@ const CONFIG_COLUMNS: &str = "account_id, connect_id, name, enabled, all_users, 
 const DELIVERY_COLUMNS: &str =
     "id, account_id, envelope_id, target, generation, seq, event, recipient_id,
      occurred_at, snapshot_id, restricted, status, attempts, last_status, last_error, job_id, finished_at,
-     (SELECT e.sender_user_id FROM envelope e WHERE e.id = envelope_id) AS sender_user_id";
+     (SELECT e.sender_user_id FROM envelope e WHERE e.id = envelope_id AND e.kind = 'envelope') AS sender_user_id";
 
 fn config_row(r: &PgRow) -> Result<ConnectConfigRow, StoreError> {
     Ok(ConnectConfigRow {
@@ -363,7 +363,7 @@ impl ConnectTx for PgTx {
     ) -> Result<bool, StoreError> {
         let done = sqlx::query(
             "INSERT INTO envelope_event_notification (envelope_id, settings)
-             SELECT id, $3 FROM envelope WHERE account_id = $1 AND id = $2",
+             SELECT id, $3 FROM envelope WHERE account_id = $1 AND id = $2 AND kind = 'envelope'",
         )
         .bind(account.to_string())
         .bind(envelope.to_string())
@@ -380,7 +380,7 @@ impl ConnectTx for PgTx {
     ) -> Result<Option<Value>, StoreError> {
         let row = sqlx::query(
             "SELECT n.settings
-             FROM envelope_event_notification n JOIN envelope e ON e.id = n.envelope_id
+             FROM envelope_event_notification n JOIN envelope e ON e.id = n.envelope_id AND e.kind = 'envelope'
              WHERE e.account_id = $1 AND e.id = $2",
         )
         .bind(account.to_string())
@@ -402,7 +402,7 @@ impl ConnectTx for PgTx {
         let id = Uuid::new_v4();
         let done = sqlx::query(
             "INSERT INTO connect_snapshot (id, envelope_id, summary)
-             SELECT $3, id, $4 FROM envelope WHERE account_id = $1 AND id = $2",
+             SELECT $3, id, $4 FROM envelope WHERE account_id = $1 AND id = $2 AND kind = 'envelope'",
         )
         .bind(account.to_string())
         .bind(envelope.to_string())
@@ -419,7 +419,7 @@ impl ConnectTx for PgTx {
         id: Uuid,
     ) -> Result<Option<Value>, StoreError> {
         let row = sqlx::query(
-            "SELECT s.summary FROM connect_snapshot s JOIN envelope e ON e.id = s.envelope_id
+            "SELECT s.summary FROM connect_snapshot s JOIN envelope e ON e.id = s.envelope_id AND e.kind = 'envelope'
              WHERE e.account_id = $1 AND s.id = $2",
         )
         .bind(account.to_string())
@@ -441,7 +441,7 @@ impl ConnectTx for PgTx {
         // Takes the stream's lock, making the stream if this is its first.
         let seq: Option<i64> = sqlx::query_scalar(
             "INSERT INTO connect_stream (envelope_id, target, next_seq)
-             SELECT id, $3, 2 FROM envelope WHERE account_id = $1 AND id = $2
+             SELECT id, $3, 2 FROM envelope WHERE account_id = $1 AND id = $2 AND kind = 'envelope'
              ON CONFLICT (envelope_id, target)
                 DO UPDATE SET next_seq = connect_stream.next_seq + 1
              RETURNING next_seq - 1",
@@ -638,12 +638,16 @@ impl ConnectTx for PgTx {
         .execute(&mut *self.tx)
         .await?;
         sqlx::query(
-            "DELETE FROM job WHERE kind LIKE 'connect.%' AND status IN ('done', 'failed')
+            "DELETE FROM job WHERE (kind LIKE 'connect.%' OR kind IN ('invite_user','authorization_mail')) AND status IN ('done', 'failed')
                 AND run_at < $1",
         )
         .bind(before)
         .execute(&mut *self.tx)
         .await?;
+        sqlx::query("DELETE FROM invitation_mail WHERE sent_at < $1")
+            .bind(before)
+            .execute(&mut *self.tx)
+            .await?;
         Ok(done.rows_affected())
     }
 }

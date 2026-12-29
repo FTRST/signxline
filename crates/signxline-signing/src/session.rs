@@ -261,7 +261,7 @@ impl Visit {
     async fn sender(&self, state: &SigningState) -> Result<Sender, SigningError> {
         let mut tx = state.api.store.begin().await.map_err(fault)?;
         let user = tx
-            .get_user(self.writer.viewer().user)
+            .get_user(self.writer.viewer().owner)
             .await
             .map_err(fault)?;
         tx.rollback().await.map_err(fault)?;

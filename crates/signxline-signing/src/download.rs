@@ -115,11 +115,23 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         .await
         .map_err(fault)?
         .ok_or(gone.clone())?;
-    let viewer = Viewer {
-        user: UserId::new(),
-        admin: true,
+    let held = if let DownloadTarget::Sender { user, .. } = &session.target {
+        let lock = tx.share_rights(a).await.map_err(fault)?;
+        Some(
+            tx.rights_of(&lock, *user, *user)
+                .await
+                .map_err(fault)?
+                .ok_or(gone.clone())?,
+        )
+    } else {
+        None
     };
-    if !tx.lock_envelope(a, &viewer, id).await.map_err(fault)? {
+    let viewer = Viewer::new(UserId::new(), true);
+    if !tx
+        .lock_envelope(a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
+        .await
+        .map_err(fault)?
+    {
         return Err(gone);
     }
     match signxline_api::timers::expire_if_due(&mut *tx, &s.api, a, id).await? {
@@ -131,7 +143,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         }
     }
     let e = tx
-        .get_envelope(a, id, &viewer)
+        .get_envelope(a, id, &viewer, signxline_store::EnvelopeKind::Envelope)
         .await
         .map_err(fault)?
         .ok_or(gone.clone())?;
@@ -150,18 +162,11 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                 .map_err(fault)?
                 .filter(|u| *user == e.sender_user_id && u.email == *address && !own)
                 .ok_or(gone.clone())?;
-            Writer::user(
-                account,
-                Viewer {
-                    user: *user,
-                    admin: false,
-                },
-                u.name,
-            )
+            Writer::by_link(account, *user, u.name)
         }
         DownloadTarget::Recipient { guid, version } => {
             let r = tx
-                .recipients(a, &viewer, id)
+                .recipients(a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
                 .await
                 .map_err(fault)?
                 .into_iter()
@@ -251,7 +256,11 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
     if link.is_some() {
         tx.insert_download_session(&session).await.map_err(fault)?;
     }
-    tx.commit().await.map_err(fault)?;
+    match held {
+        Some(h) => tx.commit_for(h).await,
+        None => tx.commit().await,
+    }
+    .map_err(fault)?;
     Ok(Visit {
         session,
         writer,

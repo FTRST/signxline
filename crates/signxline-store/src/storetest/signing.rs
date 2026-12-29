@@ -88,14 +88,17 @@ async fn signing(store: Arc<dyn Store>) -> Signing {
     migrated(&store).await;
     let team = team(&store, "A").await;
     let envelope = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Sent,
         ..envelope(&team, at(0))
     };
     let first = RecipientRow {
+        template_required: None,
         status: RecipientStatus::Delivered,
         ..recipient(envelope.id, 1, 1)
     };
     let second = RecipientRow {
+        template_required: None,
         status: RecipientStatus::Sent,
         ..recipient(envelope.id, 2, 1)
     };
@@ -114,7 +117,9 @@ async fn signing(store: Arc<dyn Store>) -> Signing {
     tx!(s, tx => tx.insert_blob_meta(&blob));
     let row = document(s.envelope.id, 1, 1, &blob);
     let v = s.team.sender();
-    assert!(tx!(s, tx => tx.insert_document(s.account(), &v, s.envelope.id, &row)));
+    assert!(
+        tx!(s, tx => tx.insert_document(s.account(), &v, s.envelope.id, &row, crate::EnvelopeKind::Envelope))
+    );
     s
 }
 
@@ -125,20 +130,22 @@ impl Signing {
 
     async fn insert(&self, r: &RecipientRow) {
         let v = self.team.sender();
-        assert!(tx!(self, tx => tx.insert_recipient(self.account(), &v, self.envelope.id, r)));
+        assert!(
+            tx!(self, tx => tx.insert_recipient(self.account(), &v, self.envelope.id, r, crate::EnvelopeKind::Envelope))
+        );
     }
 
     async fn remove(&self, recipient_id: u32) {
         let v = self.team.sender();
         assert!(
-            tx!(self, tx => tx.delete_recipient(self.account(), &v, self.envelope.id, recipient_id))
+            tx!(self, tx => tx.delete_recipient(self.account(), &v, self.envelope.id, recipient_id, crate::EnvelopeKind::Envelope))
         );
     }
 
     /// The recipient's row as stored.
     async fn read(&self, recipient_id: u32) -> RecipientRow {
         let v = self.team.sender();
-        tx!(self, tx => tx.recipients(self.account(), &v, self.envelope.id))
+        tx!(self, tx => tx.recipients(self.account(), &v, self.envelope.id, crate::EnvelopeKind::Envelope))
             .into_iter()
             .find(|r| r.recipient_id == recipient_id)
             .unwrap()
@@ -149,7 +156,9 @@ impl Signing {
         let mut row = self.read(recipient_id).await;
         change(&mut row);
         let v = self.team.sender();
-        assert!(tx!(self, tx => tx.update_recipient(self.account(), &v, self.envelope.id, &row)));
+        assert!(
+            tx!(self, tx => tx.update_recipient(self.account(), &v, self.envelope.id, &row, crate::EnvelopeKind::Envelope))
+        );
     }
 
     /// Where the recipient is now.
@@ -242,13 +251,15 @@ impl Signing {
 
     async fn insert_tab(&self, tab: &TabRow) {
         let v = self.team.sender();
-        assert!(tx!(self, tx => tx.insert_tab(self.account(), &v, self.envelope.id, tab)));
+        assert!(
+            tx!(self, tx => tx.insert_tab(self.account(), &v, self.envelope.id, tab, crate::EnvelopeKind::Envelope))
+        );
     }
 
     /// The tab as stored.
     async fn tab(&self, tab_id: TabId) -> TabRow {
         let v = self.team.sender();
-        tx!(self, tx => tx.tabs(self.account(), &v, self.envelope.id, &TabFilter::default()))
+        tx!(self, tx => tx.tabs(self.account(), &v, self.envelope.id, crate::EnvelopeKind::Envelope, &TabFilter::default()))
             .into_iter()
             .find(|t| t.tab_id == tab_id)
             .unwrap()
@@ -266,7 +277,7 @@ impl Signing {
     /// recipient.
     async fn field(&self, recipient_id: u32) -> Uuid {
         let v = self.team.sender();
-        let rows = tx!(self, tx => tx.recipients(self.account(), &v, self.envelope.id));
+        let rows = tx!(self, tx => tx.recipients(self.account(), &v, self.envelope.id, crate::EnvelopeKind::Envelope));
         let tab = self.text_tab(recipient_id);
         if rows.iter().any(|r| r.recipient_id == recipient_id) {
             self.insert_tab(&tab).await;
@@ -403,7 +414,9 @@ impl Signing {
     async fn set_envelope(&self, change: impl FnOnce(&mut EnvelopeRow)) {
         let v = self.team.sender();
         let id = self.envelope.id;
-        let mut row = tx!(self, tx => tx.get_envelope(self.account(), id, &v)).unwrap();
+        let mut row =
+            tx!(self, tx => tx.get_envelope(self.account(), id, &v, crate::EnvelopeKind::Envelope))
+                .unwrap();
         change(&mut row);
         let version = row.version;
         assert!(tx!(self, tx => tx.update_envelope_if_version(self.account(), &v, &row, version)));
@@ -718,6 +731,7 @@ pub(super) async fn a_void_and_a_link_overlap(store: Arc<dyn Store>) {
     // Long enough for a statement that doesn't wait.
     let waits = Duration::from_millis(300);
     let voided = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Voided,
         ..s.envelope.clone()
     };
@@ -745,7 +759,12 @@ pub(super) async fn a_void_and_a_link_overlap(store: Arc<dyn Store>) {
 
     // The void first: the opening waits, and finds the link ended.
     let mut voiding = s.store.begin().await.unwrap();
-    assert!(voiding.lock_envelope(a, &v, e).await.unwrap());
+    assert!(
+        voiding
+            .lock_envelope(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     let won = voiding.update_envelope_if_version(a, &v, &voided, 1).await;
     assert!(won.unwrap());
     let opening = s.open(&link, at(1));
@@ -763,7 +782,10 @@ impl Signing {
             user_id: self.team.other.id,
             account_id: self.account(),
             is_default: true,
-            role: crate::Role::Sender,
+            profile: crate::Builtin::Sender.into(),
+            status: crate::MemberStatus::Active,
+            added_at: None,
+            closed_at: None,
         };
         tx!(self, tx => tx.upsert_membership(&member));
         let host = crate::Host {
@@ -883,6 +905,13 @@ pub(super) async fn a_host_who_leaves_ends_the_visit(store: Arc<dyn Store>) {
         put_user(&s.store, other).await;
         assert!(s.acts(&guest).await);
     }
+    let mut member = tx!(s, tx => tx.memberships_for_user(other.id)).remove(0);
+    member.status = crate::MemberStatus::Closed;
+    tx!(s, tx => tx.upsert_membership(&member));
+    assert!(!s.acts(&guest).await);
+    member.status = crate::MemberStatus::Active;
+    tx!(s, tx => tx.upsert_membership(&member));
+    assert!(s.acts(&guest).await);
     tx!(s, tx => tx.delete_membership(other.id, s.account()));
     assert!(!s.acts(&guest).await);
 }
@@ -1709,7 +1738,9 @@ pub(super) async fn a_value_needs_the_signers_tab(store: Arc<dyn Store>) {
     assert_eq!(s.values(&grant.at).await.len(), 1);
 
     let v = s.team.sender();
-    assert!(tx!(s, tx => tx.delete_tab(s.account(), &v, s.envelope.id, TabId(own))));
+    assert!(
+        tx!(s, tx => tx.delete_tab(s.account(), &v, s.envelope.id, TabId(own), crate::EnvelopeKind::Envelope))
+    );
     assert!(s.values(&grant.at).await.is_empty());
 }
 
@@ -1881,6 +1912,7 @@ pub(super) async fn filling_in_needs_more_than_a_session(store: Arc<dyn Store>) 
 
     let v = s.team.sender();
     let voided = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Voided,
         ..s.envelope.clone()
     };
@@ -1961,6 +1993,7 @@ pub(super) async fn a_void_waits_for_a_save(store: Arc<dyn Store>) {
     let (a, v) = (s.account(), s.team.sender());
     let grant = s.come_in(1).await;
     let voided = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Voided,
         ..s.envelope.clone()
     };
@@ -1994,6 +2027,7 @@ pub(super) async fn a_save_waits_for_a_void(store: Arc<dyn Store>) {
     let (a, v) = (s.account(), s.team.sender());
     let grant = s.come_in(1).await;
     let voided = EnvelopeRow {
+        kind: crate::EnvelopeKind::Envelope,
         status: EnvelopeStatus::Voided,
         ..s.envelope.clone()
     };
@@ -2071,6 +2105,7 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     // The save first: the change waits for it, and then deletes the value.
     let grant = s.come_in(1).await;
     let moved = |email: &str, row: RecipientRow| RecipientRow {
+        template_required: None,
         email: email.to_owned(),
         ..row
     };
@@ -2080,8 +2115,16 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     assert_eq!(saved.await.unwrap(), Save::Saved);
     let changing = async {
         let mut tx = s.store.begin().await.unwrap();
-        assert!(tx.lock_envelope(a, &v, e).await.unwrap());
-        assert!(tx.update_recipient(a, &v, e, &row).await.unwrap());
+        assert!(
+            tx.lock_envelope(a, &v, e, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
+        assert!(
+            tx.update_recipient(a, &v, e, &row, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
         let left = tx.signing_values(&grant.at).await.unwrap();
         tx.commit().await.unwrap();
         left
@@ -2100,8 +2143,18 @@ pub(super) async fn a_new_address_and_a_save_overlap(store: Arc<dyn Store>) {
     let grant = s.come_in(1).await;
     let row = moved("two@example.test", s.read(1).await);
     let mut changing = s.store.begin().await.unwrap();
-    assert!(changing.lock_envelope(a, &v, e).await.unwrap());
-    assert!(changing.update_recipient(a, &v, e, &row).await.unwrap());
+    assert!(
+        changing
+            .lock_envelope(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        changing
+            .update_recipient(a, &v, e, &row, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     let saving = s.save(&grant, field, 3, Some(json!("late")));
     tokio::pin!(saving);
     assert!(timeout(waits, &mut saving).await.is_err(), "no wait");
@@ -2123,19 +2176,24 @@ pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
         let (store, account, v) = (s.store.clone(), s.account(), s.team.sender());
         let (envelope, session) = (s.envelope.id, session.clone());
         let done = RecipientRow {
+            template_required: None,
             status: RecipientStatus::Completed,
             ..s.read(1).await
         };
         tokio::spawn(async move {
             let mut tx = store.begin().await.unwrap();
-            assert!(tx.lock_envelope(account, &v, envelope).await.unwrap());
+            assert!(
+                tx.lock_envelope(account, &v, envelope, crate::EnvelopeKind::Envelope)
+                    .await
+                    .unwrap()
+            );
             let held = tx.signing_session(session.id, session.secret_hash, IDLE, at(1));
             assert!(held.await.unwrap().is_some());
             finished.send(()).unwrap();
             // The save below waits for this transaction by now.
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(
-                tx.update_recipient(account, &v, envelope, &done)
+                tx.update_recipient(account, &v, envelope, &done, crate::EnvelopeKind::Envelope)
                     .await
                     .unwrap()
             );
@@ -2157,7 +2215,14 @@ pub(super) async fn no_value_after_the_finish(store: Arc<dyn Store>) {
         (s.account(), s.team.other(), false),
         (AccountId::new(), s.team.sender(), false),
     ] {
-        let locked = tx.lock_envelope(account, &viewer, s.envelope.id).await;
+        let locked = tx
+            .lock_envelope(
+                account,
+                &viewer,
+                s.envelope.id,
+                crate::EnvelopeKind::Envelope,
+            )
+            .await;
         assert_eq!(locked.unwrap(), seen);
     }
 }
@@ -2323,21 +2388,34 @@ pub(super) async fn images_go_with_their_adoption(store: Arc<dyn Store>) {
             s.adopt(&grant, &adopted).await;
             document_id += 1;
             let row = document(e, document_id, 1, blob);
-            assert!(tx!(s, tx => tx.insert_document(a, &v, e, &row)));
+            assert!(
+                tx!(s, tx => tx.insert_document(a, &v, e, &row, crate::EnvelopeKind::Envelope))
+            );
         }
         // The second document is converted: its first blob is the source.
         let converted = document(e, document_id, 1, &pdf);
-        assert!(tx!(s, tx => tx.store_converted_document(a, &v, e, &converted)));
+        assert!(
+            tx!(s, tx => tx.store_converted_document(a, &v, e, &converted, crate::EnvelopeKind::Envelope))
+        );
 
         // A change nobody may make takes nothing.
         let mut tx = s.store.begin().await.unwrap();
         let strangers = RecipientRow {
+            template_required: None,
             name: "New".to_owned(),
             ..s.first.clone()
         };
         let o = s.team.other();
-        assert!(!tx.update_recipient(a, &o, e, &strangers).await.unwrap());
-        assert!(!tx.delete_recipient(a, &o, e, 1).await.unwrap());
+        assert!(
+            !tx.update_recipient(a, &o, e, &strangers, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tx.delete_recipient(a, &o, e, 1, crate::EnvelopeKind::Envelope)
+                .await
+                .unwrap()
+        );
         tx.commit().await.unwrap();
         assert!(s.kept(own.blob).await);
 
@@ -2369,10 +2447,10 @@ pub(super) async fn recipient_actor_round_trips(store: Arc<dyn Store>) {
     let mut events: Vec<AuditEventRow> = Vec::new();
     for actor in actors {
         let event = audit_event(a, e, events.last(), at(0), actor, Some("192.0.2.1"));
-        assert!(tx!(s, tx => tx.append_audit_event(a, &v, &event)));
+        assert!(tx!(s, tx => tx.append_audit_event(a, &v, &event, crate::EnvelopeKind::Envelope)));
         events.push(event);
     }
-    let stored = tx!(s, tx => tx.audit_events(a, &v, e));
+    let stored = tx!(s, tx => tx.audit_events(a, &v, e, crate::EnvelopeKind::Envelope));
     assert_eq!(stored, events);
     let chain: Vec<_> = stored.iter().map(|r| (r.record.clone(), r.hash)).collect();
     assert_eq!(verify_chain(&chain), Ok(()));
@@ -2684,7 +2762,7 @@ pub(super) async fn a_removed_recipient_leaves_only_the_trail(store: Arc<dyn Sto
         name: s.first.name.clone(),
     };
     let event = audit_event(a, e, None, at(0), actor, None);
-    assert!(tx!(s, tx => tx.append_audit_event(a, &v, &event)));
+    assert!(tx!(s, tx => tx.append_audit_event(a, &v, &event, crate::EnvelopeKind::Envelope)));
 
     s.remove(1).await;
     let mut tx = s.store.begin().await.unwrap();
@@ -2702,7 +2780,12 @@ pub(super) async fn a_removed_recipient_leaves_only_the_trail(store: Arc<dyn Sto
     // Nothing is left for the clean-up either.
     let deleted = tx.delete_expired_signing(at(400 * 24 * HOUR)).await;
     assert_eq!(deleted.unwrap(), 0);
-    assert_eq!(tx.audit_events(a, &v, e).await.unwrap(), [event]);
+    assert_eq!(
+        tx.audit_events(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        [event]
+    );
 }
 
 /// The clean-up leaves a row that a transaction holds, so it can't deadlock

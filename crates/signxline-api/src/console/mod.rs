@@ -64,6 +64,7 @@ pub fn console_router(state: Arc<ApiState>) -> Router {
         .route("/console/visit/{visit}/api/exit", get(visit::exit))
         .with_state(state.clone())
         .merge(console::login_router(state.oauth.clone()))
+        .layer(middleware::from_fn(crate::guard::refuse_delegation))
         .layer(middleware::from_fn_with_state(
             state.oauth.clone(),
             require_oauth_host,
@@ -86,11 +87,9 @@ fn operations(base: &str, state: &ApiState) -> Router<Arc<ApiState>> {
         )
         .route(
             &at("/envelopes"),
-            get(|s, h, u| run(s, h, u, Operation::List)).post(
-                |s, h, u, bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Create, bytes, None)
-                },
-            ),
+            get(|s, h, u| run(s, h, u, Operation::List)).post(|s, h, u, request: Request| {
+                dispatch(s, h, u, Operation::Create, Some(request), None)
+            }),
         )
         .route(
             &at("/uploads"),
@@ -103,8 +102,8 @@ fn operations(base: &str, state: &ApiState) -> Router<Arc<ApiState>> {
         .route(
             &at("/envelopes/{id}"),
             get(|s, h, u, axum::extract::Path(key)| run(s, h, u, Operation::Snapshot(key))).patch(
-                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Save(key), bytes, None)
+                |s, h, u, axum::extract::Path(key), request: Request| {
+                    dispatch(s, h, u, Operation::Save(key), Some(request), None)
                 },
             ),
         )
@@ -114,19 +113,15 @@ fn operations(base: &str, state: &ApiState) -> Router<Arc<ApiState>> {
         )
         .route(
             &at("/envelopes/{id}/review"),
-            post(
-                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Review(key), bytes, None)
-                },
-            ),
+            post(|s, h, u, axum::extract::Path(key), request: Request| {
+                dispatch(s, h, u, Operation::Review(key), Some(request), None)
+            }),
         )
         .route(
             &at("/envelopes/{id}/actions/{action}"),
-            post(
-                |s, h, u, axum::extract::Path(key), bytes: axum::body::Bytes| {
-                    dispatch(s, h, u, Operation::Act(key), bytes, None)
-                },
-            ),
+            post(|s, h, u, axum::extract::Path(key), request: Request| {
+                dispatch(s, h, u, Operation::Act(key), Some(request), None)
+            }),
         )
         .route(
             &at("/receipts/{requestId}"),
@@ -187,6 +182,8 @@ fn content_policy(frames: &[String]) -> Option<axum::http::HeaderValue> {
 }
 
 struct Context<'a> {
+    held: &'a mut Option<signxline_store::Held>,
+    rights: signxline_core::rights::Rights,
     state: &'a ApiState,
     tx: &'a mut dyn Tx,
     now: OffsetDateTime,
@@ -208,16 +205,17 @@ async fn run(
     uri: Uri,
     op: Operation,
 ) -> Result<Response, ApiError> {
-    dispatch(state, headers, uri, op, Default::default(), None).await
+    dispatch(state, headers, uri, op, None, None).await
 }
 async fn dispatch(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
     uri: Uri,
     op: Operation,
-    bytes: axum::body::Bytes,
+    mut request: Option<Request>,
     file: Option<crate::intake::Received>,
 ) -> Result<Response, ApiError> {
+    let mut bytes = axum::body::Bytes::new();
     let queried = matches!(
         op,
         Operation::List | Operation::Pages(_) | Operation::Image(_)
@@ -278,17 +276,42 @@ async fn dispatch(
             version: None,
             account: None,
         };
+        let mut held = None;
+        let before_body = request.is_some();
         let result = async {
             let policy::Entered {
+                destination,
                 secret,
                 grant,
                 entry,
-            } = policy::authenticate(&mut *tx, &headers, door, now).await?;
+            } = policy::authenticate(
+                &mut *tx,
+                &headers,
+                door,
+                now,
+                match op {
+                    Operation::Switch(c) => Some(c.account_id),
+                    _ => None,
+                },
+            )
+            .await?;
             event.visit_kind = Some(entry.kind());
             event.client = entry.client();
             event.actor = Some(grant.user_id);
             event.account = grant.account_id;
+            if before_body {
+                let account = grant.account_id.ok_or(ApiError::UserLacksPermissions)?;
+                let rights = tx
+                    .read_rights(account, grant.user_id)
+                    .await
+                    .map_err(store_error)?
+                    .ok_or(ApiError::UserAuthenticationFailed)?;
+                op.check().require(rights)?;
+                return Ok(None);
+            }
             let mut ctx = Context {
+                held: &mut held,
+                rights: Default::default(),
                 state: &state,
                 tx: &mut *tx,
                 now,
@@ -441,7 +464,8 @@ async fn dispatch(
                 }
                 Operation::Switch(choice) => {
                     let mut response =
-                        Json(session::switch_account(&mut ctx, choice).await?).into_response();
+                        Json(session::switch_account(&mut ctx, choice, destination).await?)
+                            .into_response();
                     ctx.access.account = ctx.grant.account_id;
                     response.headers_mut().insert(
                         "set-cookie",
@@ -479,8 +503,20 @@ async fn dispatch(
         .await;
         let result = match result {
             Ok(None) => {
+                // Release the login and account before streaming. The next pass checks both again.
+                if let Some(body) = request.take() {
+                    use axum::extract::FromRequest;
+                    tx.rollback().await.map_err(store_error)?;
+                    bytes = match axum::body::Bytes::from_request(body, &()).await {
+                        Ok(data) => data,
+                        Err(error) => return Ok(error.into_response()),
+                    };
+                    continue;
+                }
                 if let Some(place) = store_file {
-                    tx.commit().await.map_err(store_error)?;
+                    tx.commit_for(held.ok_or(ApiError::Internal)?)
+                        .await
+                        .map_err(store_error)?;
                     let doc = file.as_ref().ok_or(ApiError::Internal)?;
                     let kind = crate::intake::content_type(&doc.file_extension);
                     let stored = state
@@ -556,7 +592,11 @@ async fn dispatch(
         };
         match result {
             Ok(_) if record => {
-                if let Err(error) = tx.commit().await {
+                let committed = match held {
+                    Some(auth) => tx.commit_for(auth).await,
+                    None => tx.commit().await,
+                };
+                if let Err(error) = committed {
                     // A lost commit reply can also mean success. Wait for the
                     // login lock and check the blob before removing the object.
                     if let Some((_, meta)) = staged
@@ -566,6 +606,7 @@ async fn dispatch(
                             &headers,
                             door,
                             state.oauth.clock.now(),
+                            None,
                         )
                         .await
                         .is_ok()

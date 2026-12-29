@@ -31,6 +31,8 @@ use time::Duration;
 
 on_both_databases! {
     download_table,
+    download_after_demotion,
+    preview_after_demotion,
     download_during_completion,
     certificate_names_the_final_files,
     completes_once,
@@ -244,9 +246,15 @@ impl Case {
         r.completed_at = Some(t0());
         let mut tx = e.store.begin().await.unwrap();
         assert!(
-            tx.update_recipient(e.a.id, &e.admin_viewer(), self.id, &r)
-                .await
-                .unwrap()
+            tx.update_recipient(
+                e.a.id,
+                &e.admin_viewer(),
+                self.id,
+                &r,
+                signxline_store::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         tx.commit().await.unwrap();
         e.set_row(self.id, |r| {
@@ -340,9 +348,15 @@ async fn certificate_names_the_final_files() {
     rows[0].signing_ip = Some("192.0.2.3".into());
     let mut tx = c.e.store.begin().await.unwrap();
     assert!(
-        tx.update_recipient(c.e.a.id, &c.e.admin_viewer(), c.id, &rows[0])
-            .await
-            .unwrap()
+        tx.update_recipient(
+            c.e.a.id,
+            &c.e.admin_viewer(),
+            c.id,
+            &rows[0],
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     c.w.timestamp.store(true, SeqCst);
@@ -379,9 +393,15 @@ async fn embedded_completion_mail() {
     rows[0].client_user_id = Some("embedded".into());
     let mut tx = c.e.store.begin().await.unwrap();
     assert!(
-        tx.update_recipient(c.e.a.id, &c.e.admin_viewer(), c.id, &rows[0])
-            .await
-            .unwrap()
+        tx.update_recipient(
+            c.e.a.id,
+            &c.e.admin_viewer(),
+            c.id,
+            &rows[0],
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     c.run().await.unwrap();
@@ -467,7 +487,12 @@ async fn starts_again(audit: bool) {
             use signxline_core::audit::*;
             let mut tx = e.store.begin().await.unwrap();
             let head = tx
-                .last_audit_event(e.a.id, &e.admin_viewer(), id)
+                .last_audit_event(
+                    e.a.id,
+                    &e.admin_viewer(),
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -491,7 +516,8 @@ async fn starts_again(audit: bool) {
                         account_id: e.a.id,
                         hash: audit_hash(&record).unwrap(),
                         record
-                    }
+                    },
+                    signxline_store::EnvelopeKind::Envelope
                 )
                 .await
                 .unwrap()
@@ -502,9 +528,15 @@ async fn starts_again(audit: bool) {
             recipient.name = "Changed".into();
             let mut tx = e.store.begin().await.unwrap();
             assert!(
-                tx.update_recipient(e.a.id, &e.admin_viewer(), id, &recipient)
-                    .await
-                    .unwrap()
+                tx.update_recipient(
+                    e.a.id,
+                    &e.admin_viewer(),
+                    id,
+                    &recipient,
+                    signxline_store::EnvelopeKind::Envelope
+                )
+                .await
+                .unwrap()
             );
             tx.commit().await.unwrap();
             e.set_row(id, |_| {}).await
@@ -531,9 +563,15 @@ async fn an_added_signer_is_waited_for() {
         r.completed_at = None;
         r.name = "Third".into();
         let mut tx = e.store.begin().await.unwrap();
-        tx.insert_recipient(e.a.id, &e.admin_viewer(), id, &r)
-            .await
-            .unwrap();
+        tx.insert_recipient(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &r,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         e.set_row(id, |_| {}).await;
     });
@@ -611,17 +649,29 @@ async fn an_added_signer_is_waited_for() {
         Checked::Done
     );
     assert!(
-        tx.insert_tab(c.e.a.id, &c.e.admin_viewer(), id, &tab)
-            .await
-            .unwrap()
+        tx.insert_tab(
+            c.e.a.id,
+            &c.e.admin_viewer(),
+            id,
+            &tab,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     r.status = RecipientStatus::Completed;
     r.completed_at = Some(t0());
     let mut tx = c.e.store.begin().await.unwrap();
-    tx.update_recipient(c.e.a.id, &c.e.admin_viewer(), id, &r)
-        .await
-        .unwrap();
+    tx.update_recipient(
+        c.e.a.id,
+        &c.e.admin_viewer(),
+        id,
+        &r,
+        signxline_store::EnvelopeKind::Envelope,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     c.run().await.unwrap();
     c.done().await;
@@ -890,13 +940,24 @@ async fn a_later_view_changes_no_evidence() {
     signer.client_user_id = Some("1".into());
     let mut tx = e.store.begin().await.unwrap();
     assert!(
-        tx.update_recipient(e.a.id, &e.admin_viewer(), c.id, &signer)
-            .await
-            .unwrap()
+        tx.update_recipient(
+            e.a.id,
+            &e.admin_viewer(),
+            c.id,
+            &signer,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     for (method, at) in [("Passport", t0()), ("Nothing", t0() + Duration::hours(1))] {
         let head = tx
-            .last_audit_event(e.a.id, &e.admin_viewer(), c.id)
+            .last_audit_event(
+                e.a.id,
+                &e.admin_viewer(),
+                c.id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -920,9 +981,14 @@ async fn a_later_view_changes_no_evidence() {
             record,
         };
         assert!(
-            tx.append_audit_event(e.a.id, &e.admin_viewer(), &row)
-                .await
-                .unwrap()
+            tx.append_audit_event(
+                e.a.id,
+                &e.admin_viewer(),
+                &row,
+                signxline_store::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
     }
     tx.commit().await.unwrap();
@@ -930,6 +996,53 @@ async fn a_later_view_changes_no_evidence() {
     let text = c.certificate().await;
     assert!(text.contains("method=Passport"), "{text}");
     assert!(!text.contains("method=Nothing"), "{text}");
+}
+
+async fn download_after_demotion() {
+    demote_during_download(true).await;
+}
+
+async fn preview_after_demotion() {
+    demote_during_download(false).await;
+}
+
+async fn demote_during_download(sealed: bool) {
+    let c = Case::new(1).await;
+    if sealed {
+        c.run().await.unwrap();
+    } else {
+        c.e.set_row(c.id, |r| r.status = Status::Delivered).await;
+    }
+    let e = &c.e;
+    let token = e.token_a(&e.admin_a).await;
+    let before = e.audit_records(c.id).await;
+    let store = e.store.clone();
+    let (a, u) = (e.a.id, e.admin_a.id);
+    // The guard rolls back once, then preparation releases its snapshot.
+    e.faults.set_after_rollback(1, async move {
+        let mut tx = store.begin().await.unwrap();
+        tx.change_rights(a).await.unwrap();
+        let mut m = tx.memberships_for_user(u).await.unwrap().remove(0);
+        m.profile = signxline_store::Builtin::Sender.into();
+        tx.upsert_membership(&m).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    let path = account_path(a, &format!("/envelopes/{}/documents/1", c.id));
+    let (status, _, bytes) = e
+        .send(
+            REST_HOST,
+            axum::http::Method::GET,
+            &path,
+            Some(&token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["errorCode"],
+        "ENVELOPE_DOES_NOT_EXIST"
+    );
+    assert_eq!(before, e.audit_records(c.id).await);
 }
 
 async fn download_table() {
@@ -1104,7 +1217,12 @@ async fn working_bytes() {
         .begin()
         .await
         .unwrap()
-        .document_preps(e.a.id, &e.admin_viewer(), c.id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            c.id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .remove(0);
@@ -1224,7 +1342,13 @@ async fn html_values_land_on_their_spots() {
     let id = e.create_envelope(&token, &definition).await;
     let mut tx = e.store.begin().await.unwrap();
     let stored = tx
-        .document_reflow(e.a.id, &e.admin_viewer(), id, 1)
+        .document_reflow(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .expect("the resolved document");

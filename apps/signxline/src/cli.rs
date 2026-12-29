@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use signxline_core::{AccountId, IntegrationKeyId, MasterKey, SealAuthorityId, SealKeyId, UserId};
-use signxline_store::Role;
+use signxline_store::Builtin;
 use uuid::Uuid;
 
 use crate::App;
@@ -138,6 +138,13 @@ pub enum AccountCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum UserCommand {
+    /// Replace an open invitation link and print it for private delivery.
+    Activate {
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        account: AccountId,
+    },
     Create {
         #[arg(long)]
         email: String,
@@ -149,7 +156,7 @@ pub enum UserCommand {
         #[arg(long, requires = "role")]
         account: Option<AccountId>,
         #[arg(long, value_parser = parse_role, requires = "account")]
-        role: Option<Role>,
+        role: Option<Builtin>,
     },
     /// Turns a user's second factor (TOTP) on or off.
     Totp {
@@ -330,11 +337,12 @@ pub enum RotateKey {
     },
 }
 
-fn parse_role(s: &str) -> Result<Role, String> {
+fn parse_role(s: &str) -> Result<Builtin, String> {
     match s {
-        "admin" => Ok(Role::Admin),
-        "sender" => Ok(Role::Sender),
-        _ => Err("expected admin or sender".into()),
+        "admin" => Ok(Builtin::Admin),
+        "sender" => Ok(Builtin::Sender),
+        "viewer" => Ok(Builtin::Viewer),
+        _ => Err("expected admin, sender or viewer".into()),
     }
 }
 
@@ -547,6 +555,40 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .await
                 .map_err(Failure::other)?;
                 println!("{id}");
+                Ok(())
+            }
+            Command::User {
+                command: UserCommand::Activate { user, account },
+            } => {
+                use signxline_oauth::{Clock, SystemClock, random};
+                let token = random::token();
+                let link = crate::worker::activation_link(&app, &token)
+                    .ok_or_else(|| Failure::other("No OAuth host"))?;
+                let mut tx = app.store.begin().await.map_err(Failure::other)?;
+                let lock = tx.change_rights(account).await.map_err(Failure::other)?;
+                let at = SystemClock.now();
+                if !tx
+                    .replace_link(&lock, user, random::hash(token.expose()), at)
+                    .await
+                    .map_err(Failure::other)?
+                {
+                    return Err(Failure::other("No open invitation"));
+                }
+                tx.audit_directory(
+                    &lock,
+                    &[signxline_store::AccountChange {
+                        account_id: account,
+                        at,
+                        actor: None,
+                        client_ip: None,
+                        action: "user.activation_link".into(),
+                        details: serde_json::json!({"userId":user}),
+                    }],
+                )
+                .await
+                .map_err(Failure::other)?;
+                tx.commit().await.map_err(Failure::other)?;
+                println!("{}", link.expose());
                 Ok(())
             }
             Command::User {

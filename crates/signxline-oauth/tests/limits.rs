@@ -31,8 +31,8 @@ use signxline_oauth::{
 };
 use signxline_store::sqlite::SqliteStore;
 use signxline_store::{
-    Account, AuthCode, IntegrationKey, Membership, RefreshToken, Role, RsaPublicKey, Store, User,
-    UserStatus,
+    Account, AuthCode, Builtin, IntegrationKey, Membership, RefreshToken, RsaPublicKey, Store,
+    User, UserStatus,
 };
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -269,7 +269,10 @@ async fn consent(e: &Env, account: AccountId, user: UserId, key: IntegrationKeyI
         user_id: user,
         account_id: account,
         is_default: true,
-        role: Role::Sender,
+        profile: Builtin::Sender.into(),
+        status: signxline_store::MemberStatus::Active,
+        added_at: None,
+        closed_at: None,
     })
     .await
     .unwrap();

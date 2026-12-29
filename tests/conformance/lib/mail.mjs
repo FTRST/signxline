@@ -13,7 +13,7 @@ function recipient(headers) {
   return /<([^>]+)>/.exec(address)?.[1] ?? address;
 }
 
-function invitation(text, to) {
+function invitation(text, to, activation) {
   const [headers, ...body] = text.replaceAll("\r\n", "\n").split("\n\n");
   if (recipient(headers) !== to) return;
   const boundary = /boundary="?([^"\s;]+)/i.exec(headers)?.[1];
@@ -24,6 +24,7 @@ function invitation(text, to) {
     const raw = lines.join("\n\n");
     const plain = /encoding: base64/i.test(type) ? Buffer.from(raw, "base64").toString()
       : raw.replace(/=\n/g, "").replace(/=([a-f0-9]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (activation) return plain.match(/https:\/\/account-d\.docusign\.com\/oauth\/activate#[\w-]{43}(?![\w-])/)?.[0];
     return plain.match(/https:\/\/sign\.example\.test\/s\/[\w-]+/)?.[0];
   }
 }
@@ -38,13 +39,13 @@ export async function mailCount(folder, since, to) {
   return count;
 }
 
-export async function waitForInvitation(folder, since, to, pause = () => sleep(250)) {
+export async function waitForInvitation(folder, since, to, pause = () => sleep(250), activation = false) {
   const end = Date.now() + 300_000;
   for (;;) {
     let found;
     for (const name of await snapshot(folder)) {
       if (since.includes(name)) continue;
-      const link = invitation(await readFile(join(folder, name), "utf8"), to);
+      const link = invitation(await readFile(join(folder, name), "utf8"), to, activation);
       if (!link) continue;
       if (found) throw new Error("two invitations for the signer");
       found = link;

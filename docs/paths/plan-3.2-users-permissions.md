@@ -2,6 +2,8 @@
 
 Issue: [#18](https://github.com/occupysaas/signxline/issues/18)
 
+Built. See the [spec](../superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md) and [plan](../superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md).
+
 ## Track and dependencies
 
 - **Track:** I — Accounts and identity (independent: only the dependencies below limit it)
@@ -44,6 +46,6 @@ New entries in [`docs/compat/decisions.md`](../compat/decisions.md) from this it
 
 1. Claim the issue (see [Claiming](README.md#claiming)).
 2. Sub-project 3 has no design document yet, so a full spec is required before a plan.
-3. Spec: `docs/superpowers/specs/YYYY-MM-DD-signxline-plan-3.2-users-permissions-design.md`
-4. Plan: `docs/superpowers/plans/YYYY-MM-DD-signxline-plan-3.2-users-permissions.md`
+3. Spec: `docs/superpowers/specs/2026-12-29-signxline-plan-3.2-users-permissions-design.md`
+4. Plan: `docs/superpowers/plans/2026-12-29-signxline-plan-3.2-users-permissions.md`
 5. Branch on your fork: `plan-3.2-users-permissions`. The pull request says `Closes #18`.

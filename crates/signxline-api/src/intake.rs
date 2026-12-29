@@ -19,7 +19,10 @@
 //! `Content-Disposition` (disposition `form-data` or `file`, the parameter
 //! name in any case); a part without one, naming no listed document, naming
 //! one twice, or naming one that has `documentBase64` is
-//! `INVALID_REQUEST_PARAMETER`; a listed document with no content is
+//! `INVALID_REQUEST_PARAMETER`. For a definition made from composite
+//! templates a part names its document through [`PartNames`]: by its item's
+//! `compositeTemplateId`, when the part gives one, and the `documentId` it
+//! was sent with. A listed document with no content is
 //! `NO_DOCUMENT_RECEIVED`, and so is an empty one that is no `pdf`. A `pdf`
 //! that does not start with `%PDF-` is `PDF_VALIDATION_FAILED`, and an Office
 //! file or picture that does not start as its format does
@@ -315,6 +318,7 @@ pub async fn receive(
     config: &ApiConfig,
     specs: Vec<DocumentSpec>,
     parts: Option<&mut Multipart>,
+    names: Option<&PartNames>,
 ) -> Result<Vec<Received>, ApiError> {
     let mut budget = Budget::new(config);
     for spec in &specs {
@@ -323,7 +327,7 @@ pub async fn receive(
         }
     }
     let mut from_parts = match parts {
-        Some(parts) => read_parts(parts, &specs, &mut budget).await?,
+        Some(parts) => read_parts(parts, &specs, names, &mut budget).await?,
         None => HashMap::new(),
     };
     let mut received = Vec::with_capacity(specs.len());
@@ -399,17 +403,66 @@ pub(crate) fn decode(text: &str, index: usize) -> Result<Vec<u8>, ApiError> {
         })
 }
 
+/// The documents of a definition made from composite templates (Plan 2.1
+/// spec §6) as the parts of a multipart request name them: each by the
+/// `compositeTemplateId` of its item, if it has one, and the `documentId`
+/// it was sent with, which the definition has numbered again.
+#[derive(Debug, Default, Clone)]
+pub struct PartNames(pub Vec<PartName>);
+
+/// One document of a composite item, see [`PartNames`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartName {
+    /// The `compositeTemplateId` of its item.
+    pub composite_template_id: Option<String>,
+    /// The `documentId` it was sent with.
+    pub sent: u32,
+    /// Its `documentId` in the definition.
+    pub document_id: u32,
+}
+
+impl PartNames {
+    /// The document a part names: with a `compositeTemplateId`, the one
+    /// document of that item with the `documentId`; without, the one
+    /// document of the request with it. None, or more than one, is no
+    /// document.
+    #[must_use]
+    pub fn find(&self, composite_template_id: Option<&str>, sent: u32) -> Option<u32> {
+        let mut found = self.0.iter().filter(|n| {
+            n.sent == sent
+                && composite_template_id
+                    .is_none_or(|id| n.composite_template_id.as_deref() == Some(id))
+        });
+        match (found.next(), found.next()) {
+            (Some(one), None) => Some(one.document_id),
+            _ => None,
+        }
+    }
+}
+
 /// Reads every remaining part as a document's content, by the `documentId`
-/// its `Content-Disposition` names.
+/// its `Content-Disposition` names, through `names` when the definition was
+/// made from composite templates.
 async fn read_parts(
     parts: &mut Multipart,
     specs: &[DocumentSpec],
+    names: Option<&PartNames>,
     budget: &mut Budget,
 ) -> Result<HashMap<u32, Bytes>, ApiError> {
     let mut got: HashMap<u32, Bytes> = HashMap::new();
     while let Some(mut field) = parts.next_field().await.map_err(multipart_error)? {
         let document_id =
             part_document_id(field.headers()).ok_or(ApiError::InvalidRequestParameter)?;
+        let document_id = match names {
+            Some(names) => {
+                let item = part_composite_template_id(field.headers())
+                    .ok_or(ApiError::InvalidRequestParameter)?;
+                names
+                    .find(item.as_deref(), document_id)
+                    .ok_or(ApiError::InvalidRequestParameter)?
+            }
+            None => document_id,
+        };
         let listed = specs
             .iter()
             .find(|spec| spec.document_id == document_id)
@@ -447,6 +500,25 @@ pub fn multipart_error(err: MultipartError) -> ApiError {
 /// valid caller ID. It may follow a quote that is never closed
 /// ([`split_params`]).
 pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
+    caller_id(&part_param(headers, "documentid")??).ok()
+}
+
+/// The `compositeTemplateId` parameter of the part's one
+/// `Content-Disposition`, read as [`part_document_id`] reads `documentId`:
+/// `Some(None)` without it, `None` when it is there twice, empty, or the
+/// header can't be read.
+pub fn part_composite_template_id(headers: &HeaderMap) -> Option<Option<String>> {
+    match part_param(headers, "compositetemplateid")? {
+        Some(id) if id.is_empty() => None,
+        found => Some(found),
+    }
+}
+
+/// The parameter `name` (lower case; matched in any case) of the part's one
+/// `Content-Disposition` whose disposition is `form-data` or `file`:
+/// `Some(None)` without it, `None` when it is there twice or the header
+/// isn't one such.
+fn part_param(headers: &HeaderMap, name: &str) -> Option<Option<String>> {
     let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
@@ -461,17 +533,17 @@ pub fn part_document_id(headers: &HeaderMap) -> Option<u32> {
     }
     let mut found = None;
     for item in items {
-        let Some((name, value)) = item.split_once('=') else {
+        let Some((key, value)) = item.split_once('=') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("documentid") {
+        if key.trim().eq_ignore_ascii_case(name) {
             if found.is_some() {
                 return None;
             }
             found = Some(unquote(value.trim()));
         }
     }
-    caller_id(&found?).ok()
+    Some(found)
 }
 
 /// The `filename` parameter (its name in any case, its value quoted or not)
@@ -629,6 +701,55 @@ mod tests {
             HeaderValue::from_str(value).unwrap(),
         );
         headers
+    }
+
+    #[test]
+    fn composite_template_id_from_disposition() {
+        for (value, expected) in [
+            ("form-data; documentId=1", Some(None)),
+            (
+                "form-data; documentId=1; compositeTemplateId=a",
+                Some(Some("a")),
+            ),
+            (
+                "file; COMPOSITETEMPLATEID=\"x y\"; documentid=2",
+                Some(Some("x y")),
+            ),
+            ("form-data; compositeTemplateId=\"\"", None),
+            (
+                "form-data; compositeTemplateId=a; compositetemplateid=b",
+                None,
+            ),
+            ("attachment; compositeTemplateId=a", None),
+        ] {
+            assert_eq!(
+                part_composite_template_id(&disposition(value)),
+                expected.map(|v| v.map(str::to_owned)),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn parts_named_through_composite_items() {
+        let name = |item: Option<&str>, sent, document_id| PartName {
+            composite_template_id: item.map(str::to_owned),
+            sent,
+            document_id,
+        };
+        let names = PartNames(vec![
+            name(Some("a"), 1, 1),
+            name(Some("b"), 1, 2),
+            name(None, 5, 3),
+        ]);
+        assert_eq!(names.find(Some("a"), 1), Some(1));
+        assert_eq!(names.find(Some("b"), 1), Some(2));
+        // Two items sent 1: without the item, neither.
+        assert_eq!(names.find(None, 1), None);
+        assert_eq!(names.find(None, 5), Some(3));
+        assert_eq!(names.find(Some("a"), 5), None);
+        assert_eq!(names.find(Some("c"), 1), None);
+        assert_eq!(names.find(None, 2), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { audit, banner, button, embedded, expect, test } from "./fixture";
+import { audit, banner, button, drawn, embedded, expect, test } from "./fixture";
 
 for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as const) {
   test(`accessibility: reflow and focus on a ${name}`, async ({ page, server }) => {
@@ -56,6 +56,8 @@ test("accessibility: narrow embedded review", async ({ page, server }) => {
   await page.setViewportSize({ width: 320, height: 640 });
   const { app, at } = await embedded(page, server.parent, await server.visit("sender", await server.draft()));
   await button(app, "Continue").click();
+  await expect(button(app, "Continue")).toHaveCount(0);
+  await drawn(app);
   await button(app, "Review before sending").click();
   await expect(button(app, "Send now")).toBeVisible();
   await button(app, "Send now").scrollIntoViewIfNeeded();
@@ -81,6 +83,32 @@ test("accessibility: hostile names are shown as text", async ({ page, server }) 
   await expect(page.getByText("<img src=x onerror=alert(1)>U+202EU+000DU+000A", { exact: false }).first()).toBeVisible();
   await expect(page.locator("img[src=x]")).toHaveCount(0);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await drawn(page);
   await button(page, "Review before sending").click();
   await expect(button(page, "Back to editing")).toBeInViewport();
+});
+
+test("accessibility: accepting an account invitation", async ({ page, server }) => {
+  const account = "0b9e2d4c-3f1a-4c8e-9d2b-6a7f1e5c3b01";
+  const email = `guest-${crypto.randomUUID()}@example.test`;
+  const result = await server.call("POST", "/users", {
+    newUsers: [{ email, userName: "Guest", activationAccessCode: "Orchard" }],
+  });
+  const link = new URL(server.cli("user", "activate", "--account", account,
+    "--user", result.newUsers[0].userId).trim());
+  await page.goto(server.origin + link.pathname + link.hash);
+  const code = page.getByLabel("Access code");
+  await expect(code).toBeFocused();
+  await audit(page);
+  await code.fill("Wrong");
+  await page.getByLabel("Choose a password").fill("SpringDays3!");
+  await button(page, "Accept invitation").click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(code).toBeFocused();
+  await audit(page);
+  await code.fill("Orchard");
+  await page.getByLabel("Choose a password").fill("SpringDays3!");
+  await button(page, "Accept invitation").click();
+  await expect(page.getByText(/You have joined/)).toBeVisible();
+  await audit(page);
 });

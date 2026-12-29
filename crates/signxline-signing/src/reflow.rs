@@ -62,7 +62,13 @@ pub(crate) async fn reflow(
     let envelope = &s.fresh.envelope;
     let mut tx = state.api.store.begin().await.map_err(fault)?;
     let stored = tx
-        .document_reflow(envelope.account_id, &s.writer.viewer(), envelope.id, p.doc)
+        .document_reflow(
+            envelope.account_id,
+            &s.writer.viewer(),
+            envelope.id,
+            p.doc,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(fault)?;
     tx.rollback().await.map_err(fault)?;

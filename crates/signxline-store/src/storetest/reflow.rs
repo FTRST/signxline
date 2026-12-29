@@ -72,24 +72,40 @@ pub(super) async fn reflow_round_trip(store: Arc<dyn Store>) {
     // A reflow is never written without its resolved document.
     let mut missing = full.clone();
     missing.reflow.as_mut().unwrap().document = None;
-    let result = tx.insert_document(a, &v, e, &missing).await;
+    let result = tx
+        .insert_document(a, &v, e, &missing, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
-    assert!(tx.insert_document(a, &v, e, &full).await.unwrap());
-    assert!(tx.insert_document(a, &v, e, &bare).await.unwrap());
+    assert!(
+        tx.insert_document(a, &v, e, &full, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.insert_document(a, &v, e, &bare, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     // The list carries the settings, never the resolved document.
     assert_eq!(
-        tx.documents(a, &v, e).await.unwrap(),
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         [c.document.clone(), as_listed(&full), as_listed(&bare)]
     );
     assert_eq!(
-        tx.document_reflow(a, &v, e, 2).await.unwrap(),
+        tx.document_reflow(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(StoredReflow {
             settings: settings(),
             document: br#"{"version":1}"#.to_vec(),
         })
     );
     assert_eq!(
-        tx.document_reflow(a, &v, e, 3).await.unwrap(),
+        tx.document_reflow(a, &v, e, 3, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(StoredReflow {
             settings: least,
             document: b"{}".to_vec(),
@@ -97,29 +113,60 @@ pub(super) async fn reflow_round_trip(store: Arc<dyn Store>) {
     );
     // A document without a reflow, a missing one, another viewer and
     // another account read nothing.
-    assert_eq!(tx.document_reflow(a, &v, e, 1).await.unwrap(), None);
-    assert_eq!(tx.document_reflow(a, &v, e, 9).await.unwrap(), None);
     assert_eq!(
-        tx.document_reflow(a, &c.team.other(), e, 2).await.unwrap(),
-        None
-    );
-    assert_eq!(
-        tx.document_reflow(o.account.id, &o.admin(), e, 2)
+        tx.document_reflow(a, &v, e, 1, crate::EnvelopeKind::Envelope)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        tx.document_reflow(o.account.id, &v, e, 2).await.unwrap(),
+        tx.document_reflow(a, &v, e, 9, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.document_reflow(a, &c.team.other(), e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.document_reflow(
+            o.account.id,
+            &o.admin(),
+            e,
+            2,
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.document_reflow(o.account.id, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         None
     );
     // Laid out already: a converted PDF is never stored over it.
     assert!(
-        !tx.store_converted_document(a, &v, e, &document(e, 2, 1, &c.spare))
-            .await
-            .unwrap()
+        !tx.store_converted_document(
+            a,
+            &v,
+            e,
+            &document(e, 2, 1, &c.spare),
+            crate::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
-    assert_eq!(tx.documents(a, &v, e).await.unwrap()[1], as_listed(&full));
+    assert_eq!(
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()[1],
+        as_listed(&full)
+    );
     tx.commit().await.unwrap();
 }
 
@@ -134,7 +181,11 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     for b in [&pdf, &html, &pdf2, &html2, &plain, &pdf3] {
         tx.insert_blob_meta(b).await.unwrap();
     }
-    assert!(tx.insert_document(a, &v, e, &first).await.unwrap());
+    assert!(
+        tx.insert_document(a, &v, e, &first, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
 
     // Another HTML source: the old file and the old source go.
     let other = ReflowSettings {
@@ -143,12 +194,14 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     };
     let second = html_document(e, 2, &pdf2, &html2, &other, b"[2]");
     assert_eq!(
-        tx.replace_document(a, &v, e, &second).await.unwrap(),
+        tx.replace_document(a, &v, e, &second, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![pdf.clone(), html.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, html.id).await.unwrap(), None);
     assert_eq!(
-        tx.document_reflow(a, &v, e, 2)
+        tx.document_reflow(a, &v, e, 2, crate::EnvelopeKind::Envelope)
             .await
             .unwrap()
             .unwrap()
@@ -158,7 +211,9 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     // The same source kept with a new layout: only the old file goes.
     let relaid = html_document(e, 2, &pdf3, &html2, &other, b"[3]");
     assert_eq!(
-        tx.replace_document(a, &v, e, &relaid).await.unwrap(),
+        tx.replace_document(a, &v, e, &relaid, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![pdf2.clone()])
     );
     assert_eq!(
@@ -169,17 +224,31 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     let mut missing = relaid.clone();
     missing.blob_id = plain.id;
     missing.reflow.as_mut().unwrap().document = None;
-    let result = tx.replace_document(a, &v, e, &missing).await;
+    let result = tx
+        .replace_document(a, &v, e, &missing, crate::EnvelopeKind::Envelope)
+        .await;
     assert!(matches!(result, Err(StoreError::Db(_))), "{result:?}");
     // Replaced by bytes: an ordinary document, its source and reflow gone.
     let bytes = document(e, 2, 1, &plain);
     assert_eq!(
-        tx.replace_document(a, &v, e, &bytes).await.unwrap(),
+        tx.replace_document(a, &v, e, &bytes, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![pdf3.clone(), html2.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, html2.id).await.unwrap(), None);
-    assert_eq!(tx.documents(a, &v, e).await.unwrap()[1], bytes);
-    assert_eq!(tx.document_reflow(a, &v, e, 2).await.unwrap(), None);
+    assert_eq!(
+        tx.documents(a, &v, e, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()[1],
+        bytes
+    );
+    assert_eq!(
+        tx.document_reflow(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
     tx.commit().await.unwrap();
 
     // A delete takes the source's blob row with the document's.
@@ -188,13 +257,21 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_blob_meta(&pdf4).await.unwrap();
     tx.insert_blob_meta(&html4).await.unwrap();
-    assert!(tx.insert_document(a, &v, e, &third).await.unwrap());
+    assert!(
+        tx.insert_document(a, &v, e, &third, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+    );
     assert_eq!(
-        tx.delete_document(a, &c.team.other(), e, 3).await.unwrap(),
+        tx.delete_document(a, &c.team.other(), e, 3, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         None
     );
     assert_eq!(
-        tx.delete_document(a, &v, e, 3).await.unwrap(),
+        tx.delete_document(a, &v, e, 3, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
         Some(vec![pdf4.clone(), html4.clone()])
     );
     assert_eq!(tx.get_blob_meta(a, pdf4.id).await.unwrap(), None);
@@ -216,7 +293,8 @@ pub(super) async fn purge_takes_source_blobs(store: Arc<dyn Store>) {
             a,
             &v,
             e,
-            &html_document(e, 2, &pdf, &html, &settings(), b"[]")
+            &html_document(e, 2, &pdf, &html, &settings(), b"[]"),
+            crate::EnvelopeKind::Envelope
         )
         .await
         .unwrap()

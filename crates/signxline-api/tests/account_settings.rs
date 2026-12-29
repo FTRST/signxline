@@ -11,7 +11,7 @@ use common::{
 };
 use serde_json::{Map, Value, json};
 use signxline_api::{ApiConfig, ContractType, Shape};
-use signxline_store::{AccountChange, Role};
+use signxline_store::{AccountChange, Builtin};
 
 const GET: &str = "Settings_GetSettings";
 const PUT: &str = "Settings_PutSettings";
@@ -233,7 +233,7 @@ async fn members_read() {
     }
     // A member of another account gets nothing.
     let other = e.add_user("Other", "other@example.test").await;
-    e.add_member(other.id, e.b.id, Role::Admin).await;
+    e.add_member(other.id, e.b.id, Builtin::Admin).await;
     let token = e.token(&other, e.b.id, &["signature"]).await;
     for path in ["/settings", "/settings/tabs"] {
         let path = account_path(e.a.id, path);

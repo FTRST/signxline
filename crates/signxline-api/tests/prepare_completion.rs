@@ -18,7 +18,12 @@ async fn replay_writes_preparation_state_once() {
     let id = e.create_envelope(&token, &definition).await;
     let mut tx = e.store.begin().await.unwrap();
     let draft = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -37,7 +42,12 @@ async fn replay_writes_preparation_state_once() {
     assert_eq!(e.read_envelope(id).await.status.as_str(), "sent");
     let mut tx = e.store.begin().await.unwrap();
     let stored = tx
-        .envelope_prep(e.a.id, &e.admin_viewer(), id)
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -84,7 +94,14 @@ async fn a_send_is_replayed_on_the_present_settings() {
             assert_eq!(e.faults.committed_prep_writes.load(SeqCst), writes + 1);
             files.push(e.renderer.files.load(SeqCst) - before);
             let mut tx = e.store.begin().await.unwrap();
-            let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), id).await;
+            let prep = tx
+                .envelope_prep(
+                    e.a.id,
+                    &e.admin_viewer(),
+                    id,
+                    signxline_store::EnvelopeKind::Envelope,
+                )
+                .await;
             let prep = prep.unwrap().unwrap();
             tx.rollback().await.unwrap();
             // A draft has kept its own since it was made.
@@ -204,7 +221,14 @@ async fn field_past_the_edge() {
     let body = json!({"status":"sent","documents":[inline_doc(1,&pdf::two_pages())],"recipients":{"signers":[one]}});
     let id = e.create_envelope(&token, &body).await;
     let mut tx = e.store.begin().await.unwrap();
-    let prep = tx.envelope_prep(e.a.id, &e.admin_viewer(), id).await;
+    let prep = tx
+        .envelope_prep(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     assert!(prep.unwrap().unwrap().completion_budget.unwrap() > 0);
 }
 async fn page_limit() {

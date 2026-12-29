@@ -1,14 +1,16 @@
 //! A routing order that opens when its delay is over.
 mod common;
+#[path = "common/gates.rs"]
+mod gates;
 use axum::http::{Method, StatusCode};
 use common::*;
 use serde_json::{Value, json};
 use signxline_api::timers::run_due;
 use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
-use signxline_store::{DueRow, UserStatus, WorkflowRow};
+use signxline_store::{DueRow, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {first_order, past_date, bad_rules, delay_retime, retime_race, future_edits, held_expiry, voided, sender_away, after_schedule,}
+on_both_databases! {first_gate_of_a_disabled_sender, first_gate_without_the_right, first_order, past_date, bad_rules, delay_retime, retime_race, future_edits, held_expiry, voided, routing_goes_on_after_the_sender_left, after_schedule,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -330,35 +332,42 @@ async fn voided() {
     assert!(got["currentWorkflowStepId"].is_null());
 }
 
-async fn set_sender(e: &Env, status: UserStatus) {
-    let mut tx = e.store.begin().await.unwrap();
-    let mut user = tx.get_user(e.sender_a.id).await.unwrap().unwrap();
-    user.status = status;
-    tx.upsert_user(&user).await.unwrap();
-    tx.commit().await.unwrap();
+async fn first_gate_of_a_disabled_sender() {
+    first_gate(true).await;
 }
 
-/// The order stays closed while the sender is away, and opens once they are back.
-async fn sender_away() {
+async fn first_gate_without_the_right() {
+    first_gate(false).await;
+}
+
+async fn first_gate(disabled: bool) {
     let e = env().await;
     let id = waiting(&e, delay("1:00:00")).await;
-    set_sender(&e, UserStatus::Disabled).await;
-    for n in 0..2 {
-        e.clock.advance(HOUR);
-        run(&e, &timers(&e).await[0]).await;
-        assert_eq!(state(&e, id).await, ("waiting".into(), 0));
-        let next = timers(&e).await.remove(0);
-        assert_eq!(
-            (next.occurrence, next.due_at),
-            (n + 1, ms(t0() + HOUR * (n as i32 + 2)))
-        );
-        assert_eq!(count(&e, id, "workflow_blocked").await, 1);
-    }
-    set_sender(&e, UserStatus::Active).await;
+    gates::sender(&e, disabled, false).await;
     e.clock.advance(HOUR);
     run(&e, &timers(&e).await[0]).await;
-    assert_eq!(state(&e, id).await, ("routing".into(), 1));
-    assert!(timers(&e).await.is_empty());
+    gates::cancelled(&e, id, disabled).await;
+    gates::sender(&e, disabled, true).await;
+    let sent = put(&e, id, &json!({"status":"sent"})).await;
+    assert_eq!(sent.0, 200, "{sent:?}");
+    assert_eq!(policy(&e, id).await.phase, "waiting");
+    e.clock.advance(HOUR);
+    run(&e, &timers(&e).await[0]).await;
+    assert_eq!(invitations(&e), 1);
+}
+
+async fn routing_goes_on_after_the_sender_left() {
+    let e = env().await;
+    let (status, v) = post(&e, json!({"workflowSteps":[step(2,delay("1:00:00"))]})).await;
+    assert_eq!(status, 201, "{v}");
+    let id = v["envelopeId"].as_str().unwrap().parse().unwrap();
+    gates::finish_first(&e, id).await;
+    assert_eq!(policy(&e, id).await.phase, "waiting");
+    gates::sender(&e, true, false).await;
+    e.clock.advance(HOUR);
+    run(&e, &timers(&e).await[0]).await;
+    assert_eq!(policy(&e, id).await.phase, "routing");
+    assert_eq!(invitations(&e), 2);
 }
 
 /// A delay of the first order starts with the planned dispatch.

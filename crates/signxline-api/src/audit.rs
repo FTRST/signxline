@@ -178,8 +178,15 @@ pub async fn get_audit_events(
     let rows = read_events(&state, &caller, envelope_id).await?;
     check_chain(envelope_id, &rows)?;
     let audit_events = rows
-        .iter()
-        .map(|row| {
+        .into_iter()
+        .map(|mut row| {
+            // Templates stay the owner's (D-0329). The chain is checked above
+            // with the record as it is stored.
+            if caller.permission().is_some() {
+                row.record
+                    .details
+                    .retain(|key, _| key != "template_ids" && key != "roles_left_out");
+            }
             Ok(AuditEventResponse {
                 event_fields: event_fields(&row.record)?,
             })
@@ -199,12 +206,22 @@ async fn read_events(
     let account = caller.account.id;
     let viewer = caller.viewer;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    tx.get_envelope(account, envelope_id, &viewer)
-        .await
-        .map_err(store_error)?
-        .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    tx.get_envelope(
+        account,
+        envelope_id,
+        &viewer,
+        signxline_store::EnvelopeKind::Envelope,
+    )
+    .await
+    .map_err(store_error)?
+    .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let rows = tx
-        .audit_events(account, &viewer, envelope_id)
+        .audit_events(
+            account,
+            &viewer,
+            envelope_id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;

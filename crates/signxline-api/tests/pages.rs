@@ -167,7 +167,16 @@ fn assert_busy(got: &(StatusCode, HeaderMap, Value)) {
 
 async fn pages_of(e: &Env, id: EnvelopeId) -> Vec<PageRow> {
     let mut tx = e.store.begin().await.unwrap();
-    let rows = tx.pages(e.a.id, &e.admin_viewer(), id, 1).await.unwrap();
+    let rows = tx
+        .pages(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .unwrap();
     tx.rollback().await.unwrap();
     rows
 }
@@ -176,7 +185,12 @@ async fn pages_of(e: &Env, id: EnvelopeId) -> Vec<PageRow> {
 async fn working_copy_of(e: &Env, id: EnvelopeId) -> Option<BlobId> {
     let mut tx = e.store.begin().await.unwrap();
     let preps = tx
-        .document_preps(e.a.id, &e.admin_viewer(), id)
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -198,7 +212,15 @@ async fn page_image_row(
 ) -> Option<PageImageRow> {
     let mut tx = e.store.begin().await.unwrap();
     let row = tx
-        .page_image(e.a.id, &e.admin_viewer(), id, rendered, page, width)
+        .page_image(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            rendered,
+            page,
+            width,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -227,9 +249,15 @@ async fn cache_fake_image(
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_blob_meta(&fake).await.unwrap();
     assert!(
-        tx.insert_page_image_if_current(e.a.id, &e.admin_viewer(), id, &row)
-            .await
-            .unwrap()
+        tx.insert_page_image_if_current(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
     row
@@ -250,7 +278,14 @@ async fn original_of(e: &Env, id: EnvelopeId) -> BlobId {
 /// What the pages of a sent document are rendered from: its flattened copy.
 async fn rendered_of(e: &Env, id: EnvelopeId) -> BlobId {
     let mut tx = e.store.begin().await.unwrap();
-    let preps = tx.document_preps(e.a.id, &e.admin_viewer(), id).await;
+    let preps = tx
+        .document_preps(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await;
     tx.rollback().await.unwrap();
     preps.unwrap()[0].working_blob_id.unwrap()
 }
@@ -306,16 +341,27 @@ fn commit_working_copy(
             .unwrap();
         let mut tx = store.begin().await.unwrap();
         let mut prep = tx
-            .document_preps(account.id, &viewer, id)
+            .document_preps(
+                account.id,
+                &viewer,
+                id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .unwrap()
             .remove(0);
         tx.insert_blob_meta(&meta).await.unwrap();
         prep.working_blob_id = Some(meta.id);
         assert!(
-            tx.set_document_prep(account.id, &viewer, id, &prep)
-                .await
-                .unwrap()
+            tx.set_document_prep(
+                account.id,
+                &viewer,
+                id,
+                &prep,
+                signxline_store::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
         );
         tx.commit().await.unwrap();
     }
@@ -818,9 +864,15 @@ async fn cache_height_mismatch_is_a_miss() {
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_blob_meta(&fake).await.unwrap();
     assert!(
-        tx.insert_page_image_if_current(e.a.id, &e.admin_viewer(), id, &row)
-            .await
-            .unwrap()
+        tx.insert_page_image_if_current(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            &row,
+            signxline_store::EnvelopeKind::Envelope
+        )
+        .await
+        .unwrap()
     );
     tx.commit().await.unwrap();
 

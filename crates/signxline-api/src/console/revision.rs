@@ -14,7 +14,12 @@ pub(super) async fn current(
     id: EnvelopeId,
 ) -> Result<String, ApiError> {
     ctx.tx
-        .edit_revision(writer.account.id, id, &writer.viewer)
+        .edit_revision(
+            writer.account.id,
+            id,
+            &writer.viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .map_err(store_error)?
         .map(|n| n.to_string())

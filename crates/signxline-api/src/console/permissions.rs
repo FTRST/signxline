@@ -11,6 +11,7 @@ use signxline_store::TabRow;
 pub(super) const EDIT: &[&str] = &[
     "save",
     "files",
+    "organize",
     "people",
     "messages",
     "notices",
@@ -26,6 +27,19 @@ pub(super) const OTHER: &[&str] = &[
     "void", "correct",
 ];
 
+pub(super) fn offered(rights: signxline_core::rights::Rights, action: &str) -> bool {
+    match action {
+        "list" | "logout" | "switch" | "history" | "download" | "snapshot" | "pages" => {
+            Operation::List.check()
+        }
+        "files" => Operation::Upload(None).check(),
+        "create" => Operation::Create.check(),
+        _ => crate::access::Check::console(crate::access::Need::Right(
+            signxline_core::rights::Right::Send,
+        )),
+    }
+    .allows(rights)
+}
 impl Entry {
     pub fn allows(self, right: &str) -> bool {
         let Self::Visit {
@@ -46,7 +60,7 @@ impl Entry {
             "list" | "create" | "history" | "download" | "move" | "restore" | "void" | "resend" => {
                 account
             }
-            "files" => account || sender && s.documents && (prepare || s.header),
+            "files" | "organize" => account || sender && s.documents && (prepare || s.header),
             "people" => account || sender && people,
             "messages" | "notices" => account || sender && (prepare || s.header),
             "place" => account || sender && !prepare,

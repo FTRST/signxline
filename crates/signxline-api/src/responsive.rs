@@ -157,7 +157,13 @@ async fn originals(
             }
             (ReflowKind::Template, _) => {
                 let stored = tx
-                    .document_reflow(account, viewer, envelope_id, d.document_id)
+                    .document_reflow(
+                        account,
+                        viewer,
+                        envelope_id,
+                        d.document_id,
+                        signxline_store::EnvelopeKind::Envelope,
+                    )
                     .await
                     .map_err(store_error)?
                     .ok_or_else(|| ApiError::internal("html definition", &"no reflow"))?;
@@ -284,7 +290,13 @@ async fn previews(
             continue;
         };
         let stored = tx
-            .document_reflow(account, viewer, envelope_id, d.document_id)
+            .document_reflow(
+                account,
+                viewer,
+                envelope_id,
+                d.document_id,
+                signxline_store::EnvelopeKind::Envelope,
+            )
             .await
             .map_err(store_error)?
             .ok_or_else(|| ApiError::internal("preview", &"no reflow"))?;

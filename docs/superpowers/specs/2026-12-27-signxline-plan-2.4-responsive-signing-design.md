@@ -10,6 +10,14 @@
   laid out at create, stored in the shape of a converted document) and §13.2.
   The maintainer agreed to the pass's three choices on 2026-12-29 (§12.1),
   with one condition on template copies folded into §7.
+- **Main taken in (2026-12-29):** once Plan 2.1 (#112) and Plan 3.2 (#117)
+  merged, the branch took `main` at `e5bdccb` in one merge commit (conflicts
+  resolved once, the tested commits of Tasks 1 to 9 kept). With it the
+  migration became `0029_reflow.sql`; `Tx::document_reflow` takes the
+  envelope kind like every other document method of Plan 2.1; and under Plan
+  3.2's rights the four `ResponsiveHtml_*` operations need membership only
+  and reach other senders' envelopes the caller can see, as
+  `Documents_GetDocuments` does (our choice: they change nothing).
 - **Item:** [Plan 2.4](../../paths/plan-2.4-responsive-signing.md), issue
   [#14](https://github.com/occupysaas/signxline/issues/14)
 - **Parent:** [roadmap](2026-11-06-signxline-roadmap-design.md) §3.6 and §7.2;
@@ -17,10 +25,11 @@
 - **Beside it:** [Plan 2.2](2026-12-26-signxline-plan-2.2-template-format-design.md)
   (merged; the template format and its resolved document),
   [Plan 1.5](2026-12-23-signxline-plan-1.5-signing-experience-design.md)
-  (merged; the signing app and its budget), and Plan 2.1 (built; pull request #112, `Closes #11`, open — its
+  (merged; the signing app and its budget), and Plan 2.1 (merged as pull request #112 — its
   envelope-from-template path copies a template's document rows, which is
   where template-sourced documents come from, §13.2)
-- **Sources:** the code of `main` at `f865421` (the first draft read `db89909`)
+- **Sources:** the code of `main` at `f865421` (the first draft read `db89909`;
+  the branch took `main` at `e5bdccb`, with Plans 2.1 and 3.2, afterwards)
   and of `plan-2.1-templates-api` at the head of pull request #112; DocuSign's MIT-licensed
   `esignature.rest.swagger-v2.1.json` at commit
   `858a3ae59b0edbc8beea4fa3a6d7fe803833dd68` (the file of `api/README.md`);

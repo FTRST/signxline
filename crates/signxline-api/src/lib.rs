@@ -15,15 +15,21 @@
 //! or `signxline-pdf` (its tests use `signxline-pdf` and `png` for an
 //! in-process renderer, as dev-dependencies only).
 
+mod access;
 pub mod account;
 pub mod account_fields;
 pub mod account_settings;
 pub mod audit;
+mod authorizations;
 mod bulk;
 pub mod complete;
 pub mod config;
 pub mod connect;
 mod console;
+mod groups;
+mod invitations;
+mod profiles;
+mod users;
 pub use console::console_router;
 pub use console::{TicketInput, VisitKind, issue_visit};
 #[rustfmt::skip] // generated
@@ -37,6 +43,7 @@ pub mod envelopes;
 pub mod error;
 pub mod fields;
 pub mod folders;
+pub mod from_templates;
 pub mod guard;
 pub mod host;
 pub mod hosted;
@@ -61,6 +68,7 @@ mod same;
 mod signed_tabs;
 pub mod state;
 pub mod tabs;
+pub mod templates;
 pub mod timers;
 pub mod views;
 pub mod write;

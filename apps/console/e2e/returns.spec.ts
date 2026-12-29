@@ -1,12 +1,14 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { endVisit, banner, button, embedded, expect, test } from "./fixture";
+import { endVisit, banner, button, drawn, embedded, expect, test } from "./fixture";
 
 for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
   test(`returns: embedded visit ends on ${outcome}`, async ({ page, server }) => {
     const id = await server.draft();
     const { app, at, alone } = await embedded(page, server.parent, await server.visit("sender", id));
     await expect(button(app, "Add a person")).toBeVisible();
+    // A picture still loading would notice the end before the click does.
+    await drawn(app);
     if (outcome === "error") {
       // The resource is denied while the visit itself still works.
       await page.route("**/api/envelopes/" + id, route => route.fulfill({ status: 401, json: {} }));
@@ -29,6 +31,7 @@ for (const outcome of ["error", "sessionEnd", "revoked"] as const) {
 test("returns: review keeps identity and gives focus back without a callback", async ({ page, server }) => {
   await page.goto(await server.visit("console", await server.draft(), false));
   await expect(button(page, "Return to application")).toHaveCount(0);
+  await drawn(page);
   const opener = button(page, "Review before sending");
   await opener.click();
   const review = page.locator("section").filter({ has: button(page, "Back to editing") }).last();

@@ -131,3 +131,12 @@ it.each(["upload", "save"])("drops a stale replacement after a 412 during %s", a
   expect(root.textContent).toContain("file has changed");
   expect(button("Try again")).toBeUndefined();
 });
+
+it("keeps removal and ordering available without upload", async () => {
+  work("a")!.base!.rights = ["save", "organize", "delete"];
+  await nextTick();
+  expect(root.querySelector("[name=addition]")).toBeNull();
+  expect(button("Replace lease.pdf")).toBeUndefined();
+  expect(button("Remove lease.pdf")).toBeDefined();
+  expect(root.textContent).toMatch(/down/i);
+});

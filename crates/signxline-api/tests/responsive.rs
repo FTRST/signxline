@@ -198,7 +198,13 @@ async fn tabs_of(e: &Env, token: &str, id: EnvelopeId) -> Value {
 async fn reflow_of(e: &Env, id: EnvelopeId) -> Option<signxline_store::StoredReflow> {
     let mut tx = e.store.begin().await.unwrap();
     let got = tx
-        .document_reflow(e.a.id, &e.admin_viewer(), id, 1)
+        .document_reflow(
+            e.a.id,
+            &e.admin_viewer(),
+            id,
+            1,
+            signxline_store::EnvelopeKind::Envelope,
+        )
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -753,10 +759,16 @@ async fn a_template_document_answers_generated_html() {
         settings,
         document: Some(stored.document.clone()),
     });
-    tx.replace_document(e.a.id, &e.admin_viewer(), id, &row)
-        .await
-        .unwrap()
-        .unwrap();
+    tx.replace_document(
+        e.a.id,
+        &e.admin_viewer(),
+        id,
+        &row,
+        signxline_store::EnvelopeKind::Envelope,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     tx.commit().await.unwrap();
 
     let got = e

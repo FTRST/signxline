@@ -69,8 +69,10 @@ pub trait BulkTx: Send {
         child: EnvelopeId,
         copy: &str,
     ) -> Result<(), StoreError>;
+    async fn copy_account(&mut self, child: EnvelopeId) -> Result<Option<AccountId>, StoreError>;
     async fn hold_copy(
         &mut self,
+        lock: &crate::RightsLock,
         child: EnvelopeId,
     ) -> Result<Option<(BulkBatch, BulkCopy)>, StoreError>;
     async fn settle_copy(
