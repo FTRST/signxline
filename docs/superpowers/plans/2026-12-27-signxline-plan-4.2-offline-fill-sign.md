@@ -19,7 +19,8 @@ the server's library code by path: `signxline-pdf`, `signxline-fonts`,
 `tauri-plugin-dialog` 2, `tauri-plugin-single-instance` 2, and these crates at
 the versions the root `Cargo.toml` already uses: `rustix`, `nix`, `png`,
 `p12-keystore`, `x509-cert` (`builder`), `p256`, `der`, `zeroize`, `rand`;
-`lopdf` as a dev-dependency.
+`same-file`, `tempfile` and, on Windows, `winapi-util`, at the versions that the
+desktop lock already has; `lopdf` as a dev-dependency.
 
 **Spec:** `docs/superpowers/specs/2026-12-27-signxline-plan-4.2-offline-fill-sign-design.md`.
 "Spec §n" below refers to it. The spec wins where this plan and it differ,
@@ -457,8 +458,8 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
 - `name` is the file name without folder. The path is not kept after the
   file is read.
 - `fn open_regular(path) -> io::Result<File>` (used for a PDF, a key file
-  to import and, before `same_file::Handle::from_path`, a save target that
-  exists): `std::fs::metadata(path)` must be a regular file (a stat doesn't
+  to import and a save target that exists, whose open file then goes to
+  `same_file::Handle::from_file`): `std::fs::metadata(path)` must be a regular file (a stat doesn't
   block), then the file is opened with `O_NONBLOCK` on Linux and macOS
   (`OpenOptionsExt::custom_flags`), and the handle's `metadata()` must be a
   regular file again; else `Damaged`. So a FIFO or a device can't block. On
@@ -482,7 +483,8 @@ Spec §3 steps 1 to 4, §7.1, §8 point 3.
   (`document` is the `id` in the view: values meant for the document before
   must not get on this one),
   `set_signature(which: Which, png: Vec<u8>)` (at most 4 MiB; not decoded
-  here), `close_document(force: bool)`, `watch(channel)`.
+  here; a refusal drops the image before, which counts as a change if the
+  document uses it), `close_document(force: bool)`, `watch(channel)`.
 - `open_document` asks `Dialogs::pick_pdf` (the real one calls
   `app.dialog().file().add_filter(..., &["pdf", "PDF"]).blocking_pick_file()` in
   `spawn_blocking`). A cancel answers `Ok(Cancelled)`. With unsaved work
@@ -571,7 +573,7 @@ Spec §3 step 6, §4.1 step 2.
   and leaves the document unsaved.
 - The app keeps a `same_file::Handle` of the original, taken from the open
   file when it is read, without keeping the path. A target that exists is
-  refused when `Handle::from_path(target)` equals it (device and inode, or
+  refused when the `Handle::from_file` of the opened target equals it (device and inode, or
   volume and file index on Windows; the standard library's Windows fields
   are unstable). A link to the original is refused too, which errs on the
   safe side.
@@ -579,7 +581,8 @@ Spec §3 step 6, §4.1 step 2.
   temporary file in the target's folder (`tempfile::Builder` with
   `permissions(0o666)`, so the kernel applies the umask as for any new
   file; on Windows there are no permissions to set), `sync_all`, then
-  `persist`. On failure the temporary file is removed. Task 7 adds a `Mode`.
+  `persist`. On failure the temporary file is removed. A target that is
+  replaced hands on its permission bits (Linux, macOS). Task 7 adds a `Mode`.
 - The save target is checked with `open_regular` first where it exists.
 - After a write, `unsaved` is false, unless the person went on working since
   the build began. `saving` is true from the build to the end of the write.
@@ -596,6 +599,8 @@ Spec §3 step 6, §4.1 step 2.
     original's bytes are unchanged afterwards.
   - `copy_is_written_and_document_saved`: the written file opens with no
     form fields and holds the values.
+  - `a_replaced_file_keeps_its_rights` (Linux, macOS): with fewer and with
+    more permissions than a new file gets.
   - `failed_build_writes_nothing`: an item that can't be drawn leaves no
     file and no temporary file in the folder, and the answer names the item.
   - `default_name` (unit): `a.pdf` → `a-signed.pdf`, `a` → `a-signed.pdf`,
@@ -631,7 +636,8 @@ Spec §6.1, §6.2. Safety-critical: keys.
   `write_atomically(.., Mode::Private)`, so the temporary file has
   mode `0600` from its creation. This task adds the `mode` to the function of
   Task 6: `Mode::Private` (`0600`, for the key files and the exported key) or
-  `Mode::Normal` (the copy, as before). On Windows the mode is ignored. The `.p12` is written
+  `Mode::Normal` (the copy, as before). `Mode::Private` always ends at `0600`,
+  also when it replaces a file with other permission bits. On Windows the mode is ignored. The `.p12` is written
   first, then the `.pem`; deleting removes the `.p12` first.
 - `const MIN_PASSPHRASE: usize = 10` (characters, not bytes);
   `const ITERATIONS: u32 = 600_000` (the crate reads at most 1,000,000).
@@ -689,7 +695,8 @@ Spec §6.1, §6.2. Safety-critical: keys.
   - `pem_without_p12_is_no_key`.
   - `export_reads_back` with the same passphrase.
   - `pem_is_rewritten_from_the_identity` when it was changed by hand.
-  - `files_are_0600` (Linux, macOS).
+  - `files_are_0600` (Linux, macOS): new files, and each of them (the exported
+    key too) written over a file that had `0644`.
   - `delete_removes_both`.
   - `errors_show_no_passphrase`: the `Debug` and `Display` of each error,
     and every log line during these tests (captured with the 4.1 log test
@@ -834,7 +841,15 @@ Spec §3 steps 2 and 3, §7.2.
   Shift), resized by its corner and by Shift+Alt+arrows, deleted by Delete
   and by its button. It stays inside its page.
 - `values.ts`: the page's `Values`; `set_values` is called after each change,
-  at most one call in flight, the last value wins.
+  at most one call in flight, the last value wins. `save_copy` is called only
+  after the last `set_values` and `set_signature` have answered.
+- Answers that the page has to act on: `refused` (from `set_values`, and from
+  `save_copy` until values are accepted) and `unusable` say what to do, and
+  `unusable` marks the field or item it names; `noImage` leads to the
+  signature. After `updating` (an update was being installed and failed) the
+  page sends all values again, because the app didn't take the last ones.
+- After `saved`, the page reads `document()` again: the document can still be
+  unsaved, because the person went on working.
 - Saving with an empty required field asks first.
 - Focus order: toolbar, then pages in order, fields and items by position
   (top to bottom, then left to right). Each input has a label (the field's
@@ -847,9 +862,12 @@ Spec §3 steps 2 and 3, §7.2.
   - `PlacedItem.test.ts`: place, move by keys, resize, delete; stays on the
     page.
   - `values.test.ts`: two quick changes send at most two calls, the last
-    with both.
+    with both; a save waits for the call in flight and for the one after it;
+    after `updating`, all values are sent again.
   - `DocumentView.test.ts`: the required prompt before saving; the
-    `unusable` block before saving.
+    `unusable` block before saving; `refused`, `noImage` and `unusable` (a
+    field, a placed item) each show their text, and `unusable` its mark;
+    after `saved`, a document that is still unsaved is shown as such.
 - [ ] **Step 2:** Run them. Expected: FAIL.
 - [ ] **Step 3:** Implement. Components that the signing page has
   (`apps/signing-ui/src/fields/FieldControl.vue`, `layout.ts`) are copied
@@ -876,6 +894,9 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
 - The editor is copied from `apps/signing-ui/src/adopt/` (`Draw.vue`,
   `Type.vue`, `strokes.ts`, `image.ts`, `fonts.ts`) and adapted: it ends in
   `set_signature(which, png)` instead of HTTP. `Upload.vue` isn't copied.
+  When the image is `refused`, the app has none any more: the editor stays
+  open and says so, and the page shows no signature. After `updating` the
+  image is sent again.
 - `SaveDialog`: "Save signed copy…"; with a key, a choice to seal and a
   passphrase field (`autocomplete="off"`, cleared after the call either
   way); the message of spec §6.3 that `/M` is the computer's clock.
@@ -888,9 +909,12 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
 
 - [ ] **Step 1: Write failing tests:**
   - `SignatureEditor.test.ts`: typed name gives a PNG call (the canvas is
-    mocked, since happy-dom has none); drawing with no stroke is refused.
+    mocked, since happy-dom has none); drawing with no stroke is refused; a
+    refused image keeps the editor open, and the one before isn't shown any
+    more; after `updating`, the image is sent again.
   - `SaveDialog.test.ts`: without a key no seal choice; with one, the
-    passphrase is sent once and cleared; an error keeps the dialog open.
+    passphrase is sent once and cleared; an error keeps the dialog open;
+    it saves only after the last `set_values` and `set_signature` answered.
   - `SealKey.test.ts`: passphrase under 10 characters and two that differ
     are refused before the call; the warning is shown when making;
     delete asks first.

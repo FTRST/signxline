@@ -288,9 +288,15 @@ fn read_licences(dir: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Logs the error. Only for errors whose display form is a name, which says
-/// nothing about the document.
-fn logged<T, E: Display>(log: &PageLog, command: &str, result: Result<T, E>) -> Result<T, E> {
+/// An error whose display form is only its name, which says nothing about the
+/// document or a file. So it can be logged.
+trait NameOnly: Display {}
+
+impl NameOnly for DocumentError {}
+impl NameOnly for SaveError {}
+
+/// Logs the error.
+fn logged<T, E: NameOnly>(log: &PageLog, command: &str, result: Result<T, E>) -> Result<T, E> {
     if let Err(error) = &result {
         log.warning(&format!("{command} failed: {error}"));
     }

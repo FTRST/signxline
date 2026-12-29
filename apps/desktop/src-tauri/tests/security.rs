@@ -499,16 +499,7 @@ fn document_commands_answer() {
     let start = json!([0x89, 0x50, 0x4E, 0x47]);
     assert_eq!(png.as_array().unwrap()[..4], start.as_array().unwrap()[..]);
 
-    // What can't be read is refused without quoting it.
     assert_eq!(view["id"], json!(1));
-    let bad = json!({ "fields": { "a": "secret-value-1" }, "placed": [] });
-    let bad = json!({ "document": 1, "values": bad });
-    let refused = Err(r#"{"kind":"refused"}"#.to_owned());
-    assert_eq!(app.call("set_values", bad), refused);
-    // But it is work that the app doesn't have.
-    let view = app.call("document", json!({})).unwrap();
-    assert_eq!(view["unsaved"], json!(true));
-
     let check = json!({
         "page": 1,
         "rect": { "x": 10, "y": 10, "width": 20, "height": 20 },
@@ -525,6 +516,19 @@ fn document_commands_answer() {
     assert_eq!(close(false), Ok(json!("unsaved")));
     assert_eq!(close(true), Ok(json!("closed")));
     assert_eq!(app.call("document", json!({})), Ok(Value::Null));
+
+    // What can't be read is refused without quoting it.
+    assert_eq!(app.call("open_document", json!({})), Ok(json!("opened")));
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["id"], json!(2));
+    assert_eq!(view["unsaved"], json!(false));
+    let bad = json!({ "fields": { "a": "secret-value-1" }, "placed": [] });
+    let bad = json!({ "document": 2, "values": bad });
+    let refused = Err(r#"{"kind":"refused"}"#.to_owned());
+    assert_eq!(app.call("set_values", bad), refused);
+    // But it is work that the app doesn't have.
+    let view = app.call("document", json!({})).unwrap();
+    assert_eq!(view["unsaved"], json!(true));
 
     let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
     for end in [
@@ -562,11 +566,20 @@ fn save_copy_answers() {
     assert_eq!(shown(), 2);
     assert_eq!(is_unsaved(), json!(false));
     let copy = app.dialogs.pdf.with_file_name("test-form-signed.pdf");
-    assert!(fs::read(copy).unwrap().starts_with(b"%PDF-"));
+    assert!(fs::read(&copy).unwrap().starts_with(b"%PDF-"));
+
+    // A folder is where the copy should be.
+    fs::remove_file(&copy).unwrap();
+    fs::create_dir(&copy).unwrap();
+    assert_eq!(save(1), Err(r#"{"kind":"unwritable"}"#.to_owned()));
 
     let log = fs::read_to_string(LOGS.join("signxline.log")).unwrap();
-    let end = "save_copy failed: NoDocument";
-    assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    for end in [
+        "save_copy failed: NoDocument",
+        "save_copy failed: Unwritable",
+    ] {
+        assert!(log.lines().any(|line| line.ends_with(end)), "{log}");
+    }
     for content in ["test-form", "-signed", "%PDF-"] {
         assert!(!log.contains(content), "{content} is in the log");
     }

@@ -153,7 +153,7 @@ export type SaveError =
         | "isOriginal"
         | "unwritable";
     }
-  // It is used, but was never made.
+  // It is used, but there is none: never made, or the last one was refused.
   | { kind: "noImage"; which: "signature" | "initials" }
   // This can't be drawn: the group of a field, or an index in `Values.placed`.
   | { kind: "unusable"; field: string }
@@ -236,7 +236,7 @@ export function setValues(document: number, values: Values): Promise<void> {
 }
 
 // The app keeps the image until it ends. At most 4 MiB. One that is refused isn't
-// kept, and the one before is still drawn.
+// kept, and neither is the one before.
 export function setSignature(which: "signature" | "initials", png: Uint8Array): Promise<void> {
   return invoke("set_signature", { which, png: Array.from(png) });
 }

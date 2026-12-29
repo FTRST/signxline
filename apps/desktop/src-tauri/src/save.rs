@@ -47,7 +47,8 @@ pub(crate) enum SaveError {
     /// The page has work that the app refused, so a copy would lack it.
     #[error("Refused")]
     Refused,
-    /// The signature or the initials are used, but were never made.
+    /// The signature or the initials are used, but there are none: never made, or
+    /// the last ones were refused.
     #[error("NoImage")]
     NoImage { which: Which },
     /// This can't be drawn.
@@ -247,7 +248,9 @@ fn look_at(target: &Path) -> Result<Option<Handle>, SaveError> {
 }
 
 /// Writes a file beside the target and gives it the target's name once it is
-/// complete. So a failure leaves whatever was there, and nothing else.
+/// complete. So a failure leaves whatever was there, and nothing else. On Linux
+/// and macOS, a file that is replaced hands on its permission bits, but not its
+/// owner, its group or an access list.
 fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let folder = target.parent().ok_or(ErrorKind::InvalidInput)?;
     let folder = if folder.as_os_str().is_empty() {
@@ -257,20 +260,44 @@ fn write_atomically(target: &Path, bytes: &[u8]) -> io::Result<()> {
     };
     let mut builder = tempfile::Builder::new();
     builder.prefix(".signxline-");
-    // Else only this user could read the copy. The system takes the umask off,
-    // as for any new file.
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        builder.permissions(fs::Permissions::from_mode(0o666));
-    }
+    let mode = mode_of(target)?;
+    // Without a mode, only this user could read the copy. The system takes the
+    // umask off, as for any new file. One that replaces another file begins as
+    // this user's alone.
+    #[cfg(unix)]
+    builder.permissions(with_mode(if mode.is_none() { 0o666 } else { 0o600 }));
     // Until it has its name, it is removed when it is dropped.
     let mut file = builder.tempfile_in(folder)?;
     file.write_all(bytes)?;
+    // Only if it has to be: a file system without modes can refuse to set one, and
+    // there both files mostly have the same.
+    #[cfg(unix)]
+    if let Some(mode) = mode
+        && mode_of(file.path())? != Some(mode)
+    {
+        file.as_file().set_permissions(with_mode(mode))?;
+    }
     file.as_file().sync_all()?;
     file.persist(target)?;
     Ok(())
+}
+
+/// The permission bits of the file, or `None` if there is none.
+#[cfg(unix)]
+fn mode_of(path: &Path) -> io::Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match fs::metadata(path) {
+        Ok(found) => Ok(Some(found.permissions().mode() & 0o777)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn with_mode(mode: u32) -> fs::Permissions {
+    std::os::unix::fs::PermissionsExt::from_mode(mode)
 }
 
 #[cfg(test)]
@@ -284,8 +311,9 @@ mod tests {
 
     use super::*;
     use crate::document::tests::{
-        add_buttons, bit, button, change, changed, check_box, choice, field, form, id, is_saving,
-        is_unsaved, kept, line, list, one_page, placed, rect, saved, set, string, text,
+        add_buttons, add_buttons_at, bit, button, change, changed, check_box, choice, field, form,
+        id, is_saving, is_unsaved, kept, line, list, one_page, placed, rect, saved, set, string,
+        text,
     };
     use crate::document::{DocumentError, OpenOutcome, Placed};
     use crate::test_pdfs::{add_field, save_classic};
@@ -496,6 +524,24 @@ mod tests {
         assert_eq!(mode(&copy), mode(&new));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_replaced_file_keeps_its_rights() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let opened = filled().await;
+        let target = opened.path("other.pdf");
+        // Less than a new file gets, and more.
+        for mode in [0o600, 0o666] {
+            fs::write(&target, "old").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(opened.save_to(&target).await, Ok(SaveOutcome::Saved));
+            assert!(text_of(&read(&target)).contains("Ada"));
+            let found = fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(found & 0o7777, mode);
+        }
+    }
+
     #[tokio::test]
     async fn unwritable_target() {
         let opened = filled().await;
@@ -536,6 +582,11 @@ mod tests {
         // Check boxes, then radio buttons, all of them at the same place.
         add_buttons(&mut doc, "agree", 0);
         add_buttons(&mut doc, "size", bit(16));
+        // The same two kinds, each button at a place of its own.
+        for (name, flags, bottom) in [("boxes", 0, 480), ("dots", bit(16), 440)] {
+            let places = [100, 140].map(|left| [left, bottom, left + 20, bottom + 20]);
+            add_buttons_at(&mut doc, name, flags, places);
+        }
         let opened = opened(doc).await;
         let documents = &opened.documents;
         for (group, value) in [
@@ -544,6 +595,8 @@ mod tests {
             ("=sign", FieldValue::Signature(true)),
             ("=agree", button(Some("A"))),
             ("=size", button(Some("A"))),
+            ("=boxes", button(Some("A"))),
+            ("=dots", button(Some("A"))),
         ] {
             change(documents, group, value).unwrap();
         }
@@ -589,6 +642,14 @@ mod tests {
         assert_eq!(pixel(&page, 140, 520), BLACK, "the signature");
         assert_eq!(pixel(&page, 320, 510), RED, "the initials");
         assert!(has_ink(&page, 140, 672), "the buttons");
+        // `A` is on now, and `B` is an empty box or circle.
+        for (what, top, down) in [("boxes", 292, 14), ("dots", 332, 10)] {
+            // On the mark of a box, and in the middle of a dot.
+            let across = if what == "boxes" { 8 } else { 10 };
+            let is_dark = |left: usize| pixel(&page, left + across, top + down)[0] < 128;
+            assert!(is_dark(100) && !is_dark(140), "{what}");
+            assert!(has_ink(&page, 140, top), "{what}");
+        }
         assert!(has_ink(&page, 100, 440), "the check");
         assert!(!has_ink(&page, 100, 470), "nothing was placed there");
     }

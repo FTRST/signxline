@@ -633,11 +633,12 @@ impl Documents {
         Ok(())
     }
 
-    /// Keeps an image until the app ends. A worker decodes it, not the app.
+    /// Keeps an image until the app ends. A worker decodes it, not the app. If it is
+    /// refused, the one before goes too: the person replaced it, so nothing may be
+    /// signed with it any more.
     pub(crate) fn set_signature(&self, which: Which, png: Vec<u8>) -> Result<(), DocumentError> {
-        if png.is_empty() || png.len() > MAX_IMAGE {
-            return Err(DocumentError::Refused);
-        }
+        let is_usable = !png.is_empty() && png.len() <= MAX_IMAGE;
+        let png = is_usable.then_some(png);
         let mut state = self.lock();
         state.check_held()?;
         let state = &mut *state;
@@ -645,16 +646,19 @@ impl Documents {
             Which::Signature => &mut state.signature,
             Which::Initials => &mut state.initials,
         };
-        if kept.as_ref() == Some(&png) {
-            return Ok(());
+        if *kept != png {
+            *kept = png;
+            if let Some(open) = &mut state.open
+                && open.uses(which)
+            {
+                open.note_change();
+            }
         }
-        *kept = Some(png);
-        if let Some(open) = &mut state.open
-            && open.uses(which)
-        {
-            open.note_change();
+        if is_usable {
+            Ok(())
+        } else {
+            Err(DocumentError::Refused)
         }
-        Ok(())
     }
 
     /// Takes out what a copy of the document is built from. The person can go on
@@ -996,14 +1000,28 @@ pub(crate) mod tests {
         dictionary! { "N" => states }
     }
 
-    /// Two buttons of one name, with the states `A` and `B`. `B` is on.
+    /// Two buttons of one name, with the states `A` and `B`. `B` is on. Both are
+    /// at the same place.
     pub(crate) fn add_buttons(doc: &mut lopdf::Document, name: &str, flags: u32) {
+        add_buttons_at(doc, name, flags, [[100, 100, 200, 120]; 2]);
+    }
+
+    /// As [`add_buttons`], each at its own `[x0 y0 x1 y1]`.
+    pub(crate) fn add_buttons_at(
+        doc: &mut lopdf::Document,
+        name: &str,
+        flags: u32,
+        places: [[i64; 4]; 2],
+    ) {
         let group = doc.add_object(dictionary! {
             "FT" => "Btn", "Ff" => flags, "T" => string(name), "V" => "B",
         });
-        for (state, shown) in [("A", "Off"), ("B", "B")] {
+        for ((state, shown), place) in [("A", "Off"), ("B", "B")].into_iter().zip(places) {
             let look = states(doc, state);
-            let entries = dictionary! { "Parent" => group, "AS" => shown, "AP" => look };
+            let place = place.map(Object::from).to_vec();
+            let entries = dictionary! {
+                "Parent" => group, "AS" => shown, "AP" => look, "Rect" => place,
+            };
             add_field(doc, 1, entries);
         }
     }
@@ -1683,13 +1701,40 @@ pub(crate) mod tests {
     fn signature_has_a_size() {
         let documents = Documents::default();
         let set = |png: Vec<u8>| documents.set_signature(Which::Signature, png);
-        assert_eq!(set(vec![1; 4 * 1024 * 1024]), Ok(()));
         for bad in [Vec::new(), vec![2; 4 * 1024 * 1024 + 1]] {
+            assert_eq!(set(vec![1; 4 * 1024 * 1024]), Ok(()));
             assert_eq!(set(bad), Err(DocumentError::Refused));
+            assert!(documents.lock().signature.is_none());
         }
         let state = documents.lock();
-        assert_eq!(state.signature.as_ref().unwrap()[0], 1);
         assert!(state.initials.is_none());
+    }
+
+    #[test]
+    fn a_refused_signature_replaces_the_one_before() {
+        let documents = form();
+        change(&documents, "sign", FieldValue::Signature(true)).unwrap();
+        documents.set_signature(Which::Signature, vec![1]).unwrap();
+        documents.set_signature(Which::Initials, vec![1]).unwrap();
+        let refuse = |which| {
+            let result = documents.set_signature(which, Vec::new());
+            assert_eq!(result, Err(DocumentError::Refused));
+        };
+        mark_saved(&documents);
+        refuse(Which::Initials);
+        assert!(!is_unsaved(&documents), "the initials aren't used");
+        refuse(Which::Signature);
+        assert!(is_unsaved(&documents));
+        let view = documents.view().unwrap();
+        assert!(!view.has_signature && !view.has_initials);
+
+        let id = id(&documents);
+        let which = Which::Signature;
+        let error = documents.begin_copy(id).err();
+        assert_eq!(error, Some(SaveError::NoImage { which }));
+        // One that is accepted ends it.
+        documents.set_signature(which, vec![2]).unwrap();
+        assert_eq!(documents.begin_copy(id).unwrap().images, [[2]]);
     }
 
     #[test]

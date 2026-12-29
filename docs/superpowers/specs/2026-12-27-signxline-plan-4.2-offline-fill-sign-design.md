@@ -110,7 +110,10 @@ builds of `desktop.yml` still pass.
    name with `-signed` added. The original file is never overwritten: a target that is
    the same file as the original is refused, also when it is reached through a link or by
    another name. The check compares the device and inode, or the file ID on Windows. The app builds the copy (§4), writes it to a temporary
-   file in the same folder and renames it, and the document then counts as saved.
+   file in the same folder and renames it, and the document then counts as saved. A copy
+   that replaces another file keeps that file's permission bits on Linux and macOS (not its owner,
+   group or access list); a new one gets those of any new file. While the page has work that the app refused (§7.1), nothing
+   is saved.
 
 Keyboard use, labels, focus order and contrast follow WCAG 2.2 AA, as the 4.1 page
 does. Every text is in `strings.ts`.
@@ -350,7 +353,7 @@ Each is listed in `build.rs`, in `generate_handler!` and in the capability file;
 | `document()` | What the page shows: name without folder, pages, fields, unsaved or not |
 | `page_image(document, page, width)` | PNG of a page of the prepared file, as `ipc::Response` bytes. `document` is the ID that `document()` gives: a request for another document answers `NoDocument` |
 | `set_values(document, values)` | The current field values and placed items; marks the document unsaved, also when it refuses them |
-| `set_signature(which, png)` | The signature or initials PNG for this run (decoded by the worker at build) |
+| `set_signature(which, png)` | The signature or initials PNG for this run (decoded by the worker at build). One that is refused also drops the one before, so that nothing is signed with an image the person replaced |
 | `close_document(force)` | Closes; refused while unsaved unless `force` |
 | `save_copy(document, seal, passphrase?)` | Builds the copy (§4), shows the save dialog, checks the target (§3), writes it. `document` is the ID that `document()` gives. The document then counts as saved, unless the person went on working since the build began. While the page has values that `set_values` refused, nothing is saved |
 | `seal_key()` | Whether a key exists, its subject, issuer and expiry |
@@ -484,7 +487,8 @@ The plan assumes the first answer in each.
 7. **Should CI validate a desktop copy with pyHanko** (§9)? *Assumed: not in this plan.* It needs
    a change to the workflows.
 8. **New crates:** `tauri-plugin-dialog` and `tauri-plugin-single-instance` (Apache-2.0 OR MIT,
-   Tauri's own), `rustix`, `nix` and `winapi-util` in the app, and the engine crates by path. `p12-keystore`,
+   Tauri's own), `rustix`, `nix`, `winapi-util`, `rand` and `same-file` in the app, `tempfile` for the app itself and
+   not only its tests, and the engine crates by path. `p12-keystore`,
    `x509-cert`, `p256`, `p384`, `zeroize`, `rustix` and `nix` are already in the root lock. *Assumed: yes*, if
    `make desktop-deny` passes with `deny.toml` unchanged.
 
