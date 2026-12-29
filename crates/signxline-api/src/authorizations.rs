@@ -89,7 +89,7 @@ pub(crate) async fn handle(
     let actor = &caller.guard.principal.user;
     let id = path_param(&params, "userId")?
         .parse()
-        .map_err(|_| Missing)?;
+        .map_err(|_| ApiError::UserNotFound)?;
     let single = matches!(
         op,
         UserAuthorizationGetUserAuthorization
@@ -127,7 +127,7 @@ pub(crate) async fn handle(
         .resolve_user(account, id)
         .await
         .map_err(store_error)?
-        .ok_or(Missing)?;
+        .ok_or(ApiError::UserNotFound)?;
     let admin = held.rights.has(signxline_core::rights::Right::Admin);
     let agent_list = op == UserAgentAuthorizationsGetAgentUserAuthorizations;
     if !agent_list && user != actor.id && !admin {
@@ -275,7 +275,7 @@ pub(crate) async fn handle(
                     .resolve_user(account, given)
                     .await
                     .map_err(store_error)?
-                    .ok_or(Missing)?;
+                    .ok_or(ApiError::UserNotFound)?;
                 if agent == user || rows.iter().any(|r| r.agent == agent.to_string()) {
                     return Err(Invalid);
                 }
@@ -334,7 +334,10 @@ pub(crate) async fn handle(
                 if batch
                     && matches!(
                         err,
-                        Invalid | Missing | ApiError::NotImplementedInThisRelease { .. }
+                        Invalid
+                            | Missing
+                            | ApiError::UserNotFound
+                            | ApiError::NotImplementedInThisRelease { .. }
                     ) =>
             {
                 let mut result = json!({"success":"false","errorMessage":format!("{}: {}",err.code(),err.message())});

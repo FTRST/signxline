@@ -8,7 +8,7 @@ export function orderOf(scenario, prod) {
   if (Object.hasOwn(OWN, scenario ?? "")) return [];
   if (scenario) return [USES[scenario], Number(scenario)].filter(Boolean);
   const first = [1, 2, 3, 4, 5, 6, 7, 8];
-  return prod ? first : [...first, 10, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+  return prod ? first : [...first, 10, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 }
 
 // Each server has its own envelopes. A dependent needs every part of its

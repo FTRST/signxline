@@ -26,8 +26,8 @@ test("each suite of Node runs exactly the pinned test, and doesn't pass without 
 });
 
 test("Node's driver tells an error as its answer", async (t) => {
-  const { status, lines } = await inRunner(t, "node", ["driver", "24", "{}"]);
-  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 24" }]);
+  const { status, lines } = await inRunner(t, "node", ["driver", "29", "{}"]);
+  assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 29" }]);
 });
 
 test("Node supplies the page inputs to each workflow example", async () => {
@@ -38,6 +38,7 @@ test("Node supplies the page inputs to each workflow example", async () => {
   const person = name => ({ name, email: name + "@example.test" });
   const page = {
     startingView: "tagging",
+    profileName: "Team", profileId: "7", groupId: "9", step: "invite", accessCode: "example", userName: "Agent",
     returnUrl: "https://app.example.test/ds-return", envelopeId: "paused", date: "2030-04-05",
     signer: person("one"), second: person("two"), alternate: person("three"),
     copy: person("copy"), copy2: person("other"), host: person("sender"),
@@ -46,6 +47,7 @@ test("Node supplies the page inputs to each workflow example", async () => {
     "bulkSendEnvelopes", "pauseSignatureWorkflow", "unpauseSignatureWorkflow", "useConditionalRecipients",
     "scheduleEnvelope", "SendEnvelopeWithDelayedRouting", "sendEnvelopeForInPersonSigning", "sendEnvelope",
     "sendEnvelopeUsingEmbeddedSending", "createEmbeddedConsoleView",
+    "createPermission", "setPermission", "updatePermissionProfile", "deletePermission", "createAgent",
   ];
   const inputs = [];
   for (const [i, method] of methods.entries()) {
@@ -72,4 +74,10 @@ test("Node supplies the page inputs to each workflow example", async () => {
   assert.match(inputs[7].envelopeArgs.doc2File, /\.docx$/);
   assert.equal(inputs[8].envelopeArgs.startingView, "tagging");
   assert.equal(inputs[9].dsReturnUrl, page.returnUrl);
+  assert.equal(inputs[10].profileName, "Team");
+  assert.equal(inputs[11].userGroupId, "9");
+  assert.equal(inputs[11].permissionProfileId, "7");
+  assert.equal(inputs[12].selectedId, "7");
+  assert.equal(inputs[13].profileId, "7");
+  assert.equal(inputs[14].activation, "example");
 });

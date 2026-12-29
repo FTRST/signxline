@@ -202,7 +202,7 @@ the contract as above.
 Scenarios 24 to 27 and 43 in every language whose repository has them. The part of 43 that
 opens the web app isn't run, and the results say so.
 
-- [ ] Scenarios, drivers, unit tests, commit
+- [x] Scenarios, drivers, unit tests, commit
 
 ### Task 10: Documents and the last review
 

@@ -128,10 +128,28 @@ lowercase `send` or `save` with the envelope ID, or `cancel`, `error` or
 return as an extension. Account callbacks stay unchanged. See
 [console checks](console-results.md) for example and contract coverage.
 
+## Permission profiles and shared access
+
+Scenarios 24 to 27 use the examples with those numbers. The harness reads
+back the [profile settings](profiles.md), checks that a viewer can create a
+draft through a group, checks a single change and deletes an unused profile.
+
+Example 26 differs by language. Node ignores the form's switches and C#
+sends the original profile. Java randomizes ten switches. Python writes
+its defaults and expects three return values from a method that returns a
+profile. The harness checks the stored result before attributing a fault
+to an example.
+
+Scenario 28 runs example 43 through invitation, activation, authorization
+and the agent's envelope list (D-0326). It leaves out opening the DocuSign
+web app. C# attempts to parse an absent rate-limit reset header during
+lookup, before it checks for null. The table below records only the last
+full run and can predate these scenarios.
+
 ## DocuSign's example programs
 
-The 21 scenarios in Node, Python, Java and C#, with DocuSign's example code
-unchanged (`tests/conformance`, pass rules in D-0184). No example changes account
+The harness runs 28 scenarios in Node, Python, Java and C# with DocuSign's
+example code unchanged (`tests/conformance`, pass rules in D-0184). No example changes account
 settings, so the harness has a check of its own for each SDK. The report keeps it apart,
 and it isn't in the table. Only `make conformance-matrix` writes the block
 below, and only from a full run of the pinned examples. A cell that is not

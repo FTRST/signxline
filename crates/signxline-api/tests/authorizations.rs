@@ -21,6 +21,7 @@ on_both_databases! {
     other_operations_refuse_the_header,
     agent_list_filters_before_paging,
     invitation_ids,
+    unavailable_users,
     revoked_after_the_guard,
     no_chain_or_lost_right,
 }
@@ -577,5 +578,62 @@ async fn mixed_batches() {
     assert_eq!(s, 200, "{v}");
     for (i, ok) in ["false", "true", "false"].iter().enumerate() {
         assert_eq!(v["results"][i]["success"], *ok, "{v}");
+    }
+}
+
+async fn unavailable_users() {
+    let e = env().await;
+    let t = e.token_a(&e.admin_a).await;
+    let foreign = e.add_user("Other", "other-account@example.org").await;
+    e.add_member(foreign.id, e.b.id, signxline_store::Builtin::Sender)
+        .await;
+    let closed = e.add_user("Former", "former@example.org").await;
+    e.add_member(closed.id, e.a.id, signxline_store::Builtin::Sender)
+        .await;
+    let path = account_path(e.a.id, "/users");
+    let (s, _, v) = e
+        .call(
+            "Users_DeleteUsers",
+            Method::DELETE,
+            &path,
+            Some(&t),
+            Some(&json!({"users":[{"userId":closed.id}]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let (s, _, v) = e
+        .call(
+            "Users_PostUsers",
+            Method::POST,
+            &path,
+            Some(&t),
+            Some(&json!({"newUsers":[{"userName":"Guest","email":"guest@example.org"}]})),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let invited = serde_json::from_value(v["newUsers"][0]["userId"].clone()).unwrap();
+    for id in [UserId::new(), foreign.id, closed.id, invited] {
+        let (s, v) = grant(&e, id, "Manage").await;
+        assert_eq!(s, 400, "{v}");
+        assert_eq!(v["errorCode"], "USER_NOT_FOUND");
+        for (op, suffix) in [
+            (
+                "UserAgentAuthorizations_GetAgentUserAuthorizations",
+                "/agent",
+            ),
+            ("UserAuthorizations_GetPrincipalUserAuthorizations", ""),
+        ] {
+            let (s, _, answer) = e
+                .call(
+                    op,
+                    Method::GET,
+                    &format!("{path}/{id}/authorizations{suffix}"),
+                    Some(&t),
+                    None,
+                )
+                .await;
+            assert_eq!(s, 400, "{answer}");
+            assert_eq!(answer["errorCode"], "USER_NOT_FOUND");
+        }
     }
 }

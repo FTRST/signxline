@@ -389,6 +389,7 @@ fn listed(e: &ApiError) {
         | ApiError::UserAuthenticationFailed
         | ApiError::UserLacksPermissions
         | ApiError::AccountLacksPermissions { .. }
+        | ApiError::UserNotFound
         | ApiError::ResourceNotFound
         | ApiError::InvalidRequestBody { .. }
         | ApiError::UnsupportedMediaType
@@ -547,6 +548,11 @@ async fn error_codes_listed() {
             StatusCode::FORBIDDEN,
         ),
         (
+            ApiError::UserNotFound,
+            "USER_NOT_FOUND",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             ApiError::ResourceNotFound,
             "RESOURCE_NOT_FOUND",
             StatusCode::NOT_FOUND,
@@ -696,8 +702,8 @@ async fn error_codes_listed() {
         ),
     ];
     let distinct: BTreeSet<&str> = ALL_CODES.iter().copied().collect();
-    assert_eq!(ALL_CODES.len(), 44);
-    assert_eq!(distinct.len(), 44);
+    assert_eq!(ALL_CODES.len(), 45);
+    assert_eq!(distinct.len(), 45);
     let mut seen = BTreeSet::new();
     for (error, code, status) in cases {
         listed(&error);

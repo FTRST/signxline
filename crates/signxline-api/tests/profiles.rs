@@ -127,6 +127,17 @@ async fn the_published_example_works() {
     .await;
     assert_eq!(v["settings"]["powerFormRole"], "admin");
     assert_eq!(v["settings"]["allowBulkSending"], "false");
+    for (sent, expected) in [("1", "true"), ("optional", "optional")] {
+        let v = call(
+            &e,
+            Method::PUT,
+            &format!("/{id}"),
+            json!({"settings":{"useNewDocuSignExperienceInterface":sent}}),
+            200,
+        )
+        .await;
+        assert_eq!(v["settings"]["useNewDocuSignExperienceInterface"], expected);
+    }
 }
 
 async fn builtin_profiles_stay() {
@@ -161,6 +172,10 @@ async fn admin_contradiction_is_refused() {
     assert_eq!(v["settings"]["allowApiSendingOnBehalfOfOthers"], "true");
     let body = json!({"settings":{"allowEnvelopeSending":false}});
     call(&e, Method::PUT, &path, body, 400).await;
+    // This one alone is sent by a published example. The answer tells the truth.
+    let body = json!({"settings":{"allowApiSendingOnBehalfOfOthers":"false"}});
+    let v = call(&e, Method::PUT, &path, body, 200).await;
+    assert_eq!(v["settings"]["allowApiSendingOnBehalfOfOthers"], "true");
 }
 
 async fn builtin(e: &Env, name: &str) -> i64 {

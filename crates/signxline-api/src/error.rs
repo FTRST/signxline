@@ -14,8 +14,8 @@ use serde::Serialize;
 use tokio::task::JoinError;
 
 /// Every public REST code an [`ApiError`] answers with (spec §7.2; Plan 1.4b spec
-/// §11.2): the codes the public pages list, the one a public DocuSign
-/// repository shows, then signxline's own ten (D-0006).
+/// §11.2): the codes the public pages list, the ones public DocuSign
+/// repositories show, then signxline's own ten (D-0006).
 pub const ALL_CODES: &[&str] = &[
     // Listed on the public pages.
     "BULK_SEND_ACCOUNT_HAS_TOO_MANY_QUEUED_ENVELOPES",
@@ -53,6 +53,8 @@ pub const ALL_CODES: &[&str] = &[
     "PAGE_IMAGE_NOT_FOUND",
     // Shown by a public DocuSign repository (Plan 1.4b spec §6.4, §11.2).
     "ANCHOR_TAB_STRING_NOT_FOUND",
+    // Shared access (D-0326).
+    "USER_NOT_FOUND",
     // signxline's own (D-0006; Plan 1.4b spec §11.2).
     "TAB_DOES_NOT_EXIST",
     "INVALID_REQUEST_BODY",
@@ -167,6 +169,8 @@ pub enum ApiError {
     AccountLacksPermissions {
         setting: &'static str,
     },
+    /// No active member of this account has this ID.
+    UserNotFound,
     /// `RESOURCE_NOT_FOUND`, `404`: no operation under `/restapi` matches.
     ResourceNotFound,
     /// `INVALID_REQUEST_BODY`, `400`: the body is not valid JSON or
@@ -285,6 +289,7 @@ impl ApiError {
             ApiError::UserAuthenticationFailed => "USER_AUTHENTICATION_FAILED",
             ApiError::UserLacksPermissions => "USER_LACKS_PERMISSIONS",
             ApiError::AccountLacksPermissions { .. } => "ACCOUNT_LACKS_PERMISSIONS",
+            ApiError::UserNotFound => "USER_NOT_FOUND",
             ApiError::ResourceNotFound => "RESOURCE_NOT_FOUND",
             ApiError::InvalidRequestBody { .. } | ApiError::UnsupportedMediaType => {
                 "INVALID_REQUEST_BODY"
@@ -341,6 +346,7 @@ impl ApiError {
         match self {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
             ApiError::UserLacksPermissions => StatusCode::FORBIDDEN,
+            ApiError::UserNotFound => StatusCode::BAD_REQUEST,
             ApiError::ResourceNotFound => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -499,6 +505,7 @@ impl ApiError {
             ApiError::AccountLacksPermissions { setting } => {
                 format!("The account's settings do not allow this: {setting}")
             }
+            ApiError::UserNotFound => "No active member has this ID.".to_owned(),
             ApiError::ResourceNotFound => "No resource exists at this address.".to_owned(),
             ApiError::InvalidRequestBody { path: Some(path) } => {
                 format!("The request body is not valid JSON or a field has the wrong type: {path}")

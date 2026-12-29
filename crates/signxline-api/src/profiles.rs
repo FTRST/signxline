@@ -29,6 +29,7 @@ enum Class {
 use Class::*;
 enum Kind {
     Flag,
+    Experience,
     Choice(&'static [&'static str]),
     Text,
     Unsupported,
@@ -43,7 +44,7 @@ const SETTINGS: &[(&str, Class, Kind)] = &[
     ("allowApiAccessToAccount", Enforced, Flag),
     ("allowApiSendingOnBehalfOfOthers", Enforced, Flag),
     ("allowApiSequentialSigning", Kept, Flag),
-    ("allowAutoTagging", Unavailable, Unsupported),
+    ("allowAutoTagging", Kept, Flag),
     ("allowBulkSending", Enforced, Flag),
     ("allowDocuSignDesktopClient", Kept, Flag),
     (
@@ -56,7 +57,7 @@ const SETTINGS: &[(&str, Class, Kind)] = &[
             "personalAndShared",
         ]),
     ),
-    ("allowedClickwrapsAccess", Unavailable, Unsupported),
+    ("allowedClickwrapsAccess", Kept, Text),
     (
         "allowedDocumentTemplateLibraryAccess",
         Unavailable,
@@ -70,11 +71,11 @@ const SETTINGS: &[(&str, Class, Kind)] = &[
     ),
     ("allowedToBeEnvelopeTransferRecipient", Kept, Flag),
     ("allowEnvelopeSending", Enforced, Flag),
-    ("allowESealRecipients", Unavailable, Unsupported),
+    ("allowESealRecipients", Kept, Flag),
     (
         "allowPowerFormsAdminToAccessAllPowerFormEnvelopes",
-        Unavailable,
-        Unsupported,
+        Kept,
+        Flag,
     ),
     ("allowSendersToSetRecipientEmailLanguage", Kept, Flag),
     ("allowSignerAttachments", Kept, Flag),
@@ -85,7 +86,7 @@ const SETTINGS: &[(&str, Class, Kind)] = &[
     ("allowWetSigningOverride", Kept, Flag),
     ("canBulkUploadAgreements", Unavailable, Unsupported),
     ("canCreateTransaction", Unavailable, Unsupported),
-    ("canCreateWorkspaces", Unavailable, Unsupported),
+    ("canCreateWorkspaces", Kept, Flag),
     ("canDeleteDocumentsInTransaction", Unavailable, Unsupported),
     ("canDeleteTransaction", Unavailable, Unsupported),
     ("canManageAgreementDeskRequest", Unavailable, Unsupported),
@@ -96,7 +97,7 @@ const SETTINGS: &[(&str, Class, Kind)] = &[
     ),
     ("canSendEnvelopesViaSMS", Unavailable, Unsupported),
     ("disableDocumentUpload", Enforced, Flag),
-    ("disableOtherActions", Unavailable, Unsupported),
+    ("disableOtherActions", Kept, Flag),
     ("enableApiRequestLogging", Kept, Flag),
     (
         "enableKeyTermsSuggestionsByDocumentType",
@@ -113,10 +114,10 @@ const SETTINGS: &[(&str, Class, Kind)] = &[
         Kept,
         Flag,
     ),
-    ("supplementalDocumentsMustAccept", Unavailable, Unsupported),
-    ("supplementalDocumentsMustRead", Unavailable, Unsupported),
-    ("supplementalDocumentsMustView", Unavailable, Unsupported),
-    ("useNewDocuSignExperienceInterface", Kept, Flag),
+    ("supplementalDocumentsMustAccept", Kept, Flag),
+    ("supplementalDocumentsMustRead", Kept, Flag),
+    ("supplementalDocumentsMustView", Kept, Flag),
+    ("useNewDocuSignExperienceInterface", Kept, Experience),
     ("useNewSendingInterface", Kept, Flag),
     ("vaultingMode", Kept, Text),
     ("webForms", Unavailable, Unsupported),
@@ -153,6 +154,12 @@ fn parse(settings: &Value, base: &ProfileSettings) -> Result<ProfileSettings, Ap
         let Some(v) = input.get(field) else { continue };
         merged[field] = match kind {
             Flag => json!(flag(v)?),
+            Experience => match v.as_str() {
+                Some("optional") => json!("optional"),
+                Some("1") => json!("true"),
+                Some("0") => json!("false"),
+                _ => json!(flag(v)?.to_string()),
+            },
             Text => json!(v.as_str().filter(|s| !s.contains('\0')).ok_or(Invalid)?),
             Choice(words) => json!(
                 words
@@ -177,13 +184,15 @@ fn parse(settings: &Value, base: &ProfileSettings) -> Result<ProfileSettings, Ap
             merged[field] = json!(merged[field].to_string());
         }
     }
-    let result: ProfileSettings = serde_json::from_value(merged).map_err(|_| Invalid)?;
+    let mut result: ProfileSettings = serde_json::from_value(merged).map_err(|_| Invalid)?;
+    // A published example turns this off in an admin's profile. Admins have it
+    // all the same, and the answer says so.
+    result.allow_api_sending_on_behalf_of_others |= result.allow_account_management;
     if result.allow_account_management
         && !(result.allow_api_access
             && result.allow_api_access_to_account
             && result.allow_envelope_sending
             && result.allow_bulk_sending
-            && result.allow_api_sending_on_behalf_of_others
             && !result.disable_document_upload)
     {
         return Err(Invalid);

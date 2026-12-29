@@ -3238,6 +3238,32 @@ A sender who has left holds up what still waits for them, never a deadline.
   but excluding its end. A missing start means now. A missing end leaves
   the grant open. Batch POST and DELETE report success or an error for each entry. A request for Sign fails only that entry with NOT_IMPLEMENTED_IN_THIS_RELEASE. Task source and type are
   labels for filtering and confer no rights.
+- **Unavailable users** We answer `400 USER_NOT_FOUND` when a user ID
+  in an authorization path or an agent ID in a create request has no active
+  member here. This covers unknown and other-account IDs, closed memberships
+  and invitations awaiting acceptance. Batch entries keep their own errors.
+  A missing grant still gets `404`. Acting without a grant still gets `403`.
+  The invitation ID resolves to the member after acceptance.
+- **Client evidence** The pinned MIT examples below informed these choices.
+  Node and Python's authorization pages handle `USER_NOT_FOUND` before
+  activation. Their initial agent lookups also handle `USER_LACKS_MEMBERSHIP`.
+  Java and C# catch the SDK exception. We accept the examples' envelope
+  list dates as UTC when there is no offset, including Python's timestamps
+  without a suffix, Java's `yyyy/MM/dd` and C#'s minute precision with `Z`.
+  For the kept profile field `useNewDocuSignExperienceInterface` we also
+  accept the string digits for false and true and preserve `optional`.
+  These are signxline choices, without observation of a DocuSign account.
+  - `code-examples-node` at `079c5eb22f931932bc4480d14843071d3a3f2d01`,
+    `lib/eSignature/controllers/eg043SharedAccess.js` and
+    `lib/eSignature/examples/{createPermission,sharedAccess}.js`.
+  - `code-examples-python` at `1795aa630c9159c6138f67cdf9a4405a5547aea1`,
+    `app/consts.py` and `app/eSignature/{examples,views}/eg043_shared_access.py`.
+  - `code-examples-java` at `e9aa39ed167cc743486cf0138a1270b884a0cbc5`,
+    under `src/main/java/com/docusign/`, `core/utils/DateUtils.java` and
+    `controller/eSignature/{examples/DsModelUtils,examples/EG043ControllerSharedAccess,services/SharedAccessService}.java`.
+  - `code-examples-csharp` at `523695c846123b74ba4deefbef1715c5022414ff`,
+    `launcher-csharp/eSignature/Controllers/{CreatePermissionProfile,Eg043SharedAccess}.cs`
+    and `launcher-csharp/eSignature/Examples/SharedAccess.cs`.
 - **Lists** The principal and admins read the principal list. For an
   agent's list the published operation gives admins all rows and other
   members only the grants they issued. This filter precedes paging.

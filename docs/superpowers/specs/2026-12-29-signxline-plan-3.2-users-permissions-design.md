@@ -181,7 +181,8 @@ documents. Whoever may read may download, also by the link in the mail to the se
 long as the membership is active.
 
 A profile with Admin has all rights: another enforced setting that contradicts it is
-`INVALID_REQUEST_PARAMETER`. Such a profile can't be on a group. This is checked when a group
+`INVALID_REQUEST_PARAMETER`, except `allowApiSendingOnBehalfOfOthers` `false`, which the
+Java example 24 sends: it is accepted, and the answer shows `true`. Such a profile can't be on a group. This is checked when a group
 gets a profile, when a profile that a group has changes, and for `move_users_to`.
 
 ### 4.2 Settings
@@ -193,7 +194,7 @@ settings that are **kept**, returned and documented as without effect.
 | Class | Settings | Rule |
 |---|---|---|
 | Enforced | the seven of §4.1 | Work from the commit on. |
-| Kept | `allowApiSequentialSigning`, `allowDocuSignDesktopClient`, `allowSendersToSetRecipientEmailLanguage`, `allowSignerAttachments`, `allowSupplementalDocuments`, `allowTaggingInSendAndCorrect`, `allowVaulting`, `allowWetSigningOverride`, `allowedAddressBookAccess`, `allowedTemplateAccess`, `allowedToBeEnvelopeTransferRecipient`, `enableApiRequestLogging`, `enableRecipientViewingNotifications`, `enableSequentialSigningInterface`, `enableTransactionPointIntegration`, `powerFormRole`, `receiveCompletedSelfSignedDocumentsAsEmailLinks`, `useNewDocuSignExperienceInterface`, `useNewSendingInterface`, `vaultingMode` | Checked for type and published values, stored, returned, no effect. `docs/compat` lists each by name. |
+| Kept | `allowApiSequentialSigning`, `allowAutoTagging`, `allowDocuSignDesktopClient`, `allowSendersToSetRecipientEmailLanguage`, `allowESealRecipients`, `allowPowerFormsAdminToAccessAllPowerFormEnvelopes`, `allowSignerAttachments`, `allowSupplementalDocuments`, `allowTaggingInSendAndCorrect`, `allowVaulting`, `allowWetSigningOverride`, `allowedAddressBookAccess`, `allowedClickwrapsAccess`, `allowedTemplateAccess`, `allowedToBeEnvelopeTransferRecipient`, `canCreateWorkspaces`, `disableOtherActions`, `enableApiRequestLogging`, `enableRecipientViewingNotifications`, `enableSequentialSigningInterface`, `enableTransactionPointIntegration`, `powerFormRole`, `receiveCompletedSelfSignedDocumentsAsEmailLinks`, `supplementalDocumentsMustAccept`, `supplementalDocumentsMustRead`, `supplementalDocumentsMustView`, `useNewDocuSignExperienceInterface`, `useNewSendingInterface`, `vaultingMode` | Checked for type and published values, stored, returned, no effect. `docs/compat` lists each by name. |
 | Not offered | every other property of `accountRoleSettings`, with `accountManagementGranular` | `false`, `none`, empty and `null` are ignored; else `NOT_IMPLEMENTED_IN_THIS_RELEASE` names it. GET leaves them out. |
 
 A name that the spec file doesn't have is ignored (D-0005); the example's
