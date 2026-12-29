@@ -459,12 +459,13 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         let prepared = prepare_passwords(app, seed).await?;
         let mut tx = app.store.begin().await?;
         tx.lock_seed().await?;
-        let accounts = seed_accounts(&mut *tx, seed).await?;
+        let mut accounts = BTreeSet::new();
         let mut created = HashSet::new();
-        for &id in &accounts {
+        for id in seed_accounts(&mut *tx, seed).await? {
             if tx.get_account(id).await?.is_none() {
                 // Its rights row is created with the account.
                 let Some(a) = seed.accounts.iter().find(|a| a.id == id) else {
+                    // Someone may create it now, but then it isn't locked here.
                     continue;
                 };
                 if tx
@@ -481,6 +482,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
                 }
             }
             tx.change_rights(id).await?;
+            accounts.insert(id);
         }
 
         for id in seed_users(seed) {
@@ -595,7 +597,7 @@ pub async fn apply_seed(app: &App, seed: &SeedFile) -> Result<SeedReport, SeedEr
         if tx.get_user(m.user).await?.is_none() {
             return Err(unknown("the user"));
         }
-        if tx.get_account(m.account).await?.is_none() {
+        if !accounts.contains(&m.account) {
             return Err(unknown("the account"));
         }
         let members = tx.memberships_any_status(m.user).await?;

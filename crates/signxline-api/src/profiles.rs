@@ -199,6 +199,12 @@ pub(crate) struct Options {
 }
 
 impl Options {
+    /// As published, only the list counts users.
+    fn of_one(mut self) -> Self {
+        let metadata = self.has("metadata");
+        self.include = if metadata { "metadata" } else { "" }.into();
+        self
+    }
     fn has(&self, key: &str) -> bool {
         self.include.split(',').any(|s| s.trim() == key)
     }
@@ -270,6 +276,7 @@ async fn read(
     id: Option<i64>,
 ) -> Result<Json<Value>, ApiError> {
     let Query(q) = q.map_err(|_| Invalid)?;
+    let q = if id.is_some() { q.of_one() } else { q };
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let rows = tx.profiles(caller.account.id).await.map_err(store_error)?;
     tx.rollback().await.map_err(store_error)?;
@@ -344,7 +351,7 @@ async fn write(
     q: Params,
     req: Request,
 ) -> Result<Value, ApiError> {
-    let Query(q) = q.map_err(|_| Invalid)?;
+    let q = q.map_err(|_| Invalid)?.0.of_one();
     let client_ip = client_ip(&req);
     let input = if req.method() == axum::http::Method::DELETE {
         None

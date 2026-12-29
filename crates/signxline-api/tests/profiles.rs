@@ -109,7 +109,7 @@ async fn the_published_example_works() {
         200,
     )
     .await;
-    assert_eq!(v["userCount"], "0");
+    assert!(v.get("userCount").is_none());
     assert_eq!(v["settings"]["useNewDocuSignExperienceInterface"], "false");
     assert_eq!(
         v["settings"]["allowApiAccessMetadata"]["rights"],

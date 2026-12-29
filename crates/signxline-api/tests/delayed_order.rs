@@ -10,7 +10,7 @@ use signxline_core::{EnvelopeId, envelope::EnvelopeStatus, mail::MailKind};
 use signxline_store::{DueRow, WorkflowRow};
 use time::Duration;
 
-on_both_databases! {first_gate_cancelled, first_order, past_date, bad_rules, delay_retime, retime_race, future_edits, held_expiry, voided, routing_goes_on_after_the_sender_left, after_schedule,}
+on_both_databases! {first_gate_of_a_disabled_sender, first_gate_without_the_right, first_order, past_date, bad_rules, delay_retime, retime_race, future_edits, held_expiry, voided, routing_goes_on_after_the_sender_left, after_schedule,}
 
 const FROZEN: &str = "WORKFLOW_UPDATE_NOT_ALLOWED";
 const INVALID: &str = "INVALID_REQUEST_PARAMETER";
@@ -332,22 +332,28 @@ async fn voided() {
     assert!(got["currentWorkflowStepId"].is_null());
 }
 
-async fn first_gate_cancelled() {
-    for disabled in [true, false] {
-        let e = env().await;
-        let id = waiting(&e, delay("1:00:00")).await;
-        gates::sender(&e, disabled, false).await;
-        e.clock.advance(HOUR);
-        run(&e, &timers(&e).await[0]).await;
-        gates::cancelled(&e, id, disabled).await;
-        gates::sender(&e, disabled, true).await;
-        let sent = put(&e, id, &json!({"status":"sent"})).await;
-        assert_eq!(sent.0, 200, "{sent:?}");
-        assert_eq!(policy(&e, id).await.phase, "waiting");
-        e.clock.advance(HOUR);
-        run(&e, &timers(&e).await[0]).await;
-        assert_eq!(invitations(&e), 1);
-    }
+async fn first_gate_of_a_disabled_sender() {
+    first_gate(true).await;
+}
+
+async fn first_gate_without_the_right() {
+    first_gate(false).await;
+}
+
+async fn first_gate(disabled: bool) {
+    let e = env().await;
+    let id = waiting(&e, delay("1:00:00")).await;
+    gates::sender(&e, disabled, false).await;
+    e.clock.advance(HOUR);
+    run(&e, &timers(&e).await[0]).await;
+    gates::cancelled(&e, id, disabled).await;
+    gates::sender(&e, disabled, true).await;
+    let sent = put(&e, id, &json!({"status":"sent"})).await;
+    assert_eq!(sent.0, 200, "{sent:?}");
+    assert_eq!(policy(&e, id).await.phase, "waiting");
+    e.clock.advance(HOUR);
+    run(&e, &timers(&e).await[0]).await;
+    assert_eq!(invitations(&e), 1);
 }
 
 async fn routing_goes_on_after_the_sender_left() {

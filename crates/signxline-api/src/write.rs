@@ -2094,6 +2094,16 @@ where
             return Ok(Pass::Done(change.value));
         }
     }
+    // Somebody else may send the draft, but it goes out in its sender's name.
+    if let Some(held) = &authority
+        && fresh.envelope.status == EnvelopeStatus::Created
+        && change.state.status.is_open()
+        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id)
+            .await?
+            .is_some()
+    {
+        return Err(ApiError::UserLacksPermissions.into());
+    }
     let trial = change.trial_mode(fresh.envelope.status);
     let decision = decide(&mut *tx, target, &fresh, &mut change).await?;
     let envelope = change.envelope(&fresh.envelope, target.now);

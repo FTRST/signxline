@@ -10,7 +10,7 @@ use signxline_store::WorkflowRow;
 use std::sync::atomic::Ordering;
 use time::Duration;
 
-on_both_databases! {first_gate_cancelled, first_pause, whole_reset, resume_conflict, next_hold, next_send, bin_armed, define_and_send, step_routes, refused_edits, included, sender_gone, restricted_pause,}
+on_both_databases! {first_gate_of_a_disabled_sender, first_gate_without_the_right, first_pause, whole_reset, resume_conflict, next_hold, next_send, bin_armed, define_and_send, step_routes, refused_edits, included, sender_gone, restricted_pause,}
 
 const PUT: (&str, Method) = ("Envelopes_PutEnvelope", Method::PUT);
 const WORKFLOW: &str = "/workflow";
@@ -446,30 +446,42 @@ async fn included() {
     );
 }
 
-/// An admin can release a routing step after the sender leaves.
-async fn first_gate_cancelled() {
-    for disabled in [true, false] {
-        let e = env().await;
-        let t = e.token_a(&e.sender_a).await;
-        let id = e
-            .create_envelope(&t, &body("sent", json!({"workflowSteps":[step(1)]})))
-            .await;
-        gates::sender(&e, disabled, false).await;
-        let admin = e.token_a(&e.admin_a).await;
-        let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
-        assert_eq!(got.0, 200, "{got:?}");
-        gates::cancelled(&e, id, disabled).await;
-        gates::sender(&e, disabled, true).await;
-        let sent = put(&e, id, "", &json!({"status":"sent"})).await;
-        assert_eq!(sent.0, 200, "{sent:?}");
-        assert_eq!(policy(&e, id).await.phase, "waiting");
-        let admin = e.token_a(&e.admin_a).await;
-        let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
-        assert_eq!(got.0, 200, "{got:?}");
-        assert_eq!(invitations(&e), 1);
-    }
+async fn first_gate_of_a_disabled_sender() {
+    first_gate(true).await;
 }
 
+async fn first_gate_without_the_right() {
+    first_gate(false).await;
+}
+
+async fn first_gate(disabled: bool) {
+    let e = env().await;
+    let t = e.token_a(&e.sender_a).await;
+    let id = e
+        .create_envelope(&t, &body("sent", json!({"workflowSteps":[step(1)]})))
+        .await;
+    gates::sender(&e, disabled, false).await;
+    let admin = e.token_a(&e.admin_a).await;
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
+    assert_eq!(got.0, 200, "{got:?}");
+    gates::cancelled(&e, id, disabled).await;
+    // Nor can an admin send the draft in their name.
+    let admin = e.token_a(&e.admin_a).await;
+    let send = json!({"status":"sent"});
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&send)).await;
+    assert_eq!(got.0, 403, "{got:?}");
+    assert_eq!(policy(&e, id).await.phase, "draft");
+    gates::sender(&e, disabled, true).await;
+    let sent = put(&e, id, "", &json!({"status":"sent"})).await;
+    assert_eq!(sent.0, 200, "{sent:?}");
+    assert_eq!(policy(&e, id).await.phase, "waiting");
+    let admin = e.token_a(&e.admin_a).await;
+    let got = e.on_envelope(PUT, id, "", &admin, Some(&resume())).await;
+    assert_eq!(got.0, 200, "{got:?}");
+    assert_eq!(invitations(&e), 1);
+}
+
+/// An admin can release a routing step after the sender leaves.
 async fn sender_gone() {
     let e = env().await;
     let t = e.token_a(&e.sender_a).await;
