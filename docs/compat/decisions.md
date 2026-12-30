@@ -4132,3 +4132,24 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   recipient or the group's. The certificate adds the group's name. The trail names the
   member whose link was used, and records each taking, giving back and lapse.
   When the envelope ends, `signingGroupUsers` is kept as it was.
+
+## D-0440: Original agreements and the sender's notice
+
+- **Basis:** [Plan 4.4](../superpowers/specs/2026-12-30-signxline-plan-4.4-starter-library-design.md)
+  and D-0224.
+- **Decision:** We wrote the library texts for signxline under Apache-2.0.
+  None adapts another form. Each file warns the sender that the template
+  is not legal advice and says what to check. The index repeats the warning.
+  The notice stays out of the signed pages. The maintainer will arrange
+  legal review before 1.0.
+
+## D-0441: Scope of the starter library
+
+- **Basis:** Plan 4.4, sections 3 and 4.
+- **Decision:** The [library](../../templates/README.md) covers mutual and
+  one-way confidentiality, independent work, a job under an existing
+  agreement, a job offer, adult media permission, a used item sale and
+  a change to a signed agreement. The files use US English and Letter
+  paper and also fit A4. They leave local rules to the people reviewing
+  the agreement. They exclude media permission for children, land sales
+  and vehicles that need an official form. The editor will handle selection.

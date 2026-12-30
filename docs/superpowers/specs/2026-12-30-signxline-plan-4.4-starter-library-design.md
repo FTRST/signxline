@@ -44,7 +44,7 @@ how the editor gets them.
 | `contractor-agreement` | Work by an independent contractor | Client, Contractor |
 | `statement-of-work` | One job under an agreement that exists already | Client, Provider |
 | `offer-letter` | Offering someone a job | Employer, Candidate |
-| `media-release` | Using photos or recordings of an adult | Person, Organisation |
+| `media-release` | Using photos or recordings of an adult | Person, Organization |
 | `bill-of-sale` | Selling a used thing between two people | Seller, Buyer |
 | `contract-amendment` | Changing an agreement that both signed | Party A, Party B |
 
@@ -80,7 +80,7 @@ how the editor gets them.
 
 In `crates/signxline-templates/tests/library.rs`, for every file of the folder:
 
-- it parses and equals what `to_json` writes, so edits stay small;
+- it has the content that `to_json` writes, with a line for each field, so that edits can be reviewed;
 - it has the sentence of §4 in `notice`, the language, and every rule on spots;
 - every declared blank and role is used;
 - with the values of `tests/files/library/NAME.json`, and with the longest names a

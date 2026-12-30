@@ -77,6 +77,8 @@ Signing works from `v0.1.0-rc.2` on; `v0.1.0-rc.1` has no signing page.
 - Plan 2.5 (workflows) is built, for the API: pauses, planned and delayed sends,
   reminders and deadlines, conditional signers, signing in person, documents that
   only some recipients see, and bulk sending. The pages for it are other plans.
+- Plan 4.4 adds eight [starter agreements](templates/README.md).
+  No lawyer has reviewed these texts yet.
 - Plan 2.2 (the template format) is built. Contracts with blanks, tables and places
   to sign are files that people can read and write; a library turns them into
   tagged PDFs with their fields. The [guide](docs/template-format/README.md) has an

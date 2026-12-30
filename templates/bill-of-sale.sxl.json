@@ -1,0 +1,358 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Bill of sale for a used item",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "seller",
+      "name": "Seller"
+    },
+    {
+      "id": "buyer",
+      "name": "Buyer"
+    }
+  ],
+  "variables": [
+    {
+      "id": "seller",
+      "label": "Seller name",
+      "help": "Give the full name of the person. Example: Ira Cole",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "buyer",
+      "label": "Buyer name",
+      "help": "Give the full name of the person. Example: Jo Park",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "item",
+      "label": "Used item",
+      "help": "Describe the item so the buyer can recognize it. Example: an oak desk with three drawers",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "condition",
+      "label": "Condition",
+      "help": "Describe wear and known defects. Example: a scratch on top and a loose handle",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "price",
+      "label": "Price",
+      "help": "Give the total and currency. Example: USD 125",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "method",
+      "label": "Payment method",
+      "help": "Say how the buyer will pay. Example: cash",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "meeting",
+      "label": "Pickup",
+      "help": "Give the day, time and place. Example: noon on June 5, 2027 at Elm Market",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "law",
+      "label": "Governing law",
+      "help": "Name the state or country whose law both sides choose. Example: Oregon",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Check ownership, condition and payment. Exclude land and vehicles that require an official form.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Bill of sale for a used item"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Seller: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "seller"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Buyer: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "buyer"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "The item"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The Seller owns the following item and has the right to sell it: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "item"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Known wear or damage: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "condition"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "At pickup"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Pickup time and place: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "meeting"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Both must meet at pickup. The Seller must let the Buyer inspect the item before payment. If the item differs from the description, the Buyer may cancel the sale."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Price: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "price"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Payment method: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "method"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the Buyer cancels after inspection, neither person has to complete the exchange. Otherwise, the Buyer must pay in full by the listed method at pickup. The Seller must hand over the item at the same time. The Buyer then owns it."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If either person misses pickup or fails to pay or hand over the item as required, the other may cancel right away. If the sale is canceled, each must immediately return anything received."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Law both sides choose for this agreement: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "law"
+            }
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Seller: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "seller"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "seller_sign",
+                  "kind": "sign",
+                  "role": "seller"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "seller_date",
+                  "kind": "date",
+                  "role": "seller"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Buyer: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "buyer"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "buyer_sign",
+                  "kind": "sign",
+                  "role": "buyer"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "buyer_date",
+                  "kind": "date",
+                  "role": "buyer"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

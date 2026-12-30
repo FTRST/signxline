@@ -53,6 +53,9 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- Eight [starter agreements](templates/README.md) with sample values to try
+  on Letter or A4 paper. No lawyer has reviewed these texts yet.
+
 - **Brands.** Give mails and the signing page your name, logo and colours.
   Add links and landing pages to the signing page. Choose a brand for one
   envelope, a template or the whole account.
