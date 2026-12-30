@@ -99,3 +99,30 @@ test("lists keep their levels, <pre> its spaces, and a wide table scrolls by key
   await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
   await audit(page);
 });
+
+test("Finish stays where it is while the signature's image loads", async ({ page, server }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(await (await server.send({ html: source("en") })).mail());
+  await review(page);
+  const text = page.locator("[data-reflow='1']");
+  await text.getByRole("textbox").fill("Lisbon");
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/signatures\/[0-9a-f-]{36}$/, async route => {
+    await held;
+    await route.fallback();
+  });
+  await text.getByRole("button", { name: /^Sign / }).click();
+  await page.getByLabel("Your name").fill("Test Signer");
+  await button(page, "Adopt").click();
+  const image = text.locator("img");
+  await expect(image).toBeAttached();
+  await expect(page.getByRole("status").filter({ hasText: "Saved" })).toBeVisible();
+  const loaded = () => image.evaluate((e: HTMLImageElement) => e.naturalWidth > 0);
+  const place = () => button(page, "Finish").boundingBox();
+  expect(await loaded()).toBe(false);
+  const before = await place();
+  release();
+  await expect.poll(loaded).toBe(true);
+  expect(await place()).toEqual(before);
+});
