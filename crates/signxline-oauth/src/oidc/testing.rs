@@ -57,7 +57,7 @@ impl Settings {
         self.header["alg"] = json!("RS256");
         self.rsa = Some(key);
     }
-    fn token(&self) -> Value {
+    pub(super) fn token(&self) -> Value {
         if let Some(v) = &self.token_response {
             return v.clone();
         }
@@ -86,7 +86,7 @@ impl Settings {
         if self.corrupt {
             sig[0] ^= 1;
         }
-        json!({"access_token":"discard","id_token":format!("{msg}.{}",B64.encode(sig))})
+        json!({"access_token":"discard","token_type":"Bearer","id_token":format!("{msg}.{}",B64.encode(sig))})
     }
 }
 #[derive(Clone)]

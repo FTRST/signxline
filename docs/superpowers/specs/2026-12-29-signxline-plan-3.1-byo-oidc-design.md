@@ -81,7 +81,7 @@ signxline.
    redirects to the provider's `authorization_endpoint` with
    `response_type=code`, `scope=openid email`, `state`, `nonce` and an S256
    challenge.
-3. `GET /oauth/oidc/callback` checks, before any request to the provider: `state`, the
+3. `GET /oauth/oidc/callback` checks, before the provider gets the code: `state`, the
    cookie, the live request bound to it, and `iss` (it must be the issuer if it is there,
    and must be there if the provider's metadata promises it). Then it claims the attempt
    by deleting it. Of two callbacks one gets it; the other, and any later one, is refused.
@@ -129,13 +129,14 @@ from a limit per client address, `login_per_minute`, of its own.
 - Metadata is kept for an hour and keys for an hour. A `kid` that isn't known fetches the
   keys again, at most once a minute. One fetch runs at a time; the others wait for it and
   share its result, also a failure. After a failure no fetch starts for 5 seconds. A
-  callback has 20 seconds in all. These are kept by each process for itself.
+  callback has 20 seconds for all that it asks the provider. These are kept by each process for itself.
 - The ID token: at most 16 KiB; `alg` RS256 or ES256, never by what the token's key says
   but by the key's type; RSA keys of 2048 to 8192 bits; a key with `use` other than `sig`
   is passed over; unknown `crit` is refused. Without a `kid`, only a set with one usable
-  key works. `iss` equal; `aud` the client ID or a list with it, and with more than one
-  audience `azp` is the client ID; `azp`, if there, is the client ID; `exp` and `iat` with
+  key works. `iss` equal; `aud` the client ID alone, also as a list of one, since no
+  other audience is trusted; `azp`, if there, is the client ID; `exp` and `iat` with
   60 seconds of difference; `nonce` equal in constant time; `sub` 1 to 255 characters.
+- The token answer has an `access_token`, the `token_type` Bearer and no `error`.
 - The access token is dropped unused. No refresh token is asked for.
 
 Any failure here is one page, `502`, "Sign-in with *name* did not work. Try again later."

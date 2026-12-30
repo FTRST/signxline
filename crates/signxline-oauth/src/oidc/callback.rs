@@ -113,7 +113,6 @@ async fn ask(state: &OAuthState, b: &Browser, deadline: Instant) -> Result<Answe
             &verifier,
             &Expect {
                 nonce: &nonce,
-                now: state.clock.now(),
                 signed_in_after: force,
             },
         )

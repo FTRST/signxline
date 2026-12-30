@@ -2230,9 +2230,11 @@ impl Tx for PgTx {
         binding: [u8; 32],
         now: OffsetDateTime,
     ) -> Result<Option<LoginSession>, StoreError> {
+        // PostgreSQL locks in the order of the clauses. The user comes first, as
+        // where a user's sessions are ended.
         let q = sqlx::query(
             "SELECT l.* FROM login_session l JOIN app_user u ON u.id = l.user_id
-             WHERE l.session_hash = $1 AND l.expires_at > $2 FOR UPDATE OF l FOR SHARE OF u",
+             WHERE l.session_hash = $1 AND l.expires_at > $2 FOR SHARE OF u FOR UPDATE OF l",
         )
         .bind(binding.to_vec())
         .bind(now);

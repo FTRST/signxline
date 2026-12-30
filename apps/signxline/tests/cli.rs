@@ -1397,7 +1397,23 @@ fn unlink_ends_sessions() {
         String::from_utf8(out.stdout).unwrap()
     };
     run("list", &s.user, true);
+    let lasts = |after: time::Duration| {
+        let at = time::OffsetDateTime::now_utc() + after;
+        s.store(async |store| {
+            let mut tx = store.begin().await.unwrap();
+            let live = tx.take_identity_permit(user, at).await.unwrap();
+            tx.rollback().await.unwrap();
+            live
+        })
+    };
+    let hour = time::Duration::HOUR;
     run("allow", &s.user, true);
+    assert!(lasts(hour * 24 * 14 - hour) && !lasts(hour * 24 * 14 + hour));
+    let days = [
+        "user", "identity", "allow", "--user", &s.user, "--days", "3",
+    ];
+    ok(&s.cfg, &days);
+    assert!(lasts(hour * 24 * 3 - hour) && !lasts(hour * 24 * 3 + hour));
     run("link", &s.user, false);
     run("unlink", &s.user, false);
     assert!(ok(&s.cfg, &["user", "identity", "allow", "--all"]).contains('1'));

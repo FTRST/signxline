@@ -8,7 +8,6 @@ use time::OffsetDateTime;
 
 pub struct Expect<'a> {
     pub nonce: &'a str,
-    pub now: OffsetDateTime,
     pub signed_in_after: Option<OffsetDateTime>,
 }
 pub struct Claims {
@@ -72,17 +71,20 @@ impl Client {
             return Err(IdToken("issuer"));
         }
         let id = self.config.client_id.as_str();
-        let many = match &c["aud"] {
-            Value::String(a) if a == id => false,
-            Value::Array(a) if a.iter().all(Value::is_string) && a.iter().any(|v| v == id) => {
-                a.len() > 1
-            }
-            _ => return Err(IdToken("audience")),
+        // No other audience is trusted.
+        let ours = match &c["aud"] {
+            Value::String(a) => a == id,
+            Value::Array(a) => !a.is_empty() && a.iter().all(|v| v == id),
+            _ => false,
         };
-        if (many || c.get("azp").is_some()) && c["azp"] != id {
+        if !ours {
+            return Err(IdToken("audience"));
+        }
+        if c.get("azp").is_some_and(|azp| azp != id) {
             return Err(IdToken("party"));
         }
-        let now = expect.now.unix_timestamp();
+        // Read after the exchange and the keys, which take time.
+        let now = self.clock.now().unix_timestamp();
         if c["exp"].as_i64().is_none_or(|exp| exp <= now - 60)
             || c["iat"].as_i64().is_none_or(|iat| iat > now + 60)
         {

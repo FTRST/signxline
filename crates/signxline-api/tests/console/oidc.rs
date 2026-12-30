@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::Env;
 use signxline_oauth::oidc::{
     OidcConfig,
@@ -22,9 +23,48 @@ on_both_databases! {
  provider_wins,
 }
 
+/// Ending a user's sessions and holding one of them lock in the same order.
+#[tokio::test]
+async fn postgres_unlink_beside_held_login() {
+    common::on_postgres(async {
+        let e = env().await;
+        let session = login_cookie(&e, Duration::hours(1)).await;
+        let hash = random::hash(session.split_once('=').unwrap().1);
+        let pool = sqlx::PgPool::connect(&common::POSTGRES.with(Clone::clone))
+            .await
+            .unwrap();
+        let mut unlink = pool.begin().await.unwrap();
+        let pid: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM app_user WHERE id=$1 FOR UPDATE")
+                .bind(e.sender_a.id.to_string())
+                .fetch_one(&mut *unlink)
+                .await
+                .unwrap();
+        let mut hold = std::pin::pin!(async {
+            let mut tx = e.store.begin().await.unwrap();
+            tx.hold_console_login(hash, e.clock.now()).await.unwrap()
+        });
+        blocked(&pool, pid, hold.as_mut()).await;
+        let (held, ()) = tokio::join!(hold, async {
+            let ended = sqlx::query("DELETE FROM login_session WHERE user_id=$1")
+                .bind(e.sender_a.id.to_string())
+                .execute(&mut *unlink)
+                .await
+                .unwrap();
+            assert_eq!(ended.rows_affected(), 1);
+            unlink.commit().await.unwrap();
+        });
+        assert!(held.is_none());
+    })
+    .await;
+}
+
 const EMAIL: &str = "invited@example.org";
 struct Flow {
     app: Router,
+    /// Another process of the server, which takes the callback.
+    other: Router,
+    challenge: String,
     p: Provider,
     pre: String,
     path: String,
@@ -34,43 +74,53 @@ impl Flow {
         Self::configured(e, email, true).await
     }
     async fn configured(e: &Env, email: &str, password_login: bool) -> Self {
-        let mut state = common::oauth_state(e.api.store.clone(), e.ring.clone(), e.clock.clone());
-        Arc::get_mut(&mut state).unwrap().oidc = Some(Arc::new(
-            OidcConfig {
-                name: "Test & Co".into(),
-                password_login,
-                issuer: ISSUER.into(),
-                client_id: ID.into(),
-                client_secret: Some(Secret("secret".into())),
-                ..Default::default()
-            }
-            .check(false, Some(&"https://auth.example".parse().unwrap()))
-            .unwrap(),
-        ));
         let p = Provider::default();
-        let app = signxline_oauth::router(state.clone())
-            .merge(signxline_oauth::console::login_router(state))
-            .layer(axum::Extension(p.clone()));
-        let page = send(&app, "/console/login", "", None, None).await;
-        let policy = page.headers()["content-security-policy"].to_str().unwrap();
-        assert!(policy.contains("form-action 'self';") && !policy.contains(ISSUER));
-        let pre = cookie(&page, "signxline_pre=")
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let html =
-            String::from_utf8(to_bytes(page.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
-        assert!(html.contains("Continue with Test &amp; Co"));
-        assert_eq!(html.contains("name=\"password\""), password_login);
-        let url = html
-            .split("href=\"")
-            .find(|s| s.starts_with("/oauth/oidc/start?request_id="))
-            .unwrap()
-            .split('"')
-            .next()
-            .unwrap();
-        let r = send(&app, url, &pre, None, None).await;
+        let process = || {
+            let mut state =
+                common::oauth_state(e.api.store.clone(), e.ring.clone(), e.clock.clone());
+            Arc::get_mut(&mut state).unwrap().oidc = Some(Arc::new(
+                OidcConfig {
+                    name: "Test & Co".into(),
+                    password_login,
+                    issuer: ISSUER.into(),
+                    client_id: ID.into(),
+                    client_secret: Some(Secret("secret".into())),
+                    ..Default::default()
+                }
+                .check(false, Some(&"https://auth.example".parse().unwrap()))
+                .unwrap(),
+            ));
+            signxline_oauth::router(state.clone())
+                .merge(signxline_oauth::console::login_router(state))
+                .layer(axum::Extension(p.clone()))
+        };
+        let (app, other) = (process(), process());
+        // The other one asks for the metadata now, not behind a closed gate.
+        let mut begun = None;
+        for app in [&other, &app] {
+            let page = send(app, "/console/login", "", None, None).await;
+            let policy = page.headers()["content-security-policy"].to_str().unwrap();
+            assert!(policy.contains("form-action 'self';") && !policy.contains(ISSUER));
+            let pre = cookie(&page, "signxline_pre=")
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let html =
+                String::from_utf8(to_bytes(page.into_body(), 1 << 20).await.unwrap().to_vec())
+                    .unwrap();
+            assert!(html.contains("Continue with Test &amp; Co"));
+            assert_eq!(html.contains("name=\"password\""), password_login);
+            let url = html
+                .split("href=\"")
+                .find(|s| s.starts_with("/oauth/oidc/start?request_id="))
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            begun = Some((send(app, url, &pre, None, None).await, pre));
+        }
+        let (r, pre) = begun.unwrap();
         let params = url::Url::parse(r.headers()["location"].to_str().unwrap())
             .unwrap()
             .query_pairs()
@@ -84,10 +134,26 @@ impl Flow {
             s.claims["exp"] = json!(now + 3600);
         });
         let path = format!("/oauth/oidc/callback?state={}&code=secret", params["state"]);
-        Self { app, p, pre, path }
+        Self {
+            app,
+            other,
+            challenge: params["code_challenge"].clone(),
+            p,
+            pre,
+            path,
+        }
     }
     async fn run(&self) -> Response {
-        send(&self.app, &self.path, &self.pre, None, None).await
+        let r = send(&self.other, &self.path, &self.pre, None, None).await;
+        self.p.edit(|s| {
+            for r in s.requests.iter().filter(|r| r.url().path() == "/token") {
+                let form = url::form_urlencoded::parse(r.body().unwrap().as_bytes().unwrap())
+                    .collect::<std::collections::HashMap<_, _>>();
+                let hash = URL_SAFE_NO_PAD.encode(random::hash(&form["code_verifier"]));
+                assert_eq!(hash, self.challenge);
+            }
+        });
+        r
     }
     async fn during(&self, job: impl Future<Output = ()>) -> Response {
         let start = Arc::new(Notify::new());

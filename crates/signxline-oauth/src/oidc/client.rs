@@ -29,9 +29,16 @@ pub struct Ask<'a> {
     pub challenge: &'a str,
     pub prompt_login: bool,
 }
-#[derive(Deserialize)]
 pub struct Tokens {
     pub(super) id_token: String,
+}
+/// The token endpoint's answer. The access token must be there but isn't used.
+#[derive(Deserialize)]
+struct Answer {
+    id_token: String,
+    access_token: String,
+    token_type: String,
+    error: Option<serde::de::IgnoredAny>,
 }
 pub struct Metadata {
     authorization: Url,
@@ -141,7 +148,7 @@ impl<T: Send + Sync + 'static> Cache<T> {
 #[derive(Clone)]
 pub struct Client {
     pub(super) config: Arc<Oidc>,
-    clock: Arc<dyn Clock>,
+    pub(super) clock: Arc<dyn Clock>,
     http: reqwest::Client,
     metadata: Arc<Mutex<Cache<Metadata>>>,
     keys: Arc<Mutex<Cache<Keys>>>,
@@ -279,7 +286,16 @@ impl Client {
                 OidcError::Token,
             )
             .await?;
-        serde_json::from_slice(&body).map_err(|_| OidcError::Token)
+        let answer: Answer = serde_json::from_slice(&body).map_err(|_| OidcError::Token)?;
+        if answer.error.is_some()
+            || answer.access_token.is_empty()
+            || !answer.token_type.eq_ignore_ascii_case("bearer")
+        {
+            return Err(OidcError::Token);
+        }
+        Ok(Tokens {
+            id_token: answer.id_token,
+        })
     }
     /// Task 4 supplies a deadline measured from callback entry, including
     /// checks and the attempt claim. Dropping a waiter leaves shared work alive.

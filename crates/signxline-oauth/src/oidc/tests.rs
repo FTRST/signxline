@@ -16,7 +16,6 @@ async fn check(c: &Client) -> Result<Claims, OidcError> {
         &t,
         &Expect {
             nonce: "nonce",
-            now: OffsetDateTime::UNIX_EPOCH,
             signed_in_after: Some(OffsetDateTime::UNIX_EPOCH),
         },
     )
@@ -45,17 +44,16 @@ async fn signed_cases() {
         check(&c).await.unwrap();
     }
     p.edit(|s| s.claims["aud"] = json!([ID, "other"]));
+    assert!(matches!(
+        check(&c).await,
+        Err(OidcError::IdToken("audience"))
+    ));
+    p.edit(|s| {
+        s.claims["aud"] = json!(ID);
+        s.claims.as_object_mut().unwrap().remove("azp");
+    });
     check(&c).await.unwrap();
-    for field in [
-        "azp",
-        "auth_time",
-        "exp",
-        "iat",
-        "nonce",
-        "sub",
-        "iss",
-        "aud",
-    ] {
+    for field in ["auth_time", "exp", "iat", "nonce", "sub", "iss", "aud"] {
         let old = p.edit(|s| s.claims.as_object_mut().unwrap().remove(field).unwrap());
         assert!(check(&c).await.is_err(), "{field}");
         p.edit(|s| s.claims[field] = old);
@@ -158,6 +156,7 @@ async fn answers() {
 #[tokio::test]
 async fn rotation() {
     let (p, c, clock) = setup();
+    p.edit(|s| s.claims["exp"] = json!(7200));
     check(&c).await.unwrap();
     p.edit(|s| s.header["kid"] = json!("new"));
     for _ in 0..2 {
@@ -291,7 +290,6 @@ async fn callback_budget() {
         p.edit(|s| s.delay = Duration::from_secs(delay));
         let expect = Expect {
             nonce: "nonce",
-            now: OffsetDateTime::UNIX_EPOCH,
             signed_in_after: None,
         };
         let result = c.redeem(
@@ -321,6 +319,25 @@ async fn token_response_and_header() {
     ] {
         p.edit(|s| s.token_response = Some(v));
         assert!(check(&c).await.is_err());
+    }
+    let good = p.edit(|s| {
+        s.token_response = None;
+        s.token()
+    });
+    for (field, bad) in [
+        ("access_token", None),
+        ("access_token", Some(json!(""))),
+        ("token_type", None),
+        ("token_type", Some(json!("mac"))),
+        ("error", Some(json!("private"))),
+    ] {
+        let mut v = good.clone();
+        match bad {
+            Some(bad) => v[field] = bad,
+            None => drop(v.as_object_mut().unwrap().remove(field)),
+        }
+        p.edit(|s| s.token_response = Some(v));
+        assert_eq!(check(&c).await.err(), Some(OidcError::Token), "{field}");
     }
     p.edit(|s| {
         s.token_response = None;
@@ -400,7 +417,6 @@ async fn expired_callback_does_not_spend_code() {
             "proof",
             &Expect {
                 nonce: "nonce",
-                now: OffsetDateTime::UNIX_EPOCH,
                 signed_in_after: None,
             },
         )
@@ -479,7 +495,6 @@ async fn issuer_promise_and_normal_login() {
         &tokens,
         &Expect {
             nonce: "nonce",
-            now: OffsetDateTime::UNIX_EPOCH,
             signed_in_after: None,
         },
     )
@@ -500,4 +515,21 @@ async fn stops_at_first_excess_chunk() {
     )
     .await;
     assert!(matches!(result, Err(OidcError::Keys)));
+}
+/// The time that the exchange takes counts against the token.
+#[tokio::test]
+async fn expired_meanwhile() {
+    let (_, c, clock) = setup();
+    let tokens = c.exchange("code", "proof").await.unwrap();
+    let expect = Expect {
+        nonce: "nonce",
+        signed_in_after: None,
+    };
+    clock.advance(Duration::seconds(659));
+    c.claims(&tokens, &expect).await.unwrap();
+    clock.advance(Duration::SECOND);
+    assert!(matches!(
+        c.claims(&tokens, &expect).await,
+        Err(OidcError::IdToken("time"))
+    ));
 }
