@@ -169,6 +169,9 @@ impl Listed for RecipientInput {
     /// The guest is who signs: `name` and `email` say nothing here.
     fn in_person(mut self) -> Self {
         self.hosted = true;
+        self.phone_number = self
+            .phone_number
+            .filter(|v| crate::fields::asks(v).unwrap_or(true));
         self.name = self.signer_name.take();
         self.email = self.signer_email.take();
         self
@@ -206,6 +209,13 @@ pub struct RecipientRef {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientInput {
+    pub delivery_method: Option<String>,
+    pub phone_number: Option<Value>,
+    pub additional_notifications: Option<Vec<Value>>,
+    pub identity_verification: Option<Value>,
+    pub id_check_configuration_name: Option<String>,
+    pub sms_authentication: Option<Value>,
+    pub phone_authentication: Option<Value>,
     #[serde(default, deserialize_with = "opt_str_or_num")]
     pub signing_group_id: Option<String>,
     pub role_name: Option<String>,
@@ -295,6 +305,20 @@ impl RecipientInput {
         if !self.hosted {
             return Ok(());
         }
+        if self
+            .additional_notifications
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(ApiError::NotImplementedInThisRelease {
+                field: "additionalNotifications",
+            });
+        }
+        if self.phone_number.is_some() {
+            return Err(ApiError::NotImplementedInThisRelease {
+                field: "phoneNumber",
+            });
+        }
         match self.in_person_signing_type.as_deref() {
             None | Some("") => {}
             Some(way) if way.eq_ignore_ascii_case("inPersonSigner") => {}
@@ -358,6 +382,7 @@ pub struct EmailNotificationInput {
 /// `Secret(***)`) until the request hashes it.
 #[derive(Debug)]
 pub struct NewRecipient {
+    pub(crate) contact: crate::phone::Contact,
     pub group: Option<signxline_store::SigningGroupId>,
     group_name: String,
     group_users: Vec<signxline_store::Member>,
@@ -497,8 +522,13 @@ fn check_any(
     if input.hosted && slot == Some(recipient_id) {
         return Err(ApiError::InvalidRequestParameter);
     }
-    if input.require_id_lookup == Some(true) {
-        return Err(ApiError::InvalidRequestParameter);
+    let contact = crate::phone::Contact::read(&input)?;
+    if slot == Some(recipient_id)
+        && (contact.phone.is_some() || contact.also.is_some() || contact.check.is_some())
+    {
+        return Err(ApiError::InvalidParameterAt {
+            path: "conditionalRecipients".into(),
+        });
     }
     let name = input.name.unwrap_or_default();
     let role_name = input.role_name.filter(|s| !s.trim().is_empty());
@@ -506,9 +536,12 @@ fn check_any(
         return Err(ApiError::InvalidRequestParameter);
     }
     let email = input.email.unwrap_or_default();
-    let unknown =
-        (group.is_some() || role_name.is_some() || input.hosted || slot == Some(recipient_id))
-            && email.is_empty();
+    let unknown = (contact.phone.is_some()
+        || group.is_some()
+        || role_name.is_some()
+        || input.hosted
+        || slot == Some(recipient_id))
+        && email.is_empty();
     if !unknown && !email_is_valid(&email) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
@@ -534,6 +567,7 @@ fn check_any(
         HostOf::None
     };
     Ok(NewRecipient {
+        contact,
         group,
         group_name: String::new(),
         group_users: Vec::new(),
@@ -579,6 +613,8 @@ pub struct RecipientsResponse<R = RecipientResponse> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientResponse {
+    #[serde(flatten)]
+    contact: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_group_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -764,6 +800,7 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
         Some(_) => ((None, None), (name, email)),
     };
     Ok(RecipientResponse {
+        contact: crate::phone::show(row),
         signing_group_id: row.group_id().map(|id| id.0.to_string()),
         signing_group_users: row.group.as_ref().map(|g| {
             g.members
@@ -868,7 +905,7 @@ pub async fn add_recipients(
 ) -> Result<(StatusCode, Json<RecipientsResponse<RecipientItem>>), ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: RecipientsInput = read_recipients(req).await?;
+    let input: RecipientsInput = read_recipients(req, state.sms.is_some()).await?;
     let subject = (envelope_id, EnvelopeKind::Envelope);
     add_recipients_to(&state, &caller, subject, client_ip, input).await
 }
@@ -1386,7 +1423,7 @@ pub async fn update_recipients(
 ) -> Result<Json<RecipientsUpdateSummary>, ApiError> {
     let envelope_id = path_envelope_id(&params)?;
     let client_ip = client_ip(&req);
-    let input: RecipientsInput = read_recipients(req).await?;
+    let input: RecipientsInput = read_recipients(req, state.sms.is_some()).await?;
     let subject = (envelope_id, EnvelopeKind::Envelope);
     update_recipients_of(&state, &caller, subject, client_ip, input).await
 }
@@ -1586,10 +1623,13 @@ pub(crate) async fn remove_recipient_of(
 
 /// The recipients of a `POST` or `PUT`. A field of spec §8.8 that is not
 /// built is refused by name first.
-pub(crate) async fn read_recipients<T: RequestBody>(req: Request) -> Result<T, ApiError> {
+pub(crate) async fn read_recipients<T: RequestBody>(
+    req: Request,
+    sms: bool,
+) -> Result<T, ApiError> {
     let raw = optional_json_body(req).await?;
     let body = Body::new(&raw, T::CONTRACT)?;
-    check_recipients_fields_of(&body)?;
+    check_recipients_fields_of(&body, sms)?;
     body.parse_ordinary()
 }
 
@@ -1673,6 +1713,13 @@ fn new_row(
 ) -> Result<RecipientRow, ApiError> {
     let host = new.host()?;
     Ok(RecipientRow {
+        delivery: new.contact.delivery(),
+        access_result: None,
+        phone_result: None,
+        final_proof: None,
+        phone: new.contact.phone,
+        also: new.contact.also,
+        check: new.contact.check,
         group: new.group.map(|id| signxline_store::GroupPlace {
             id,
             name: new.group_name,
@@ -1723,6 +1770,7 @@ enum CodeChange {
 
 /// The fields of a recipient an update gives; `None` keeps the stored one.
 struct RecipientChange {
+    contact: crate::phone::Contact,
     group: Option<signxline_store::SigningGroupId>,
     role_name: Option<String>,
     /// Applied to a template's recipient only ([`changed_row`]).
@@ -1753,14 +1801,14 @@ fn check_change(
     let group = input.group(false)?;
     input.check_hosted()?;
     let hosted = input.hosted;
-    if input.require_id_lookup == Some(true) {
-        return Err(ApiError::InvalidRequestParameter);
-    }
+    let contact = crate::phone::Contact::read(&input)?;
     if input.name.as_ref().is_some_and(|n| n.trim().is_empty()) {
         return Err(ApiError::InvalidRequestParameter);
     }
     // A guest needs no address, so an empty one takes it away.
-    let usable = |e: &String| (hosted || group.is_some()) && e.is_empty() || email_is_valid(e);
+    let usable = |e: &String| {
+        (hosted || group.is_some() || contact.phone.is_some()) && e.is_empty() || email_is_valid(e)
+    };
     if input.email.as_ref().is_some_and(|e| !usable(e)) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
@@ -1782,6 +1830,7 @@ fn check_change(
         None => (None, None),
     };
     let change = RecipientChange {
+        contact,
         group,
         role_name: input.role_name,
         template_required: input.template_required,
@@ -1831,6 +1880,7 @@ impl RecipientChange {
     /// is not set here.
     fn applied_to(&self, row: &RecipientRow) -> RecipientRow {
         let mut next = row.clone();
+        self.contact.apply(&mut next);
         if let Some(id) = self.group
             && row.group_id() != Some(id)
         {
@@ -2290,6 +2340,9 @@ pub(crate) fn edit_people(
         if row.kind != kind || !seen.insert(recipient_id) {
             return Err(ApiError::InvalidRequestParameter);
         }
+        if row.phone.is_some() && input.email.as_deref() == Some("") && row.email.is_empty() {
+            input.email = None;
+        }
         let (mut own, _) = check_change(recipient_id, *input)?;
         if let Some(hash) = hash {
             own.access_code = CodeChange::Set(hash);
@@ -2390,6 +2443,7 @@ mod tests {
     #[test]
     fn recipient_response_debug_hides_tabs() {
         let recipient = RecipientResponse {
+            contact: serde_json::json!({}),
             signing_group_id: None,
             signing_group_name: None,
             signing_group_users: None,
@@ -2478,7 +2532,9 @@ mod tests {
             ),
             (
                 json!({"requireIdLookup": true}),
-                ApiError::InvalidRequestParameter,
+                ApiError::InvalidParameterAt {
+                    path: "requireIdLookup".into(),
+                },
             ),
             (
                 json!({"email": ""}),
@@ -2594,7 +2650,9 @@ mod tests {
                 json!({"recipientId": "1", "name": "A", "email": "a@example.test",
                            "requireIdLookup": "true"})
             ),
-            ApiError::InvalidRequestParameter
+            ApiError::InvalidParameterAt {
+                path: "requireIdLookup".into()
+            }
         );
     }
 

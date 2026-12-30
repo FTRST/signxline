@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-api", "crates/signxline-signing", "apps/signxline", "crates/signxline-fonts", "crates/signxline-seal", "crates/signxline-certificate", "crates/signxline-templates"]
+members = ["crates/signxline-core", "crates/signxline-pdf", "crates/signxline-store", "crates/signxline-oauth", "crates/signxline-apitool", "crates/signxline-connect", "crates/signxline-convert", "crates/signxline-mail", "crates/signxline-sms", "crates/signxline-api", "crates/signxline-signing", "apps/signxline", "crates/signxline-fonts", "crates/signxline-seal", "crates/signxline-certificate", "crates/signxline-templates"]
 exclude = ["spikes", "crates/signxline-api/fuzz", "crates/signxline-pdf/fuzz", "crates/signxline-templates/fuzz", "apps/desktop"]
 
 [workspace.package]
@@ -25,6 +25,7 @@ signxline-templates = { path = "crates/signxline-templates" }
 signxline-seal = { path = "crates/signxline-seal" }
 signxline-certificate = { path = "crates/signxline-certificate" }
 signxline-mail = { path = "crates/signxline-mail" }
+signxline-sms = { path = "crates/signxline-sms" }
 signxline-api = { path = "crates/signxline-api" }
 signxline-signing = { path = "crates/signxline-signing" }
 
@@ -77,6 +78,7 @@ thiserror = "2"
 url = "2.5"
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 sha2 = "0.11"
+phonenumber = "0.3.10"
 rand = "0.10"
 base64 = "0.23"
 icu_properties = "2"

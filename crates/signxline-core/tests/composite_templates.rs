@@ -607,3 +607,19 @@ fn signers_are_numbered_before_copies() {
     assert_eq!(recipients["signers"][0]["recipientId"], "1");
     assert_eq!(recipients["carbonCopies"][0]["recipientId"], "2");
 }
+
+#[test]
+fn joined_numbers_and_checks_must_agree() {
+    let person = |number: &str, workflow: &str| json!({"inlineTemplates":[inline("1",json!([{"roleName":"Client","name":"Jo","deliveryMethod":"SMS","phoneNumber":{"countryCode":"1","number":number},"identityVerification":{"workflowId":workflow}}]))]});
+    let request =
+        |n: &str, w: &str| json!({"compositeTemplates":[person("4155550100","a"),person(n,w)]});
+    assert_eq!(signers(&ok(request("415-555-0100", "a"))).len(), 1);
+    assert_eq!(
+        err(request("4155550101", "a")),
+        invalid("compositeTemplates[1].recipients.signers.phoneNumber")
+    );
+    assert_eq!(
+        err(request("4155550100", "b")),
+        invalid("compositeTemplates[1].recipients.signers.identityVerification")
+    );
+}

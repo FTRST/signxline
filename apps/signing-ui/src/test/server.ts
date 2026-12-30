@@ -6,7 +6,7 @@ import { createApp, h, type App, type Component } from "vue";
 import type { State } from "../api.ts";
 
 /** No answer is a lost connection. */
-type Reply = { status?: number; body?: unknown } | "offline";
+type Reply = { status?: number; body?: unknown; headers?: HeadersInit } | "offline";
 export type Answer = Reply | Promise<Reply>;
 
 export interface Call {
@@ -89,8 +89,8 @@ export function serve(...answers: Answer[] | [(call: Call) => Answer]): Call[] {
     if (answer === "offline") {
       throw new TypeError("Failed to fetch");
     }
-    const { status = 200, body } = answer;
-    return new Response(body === undefined ? null : JSON.stringify(body), { status });
+    const { status = 200, body, headers: responseHeaders } = answer;
+    return new Response(body === undefined ? null : JSON.stringify(body), { status, headers: responseHeaders });
   });
   return calls;
 }

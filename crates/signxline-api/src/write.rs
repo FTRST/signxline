@@ -213,6 +213,7 @@ pub enum Barred {
     Waiting,
     /// There is an access code, and the session has not given it.
     AccessCode,
+    Phone,
     /// A guest has not said yet that they are the one named.
     Guest,
 }
@@ -492,6 +493,7 @@ pub struct Fresh {
 /// What a signer may be told, by the first steps of the spec's table (Plan 1.5
 /// spec §6). Until they have given the code, nothing of the envelope is in it.
 pub enum SignerView {
+    Phone(crate::entry::phone::Challenge),
     Held,
     /// It isn't their turn: someone was put before them.
     Waiting,
@@ -721,6 +723,18 @@ impl Fresh {
                     .await
                     .map_err(store_error)?,
             },
+            Err(WriteError::Barred(Barred::Phone)) => {
+                let r = crate::entry::recipient(&mut *tx, &grant.at).await?;
+                SignerView::Phone(
+                    crate::entry::phone::challenge(
+                        &mut *tx,
+                        target.state,
+                        grant,
+                        r.check.as_ref().ok_or(ApiError::Internal)?,
+                    )
+                    .await?,
+                )
+            }
             Err(WriteError::Barred(Barred::Guest)) => {
                 let fresh = Fresh::read_held(&mut *tx, target).await?;
                 SignerView::Guest(in_person(signer_row(&fresh, grant)?)?)
@@ -748,6 +762,9 @@ impl Fresh {
         }
         if signer.access_code_hash.is_some() && !session.access_ok {
             return Err(WriteError::Barred(Barred::AccessCode));
+        }
+        if signer.check.is_some() && session.phone_proved_at.is_none() {
+            return Err(WriteError::Barred(Barred::Phone));
         }
         if signer
             .host
@@ -1985,7 +2002,7 @@ where
     }
 }
 
-async fn check_groups(
+async fn check_contacts(
     tx: &mut dyn Tx,
     state: &ApiState,
     fresh: &Fresh,
@@ -1995,6 +2012,23 @@ async fn check_groups(
     slot: Option<u32>,
 ) -> Result<(), ApiError> {
     let sending_now = fresh.envelope.status == EnvelopeStatus::Created && envelope.status.is_open();
+    let updated: BTreeSet<_> = recipients.updated.iter().map(|r| r.recipient_id).collect();
+    let unchanged = fresh
+        .recipients
+        .iter()
+        .filter(|old| !removed.contains(&old.recipient_id) && !updated.contains(&old.recipient_id));
+    let all = unchanged
+        .clone()
+        .chain(&recipients.updated)
+        .chain(&recipients.inserted);
+    if sending_now || !recipients.updated.is_empty() || !recipients.inserted.is_empty() {
+        crate::phone::validate(
+            all.clone(),
+            if sending_now { &[] } else { &fresh.recipients },
+            slot,
+            crate::account_settings::phones(tx, state, envelope.account_id).await?,
+        )?;
+    }
     if !fresh
         .recipients
         .iter()
@@ -2004,17 +2038,7 @@ async fn check_groups(
     {
         return Ok(());
     }
-    let updated: BTreeSet<_> = recipients.updated.iter().map(|r| r.recipient_id).collect();
-    let unchanged = fresh
-        .recipients
-        .iter()
-        .filter(|old| !removed.contains(&old.recipient_id) && !updated.contains(&old.recipient_id));
-    crate::signing_groups::unique(
-        unchanged
-            .clone()
-            .chain(&recipients.updated)
-            .chain(&recipients.inserted),
-    )?;
+    crate::signing_groups::unique(all)?;
     if sending_now {
         for id in unchanged.filter_map(RecipientRow::group_id) {
             crate::signing_groups::lookup(tx, state, envelope.account_id, id, true)
@@ -2066,6 +2090,15 @@ async fn send_refusal(
     sender: UserId,
     rows: &[RecipientRow],
 ) -> Result<Option<&'static str>, ApiError> {
+    if rows.iter().any(RecipientRow::has_phone) {
+        let (delivery, check) = crate::account_settings::phones(tx, state, lock.account()).await?;
+        if !delivery && rows.iter().any(|r| r.phone.is_some() || r.also.is_some()) {
+            return Ok(Some("SMS delivery is unavailable."));
+        }
+        if !check && rows.iter().any(|r| r.check.is_some()) {
+            return Ok(Some("Phone authentication is unavailable."));
+        }
+    }
     for id in rows.iter().filter_map(RecipientRow::group_id) {
         if let Err(reason) =
             crate::signing_groups::lookup(tx, state, lock.account(), id, true).await?
@@ -2429,7 +2462,7 @@ where
     let envelope = change.envelope(&fresh.envelope, target.now);
     let mut recipients = change.recipients(&fresh.recipients)?;
     let slot = crate::workflow::open_slot(&fresh.steps)?;
-    check_groups(
+    check_contacts(
         &mut *tx,
         target.state,
         &fresh,
@@ -2673,7 +2706,7 @@ where
         crate::visibility::after_edit(&mut *tx, target, &fresh, envelope.sent_at.is_none()).await?;
     }
     if let Some(signing) = &change.signing {
-        write_signing(&mut *tx, target, signing).await?;
+        write_signing(&mut *tx, target, signing, &recipients.updated).await?;
     }
     if clearing {
         let stored = prep.as_ref().unwrap_or(&fresh.prep);
@@ -2826,12 +2859,25 @@ async fn write_people(
     let mut images = Vec::new();
     for row in &fresh.recipients {
         let removed = gone.contains(&row.recipient_id);
-        let replaced = recipients.updated.iter().any(|new| {
-            new.recipient_id == row.recipient_id
-                && (new.name != row.name
-                    || new.email != row.email
-                    || new.group_id() != row.group_id()
-                    || new.client_user_id != row.client_user_id)
+        let updated = recipients
+            .updated
+            .iter()
+            .find(|new| new.recipient_id == row.recipient_id);
+        if let Some(old) = &row.also
+            && let Some(new) = updated
+            && new.also.as_ref().map(|p| &p.e164) != Some(&old.e164)
+        {
+            // Putting the number back later must not revive a waiting text.
+            tx.invalidate_texts(row.recipient_id_guid)
+                .await
+                .map_err(store_error)?;
+        }
+        let replaced = updated.is_some_and(|new| {
+            new.name != row.name
+                || new.number() != row.number()
+                || (row.phone.is_none() && new.email != row.email)
+                || new.group_id() != row.group_id()
+                || new.client_user_id != row.client_user_id
         });
         if removed || replaced {
             let at = RecipientAt {
@@ -3233,12 +3279,13 @@ async fn cancel_send(
     tell_sender(tx, target, mail::MailKind::NotSent).await
 }
 
-async fn tell_sender(
+pub(crate) async fn tell_sender(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     kind: mail::MailKind,
 ) -> Result<(), ApiError> {
     let row = MailRow {
+        channel: mail::Channel::Email,
         notice: None,
         carries_warning: false,
         id: Uuid::new_v4(),
@@ -3424,6 +3471,7 @@ async fn write_signing(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     signing: &SigningChange,
+    updated: &[RecipientRow],
 ) -> Result<(), WriteError> {
     let row = &signing.recipient;
     let grant = target
@@ -3447,6 +3495,20 @@ async fn write_signing(
         }
         done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
+    // Only the routed rows carry the result of this action.
+    if (row.check.is_some() || row.access_code_hash.is_some())
+        && updated.iter().any(|next| {
+            next.recipient_id_guid == grant.at.guid
+                && matches!(
+                    next.status,
+                    RecipientStatus::Completed | RecipientStatus::Declined
+                )
+        })
+    {
+        tx.keep_phone_proof(grant.session, &grant.at, None, true)
+            .await
+            .map_err(store_error)?;
+    }
     match signing.session {
         SessionChange::OwnCopy(hash) => {
             use signxline_store::{DownloadKind, DownloadSession, DownloadTarget};
@@ -3465,6 +3527,11 @@ async fn write_signing(
             })
             .await
             .map_err(store_error)?;
+            if row.check.is_some() {
+                tx.keep_phone_proof(grant.session, &grant.at, Some(hash), false)
+                    .await
+                    .map_err(store_error)?;
+            }
         }
         SessionChange::Keep => {}
         SessionChange::ReadOnly => done.push(tx.grant_read_only(&grant, idle, now).await),
@@ -3513,6 +3580,8 @@ pub(crate) async fn caused_mails(
             .group_id()
             .map(|g| format!("group:{}", g.0))
             .unwrap_or_else(|| row.host.as_ref().map_or(&row.email, |h| &h.email).clone()),
+        phone: row.number().map(str::to_owned),
+        also: row.also.as_ref().map(|p| p.e164.clone()),
         embedded: row.client_user_id.is_some(),
         invited_before,
     };
@@ -3557,15 +3626,18 @@ pub(crate) async fn caused_mails(
     for mail in mails {
         match mail.to {
             MailTo::Sender => deliveries.push((mail, MailTarget::Sender(envelope_id))),
-            MailTo::Recipient(id) => {
+            MailTo::Recipient(id) | MailTo::Text(id) => {
                 let r = rows
                     .iter()
                     .find(|r| r.recipient_id == id)
                     .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?;
-                for to in mails::targets(tx, r, mail.kind)
+                for (channel, to) in mails::targets(tx, r, mail.kind)
                     .await
                     .map_err(store_error)?
                 {
+                    if channel != mail.to.channel() {
+                        continue;
+                    }
                     if let MailTarget::Member(guid, m) = to
                         && matches!(mail.kind, mail::MailKind::Declined | mail::MailKind::Voided)
                         && !invited.contains(&(guid, Some(m)))
@@ -3610,11 +3682,12 @@ pub(crate) async fn queue_mails(
     for &(mail, to) in &mails {
         if late
             && mail.kind == mail::MailKind::Invitation
-            && let MailTo::Recipient(id) = mail.to
+            && let MailTo::Recipient(id) | MailTo::Text(id) = mail.to
         {
             warned.push(id);
         }
         let row = MailRow {
+            channel: mail.to.channel(),
             notice: None,
             carries_warning: late && mail.kind == mail::MailKind::Invitation,
             id: Uuid::new_v4(),
@@ -4784,6 +4857,13 @@ mod tests {
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
+            delivery: Default::default(),
+            access_result: None,
+            phone_result: None,
+            final_proof: None,
+            phone: None,
+            also: None,
+            check: None,
             group: None,
             template_required: None,
             envelope_id: EnvelopeId::new(),

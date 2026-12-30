@@ -1,6 +1,7 @@
 //! Storage for signxline: store traits, SQLite and PostgreSQL drivers,
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
+pub use signxline_core::mail::Channel;
 mod account_settings;
 mod blobs;
 mod brands;
@@ -28,9 +29,11 @@ pub use profiles::{PermissionProfile, ProfileTx};
 mod rights;
 pub use rights::{Builtin, Held, MemberStatus, Permission, Profile, RightsLock, RightsTx, Scope};
 mod oauth;
+mod phone;
 pub mod postgres;
 mod seal;
 mod signing;
+pub use phone::*;
 pub mod sqlite;
 #[cfg(feature = "storetest")]
 pub mod storetest;
@@ -63,10 +66,10 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentReflow, DocumentRow, EnvelopeFilter,
-    EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Purge, RecipientRow, ReflowKind,
-    ReflowSettings, SourceDocument, StoredReflow, TemplateFilter, TemplateOrder, TemplateRow,
-    Viewer,
+    AuditEventRow, CustomFieldRow, Delivery, DisclosureRow, DocumentReflow, DocumentRow,
+    EnvelopeFilter, EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Phone, PhoneCheck, Purge,
+    RecipientRow, ReflowKind, ReflowSettings, SourceDocument, StoredReflow, TemplateFilter,
+    TemplateOrder, TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -210,6 +213,7 @@ pub trait Tx:
     + RightsTx
     + ConnectTx
     + SigningTx
+    + PhoneTx
     + SealTx
     + CompletionTx
     + WorkflowTx

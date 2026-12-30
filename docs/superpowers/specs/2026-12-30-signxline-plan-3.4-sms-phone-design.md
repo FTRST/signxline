@@ -97,8 +97,8 @@ numbers in international form:
 |---|---|---|---|---|
 | Name | as today | as today | as today | as today |
 | Primary contact (email if delivered by email, else the number) | yes | yes | yes | on the changed way and on the other one, since their links end |
-| An additional number added or changed | no | no | no | only to that number |
-| Additional number removed | no | no | no | none; texts that wait are dropped |
+| An additional number added or changed | old texts only | old texts only | no | only to that number |
+| Additional number removed | old texts only | old texts only | no | none; texts that wait are dropped |
 | Check added, removed or changed | no | yes | as for an access code today | none |
 | The same number written another way | no | no | no | none |
 
@@ -135,13 +135,15 @@ of the sender aren't in it (doc). The name is the brand's or account's, shortene
 characters, and control characters and line breaks go. The link is
 the same kind as a mail's, one for each message. A message whose recipient or number changed
 is dropped up to the handing over; after that it may still arrive, and its link is dead.
+This includes signing and download links and the sessions opened from them.
+Restoring the number never restores them. Email access continues.
 
 ### 4.3 Outcome
 
 A refusal for good is told to the sender by mail as a bounced invitation is today, and the
 trail has it. `secondaryDeliveryStatus` says `optedout` if the provider said so, and
 `limitreached` after the 50 (published values). The provider keeps the list of people who
-opted out; we ask it each time and keep none, since we wouldn't learn that somebody came back.
+opted out; we ask it each time. A later accepted text clears the reported opt-out.
 
 An answer of the provider that comes later, such as "not delivered", isn't read: that needs an
 address for the provider to call. Ticket.

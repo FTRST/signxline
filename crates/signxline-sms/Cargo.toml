@@ -1,0 +1,27 @@
+[package]
+name = "signxline-sms"
+description = "signxline texts and calls: phone numbers and the providers that carry them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+phonenumber.workspace = true
+reqwest = { workspace = true, features = ["form", "json"] }
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+signxline-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+hyper.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

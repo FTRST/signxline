@@ -1,23 +1,19 @@
 <!-- Asks for the sender's code, or says until when none can be tried. -->
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { useWait } from "../deadline.ts";
+import { ref } from "vue";
 
 import { ApiError, getState, sendCode } from "../api.ts";
 import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 
 const { state, busy, run } = useSession();
+const waiting = useWait();
 const code = ref("");
 /** What is wrong with the code itself. */
 const wrong = ref("");
 const error = ref("");
 const field = ref<HTMLInputElement>();
-
-const until = computed(() => state.value.lockedUntil ?? "");
-const untilTime = computed(() => {
-  const time = new Date(until.value);
-  return Number.isNaN(time.getTime()) ? "" : time.toLocaleTimeString([], { timeStyle: "short" });
-});
 
 async function send() {
   if (busy.value) {
@@ -43,7 +39,7 @@ async function send() {
 }
 
 async function look() {
-  if (busy.value) {
+  if (busy.value || waiting.value) {
     return;
   }
   error.value = "";
@@ -61,12 +57,9 @@ async function look() {
 <template>
   <template v-if="state.step === 'locked'">
     <h1 tabindex="-1">{{ t("locked.title") }}</h1>
-    <p>
-      {{ t("locked.text") }} <strong><time :datetime="until">{{ untilTime }}</time></strong>
-    </p>
     <p>{{ t("locked.help") }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <button type="button" class="main" :aria-disabled="busy" @click="look">{{ t("retry") }}</button>
+    <button type="button" class="main" :aria-disabled="busy || waiting" @click="look">{{ t("retry") }}</button>
   </template>
   <form v-else novalidate @submit.prevent="send">
     <h1 tabindex="-1">{{ t("code.title") }}</h1>

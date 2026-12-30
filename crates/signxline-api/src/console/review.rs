@@ -10,7 +10,7 @@ use base64::Engine;
 use serde::Deserialize;
 use signxline_core::{
     envelope::{EnvelopeStatus, RecipientKind, RecipientStatus},
-    mail::{MailKind, MailTo, own_or},
+    mail::{Channel, MailKind, MailTo, own_or},
 };
 use signxline_store::RecipientRow;
 use std::sync::OnceLock;
@@ -199,6 +199,7 @@ struct Delivery {
 
 #[derive(Clone, Serialize)]
 struct MailInfo {
+    channel: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     members: Option<usize>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -583,6 +584,7 @@ fn named(kind: MailKind) -> &'static str {
         MailKind::Completed => "completed",
         MailKind::NotSent => "notSent",
         MailKind::NoMatch => "noMatch",
+        MailKind::TextFailed => "textFailed",
     }
 }
 
@@ -610,7 +612,8 @@ pub(super) async fn effects(
             entry.insert(tx.mail_members(id, None).await.map_err(store_error)?.len());
         }
     }
-    let mail = |to: Option<&RecipientRow>, kind: MailKind, when| {
+    let mail = |to: Option<&RecipientRow>, kind: MailKind, when, channel: Channel| {
+        let text = channel == Channel::Sms;
         let host = to.and_then(|r| r.host.as_ref());
         let (name, email): (&str, &str) = match (to, host) {
             (None, _) => (&sender.name, &sender.email),
@@ -634,7 +637,14 @@ pub(super) async fn effects(
         MailInfo {
             members: to.and_then(RecipientRow::group_id).map(|id| counts[&id]),
             name: name.to_owned(),
-            email: email.to_owned(),
+            channel: if text { "text" } else { "mail" },
+            email: if text {
+                to.and_then(|r| r.phone.as_ref().or(r.also.as_ref()))
+                    .map(|p| format!("••••{}", &p.e164[p.e164.len() - 2..]))
+                    .unwrap_or_default()
+            } else {
+                email.to_owned()
+            },
             kind: named(kind),
             when,
         }
@@ -643,28 +653,33 @@ pub(super) async fn effects(
     for m in &before.mails {
         let to = match m.to {
             MailTo::Sender => None,
-            MailTo::Recipient(id) => Some(
+            MailTo::Recipient(id) | MailTo::Text(id) => Some(
                 *people
                     .iter()
                     .find(|r| r.recipient_id == id)
                     .ok_or(ApiError::Internal)?,
             ),
         };
-        mails.push(mail(to, m.kind, "now"));
+        mails.push(mail(to, m.kind, "now", m.to.channel()));
     }
     if fresh.envelope.status.is_open() && seal.action != Action::Resend {
         for r in &people {
             let waits = r.kind.can_act() && r.status == RecipientStatus::Created;
             if waits && r.client_user_id.is_none() {
-                mails.push(mail(Some(r), MailKind::Invitation, "later"));
+                mails.extend(
+                    crate::mails::channels(r)
+                        .map(|c| mail(Some(r), MailKind::Invitation, "later", c)),
+                );
             }
         }
-        mails.push(mail(None, MailKind::Completed, "end"));
+        mails.push(mail(None, MailKind::Completed, "end", Channel::Email));
         for r in people
             .iter()
             .filter(|r| slot == Some(r.recipient_id) || crate::complete::gets_copy(r))
         {
-            mails.push(mail(Some(r), MailKind::Completed, "end"));
+            mails.extend(
+                crate::mails::channels(r).map(|c| mail(Some(r), MailKind::Completed, "end", c)),
+            );
         }
     }
 
@@ -676,6 +691,8 @@ pub(super) async fn effects(
             RecipientKind::CarbonCopy => "copy",
             _ if r.client_user_id.is_some() => "application",
             _ if r.host.is_some() => "host",
+            _ if r.phone.is_some() => "text",
+            _ if r.also.is_some() => "both",
             _ => "mail",
         },
         subject: own_or(&r.email_subject, &fresh.envelope.email_subject),

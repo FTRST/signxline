@@ -873,3 +873,37 @@ fn oidc_environment_and_redaction() {
         Ok(())
     });
 }
+
+#[test]
+fn sms_settings() {
+    Jail::expect_with(|jail| {
+        use signxline::config::sms_config;
+        assert!(sms_config(&Config::default()).unwrap().is_none());
+        jail.create_file(
+            "sms.yaml",
+            "server:\n  mode: dev\nsms:\n  driver: twilio\n  account_sid: ACtest\n  \
+             from: \"+14155550100\"\n  calls: true\n",
+        )?;
+        let cfg = load_config(Some("sms.yaml".as_ref())).unwrap();
+        assert!(
+            check_mail_config(&cfg)
+                .unwrap_err()
+                .to_string()
+                .contains("sms.auth_token")
+        );
+        jail.set_env("SIGNXLINE_SMS__AUTH_TOKEN", "private-token");
+        let cfg = load_config(Some("sms.yaml".as_ref())).unwrap();
+        assert!(sms_config(&cfg).unwrap().unwrap().calls());
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("private-token") && !shown.contains("415555"));
+        jail.create_file("key", "private-token\n")?;
+        jail.clear_env();
+        jail.create_file(
+            "adapter.yaml",
+            "sms:\n  driver: http\n  url: https://example.org\n  secret_file: key\n",
+        )?;
+        let cfg = load_config(Some("adapter.yaml".as_ref())).unwrap();
+        assert!(!sms_config(&cfg).unwrap().unwrap().calls());
+        Ok(())
+    });
+}

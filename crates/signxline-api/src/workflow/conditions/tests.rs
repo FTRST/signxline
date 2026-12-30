@@ -9,6 +9,13 @@ const APPROVAL: &str = "ApproveWhenChecked";
 
 fn person(id: u32, order: u32) -> RecipientRow {
     RecipientRow {
+        delivery: Default::default(),
+        access_result: None,
+        phone_result: None,
+        final_proof: None,
+        phone: None,
+        also: None,
+        check: None,
         group: None,
         template_required: None,
         envelope_id: EnvelopeId::new(),

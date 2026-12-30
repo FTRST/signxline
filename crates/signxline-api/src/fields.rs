@@ -239,11 +239,11 @@ pub const REFUSED_ON_UPDATE: [&str; 6] = [
 /// JSON, or whose `documents`, `recipients` or recipient lists have the wrong
 /// shape, is `INVALID_REQUEST_BODY` as `parse_json` answers it.
 pub fn check_fields(body: &[u8]) -> Result<Vec<&'static str>, ApiError> {
-    check_fields_of(&Body::new(body, DefinitionProbe::CONTRACT)?)
+    check_fields_of(&Body::new(body, DefinitionProbe::CONTRACT)?, false)
 }
 
 /// [`check_fields`] of a body that is parsed too.
-pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiError> {
+pub(crate) fn check_fields_of(body: &Body<'_>, sms: bool) -> Result<Vec<&'static str>, ApiError> {
     let mut probe: DefinitionProbe = body.parse()?;
     probe.enforce_signer_visibility = false;
     if let Some(r) = &mut probe.recipients {
@@ -258,6 +258,9 @@ pub(crate) fn check_fields_of(body: &Body<'_>) -> Result<Vec<&'static str>, ApiE
         .flatten()
         {
             item.excluded_documents = false;
+            if sms {
+                item.allow_phone();
+            }
         }
     }
     let refused = probe
@@ -315,12 +318,26 @@ pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str
 /// `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming it, in the order
 /// [`check_fields`] looks for them. Wrong shapes are `INVALID_REQUEST_BODY`.
 pub fn check_recipients_fields(body: &[u8]) -> Result<(), ApiError> {
-    check_recipients_fields_of(&Body::new(body, RecipientsProbe::CONTRACT)?)
+    check_recipients_fields_of(&Body::new(body, RecipientsProbe::CONTRACT)?, false)
 }
 
 /// [`check_recipients_fields`] of a body that is parsed too.
-pub(crate) fn check_recipients_fields_of(body: &Body<'_>) -> Result<(), ApiError> {
-    let probe: RecipientsProbe = body.parse()?;
+pub(crate) fn check_recipients_fields_of(body: &Body<'_>, sms: bool) -> Result<(), ApiError> {
+    let mut probe: RecipientsProbe = body.parse()?;
+    for item in [
+        &mut probe.signers,
+        &mut probe.in_person_signers,
+        &mut probe.carbon_copies,
+        &mut probe.certified_deliveries,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    {
+        if sms {
+            item.allow_phone()
+        }
+    }
     match probe.refused().or_else(|| probe.asked()) {
         Some(field) => Err(ApiError::NotImplementedInThisRelease { field }),
         None => Ok(()),
@@ -751,6 +768,13 @@ struct RecipientProbe {
 }
 
 impl RecipientProbe {
+    fn allow_phone(&mut self) {
+        self.delivery_method = false;
+        self.identity_verification = false;
+        self.phone_authentication = false;
+        self.sms_authentication = false;
+        self.id_check_configuration_name = false;
+    }
     /// Which of [`REFUSED_ON_RECIPIENT`] this recipient has, in that order.
     /// For a recipient other than a signer, the fields documented on a
     /// signer only are not looked at.

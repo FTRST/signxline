@@ -321,6 +321,8 @@ mod tests {
         assert_eq!(s.recipients[0].status, Created);
         assert_eq!(s.recipients[1].status, Sent);
         let rows = [1, 2].map(|recipient_id| MailRecipient {
+            phone: None,
+            also: None,
             recipient_id,
             guid: crate::RecipientIdGuid::new(),
             email: format!("{recipient_id}@example.test"),

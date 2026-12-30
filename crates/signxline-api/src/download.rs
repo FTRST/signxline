@@ -296,6 +296,31 @@ async fn checked_download(
                     {
                         return Err(ApiError::ResourceNotFound);
                     }
+                    if r.check.is_some()
+                        && !tx
+                            .download_proved(&session.hash)
+                            .await
+                            .map_err(store_error)?
+                    {
+                        return Err(ApiError::ResourceNotFound);
+                    }
+                    if session.kind == DownloadKind::Sealed && r.access_code_hash.is_some() {
+                        let g = t.writer.signer().ok_or(ApiError::ResourceNotFound)?;
+                        if g.session.as_bytes()[..] != session.hash[..16]
+                            || g.at.guid != *guid
+                            || !tx
+                                .challenge_session(
+                                    &g,
+                                    std::time::Duration::from_secs(1200),
+                                    t.state.oauth.clock.now(),
+                                )
+                                .await
+                                .map_err(store_error)?
+                                .is_some_and(|s| s.access_ok)
+                        {
+                            return Err(ApiError::ResourceNotFound);
+                        }
+                    }
                     true
                 }
                 None => false,

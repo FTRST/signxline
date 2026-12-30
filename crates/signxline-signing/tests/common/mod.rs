@@ -182,6 +182,10 @@ impl Signing {
             .await;
     }
 
+    pub async fn renew(&mut self) {
+        self.token = self.env.token_a(&self.env.admin_a).await;
+    }
+
     /// Sends an envelope to `signers`.
     pub async fn sent(&self, signers: Vec<Value>) -> EnvelopeId {
         let body = json!({

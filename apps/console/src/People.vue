@@ -38,7 +38,8 @@ const panel = ref<HTMLElement>();
 const heirs = computed(() => people.value.filter(p => p.eligible && p.id !== leaving.value?.person.id));
 const called = (person: Person) => visible(person.name || person.role || person.id);
 // The server decides. This only catches what is plainly unfinished.
-const complete = computed(() => !!form.value?.name.trim() && /^[^\s@]+@[^\s@]+$/.test(form.value.email.trim())
+const complete = computed(() => !!form.value?.name.trim() && (/^[^\s@]+@[^\s@]+$/.test(form.value.email.trim())
+  || (!form.value.email.trim() && people.value.some(p => p.id === form.value?.id && p.delivery === "text" && !p.email)))
   && /^[1-9]\d{0,8}$/.test(form.value.order.trim()));
 
 async function save(edit: Edit) {
@@ -122,6 +123,8 @@ async function remove() {
           <p>
             <bdi>{{ called(person) }}</bdi> <bdi>{{ visible(person.email) }}</bdi> · {{ words.kinds[person.kind] }}
             <span v-if="person.role"> · <bdi>{{ words.role(visible(person.role)) }}</bdi></span>
+            <span v-if="person.delivery && !person.embedded"> · {{ person.delivery === "both" ? "Email and text" : person.delivery === "text" ? "Text" : "Email" }} <bdi>{{ person.number }}</bdi></span>
+            <span v-if="person.check"> · <bdi>{{ person.check }}</bdi></span>
             <span v-if="person.hasCode"> · {{ words.coded }}</span>
             <span v-if="person.embedded"> · {{ words.embedded }}</span>
           </p>

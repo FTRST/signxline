@@ -697,3 +697,7 @@
   method: delete
   path: /v2.1/accounts/{accountId}/signing_groups/{signingGroupId}/users
   docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/signinggroups/deleteusers/
+- operationId: AccountIdentityVerification_GetAccountIdentityVerification
+  method: get
+  path: /v2.1/accounts/{accountId}/identity_verification
+  docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/identityverifications/list/

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, existsSync } from "node:fs";
 import { chromium } from "playwright-core";
-import { mailCount, snapshot, waitForInvitation } from "./mail.mjs";
+import { mailCount, snapshot, textCount, textSnapshot, waitForDownload, waitForInvitation, waitForText } from "./mail.mjs";
 
 function trust() {
   for (const path of [".pki", ".local/share/pki"]) {
@@ -43,7 +43,40 @@ async function templateFields(page, values, seen) {
   }
 }
 
-export async function sign({ url, accessCode, wrongCode, values = {}, expect }) {
+const sms = "/data/sms";
+
+async function provePhone(page, button, phone, opened) {
+  const hidden = async () => {
+    const text = await page.locator("body").innerText();
+    if (/please sign|sample text for email body|lorem|conformance signer/i.test(text) ||
+        text.includes(phone.to.slice(2)) || await page.locator("canvas, .document").count()) {
+      throw new Error("unexpected phone screen");
+    }
+  };
+  const challenge = async (state, step) => {
+    if (state.step !== step || state.envelope || state.documents || state.sender || state.inPerson ||
+        state.numbers?.[0] !== "••••" + phone.to.slice(-2)) throw new Error("unexpected phone challenge");
+    await hidden();
+  };
+  await button("Text me").waitFor();
+  await challenge((await (await opened).json()).state, "phone");
+  const sent = page.waitForResponse(r => r.url().endsWith("/phone") && r.ok());
+  await button("Text me").click();
+  const field = page.locator("#phone-code");
+  await field.waitFor();
+  await challenge(await (await sent).json(), "phone_code");
+  const code = await waitForText(sms, phone.since, phone.to, "code");
+  const wrong = code === "000000" ? "000001" : "000000";
+  await field.fill(wrong);
+  await button("Continue").click();
+  await page.getByRole("alert").filter({ hasText: "isn’t right" }).waitFor();
+  await hidden();
+  await field.fill(code);
+  await button("Continue").click();
+  return { code, wrong };
+}
+
+export async function sign({ url, phone, accessCode, wrongCode, values = {}, expect }) {
   trust();
   const browser = await chromium.launch({ timeout: 300_000 });
   try {
@@ -54,7 +87,10 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
       await page.route(new URL(expect.returnUrl).origin + "/**", route => route.fulfill({ contentType: "text/html", body: "Returned" }));
     }
     const content = expect.documents && page.waitForResponse(r => r.url().endsWith("/content") && r.ok());
+    const opened = phone && page.waitForResponse(r => r.url().endsWith("/signing/api/sessions") && r.ok());
     await page.goto(url);
+    const seen = {};
+    if (phone) seen.phone = await provePhone(page, button, phone, opened);
     if (expect.hosted) {
       await button(`${expect.name} is here`).click();
       await button(`Yes, I’m ${expect.name}`).click();
@@ -79,7 +115,6 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
     const empty = fields.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
     await empty.first().waitFor();
     if (expect.reflow) await fields.getByRole("textbox").fill(expect.reflow);
-    const seen = {};
     if (content) seen.documents = (await (await content).json()).documents.map(d => String(d.id));
     if (expect.template) await templateFields(page, expect.values, seen);
     if (expect.checked !== undefined) await page.getByRole("checkbox").setChecked(expect.checked);
@@ -254,6 +289,10 @@ const actions = {
     return { code: params.get("code"), state: params.get("state") };
   }),
   count: ({ since, to }) => mailCount(mail, since, to),
+  textCount: ({ since, to }) => textCount(sms, since, to),
+  download: ({ since, to }) => waitForDownload(mail, since, to),
+  textSnapshot: () => textSnapshot(sms),
+  text: ({ since, to, kind }) => waitForText(sms, since, to, kind),
   snapshot: () => snapshot(mail),
   invitation: ({ since, to, company }) => waitForInvitation(mail, since, to, undefined, false, company),
   closed: ({ url }) => accountPage(async page => {

@@ -103,7 +103,7 @@ pub fn created() -> OffsetDateTime {
 }
 
 pub struct Env {
-    _dir: tempfile::TempDir,
+    pub _dir: tempfile::TempDir,
     /// The real store (the REST state's is a [`FaultStore`] around it).
     pub store: Arc<dyn Store>,
     pub ring: KeyRing,
@@ -155,6 +155,7 @@ pub const TEST_BUILD: &str = "test-build-1";
 tokio::task_local! {
     /// The database of the environments a test makes, if it is PostgreSQL.
     pub static POSTGRES: String;
+    pub static BEFORE_SMS: ();
 }
 
 /// Runs `test` with its environments in one schema of its own in the database of
@@ -316,7 +317,13 @@ async fn build_env(
         Ok(url) => Arc::new(PgStore::open(&url).await.unwrap()),
         Err(_) => Arc::new(SqliteStore::open(&url).await.unwrap()),
     };
-    store.migrate().await.unwrap();
+    if BEFORE_SMS.try_with(|_| ()).is_ok() {
+        let all = store.migrations();
+        let sms = all.iter().position(|m| m.name == "sms").unwrap();
+        store.migrate_with(&all[..sms]).await.unwrap();
+    } else {
+        store.migrate().await.unwrap();
+    }
     let ring = KeyRing::new(MasterKey::generate());
     let fixed = Arc::new(FixedClock::new(t0()));
     let clock: Arc<dyn Clock> = fixed.clone();
@@ -1806,6 +1813,18 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
     mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
     drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
+    invalidate_texts(guid: RecipientIdGuid) -> Result<(), StoreError>;
+    text_reminded(guid: RecipientIdGuid, number: &str) -> Result<bool, StoreError>;
+    reserve_text(envelope: EnvelopeId, mail: Uuid) -> Result<bool, StoreError>;
+    return_text(envelope: EnvelopeId, mail: Uuid) -> Result<(), StoreError>;
+    stop_texts(envelope: EnvelopeId) -> Result<bool, StoreError>;
+    mark_text_link(hash: &[u8; 32], download: bool) -> Result<(), StoreError>;
+    copy_download_origin(hash: &[u8; 32], link: &[u8; 32]) -> Result<(), StoreError>;
+    wait_for_text(envelope: EnvelopeId, job: JobId, lease: &str) -> Result<bool, StoreError>;
+    reserve_phone_send(job: Uuid, session: Uuid, way: &str, masked: &str) -> Result<(), StoreError>;
+    failed_phone_sends() -> Result<Vec<(Uuid,Uuid)>,StoreError>;
+    take_phone_send(job: Uuid, session: Uuid) -> Result<Option<(String,String)>, StoreError>;
+    report_opt_out(envelope: EnvelopeId, number: &str, refused: bool) -> Result<(), StoreError>;
     drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<(RecipientIdGuid,Option<MemberId>)>, StoreError>;
@@ -1834,6 +1853,19 @@ macro_rules! forward_tx {
     };
 }
 
+forward_tx! { PhoneTx,
+phone_place(session:Uuid)->Result<Option<(RecipientAt,[u8;32])>,StoreError>;
+phone_limits(at:&RecipientAt)->Result<signxline_store::PhoneLimits,StoreError>;
+save_phone_limits(at:&RecipientAt,limits:&signxline_store::PhoneLimits)->Result<(),StoreError>;
+phone_code(session:Uuid)->Result<Option<signxline_store::PhoneCode>,StoreError>;
+save_phone_code(session:Uuid,code:&signxline_store::PhoneCode)->Result<(),StoreError>;
+forget_phone_code(session:Uuid)->Result<(),StoreError>;
+forget_phone_codes(at:&RecipientAt)->Result<(),StoreError>;
+prove_phone(session:Uuid,now:OffsetDateTime,proof:&str)->Result<(),StoreError>;
+keep_phone_proof(session:Uuid,at:&RecipientAt,download:Option<[u8;32]>,finish:bool)->Result<(),StoreError>;
+download_proved(hash:&[u8;32])->Result<bool,StoreError>;
+authentication_result(at:&RecipientAt,phone:bool,result:&str)->Result<(),StoreError>;
+}
 forward_tx! { BulkTx,
 lock_bulk_account(account:AccountId)->Result<(),StoreError>;
 insert_batch(batch:&signxline_store::BulkBatch)->Result<(),StoreError>;

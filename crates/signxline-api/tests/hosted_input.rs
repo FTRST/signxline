@@ -36,6 +36,8 @@ async fn round_trip() {
     let token = e.token_a(&e.sender_a).await;
     let tabs = json!({"signHereTabs": [{"anchorString": "Sign:", "documentId": "1"}]});
     let mut body = draft(with(guest("2"), json!({"tabs": tabs, "routingOrder": "2"})));
+    body["recipients"]["inPersonSigners"][0]["phoneNumber"] = json!({});
+    body["recipients"]["inPersonSigners"][0]["additionalNotifications"] = json!([]);
     body["documents"] =
         json!([{"documentId": "1", "name": "a.pdf", "documentBase64": "JVBERi0xLjcKYQ=="}]);
     body["recipients"]["signers"] =
@@ -97,6 +99,23 @@ async fn refusals() {
             (StatusCode::BAD_REQUEST, &json!(code)),
             "{body}"
         );
+    }
+    // A host's guest cannot receive a text, even as a second delivery.
+    let number = json!({"countryCode":"+1","number":"415-555-0100"});
+    for (field, value) in [
+        ("phoneNumber", number.clone()),
+        (
+            "additionalNotifications",
+            json!([{"secondaryDeliveryMethod":"SMS","phoneNumber":number}]),
+        ),
+    ] {
+        let body = draft(with(guest("1"), json!({(field): value})));
+        let (status, _, v) = e
+            .call(CREATE, Method::POST, &path, Some(&token), Some(&body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(v["errorCode"], "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+        assert!(v["message"].as_str().unwrap().contains(field), "{v}");
     }
     assert_eq!(e.envelope_count().await, 0);
 }

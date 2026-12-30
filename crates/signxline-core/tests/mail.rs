@@ -101,6 +101,8 @@ impl Env {
 
 fn remote(id: u32) -> MailRecipient {
     MailRecipient {
+        phone: None,
+        also: None,
         recipient_id: id,
         guid: RecipientIdGuid(Uuid::from_u128(id.into())),
         email: format!("r{id}@example.test"),
@@ -343,4 +345,21 @@ fn activated_and_removed_in_one_change_is_not_invited() {
     let activated = env.reordered(2, 1);
     assert_eq!(change(&env, &activated), invitations(&[2]));
     assert_eq!(change(&env, &activated.without(2)), []);
+}
+
+#[test]
+fn primary_and_additional_addresses() {
+    let sent = Env::sent(vec![signer(1, 1)]);
+    let both = sent.with(1, |r| r.also = Some("+123".into()));
+    let text = Mail {
+        kind: MailKind::Invitation,
+        to: MailTo::Text(1),
+    };
+    assert_eq!(change(&sent, &both), [text]);
+    assert!(change(&both, &sent).is_empty());
+    let new = both.with(1, |r| r.email = "new@example.test".into());
+    assert_eq!(change(&both, &new), [invitations(&[1])[0], text]);
+    let only = both.with(1, |r| r.phone = r.also.take());
+    assert_eq!(change(&both, &only), [text]);
+    assert!(change(&only, &only.with(1, |r| r.email.clear())).is_empty());
 }
