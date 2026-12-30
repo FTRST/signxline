@@ -146,3 +146,28 @@ test("an error of Finish later doesn't stay at the next step", async () => {
   await press(place, t("continue"));
   expect(place.querySelector(".others .error")).toBeNull();
 });
+
+test("a name with markup and a timeout link that is never followed", async () => {
+  const pair = { background: "#123", text: "#fff" };
+  const brand = { name: "<b>Farm</b>", logo: false, header: pair, button: pair };
+  const timeoutPage = "https://farm.example/time";
+  const { place, run, replace } = await openApp(LINK, opened({ ...at("overview"), brand, timeoutPage }), refused(401, "session_over"));
+  expect(place.querySelector(".top")?.textContent).toContain(brand.name);
+  expect(place.querySelector(".top b")).toBeNull();
+  expect(document.documentElement.style.getPropertyValue("--header-bg")).toBe("#123");
+  expect(place.querySelector('a[href="https://farm.example/time"]')).toBeNull();
+  await run((await import("./api.ts")).getState);
+  expect(place.querySelector('a[href="https://farm.example/time"]')).toBeTruthy();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+test("the close link appears on the last screen", async () => {
+  const pair = { background: "#123", text: "#fff" };
+  const closeButton = { text: "<Return>", address: "https://farm.example/" };
+  const brand = { name: "Farm", logo: false, header: pair, button: pair, links: { closeButton } };
+  const { place, run } = await openApp(LINK, opened(at("overview", { brand })));
+  const link = () => place.querySelector('a[href="https://farm.example/"]');
+  expect(link()).toBeNull();
+  await run(async () => at("done", { brand }));
+  expect(link()?.textContent).toBe("<Return>");
+});

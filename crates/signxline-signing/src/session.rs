@@ -83,6 +83,7 @@ fn secret_hash(config: &SigningConfig, headers: &HeaderMap) -> Option<[u8; 32]> 
 pub(crate) struct Visit {
     pub(crate) writer: Writer,
     view: SignerView,
+    brand: Option<Box<signxline_store::Brand>>,
     disclosure: Option<disclosure::Shown>,
 }
 
@@ -131,7 +132,34 @@ impl Visit {
         } else {
             None
         };
+        let account = writer.account().id;
+        let key = match &view {
+            SignerView::Envelope(f) => f.envelope.brand,
+            _ => {
+                let mut tx = state.api.store.begin().await.map_err(fault)?;
+                let row = tx
+                    .get_envelope(
+                        account,
+                        envelope,
+                        &writer.viewer(),
+                        signxline_store::EnvelopeKind::Envelope,
+                    )
+                    .await
+                    .map_err(fault)?;
+                tx.rollback().await.map_err(fault)?;
+                row.and_then(|r| r.brand)
+            }
+        };
+        let brand = if let Some(key) = key {
+            let mut tx = state.api.store.begin().await.map_err(fault)?;
+            let brand = tx.brand(account, key).await.map_err(fault)?;
+            tx.rollback().await.map_err(fault)?;
+            brand.map(Box::new)
+        } else {
+            None
+        };
         Ok(Visit {
+            brand,
             writer,
             view,
             disclosure,
@@ -141,7 +169,7 @@ impl Visit {
     /// The step they are at, by the table of the spec (§6), and what belongs to
     /// it.
     pub(crate) async fn state(&self, state: &SigningState) -> Result<State, SigningError> {
-        let only = |step| State::only(step, state.api.session_idle);
+        let only = |step| self.only(step, state);
         let fresh = match &self.view {
             SignerView::Waiting => return Ok(only(Step::Waiting)),
             SignerView::AccessCode { locked_until: None } => return Ok(only(Step::AccessCode)),
@@ -237,6 +265,27 @@ impl Visit {
         })
     }
 
+    pub(crate) fn only(&self, step: Step, state: &SigningState) -> State {
+        let mut out = State::only(step, state.api.session_idle);
+        if let Some(b) = &self.brand {
+            let links = !matches!(
+                self.view,
+                SignerView::AccessCode { .. } | SignerView::Waiting
+            );
+            out.brand = Some(crate::brand::page(b, &self.writer.account().name, links));
+            if let SignerView::Envelope(f) = &self.view
+                && !self.is_guest()
+                && f.session.as_ref().is_some_and(|s| s.view.is_none())
+            {
+                out.timeout_page = b
+                    .landing_pages
+                    .get(&signxline_store::LandingPage::Timeout)
+                    .cloned();
+            }
+        }
+        out
+    }
+
     pub(crate) fn is_host(&self) -> bool {
         matches!(self.view, SignerView::Host(..))
     }
@@ -273,11 +322,14 @@ impl Visit {
         Ok(Sender {
             name: user.name,
             email: user.email,
-            company: self.writer.account().name.clone(),
+            company: self.brand.as_ref().map_or_else(
+                || self.writer.account().name.clone(),
+                |b| crate::brand::company(b, &self.writer.account().name).to_owned(),
+            ),
         })
     }
 
-    /// Where the page goes with `event`, if a view opened it.
+    /// A view takes the signer back to its caller. A mailed link can have a landing page.
     pub(crate) async fn redirect(
         &self,
         state: &SigningState,
@@ -287,7 +339,42 @@ impl Visit {
             return Ok(None);
         };
         let (id, secret) = (grant.session, grant.secret_hash);
-        Ok(entry::way_back(&state.api, id, secret, Some(event)).await?)
+        let back = entry::way_back(&state.api, id, secret, Some(event)).await?;
+        if back.is_some() || self.is_host() || self.is_guest() {
+            return Ok(back);
+        }
+        let Some(brand) = &self.brand else {
+            return Ok(None);
+        };
+        let read_only = match &self.view {
+            SignerView::Envelope(f) => f.session.as_ref().is_some_and(|s| s.read_only),
+            SignerView::AccessCode {
+                locked_until: Some(_),
+            } if event == "access_code_failed" => {
+                // A guest can be challenged before their identity step.
+                let mut tx = state.api.store.begin().await.map_err(fault)?;
+                let rows = tx
+                    .recipients(
+                        grant.at.account,
+                        &self.writer.viewer(),
+                        grant.at.envelope,
+                        signxline_store::EnvelopeKind::Envelope,
+                    )
+                    .await
+                    .map_err(fault)?;
+                tx.rollback().await.map_err(fault)?;
+                if !rows
+                    .iter()
+                    .any(|r| r.recipient_id_guid == grant.at.guid && r.host.is_none())
+                {
+                    return Ok(None);
+                }
+                false
+            }
+            _ => return Ok(None),
+        };
+        Ok(crate::brand::landing(event, read_only)
+            .and_then(|key| brand.landing_pages.get(&key).cloned()))
     }
 }
 
@@ -308,6 +395,7 @@ pub(crate) fn fault(e: signxline_store::StoreError) -> SigningError {
 /// after the access code. Before it, this is `wrong_step`, and nothing of the
 /// envelope reaches the handler.
 pub struct Signer {
+    pub(crate) brand: Option<Box<signxline_store::Brand>>,
     pub(crate) step: Step,
     pub(crate) disclosure: Option<disclosure::Shown>,
     pub session: SigningSessionRow,
@@ -330,6 +418,7 @@ impl FromRequestParts<Arc<SigningState>> for Signer {
         let recipient = signer(&visit.writer, &fresh)?.clone();
         let session = fresh.session.clone().ok_or(SigningError::SessionOver)?;
         Ok(Signer {
+            brand: visit.brand,
             step: screen(&fresh, &recipient, visit.disclosure.as_ref()),
             disclosure: visit.disclosure,
             session,
@@ -453,4 +542,37 @@ pub(crate) fn screen(
     } else {
         Step::Overview
     }
+}
+
+pub(crate) async fn logo(
+    Shared(state): Shared<Arc<SigningState>>,
+    visit: Visit,
+) -> Result<Response, SigningError> {
+    let Some(image) = visit.brand.as_ref().and_then(|b| b.logos[0].as_ref()) else {
+        return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
+    };
+    let account = visit.writer.account();
+    let mut tx = state.api.store.begin().await.map_err(fault)?;
+    let meta = tx
+        .get_blob_meta(account.id, image.blob)
+        .await
+        .map_err(fault)?;
+    tx.rollback().await.map_err(fault)?;
+    let Some(meta) = meta else {
+        return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
+    };
+    let bytes = state
+        .api
+        .blobs
+        .get(account, &meta)
+        .await
+        .map_err(|e| ApiError::internal("read logo", &e))?;
+    Ok((
+        [
+            ("content-type", image.content_type.as_str()),
+            ("x-content-type-options", "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
 }

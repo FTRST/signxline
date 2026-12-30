@@ -64,6 +64,8 @@ export interface InPerson {
 }
 
 export interface State {
+  brand?: import("./brand.ts").Brand;
+  timeoutPage?: string;
   step: Step;
   problem?: Problem;
   /** Where a page opened by a view goes: this step is its last. */
@@ -353,3 +355,4 @@ export const pageImage = (document: number, page: number, width: number) =>
   session + pagePath(document, page) + `/image?width=${width}`;
 
 export const signatureImage = (id: string) => session + "/signatures/" + encodeURIComponent(id);
+export const logoUrl = () => session + "/logo";

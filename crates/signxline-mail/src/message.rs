@@ -9,6 +9,12 @@ use uuid::Uuid;
 
 use crate::MailError;
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// A mail to one person. The sender comes from the configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
@@ -17,6 +23,7 @@ pub struct Message {
     pub subject: String,
     pub text: String,
     pub html: String,
+    pub logo: Option<InlineImage>,
     /// Without angle brackets
     /// ([`Mailer::message_id`](crate::Mailer::message_id)).
     pub message_id: String,
@@ -32,9 +39,29 @@ impl fmt::Debug for Message {
 }
 
 impl Message {
-    /// Links only, even when the recipient can download every document.
-    fn metadata_body(&self) -> MultiPart {
-        MultiPart::alternative_plain_html(self.text.clone(), self.html.clone())
+    /// Documents stay behind links. Only the logo travels with the mail.
+    fn metadata_body(&self) -> Result<MultiPart, MailError> {
+        use lettre::message::{Attachment, SinglePart};
+        if let Some(image) = &self.logo {
+            let part = Attachment::new_inline("logo".into()).body(
+                image.bytes.clone(),
+                image
+                    .content_type
+                    .parse()
+                    .map_err(|_| MailError::Permanent("invalid logo type".into()))?,
+            );
+            return Ok(MultiPart::alternative()
+                .singlepart(SinglePart::plain(self.text.clone()))
+                .multipart(
+                    MultiPart::related()
+                        .singlepart(SinglePart::html(self.html.clone()))
+                        .singlepart(part),
+                ));
+        }
+        Ok(MultiPart::alternative_plain_html(
+            self.text.clone(),
+            self.html.clone(),
+        ))
     }
     /// Refuses a line break or other control character in anything that goes
     /// into a header. [`render`](crate::render) leaves none.
@@ -55,7 +82,7 @@ impl Message {
             .to(Mailbox::new(name.map(str::to_owned), to))
             .subject(&self.subject)
             .message_id(Some(format!("<{}>", self.message_id)))
-            .multipart(self.metadata_body())
+            .multipart(self.metadata_body()?)
             .map_err(|_| permanent("the mail can't be put together"))
     }
 }

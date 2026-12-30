@@ -173,8 +173,8 @@ email:
     }
     await call("PUT", "/consumer_disclosure/en", { esignAgreement: "I agree to sign these documents electronically." });
 
-    /** @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean}} [options] */
-    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false } = {}) {
+    /** @param {{brandId?: string, twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean}} [options] */
+    async function send({ brandId = undefined, twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
@@ -194,7 +194,7 @@ email:
         ? { inPersonSigners: signers.map(({ name, email, clientUserId, ...rest }) => ({ ...rest, ...host, signerName: name, signerEmail: email })) }
         : { signers };
       const made = await call("POST", "/envelopes", {
-        status: "sent", emailSubject: "Test agreement", recipients,
+        status: "sent", emailSubject: "Test agreement", brandId, recipients,
         documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) => ({
           documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document(),
         })),

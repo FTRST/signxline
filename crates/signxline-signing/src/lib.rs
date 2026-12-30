@@ -8,6 +8,7 @@
 pub mod access;
 mod adoption;
 pub mod assets;
+mod brand;
 mod content;
 pub mod deliver;
 mod download;

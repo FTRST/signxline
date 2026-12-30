@@ -14,6 +14,7 @@ pub mod geometry;
 pub mod ids;
 pub mod layout;
 pub mod logo;
+pub mod look;
 pub mod mail;
 pub mod oauth;
 pub mod page_image;

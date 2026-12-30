@@ -134,13 +134,32 @@ pub enum Step {
     Voided,
 }
 
-/// What the page is told. Before the access code it has `step`, `idleSeconds`
-/// and, when locked, `lockedUntil` and where an embedded page goes.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct PageLink {
+    pub text: String,
+    pub address: String,
+}
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct PageBrand {
+    pub name: String,
+    pub header: signxline_core::look::Pair,
+    pub button: signxline_core::look::Pair,
+    pub logo: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub links: std::collections::BTreeMap<String, PageLink>,
+}
+
+/// Before the code the page gets its look, step and idle time. A lock
+/// adds the time to try again and, if set, the destination.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
     pub step: Step,
-    /// Where a page opened by a view goes when this step is its last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand: Option<PageBrand>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_page: Option<String>,
+    /// A view’s return URL or the landing page for this event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redirect: Option<String>,
     /// RFC 3339, in UTC.
@@ -207,6 +226,8 @@ impl State {
         State {
             step,
             redirect: None,
+            brand: None,
+            timeout_page: None,
             locked_until: None,
             idle_seconds: idle.as_secs(),
             sender: None,

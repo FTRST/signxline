@@ -71,7 +71,7 @@ start();
 </script>
 
 <template>
-  <Shell :busy="busy">
+  <Shell :busy="busy" :brand="state.brand">
     <template v-if="['opening', 'checking'].includes(state.step)">
       <h1 tabindex="-1">{{ t("opening.title") }}</h1>
       <p>{{ t("wait") }}</p>

@@ -16,6 +16,7 @@ const texts = {
   retry: "Try again",
   back: "Go back",
   close: "Close",
+  "timeout.link": "Visit the sender’s page",
   later: "Finish later",
   decline: "Decline",
   help: "Help",

@@ -119,3 +119,30 @@ test("a guest signs on the device of a host", async ({ page, server }) => {
   await review(page);
   await expect(sign(page)).toBeVisible();
 });
+
+for (const width of [390, 1280]) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test(`brand at ${width} in ${colorScheme} mode`, async ({ page, server }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await page.emulateMedia({ colorScheme });
+      const { brands } = await server.call("POST", "/brands", {
+        brandName: `Farm ${width} ${colorScheme}`, brandCompany: "<Farm>", isOverridingCompanyName: true,
+        colors: [
+          { name: "headerBackground", value: "#123" }, { name: "headerText", value: "#fff" },
+          { name: "buttonPrimaryBackground", value: "#fed" }, { name: "buttonPrimaryText", value: "#111" },
+        ],
+        links: [{ linkType: "aboutDocusign", showLink: true, linkText: "About us", urlOrMailTo: "https://farm.example/" }],
+      });
+      const { brandId } = brands[0];
+      const logo = Buffer.from("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==", "base64");
+      await server.call("PUT", `/brands/${brandId}/logos/primary`, logo);
+      await page.goto(await (await server.send({ brandId, text: true })).mail());
+      await expect(page.locator(".top img")).toHaveJSProperty("naturalWidth", 1);
+      await expect(page.locator(".top")).toContainText("<Farm>");
+      await expect(page.locator(".top")).toHaveCSS("background-color", "rgb(17, 34, 51)");
+      await expect(button(page, "I agree")).toHaveCSS("background-color", "rgb(255, 238, 221)");
+      await expect(page.getByRole("link", { name: "About us" })).toBeVisible();
+      await audit(page);
+    });
+  }
+}

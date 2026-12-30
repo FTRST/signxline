@@ -56,6 +56,8 @@ body {
 }
 
 .top {
+  background: var(--header-bg, transparent);
+  color: var(--header-text, inherit);
   /* In line with the text of `main`. */
   display: flex;
   justify-content: space-between;
@@ -65,6 +67,9 @@ body {
   font-weight: 600;
 }
 
+.top img { max-width: 40%; max-height: 3rem; vertical-align: middle; margin-right: 0.75rem; }
+
+footer,
 main {
   max-width: 60rem;
   margin: 0 auto;
@@ -195,13 +200,15 @@ button {
 
 button.main {
   margin-top: 0.75rem;
-  background: var(--accent);
-  color: var(--background);
+  background: var(--button-bg, var(--accent));
+  color: var(--button-text, var(--background));
 }
 
 button.danger {
   border-color: var(--danger);
   background: var(--danger);
+  /* Not the brand's: its text colour was chosen for its own background. */
+  color: var(--background);
 }
 
 button.quiet {

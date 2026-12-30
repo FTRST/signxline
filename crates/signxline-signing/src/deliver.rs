@@ -30,7 +30,7 @@ use signxline_api::mails::{EndedMail, MailEnd, record_mail};
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
 use signxline_core::mail::MailKind;
 use signxline_core::{RecipientIdGuid, UserId};
-use signxline_mail::{MailError, Mailer, Vars, render_with_expiry};
+use signxline_mail::{MailError, Mailer, Vars, render_branded};
 use signxline_oauth::random;
 use signxline_store::{
     Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
@@ -439,6 +439,34 @@ async fn send(
     } else {
         link
     };
+    let mut look = None;
+    let mut logo = None;
+    if to.is_some()
+        && let Some(key) = held.envelope.brand
+        && let Some(b) = tx.brand(held.account.id, key).await.map_err(retry)?
+    {
+        let image = b.logos[2].as_ref().or(b.logos[0].as_ref());
+        if let Some(image) = image {
+            let meta = tx.get_blob_meta(held.account.id, image.blob).await;
+            // The mail matters more than its logo.
+            match meta.map_err(retry)? {
+                Some(meta) => match state.api.blobs.get(&held.account, &meta).await {
+                    Ok(bytes) => {
+                        logo = Some(signxline_mail::InlineImage {
+                            bytes,
+                            content_type: image.content_type.clone(),
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(mail = %id, error = %e, "a mail goes without its logo")
+                    }
+                },
+                None => tracing::warn!(mail = %id, "a mail goes without its logo"),
+            }
+        }
+        let shown = image.filter(|_| logo.is_some());
+        look = Some(crate::brand::look(&b, &held.account.name, shown));
+    }
     // Before the mail goes out: a link that arrives must open, and if nobody
     // learns the result, the mail may have arrived.
     tx.begin_mail(id).await.map_err(retry)?;
@@ -488,12 +516,14 @@ async fn send(
             _ => (&*to.email, &*to.name),
         }
     });
-    let mail = render_with_expiry(
+    let mail = render_branded(
         held.mail.kind,
         address,
         &vars,
         mailer.message_id(id),
         expires.as_deref(),
+        look.as_ref(),
+        logo,
     );
     mailer.send(&mail).await.map_err(|e| match e {
         MailError::Retry(e) => Failure::Refused(JobFailure::Retry(e)),

@@ -278,11 +278,24 @@ async fn decide(
             Json(json!({"error":"missing_values","fields":fields})),
         )
             .into_response()),
-        None if own => Ok((
-            [(header::SET_COOKIE, crate::download::cookie(&state, &secret))],
-            Json(json!({"step":"done","ownCopy":true,"idleSeconds":1200})),
-        )
-            .into_response()),
+        None if own => {
+            // The download cookie replaces the signing session.
+            let mut done = json!({"step":"done","ownCopy":true,"idleSeconds":1200});
+            if let Some(brand) = s.brand {
+                done["brand"] = json!(crate::brand::page(&brand, &s.writer.account().name, true));
+                if let Some(url) = brand
+                    .landing_pages
+                    .get(&signxline_store::LandingPage::Completed)
+                {
+                    done["redirect"] = json!(url);
+                }
+            }
+            Ok((
+                [(header::SET_COOKIE, crate::download::cookie(&state, &secret))],
+                Json(done),
+            )
+                .into_response())
+        }
         None => Ok(Json(
             Visit::of(&state, s.writer, &headers)
                 .await?
@@ -308,6 +321,6 @@ pub(crate) async fn later(
     };
     Ok(Json(State {
         redirect,
-        ..State::only(step, state.api.session_idle)
+        ..visit.only(step, &state)
     }))
 }

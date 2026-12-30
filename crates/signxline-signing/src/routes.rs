@@ -34,6 +34,7 @@ const MAX_BODY: usize = 16 * 1024;
 pub fn router(state: Arc<SigningState>) -> Router {
     // Every route of one session belongs here.
     let session = Router::new()
+        .route("/signing/api/sessions/{id}/logo", get(crate::session::logo))
         .route(
             "/signing/api/sessions/{id}/signatures/{image}",
             get(crate::adoption::read).post(crate::adoption::adopt),
