@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FaultyExample, answerOf, runScenario } from "./scenarios.mjs";
+import { FaultyExample, NotOffered, answerOf, runScenario } from "./scenarios.mjs";
 
 const ID = "6f9619ff-8b86-4011-b42d-00c04fc964ff";
 const OTHER = "11111111-8b86-4011-b42d-00c04fc964ff";
@@ -441,4 +441,140 @@ test("our own check needs the SDK's change, and nothing else changed", async () 
   await assert.rejects(run((format) => ({ ...good(format), inPersonSigningEnabled: "false" })), /a plain request, after it/);
   await assert.rejects(run(good, () => ({ before: start, after: start })), /the SDK, after/);
   await assert.rejects(run(good, (after) => ({ before: {}, after })), /the SDK, before/);
+});
+
+function templateWorld(language = "node") {
+  const name = "Example Signer and CC template" + (language === "java" ? "" : " v2");
+  const at = (tabLabel, x, y) => ({ tabLabel, documentId: "1", pageNumber: "1", xPosition: String(x), yPosition: String(y) });
+  const tabs = {
+    signHereTabs: [at("signHere", 191, 148)],
+    listTabs: [at("list", 142, 291)],
+    numericalTabs: [at("numericalCurrency", ["node", "python"].includes(language) ? 163 : 153, 260)],
+    textTabs: [at("text", 153, 230)],
+    checkboxTabs: [at("ckAuthorization", 75, 417), at("ckAuthentication", 75, 447),
+      at("ckAgreement", 75, 478), at("ckAcknowledgement", 75, 508)],
+    radioGroupTabs: [{ documentId: "1", groupName: "radio1", radios: ["red", "white", "blue"].map((value, i) =>
+      ({ value, pageNumber: "1", xPosition: ["74", "142", "220"][i], yPosition: "384" })) }],
+  };
+  const stored = { templateId: ID, name, documents: [{ documentId: "1", name: "Lorem Ipsum" }], recipients: {
+    signers: [{ roleName: "signer", recipientId: "1", routingOrder: "1", tabs }],
+    carbonCopies: [{ roleName: "cc", recipientId: "2", routingOrder: "2" }],
+  } };
+  const rows = [];
+  const api = { get: async path => path.startsWith("/templates?") ? { envelopeTemplates: rows } : stored };
+  const call = async () => {
+    const createdNewTemplate = !rows.length;
+    if (createdNewTemplate) rows.push(stored);
+    return { data: { templateId: ID, templateName: name, createdNewTemplate } };
+  };
+  return { tabs, rows, stored, run: (driver = call) => runScenario(29, driver, api, null, null, undefined, language), call };
+}
+
+test("a template without a tab fails", async () => {
+  const world = templateWorld();
+  world.tabs.checkboxTabs.pop();
+  await assert.rejects(world.run(), /template tabs/);
+});
+
+test("the example creates once and finds that same template", async () => {
+  const good = templateWorld();
+  assert.equal((await good.run()).templateId, ID);
+  const old = templateWorld();
+  old.rows.push(old.stored);
+  await assert.rejects(old.run(), /prior templates/);
+  for (const duplicate of [true, false]) {
+    const world = templateWorld();
+    await assert.rejects(world.run(async () => {
+      const answer = await world.call();
+      if (!answer.data.createdNewTemplate) {
+        if (duplicate) world.rows.push(world.stored);
+        else answer.data.templateId = OTHER;
+      }
+      return answer;
+    }), duplicate ? /matching templates/ : /found again/);
+  }
+});
+
+test("only the refusal of formula tabs is not offered", async () => {
+  const run = answer => runScenario(33, async () => answer, { get: async () => ({ envelopes: [] }) },
+    null, null, undefined, "node");
+  const data = { errorCode: "NOT_IMPLEMENTED_IN_THIS_RELEASE", message: "This release does not implement: formulaTabs" };
+  await assert.rejects(run({ data }), NotOffered);
+  for (const other of [{ envelopeId: ID }, { data: { ...data, errorCode: "INVALID" } },
+    { data: { ...data, message: data.message + "Extra" } }, { data: { ...data, message: "htmlDefinition" } }]) {
+    await assert.rejects(run(other), error => !(error instanceof NotOffered) && /refusal|field refused/.test(error.message));
+  }
+});
+
+test("the values must reach storage, the signer and the signed form", async () => {
+  for (const language of ["node", "python", "java", "csharp"]) {
+    const world = templateWorld(language);
+    const made = await world.run();
+    const recipients = structuredClone(world.stored.recipients);
+    const tabs = recipients.signers[0].tabs;
+    const list = language === "csharp" ? "Green" : "green";
+    const values = { list, text: language === "node" ? "Jabberwocky!" : "Jabberywocky!",
+      ckAuthorization: "true", ckAgreement: "true", radio1: "white" };
+    Object.assign(tabs.listTabs[0], { value: list, listItems: [{ value: list, selected: "true" }] });
+    tabs.textTabs[0].value = values.text;
+    tabs.checkboxTabs[0].selected = tabs.checkboxTabs[2].selected = "true";
+    tabs.radioGroupTabs[0].radios[1].selected = "true";
+    if (language !== "node") {
+      values["added text field"] = "Conformance Signer";
+      tabs.textTabs.push({ tabLabel: "added text field", documentId: "1", pageNumber: "1",
+        xPosition: "280", yPosition: "172", value: values["added text field"] });
+    }
+    const formData = Object.entries(values).map(([name, value]) => ({ name, value }));
+    const api = { get: async path => ({
+      "recipients?include_tabs=true": recipients,
+      custom_fields: { textCustomFields: [{ name: "app metadata item", value: "1234567" }] },
+      form_data: { recipientFormData: [{ formData }] },
+      [ID]: { status: "completed" },
+    })[path.split("/").at(-1)] };
+    const shown = { ...values, list: "Green" };
+    const call = async ({ signer, copy, templateId }) => {
+      assert.equal(templateId, ID);
+      Object.assign(recipients.signers[0], signer);
+      Object.assign(recipients.carbonCopies[0], copy);
+      return { envelopeId: ID, url: "https://sign.example.test/signing/view/" + "x".repeat(43) };
+    };
+    const run = () => runScenario(32, call, api, made, async () => ({ finished: true, seen: { values: shown } }),
+      undefined, language);
+    await run();
+    formData.pop();
+    await assert.rejects(run(), /signed /);
+    shown.list = "";
+    await assert.rejects(run(), /shown to signer/);
+    tabs.checkboxTabs[0].selected = "false";
+    await assert.rejects(run(), /stored values/);
+  }
+});
+
+test("mail signing uses the new invitation and waits for the copy", async () => {
+  const world = templateWorld();
+  const made = await world.run();
+  const recipients = world.stored.recipients;
+  const actions = [];
+  const since = ["earlier.eml"];
+  const call = async ({ signer, copy, templateId }) => {
+    assert.equal(templateId, ID);
+    Object.assign(recipients.signers[0], signer);
+    Object.assign(recipients.carbonCopies[0], copy);
+    return { envelopeId: OTHER };
+  };
+  const api = { get: async path => path.endsWith("include_tabs=true") ? recipients : { status: "completed" } };
+  const browser = async (action, input) => {
+    actions.push(action);
+    if (action === "snapshot") return since;
+    if (action === "sign") return { finished: true };
+    assert.equal(input.since, since);
+    if (action === "invitation") {
+      assert.equal(input.to, recipients.signers[0].email);
+      return "https://sign.example.test/s/" + "m".repeat(43);
+    }
+    assert.equal(input.to, recipients.carbonCopies[0].email);
+    return 1;
+  };
+  await runScenario(30, call, api, made, browser, undefined, "node");
+  assert.deepEqual(actions, ["snapshot", "invitation", "sign", "count"]);
 });

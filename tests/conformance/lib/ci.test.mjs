@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { readFileSync } from "node:fs";
+import { PUBLISHED, SCENARIOS, isSettled } from "./results.mjs";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 
@@ -17,10 +18,24 @@ test("weekly issue accepts only known cells", () => {
   const body = script.match(/function validate\(cells\) \{[\s\S]*?\n          \}/)[0];
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
-  validate([cell, { ...cell, scenario: 28 }]);
-  for (const change of [{ scenario: 29 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
+  validate([cell, { ...cell, scenario: PUBLISHED }]);
+  for (const change of [{ scenario: SCENARIOS.length + 1 }, { scenario: "1" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
     assert.throws(() => validate([{ ...cell, ...change }]));
   }
+});
+
+test("the weekly report keeps a checked refusal separate from passes", async () => {
+  const { weeklyCells } = await import("./weekly.mjs");
+  const { parsePins } = await import("./pins.mjs");
+  const pins = parsePins(read("../pins.toml"));
+  const { commit, added } = pins.sources.node;
+  const cell = { scenario: 33, language: "node", result: "not_offered" };
+  const run = { part: "driver", level: null, result: cell.result, log: "logs/example.txt", seconds: 1 };
+  const report = { pins, sources: [{ language: "node", commit, added }], cells: [{ ...cell, runs: [run] }] };
+  assert.deepEqual(weeklyCells(report), [cell]);
+  assert.ok(weeklyCells(report).every(isSettled));
+  run.result = "pass";
+  assert.equal(weeklyCells(report)[0].result, "fail");
 });
 
 test("CI joins reports from only one image", async () => {

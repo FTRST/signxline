@@ -7,9 +7,9 @@
 //
 //   {"pins": <parsePins>, "sources": [{"language", "commit", "added": [file]}],
 //    "image": "sha256:…", "mode": "dev|prod", "kind": "full|partial|weekly|stand_in",
-//    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty", "reason",
+//    "cells": [{"scenario", "language", "result": "pass|fail|not_run|faulty|not_offered", "reason",
 //      "runs": [{"part": "suite|driver", "level": "B-T|B-B|null",
-//        "result": "pass|fail|not_run|faulty", "seconds", "tests": [name], "log": "logs/…txt"}]}],
+//        "result": "pass|fail|not_run|faulty|not_offered", "seconds", "tests": [name], "log": "logs/…txt"}]}],
 //    "own": [{"check", "language", "result", "reason", "runs"}]}
 //
 // `own` has our own checks with the SDKs, for what no example of DocuSign's does.
@@ -42,17 +42,21 @@ export const SCENARIOS = [
   "Embedded sending", "Embedded console",
   "Create a permission profile", "Give a group a profile", "Change one profile setting",
   "Delete a permission profile", "Shared access (example 43, web app not run)",
+  "Create a template", "Use a template", "Add a document to a template",
+  "Set template tab values", "Responsive signing with formulas",
 ];
+// Rows in the last published matrix, before the template examples.
+export const PUBLISHED = 28;
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
 export const OWN = { settings: "Account settings (signxline's own check)" };
-// The scenario whose envelope each of these uses.
-export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15 };
+// The scenario whose envelope or template each of these uses.
+export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15, 30: 29, 31: 29, 32: 29 };
 // Examples with upstream tests, and those repeated for both seal levels.
 const SUITE = [1, 2, 10];
 const SIGNED = [1, 2, 10, 11];
 const NAMES = { node: "Node", python: "Python", java: "Java", csharp: "C#" };
-const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty example" };
+const SHOWN = { pass: "pass", fail: "fail", not_run: "not run", faulty: "faulty example", not_offered: "not offered" };
 // Examples that can't work at the pinned commit, whatever the server does. Only
 // these cells may say so, and only if the run saw that very fault.
 export const FAULTY = {
@@ -63,6 +67,22 @@ export const FAULTY = {
   "28, csharp": "the lookup parses the optional rate limit reset before checking for null. Web app not run",
   "16, node": "the example gives the workflow under a name that its SDK ignores, so the request has no body",
 };
+
+export function notOffered(entries) {
+  const cells = {};
+  for (const [key, gap] of entries) {
+    if (!NUMBERS.some(n => LANGUAGES.some(lang => key === `${n}, ${lang}`)) ||
+        Object.hasOwn(cells, key) || Object.hasOwn(FAULTY, key)) {
+      throw new Error("unknown or repeated cell: " + key);
+    }
+    cells[key] = gap;
+  }
+  return cells;
+}
+
+export const NOT_OFFERED = notOffered(LANGUAGES.map(lang => [`33, ${lang}`, {
+  field: "formulaTabs", reason: "The server refuses formulaTabs. The form also needs merged cells.",
+}]));
 
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const MATRIX = here("../../../docs/compat/matrix.md");
@@ -125,12 +145,14 @@ export function validSeal(rows, level) {
     rows.some(row => row?.validator === name && row.verdict === "pass" && row.level === level));
 }
 
-// Whether this cell is settled: passed, or an example that can't work.
-export const isSettled = ({ result }) => result === "pass" || result === "faulty";
+// A known fault or refusal is settled but does not count as a pass.
+export const isSettled = ({ result }) => result === "pass" || result === "faulty" || result === "not_offered";
 
 // Why this run is no pass, or nothing.
 function fault(run, scenario, language, pins) {
-  if (run.result !== "pass" && !(run.result === "faulty" && FAULTY[`${scenario}, ${language}`])) {
+  const key = `${scenario}, ${language}`;
+  const allowed = NOT_OFFERED[key] ? ["not_offered"] : FAULTY[key] ? ["pass", "faulty"] : ["pass"];
+  if (!allowed.includes(run.result)) {
     return "didn't pass";
   }
   if (!isLog(run.log)) {
@@ -193,6 +215,11 @@ function judge(report, scenario, language, pins) {
   }
   if (runs.length !== needed.length) {
     return answer("fail", "it has a run that the scenario doesn't have");
+  }
+  if (runs.some(run => run.result === "not_offered")) {
+    return cell.result === "not_offered" && runs.every(run => run.result === cell.result)
+      ? answer(cell.result, NOT_OFFERED[`${scenario}, ${language}`].reason)
+      : answer("fail", "the report and its runs disagree on the refusal");
   }
   if (cell.result === "faulty" || runs.some((run) => run.result === "faulty")) {
     return cell.result === "faulty" && runs.every((run) => run.result === "faulty")
@@ -336,17 +363,16 @@ function table(text) {
       });
     }
   }
-  // The last published run predates the console and permission examples.
-  if (said.size === 21 * LANGUAGES.length &&
-      NUMBERS.slice(0, 21).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
+  if (said.size === PUBLISHED * LANGUAGES.length &&
+      NUMBERS.slice(0, PUBLISHED).every(n => LANGUAGES.every(lang => said.has(`${n}, ${lang}`)))) return said;
   if (said.size !== NUMBERS.length * LANGUAGES.length) {
     throw new Error("the table of the conformance results in matrix.md can't be read");
   }
   return said;
 }
 
-// Holds a report against the matrix. `release` needs a full run in which all 112
-// passed or have a known faulty example, with its logs in `folder`, and the matrix of that image and those
+// Holds a report against the matrix. `release` needs a full run in which all cells
+// are settled, with its logs in `folder`, and the matrix of that image and those
 // commits; `languages` compares only the cells of those. `problems` is empty if
 // all is well; `compared` counts the cells that the matrix says something about,
 // which is none before the first full run.

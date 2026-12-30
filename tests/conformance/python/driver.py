@@ -195,7 +195,33 @@ def shared(given):
         return {"data": {"status": error.status, "errorCode": code}}
 
 
+def create_template(_):
+    controller = example("eg008_create_template").Eg008CreateTemplateController
+    result = controller.worker(controller.get_args())
+    return {"data": {"templateId": result["template_id"], "templateName": result["template_name"],
+                     "createdNewTemplate": result["created_new_template"]}}
+
+
+def use_template(_):
+    controller = example("eg009_use_template").Eg009UseTemplateController
+    return made(controller.worker(controller.get_args()))
+
+
+def responsive(given):
+    from docusign_esign import ApiException
+
+    try:
+        return embedded(example("eg038_responsive_signing").Eg038ResponsiveSigning, given)
+    except ApiException as error:
+        return {"data": json.loads(error.body)}
+
+
 SCENARIOS = {
+    "29": create_template,
+    "30": use_template,
+    "31": lambda given: embedded(example("eg013_add_doc_to_template").Eg013AddDocToTemplateController, given),
+    "32": lambda given: embedded(example("eg017_set_template_tab_values").Eg017SetTemplateTabValuesController, given),
+    "33": responsive,
     "24": lambda _: read(example("eg024_permissions_creating").Eg024PermissionsCreatingController),
     "25": lambda _: read(example("eg025_permissions_set_user_group").Eg025PermissionsSetUserGroupController),
     "26": change_setting,
@@ -236,6 +262,8 @@ def fill(session, given):
     session["ds_access_token"] = given["token"]
     if "envelopeId" in given:
         session["envelope_id"] = given["envelopeId"]
+    if "templateId" in given:
+        session["template_id"] = given["templateId"]
     if "documents" in given:
         documents = [
             {"document_id": item["documentId"], "name": item["name"], "type": item["type"]}
@@ -261,7 +289,9 @@ def main(scenario, text):
     elif scenario in ("24", "25", "26", "27", "28"):
         form.update(permission_profile_name=given.get("profileName"),
                     permission_profile=given.get("profileId"), group=given.get("groupId"))
-    elif scenario.isdigit() and int(scenario) >= 14:
+    elif scenario == "31":
+        form.update(item="Avocados", quantity="20")
+    elif scenario.isdigit() and 14 <= int(scenario) <= 21:
         form.update(workflow_form(given))
     from app import app
     from flask import session

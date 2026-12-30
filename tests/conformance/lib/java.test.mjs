@@ -6,6 +6,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { builtRunner } from "./fixture.mjs";
 import { parsePins } from "./pins.mjs";
+import { SCENARIOS } from "./results.mjs";
+
+const unknown = String(SCENARIOS.length + 1);
 
 const { tests } = parsePins(readFileSync(fileURLToPath(new URL("../pins.toml", import.meta.url)), "utf8")).sources.java;
 
@@ -194,8 +197,8 @@ test("Java's driver", async (t) => {
   });
 
   await t.test("passes on the address to return to, and the link that the example got", () => {
-    for (const scenario of ["1", "10", "20"]) {
-      const said = answer(scenario, { envelopeId: undefined, host: input.copy }, {
+    for (const scenario of ["1", "10", "20", "32"]) {
+      const said = answer(scenario, { envelopeId: undefined, templateId: "stored", host: input.copy }, {
         "POST /envelopes": [201, { envelopeId: "new" }],
         "POST /envelopes/new/views/recipient": [201, { url: "https://x.example.test/?to=<to>" }],
       });
@@ -204,6 +207,17 @@ test("Java's driver", async (t) => {
         status: 0, envelopeId: "new", url: `https://x.example.test/?to=${input.returnUrl}?state=123`,
       });
     }
+  });
+
+  await t.test("finds the template and returns the refusal of formulas", () => {
+    const more = { envelopeId: undefined };
+    const name = "Example Signer and CC template";
+    const listed = { resultSetSize: "1", envelopeTemplates: [{ templateId: "stored", name }] };
+    assert.deepEqual(answer("29", more, { "GET /templates": [200, listed] }), {
+      status: 0, data: { templateId: "stored", templateName: name, createdNewTemplate: false },
+    });
+    const data = { errorCode: "NOT_IMPLEMENTED_IN_THIS_RELEASE", message: "This release does not implement: formulaTabs" };
+    assert.deepEqual(answer("33", more, { "POST /envelopes": [400, data] }), { status: 0, data });
   });
 
   await t.test("takes the envelope's ID from the text that the example gives", () => {
@@ -235,8 +249,8 @@ test("Java's driver", async (t) => {
   });
 
   await t.test("tells an error as its answer", () => {
-    const { status, lines } = run(["driver", "29", "{}"]);
-    assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario 29" }]);
+    const { status, lines } = run(["driver", unknown, "{}"]);
+    assert.deepEqual([status, JSON.parse(lines.at(-1))], [1, { error: "no driver for scenario " + unknown }]);
     const refused = answer("5", {}, { "GET /envelopes/e": [404, { errorCode: "ENVELOPE_DOES_NOT_EXIST" }] });
     assert.equal(refused.status, 1);
     assert.match(refused.error, /404.*ENVELOPE_DOES_NOT_EXIST/);

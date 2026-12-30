@@ -7,6 +7,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { NOT_OFFERED } from "./results.mjs";
 import { keep, keepLink } from "./secrets.mjs";
 
 // What the examples' pages would get from the person.
@@ -227,6 +228,7 @@ async function settings(call, api) {
 }
 
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if ([29, 30, 31, 32, 33].includes(number)) return templates(number, call, api, made, browser, language, returnUrl);
   if (number === 28) return sharedAccess(call, api, browser, language);
   if (number >= 24 && number <= 27) return profiles(number, call, api, language);
   if (number === 22 || number === 23) return consoleExamples(number, call, api, language);
@@ -283,7 +285,7 @@ export function answerOf(stdout, status, scenario) {
   if (typeof answer?.error === "string") {
     throw new Error(`the example failed: ${answer.error}`);
   }
-  if (!answer || typeof answer !== "object" || !(answer.data || answer.envelopeId || (scenario === 20 && answer.url))) {
+  if (!answer || typeof answer !== "object" || !(answer.data || answer.envelopeId || ([20, 31].includes(scenario) && answer.url))) {
     throw new Error(`the driver gave no answer: ${JSON.stringify(line)}`);
   }
   if (status !== 0) {
@@ -766,4 +768,148 @@ async function sharedAccess(call, api, browser, language) {
   }
   const { data } = await call({ step: "list", userId }, signedIn.token);
   same("principal's envelopes", ids(data.envelopes).sort(), expected);
+}
+
+export class NotOffered extends Error {}
+
+const templateDocument = { documentId: "1", name: "Lorem Ipsum" };
+const documentNames = docs => docs.map(pick(["documentId", "name"]));
+
+function templateRoles({ signers, carbonCopies }, people) {
+  for (const [roleName, rows, recipientId] of [["signer", signers, "1"], ["cc", carbonCopies, "2"]]) {
+    const expected = { roleName, recipientId, routingOrder: recipientId, ...people?.[roleName] };
+    same(roleName, rows?.map(pick(Object.keys(expected))), [expected]);
+  }
+  return signers[0].tabs;
+}
+
+// Ignore IDs assigned afresh to each copy. A radio takes its document from the group.
+function placements(tabs) {
+  return Object.entries(tabs).flatMap(([kind, entries]) => entries.flatMap(tab => {
+    const place = (label, at) => [kind, label, tab.documentId, at.pageNumber, at.xPosition, at.yPosition];
+    return kind === "radioGroupTabs" ? tab.radios.map(r => place([tab.groupName, r.value], r))
+      : [place(tab.tabLabel, tab)];
+  })).sort();
+}
+
+function expectedPlaces(language) {
+  const at = (kind, label, x, y) => [kind + "Tabs", label, "1", "1", String(x), String(y)];
+  return [
+    at("signHere", "signHere", 191, 148),
+    at("checkbox", "ckAuthorization", 75, 417), at("checkbox", "ckAuthentication", 75, 447),
+    at("checkbox", "ckAgreement", 75, 478), at("checkbox", "ckAcknowledgement", 75, 508),
+    at("text", "text", 153, 230), at("list", "list", 142, 291),
+    at("numerical", "numericalCurrency", ["java", "csharp"].includes(language) ? 153 : 163, 260),
+    at("radioGroup", ["radio1", "white"], 142, 384), at("radioGroup", ["radio1", "red"], 74, 384),
+    at("radioGroup", ["radio1", "blue"], 220, 384),
+  ].sort();
+}
+
+async function createTemplate(call, api, language) {
+  const name = "Example Signer and CC template" + (language === "java" ? "" : " v2");
+  const matches = async () => (await api.get("/templates?search_text=" + encodeURIComponent(name)))
+    .envelopeTemplates.filter(t => t.name === name).map(t => t.templateId);
+  same("prior templates", await matches(), []);
+  const { data } = await call({});
+  const templateId = data?.templateId;
+  if (!templateId) throw new Error("missing template ID");
+  const expected = { templateId, templateName: name, createdNewTemplate: true };
+  same("created", data, expected);
+  const stored = await api.get(`/templates/${templateId}?include=documents,tabs`);
+  same("template", pick(["templateId", "name"])(stored), { templateId, name });
+  same("template document", documentNames(stored.documents), [templateDocument]);
+  const tabs = templateRoles(stored.recipients);
+  same("template tabs", placements(tabs), expectedPlaces(language));
+  same("found again", (await call({})).data, { ...expected, createdNewTemplate: false });
+  same("matching templates", await matches(), [templateId]);
+  return { templateId, name, tabs };
+}
+
+function storedValues(tabs) {
+  const selected = rows => rows.filter(row => row.selected === "true").map(row => row.value);
+  const list = tabs.listTabs[0];
+  same("selected option", selected(list.listItems), [list.value]);
+  const group = tabs.radioGroupTabs[0];
+  const radios = selected(group.radios);
+  same("one radio", radios.length, 1);
+  return Object.fromEntries([
+    [list.tabLabel, list.value], [group.groupName, radios[0]],
+    ...tabs.checkboxTabs.filter(t => t.selected === "true").map(t => [t.tabLabel, t.selected]),
+    ...tabs.textTabs.map(t => [t.tabLabel, t.value]),
+  ]);
+}
+
+async function templates(number, call, api, made, browser, language, returnUrl) {
+  if (number === 29) return createTemplate(call, api, language);
+  const envelopes = async () => ids((await api.get(lastDay())).envelopes).sort();
+  if (number === 33) {
+    const gap = NOT_OFFERED[`${number}, ${language}`];
+    const before = await envelopes();
+    const { data, envelopeId, url } = await call({});
+    same("refusal returned no envelope or view", [envelopeId, url], [undefined, undefined]);
+    same("refusal", data?.errorCode, "NOT_IMPLEMENTED_IN_THIS_RELEASE");
+    same("field refused", data.message, "This release does not implement: " + gap.field);
+    same("no envelope created", await envelopes(), before);
+    throw new NotOffered(gap.reason);
+  }
+
+  const embedded = number !== 30;
+  const since = embedded ? null : await browser("snapshot");
+  const prior = number === 31 ? await envelopes() : [];
+  const signer = { ...PEOPLE.signer, email: `template${number}@example.test` };
+  const cc = { ...PEOPLE.copy, email: `copy${number}@example.test` };
+  const answer = await call({ signer, copy: cc, templateId: made.templateId });
+  let { envelopeId } = answer;
+  if (number === 31) {
+    // Java and C# return just a view.
+    const added = (await envelopes()).filter(id => !prior.includes(id));
+    same("new envelope", added, [envelopeId ?? added[0]]);
+    envelopeId = added[0];
+  }
+  if (!envelopeId) throw new Error("missing envelope ID");
+  const path = "/envelopes/" + envelopeId;
+  const recipients = await api.get(path + "/recipients?include_tabs=true");
+  const tabs = number === 31 ? recipients.signers[0].tabs : templateRoles(recipients, { signer, cc });
+  const expected = placements(made.tabs);
+  if (number === 31) {
+    same("composite signer", recipients.signers.map(pick(["name", "email"])), [signer]);
+    const docs = (await api.get(path + "/documents")).envelopeDocuments;
+    same("documents", documentNames(docs.filter(d => d.documentId !== "certificate")),
+      [templateDocument, { documentId: "2", name: "Appendix 1--Sales order" }]);
+    same("appendix signature", tabs.signHereTabs.filter(t => t.documentId === "2").length, 1);
+    same("copied tabs", placements(tabs).filter(t => t[2] === "1"), expected);
+  } else {
+    if (number === 32 && language !== "node") expected.push(["textTabs", "added text field", "1", "1", "280", "172"]);
+    same("copied tabs", placements(tabs), expected.sort());
+  }
+  let values;
+  if (number === 32) {
+    values = { list: language === "csharp" ? "Green" : "green", ckAuthorization: "true", ckAgreement: "true",
+      radio1: "white", text: language === "node" ? "Jabberwocky!" : "Jabberywocky!" };
+    if (language !== "node") values["added text field"] = signer.name;
+    same("stored values", storedValues(tabs), values);
+    const fields = await api.get(path + "/custom_fields");
+    same("custom field", fields.textCustomFields.map(pick(["name", "value"])),
+      [{ name: "app metadata item", value: "1234567" }]);
+  }
+  const url = embedded ? answer.url : await browser("invitation", { since, to: signer.email });
+  checkLink(url, embedded);
+  const expect = { name: signer.name, template: true, values, returnUrl: embedded ? returnUrl : undefined };
+  const { finished, seen } = await browser("sign", { url, expect });
+  same("finished", finished, true);
+  await completed(api, path);
+  if (values) {
+    same("shown to signer", seen.values, { ...values, list: "Green" });
+    const form = formValues(await api.get(path + "/form_data"));
+    for (const [name, value] of Object.entries(values)) {
+      same("signed " + name, form.filter(f => f.name === name).map(f => f.value), [value]);
+    }
+  }
+  if (!embedded) {
+    const end = Date.now() + 300_000;
+    while (!await browser("count", { since, to: cc.email })) {
+      if (Date.now() >= end) throw new Error("no mail for the copy");
+      await sleep(250);
+    }
+  }
 }

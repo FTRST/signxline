@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { dockerInFront, harnessWith as fixture, start } from "./fixture.mjs";
-import { checkLogs, toMatrix, verdicts } from "./results.mjs";
+import { SCENARIOS, USES, checkLogs, required, toMatrix, verdicts } from "./results.mjs";
 import { assertGone, driver, harnessWith } from "./run-fixture.mjs";
 
 test("the driver report keeps no secrets and cannot populate the matrix", async (t) => {
@@ -39,9 +39,10 @@ test("a wrong answer of an example fails the run, and the other cells are still 
   assert.match(out, /^node 5 .*not run: scenario 1 didn't pass/m);
   assert.equal(status, 1);
   const report = JSON.parse(readFileSync(join(harness.cache, "report/report.json"), "utf8"));
-  assert.deepEqual(report.cells.map(({ scenario }) => scenario), Array.from({ length: 28 }, (_, i) => i + 1));
+  assert.deepEqual(report.cells.map(({ scenario }) => scenario), SCENARIOS.map((_, i) => i + 1));
   assert.deepEqual(verdicts(report, report.pins).filter(({ result }) => result === "pass"), []);
-  assert.deepEqual(readdirSync(join(harness.cache, "report/logs")).length, 28);
+  const parts = SCENARIOS.flatMap((_, i) => USES[i + 1] ? [] : required(i + 1));
+  assert.equal(readdirSync(join(harness.cache, "report/logs")).length, parts.length + report.own.length);
   assert.deepEqual(report.own.map(({ check, language, result }) => [check, language, result]), [["settings", "node", "fail"]]);
 });
 

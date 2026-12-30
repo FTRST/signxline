@@ -10,7 +10,8 @@ import { inspect } from "node:util";
 import { folder } from "./fixture.mjs";
 import { LANGUAGES, parsePins } from "./pins.mjs";
 import {
-  SCENARIOS as labels, check, checkLogs, intoMatrix, keySecrets, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
+  SCENARIOS as labels, PUBLISHED, isSettled, notOffered,
+  check, checkLogs, intoMatrix, keySecrets, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
 } from "./results.mjs";
 
 const script = fileURLToPath(new URL("results.mjs", import.meta.url));
@@ -28,13 +29,13 @@ function cell(scenario, language) {
   const runs = required(scenario).map(({ part, level }) => ({
     part,
     level,
-    result: "pass",
+    result: scenario === 33 ? "not_offered" : "pass",
     seconds: 3,
     validators: level ? ["pyhanko", "dss"].map(validator => ({ validator, verdict: "pass", level })) : [],
     tests: part === "suite" ? [...pins.sources[language].tests[scenario]] : [],
     log: `logs/${scenario}-${language}-${part}-${level}.txt`,
   }));
-  return { scenario, language, result: "pass", reason: "", runs };
+  return { scenario, language, result: runs[0].result, reason: "", runs };
 }
 
 // The folder of a report, with a log for each of its runs.
@@ -44,7 +45,8 @@ function withLogs(t, of) {
   return dir;
 }
 
-const SCENARIOS = Array.from({ length: 28 }, (_, i) => i + 1);
+const SCENARIOS = labels.map((_, i) => i + 1);
+const total = SCENARIOS.length * LANGUAGES.length;
 
 const ownCell = (language) => ({
   language, result: "pass", reason: "",
@@ -79,13 +81,13 @@ test("each cell needs the runs of the spec's section 4", () => {
   for (const scenario of [3, 4, 5, 6, 7, 8, 9, 12, 13, ...SCENARIOS.slice(13)]) {
     assert.deepEqual(text(scenario), ["driver null"]);
   }
-  assert.throws(() => required(29));
+  assert.throws(() => required(labels.length + 1));
 });
 
-test("a full run in which everything passed is 112 passes", () => {
+test("a full run in which every cell is settled covers the whole table", () => {
   const all = verdicts(report(), pins);
-  assert.equal(all.length, 112);
-  assert.deepEqual(all.filter((c) => c.result !== "pass"), []);
+  assert.equal(all.length, total);
+  assert.deepEqual(all.filter(c => !isSettled(c)), []);
 });
 
 test("a cell passes only if every required run is there once and passed", () => {
@@ -234,7 +236,7 @@ test("only a full run of the pins reaches the matrix", () => {
     "a cell less": (r) => r.cells.pop(),
     "a cell twice": (r) => r.cells.push(r.cells[0]),
     "a cell for another": (r) => (r.cells[0] = r.cells[1]),
-    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 29 }),
+    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: labels.length + 1 }),
     "older pins": (r) => (r.pins.sources.java.sdk = "docusign-esign-java 6.3.0"),
     "other tests in its pins": (r) => (r.pins.sources.node.tests[2] = []),
     "a source less": (r) => r.sources.pop(),
@@ -257,15 +259,15 @@ test("a result from a named image, or of a part, isn't a full run", () => {
   assert.equal(kindOf({ ...all, weekly: true }), "weekly");
 });
 
-test("a release needs exactly the 112 cells, all passed", (t) => {
+test("a release needs exactly all cells, all settled", (t) => {
   const matrix = intoMatrix(matrixText, toMatrix(report(), pins));
   const folderOfLogs = withLogs(t, report());
   const release = (made, more = {}) => check(made, { release: true, matrix, pins, folder: folderOfLogs, ...more });
-  assert.deepEqual(release(report()), { problems: [], compared: 112 });
+  assert.deepEqual(release(report()), { problems: [], compared: total });
   const changes = {
     "a cell less": (r) => r.cells.pop(),
     "a cell twice": (r) => r.cells.push(r.cells[0]),
-    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: 29 }),
+    "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: labels.length + 1 }),
     "a cell not run": (r) => (find(r, 3, "node").runs = []),
     "a cell failed": (r) => (find(r, 3, "node").runs[0].result = "fail"),
     partial: (r) => (r.kind = "partial"),
@@ -300,7 +302,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   find(full, 3, "python").runs = [];
   const matrix = intoMatrix(matrixText, toMatrix(full, pins));
   const node = (made) => check(made, { languages: ["node"], matrix, pins });
-  assert.deepEqual(node(report(["node"])), { problems: [], compared: 28 });
+  assert.deepEqual(node(report(["node"])), { problems: [], compared: labels.length });
 
   const failed = report(["node"]);
   find(failed, 3, "node").runs = [];
@@ -314,7 +316,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
 
   const short = report(["node"]);
   short.cells.pop();
-  assert.match(node(short).problems.join(), /28, node: not in the report/);
+  assert.ok(node(short).problems.join().includes(labels.length + ", node: not in the report"));
   assert.notDeepEqual(node(report(["java"])).problems, []);
   assert.notDeepEqual(node(report(["node"], { kind: "stand_in" })).problems, []);
   assert.notDeepEqual(node(report(["node"], { kind: "weekly" })).problems, []);
@@ -323,11 +325,11 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   assert.throws(() => check(report(["node"]), { languages: ["ruby"], matrix, pins }), /no such language/);
 });
 
-test("CI compares every Node cell with the repository matrix", () => {
+test("CI compares the Node cells already published", () => {
   assert.deepEqual(check(report(["node"]), { languages: ["node"], matrix: matrixText, pins }), {
-    // The report here passes everywhere, but two examples of Node's are faulty.
+    // The report here passes every published cell, but two examples of Node's are faulty.
     problems: [16, 26].map(n => `${n}, node: the matrix says faulty example, this run says pass`),
-    compared: Object.keys(labels).length,
+    compared: PUBLISHED,
   });
 });
 
@@ -869,4 +871,18 @@ test("the matrix names the part of 43 left out and explains the profile example 
   const matrix = toMatrix(made, pins);
   assert.match(matrix, /28 \| Shared access \(example 43, web app not run\)/);
   assert.equal(matrix.match(/^- 26, .*: faulty example: .+/gm).length, 4);
+});
+
+test("only the listed cells can report a feature not offered", () => {
+  const entry = ["33, node", { field: "formulaTabs", reason: "missing" }];
+  assert.throws(() => notOffered([entry, entry]));
+  assert.throws(() => notOffered([["34, node", entry[1]]]));
+  assert.throws(() => notOffered([["33, other", entry[1]]]));
+  const made = report();
+  assert.match(toMatrix(made, pins), /^- 33, Node: not offered: .*formulaTabs/m);
+  for (const [n, result] of [[33, "pass"], [29, "not_offered"]]) {
+    const cell = find(made, n, "node");
+    cell.result = cell.runs[0].result = result;
+    assert.equal(verdict(made, n).result, "fail");
+  }
 });

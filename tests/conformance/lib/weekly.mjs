@@ -4,6 +4,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { parsePins } from "./pins.mjs";
+import { verdicts } from "./results.mjs";
+
+// Only the checked result travels to the weekly issue.
+export function weeklyCells(report) {
+  return verdicts(report, report.pins).map(({ scenario, language, result }) => ({ scenario, language, result }));
+}
 
 async function latest(language) {
   const get = async url => {

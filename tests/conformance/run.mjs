@@ -3,7 +3,7 @@
 // from the internet (Plan 1.8 spec, sections 3 to 5):
 //
 //   node run.mjs prepare [--lang <language>]
-//   node run.mjs run [--lang <language>] [--scenario <1 to 28, or settings>] [--jobs <1 to 4>]
+//   node run.mjs run [--lang <language>] [--scenario <number, or settings>] [--jobs <1 to 4>]
 //   node run.mjs run --prod
 //
 // `prepare` needs the internet and gets no secret. `run` has both the other way
@@ -37,7 +37,7 @@ import { checkNetworks, HOSTS, LABEL, probe } from "./lib/network.mjs";
 import { LANGUAGES, parsePins } from "./lib/pins.mjs";
 import { isSettled, kindOf, OWN, required, keySecrets, USES, SCENARIOS, verdicts, writeLog, writeReport } from "./lib/results.mjs";
 import { checkSeal, orderOf, ownOf, prepareValidators, runOwn, runParts, suiteTests } from "./lib/sealed.mjs";
-import { FaultyExample, RETURN, runScenario } from "./lib/scenarios.mjs";
+import { FaultyExample, NotOffered, RETURN, runScenario } from "./lib/scenarios.mjs";
 import { hide, keep, secrets } from "./lib/secrets.mjs";
 import { checkSource, fetchSource } from "./lib/source.mjs";
 
@@ -495,9 +495,9 @@ async function runPart({ project, dir, language, app, api, prod, pin }, scenario
       throw error;
     }
     if (error.verapdf) entry.verapdf = error.verapdf;
-    result = error instanceof FaultyExample ? "faulty" : "fail";
+    result = error instanceof FaultyExample ? "faulty" : error instanceof NotOffered ? "not_offered" : "fail";
     reason = error.message;
-    log(`${result === "fail" ? "FAILED" : "FAULTY EXAMPLE"}  ${reason}`);
+    log(`${result === "fail" ? "FAILED" : result === "faulty" ? "FAULTY EXAMPLE" : "NOT OFFERED"}  ${reason}`);
   }
   Object.assign(entry, { result, seconds: (Date.now() - start) / 1000 });
   return { entry, reason, text: lines.join("\n") + "\n" };
@@ -520,7 +520,7 @@ async function keepReport(found, cells) {
 
 // Tells each result, and gives the exit status.
 function tell(found, languages, program) {
-  const shown = { pass: "pass", fail: "FAILED", not_run: "not run", faulty: "faulty example" };
+  const shown = { pass: "pass", fail: "FAILED", not_run: "not run", faulty: "faulty example", not_offered: "not offered" };
   const all = verdicts(found, found.pins);
   for (const [i, { scenario, language, result, reason }] of all.entries()) {
     const more = result === "pass" ? "" : `: ${found.cells[i].reason || reason}`;
@@ -768,8 +768,8 @@ function parse(args) {
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
   }
-  if (values.scenario !== undefined && !/^([1-9]|1[0-9]|2[0-8])$/.test(values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
-    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to 28, and there is ${Object.keys(OWN).join(", ")}`);
+  if (values.scenario !== undefined && !SCENARIOS.some((_, i) => String(i + 1) === values.scenario) && !Object.hasOwn(OWN, values.scenario)) {
+    throw new Error(`no such scenario: ${values.scenario}. They are numbered 1 to ${SCENARIOS.length}, and there is ${Object.keys(OWN).join(", ")}`);
   }
   if (values.prod && (values.lang || values.scenario)) throw new Error("--prod runs Node scenarios 1 to 8");
   if (values.jobs !== undefined && !/^[1-4]$/.test(values.jobs)) throw new Error("--jobs must be 1 to 4");

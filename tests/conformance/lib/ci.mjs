@@ -2,7 +2,8 @@
 // with the run's secrets. Check again for links and credentials before upload.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { SCENARIOS, check, checkLogs, isSettled, redact, verdicts } from "./results.mjs";
+import { weeklyCells } from "./weekly.mjs";
+import { PUBLISHED, SCENARIOS, check, checkLogs, isSettled, redact, verdicts } from "./results.mjs";
 
 const read = file => JSON.parse(readFileSync(file, "utf8"));
 
@@ -32,7 +33,7 @@ if (import.meta.main) {
     const report = joinReports(languages.map(lang => read(`reports/report-${lang}.json`)));
     const { problems, compared } = check(report, { languages });
     assert.deepEqual(problems, []);
-    assert.ok([21, SCENARIOS.length].includes(compared / languages.length));
+    assert.ok([PUBLISHED, SCENARIOS.length].includes(compared / languages.length));
     assert.ok(verdicts(report).every(isSettled));
     if (languages.length === 4) checkProduction(read("reports/report-prod.json"), report.image);
     console.log("Compared", compared, "cells");
@@ -50,8 +51,7 @@ if (import.meta.main) {
     });
     if (command === "weekly") {
       report.kind = "weekly";
-      const cells = verdicts(report, report.pins).map(({ scenario, language, result }) => ({ scenario, language, result }));
-      writeFileSync("cells.json", JSON.stringify(cells));
+      writeFileSync("cells.json", JSON.stringify(weeklyCells(report)));
     }
     writeFileSync("report.json", JSON.stringify(report));
   }
