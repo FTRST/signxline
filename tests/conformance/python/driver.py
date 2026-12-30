@@ -39,7 +39,18 @@ def read(controller):
     return {"data": plain(controller.worker(controller.get_args()))}
 
 
-def branded(controller):
+def phone(given):
+    controller = example("eg020_phone_authentication").Eg020PhoneAuthenticationController
+    controller.get_workflow({"account_id": given["account"], "base_path": given["basePath"],
+                             "access_token": given["token"]})
+    return sent_envelope(controller)
+
+
+def delivery(controller):
+    return {"envelopeId": controller.worker(controller.get_args())["envelope_id"]}
+
+
+def sent_envelope(controller):
     return {"envelopeId": controller.worker(controller.get_args()).envelope_id}
 
 
@@ -226,9 +237,12 @@ SCENARIOS = {
     "31": lambda given: embedded(example("eg013_add_doc_to_template").Eg013AddDocToTemplateController, given),
     "32": lambda given: embedded(example("eg017_set_template_tab_values").Eg017SetTemplateTabValuesController, given),
     "33": responsive,
+    "37": phone,
+    "38": lambda _: delivery(example("eg037_sms_delivery").Eg037SMSDeliveryController),
+    "39": lambda _: delivery(example("eg046_multiple_delivery").Eg046MultipleDeliveryController),
     "34": lambda _: read(example("eg028_brand_creating").Eg028BrandCreatingController),
-    "35": lambda _: branded(example("eg029_brands_apply_to_envelope").Eg029BrandsApplyToEnvelopeController),
-    "36": lambda _: branded(example("eg030_brands_apply_to_template").Eg030BrandsApplyToTemplateController),
+    "35": lambda _: sent_envelope(example("eg029_brands_apply_to_envelope").Eg029BrandsApplyToEnvelopeController),
+    "36": lambda _: sent_envelope(example("eg030_brands_apply_to_template").Eg030BrandsApplyToTemplateController),
     "24": lambda _: read(example("eg024_permissions_creating").Eg024PermissionsCreatingController),
     "25": lambda _: read(example("eg025_permissions_set_user_group").Eg025PermissionsSetUserGroupController),
     "26": change_setting,
@@ -294,6 +308,12 @@ def main(scenario, text):
         "accessCode": given.get("accessCode"),
         "document_id": given.get("documentId"),
     }
+    if scenario in ("37", "38"):
+        form.update(country_code="1", phone_number=given["phoneNumber"])
+    if scenario == "39":
+        form.update(signer_country_code="1", signer_phone_number=given["phoneNumber"])
+    if scenario in ("38", "39"):
+        form.update(cc_country_code="1", cc_phone_number=given["ccPhoneNumber"], delivery_method="SMS")
     if scenario in ("22", "23"):
         form["starting_view"] = given["startingView"]
     elif scenario in ("24", "25", "26", "27", "28"):

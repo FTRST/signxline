@@ -31,7 +31,7 @@ jobs:
           import { execFileSync } from "node:child_process";
 
           // The examples in four languages, and our own SDK checks.
-          const COUNT = {node: 36, python: 36, java: 36, csharp: 36, php: 0, ruby: 0};
+          const COUNT = {node: 39, python: 39, java: 39, csharp: 39, php: 0, ruby: 0};
           const own = language => language === "node" ? ["settings", "groups"] : COUNT[language] ? ["settings"] : ["smoke"];
 
           function validate(cells, language) {

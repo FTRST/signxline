@@ -184,6 +184,17 @@ sealed class Driver
                 return new { url = InPersonSigning.SendEnvelopeForInPersonSigning(
                     (string)page["host"]["email"], (string)page["host"]["name"], name,
                     token, basePath, account, Pdf, returnUrl, PingUrl()) };
+            case "37":
+                return new { envelopeId = RecipientAuthPhone.CreateEnvelopeWithRecipientUsingPhoneAuth(
+                    email, name, token, basePath, account, "1", (string)page["phoneNumber"], Pdf) };
+            case "38":
+                return new { envelopeId = SmsDelivery.SendRequestViaSms(token, basePath, account,
+                    name, "1", (string)page["phoneNumber"], ccName, "1", (string)page["ccPhoneNumber"],
+                    Plan, Pdf, "sent", "SMS") };
+            case "39":
+                return new { envelopeId = MultipleDelivery.SendRequestByMultipleChannels(token, basePath, account,
+                    MultipleDelivery.MakeEnvelope(name, email, "1", (string)page["phoneNumber"],
+                        ccName, ccEmail, "1", (string)page["ccPhoneNumber"], Plan, Pdf, "sent", "SMS")) };
             case "34":
                 return Read(CreateBrand.Create((string)page["brandName"], (string)page["defaultBrandLanguage"],
                     token, basePath, account));

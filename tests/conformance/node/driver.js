@@ -40,7 +40,22 @@ function pair({ signer, second }) {
   };
 }
 
+function delivery({ session, signer, copy }, { phoneNumber, ccPhoneNumber }, both) {
+  const envelopeArgs = {
+    signerName: signer.signerName, ccName: copy.ccName, countryCode: '1', phoneNumber,
+    ccCountryCode: '1', ccPhoneNumber, deliveryMethod: 'SMS', status: 'sent', doc2File: DOCX, doc3File: PDF,
+  };
+  if (both) Object.assign(envelopeArgs, signer, copy);
+  return { ...session, envelopeArgs };
+}
+
 const SCENARIOS = {
+  37: async ({ session, signer }, { phoneNumber }) =>
+    made(await example('phoneAuthentication').phoneAuthentication({
+      ...session, envelopeArgs: { ...signer, countryCode: '1', phoneNumber, docFile: PDF },
+    })),
+  38: async (args, page) => made(await example('smsDelivery').smsDelivery(delivery(args, page, false))),
+  39: async (args, page) => made(await example('multipleDelivery').sendByMultipleChannels(delivery(args, page, true))),
   34: ({ session }, { brandName, defaultBrandLanguage }) =>
     read(example('createBrand').createBrand({ ...session, brandName, defaultBrandLanguage })),
   35: async ({ session, signer }, { brandId }) =>

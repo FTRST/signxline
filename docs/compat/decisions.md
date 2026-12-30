@@ -2609,14 +2609,14 @@ explicit opt-out.
 
 ## D-0184: Who runs an example and what counts as a pass
 
-- **Basis:** signxline's own choice. Example — All 21 scenarios.
+- **Basis:** signxline's own choice. All 39 scenarios.
 - **Status:** Accepted by the maintainer (2026-12-25).
 - **Context:** A test that stops at an envelope ID cannot tell whether
   someone can sign or retrieve the promised file.
 - **Sources:** Plan 1.8 design §4 and the harness in `tests/conformance`,
   in particular `pins.toml` and `lib/{results,scenarios,sealed}.mjs`.
 - **Decision:** In Node, Python, Java and C#, our driver calls each of
-  examples 1 to 21 and checks the result against a separate API read.
+  the 39 examples and checks the result against a separate API read.
   For 1, 2 and 10 the upstream suite must also pass exactly the pinned
   tests. For 1, 2, 10 and 11 the driver has a browser sign at both B-T
   and B-B, waits for completion and checks the seals with pyHanko and
@@ -2625,8 +2625,18 @@ explicit opt-out.
   source fails, its dependants count as `not run`. 16 needs 15. An
   example that can't work at the pinned commit counts as `faulty example`.
   `results.mjs` names each with its reason, the run has to see that very
-  fault, and the corrected request has to work. Today that is Node's 16.
-- **Rationale:** Each of the 84 cells needs the pinned source and a
+  fault, and the corrected request has to work.
+- For 37 (example 20), look up Phone Authentication by name. Open the mail
+  link and ask for a text on the signing page. The envelope stays hidden
+  until the right code follows a rejected one. Sign and check completion,
+  `identityVerificationResult` (`Pass`), the masked number in the trail
+  and the proof on the certificate.
+- For 38 and 39 (examples 37 and 46), choose SMS on the form. Sign through
+  the text link. Both people get the completed documents by text. In 38
+  neither gets mail. In 39 each message also comes by mail with a separate
+  link. Count each message once per channel and check the recipients.
+  All three scenarios read the files of the log driver.
+- **Rationale:** Each of the 156 cells needs the pinned source and a
   passing report with exactly one of each required run, each with its
   own log and a nonnegative elapsed time. A missing check cannot earn
   a pass. Elapsed time is evidence only.

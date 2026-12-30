@@ -1,4 +1,7 @@
 import com.docusign.DSConfiguration;
+import com.docusign.controller.eSignature.services.PhoneAuthenticationService;
+import com.docusign.controller.eSignature.services.SMSDeliveryService;
+import com.docusign.controller.eSignature.services.MultipleDeliveryService;
 import com.docusign.controller.eSignature.services.CreateBrandService;
 import com.docusign.controller.eSignature.services.ApplyBrandToEnvelopeService;
 import com.docusign.controller.eSignature.services.ApplyBrandToTemplateService;
@@ -170,6 +173,28 @@ public final class Driver {
         String secondEmail = given.at("/second/email").textValue();
         String pdf = "World_Wide_Corp_lorem.pdf";
         switch (scenario) {
+            case "37": {
+                var accounts = new AccountsApi(client);
+                var workflows = accounts.getAccountIdentityVerificationWithHttpInfo(account,
+                        accounts.new GetAccountIdentityVerificationOptions()).getData().getIdentityVerification();
+                String workflow = workflows.stream().filter(w -> "Phone Authentication".equals(w.getDefaultName()))
+                        .findFirst().orElseThrow().getWorkflowId();
+                made(PhoneAuthenticationService.phoneAuthentication(envelopes, account,
+                        PhoneAuthenticationService.createEnvelope(name, email, "1", text("phoneNumber"), workflow))
+                        .getEnvelopeId());
+                break;
+            }
+            case "38":
+                made(SMSDeliveryService.smsDelivery(envelopes, account,
+                        SMSDeliveryService.makeEnvelope("1", text("phoneNumber"), name, "SMS", "1",
+                                text("ccPhoneNumber"), form.getCcName(), "sent")).getEnvelopeId());
+                break;
+            case "39":
+                made(SMSDeliveryService.smsDelivery(envelopes, account,
+                        MultipleDeliveryService.makeEnvelope(name, email, "1", text("phoneNumber"),
+                                form.getCcName(), form.getCcEmail(), "1", text("ccPhoneNumber"), "SMS", "sent"))
+                        .getEnvelopeId());
+                break;
             case "34":
                 read(CreateBrandService.createBrand(new AccountsApi(client), text("brandName"),
                         text("defaultBrandLanguage"), account));

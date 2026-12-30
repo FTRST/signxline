@@ -229,6 +229,7 @@ async function settings(call, api) {
 }
 
 export async function runScenario(number, call, api, made, browser, returnUrl = RETURN, language) {
+  if ([37, 38, 39].includes(number)) return phone(number, call, api, browser);
   if ([34, 35, 36].includes(number)) return brands(number, call, api, made, browser);
   if (number === "groups") return signingGroup(call, api, browser);
   if ([29, 30, 31, 32, 33].includes(number)) return templates(number, call, api, made, browser, language, returnUrl);
@@ -1123,5 +1124,74 @@ async function smoke(call, api, browser, returnUrl) {
     throw new Error("smoke " + step + ": " + error.message);
   } finally {
     await answers.return();
+  }
+}
+
+async function phone(number, call, api, browser) {
+  const signer = { ...PEOPLE.signer, email: `phone${number}@example.test` };
+  const copy = { ...PEOPLE.copy, email: `copy${number}@example.test` };
+  const phoneNumber = "415555010" + (number - 37);
+  const ccPhoneNumber = "415555011" + (number - 37);
+  const to = "+1" + phoneNumber;
+  const cc = "+1" + ccPhoneNumber;
+  keep(phoneNumber, ccPhoneNumber, to, cc);
+  const since = await browser("snapshot");
+  const texts = await browser("textSnapshot");
+  const { envelopeId } = await call({ signer, copy, phoneNumber, ccPhoneNumber });
+  if (!envelopeId) throw new Error("missing envelope ID");
+  const path = "/envelopes/" + envelopeId;
+  const expect = { name: signer.name };
+  let mail;
+  if (number !== 38) {
+    mail = await browser("invitation", { since, to: signer.email });
+    checkLink(mail, false);
+  }
+  if (number === 37) {
+    const answer = await browser("sign", { url: mail, expect, phone: { since: texts, to } });
+    const { code, wrong } = answer.seen.phone;
+    keep(code, wrong);
+    same("wrong code tried", wrong !== code, true);
+    same("finished", answer.finished, true);
+    await completed(api, path);
+    const { signers } = await api.get(path + "/recipients");
+    const result = signers[0].recipientAuthenticationStatus?.identityVerificationResult;
+    same("phone check", result?.status, "Pass");
+    const { auditEvents } = await api.get(path + "/audit_events");
+    const messages = auditEvents.flatMap(e => e.eventFields.filter(f => f.name === "Message").map(f => f.value));
+    for (const event of ["Phone code incorrect", "Phone code accepted"]) {
+      same(event, messages.some(m => m.startsWith(event) && m.includes("••••00")), true);
+    }
+    same("private number", JSON.stringify(auditEvents).includes(phoneNumber), false);
+    const file = await api.file(path + "/documents/certificate");
+    const pages = await browser("inspect", { files: { certificate: file } });
+    const proof = pages.certificate.join("").replace(/\s/g, "");
+    same("certificate proof", proof.includes("Codebytextto••••00verifiedat"), true);
+    return;
+  }
+
+  const url = await browser("text", { since: texts, to, kind: "invitation" });
+  checkLink(url, false);
+  same("distinct invitations", url !== mail, true);
+  const beforeSigning = await browser("textSnapshot");
+  same("finished", (await browser("sign", { url, expect })).finished, true);
+  await completed(api, path);
+  const { signers, carbonCopies } = await api.get(path + "/recipients");
+  const links = [];
+  for (const [person, recipient, target] of [[signer, signers[0], to], [copy, carbonCopies[0], cc]]) {
+    same("recipient", recipient.name, person.name);
+    same("email address", recipient.email || "", number === 39 ? person.email : "");
+    const link = await browser("text", { since: beforeSigning, to: target, kind: "completed" });
+    keepLink(link);
+    links.push(link);
+    if (number === 39) {
+      const download = await browser("download", { since, to: person.email });
+      keepLink(download);
+      links.push(download);
+    }
+  }
+  same("separate copies", new Set(links).size, links.length);
+  for (const [person, target, count] of [[signer, to, 2], [copy, cc, 1]]) {
+    same("text count", await browser("textCount", { since: texts, to: target }), count);
+    same("mail count", await browser("count", { since, to: person.email }), number === 39 ? count : 0);
   }
 }

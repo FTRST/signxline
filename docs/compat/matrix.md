@@ -162,12 +162,14 @@ and Ruby `docusign_esign 8.0.0`. These checks appear separately in the report.
 
 ## DocuSign's example programs
 
-The harness runs 36 scenarios in Node, Python, Java and C# with DocuSign's
+The harness runs 39 scenarios in Node, Python, Java and C# with DocuSign's
 example code unchanged (`tests/conformance`, pass rules in D-0184). No example changes account
 settings, so the harness checks those separately for each SDK. A separate Node
 check sends to a signing group and verifies that only one member can sign.
 Neither check appears in the table. Rows 34–36 cover examples 28–30, creating
-a brand and using one directly and through a template. They await a full run.
+a brand and using one directly and through a template. Rows 37–39 cover
+examples 20, 37 and 46 for phone authentication, text delivery and delivery
+by both email and text. Rows 34–39 await a full run.
 Only `make conformance-matrix` writes the block
 below, and only from a full run of the pinned examples. A cell that is not
 `pass` has its reason under the table. For example 38, `not offered` means the

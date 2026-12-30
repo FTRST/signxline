@@ -24,6 +24,10 @@ signing:
 email:
   driver: log
   dir: /data/mail
+sms:
+  driver: log
+  dir: /data/sms
+  calls: true
 completion:
   font_dir: /usr/share/fonts/signxline
 seal:
