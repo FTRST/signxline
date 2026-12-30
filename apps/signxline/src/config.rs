@@ -63,6 +63,8 @@ pub struct Config {
     /// [`email_config`], which knows what holds without the section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<EmailConfig>,
+    #[serde(default)]
+    pub sms: Option<signxline_sms::SmsConfig>,
     /// Where the signing pages are, and how long a way in lasts (Plan 1.5 spec
     /// §5). `serve` needs it ([`signing_config`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +253,7 @@ impl Default for Config {
             connect: ConnectConfig::default(),
             convert: ConvertConfig::default(),
             email: None,
+            sms: None,
             signing: None,
             oauth_url: None,
             oidc: None,
@@ -412,6 +415,7 @@ pub(crate) fn oidc_settings(
 /// links, and the worker writes them into the mails it sends.
 pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
     email_config(config)?;
+    sms_config(config)?;
     check_oauth_url(config)?;
     signing_config(config)?;
     Ok(())
@@ -430,6 +434,20 @@ pub fn signing_config(config: &Config) -> Result<&SigningConfig, ConfigError> {
     let checked = signing.check(config.server.mode == Mode::Dev);
     checked.map_err(|e| ConfigError::Invalid(e.to_string()))?;
     Ok(signing)
+}
+
+/// Open the provider at startup so even a bad delivery folder is caught.
+pub fn sms_config(
+    config: &Config,
+) -> Result<Option<std::sync::Arc<dyn signxline_sms::Texter>>, ConfigError> {
+    config
+        .sms
+        .as_ref()
+        .map(|section| {
+            signxline_sms::texter(section, config.server.mode == Mode::Dev)
+                .map_err(|e| ConfigError::Invalid(e.to_string()))
+        })
+        .transpose()
 }
 
 /// How mails are sent: `email`, checked, or without it files in

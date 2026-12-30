@@ -500,6 +500,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     }
                 }
                 crate::telemetry::init_tracing(&app.config.log);
+                if matches!(app.config.sms, Some(signxline_sms::SmsConfig::Log { .. })) {
+                    tracing::warn!(
+                        "sms.driver log writes numbers, links and codes to files and sends nothing"
+                    );
+                }
                 let handlers = crate::worker::handlers(&app.config.api);
                 crate::server::serve(
                     std::sync::Arc::new(app),
