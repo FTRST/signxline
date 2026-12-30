@@ -33,5 +33,5 @@ test("a completed copy by email, using the keyboard", async ({ page, server }) =
   await expect(page.getByRole("link", { name: "All documents with the certificate" })).toBeFocused();
   const file = page.waitForEvent("download");
   await page.keyboard.press("Enter");
-  expect((await file).suggestedFilename()).toBe("combined.pdf");
+  expect((await file).suggestedFilename()).toBe("combined-with-certificate.pdf");
 });

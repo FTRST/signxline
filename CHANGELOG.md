@@ -180,6 +180,9 @@ The desktop app has versions and releases of its own.
 
 ### Fixed
 
+- The two downloads that signers are offered no longer have the same file name. A
+  signer's own copy is saved as `my-copy.pdf`, and all documents with the certificate
+  as `combined-with-certificate.pdf`. The API's file names stay as they were.
 - On a touch screen, the first tap on a signature could do nothing, because the page
   moved the field into the middle before the tap had ended.
 - A converted document counts with the size of its PDF against
