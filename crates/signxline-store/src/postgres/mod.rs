@@ -853,7 +853,7 @@ fn login_session_row(r: &PgRow) -> Result<LoginSession, StoreError> {
 const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
      deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
      last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
-     purge_state, transform_pdf_fields, kind";
+     purge_state, transform_pdf_fields, kind, brand_id, brand_lock";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
      d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
@@ -919,6 +919,8 @@ fn order_from_db(n: Option<i32>) -> Result<Option<u32>, StoreError> {
 
 fn envelope_row(r: &PgRow) -> Result<EnvelopeRow, StoreError> {
     Ok(EnvelopeRow {
+        brand: crate::brands::parse(r.try_get("brand_id")?)?,
+        brand_locked: r.try_get("brand_lock")?,
         id: id(&r.try_get::<String, _>("id")?)?,
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
@@ -3079,7 +3081,7 @@ impl Tx for PgTx {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO envelope ({ENVELOPE_COLUMNS})
              VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                     $17, $18, $19, $20)"
+                     $17, $18, $19, $20, $21, $22)"
         )))
         .bind(e.id.to_string())
         .bind(account.to_string())
@@ -3101,6 +3103,8 @@ impl Tx for PgTx {
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
         .bind(e.kind.as_str())
+        .bind(e.brand.map(|id| id.0.to_string()))
+        .bind(e.brand_locked)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -3176,7 +3180,7 @@ impl Tx for PgTx {
                     delivered_at = $10, completed_at = $11, declined_at = $12,
                     voided_at = $13, last_status_at = $14, email_subject = $15,
                     email_blurb = $16, current_routing_order = $17, voided_reason = $18,
-                    purge_state = $19, transform_pdf_fields = $20,
+                    purge_state = $19, transform_pdf_fields = $20, brand_id=$23, brand_lock=$24,
                     edit_revision = edit_revision + CASE WHEN $22::timestamptz IS NULL THEN 0 ELSE 1 END,
                     edit_changed_at = CASE WHEN edit_changed_at > $22 THEN edit_changed_at
                         ELSE COALESCE($22, edit_changed_at) END,
@@ -3204,7 +3208,7 @@ impl Tx for PgTx {
         .bind(&row.purge_state)
         .bind(row.transform_pdf_fields)
         .bind(u64_to_db(expected)?)
-        .bind(edited)
+        .bind(edited).bind(row.brand.map(|id|id.0.to_string())).bind(row.brand_locked)
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {

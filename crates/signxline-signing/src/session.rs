@@ -83,7 +83,7 @@ fn secret_hash(config: &SigningConfig, headers: &HeaderMap) -> Option<[u8; 32]> 
 pub(crate) struct Visit {
     pub(crate) writer: Writer,
     view: SignerView,
-    disclosure: Option<disclosure::ConsumerDisclosure>,
+    disclosure: Option<disclosure::Shown>,
 }
 
 impl Visit {
@@ -120,10 +120,14 @@ impl Visit {
         let envelope = envelope.ok_or_else(|| ApiError::internal("signing", &"no session"))?;
         let target = Target::new(&state.api, &writer, envelope, None);
         let view = Fresh::load_for_signer(&target).await?;
-        let disclosure = if matches!(&view, SignerView::Envelope(fresh) if signer(&writer,fresh)?.disclosure.is_none())
+        let disclosure = if let SignerView::Envelope(fresh) = &view
+            && signer(&writer, fresh)?.disclosure.is_none()
         {
             let langs = preferred_languages(headers);
-            Some(disclosure::preferred(&state.api, writer.account().id, &langs).await?)
+            Some(
+                disclosure::preferred(&state.api, writer.account(), fresh.envelope.brand, &langs)
+                    .await?,
+            )
         } else {
             None
         };
@@ -305,7 +309,7 @@ pub(crate) fn fault(e: signxline_store::StoreError) -> SigningError {
 /// envelope reaches the handler.
 pub struct Signer {
     pub(crate) step: Step,
-    pub(crate) disclosure: Option<disclosure::ConsumerDisclosure>,
+    pub(crate) disclosure: Option<disclosure::Shown>,
     pub session: SigningSessionRow,
     pub writer: Writer,
     pub fresh: Fresh,
@@ -431,7 +435,7 @@ fn preferred_languages(headers: &HeaderMap) -> Vec<String> {
 pub(crate) fn screen(
     fresh: &Fresh,
     recipient: &RecipientRow,
-    disclosure: Option<&disclosure::ConsumerDisclosure>,
+    disclosure: Option<&disclosure::Shown>,
 ) -> Step {
     let read_only = fresh.session.as_ref().is_some_and(|s| s.read_only);
     if read_only {
@@ -442,7 +446,7 @@ pub(crate) fn screen(
         Step::Voided
     } else if recipient.status == RecipientStatus::Completed {
         Step::Done
-    } else if disclosure.is_some_and(disclosure::is_required) {
+    } else if disclosure.is_some_and(|d| d.required) {
         Step::Disclosure
     } else if recipient.status == RecipientStatus::Delivered {
         Step::Fields

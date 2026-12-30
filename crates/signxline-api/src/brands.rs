@@ -394,3 +394,83 @@ pub(crate) async fn handle(
     };
     Ok((status, Json(result)).into_response())
 }
+
+/// The brand of a template that was used, and whether it is locked.
+pub(crate) type TemplateBrand = (Option<BrandId>, bool);
+fn invalid_brand() -> ApiError {
+    ApiError::InvalidParameterAt {
+        path: "brandId".into(),
+    }
+}
+pub(crate) fn brand_id(s: &str) -> Result<BrandId, ApiError> {
+    id(s).map_err(|_| invalid_brand())
+}
+/// The brand a request names. An empty value names none.
+pub(crate) fn asked(value: Option<&str>) -> Result<Option<BrandId>, ApiError> {
+    value.filter(|s| !s.is_empty()).map(brand_id).transpose()
+}
+/// The brand of an envelope (Plan 3.3 spec §3.3): the request's, else that of the
+/// first template that has one, else the account's. Locks come first.
+pub(crate) fn choose_brand(
+    asked: Option<BrandId>,
+    templates: &[TemplateBrand],
+    default: Option<BrandId>,
+) -> Result<Option<BrandId>, ApiError> {
+    let mut fixed = asked;
+    for &(brand, locked) in templates {
+        if locked && let Some(id) = brand {
+            if fixed.is_some_and(|v| v != id) {
+                return Err(invalid_brand());
+            }
+            fixed = Some(id);
+        }
+    }
+    Ok(fixed
+        .or_else(|| templates.iter().find_map(|t| t.0))
+        .or(default))
+}
+/// What an update makes of the brand of `row`; none if it stays.
+pub(crate) fn change(
+    row: &signxline_store::EnvelopeRow,
+    value: Option<&str>,
+    lock: Option<bool>,
+) -> Result<Option<(BrandId, bool)>, ApiError> {
+    let Some(id) = choose_brand(asked(value)?, &[(row.brand, row.brand_locked)], None)? else {
+        return Ok(None);
+    };
+    let locked = lock.unwrap_or(row.brand.is_some() && row.brand_locked);
+    Ok((row.brand != Some(id) || row.brand_locked != locked).then_some((id, locked)))
+}
+pub(crate) async fn validate(
+    tx: &mut dyn signxline_store::Tx,
+    account: AccountId,
+    id: BrandId,
+) -> Result<(), ApiError> {
+    tx.brand(account, id)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(invalid_brand)?;
+    Ok(())
+}
+#[cfg(test)]
+mod selection {
+    use super::*;
+    #[test]
+    fn choose_brand() {
+        let a = Some(BrandId(uuid::Uuid::new_v4()));
+        let b = Some(BrandId(uuid::Uuid::new_v4()));
+        for (asked, templates, default, expected) in [
+            (None, vec![], None, Ok(None)),
+            (None, vec![], a, Ok(a)),
+            (None, vec![(None, true), (b, false), (a, false)], a, Ok(b)),
+            (a, vec![(b, false)], b, Ok(a)),
+            (a, vec![(a, true)], b, Ok(a)),
+            (None, vec![(b, false), (a, true)], b, Ok(a)),
+            (a, vec![(b, true)], None, Err(invalid_brand())),
+            (None, vec![(a, true), (b, true)], None, Err(invalid_brand())),
+            (None, vec![(a, true), (a, true)], None, Ok(a)),
+        ] {
+            assert_eq!(super::choose_brand(asked, &templates, default), expected);
+        }
+    }
+}

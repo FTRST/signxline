@@ -2857,6 +2857,8 @@ fn envelope(t: &Team, at: OffsetDateTime) -> EnvelopeRow {
         email_blurb: "A blurb".to_owned(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     }

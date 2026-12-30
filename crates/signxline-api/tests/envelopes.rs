@@ -2499,6 +2499,8 @@ fn sent_row(e: &Env, sender: UserId, at: OffsetDateTime) -> EnvelopeRow {
         email_blurb: String::new(),
         current_routing_order: Some(1),
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     }

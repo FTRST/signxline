@@ -913,7 +913,7 @@ fn login_session_row(r: &SqliteRow) -> Result<LoginSession, StoreError> {
 const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
      deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
      last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
-     purge_state, transform_pdf_fields, kind";
+     purge_state, transform_pdf_fields, kind, brand_id, brand_lock";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
      d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension";
@@ -984,6 +984,8 @@ fn opt_time(r: &SqliteRow, column: &str) -> Result<Option<OffsetDateTime>, Store
 
 fn envelope_row(r: &SqliteRow) -> Result<EnvelopeRow, StoreError> {
     Ok(EnvelopeRow {
+        brand: crate::brands::parse(r.try_get("brand_id")?)?,
+        brand_locked: r.try_get("brand_lock")?,
         id: id(&r.try_get::<String, _>("id")?)?,
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
@@ -3089,7 +3091,7 @@ impl Tx for SqliteTx {
         check_account(e.account_id, account)?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO envelope ({ENVELOPE_COLUMNS})
-             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(e.id.to_string())
         .bind(account.to_string())
@@ -3111,6 +3113,8 @@ impl Tx for SqliteTx {
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
         .bind(e.kind.as_str())
+        .bind(e.brand.map(|id| id.0.to_string()))
+        .bind(e.brand_locked)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -3167,7 +3171,7 @@ impl Tx for SqliteTx {
                 status = ?, folder = ?, deleted_at = ?, sent_at = ?, delivered_at = ?,
                 completed_at = ?, declined_at = ?, voided_at = ?, last_status_at = ?,
                 email_subject = ?, email_blurb = ?, current_routing_order = ?,
-                voided_reason = ?, purge_state = ?, transform_pdf_fields = ?,
+                voided_reason = ?, purge_state = ?, transform_pdf_fields = ?, brand_id=?, brand_lock=?,
                 edit_revision = edit_revision + ?,
                 edit_changed_at = CASE WHEN edit_changed_at > ? THEN edit_changed_at
                     ELSE COALESCE(?, edit_changed_at) END,
@@ -3189,7 +3193,7 @@ impl Tx for SqliteTx {
         .bind(e.current_routing_order.map(i64::from))
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
-        .bind(e.transform_pdf_fields)
+        .bind(e.transform_pdf_fields).bind(e.brand.map(|id|id.0.to_string())).bind(e.brand_locked)
         .bind(i64::from(edited.is_some()))
         .bind(opt_millis(edited))
         .bind(opt_millis(edited))

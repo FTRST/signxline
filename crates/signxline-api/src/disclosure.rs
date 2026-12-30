@@ -27,10 +27,10 @@
 //! language then answers.
 //!
 //! **Fields.** Only the fields of [`ConsumerDisclosure`] are stored; every
-//! other field of the body (`languageCode`, `pdfId`, `custom`, `useBrand`,
+//! other field of the body (`languageCode`, `pdfId`, `custom`,
 //! `changeEmail`, the `…Metadata` objects, a made-up one) is dropped without
 //! a log, as `parse_json` drops unknown fields everywhere: it is neither
-//! stored nor answered. The flags (`allowCDWithdraw`, `withdrawByEmail`,
+//! stored nor answered. The flags (`useBrand`, `allowCDWithdraw`, `withdrawByEmail`,
 //! `withdrawByMail`, `withdrawByPhone`, `mustAgreeToEsign`, `enableEsign`)
 //! take a JSON boolean or `"true"` / `"false"` in any case and are stored as
 //! `"true"` or `"false"`; `copyCostPerPage` takes a string or an integer.
@@ -117,6 +117,8 @@ pub struct LangQuery {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DisclosureInput {
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub use_brand: Option<bool>,
     #[serde(default)]
     pub company_name: Option<String>,
     #[serde(default)]
@@ -178,6 +180,7 @@ impl DisclosureInput {
         let flag = |b: Option<bool>| b.map(|b| b.to_string());
         ConsumerDisclosure {
             language_code: None,
+            use_brand: flag(self.use_brand),
             company_name: self.company_name,
             company_phone: self.company_phone,
             allow_cd_withdraw: flag(self.allow_cd_withdraw),
@@ -213,6 +216,8 @@ impl DisclosureInput {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ConsumerDisclosure {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub use_brand: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,16 +409,17 @@ fn query_lang(query: Result<Query<LangQuery>, QueryRejection>) -> Result<String,
 /// Try the browser's languages in preference order before falling back to English.
 pub async fn preferred(
     state: &ApiState,
-    account: AccountId,
+    account: &signxline_store::Account,
+    brand: Option<signxline_store::BrandId>,
     langs: &[String],
-) -> Result<ConsumerDisclosure, ApiError> {
+) -> Result<Shown, ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut result = placeholder();
     for lang in langs.iter().map(String::as_str).chain([EN]) {
         if seen.insert(lang)
             && let Some(row) = tx
-                .get_disclosure(account, lang)
+                .get_disclosure(account.id, lang)
                 .await
                 .map_err(store_error)?
         {
@@ -421,8 +427,9 @@ pub async fn preferred(
             break;
         }
     }
+    let shown = effective(&mut *tx, account, brand, result).await?;
     tx.rollback().await.map_err(store_error)?;
-    Ok(result)
+    Ok(shown)
 }
 
 /// The account's disclosure in `lang`, read in a transaction of its own that
@@ -455,15 +462,16 @@ async fn for_recipient(
     let account = caller.account.id;
     let viewer = caller.viewer;
     let mut tx = state.store.begin().await.map_err(store_error)?;
-    tx.get_envelope(
-        account,
-        envelope_id,
-        &viewer,
-        signxline_store::EnvelopeKind::Envelope,
-    )
-    .await
-    .map_err(store_error)?
-    .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let envelope = tx
+        .get_envelope(
+            account,
+            envelope_id,
+            &viewer,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await
+        .map_err(store_error)?
+        .ok_or(ApiError::EnvelopeDoesNotExist)?;
     let id = caller_id(raw).map_err(|_| not_on_envelope())?;
     let recipients = tx
         .recipients(
@@ -478,9 +486,70 @@ async fn for_recipient(
         return Err(not_on_envelope());
     }
     let lang = lang?;
-    let answer = in_language(&mut *tx, account, &lang).await?;
+    let mut answer = in_language(&mut *tx, account, &lang).await?;
+    apply_brand(&mut *tx, account, envelope.brand, &mut answer).await?;
     tx.rollback().await.map_err(store_error)?;
     Ok(answer)
+}
+
+async fn apply_brand(
+    tx: &mut dyn Tx,
+    account: AccountId,
+    brand: Option<signxline_store::BrandId>,
+    d: &mut ConsumerDisclosure,
+) -> Result<bool, ApiError> {
+    if d.use_brand.as_deref() == Some("true")
+        && let Some(id) = brand
+        && let Some(b) = tx.brand(account, id).await.map_err(store_error)?
+        && !b.company.trim().is_empty()
+    {
+        d.company_name = Some(b.company);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Shown {
+    pub language: String,
+    pub company: String,
+    pub text: String,
+    pub hash: String,
+    #[serde(skip)]
+    pub required: bool,
+}
+
+pub async fn effective(
+    tx: &mut dyn Tx,
+    account: &signxline_store::Account,
+    brand: Option<signxline_store::BrandId>,
+    mut d: ConsumerDisclosure,
+) -> Result<Shown, ApiError> {
+    let branded = apply_brand(tx, account.id, brand, &mut d).await?;
+    let required = is_required(&d);
+    let language = d.language_code.unwrap_or_else(|| EN.into());
+    let company = d.company_name.unwrap_or_else(|| account.name.clone());
+    let text = d.esign_agreement.or(d.esign_text).unwrap_or_default();
+    // A JSON array keeps the three strings separate. Old acceptances hash only the text.
+    let input = if branded {
+        serde_json::json!([language, company, text]).to_string()
+    } else {
+        text.clone()
+    };
+    let hash = signxline_oauth::random::hash(&input)
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            use std::fmt::Write;
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+    Ok(Shown {
+        language,
+        company,
+        text,
+        hash,
+        required,
+    })
 }
 
 /// Whether a signer must accept the disclosure in `lang` first: not if the

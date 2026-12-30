@@ -1835,7 +1835,7 @@ mod tests {
                 assert!(!is_read::<RecipientsInput>(&body));
             }
             // Nobody reads these: of the second, only that it is there.
-            for before in [r#"{"madeUp": "#, r#"{"brandId": "#] {
+            for before in [r#"{"madeUp": "#, r#"{"emailSettings": "#] {
                 let body = within(before, "}");
                 assert!(crate::fields::check_fields(&body).is_ok());
                 assert!(is_read::<EnvelopeDefinition>(&body));

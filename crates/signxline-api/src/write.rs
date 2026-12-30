@@ -1177,6 +1177,8 @@ pub struct Change<T> {
     /// The new state. The status, routing order and times of every
     /// recipient's row come from here, an added one's too.
     pub state: EnvelopeState,
+    /// The new brand and its lock, when one of them changes.
+    pub(crate) brand: Option<(signxline_store::BrandId, bool)>,
     /// The new subject, when it changes. The core does not know it.
     pub(crate) email_subject: Option<String>,
     /// The new blurb, when it changes.
@@ -1308,6 +1310,7 @@ impl<T> Change<T> {
             events: effects.into_iter().map(|e| (e, status)).collect(),
             several: false,
             state,
+            brand: None,
             email_subject: None,
             email_blurb: None,
             transform_pdf_fields: false,
@@ -1341,6 +1344,7 @@ impl<T> Change<T> {
             events: self.events,
             several: self.several,
             state: self.state,
+            brand: self.brand,
             email_subject: self.email_subject,
             email_blurb: self.email_blurb,
             transform_pdf_fields: self.transform_pdf_fields,
@@ -1529,6 +1533,7 @@ impl<T> Change<T> {
         if self.notice.is_some()
             || self.access.is_some()
             || self.definition.is_some()
+            || self.brand.is_some()
             || self.email_subject.is_some()
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
@@ -1667,6 +1672,10 @@ impl<T> Change<T> {
         row.voided_at = state.status_times.voided;
         row.current_routing_order = state.current_routing_order;
         row.voided_reason = state.voided_reason.clone();
+        if let Some((id, lock)) = self.brand {
+            row.brand = Some(id);
+            row.brand_locked = lock;
+        }
         if let Some(subject) = &self.email_subject {
             row.email_subject = subject.clone();
         }
@@ -2203,6 +2212,27 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    if let Some((id, _)) = change.brand {
+        crate::brands::validate(&mut *tx, account, id).await?;
+    }
+    // The account disclosure or company may change without an envelope edit.
+    if let Some(signing) = &change.signing
+        && let Some(accepted) = &signing.recipient.disclosure
+        && fresh
+            .recipients
+            .iter()
+            .any(|r| r.recipient_id == signing.recipient.recipient_id && r.disclosure.is_none())
+    {
+        let lang = accepted["language"].as_str().ok_or(WriteError::Lost)?;
+        let d = crate::disclosure::in_language(&mut *tx, account, lang).await?;
+        let shown =
+            crate::disclosure::effective(&mut *tx, target.account(), fresh.envelope.brand, d)
+                .await?;
+        if !shown.required || accepted["hash"] != shown.hash || accepted["company"] != shown.company
+        {
+            return Err(WriteError::Lost);
+        }
+    }
     if let Some(permission) = authority.as_ref().and_then(|h| h.permission) {
         use signxline_store::Permission;
         let needed = if target

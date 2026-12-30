@@ -195,6 +195,8 @@ async fn stored_envelope(
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     };
@@ -521,6 +523,8 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: transform,
     };

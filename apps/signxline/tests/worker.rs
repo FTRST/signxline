@@ -521,6 +521,8 @@ async fn pool_runs_purge_and_sweep() {
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     };
@@ -690,6 +692,8 @@ async fn draft((account, user): &(Account, User), app: &App) -> (EnvelopeId, Job
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     };

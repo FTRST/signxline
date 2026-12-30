@@ -186,6 +186,9 @@ fn optional_notification<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeDefinition {
+    pub brand_id: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub brand_lock: Option<bool>,
     #[serde(default, deserialize_with = "unless_empty")]
     pub workflow: Option<crate::workflow::WorkflowInput>,
     #[serde(default, deserialize_with = "optional_notification")]
@@ -313,6 +316,9 @@ pub fn includes_tabs(raw: Option<&str>) -> bool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeUpdate {
+    pub brand_id: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub brand_lock: Option<bool>,
     #[serde(default, deserialize_with = "unless_empty")]
     pub workflow: Option<crate::workflow::WorkflowInput>,
     #[serde(default, deserialize_with = "optional_notification")]
@@ -494,6 +500,10 @@ pub struct EnvelopeSummary {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand_id: Option<signxline_store::BrandId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand_lock: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workflow: Option<serde_json::Value>,
     pub envelope_id: String,

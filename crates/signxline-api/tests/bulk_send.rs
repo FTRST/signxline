@@ -3,7 +3,7 @@ use axum::http::Method;
 use common::*;
 use serde_json::json;
 
-on_both_databases! {a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
+on_both_databases! {bulk_copies_keep_it,a_bulk_copy_without_the_right_fails_with_its_reason,accepted_copies_go_on_when_the_account_turns_bulk_off,reprepare,guest_role,prepared_workflow,lost_ack,mixed_results,frozen_source,independent_children,two_full_batches,}
 async fn seed(e: &common::Env, sql: &'static str) {
     if let Ok(url) = POSTGRES.try_with(Clone::clone) {
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
@@ -781,4 +781,27 @@ async fn accepted_copies_go_on_when_the_account_turns_bulk_off() {
     let op = "BulkSendV2CRUD_DeleteBulkSendList";
     let (status, _, v) = e.call(op, Method::DELETE, &path, Some(&token), None).await;
     assert_eq!(status, 200, "{v}");
+}
+async fn bulk_copies_keep_it() {
+    let e = env_pdf().await;
+    let admin = e.token_a(&e.admin_a).await;
+    let (_, _, v) = e
+        .call(
+            "Brands_PostBrands",
+            Method::POST,
+            &account_path(e.a.id, "/brands"),
+            Some(&admin),
+            Some(&json!({"brandName":"Bulk","isSigningDefault":true})),
+        )
+        .await;
+    let token = e.token_a(&e.sender_a).await;
+    submit(&e, &token, 1).await;
+    let payload = &e.faults.enqueued("bulk.copy")[0].1.payload;
+    signxline_api::jobs::bulk_job(&e.api, payload, false)
+        .await
+        .unwrap();
+    let child = e
+        .read_envelope(payload["childId"].as_str().unwrap().parse().unwrap())
+        .await;
+    assert_eq!(json!(child.brand.unwrap()), v["brands"][0]["brandId"]);
 }

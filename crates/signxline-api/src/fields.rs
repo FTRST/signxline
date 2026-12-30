@@ -209,14 +209,14 @@ pub const REFUSED_FIELDS: [&str; 21] = [
 /// logged, all at the top level. `eventNotification` is read by the create
 /// only (Plan 1.7). `envelopeIdStamping` is not in it: create and update
 /// store it (spec §4, D-0149).
-pub const IGNORED_FIELDS: [&str; 3] = ["brandId", "emailSettings", "eventNotification"];
+pub const IGNORED_FIELDS: [&str; 2] = ["emailSettings", "eventNotification"];
 
 /// The ignored fields of a create ([`check_fields`]), which reads
 /// `eventNotification` and stores `envelopeIdStamping`.
-pub const IGNORED_ON_CREATE: [&str; 2] = ["brandId", "emailSettings"];
+pub const IGNORED_ON_CREATE: [&str; 1] = ["emailSettings"];
 
 /// The ignored fields that `PUT …/documents` ([`check_documents_fields`])
-/// logs, all at the top level of its body: [`IGNORED_FIELDS`], then
+/// logs at the top level: `brandId`, [`IGNORED_FIELDS`] and
 /// `envelopeIdStamping`, which that operation does not store.
 pub const DOCUMENTS_IGNORED_FIELDS: [&str; 4] = [
     "brandId",
@@ -308,11 +308,7 @@ pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(all(
-        [
-            probe.brand_id,
-            probe.email_settings,
-            probe.event_notification,
-        ],
+        [probe.email_settings, probe.event_notification],
         IGNORED_FIELDS,
     ))
 }
@@ -455,8 +451,6 @@ struct UpdateProbe {
     envelope_documents: bool,
     #[serde(default, deserialize_with = "present")]
     document_base64: bool,
-    #[serde(default, deserialize_with = "present")]
-    brand_id: bool,
     #[serde(default)]
     custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
@@ -679,8 +673,6 @@ struct DefinitionProbe {
     #[serde(default)]
     recipients: Option<RecipientsProbe>,
     #[serde(default, deserialize_with = "present")]
-    brand_id: bool,
-    #[serde(default, deserialize_with = "present")]
     email_settings: bool,
 }
 
@@ -902,7 +894,7 @@ impl DefinitionProbe {
 
     /// The ignored fields present, in the order of [`IGNORED_ON_CREATE`].
     fn ignored(&self) -> Vec<&'static str> {
-        all([self.brand_id, self.email_settings], IGNORED_ON_CREATE)
+        all([self.email_settings], IGNORED_ON_CREATE)
     }
 }
 

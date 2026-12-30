@@ -25,7 +25,6 @@ use signxline_core::{
     fields::{Field, FieldKind as Kind, Place, PlacedField, Value as Answer, effective},
     tabs::numerical::stored_text,
 };
-use signxline_oauth::random;
 use signxline_store::{TabKind, TabRow};
 use std::{collections::BTreeMap, sync::Arc};
 use time::format_description::well_known::Rfc3339;
@@ -44,18 +43,11 @@ fn shown(s: &Signer) -> Result<Value, Error> {
         .as_ref()
         .filter(|_| s.step == Step::Disclosure)
         .ok_or(Error::WrongStep)?;
-    let text = d
-        .esign_agreement
-        .as_deref()
-        .or(d.esign_text.as_deref())
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| {
-            tracing::error!("required signing disclosure is blank");
-            Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
-    Ok(
-        json!({"language":d.language_code,"company":d.company_name.as_ref().unwrap_or(&s.writer.account().name),"text":text,"hash":hex(random::hash(text))}),
-    )
+    if d.text.trim().is_empty() {
+        tracing::error!("required signing disclosure is blank");
+        return Err(Error::Fault(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    Ok(json!(d))
 }
 
 pub(crate) async fn disclosure(s: Signer) -> Result<Json<Value>, Error> {
@@ -92,7 +84,7 @@ pub(crate) async fn accept(
         |fresh| {
             let mut recipient = s.recipient.clone();
             recipient.disclosure =
-                Some(json!({"time":time,"ip":ip,"hash":d["hash"],"language":d["language"]}));
+                Some(json!({"time":time,"ip":ip,"hash":d["hash"],"language":d["language"],"company":d["company"]}));
             let mut change = fresh.unchanged();
             change.events.push((
                 Effect::Audit {

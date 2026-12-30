@@ -3,6 +3,12 @@ use axum::http::Method;
 use common::{Env, REST_HOST, account_path, env, on_both_databases, on_postgres};
 use serde_json::{Value, json};
 on_both_databases! {
+    examples_29_and_30,
+    a_template_brings_its_brand,
+    an_unknown_brand_is_named,
+    a_draft_changes_its_brand,
+    a_deleted_brand_leaves_none,
+    composite_brand_order,
     the_published_create_works,
     lists_and_defaults,
     two_admins_change_the_default,
@@ -236,6 +242,38 @@ async fn ids_of_another_account() {
     e.add_member(e.admin_a.id, e.b.id, signxline_core::rights::Builtin::Admin)
         .await;
     let t = e.token(&e.admin_a, e.b.id, &["signature"]).await;
+    let (status, _, body) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &account_path(e.b.id, "/envelopes"),
+            Some(&t),
+            Some(&json!({"brandId":id})),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["errorCode"], "INVALID_REQUEST_PARAMETER");
+    let p = draft(&e, json!({})).await;
+    let (_, _, foreign) = e
+        .call(
+            "Brands_PostBrands",
+            Method::POST,
+            &account_path(e.b.id, "/brands"),
+            Some(&t),
+            Some(&json!({"brandName":"B"})),
+        )
+        .await;
+    let foreign = foreign["brands"][0]["brandId"].as_str().unwrap();
+    request(
+        &e,
+        "Envelopes_PutEnvelope",
+        Method::PUT,
+        &p,
+        json!({"brandId":foreign}),
+        400,
+    )
+    .await;
+    assert!(read_brand(&e, &p).await.is_null());
     for (method, suffix) in [
         (Method::GET, ""),
         (Method::DELETE, ""),
@@ -379,4 +417,182 @@ async fn text_that_cant_be_shown_is_refused() {
         call(&e, Method::PUT, &format!("/{id}"), v, 400).await;
     }
     assert_eq!(list(&e).await["brands"][0]["brandName"], "A");
+}
+
+async fn request(e: &Env, op: &str, m: Method, path: &str, v: Value, status: u16) -> Value {
+    let t = e.token_a(&e.admin_a).await;
+    let (got, _, out) = e
+        .call(
+            op,
+            m,
+            &account_path(e.a.id, path),
+            Some(&t),
+            (!v.is_null()).then_some(&v),
+        )
+        .await;
+    assert_eq!(got.as_u16(), status, "{out}");
+    out
+}
+async fn draft(e: &Env, v: Value) -> String {
+    let t = e.token_a(&e.admin_a).await;
+    format!("/envelopes/{}", e.create_envelope(&t, &v).await)
+}
+async fn read_brand(e: &Env, path: &str) -> Value {
+    request(
+        e,
+        "Envelopes_GetEnvelope",
+        Method::GET,
+        path,
+        Value::Null,
+        200,
+    )
+    .await["brandId"]
+        .clone()
+}
+async fn examples_29_and_30() {
+    let e = common::env_pdf().await;
+    let a = create(&e, "Example").await;
+    assert_eq!(list(&e).await["brands"][0]["brandId"], a);
+    let b = create(&e, "Signing").await;
+    put(&e, &b, json!({"isSigningDefault":"true"})).await;
+    let p = draft(
+        &e,
+        json!({"status":"sent","brandId":a,"emailSubject":"Please sign",
+"documents":[common::inline_doc(1,&common::pdf::pdf(&[common::pdf::Page::default()]))],
+"recipients":{"signers":[{"recipientId":"1","name":"Ada","email":"ada@example.test"}]}}),
+    )
+    .await;
+    assert_eq!(read_brand(&e, &p).await, a);
+    let p = draft(&e, json!({"status":"created"})).await;
+    put(&e, &a, json!({"isSigningDefault":"true"})).await;
+    assert_eq!(read_brand(&e, &p).await, b);
+}
+async fn a_template_brings_its_brand() {
+    let e = env().await;
+    let a = create(&e, "Template").await;
+    let b = create(&e, "Other").await;
+    let t = request(
+        &e,
+        "Templates_PostTemplates",
+        Method::POST,
+        "/templates",
+        json!({"name":"Agreement","brandId":a,"brandLock":"true"}),
+        201,
+    )
+    .await;
+    let id = &t["templateId"];
+    let p = draft(&e, json!({"templateId":id,"status":"created"})).await;
+    assert_eq!(read_brand(&e, &p).await, a);
+    request(
+        &e,
+        "Envelopes_PostEnvelopes",
+        Method::POST,
+        "/envelopes",
+        json!({"templateId":id,"brandId":b}),
+        400,
+    )
+    .await;
+    request(
+        &e,
+        "Envelopes_PutEnvelope",
+        Method::PUT,
+        &p,
+        json!({"brandId":b}),
+        400,
+    )
+    .await;
+}
+async fn an_unknown_brand_is_named() {
+    let e = env().await;
+    for id in ["bad", "00000000-0000-0000-0000-000000000000"] {
+        let v = request(
+            &e,
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            "/envelopes",
+            json!({"brandId":id}),
+            400,
+        )
+        .await;
+        assert_eq!(v["errorCode"], "INVALID_REQUEST_PARAMETER");
+        assert!(v["message"].as_str().unwrap().contains("brandId"));
+    }
+}
+async fn a_draft_changes_its_brand() {
+    let e = env().await;
+    let a = create(&e, "First").await;
+    let b = create(&e, "Next").await;
+    let p = draft(&e, json!({"brandId":a})).await;
+    request(
+        &e,
+        "Envelopes_PutEnvelope",
+        Method::PUT,
+        &p,
+        json!({"brandId":b}),
+        200,
+    )
+    .await;
+    assert_eq!(read_brand(&e, &p).await, b);
+    // An empty value asks for nothing.
+    let none = json!({"brandId":"","emailSubject":"Other"});
+    request(&e, "Envelopes_PutEnvelope", Method::PUT, &p, none, 200).await;
+    assert_eq!(read_brand(&e, &p).await, b);
+    let p = draft(&e, json!({"brandId":""})).await;
+    assert!(read_brand(&e, &p).await.is_null());
+}
+async fn a_deleted_brand_leaves_none() {
+    let e = env().await;
+    let a = create(&e, "First").await;
+    let p = draft(&e, json!({"brandId":a})).await;
+    call(&e, Method::DELETE, &format!("/{a}"), Value::Null, 200).await;
+    assert!(read_brand(&e, &p).await.is_null());
+}
+
+async fn composite_brand_order() {
+    let e = env().await;
+    let a = create(&e, "A").await;
+    let b = create(&e, "B").await;
+    let mut ids = Vec::new();
+    for name in ["One", "Two"] {
+        let t = request(
+            &e,
+            "Templates_PostTemplates",
+            Method::POST,
+            "/templates",
+            json!({"name":name,"brandId":a}),
+            201,
+        )
+        .await;
+        ids.push(t["templateId"].as_str().unwrap().to_owned());
+    }
+    let path = format!("/templates/{}", ids[1]);
+    request(
+        &e,
+        "Templates_PutTemplate",
+        Method::PUT,
+        &path,
+        json!({"brandId":b}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        request(
+            &e,
+            "Templates_GetTemplate",
+            Method::GET,
+            &path,
+            Value::Null,
+            200
+        )
+        .await["brandId"],
+        b
+    );
+    let body = json!({"compositeTemplates":[{"document":common::inline_doc(1,&common::pdf::pdf(&[common::pdf::Page::default()])),"serverTemplates":[{"sequence":"2","templateId":ids[0]},{"sequence":"1","templateId":ids[1]}]}]});
+    let p = draft(&e, body.clone()).await;
+    assert_eq!(read_brand(&e, &p).await, b);
+    let mut inline = body;
+    inline["compositeTemplates"][0]["inlineTemplates"] =
+        json!([{"sequence":"3","envelope":{"brandId":a,"brandLock":"true"}}]);
+    let p = draft(&e, inline).await;
+    assert_eq!(read_brand(&e, &p).await, a);
 }

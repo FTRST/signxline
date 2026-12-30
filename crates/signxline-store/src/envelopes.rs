@@ -40,6 +40,8 @@ impl Viewer {
 /// starts at 1 whatever the row says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeRow {
+    pub brand: Option<crate::BrandId>,
+    pub brand_locked: bool,
     pub id: EnvelopeId,
     pub account_id: AccountId,
     pub sender_user_id: UserId,

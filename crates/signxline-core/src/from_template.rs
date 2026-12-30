@@ -74,6 +74,8 @@ pub struct Resolved {
     pub ignored: Vec<String>,
     /// The stored templates used, each once, in the order first named.
     pub templates_used: Vec<String>,
+    /// Brand IDs and locks in the order the templates apply.
+    pub brands: Vec<(String, bool)>,
     /// Where each document of the definition comes from, in its order.
     pub documents: Vec<DocumentSource>,
 }
@@ -192,6 +194,7 @@ pub fn resolve(
             template_id: id.to_owned(),
         })?;
     let mut out = Out::default();
+    out.brand(template)?;
     let mut recipients = template
         .get("recipients")
         .filter(|v| v.is_object())
@@ -245,6 +248,7 @@ pub fn resolve(
         definition: Value::Object(definition),
         roles_left_out: out.left_out,
         ignored: out.ignored,
+        brands: out.brands,
         templates_used: vec![id.to_owned()],
         documents,
     })
@@ -258,11 +262,31 @@ fn documents_of(v: &Value) -> &[Value] {
 
 #[derive(Default)]
 struct Out {
+    brands: Vec<(String, bool)>,
     documents: usize,
     recipients: usize,
     tabs: usize,
     left_out: Vec<String>,
     ignored: Vec<String>,
+}
+
+impl Out {
+    fn brand(&mut self, envelope: &Value) -> Result<(), FromTemplateError> {
+        if let Some(id) = envelope.get("brandId").filter(|v| !v.is_null() && *v != "") {
+            let id = id.as_str().ok_or_else(|| invalid("brandId"))?;
+            let locked = match envelope.get("brandLock") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s
+                    .to_ascii_lowercase()
+                    .parse()
+                    .map_err(|_| invalid("brandLock"))?,
+                _ => return Err(invalid("brandLock")),
+            };
+            self.brands.push((id.to_owned(), locked));
+        }
+        Ok(())
+    }
 }
 
 /// The name and address fields of a recipient list.
@@ -903,6 +927,7 @@ fn resolve_composite(
         definition: Value::Object(definition),
         roles_left_out: out.left_out,
         ignored: out.ignored,
+        brands: out.brands,
         templates_used,
         documents: sources,
     })
@@ -1085,6 +1110,7 @@ fn build_item(
             p.value.get("envelope")
         };
         if let Some(e) = envelope {
+            out.brand(e)?;
             if non_empty(e.get("emailSubject")) {
                 subject = e.get("emailSubject").cloned();
             }
