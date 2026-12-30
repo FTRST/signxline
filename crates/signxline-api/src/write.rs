@@ -3368,7 +3368,17 @@ pub(crate) async fn append_audit(
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
-    write_audit_rows(tx, target, &audit_rows(target, last, events)?).await
+    let mut actor = target.writer.actor.clone();
+    // The writer was read in an earlier transaction. A member may have a new
+    // name since, and the signed values have it.
+    if let (Actor::Recipient { name, .. }, Some(id)) =
+        (&mut actor, target.writer.signer.and_then(|s| s.member))
+        && let Some(member) = tx.member(id).await.map_err(store_error)?
+    {
+        *name = member.name;
+    }
+    let rows = audit_rows_by(target, &actor, last, events)?;
+    write_audit_rows(tx, target, &rows).await
 }
 
 pub(crate) async fn write_audit_rows(
@@ -4554,6 +4564,15 @@ pub(crate) fn audit_rows(
     last: Option<(AuditRecord, [u8; 32])>,
     events: Vec<(Effect, EnvelopeStatus)>,
 ) -> Result<Vec<AuditEventRow>, ApiError> {
+    audit_rows_by(target, &target.writer.actor, last, events)
+}
+
+fn audit_rows_by(
+    target: &Target<'_>,
+    actor: &Actor,
+    last: Option<(AuditRecord, [u8; 32])>,
+    events: Vec<(Effect, EnvelopeStatus)>,
+) -> Result<Vec<AuditEventRow>, ApiError> {
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
@@ -4587,7 +4606,7 @@ pub(crate) fn audit_rows(
             AuditEvent {
                 envelope_id: target.envelope_id,
                 at: target.now,
-                actor: target.writer.actor.clone(),
+                actor: actor.clone(),
                 action: action.to_owned(),
                 details,
                 client_ip: target.client_ip.clone(),

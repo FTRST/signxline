@@ -706,16 +706,48 @@ async fn disabled_next_turn() {
         signxline_core::envelope::RecipientStatus::Sent
     );
 }
+async fn rename_first(s: &Signing, g: &mut signxline_store::SigningGroup, name: &str) {
+    g.members[0].name = name.into();
+    let mut tx = s.env.store.begin().await.unwrap();
+    let lock = tx.change_rights(s.env.a.id).await.unwrap();
+    tx.save_signing_group(&lock, g).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+}
+// Every transaction of the decline starts under a new name. The one that
+// declines decides, for the answer as for the trail.
 async fn renamed_decline() {
     let (s, e, mut g) = group(false).await;
     let a = s.enter("link", "first").await;
-    g.members[0].name = "Anne".into();
-    let mut tx = s.env.store.begin().await.unwrap();
-    let lock = tx.change_rights(s.env.a.id).await.unwrap();
-    tx.save_signing_group(&lock, &g).await.unwrap().unwrap();
-    tx.commit().await.unwrap();
-    call(&s, &a, "/decline", Some(json!({"reason":"no"}))).await;
-    assert_eq!(answer(&s, e).await["name"], "Anne");
+    let faults = &s.env.faults;
+    let pause = || faults.pause_at.lock().unwrap().push("begin");
+    let body = json!({"reason":"no"});
+    let mut names = 0;
+    pause();
+    {
+        let mut call = std::pin::pin!(call(&s, &a, "/decline", Some(body)));
+        loop {
+            tokio::select! {
+                _ = &mut call => break,
+                () = faults.reached.notified() => {
+                    names += 1;
+                    rename_first(&s, &mut g, &format!("Anne {names}")).await;
+                    pause();
+                    faults.release.notify_one();
+                }
+            }
+        }
+    }
+    faults.pause_at.lock().unwrap().clear();
+    assert!(names > 1);
+    let name = answer(&s, e).await["name"].clone();
+    assert!(name.as_str().unwrap().starts_with("Anne "), "{name}");
+    let trail = s.trail(e).await;
+    let declined = trail.iter().find(|r| r.action == "declined").unwrap();
+    assert!(
+        matches!(&declined.actor, signxline_core::audit::Actor::Recipient { name: n, .. } if *n == name),
+        "{:?} {name}",
+        declined.actor
+    );
 }
 async fn renamed_return() {
     renamed(true).await
@@ -729,15 +761,11 @@ async fn renamed(leave: bool) {
     if leave {
         call(&s, &a, "/later", Some(json!({}))).await;
     }
-    g.members[0].name = "Anne".into();
-    let mut tx = s.env.store.begin().await.unwrap();
-    let lock = tx.change_rights(s.env.a.id).await.unwrap();
-    tx.save_signing_group(&lock, &g).await.unwrap().unwrap();
-    tx.commit().await.unwrap();
+    rename_first(&s, &mut g, "Anne").await;
     if leave {
         a = s.enter("link", "first").await;
-        assert_eq!(answer(&s, e).await["name"], "Anne");
     }
+    assert_eq!(answer(&s, e).await["name"], "Anne");
     let c = fields(&s, &a).await;
     call(
         &s,
