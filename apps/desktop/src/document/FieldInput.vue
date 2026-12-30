@@ -13,6 +13,8 @@ const props = defineProps<{
   value: FieldValue;
   // The number of the group in this document. Its name can have any character in it.
   group: number;
+  // Of a radio button: how many of the group's places before it have the same state.
+  repeat?: number;
   unusable: boolean;
   // The signature, for a field where it is drawn. Without it, the field has only words.
   picture?: ImageBitmap;
@@ -33,6 +35,12 @@ const label = computed(() => {
   if (props.field.kind === "radio") return strings.radio(name.value, props.field.onState);
   return name.value;
 });
+
+// All places with the chosen state are on, as in the copy. But a browser has at most one
+// checked button for each name, so a state that is there again gets another name.
+const radioName = computed(() =>
+  props.repeat ? `group-${props.group}-${props.repeat}` : `group-${props.group}`,
+);
 
 const text = computed(() => (props.field.kind === "text" ? props.field : undefined));
 const choice = computed(() => (props.field.kind === "choice" ? props.field : undefined));
@@ -55,11 +63,16 @@ const selected = computed(() => {
   return index < 0 ? OTHER : String(index);
 });
 
+const unusableHint = computed(() => {
+  if (!props.unusable) return "";
+  return choice.value ? strings.unusableChoiceHint : strings.unusableHint;
+});
+
 const attributes = computed(() => ({
   "aria-label": label.value,
   "aria-description":
     [
-      props.unusable ? strings.unusableHint : "",
+      unusableHint.value,
       choice.value?.multiSelect ? strings.firstValueOnly : "",
       // A button can't have `required`.
       props.field.kind === "signature" && isRequired.value ? strings.required : "",
@@ -126,7 +139,7 @@ function onChoice(event: Event) {
       v-else-if="field.kind === 'radio'"
       type="radio"
       v-bind="attributes"
-      :name="`group-${group}`"
+      :name="radioName"
       :required="isRequired"
       :disabled="field.readOnly"
       :checked="isOn"

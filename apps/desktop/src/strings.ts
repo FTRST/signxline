@@ -138,7 +138,7 @@ export const strings = {
   savedNotAll:
     "The signed copy is saved, but it doesn't have your last changes. Save again to have them in a copy.",
   unusable:
-    "Nothing was saved, because what is marked can't be drawn. Change or clear it: it may be too long for its place, or have characters that the app doesn't know.",
+    "Nothing was saved, because what is marked can't be drawn. Change or clear it: it may be too long for its place, have characters that the app doesn't know, or stand for more than one option of its list.",
   changedMeanwhile:
     "Nothing was saved, because something could not be drawn. You have changed it since, so please save again.",
   noImage: {
@@ -186,6 +186,8 @@ export const strings = {
   required: "Must be filled in.",
   unusableMark: "!",
   unusableHint: "This can't be drawn. Change or clear it.",
+  unusableChoiceHint:
+    "This can't be drawn, or it can mean more than one option of the list. Change or clear it.",
   unnamedField: (number: number) => `Field ${number}`,
   radio: (field: string, option: string) => `${field}: ${option}`,
   noChoice: "Nothing chosen",

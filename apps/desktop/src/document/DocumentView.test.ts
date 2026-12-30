@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createApp, h, shallowReactive } from "vue";
+import { createApp, h, nextTick, shallowReactive } from "vue";
 import type { DocumentView as View, Placed, Rect, UpdateState, Values } from "../api";
 import type { KeyState } from "../settings/SealKey.vue";
 import { useImages, type Images } from "../sign/images";
@@ -233,6 +233,35 @@ test("each radio group is one, and has no name of the document in it", async () 
   const { root } = await mount(openView(fields));
   const names = [...root.querySelectorAll<HTMLInputElement>("input")].map(({ name }) => name);
   expect(names).toEqual(["group-0", "group-0", "group-1"]);
+});
+
+test("a state that a radio group has again is on at each of its places", async () => {
+  const fields = [
+    radio("a", "1"),
+    radio("a", "2", 330),
+    { ...radio("a", "1", 360), page: 2 },
+    radio("b", "1", 390),
+    radio("a", "1", 420),
+  ];
+  const view = openView(fields, { "=a": { kind: "button", value: "1" } }, { pages: [PAGE, PAGE] });
+  const { root } = await mount(view);
+  const buttons = [...root.querySelectorAll<HTMLInputElement>("input[type=radio]")];
+  // In the order of the page.
+  expect(buttons.map(({ name }) => name)).toEqual([
+    "group-0",
+    "group-0",
+    "group-1",
+    "group-0-2",
+    "group-0-1",
+  ]);
+  const checked = () => buttons.map((button) => button.checked);
+  expect(checked()).toEqual([true, false, false, true, true]);
+  buttons[1].click();
+  await nextTick();
+  expect(checked()).toEqual([false, true, false, false, false]);
+  buttons[4].click();
+  await nextTick();
+  expect(checked()).toEqual([true, false, false, true, true]);
 });
 
 test("asks for the pages in view and the next two, and keeps a few more", async () => {

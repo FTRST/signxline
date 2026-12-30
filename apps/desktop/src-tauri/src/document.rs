@@ -17,7 +17,7 @@ use same_file::Handle;
 use serde::{Deserialize, Serialize};
 
 use crate::commands::one_line;
-use crate::items::{Field, Item, ItemKind, Kind, PageSize, Rect};
+use crate::items::{Choice, Field, Item, ItemKind, Kind, PageSize, Rect};
 use crate::save::{self, Place, SaveError};
 use crate::worker_protocol::{Answer, CAP, Reason, Reply, Request, WorkerFailure};
 use crate::workers::{Deadline, Workers};
@@ -28,6 +28,8 @@ const MAX_BYTES: u64 = CAP;
 const MAX_IMAGE: usize = 4 << 20;
 /// The most characters of a file name that the page gets.
 const MAX_NAME_CHARS: usize = 255;
+/// How many texts are named of those that a value in the file can mean.
+const MAX_UNCLEAR: usize = 3;
 /// How far a placed item may lie over the edge of its page, in points: as far as
 /// the PDF engine allows.
 const SLACK: f64 = 0.01;
@@ -143,7 +145,7 @@ pub(crate) enum FieldValue {
     /// button of the group with this state is on and all others are off, as in
     /// other PDF programs.
     Button(Option<String>),
-    /// The export value of the option.
+    /// The export value of the option, which `tell_options_apart` can have changed.
     Choice(Option<String>),
     /// Whether the signature is drawn there.
     Signature(bool),
@@ -170,6 +172,7 @@ impl FieldValue {
                 Self::Button(checked.then(|| on_state.clone()))
             }
             Kind::Choice { .. } => {
+                // Only a blank option has an empty one (`tell_options_apart`).
                 let export = field.export().filter(|export| !export.is_empty());
                 Self::Choice(export.map(str::to_owned))
             }
@@ -324,6 +327,145 @@ fn groups(fields: &[Field]) -> BTreeMap<&str, Vec<&Field>> {
     groups
 }
 
+/// Whether choosing this is the same as choosing nothing. Many lists begin with such an
+/// entry.
+fn is_blank(option: &Choice) -> bool {
+    option.export.is_empty() && option.display.trim().is_empty()
+}
+
+/// Gives each option of a list an export value of its own where the file's own ones don't
+/// tell what is chosen: several options can have the same one, and an empty one looks like
+/// no choice. They are only used in the app, because a copy has the text alone.
+///
+/// Where a value in the file can be one of several texts, it becomes one that names them and
+/// that no option has, so that the person sees what to choose from. Answers with these
+/// values, each with its group.
+fn tell_options_apart(fields: &mut [Field]) -> Result<Vec<(String, String)>, DocumentError> {
+    let mut changes = BTreeMap::new();
+    for (group, places) in groups(fields) {
+        if let Some(exports) = own_exports(&places)? {
+            changes.insert(group.to_owned(), exports);
+        }
+    }
+
+    let mut unclear = Vec::new();
+    for field in fields {
+        let Some(exports) = changes.get(&field.group) else {
+            continue;
+        };
+        let old = field.export().map(str::to_owned);
+        let Kind::Choice { options, .. } = &mut field.kind else {
+            continue;
+        };
+        let mut texts: Vec<&str> = Vec::new();
+        let mut new = None;
+        for (option, export) in options.iter().zip(exports) {
+            if Some(&option.export) != old.as_ref() {
+                continue;
+            }
+            new.get_or_insert(export);
+            // All blank ones mean the same.
+            let text = if is_blank(option) {
+                ""
+            } else {
+                option.display.as_str()
+            };
+            // More of them would only be a long text.
+            if texts.len() < MAX_UNCLEAR && !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        field.value = if texts.len() > 1 {
+            let value = question(&texts, options, exports);
+            unclear.push((field.group.clone(), value.clone()));
+            Some(value)
+        } else {
+            new.cloned().or(old)
+        };
+        for (option, export) in options.iter_mut().zip(exports) {
+            option.export.clone_from(export);
+        }
+    }
+    Ok(unclear)
+}
+
+/// These texts of a document as one line with a question mark, and more of them if an
+/// option has that already.
+fn question(texts: &[&str], options: &[Choice], exports: &[String]) -> String {
+    let texts = texts.iter().map(|text| text.trim());
+    let texts: Vec<&str> = texts.filter(|text| !text.is_empty()).collect();
+    let mut value = texts.join(" / ").replace(['\r', '\n'], " ");
+    value.push('?');
+    let olds = options.iter().map(|option| &option.export);
+    let taken: BTreeSet<&String> = olds.chain(exports).collect();
+    while taken.contains(&value) {
+        value.push('?');
+    }
+    value
+}
+
+/// The new export values for the options of a group, or `None` if it can keep its own.
+fn own_exports(places: &[&Field]) -> Result<Option<Vec<String>>, DocumentError> {
+    // Each export value with its text, or with `None` if it has several.
+    fn texts(options: &[Choice]) -> BTreeMap<&str, Option<&str>> {
+        let mut texts = BTreeMap::new();
+        for Choice { export, display } in options {
+            let text = texts
+                .entry(export.as_str())
+                .or_insert(Some(display.as_str()));
+            if *text != Some(display) {
+                *text = None;
+            }
+        }
+        texts
+    }
+    let is_clear = |texts: &BTreeMap<&str, Option<&str>>, option: &Choice| {
+        let is_only = texts
+            .get(option.export.as_str())
+            .is_some_and(Option::is_some);
+        is_blank(option) || (is_only && !option.export.is_empty())
+    };
+
+    let mut lists = Vec::new();
+    for field in places {
+        // Another kind is refused with the group.
+        let Kind::Choice { options, .. } = &field.kind else {
+            return Ok(None);
+        };
+        lists.push(options);
+    }
+    let needs_new = |options: &&Vec<Choice>| {
+        let texts = texts(options);
+        !options.iter().all(|option| is_clear(&texts, option))
+    };
+    if !lists.iter().any(needs_new) {
+        return Ok(None);
+    }
+    // One name is one field in a PDF, with one list. With several, a new value would mean
+    // nothing at the other places.
+    let options = lists[0];
+    if lists.iter().any(|other| *other != options) {
+        return Err(DocumentError::Damaged);
+    }
+
+    let texts = texts(options);
+    // What a new one must not be. Of a value with several lines, the first can count.
+    let values = places.iter().filter_map(|field| field.value.as_deref());
+    let values = values.flat_map(|value| value.split('\n').chain([value]));
+    let taken: BTreeSet<&str> = texts.keys().copied().chain(values).collect();
+    let new = options.iter().enumerate().map(|(index, option)| {
+        if is_clear(&texts, option) {
+            return option.export.clone();
+        }
+        let mut export = format!("#{index}");
+        while taken.contains(export.as_str()) {
+            export.push('#');
+        }
+        export
+    });
+    Ok(Some(new.collect()))
+}
+
 struct Open {
     /// Another number for each document that is opened.
     id: u32,
@@ -335,8 +477,11 @@ struct Open {
     prepared: Arc<Vec<u8>>,
     pages: Vec<PageSize>,
     fields: Vec<Field>,
-    /// The groups whose value in the file can't be drawn.
+    /// The groups whose value in the file can't be drawn, or of which nobody knows the text.
     unusable: BTreeSet<String>,
+    /// Those of which nobody knows the text. They could be drawn, but as something that the
+    /// file doesn't say.
+    unclear: BTreeSet<String>,
     /// The file's own values.
     first: BTreeMap<String, FieldValue>,
     values: Values,
@@ -363,25 +508,33 @@ impl fmt::Debug for Open {
 
 impl Open {
     /// The document as the file has it. `unusable` are the places in `fields`
-    /// whose value can't be drawn.
+    /// whose value can't be drawn. One of which nobody knows the text counts as such too.
     fn new(
         name: String,
         original: Handle,
         prepared: Vec<u8>,
         pages: Vec<PageSize>,
-        fields: Vec<Field>,
+        mut fields: Vec<Field>,
         unusable: &[usize],
     ) -> Result<Self, DocumentError> {
+        let unclear = tell_options_apart(&mut fields)?;
         let groups = groups(&fields);
         let mut first = BTreeMap::new();
         for (group, places) in &groups {
             let value = FieldValue::of_group(places).ok_or(DocumentError::Damaged)?;
             first.insert((*group).to_owned(), value);
         }
+        // Places of one group can have different values, of which `of_group` takes one.
+        let unclear = unclear.into_iter().filter_map(|(group, text)| {
+            let is_first = first.get(&group) == Some(&FieldValue::Choice(Some(text)));
+            is_first.then_some(group)
+        });
+        let unclear: BTreeSet<String> = unclear.collect();
         let unusable: BTreeSet<String> = unusable
             .iter()
             .filter_map(|index| fields.get(*index))
             .map(|field| field.group.clone())
+            .chain(unclear.iter().cloned())
             .collect();
         // Nobody could change such a value, so the file could never be saved.
         let is_fixed = |group: &String| {
@@ -403,6 +556,7 @@ impl Open {
             pages,
             fields,
             unusable,
+            unclear,
             first,
             values,
             unsaved: false,
@@ -719,6 +873,10 @@ impl Documents {
         if open.refused {
             return Err(SaveError::Refused);
         }
+        let is_unclear = |group: &&String| open.values.fields.get(*group) == open.first.get(*group);
+        if let Some(group) = open.unclear.iter().find(is_unclear) {
+            return Err(SaveError::Unusable(Place::Field(group.clone())));
+        }
         save::check_texts(&open.fields, &open.values)?;
         let (items, places) = save::items(&open.fields, &open.values);
         let mut used = Vec::new();
@@ -940,7 +1098,8 @@ struct ViewField {
     bounds: Rect,
     read_only: bool,
     required: bool,
-    /// The value is still the one in the file, which can't be drawn.
+    /// The value is still the one in the file, which can't be drawn, or of which nobody
+    /// knows the text.
     unusable: bool,
     #[serde(flatten)]
     kind: ViewKind,
@@ -1445,6 +1604,259 @@ pub(crate) mod tests {
             let values = kept(&documents);
             assert!(values.fields["list"] == choice(expected), "{value:?}");
         }
+    }
+
+    /// The options as the page gets them: export value and text.
+    fn options(documents: &Documents) -> Vec<(String, String)> {
+        let view = documents.view().unwrap();
+        let ViewKind::Choice { options, .. } = &view.fields[0].kind else {
+            panic!("no list");
+        };
+        let pairs = options.iter();
+        pairs
+            .map(|option| (option.export.clone(), option.display.clone()))
+            .collect()
+    }
+
+    /// A list with these export values and texts.
+    fn pairs(pairs: &[(&str, &str)]) -> Kind {
+        let option = |(export, display): &(&str, &str)| Choice {
+            export: (*export).into(),
+            display: (*display).into(),
+        };
+        Kind::Choice {
+            options: pairs.iter().map(option).collect(),
+            combo: true,
+            multi_select: false,
+        }
+    }
+
+    /// What a copy has for the one field, after the page has chosen this option.
+    #[track_caller]
+    fn drawn_for(documents: &Documents, index: usize) -> String {
+        let (export, _) = options(documents).swap_remove(index);
+        change(documents, "list", choice(Some(&export))).unwrap();
+        drawn(documents)
+    }
+
+    /// The one text in a copy, or "" if there is none.
+    #[track_caller]
+    fn drawn(documents: &Documents) -> String {
+        let copying = documents.begin_copy(id(documents)).unwrap();
+        let texts = copying.items.iter().map(|item| match &item.kind {
+            ItemKind::Text { value, .. } => value.clone(),
+            other => panic!("no text: {other:?}"),
+        });
+        let texts: Vec<String> = texts.collect();
+        assert!(texts.len() <= 1);
+        texts.concat()
+    }
+
+    #[test]
+    fn each_option_can_be_chosen() {
+        let own = [
+            ("r", "Red"),
+            ("x", "One"),
+            ("x", "Two"),
+            ("", "Not applicable"),
+            // The same twice is no question, and neither is a name like a new one.
+            ("s", "Same"),
+            ("s", "Same"),
+            ("#1", "A number"),
+            ("#1#", "Another"),
+        ];
+        let documents = with(vec![field("list", pairs(&own), None)]);
+        assert!(kept(&documents).fields["list"] == choice(None));
+        assert_eq!(drawn(&documents), "");
+        for (index, (_, display)) in own.iter().enumerate() {
+            assert_eq!(drawn_for(&documents, index), *display);
+        }
+
+        let found = options(&documents);
+        assert!(
+            found
+                .iter()
+                .map(|(_, display)| display)
+                .eq(own.map(|(_, display)| display))
+        );
+        // Only what needs another one has it.
+        let exports: Vec<&str> = found.iter().map(|(export, _)| export.as_str()).collect();
+        assert_eq!(exports, ["r", "#1##", "#2", "#3", "s", "s", "#1", "#1#"]);
+        // The file's own ones mean nothing any more.
+        for export in ["x", ""] {
+            let values = changed(&documents, "list", choice(Some(export)));
+            assert_refused(&documents, values, export);
+        }
+    }
+
+    /// Without a change by the person, also where nobody can change it.
+    #[test]
+    fn an_empty_export_value_is_a_choice() {
+        let own = [("a", "Yes"), ("", "Not applicable")];
+        let list = |value| field("list", pairs(&own), value);
+        for field in [list(Some("")), read_only(list(Some("")))] {
+            let documents = with(vec![field]);
+            assert_eq!(drawn(&documents), "Not applicable");
+            assert!(!documents.view().unwrap().fields[0].unusable);
+        }
+        // Nothing is chosen in a file that says nothing.
+        assert_eq!(drawn(&with(vec![list(None)])), "");
+    }
+
+    #[test]
+    fn a_value_of_several_options_must_be_chosen_again() {
+        let own = [
+            ("x", "One"),
+            ("x", "Two"),
+            ("", "None"),
+            ("", " "),
+            ("", "Other"),
+        ];
+        let list = |value| field("list", pairs(&own), value);
+        let is_marked =
+            |documents: &Documents| documents.view().unwrap().fields.iter().all(|f| f.unusable);
+
+        for (value, shown) in [("x", "One / Two?"), ("", "None / Other?")] {
+            let documents = with(vec![list(Some(value)), list(Some(value))]);
+            assert!(is_marked(&documents));
+            // It isn't empty, or the page would take it for no choice, and none of the
+            // options.
+            assert!(kept(&documents).fields["list"] == choice(Some(shown)));
+            assert!(
+                options(&documents)
+                    .iter()
+                    .all(|(export, _)| export != shown)
+            );
+            // Not only the page keeps it out of a copy.
+            let refused = documents.begin_copy(id(&documents)).err();
+            let place = Place::Field("list".into());
+            assert_eq!(refused, Some(SaveError::Unusable(place)));
+
+            let (export, _) = options(&documents).swap_remove(0);
+            for value in [choice(Some(&export)), choice(None)] {
+                change(&documents, "list", value).unwrap();
+                assert!(!is_marked(&documents));
+                assert!(documents.begin_copy(id(&documents)).is_ok());
+            }
+            // Nobody could choose there.
+            let result = new(vec![read_only(list(Some(value)))], &[]);
+            assert_eq!(result.err(), Some(DocumentError::CannotDraw), "{value:?}");
+        }
+        // Another value is clear, also one that looks like a new export value.
+        for value in ["other", "#0", "#0\nx"] {
+            let documents = with(vec![read_only(list(Some(value)))]);
+            assert_eq!(Some(&*drawn(&documents)), value.split('\n').next());
+        }
+    }
+
+    /// The first value counts, as for the other kinds.
+    #[test]
+    fn places_with_different_values() {
+        let own = [("r", "Red"), ("x", "One"), ("x", "Two")];
+        let list = |value| field("list", pairs(&own), Some(value));
+
+        let documents = with(vec![list("r"), list("x")]);
+        assert!(kept(&documents).fields["list"] == choice(Some("r")));
+        let marked = |documents: &Documents| documents.view().unwrap().fields[0].unusable;
+        assert!(!marked(&documents));
+        // Also after another one was chosen in between.
+        for index in [1, 0] {
+            let (export, _) = options(&documents).swap_remove(index);
+            change(&documents, "list", choice(Some(&export))).unwrap();
+            assert!(documents.begin_copy(id(&documents)).is_ok());
+        }
+
+        let documents = with(vec![list("x"), list("r")]);
+        assert!(marked(&documents));
+        assert!(documents.begin_copy(id(&documents)).is_err());
+        change(&documents, "list", choice(Some("r"))).unwrap();
+        assert!(documents.begin_copy(id(&documents)).is_ok());
+    }
+
+    /// Neither its first line nor what it is shown as can be taken for an option.
+    #[test]
+    fn an_unclear_value_is_never_another_option() {
+        let own = [
+            ("a\nb", "One\nline"),
+            ("a\nb", "Two"),
+            ("a\nb", "Three"),
+            ("a\nb", "Four"),
+            ("a", "Another"),
+            ("One line / Two / Three?", "The same"),
+        ];
+        let documents = with(vec![field("list", pairs(&own), Some("a\nb"))]);
+        let shown = "One line / Two / Three??";
+        assert!(kept(&documents).fields["list"] == choice(Some(shown)));
+    }
+
+    /// Many lists begin with an entry without a text. A required one is still empty then,
+    /// and the page knows that by the empty value.
+    #[test]
+    fn a_blank_option_is_no_choice() {
+        for display in ["", " "] {
+            let own = [
+                ("", display),
+                ("a", "A"),
+                ("x", "One"),
+                ("x", "Two"),
+                ("", "\t"),
+            ];
+            let documents = with(vec![field("list", pairs(&own), Some(""))]);
+            assert!(kept(&documents).fields["list"] == choice(None));
+            assert_eq!(options(&documents)[0].0, "");
+            assert_eq!(drawn_for(&documents, 1), "A");
+            assert_eq!(drawn_for(&documents, 0).trim(), "");
+            assert!(kept(&documents).fields["list"] == choice(Some("")));
+        }
+    }
+
+    #[test]
+    fn different_lists_under_one_name() {
+        let fields = |one: &[(&str, &str)], other: &[(&str, &str)]| {
+            vec![
+                field("same", pairs(one), None),
+                field("same", pairs(other), None),
+            ]
+        };
+        let (clear, unclear) = ([("a", "A")], [("a", "A"), ("a", "B")]);
+        assert!(new(fields(&clear, &[("a", "C")]), &[]).is_ok());
+        // Blank options tell enough as they are.
+        let longer = [("", ""), ("a", "A"), ("b", "B")];
+        assert!(new(fields(&longer[..2], &longer), &[]).is_ok());
+        assert!(new(fields(&unclear, &unclear), &[]).is_ok());
+        for fields in [fields(&clear, &unclear), fields(&unclear, &clear)] {
+            assert_eq!(new(fields, &[]).err(), Some(DocumentError::Damaged));
+        }
+    }
+
+    /// As it comes from a real file.
+    #[tokio::test]
+    async fn options_of_a_file_are_told_apart() {
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![string(export), string(display)]);
+        let with_value = |value: &str| {
+            let mut doc = one_page();
+            let options = vec![
+                pair("", "Not applicable"),
+                pair("x", "One"),
+                pair("x", "Two"),
+            ];
+            let entries = dictionary! {
+                "FT" => "Ch", "Ff" => bit(18), "T" => string("list"),
+                "V" => string(value), "Opt" => options,
+            };
+            add_field(&mut doc, 1, entries);
+            doc
+        };
+        let documents = opened(with_value("")).await;
+        assert_eq!(drawn(&documents), "Not applicable");
+        let (export, display) = options(&documents).swap_remove(2);
+        assert_eq!(display, "Two");
+        change(&documents, "=list", choice(Some(&export))).unwrap();
+        assert_eq!(drawn(&documents), "Two");
+
+        let documents = opened(with_value("x")).await;
+        assert!(documents.view().unwrap().fields[0].unusable);
     }
 
     #[test]

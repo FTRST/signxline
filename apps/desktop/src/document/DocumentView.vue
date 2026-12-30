@@ -38,7 +38,14 @@ import { isEmpty, useValues, type Item, type ItemName } from "./values";
 
 // A field at one of its places, or an item. The key names no content.
 type Entry =
-  | { key: string; rect: Rect; field: DocumentField; group: number; item?: undefined }
+  | {
+      key: string;
+      rect: Rect;
+      field: DocumentField;
+      group: number;
+      repeat: number;
+      item?: undefined;
+    }
   | { key: string; rect: Rect; item: Item; field?: undefined };
 type FieldEntry = Extract<Entry, { group: number }>;
 
@@ -138,6 +145,16 @@ function placesOf(view: DocumentView): FieldEntry[][] {
       ] as const;
     }),
   );
+  // How many radio buttons there are so far, for each group and state.
+  const states = new Map<string, Map<string, number>>();
+  const repeatOf = (field: DocumentField) => {
+    if (field.kind !== "radio") return 0;
+    const counts = states.get(field.group) ?? new Map<string, number>();
+    const count = counts.get(field.onState) ?? 0;
+    counts.set(field.onState, count + 1);
+    states.set(field.group, counts);
+    return count;
+  };
   const pages: FieldEntry[][] = view.pages.map(() => []);
   view.fields.forEach((own, index) => {
     const limit = limits.get(own.group);
@@ -148,7 +165,13 @@ function placesOf(view: DocumentView): FieldEntry[][] {
       own.kind === "text"
         ? { ...own, readOnly, required, maxLength }
         : { ...own, readOnly, required };
-    pages[own.page - 1]?.push({ key: `field-${index}`, rect: own.bounds, field, group: number });
+    pages[own.page - 1]?.push({
+      key: `field-${index}`,
+      rect: own.bounds,
+      field,
+      group: number,
+      repeat: repeatOf(own),
+    });
   });
   return pages;
 }
@@ -738,6 +761,7 @@ defineExpose({
             :field="entry.field"
             :value="fields[entry.field.group]"
             :group="entry.group"
+            :repeat="entry.repeat"
             :unusable="unusable.groups.has(entry.field.group)"
             :picture="pictureOf(entry)"
             @change="setField(entry, $event)"

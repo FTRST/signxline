@@ -28,6 +28,8 @@ function mount(
   value: FieldValue,
   unusable = false,
   picture?: ImageBitmap,
+  // For each of the places.
+  repeats: number[] = [],
 ) {
   const fields = Array.isArray(places) ? places : [places];
   const state = shallowReactive({ value, unusable, picture });
@@ -39,7 +41,10 @@ function mount(
   const root = document.createElement("div");
   document.body.append(root);
   const app = createApp({
-    render: () => fields.map((field) => h(FieldInput, { field, group: 7, ...state, onChange })),
+    render: () =>
+      fields.map((field, index) =>
+        h(FieldInput, { field, group: 7, repeat: repeats[index], ...state, onChange }),
+      ),
   });
   app.mount(root);
   unmount = () => app.unmount();
@@ -103,6 +108,27 @@ describe("each kind", () => {
     await nextTick();
     expect([small.checked, large.checked]).toEqual([false, true]);
     expect(changes).toEqual([{ kind: "button", value: "L" }]);
+  });
+
+  test("radio buttons with the same state are on together", async () => {
+    const places = [radio("size", "S"), radio("size", "L"), radio("size", "S")];
+    const { all, changes } = mount(places, { kind: "button", value: "S" }, false, undefined, [
+      0, 0, 1,
+    ]);
+    const buttons = all<HTMLInputElement>("input[type=radio]");
+    const checked = () => buttons.map((button) => button.checked);
+    expect(checked()).toEqual([true, false, true]);
+    for (const [index, expected] of [
+      [1, [false, true, false]],
+      [2, [true, false, true]],
+      [1, [false, true, false]],
+      [0, [true, false, true]],
+    ] as const) {
+      buttons[index].click();
+      await nextTick();
+      expect(checked()).toEqual(expected);
+    }
+    expect(changes.map(({ value }) => value)).toEqual(["L", "S", "L", "S"]);
   });
 
   test("choice", async () => {
@@ -251,6 +277,14 @@ test("a required field has a mark", () => {
   const { root, one } = mount(textField("a", { required: true }), textValue(""));
   expect(one("input").hasAttribute("required")).toBe(true);
   expect(root.querySelector(".required")?.textContent?.trim()).toBe(strings.requiredMark);
+});
+
+test("a list says too that its value can mean several options", () => {
+  // As the app names them. It is shown, but it is none of the options.
+  const { one } = mount(choice("a"), { kind: "choice", value: "Red / Green?" }, true);
+  const select = one<HTMLSelectElement>("select");
+  expect(select.getAttribute("aria-description")).toBe(strings.unusableChoiceHint);
+  expect(select.selectedOptions[0].textContent).toBe("Red / Green?");
 });
 
 test("the mark of a value that can't be drawn goes with a change", async () => {
