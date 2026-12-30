@@ -871,7 +871,8 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id,
+     COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) AS holder_name, r.holder_email, r.hold_active, r.signing_group_users";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
@@ -4159,7 +4160,7 @@ impl Tx for PgTx {
         ids: &[EnvelopeId],
     ) -> Result<Vec<(EnvelopeId, String)>, StoreError> {
         let mut q = QueryBuilder::<Postgres>::new(
-            "SELECT e.id, CASE WHEN r.hold_active THEN r.holder_name ELSE r.name END AS name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
+            "SELECT e.id, CASE WHEN r.hold_active THEN COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) ELSE r.name END AS name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
              WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
              AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
              AND e.kind = 'envelope' AND e.account_id = ",
