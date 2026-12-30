@@ -2845,13 +2845,25 @@ async fn write_people(
     let mut images = Vec::new();
     for row in &fresh.recipients {
         let removed = gone.contains(&row.recipient_id);
-        let replaced = recipients.updated.iter().any(|new| {
-            new.recipient_id == row.recipient_id
-                && (new.name != row.name
-                    || new.number() != row.number()
-                    || (row.phone.is_none() && new.email != row.email)
-                    || new.group_id() != row.group_id()
-                    || new.client_user_id != row.client_user_id)
+        let updated = recipients
+            .updated
+            .iter()
+            .find(|new| new.recipient_id == row.recipient_id);
+        if let Some(old) = &row.also
+            && let Some(new) = updated
+            && new.also.as_ref().map(|p| &p.e164) != Some(&old.e164)
+        {
+            // Putting the number back later must not revive a waiting text.
+            tx.invalidate_texts(row.recipient_id_guid)
+                .await
+                .map_err(store_error)?;
+        }
+        let replaced = updated.is_some_and(|new| {
+            new.name != row.name
+                || new.number() != row.number()
+                || (row.phone.is_none() && new.email != row.email)
+                || new.group_id() != row.group_id()
+                || new.client_user_id != row.client_user_id
         });
         if removed || replaced {
             let at = RecipientAt {
@@ -3253,12 +3265,13 @@ async fn cancel_send(
     tell_sender(tx, target, mail::MailKind::NotSent).await
 }
 
-async fn tell_sender(
+pub(crate) async fn tell_sender(
     tx: &mut dyn Tx,
     target: &Target<'_>,
     kind: mail::MailKind,
 ) -> Result<(), ApiError> {
     let row = MailRow {
+        channel: mail::Channel::Email,
         notice: None,
         carries_warning: false,
         id: Uuid::new_v4(),
@@ -3533,7 +3546,9 @@ pub(crate) async fn caused_mails(
             .group_id()
             .map(|g| format!("group:{}", g.0))
             .unwrap_or_else(|| row.host.as_ref().map_or(&row.email, |h| &h.email).clone()),
-        embedded: row.client_user_id.is_some() || row.phone.is_some(),
+        phone: row.number().map(str::to_owned),
+        also: row.also.as_ref().map(|p| p.e164.clone()),
+        embedded: row.client_user_id.is_some(),
         invited_before,
     };
     let now: Vec<_> = rows
@@ -3577,15 +3592,18 @@ pub(crate) async fn caused_mails(
     for mail in mails {
         match mail.to {
             MailTo::Sender => deliveries.push((mail, MailTarget::Sender(envelope_id))),
-            MailTo::Recipient(id) => {
+            MailTo::Recipient(id) | MailTo::Text(id) => {
                 let r = rows
                     .iter()
                     .find(|r| r.recipient_id == id)
                     .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?;
-                for to in mails::targets(tx, r, mail.kind)
+                for (channel, to) in mails::targets(tx, r, mail.kind)
                     .await
                     .map_err(store_error)?
                 {
+                    if channel != mail.to.channel() {
+                        continue;
+                    }
                     if let MailTarget::Member(guid, m) = to
                         && matches!(mail.kind, mail::MailKind::Declined | mail::MailKind::Voided)
                         && !invited.contains(&(guid, Some(m)))
@@ -3630,11 +3648,12 @@ pub(crate) async fn queue_mails(
     for &(mail, to) in &mails {
         if late
             && mail.kind == mail::MailKind::Invitation
-            && let MailTo::Recipient(id) = mail.to
+            && let MailTo::Recipient(id) | MailTo::Text(id) = mail.to
         {
             warned.push(id);
         }
         let row = MailRow {
+            channel: mail.to.channel(),
             notice: None,
             carries_warning: late && mail.kind == mail::MailKind::Invitation,
             id: Uuid::new_v4(),

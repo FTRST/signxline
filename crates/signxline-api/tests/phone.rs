@@ -106,7 +106,10 @@ async fn restored() {
     e.set_settings(&json!({"allowSMSDelivery":"false"})).await;
     e.set_settings(&json!({"allowSMSDelivery":"true"})).await;
     assert_eq!(create(&e, definition(sms())).await.0, 201);
-    assert!(e.faults.mails().is_empty())
+    let queued = e.faults.mails();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].kind, signxline_core::mail::MailKind::Invitation);
+    assert_eq!(queued[0].channel, signxline_store::Channel::Sms);
 }
 async fn planned() {
     let e = enabled().await;

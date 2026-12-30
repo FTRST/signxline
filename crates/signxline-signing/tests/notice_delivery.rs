@@ -58,7 +58,7 @@ async fn zero_and_late() {
     assert_eq!(s.mails().await.len(), 1);
     fire(&s, 0).await;
     s.advance(Duration::hours(12));
-    renew(&mut s).await;
+    s.renew().await;
     resend(&s, id).await;
     s.mails().await;
     s.advance(Duration::hours(60));
@@ -89,7 +89,7 @@ async fn late_warning() {
     let (mut s, id) = setup(0, 0, 1).await;
     s.mails().await;
     s.advance(Duration::hours(100));
-    renew(&mut s).await;
+    s.renew().await;
     let mut r = signer(1, 1);
     r["email"] = json!("new@example.test");
     s.change(id, r).await;
@@ -128,7 +128,7 @@ async fn old_address() {
     s.advance(Duration::days(1));
     fire(&s, 1).await;
     let job = pending(&s).await;
-    renew(&mut s).await;
+    s.renew().await;
     for address in ["new@example.test", "signer1@example.test"] {
         let mut r = signer(1, 1);
         r["email"] = json!(address);
@@ -165,7 +165,7 @@ async fn correction_during_smtp() {
     let (mut s, id) = setup(1, 0, 0).await;
     s.mails().await;
     s.advance(Duration::days(1));
-    renew(&mut s).await;
+    s.renew().await;
     fire(&s, 1).await;
     let job = pending(&s).await;
     signxline_signing::deliver::run(&s.state, &Correct(&s, id), &job, s.env.clock.now())
@@ -182,25 +182,6 @@ async fn correction_during_smtp() {
         1
     );
 }
-async fn renew(s: &mut Signing) {
-    let now = s.env.clock.now();
-    let claims = signxline_oauth::AccessClaims {
-        iss: common::rest::ISS.into(),
-        sub: s.env.admin_a.id,
-        scope: "signature".into(),
-        iat: now,
-        exp: now + Duration::hours(1),
-        client_id: signxline_core::IntegrationKeyId::new(),
-        jti: signxline_oauth::random::token().expose().into(),
-        accounts: vec![s.env.a.id],
-    };
-    let key = s.env.oauth.token_keys.signer().await.unwrap();
-    s.token = signxline_oauth::token::issue(&key, &claims)
-        .unwrap()
-        .expose()
-        .into();
-}
-
 async fn pending(s: &Signing) -> signxline_store::Job {
     let mut pending = Vec::new();
     for job in s.jobs().await {
@@ -223,7 +204,7 @@ async fn removed() {
     s.advance(Duration::days(1));
     fire(&s, 1).await;
     let job = pending(&s).await;
-    renew(&mut s).await;
+    s.renew().await;
     s.rest(
         Method::DELETE,
         &format!("/envelopes/{id}/recipients/1"),
@@ -263,7 +244,7 @@ async fn challenge() {
     s.mails().await;
     s.advance(Duration::days(1));
     fire(&s, 1).await;
-    renew(&mut s).await;
+    s.renew().await;
     s.change(id, json!({"recipientId":"1","accessCode":"new"}))
         .await;
     let token = s.invitation().await;
@@ -325,7 +306,7 @@ async fn late_resend() {
     let (mut s, id) = setup(1, 0, 1).await;
     s.mails().await;
     s.advance(Duration::days(4));
-    renew(&mut s).await;
+    s.renew().await;
     fire(&s, 1).await;
     resend(&s, id).await;
     let mails = s.mails().await;
@@ -338,7 +319,7 @@ async fn repeat_put() {
     let mut body = json!({"reminders":{"reminderEnabled":"true","reminderDelay":"1","reminderFrequency":0},"expirations":{"expireEnabled":true,"expireAfter":5,"expireWarn":1}});
     for days in [1, 3] {
         s.advance(Duration::days(days));
-        renew(&mut s).await;
+        s.renew().await;
         fire(&s, 1).await;
         for n in [1, 0] {
             s.rest(Method::PUT, &format!("/envelopes/{id}/notification"), &body)
@@ -387,7 +368,7 @@ async fn pending_warning() {
     let (mut s, id) = setup(1, 0, 1).await;
     s.mails().await;
     s.advance(Duration::days(4));
-    renew(&mut s).await;
+    s.renew().await;
     fire(&s, 1).await;
     let path = format!("/envelopes/{id}/notification");
     s.rest(Method::PUT, &path, &settings(2, 1)).await;
@@ -399,7 +380,7 @@ async fn pending_reminder() {
     let (mut s, id) = setup(1, 0, 1).await;
     s.mails().await;
     s.advance(Duration::days(1));
-    renew(&mut s).await;
+    s.renew().await;
     fire(&s, 1).await;
     let path = format!("/envelopes/{id}/notification");
     s.rest(Method::PUT, &path, &settings(1, 2)).await;

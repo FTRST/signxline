@@ -1,6 +1,7 @@
 //! Storage for signxline: store traits, SQLite and PostgreSQL drivers,
 //! blobs and the job queue. Every access goes through [`Store`] and [`Tx`].
 
+pub use signxline_core::mail::Channel;
 mod account_settings;
 mod blobs;
 mod brands;

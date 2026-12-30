@@ -6,8 +6,11 @@
 //! opens. An attempt that fails leaves its link valid too: the mail may have
 //! arrived all the same.
 //!
-//! **At least once.** A worker that stops after the server took the mail, and
+//! **Email at least once.** A worker that stops after the server took the mail, and
 //! before that is recorded, sends it again, with the same `Message-ID`.
+//!
+//! Texts keep their reservation unless the provider was busy. A worker that
+//! finds a previous handoff records uncertainty and never sends it again.
 //!
 //! **No false claim.** Before a mail is handed over, its row says so. If all
 //! attempts are over and the result of one was never recorded, the trail says
@@ -28,10 +31,11 @@ use signxline_api::envelopes::now_millis;
 use signxline_api::jobs::JobFailure;
 use signxline_api::mails::{EndedMail, MailEnd, record_mail};
 use signxline_core::envelope::{EnvelopeStatus, RecipientStatus};
-use signxline_core::mail::MailKind;
+use signxline_core::mail::{Channel, MailKind};
 use signxline_core::{RecipientIdGuid, UserId};
 use signxline_mail::{MailError, Mailer, Vars, render_branded};
 use signxline_oauth::random;
+use signxline_sms::{Number, Outcome, Refusal, words};
 use signxline_store::{
     Account, EnvelopeRow, Job, JobStatus, MailRow, MailStatus, MailTarget, RecipientRow,
     SigningLinkRow, StoreError, Tx, Viewer,
@@ -149,6 +153,7 @@ struct Held {
     /// Whoever may have got an invitation at the address they have now.
     invited: HashSet<(RecipientIdGuid, Option<signxline_store::MemberId>)>,
     member: Option<signxline_store::Member>,
+    refusal: Option<String>,
 }
 
 /// Locks the mail's envelope and reads both. None if the mail is gone.
@@ -210,6 +215,7 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
         recipients,
         member,
         mail: place.mail,
+        refusal: None,
         same_address: place.same_address,
         invited: tx.invited_recipients(account.id, place.envelope).await?,
         in_doubt: place.in_doubt,
@@ -267,6 +273,7 @@ impl Held {
             MailKind::Voided => status == Voided && told,
             MailKind::Completed => status == EnvelopeStatus::Completed && self.same_address,
             MailKind::NotSent => status == EnvelopeStatus::Created,
+            MailKind::TextFailed => to.is_none(),
             MailKind::NoMatch => matches!(status, Sent | Delivered | EnvelopeStatus::Completed),
         }
     }
@@ -310,6 +317,17 @@ impl Held {
         if !tx.finish_mail(self.mail.id, status).await? {
             return Ok(false);
         }
+        self.audit(tx, state, end, now).await?;
+        Ok(true)
+    }
+
+    async fn audit(
+        &self,
+        tx: &mut dyn Tx,
+        state: &SigningState,
+        end: MailEnd,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
         let to = match self.mail.to {
             MailTarget::Recipient(guid) | MailTarget::Member(guid, _) => {
                 self.recipient(guid).map(|to| to.recipient_id)
@@ -320,14 +338,15 @@ impl Held {
             account: &self.account,
             envelope: &self.envelope,
             notice: self.mail.notice,
+            channel: self.mail.channel,
+            refusal: self.refusal.as_deref(),
             kind: self.mail.kind,
             to,
             end,
         };
         record_mail(tx, &state.api, &ended, now)
             .await
-            .map_err(|_: ApiError| StoreError::Db("the audit event was not written".into()))?;
-        Ok(true)
+            .map_err(|_: ApiError| StoreError::Db("the audit event was not written".into()))
     }
 }
 
@@ -343,6 +362,15 @@ async fn send(
     };
     if !held.queued() {
         return Ok(());
+    }
+    let text = held.mail.channel == Channel::Sms;
+    // A lost answer must never cost a second text.
+    if text && held.in_doubt {
+        held.finish(&mut *tx, state, MailStatus::Sent, MailEnd::Unconfirmed, now)
+            .await
+            .map_err(retry)?;
+        stopped(&mut *tx, state, &held, now).await.map_err(retry)?;
+        return Ok(tx.commit().await.map_err(retry)?);
     }
     let blocked = held.envelope.status.is_open()
         && signxline_api::timers::expire_if_due(
@@ -400,6 +428,22 @@ async fn send(
             }
         }
     }
+    let phone = match held.mail.to {
+        MailTarget::Recipient(guid) if text => held
+            .recipient(guid)
+            .and_then(|r| r.phone.as_ref().or(r.also.as_ref())),
+        _ => None,
+    };
+    if text {
+        applies &=
+            held.same_address && phone.is_some_and(|p| p.status.as_deref() != Some("optedout"));
+        if applies
+            && held.mail.kind == MailKind::Reminder
+            && let (Some(p), MailTarget::Recipient(guid)) = (phone, held.mail.to)
+        {
+            applies = !tx.text_reminded(guid, &p.e164).await.map_err(retry)?;
+        }
+    }
     if !applies {
         // Notices have a disposition even if never handed to SMTP.
         let dropped = match held.in_doubt {
@@ -408,7 +452,7 @@ async fn send(
                 held.finish(&mut *tx, state, MailStatus::Dropped, end, now)
                     .await
             }
-            false if notice => {
+            false if notice || text => {
                 held.finish(&mut *tx, state, MailStatus::Dropped, MailEnd::Dropped, now)
                     .await
             }
@@ -466,6 +510,58 @@ async fn send(
     } else {
         link
     };
+    if let Some(phone) = phone {
+        let Some(provider) = &state.api.texter else {
+            held.finish(&mut *tx, state, MailStatus::Failed, MailEnd::Failed, now)
+                .await
+                .map_err(retry)?;
+            return Ok(tx.commit().await.map_err(retry)?);
+        };
+        if !tx.reserve_text(held.envelope.id, id).await.map_err(retry)? {
+            stopped(&mut *tx, state, &held, now).await.map_err(retry)?;
+            held.finish(&mut *tx, state, MailStatus::Dropped, MailEnd::Dropped, now)
+                .await
+                .map_err(retry)?;
+            return Ok(tx.commit().await.map_err(retry)?);
+        }
+        let address = Number::parse(
+            phone.given["countryCode"].as_str().unwrap_or_default(),
+            phone.given["number"].as_str().unwrap_or_default(),
+        )
+        .map_err(|_| JobFailure::Permanent("invalid text address".into()))?;
+        let brand = match held.envelope.brand {
+            Some(key) => tx.brand(held.account.id, key).await.map_err(retry)?,
+            None => None,
+        };
+        let name = brand.as_ref().map_or(held.account.name.as_str(), |b| {
+            crate::brand::company(b, &held.account.name)
+        });
+        let body = match (held.mail.kind, link.as_deref()) {
+            (MailKind::Invitation, Some(url)) if !held.mail.carries_warning => {
+                words::invitation(name, url)
+            }
+            (MailKind::Reminder, Some(url)) => words::reminder(name, url),
+            (MailKind::Warning | MailKind::Invitation, Some(url)) => words::warning(name, url),
+            (MailKind::Completed, Some(url)) => words::completed(name, url),
+            (MailKind::Voided, _) => words::void(name),
+            (MailKind::Declined, _) => words::decline(name),
+            _ => return Err(JobFailure::Permanent("invalid text kind".into()).into()),
+        };
+        tx.begin_mail(id).await.map_err(retry)?;
+        tx.commit().await.map_err(retry)?;
+        let outcome = provider.text(id, &address, &body).await;
+        let busy = outcome == Outcome::Busy;
+        let own = state.clone();
+        record(id, async move {
+            text_result(&own, held, address, outcome).await
+        })
+        .await
+        .map_err(Failure::NotRecorded)?;
+        if busy {
+            return Err(JobFailure::Retry("text provider busy".into()).into());
+        }
+        return Ok(());
+    }
     let mut look = None;
     let mut logo = None;
     if to.is_some()
@@ -511,7 +607,8 @@ async fn send(
         | MailKind::Voided
         | MailKind::Completed
         | MailKind::NotSent
-        | MailKind::NoMatch => to,
+        | MailKind::NoMatch
+        | MailKind::TextFailed => to,
     };
     let subject = to.map_or_else(
         || held.envelope.email_subject.clone(),
@@ -618,6 +715,70 @@ async fn link(
     Ok(state.config.link(token.expose()))
 }
 
+async fn stopped(
+    tx: &mut dyn Tx,
+    state: &SigningState,
+    held: &Held,
+    now: OffsetDateTime,
+) -> Result<(), StoreError> {
+    if tx.stop_texts(held.envelope.id).await? {
+        signxline_api::mails::texts_stopped(tx, &state.api, &held.account, &held.envelope, now)
+            .await
+            .map_err(|_| StoreError::Db("cannot record text limit".into()))?;
+    }
+    Ok(())
+}
+
+async fn text_result(
+    state: &SigningState,
+    mut held: Held,
+    address: Number,
+    outcome: Outcome,
+) -> Result<(), StoreError> {
+    let mut tx = state.api.store.begin().await?;
+    let envelope = held.envelope.id;
+    let id = held.mail.id;
+    // Removal can take the outbox row with it. The count still belongs to the envelope.
+    let viewer = Viewer::new(UserId::new(), true);
+    let kind = signxline_store::EnvelopeKind::Envelope;
+    if !tx
+        .lock_envelope(held.account.id, &viewer, envelope, kind)
+        .await?
+    {
+        return Ok(());
+    }
+    let (status, end) = match outcome {
+        Outcome::Busy => {
+            tx.return_text(envelope, id).await?;
+            return tx.commit().await;
+        }
+        Outcome::Taken => (MailStatus::Sent, MailEnd::Sent),
+        Outcome::InDoubt => (MailStatus::Sent, MailEnd::Unconfirmed),
+        Outcome::Refused { why, code } => {
+            if why == Refusal::OptedOut {
+                tx.opt_out(envelope, address.e164()).await?;
+            }
+            tx.refuse_mail(id).await?;
+            held.refusal = code;
+            (MailStatus::Failed, MailEnd::Failed)
+        }
+    };
+    let Some(current) = tx
+        .get_envelope(held.account.id, envelope, &viewer, kind)
+        .await?
+    else {
+        return Ok(());
+    };
+    held.envelope = current;
+    let now = now_millis(&*state.api.oauth.clock);
+    if !held.finish(&mut *tx, state, status, end, now).await? && end == MailEnd::Failed {
+        // Removal recorded uncertainty. We now know it was refused.
+        held.audit(&mut *tx, state, end, now).await?;
+    }
+    stopped(&mut *tx, state, &held, now).await?;
+    tx.commit().await
+}
+
 /// Takes back the attempt that the mail server has just refused.
 async fn refused(state: &SigningState, id: Uuid) -> Result<(), StoreError> {
     let mut tx = state.api.store.begin().await?;
@@ -645,10 +806,16 @@ async fn end(
     };
     let (status, end) = match sent {
         true => (MailStatus::Sent, MailEnd::Sent),
+        false if held.queued() && held.in_doubt && held.mail.channel == Channel::Sms => {
+            (MailStatus::Sent, MailEnd::Unconfirmed)
+        }
         false if held.queued() => (MailStatus::Failed, held.given_up()),
         false => return Ok(false),
     };
     let ended = held.finish(&mut *tx, state, status, end, now).await?;
+    if held.mail.channel == Channel::Sms && held.in_doubt {
+        stopped(&mut *tx, state, &held, now).await?;
+    }
     tx.commit().await?;
     if ended && !sent {
         tracing::warn!(mail = %id, result = ?end, "a mail is given up");

@@ -6,6 +6,21 @@ use std::fmt;
 use crate::envelope::{EnvelopeState, EnvelopeStatus, RecipientState, RecipientStatus};
 use crate::ids::RecipientIdGuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Channel {
+    Email,
+    Sms,
+}
+
+impl Channel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::Sms => "sms",
+        }
+    }
+}
+
 /// What a mail says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MailKind {
@@ -19,6 +34,8 @@ pub enum MailKind {
     NotSent,
     /// To the sender: no condition held, and a signer was skipped.
     NoMatch,
+    /// To the sender when a text cannot be delivered.
+    TextFailed,
 }
 
 /// Whom a mail goes to.
@@ -26,7 +43,18 @@ pub enum MailKind {
 pub enum MailTo {
     /// By `recipientId`, as it is after the change.
     Recipient(u32),
+    /// By text to the primary or additional number.
+    Text(u32),
     Sender,
+}
+
+impl MailTo {
+    pub fn channel(self) -> Channel {
+        match self {
+            Self::Recipient(_) | Self::Sender => Channel::Email,
+            Self::Text(_) => Channel::Sms,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,6 +69,8 @@ pub struct MailRecipient {
     pub recipient_id: u32,
     pub guid: RecipientIdGuid,
     pub email: String,
+    pub phone: Option<String>,
+    pub also: Option<String>,
     /// Has a `clientUserId`: signs in the sender's app and gets no mail.
     pub embedded: bool,
     /// An invitation may have gone to this GUID at this address, so it is
@@ -82,7 +112,7 @@ impl<'a> MailSide<'a> {
         let mut out: Vec<_> = self
             .recipients
             .iter()
-            .filter(|row| !row.embedded && !row.email.is_empty())
+            .filter(|row| !row.embedded && (row.phone.is_some() || !row.email.is_empty()))
             .filter_map(|row| Some((row, *states.get(&row.recipient_id)?)))
             .filter(|(_, state)| state.kind.can_act())
             .collect();
@@ -92,11 +122,11 @@ impl<'a> MailSide<'a> {
 
     /// The addresses of those whose turn has come and who were told by mail.
     /// The GUID says who it is: a `recipientId` can be used again.
-    fn invited(self) -> HashMap<RecipientIdGuid, &'a str> {
+    fn invited(self) -> HashMap<RecipientIdGuid, &'a MailRecipient> {
         self.mailed()
             .into_iter()
             .filter(|(_, state)| state.status != RecipientStatus::Created)
-            .map(|(row, _)| (row.guid, row.email.as_str()))
+            .map(|(row, _)| (row.guid, row))
             .collect()
     }
 }
@@ -121,9 +151,23 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
     // to waiting counts here, but doesn't replace the one for their new turn.
     let holds_invitation =
         |row: &MailRecipient| row.invited_before || invited.contains_key(&row.guid);
-    let to_recipient = |kind, id| Mail {
-        kind,
-        to: MailTo::Recipient(id),
+    let deliveries = |kind, row: &MailRecipient| {
+        let old = invited.get(&row.guid);
+        let primary = kind != MailKind::Invitation
+            || resend
+            || old.is_none_or(|old| {
+                old.phone != row.phone || (row.phone.is_none() && old.email != row.email)
+            });
+        let additional =
+            row.also.is_some() && (primary || old.is_none_or(|old| old.also != row.also));
+        [
+            (primary && row.phone.is_none()).then_some(MailTo::Recipient(row.recipient_id)),
+            ((primary && row.phone.is_some()) || additional)
+                .then_some(MailTo::Text(row.recipient_id)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(move |to| Mail { kind, to })
     };
     match status {
         EnvelopeStatus::Sent | EnvelopeStatus::Delivered => after
@@ -135,8 +179,7 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
                     RecipientStatus::Sent | RecipientStatus::Delivered
                 )
             })
-            .filter(|(row, _)| resend || invited.get(&row.guid) != Some(&row.email.as_str()))
-            .map(|(row, _)| to_recipient(MailKind::Invitation, row.recipient_id))
+            .flat_map(|(row, _)| deliveries(MailKind::Invitation, row))
             .collect(),
         EnvelopeStatus::Declined if changed => {
             let sender = Mail {
@@ -149,14 +192,14 @@ pub fn mails(before: Option<MailSide<'_>>, after: MailSide<'_>, resend: bool) ->
                 .filter(|(row, state)| {
                     state.status != RecipientStatus::Declined && holds_invitation(row)
                 })
-                .map(|(row, _)| to_recipient(MailKind::Declined, row.recipient_id));
+                .flat_map(|(row, _)| deliveries(MailKind::Declined, row));
             std::iter::once(sender).chain(others).collect()
         }
         EnvelopeStatus::Voided if changed => after
             .mailed()
             .into_iter()
             .filter(|(row, _)| holds_invitation(row))
-            .map(|(row, _)| to_recipient(MailKind::Voided, row.recipient_id))
+            .flat_map(|(row, _)| deliveries(MailKind::Voided, row))
             .collect(),
         _ => Vec::new(),
     }

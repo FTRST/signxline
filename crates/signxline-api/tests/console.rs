@@ -21,7 +21,7 @@ on_both_databases! {
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
-group_review,
+group_review, text_review,
     full_slots, crowded_draft, long_lists, upload_room, one_review, abandoned_review,
     missing,
     edit_counter, hostile_text, revoked_download, remaining_account, evidence, first_list,
@@ -6911,4 +6911,41 @@ async fn group_review() {
         times.push(m["when"].as_str().unwrap());
     }
     assert_eq!(times, ["now", "later", "end", "end", "end"], "{review}");
+}
+
+async fn text_review() {
+    let e = common::env_pdf_with(|state| state.sms = Some(false)).await;
+    let token = e.token_a(&e.sender_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let phone = json!({"countryCode":"1","number":"4155550102"});
+    let id=e.create_envelope(&token,&json!({"status":"created","emailSubject":"Review",
+        "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+        "recipients":{"signers":[
+            {"recipientId":"1","routingOrder":"1","name":"Jo","deliveryMethod":"SMS","phoneNumber":phone},
+            {"recipientId":"2","routingOrder":"2","name":"Bo","email":"bo@example.org","additionalNotifications":[{"secondaryDeliveryMethod":"SMS","phoneNumber":phone}]}
+        ]}})).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    let answer = write(
+        &app,
+        &c,
+        &s,
+        "POST",
+        &format!("envelopes/{id}/review"),
+        snap["revision"].as_str(),
+        &json!({"action":"send"}),
+    )
+    .await;
+    let review: Value = serde_json::from_str(&body(answer).await).unwrap();
+    assert_eq!(review["errors"], json!([]), "{review}");
+    let rows = review["mail"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.iter().filter(|r| r["channel"] == "mail").count(), 3);
+    let mut times = vec![];
+    for row in rows.iter().filter(|r| r["channel"] == "text") {
+        assert_eq!(row["email"], "••••02");
+        times.push(row["when"].as_str().unwrap());
+    }
+    assert_eq!(times, ["now", "later", "end", "end"]);
 }

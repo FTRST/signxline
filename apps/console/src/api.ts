@@ -387,7 +387,7 @@ export type Proposal = { action: "move"; folder: "recyclebin" } | { action: "res
 export interface ReviewRequest extends Id { revision: string; proposal: Proposal }
 export interface Delivery extends Id { order: number; method: string; subject: string; body: string; completionCopy: boolean }
 /** Sent `now`, `later` with their turn, or at the `end`. */
-export interface MailInfo { members?: number; name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
+export interface MailInfo { channel?: "mail" | "text"; members?: number; name?: string; email?: string; kind: string; when: "now" | "soon" | "later" | "end" | "maybe" }
 export interface Problem { target: "envelope" | "file" | "person" | "field" | "text"; path: string; message: string }
 /** What an action would do. Without a token it can't be confirmed. */
 export interface Review {

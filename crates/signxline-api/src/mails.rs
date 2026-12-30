@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use signxline_core::mail::MailKind;
+use signxline_core::mail::{Channel, MailKind};
 use signxline_store::{Account, EnvelopeRow, MailTarget, Member, RecipientRow, StoreError, Tx};
 use time::OffsetDateTime;
 
@@ -37,6 +37,8 @@ pub struct EndedMail<'a> {
     pub to: Option<u32>,
     pub notice: Option<signxline_store::NoticeStamp>,
     pub end: MailEnd,
+    pub channel: Channel,
+    pub refusal: Option<&'a str>,
 }
 
 /// Record pending notices and uncertain deliveries before removing their rows.
@@ -52,6 +54,8 @@ pub(crate) async fn settle_removed(
             account: &target.writer.account,
             envelope,
             notice: mail.notice,
+            channel: mail.channel,
+            refusal: None,
             kind: mail.kind,
             to: Some(recipient.recipient_id),
             end: if mail.notice.is_some()
@@ -94,8 +98,21 @@ pub async fn record_mail(
         MailKind::Completed => "completed",
         MailKind::NotSent => "not_sent",
         MailKind::NoMatch => "no_match",
+        MailKind::TextFailed => "text_failed",
     };
     let mut details = BTreeMap::from([("mail".to_owned(), kind.to_owned())]);
+    if mail.channel == Channel::Sms {
+        details.insert("channel".into(), "sms".into());
+    }
+    if let Some(code) = mail.refusal {
+        details.insert(
+            "provider_code".into(),
+            code.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(40)
+                .collect(),
+        );
+    }
     if let Some(n) = mail.notice {
         details.insert("generation".into(), n.generation.to_string());
         details.insert("occurrence".into(), n.occurrence.to_string());
@@ -115,23 +132,66 @@ pub async fn record_mail(
     if mail.envelope.status.is_open() {
         crate::signing_groups::holds(tx, &target, false).await?;
     }
+    if mail.channel == Channel::Sms && mail.end == MailEnd::Failed {
+        crate::write::tell_sender(tx, &target, MailKind::TextFailed).await?;
+    }
     let event = (audit_effect(action, details), mail.envelope.status);
     append_audit(tx, &target, vec![event]).await
 }
 
+pub async fn texts_stopped(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: &Account,
+    envelope: &EnvelopeRow,
+    now: OffsetDateTime,
+) -> Result<(), ApiError> {
+    let writer = Writer::system(account.clone());
+    let mut target = Target::new(state, &writer, envelope.id, None);
+    target.now = now;
+    append_audit(
+        tx,
+        &target,
+        vec![(
+            audit_effect("texts_stopped", BTreeMap::new()),
+            envelope.status,
+        )],
+    )
+    .await
+}
+
+pub(crate) fn channels(r: &RecipientRow) -> impl Iterator<Item = Channel> {
+    [
+        (r.phone.is_none()).then_some(Channel::Email),
+        (r.phone.is_some() || r.also.is_some()).then_some(Channel::Sms),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 /// Expand a recipient. Void and decline also need the invitation history.
-pub fn mail_targets(r: &RecipientRow, members: &[Member], kind: MailKind) -> Vec<MailTarget> {
+pub fn mail_targets(
+    r: &RecipientRow,
+    members: &[Member],
+    kind: MailKind,
+) -> Vec<(Channel, MailTarget)> {
     use signxline_core::envelope::RecipientStatus;
-    if r.phone.is_some() {
+    if r.client_user_id.is_some()
+        || matches!(
+            kind,
+            MailKind::NotSent | MailKind::NoMatch | MailKind::TextFailed
+        )
+    {
         return vec![];
     }
     let guid = r.recipient_id_guid;
     let Some(group) = &r.group else {
-        return vec![MailTarget::Recipient(guid)];
+        return channels(r)
+            .map(|c| (c, MailTarget::Recipient(guid)))
+            .collect();
     };
     let except = match kind {
         MailKind::Completed => None,
-        MailKind::NotSent | MailKind::NoMatch => return vec![],
         _ if !r.kind.can_act() => return vec![],
         MailKind::Declined if r.status == RecipientStatus::Declined => {
             group.holder.as_ref().map(|m| m.id)
@@ -146,7 +206,7 @@ pub fn mail_targets(r: &RecipientRow, members: &[Member], kind: MailKind) -> Vec
     members
         .iter()
         .filter(|m| Some(m.id) != except)
-        .map(|m| MailTarget::Member(guid, m.id))
+        .map(|m| (Channel::Email, MailTarget::Member(guid, m.id)))
         .collect()
 }
 
@@ -154,10 +214,20 @@ pub(crate) async fn targets(
     tx: &mut dyn Tx,
     r: &RecipientRow,
     kind: MailKind,
-) -> Result<Vec<MailTarget>, StoreError> {
+) -> Result<Vec<(Channel, MailTarget)>, StoreError> {
     let members = match r.group_id() {
         Some(id) => tx.mail_members(id, None).await?,
         None => Vec::new(),
     };
-    Ok(mail_targets(r, &members, kind))
+    let mut targets = mail_targets(r, &members, kind);
+    if kind == MailKind::Reminder
+        && let Some(phone) = r.phone.as_ref().or(r.also.as_ref())
+        && tx.text_reminded(r.recipient_id_guid, &phone.e164).await?
+    {
+        targets.retain(|(c, _)| *c != Channel::Sms);
+        if r.phone.is_some() && !r.email.is_empty() && r.client_user_id.is_none() {
+            targets.push((Channel::Email, MailTarget::Recipient(r.recipient_id_guid)));
+        }
+    }
+    Ok(targets)
 }

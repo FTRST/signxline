@@ -877,7 +877,10 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
      r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id,
-     COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) AS holder_name, r.holder_email, r.hold_active, r.signing_group_users, r.phone, r.additional_phone, r.phone_check";
+     COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) AS holder_name, r.holder_email, r.hold_active, r.signing_group_users, r.phone, r.additional_phone, r.phone_check,
+     CASE WHEN EXISTS (SELECT 1 FROM text_opt_out o WHERE o.envelope_id=r.envelope_id
+                       AND o.number=COALESCE(r.primary_number, r.additional_phone::jsonb ->> 'e164')) THEN 'optedout'
+     WHEN e.text_count >= 50 THEN 'limitreached' END AS text_status";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
@@ -1023,12 +1026,20 @@ fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
         phone: r
             .try_get::<Option<String>, _>("phone")?
             .as_deref()
-            .map(json)
+            .map(|s| {
+                let mut phone: crate::Phone = json(s)?;
+                phone.status = r.try_get("text_status")?;
+                Ok::<_, StoreError>(phone)
+            })
             .transpose()?,
         also: r
             .try_get::<Option<String>, _>("additional_phone")?
             .as_deref()
-            .map(json)
+            .map(|s| {
+                let mut phone: crate::Phone = json(s)?;
+                phone.status = r.try_get("text_status")?;
+                Ok::<_, StoreError>(phone)
+            })
             .transpose()?,
         check: r
             .try_get::<Option<String>, _>("phone_check")?

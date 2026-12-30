@@ -238,6 +238,8 @@ pub enum Delivery {
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Phone {
+    #[serde(skip)]
+    pub status: Option<String>,
     pub given: serde_json::Value,
     pub e164: String,
 }

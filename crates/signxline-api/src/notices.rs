@@ -128,8 +128,7 @@ pub(crate) async fn upcoming(
 }
 
 fn active(r: &RecipientRow) -> bool {
-    r.phone.is_none()
-        && r.client_user_id.is_none()
+    r.client_user_id.is_none()
         && r.kind.can_act()
         && matches!(r.status, RecipientStatus::Sent | RecipientStatus::Delivered)
 }
@@ -319,13 +318,14 @@ async fn queue_notice(
         NoticeKind::Reminder => MailKind::Reminder,
         NoticeKind::Warning => MailKind::Warning,
     };
-    for to in crate::mails::targets(tx, r, kind)
+    for (channel, to) in crate::mails::targets(tx, r, kind)
         .await
         .map_err(store_error)?
     {
         enqueue_mail(
             tx,
             &MailRow {
+                channel,
                 id: Uuid::new_v4(),
                 to,
                 kind,

@@ -1806,6 +1806,12 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     mail(id: Uuid) -> Result<Option<MailRow>, StoreError>;
     mail_place(id: Uuid) -> Result<Option<MailPlace>, StoreError>;
     drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
+    invalidate_texts(guid: RecipientIdGuid) -> Result<(), StoreError>;
+    text_reminded(guid: RecipientIdGuid, number: &str) -> Result<bool, StoreError>;
+    reserve_text(envelope: EnvelopeId, mail: Uuid) -> Result<bool, StoreError>;
+    return_text(envelope: EnvelopeId, mail: Uuid) -> Result<(), StoreError>;
+    stop_texts(envelope: EnvelopeId) -> Result<bool, StoreError>;
+    opt_out(envelope: EnvelopeId, number: &str) -> Result<(), StoreError>;
     drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<(RecipientIdGuid,Option<MemberId>)>, StoreError>;

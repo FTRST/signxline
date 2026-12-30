@@ -4165,3 +4165,29 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   Changing only the additional number keeps both.
 - **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
   copies, in-person signing or conditional recipients.
+
+## D-0343: Which messages go by text, and their words
+
+- **Basis:** The public SMS delivery guide and the developer blog on SMS delivery.
+- **Decision:** Send invitations, the first reminder, deadline warnings and a
+  link to the completed documents. We also tell people by text of a void or
+  decline so that people without email hear too. Only later reminders use
+  an SMS recipient's optional email. An additional number gets texts alongside
+  email. The sender and signing groups get mail only.
+- A reminder counts when handed over for that recipient and number. Changing
+  the plan or resending keeps that history. Each envelope has 50 texts, apart
+  from codes. Only a busy provider gives an attempt back.
+- Our English texts use the brand or account name, on one line and at most
+  40 characters, and a separate link where one is needed. They leave out the
+  sender's subject and message.
+
+## D-0344: Undeliverable and opted out
+
+- **Basis:** The published secondary delivery status values. How to handle an
+  uncertain result and how long to remember an opt-out are our choices.
+- **Decision:** A refusal goes in the trail with the provider's code and causes
+  one mail to the sender. A missing provider also ends the text and causes
+  that mail. An uncertain handoff counts as sent and is never tried again.
+- Stop texting an opted-out number for this envelope, even for another
+  recipient. Other envelopes ask the provider again. Report `optedout` on
+  the additional number and `limitreached` when the envelope runs out of texts.

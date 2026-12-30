@@ -389,7 +389,12 @@ async fn targets_by_kind() {
         r.status = status;
         let expected: Vec<_> = g.members[2 - count..]
             .iter()
-            .map(|m| MailTarget::Member(r.recipient_id_guid, m.id))
+            .map(|m| {
+                (
+                    signxline_store::Channel::Email,
+                    MailTarget::Member(r.recipient_id_guid, m.id),
+                )
+            })
             .collect();
         assert_eq!(
             signxline_api::mails::mail_targets(&r, &g.members, kind),
@@ -463,6 +468,7 @@ async fn missing_member_mail() {
     let mut tx = s.env.store.begin().await.unwrap();
     let id = uuid::Uuid::new_v4();
     tx.insert_mail(&signxline_store::MailRow {
+        channel: signxline_core::mail::Channel::Email,
         notice: None,
         carries_warning: false,
         id,

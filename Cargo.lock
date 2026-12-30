@@ -4319,6 +4319,7 @@ dependencies = [
  "signxline-oauth",
  "signxline-pdf",
  "signxline-seal",
+ "signxline-sms",
  "signxline-store",
  "signxline-templates",
  "sqlx",

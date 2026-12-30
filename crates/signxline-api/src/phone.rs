@@ -22,6 +22,7 @@ fn number(v: &Value, field: &str) -> Result<Phone, ApiError> {
     )
     .map_err(|_| bad(field))?;
     Ok(Phone {
+        status: None,
         given: v.clone(),
         e164: n.e164().into(),
     })
@@ -193,7 +194,10 @@ pub fn show(r: &RecipientRow) -> Value {
     if let Some(p) = &r.also {
         v["deliveryMethod"] = json!("email");
         v["additionalNotifications"] =
-            json!([{"secondaryDeliveryMethod":"SMS","phoneNumber":p.given}])
+            json!([{"secondaryDeliveryMethod":"SMS","phoneNumber":p.given}]);
+        if let Some(status) = &p.status {
+            v["additionalNotifications"][0]["secondaryDeliveryStatus"] = json!(status);
+        }
     }
     v
 }

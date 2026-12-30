@@ -46,7 +46,7 @@ const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
      r.auth_version AS at_auth_version";
 
-const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
+const MAIL_COLUMNS: &str = "m.id, m.channel, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
 
 fn lock_row(r: &PgRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
     Ok(CodeLock {
@@ -140,6 +140,11 @@ fn mail_row(r: &PgRow) -> Result<MailRow, StoreError> {
         };
         mail.to = MailTarget::Member(guid, crate::MemberId(id(&member)?));
     }
+    mail.channel = match r.try_get::<String, _>("channel")?.as_str() {
+        "email" => crate::Channel::Email,
+        "sms" if matches!(mail.to, MailTarget::Recipient(_)) => crate::Channel::Sms,
+        _ => return Err(StoreError::Db("invalid mail channel".into())),
+    };
     mail.carries_warning = r.try_get("carries_warning")?;
     if let Some(generation) = r.try_get("generation")? {
         mail.notice = Some(crate::NoticeStamp {
@@ -1328,7 +1333,92 @@ impl SigningTx for PgTx {
         .collect()
     }
 
+    async fn invalidate_texts(&mut self, guid: RecipientIdGuid) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE email_outbox SET contact_version=0
+             WHERE recipient_guid=$1 AND channel='sms' AND status='queued'",
+        )
+        .bind(guid.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn text_reminded(
+        &mut self,
+        guid: RecipientIdGuid,
+        number: &str,
+    ) -> Result<bool, StoreError> {
+        let guid = guid.to_string();
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM email_outbox
+             WHERE recipient_guid=$1 AND channel='sms' AND kind='reminder'
+               AND text_reserved=1 AND address_hash=$2)",
+        )
+        .bind(&guid)
+        .bind(address_hash(&guid, "sms", number).to_vec())
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+
+    async fn reserve_text(&mut self, envelope: EnvelopeId, mail: Uuid) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "UPDATE envelope SET text_count=text_count+1 WHERE id=$1 AND text_count<50",
+        )
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE email_outbox SET text_reserved=1 WHERE id=$1")
+            .bind(mail.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(true)
+    }
+
+    async fn return_text(&mut self, envelope: EnvelopeId, mail: Uuid) -> Result<(), StoreError> {
+        sqlx::query("UPDATE envelope SET text_count=text_count-1 WHERE id=$1 AND text_count>0")
+            .bind(envelope.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query("UPDATE email_outbox SET text_reserved=0 WHERE id=$1")
+            .bind(mail.to_string())
+            .execute(&mut *self.tx)
+            .await?;
+        self.refuse_mail(mail).await?;
+        Ok(())
+    }
+
+    async fn stop_texts(&mut self, envelope: EnvelopeId) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "UPDATE envelope SET texts_stopped=1 WHERE id=$1 AND text_count=50 AND texts_stopped=0
+             AND NOT EXISTS (SELECT 1 FROM email_outbox m JOIN recipient r
+                 ON r.recipient_id_guid=m.recipient_guid WHERE r.envelope_id=$1
+                 AND m.text_reserved=1 AND m.status='queued')",
+        )
+        .bind(envelope.to_string())
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    async fn opt_out(&mut self, envelope: EnvelopeId, number: &str) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO text_opt_out (envelope_id,number) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        )
+        .bind(envelope.to_string())
+        .bind(number)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     async fn insert_mail(&mut self, m: &MailRow) -> Result<(), StoreError> {
+        if m.channel == crate::Channel::Sms && !matches!(m.to, MailTarget::Recipient(_)) {
+            return Err(StoreError::Db("invalid text target".into()));
+        }
         let (recipient, envelope, address) = match m.to {
             MailTarget::Sender(envelope) => (None, Some(envelope.to_string()), None),
             MailTarget::Member(guid, member) => {
@@ -1344,30 +1434,32 @@ impl SigningTx for PgTx {
                     return Ok(());
                 };
                 let guid = guid.to_string();
-                let address = address_hash(&guid, &person.email);
+                let address = address_hash(&guid, "email", &person.email);
                 (Some(guid), None, Some(address.to_vec()))
             }
             MailTarget::Recipient(guid) => {
                 let guid = guid.to_string();
                 let email: Option<String> = sqlx::query_scalar(
-                    "SELECT CASE WHEN $2 = 'completed' THEN email
+                    "SELECT CASE WHEN $3 = 'sms' THEN COALESCE(primary_number, additional_phone::jsonb ->> 'e164')
+                                 WHEN $2 = 'completed' THEN email
                                      ELSE COALESCE(host_email, email) END
                          FROM recipient WHERE recipient_id_guid = $1",
                 )
                 .bind(&guid)
                 .bind(mail_kind(m.kind))
+                .bind(m.channel.as_str())
                 .fetch_optional(&mut *self.tx)
                 .await?;
                 let email = email.ok_or_else(|| missing("the recipient"))?;
-                let address = address_hash(&guid, &email);
+                let address = address_hash(&guid, m.channel.as_str(), &email);
                 (Some(guid), None, Some(address.to_vec()))
             }
         };
         sqlx::query(
             "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
                                        address_hash, generation, occurrence, address_version,
-                                       carries_warning,member_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                                       carries_warning,member_id,channel,contact_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, (SELECT link_version FROM recipient WHERE recipient_id_guid=$2))",
         )
         .bind(m.id.to_string())
         .bind(recipient)
@@ -1380,6 +1472,7 @@ impl SigningTx for PgTx {
         .bind(m.notice.map(|n| n.address_version))
         .bind(m.carries_warning)
         .bind(m.to.member().map(|m| m.0.to_string()))
+        .bind(m.channel.as_str())
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1400,7 +1493,11 @@ impl SigningTx for PgTx {
     async fn mail_place(&mut self, mail: Uuid) -> Result<Option<MailPlace>, StoreError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MAIL_COLUMNS}, m.address_hash, m.in_doubt,
-                    CASE WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email' WHEN m.kind = 'completed' THEN r.email
+                    CASE WHEN m.channel='sms' AND m.contact_version<>r.link_version THEN NULL
+                         WHEN m.channel='sms' THEN COALESCE(r.primary_number, r.additional_phone::jsonb ->> 'e164')
+                         WHEN r.primary_number IS NOT NULL AND m.kind<>'reminder' THEN NULL
+                         WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email'
+                         WHEN m.kind = 'completed' THEN r.email
                          ELSE COALESCE(r.host_email, r.email) END AS email,
                     e.account_id AS at_account,
                     e.id AS at_envelope
@@ -1423,7 +1520,8 @@ impl SigningTx for PgTx {
                 let email: Option<String> = row.try_get("email")?;
                 let stored: Option<Vec<u8>> = row.try_get("address_hash")?;
                 email.is_some_and(|email| {
-                    stored.as_deref() == Some(&address_hash(&guid.to_string(), &email)[..])
+                    stored.as_deref()
+                        == Some(&address_hash(&guid.to_string(), mail.channel.as_str(), &email)[..])
                 })
             }
         };
@@ -1478,7 +1576,7 @@ impl SigningTx for PgTx {
         sqlx::query(
             "UPDATE email_outbox SET status = $3
              WHERE recipient_guid = $1 AND status = $2 AND (in_doubt > 0 OR generation IS NOT NULL)
-             RETURNING id, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
+             RETURNING id, channel, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
         )
         .bind(guid.to_string())
         .bind(MailStatus::Queued.as_str())
@@ -1526,8 +1624,11 @@ impl SigningTx for PgTx {
         envelope: EnvelopeId,
     ) -> Result<HashSet<(RecipientIdGuid, Option<crate::MemberId>)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT r.recipient_id_guid, m.member_id, CASE WHEN m.member_id IS NOT NULL
-                    THEN gm.details ->> 'email' ELSE COALESCE(r.host_email, r.email) END AS email, m.address_hash
+            "SELECT r.recipient_id_guid, m.member_id, m.channel, CASE
+                         WHEN m.channel='sms' THEN COALESCE(r.primary_number, r.additional_phone::jsonb ->> 'e164')
+                         WHEN r.primary_number IS NOT NULL AND m.kind<>'reminder' THEN NULL
+                         WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email'
+                         ELSE COALESCE(r.host_email, r.email) END AS email, m.address_hash
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
              LEFT JOIN signing_group_member gm ON gm.id=m.member_id AND gm.group_id=r.signing_group_id
@@ -1547,7 +1648,8 @@ impl SigningTx for PgTx {
             let Some(email) = row.try_get::<Option<String>, _>("email")? else {
                 continue;
             };
-            if hash32(row.try_get("address_hash")?)? == address_hash(&guid, &email) {
+            let channel: String = row.try_get("channel")?;
+            if hash32(row.try_get("address_hash")?)? == address_hash(&guid, &channel, &email) {
                 let member = row
                     .try_get::<Option<String>, _>("member_id")?
                     .as_deref()

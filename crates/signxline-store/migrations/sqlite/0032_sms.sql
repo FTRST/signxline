@@ -26,3 +26,17 @@ CREATE TABLE phone_code (
     expires_at INTEGER NOT NULL
 );
 CREATE INDEX phone_code_recipient ON phone_code(recipient_guid);
+
+ALTER TABLE envelope ADD COLUMN texts_stopped INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE email_outbox ADD COLUMN text_reserved INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE email_outbox ADD COLUMN contact_version BIGINT;
+DROP INDEX member_notice;
+CREATE UNIQUE INDEX member_notice ON email_outbox
+    (recipient_guid, COALESCE(member_id, ''), channel, kind, generation, occurrence, address_version)
+    WHERE generation IS NOT NULL;
+
+CREATE TABLE text_opt_out (
+    envelope_id TEXT NOT NULL REFERENCES envelope(id) ON DELETE CASCADE,
+    number TEXT NOT NULL,
+    PRIMARY KEY (envelope_id, number)
+);

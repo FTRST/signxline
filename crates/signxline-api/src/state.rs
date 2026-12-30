@@ -49,6 +49,7 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
 pub struct ApiState {
     /// Whether the configured text provider can also call.
     pub sms: Option<bool>,
+    pub texter: Option<Arc<dyn signxline_sms::Texter>>,
     pub oauth: Arc<OAuthState>,
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
@@ -94,6 +95,7 @@ impl ApiState {
     ) -> ApiState {
         ApiState {
             sms: None,
+            texter: None,
             oauth,
             store,
             blobs,

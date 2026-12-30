@@ -63,15 +63,16 @@ const words = {
   turns: "Who acts, and what they are told", turn: (n: number) => `Turn ${count.format(n)}`,
   kinds: { signer: "Signs", carbonCopy: "Gets a copy", certifiedDelivery: "Has to view it" },
   methods: {
+    text: "Invited by text.", both: "Invited by email and text.",
     mail: "Invited by email.", host: "Their host is invited by email and hands over the device.",
     application: "Gets no invitation. Your own application has to open the signing page for them.",
     copy: "Gets no invitation.", decided: "Invited once the answers decide who it is.",
   },
   code: "Has to enter an access code.", held: (n: number) => n === 1 ? "1 field" : `${count.format(n)} fields`,
   fields: "Fields", noFields: "No fields.",
-  copied: "Gets the completed files by email.", uncopied: "Doesn't get the completed files by email.",
+  copied: "Gets a link to the completed files.", uncopied: "Doesn't get a link to the completed files.",
   subject: "Subject", body: "Message",
-  mails: "Emails", when: { soon: "Within a few minutes, unless the application opens the page itself", maybe: "Only if the rule selects this person", now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
+  mails: "Messages", when: { soon: "Within a few minutes, unless the application opens the page itself", maybe: "Only if the rule selects this person", now: "Right after sending", later: "When their turn comes", end: "Once everybody is done" },
   nobody: "None.", someone: "Not known yet",
   mail: { voided: "Notice that it is void", invitation: "Invitation", completed: "Completed files" },
   deadlines: "Deadlines", due: { purge: en.purge, reminder: "Reminder", warning: "Expiry warning", send: "Will be sent", resume: "Pause ends", expire: "Expires" },
@@ -261,7 +262,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
               </p>
               <p>{{ label(words.methods, one.method) }} <template v-if="person(one.id)?.hasCode">{{ words.code }}</template>
                 <template v-if="one.method !== 'decided'">{{ one.completionCopy ? words.copied : words.uncopied }}</template></p>
-              <dl>
+              <dl v-if="one.method !== 'text'">
                 <dt>{{ words.subject }}</dt><dd><bdi>{{ visible(one.subject) }}</bdi></dd>
                 <template v-if="one.body"><dt>{{ words.body }}</dt><dd class="body"><bdi>{{ one.body }}</bdi></dd></template>
               </dl>
@@ -280,7 +281,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
           <p v-if="!rows.length">{{ words.nobody }}</p>
           <ul v-else>
             <li v-for="(row, i) in rows" :key="i">
-              {{ label(words.mail, row.kind) }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <span v-if="row.members !== undefined">({{ row.members }} {{ row.members === 1 ? "member" : "members" }})</span> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
+              {{ label(words.mail, row.kind) }} {{ row.channel === "text" ? "by text" : "by mail" }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <span v-if="row.members !== undefined">({{ row.members }} {{ row.members === 1 ? "member" : "members" }})</span> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
             </li>
           </ul>
         </template>
