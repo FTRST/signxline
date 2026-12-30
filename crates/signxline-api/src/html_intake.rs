@@ -462,6 +462,45 @@ pub async fn read_source(
     Ok((pdf, laid))
 }
 
+/// The IDs as a set, `None` when one comes twice.
+fn once(ids: Vec<&str>) -> Option<BTreeSet<&str>> {
+    let set: BTreeSet<&str> = ids.iter().copied().collect();
+    (set.len() == ids.len()).then_some(set)
+}
+
+/// The worker's reply is untrusted (`render.rs`): each field of the read
+/// document must have been placed once and have exactly one tab, or the
+/// document would be stored without it. Otherwise an internal error.
+fn check_reply(laid: &HtmlLaid) -> Result<(), ApiError> {
+    let wrong = |what: &str| Err(ApiError::internal("html source", &what));
+    let in_document = std::cell::RefCell::new(Vec::new());
+    if signxline_templates::reflow_tree(&laid.document.filled, |spot| {
+        in_document.borrow_mut().push(spot.id.clone());
+        Some(serde_json::Value::Null)
+    })
+    .is_none()
+    {
+        return wrong("a malformed document");
+    }
+    let in_document = in_document.into_inner();
+    let Some(fields) = once(in_document.iter().map(String::as_str).collect()) else {
+        return wrong("a field twice in the document");
+    };
+    let Some(placed) = once(laid.rendered.spots.iter().map(|s| s.id.as_str()).collect()) else {
+        return wrong("a field placed twice");
+    };
+    let Some(tabs) = once(laid.document.tabs.iter().map(|t| t.spot.as_str()).collect()) else {
+        return wrong("two tabs for one field");
+    };
+    if placed != fields {
+        return wrong("fields placed that differ from the document's");
+    }
+    if tabs != fields {
+        return wrong("tabs that differ from the document's fields");
+    }
+    Ok(())
+}
+
 /// The tab rows of the tabs `laid` placed in the `index`th document
 /// (`document_id`), planned on `envelope` after `planned`, and the row's
 /// reflow. Each tab goes through the tab rules as the same tab sent as JSON
@@ -475,6 +514,7 @@ pub fn place_source(
     envelope: &EnvelopeTabs<'_>,
     planned: &TabWrites,
 ) -> Result<(TabWrites, DocumentReflow), ApiError> {
+    check_reply(laid)?;
     let mut added = TabWrites::default();
     // The rows planned so far, `planned` and then `added`: kept beside
     // `added` rather than built again for each tab, so placing n tabs copies

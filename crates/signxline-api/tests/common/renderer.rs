@@ -175,6 +175,8 @@ pub struct LocalRenderer {
     pub html_waits: std::sync::atomic::AtomicBool,
     /// How many HTML reads it was asked for.
     pub html_reads: std::sync::atomic::AtomicUsize,
+    /// Changes each HTML read's reply after the wire, as a faulty worker.
+    pub html_tamper: Mutex<Option<fn(&mut signxline_api::render::HtmlLaid)>>,
     log: Log,
 }
 
@@ -294,6 +296,9 @@ impl Renderer for LocalRenderer {
             signxline_api::render::HtmlRead::Laid(mut laid) => {
                 let json = serde_json::to_vec(&laid.document).expect("the read document as JSON");
                 laid.document = serde_json::from_slice(&json).expect("the read document back");
+                if let Some(tamper) = *self.html_tamper.lock().unwrap() {
+                    tamper(&mut laid);
+                }
                 signxline_api::render::HtmlRead::Laid(laid)
             }
             refused => refused,

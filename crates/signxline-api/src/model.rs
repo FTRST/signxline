@@ -242,7 +242,7 @@ pub struct DocumentInput {
     pub assign_tabs_to_recipient_id: Option<String>,
     /// An HTML source, or `source: "document"` (Plan 2.4 spec §3).
     #[serde(default)]
-    pub html_definition: Option<crate::html_definition::HtmlDefinitionInput>,
+    pub html_definition: Option<crate::html_definition::DocumentDefinition>,
 }
 
 impl fmt::Debug for DocumentInput {

@@ -392,10 +392,14 @@ pub(crate) async fn put_documents_of(
     fresh.check_documents_open()?;
     // The recipients an HTML source's tags may name, as the read saw them.
     let recipients = recipient_keys(&fresh);
-    // A document without content replaces none.
+    // A document without content replaces none. One with an HTML source
+    // replaces its stored one too: its size counts once laid out, in the
+    // check after the layout.
     let replaced: HashSet<u32> = listed
         .iter()
-        .filter(|item| item.base64.is_some())
+        .filter(|item| {
+            item.base64.is_some() || item.spec.as_ref().is_ok_and(|spec| spec.html.is_some())
+        })
         .filter_map(|item| item.spec.as_ref().ok())
         .map(|spec| spec.document_id)
         .collect();

@@ -1096,3 +1096,149 @@ async fn a_template_document_answers_generated_html() {
     assert_ne!(source, FORM);
     assert_eq!(definition["maxScreenWidth"], "640");
 }
+
+/// PR #124 review, finding 6: a document replaced by an HTML source leaves
+/// its old size out of the first check; the laid-out size counts after the
+/// read.
+#[tokio::test]
+async fn put_documents_counts_a_replaced_html_document_once() {
+    let e = env_with(signxline_api::ApiConfig {
+        document_max_bytes: 1 << 30,
+        envelope_max_bytes: 180_000,
+        ..signxline_api::ApiConfig::default()
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = envelope_id(&create(&e, &token, &draft(inline_doc(1, &pdf(150_000)))).await);
+    let docs = json!([
+        {"documentId": "1", "name": "Terms", "htmlDefinition": {"source": FORM}},
+        inline_doc(2, &pdf(50_000)),
+    ]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let docs = e.read_documents(id).await;
+    assert_eq!(docs.len(), 2);
+    assert!(
+        docs[0].reflow.is_some(),
+        "document 1 laid out from its HTML"
+    );
+    // Still over the limit when the sum after the layout is.
+    let docs = json!([inline_doc(3, &pdf(150_000))]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+}
+
+/// PR #124 review, finding 7: beside bytes, `source: "document"` or no
+/// `source` ignores the whole object, fields of a wrong type included; with
+/// an HTML source a wrong type is refused naming the field.
+#[tokio::test]
+async fn a_definition_for_pages_is_ignored_whole() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let wrong = json!({"showMobileOptimizedToggle": "invalid", "maxScreenWidth": {},
+        "headerLabel": 5, "removeEmptyTags": [], "documentId": true});
+    for source in [json!("document"), json!("DOCUMENT"), json!(""), Value::Null] {
+        let mut definition = wrong.clone();
+        if !source.is_null() {
+            definition["source"] = source.clone();
+        }
+        let mut doc = inline_doc(1, &pdf(100));
+        doc["htmlDefinition"] = definition.clone();
+        let got = create(&e, &token, &draft(doc)).await;
+        assert_eq!(got.0, StatusCode::CREATED, "{source}: {}", got.1);
+        let id = envelope_id(&got);
+        assert!(e.read_documents(id).await[0].reflow.is_none());
+        // The same on `PUT …/documents`.
+        let mut doc = inline_doc(2, &pdf(100));
+        doc["htmlDefinition"] = definition;
+        let (status, body) = put_documents(&e, &token, id, json!([doc])).await;
+        assert_eq!(status, StatusCode::OK, "{source}: {body}");
+    }
+    // An HTML source reads the fields with their types.
+    let got = create(
+        &e,
+        &token,
+        &draft(html_doc(
+            json!({"source": HTML, "showMobileOptimizedToggle": "invalid"}),
+        )),
+    )
+    .await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert_eq!(error_code(&got.1), "INVALID_REQUEST_BODY", "{}", got.1);
+    let message = got.1["message"].as_str().unwrap();
+    assert!(
+        message.contains("documents[0].htmlDefinition.showMobileOptimizedToggle"),
+        "{message}"
+    );
+    let got = create(&e, &token, &draft(html_doc(json!({"source": 7})))).await;
+    assert_eq!(error_code(&got.1), "INVALID_REQUEST_BODY", "{}", got.1);
+    assert!(
+        got.1["message"]
+            .as_str()
+            .unwrap()
+            .contains("htmlDefinition.source")
+    );
+}
+
+/// PR #124 review, finding 8: the worker's reply is checked: each field of
+/// the read document placed once, with exactly one tab. Otherwise the
+/// server's fault, and nothing is stored.
+#[tokio::test]
+async fn a_reply_without_a_tab_for_each_field_is_refused() {
+    use signxline_api::render::HtmlLaid;
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = pdf_draft(&e, &token).await;
+    type Tamper = fn(&mut HtmlLaid);
+    let tampers: [(&str, Tamper); 7] = [
+        ("a tab dropped", |l| {
+            l.document.tabs.pop();
+        }),
+        ("a tab twice", |l| {
+            let t = l.document.tabs[0].clone();
+            l.document.tabs.push(t);
+        }),
+        ("a tab of an unknown field", |l| {
+            l.document.tabs[0].spot = "elsewhere".into();
+        }),
+        ("a field not placed", |l| {
+            l.rendered.spots.pop();
+        }),
+        ("a field placed twice", |l| {
+            let s = l.rendered.spots[0].clone();
+            l.rendered.spots.push(s);
+        }),
+        ("an extra placed field", |l| {
+            let mut s = l.rendered.spots[0].clone();
+            s.id = "elsewhere".into();
+            l.rendered.spots.push(s);
+        }),
+        ("a placed field the document lacks", |l| {
+            l.rendered.spots[0].id = "elsewhere".into();
+        }),
+    ];
+    for (what, tamper) in tampers {
+        *e.renderer.html_tamper.lock().unwrap() = Some(tamper);
+        let count = e.envelope_count().await;
+        let got = create(&e, &token, &draft(html_doc(json!({"source": FORM})))).await;
+        assert_eq!(
+            got.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{what}: {}",
+            got.1
+        );
+        assert_eq!(e.envelope_count().await, count, "{what}");
+        let docs = json!([{"documentId": "2", "htmlDefinition": {"source": FORM}}]);
+        let (status, body) = put_documents(&e, &token, id, docs).await;
+        assert!(
+            status == StatusCode::INTERNAL_SERVER_ERROR
+                || (status == StatusCode::OK && body.to_string().contains("errorDetails")),
+            "{what}: {status} {body}"
+        );
+        assert_eq!(e.read_documents(id).await.len(), 1, "{what}");
+    }
+    // The untouched reply is stored.
+    *e.renderer.html_tamper.lock().unwrap() = None;
+    let got = create(&e, &token, &draft(html_doc(json!({"source": FORM})))).await;
+    assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
+}

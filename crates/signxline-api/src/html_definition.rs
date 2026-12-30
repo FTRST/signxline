@@ -82,6 +82,54 @@ impl fmt::Debug for HtmlDefinitionInput {
     }
 }
 
+/// `documents[].htmlDefinition` of a document, kept as sent until its
+/// `source` is known: beside bytes, `source: "document"` or no `source`
+/// ignores the whole object, a wrong type in its other fields included
+/// (spec §3, D-0242). `Debug` names the fields, never their values.
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+pub struct DocumentDefinition(serde_json::Map<String, Value>);
+
+impl fmt::Debug for DocumentDefinition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocumentDefinition")
+            .field("fields", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DocumentDefinition {
+    /// Whether it asks for pages, as before Plan 2.4: no `source`, a blank
+    /// one, or `"document"` in any case.
+    fn asks_for_pages(&self) -> bool {
+        match self.0.get("source") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => {
+                s.trim().is_empty() || s.trim().eq_ignore_ascii_case("document")
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// The fields with their types, for an HTML source. A wrong type names
+    /// the field's path, as for the rest of the body.
+    fn typed(self, index: usize) -> Result<HtmlDefinitionInput, ApiError> {
+        serde_path_to_error::deserialize(Value::Object(self.0)).map_err(|err| {
+            let inner = err.path().to_string();
+            let named = err.inner().classify() == serde_json::error::Category::Data
+                && inner != "."
+                && inner != "?";
+            ApiError::InvalidRequestBody {
+                path: Some(if named {
+                    path(index, &inner)
+                } else {
+                    format!("documents[{index}].htmlDefinition")
+                }),
+            }
+        })
+    }
+}
+
 /// `showMobileOptimizedToggle`: a boolean, or `"true"` / `"false"` in any
 /// case; absent, `null` or blank text asks for nothing, like the other
 /// optional fields of the definition. Anything else is refused without
@@ -212,16 +260,18 @@ fn has_tag(text: &str) -> bool {
 pub fn check(
     index: usize,
     document_id: u32,
-    mut input: HtmlDefinitionInput,
+    definition: DocumentDefinition,
 ) -> Result<Intake, ApiError> {
     // No source asks for nothing more than `source: "document"`: ignored
-    // beside bytes, as before Plan 2.4; without bytes `400` naming `source`.
-    let Some(source) = input.source.take().filter(|s| !s.trim().is_empty()) else {
-        return Ok(Intake::FromDocument);
-    };
-    if source.trim().eq_ignore_ascii_case("document") {
+    // beside bytes, as before Plan 2.4, its other fields unread; without
+    // bytes `400` naming `source`.
+    if definition.asks_for_pages() {
         return Ok(Intake::FromDocument);
     }
+    let mut input = definition.typed(index)?;
+    let Some(source) = input.source.take() else {
+        return Ok(Intake::FromDocument);
+    };
     if !has_tag(&source) {
         return Err(at(index, "source"));
     }
