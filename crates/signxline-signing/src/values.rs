@@ -20,7 +20,7 @@ use uuid::Uuid;
 pub(crate) fn fields_of(f: &Fresh, grant: SessionGrant) -> Result<([u8; 32], Vec<Field>), Error> {
     let visible = visible_content(f, grant)?;
     Ok((
-        fields::content_revision(&visible.hashes, &visible.fields),
+        visible.revision(grant.member),
         visible.fields.into_iter().map(|p| p.field).collect(),
     ))
 }

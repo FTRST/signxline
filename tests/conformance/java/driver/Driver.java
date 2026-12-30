@@ -1,4 +1,7 @@
 import com.docusign.DSConfiguration;
+import com.docusign.controller.eSignature.services.CreateBrandService;
+import com.docusign.controller.eSignature.services.ApplyBrandToEnvelopeService;
+import com.docusign.controller.eSignature.services.ApplyBrandToTemplateService;
 import com.docusign.controller.eSignature.services.CreateTemplateService;
 import com.docusign.controller.eSignature.services.UseTemplateService;
 import com.docusign.controller.eSignature.services.AddDocToTemplateService;
@@ -167,6 +170,19 @@ public final class Driver {
         String secondEmail = given.at("/second/email").textValue();
         String pdf = "World_Wide_Corp_lorem.pdf";
         switch (scenario) {
+            case "34":
+                read(CreateBrandService.createBrand(new AccountsApi(client), text("brandName"),
+                        text("defaultBrandLanguage"), account));
+                break;
+            case "35":
+                made(ApplyBrandToEnvelopeService.applyBrandToEnvelope(envelopes, account,
+                        ApplyBrandToEnvelopeService.makeEnvelope(email, name, text("brandId"))).getEnvelopeId());
+                break;
+            case "36":
+                made(ApplyBrandToTemplateService.applyBrandToTemplate(envelopes, account,
+                        ApplyBrandToTemplateService.makeEnvelope(email, name, form.getCcEmail(), form.getCcName(),
+                                text("templateId"), text("brandId"))).getEnvelopeId());
+                break;
             case "29": {
                 String title = "Example Signer and CC template";
                 var found = CreateTemplateService.searchTemplatesByName(client, account, title);

@@ -212,6 +212,7 @@ fn asked(query: &PagesQuery) -> Result<Asked, ApiError> {
 #[derive(Debug)]
 pub enum Failed {
     Api(ApiError),
+    SessionOver,
     Busy,
 }
 
@@ -234,6 +235,7 @@ fn answer(result: Result<Response, Failed>) -> Response {
     match result {
         Ok(response) => response,
         Err(Failed::Api(e)) => e.into_response(),
+        Err(Failed::SessionOver) => ApiError::ResourceNotFound.into_response(),
         Err(Failed::Busy) => busy(),
     }
 }
@@ -353,13 +355,14 @@ async fn read_document(
     target: &Target<'_>,
     raw: &str,
     grant: Option<signxline_store::SessionGrant>,
-) -> Result<DocumentState, ApiError> {
+) -> Result<DocumentState, Failed> {
     if let Some(g) = grant {
         crate::write::check_session(tx, target, &g)
             .await
             .map_err(|e| match e {
-                crate::write::WriteError::Refused(error) => error,
-                _ => ApiError::ResourceNotFound,
+                crate::write::WriteError::Refused(error) => Failed::Api(error),
+                _ if g.member.is_some() => Failed::SessionOver,
+                _ => Failed::Api(ApiError::ResourceNotFound),
             })?;
     }
     let fresh = Fresh::read(&mut *tx, target).await?;
@@ -376,7 +379,7 @@ async fn read_document(
         {
             crate::visibility::Audience::Recipient(at.guid, at.auth_version)
         }
-        Some(_) => return Err(ApiError::ResourceNotFound),
+        Some(_) => return Err(ApiError::ResourceNotFound.into()),
     };
     let doc = fresh
         .visible_documents(audience)

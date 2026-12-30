@@ -38,3 +38,11 @@ test("activation reads only the new account invitation and keeps the fragment", 
   writeFileSync(join(dir, "join.eml"), mail(link.replace("aaaa", "aa=\r\naa")));
   assert.equal(await waitForInvitation(dir, [], to, () => assert.fail("no activation link"), true), link);
 });
+
+test("the invitation names the brand company in plain text", async t => {
+  const dir = folder(t);
+  writeFileSync(join(dir, "new.eml"), mail("Sender (North=20Star) sent you a document.\n" + url));
+  const read = company => waitForInvitation(dir, [], to, undefined, false, company);
+  assert.equal(await read("North Star"), url);
+  await assert.rejects(read("South"), /company/);
+});

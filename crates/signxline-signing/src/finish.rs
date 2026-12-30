@@ -199,14 +199,14 @@ async fn decide(
     let target = Target::new(&state.api, &s.writer, s.fresh.envelope.id, ip.clone());
     use signxline_oauth::random;
     let secret = random::token();
-    let (problem, own) = write_envelope(&target, Retry::Fresh, |f| {
+    let (problem, own, ended) = write_envelope(&target, Retry::Fresh, |f| {
         let unchanged = |value| {
             Ok(Change::new(
                 Transition {
                     state: f.state(),
                     effects: vec![],
                 },
-                (value, false),
+                (value, false, false),
             ))
         };
         let mut recipient = f
@@ -252,17 +252,17 @@ async fn decide(
             && recipient.host.is_none()
             && signxline_api::download::file_rights(
                 f,
-                &signxline_store::DownloadTarget::Recipient {
-                    guid: recipient.recipient_id_guid,
-                    version: recipient.auth_version,
-                },
+                &signxline_store::DownloadTarget::recipient(recipient.recipient_id_guid,recipient.auth_version,s.session.member),
             )
             .own_copy;
-        let mut change = Change::new(next, (None, own));
+        let ended = s.session.member.is_some() && !own;
+        let mut change = Change::new(next, (None, own, ended));
         change.signing = Some(SigningChange {
             recipient,
             session: if own {
                 SessionChange::OwnCopy(random::hash(secret.expose()))
+            } else if ended {
+                SessionChange::End
             } else {
                 SessionChange::Keep
             },
@@ -278,11 +278,38 @@ async fn decide(
             Json(json!({"error":"missing_values","fields":fields})),
         )
             .into_response()),
-        None if own => Ok((
-            [(header::SET_COOKIE, crate::download::cookie(&state, &secret))],
-            Json(json!({"step":"done","ownCopy":true,"idleSeconds":1200})),
-        )
-            .into_response()),
+        None if own => {
+            // The download cookie replaces the signing session.
+            let mut done = json!({"step":"done","ownCopy":true,"idleSeconds":1200});
+            if let Some(brand) = s.brand {
+                done["brand"] = json!(crate::brand::page(&brand, &s.writer.account().name, true));
+                if let Some(url) = brand
+                    .landing_pages
+                    .get(&signxline_store::LandingPage::Completed)
+                {
+                    done["redirect"] = json!(url);
+                }
+            }
+            Ok((
+                [(header::SET_COOKIE, crate::download::cookie(&state, &secret))],
+                Json(done),
+            )
+                .into_response())
+        }
+        None if ended => {
+            // All tabs ended in the decision transaction.
+            let (step, page) = if decision.is_ok() {
+                (Step::Done, signxline_store::LandingPage::Completed)
+            } else {
+                (Step::Declined, signxline_store::LandingPage::Decline)
+            };
+            let mut done = State::only(step, state.api.session_idle);
+            if let Some(brand) = s.brand {
+                done.brand = Some(crate::brand::page(&brand, &s.writer.account().name, true));
+                done.redirect = brand.landing_pages.get(&page).cloned();
+            }
+            Ok(Json(done).into_response())
+        }
         None => Ok(Json(
             Visit::of(&state, s.writer, &headers)
                 .await?
@@ -308,6 +335,6 @@ pub(crate) async fn later(
     };
     Ok(Json(State {
         redirect,
-        ..State::only(step, state.api.session_idle)
+        ..visit.only(step, &state)
     }))
 }

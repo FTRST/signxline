@@ -76,7 +76,8 @@ test("the combined pages must contain this envelope's documents and certificate"
 test("unpause runs after pause even when requested alone", () => {
   assert.deepEqual(orderOf("16"), [15, 16]);
   assert.deepEqual(orderOf().slice(13), SCENARIOS.slice(13).map((_, i) => i + 14));
-  for (const n of [30, 31, 32]) assert.deepEqual(orderOf(String(n)), [29, n]);
+  assert.deepEqual(orderOf("35"), [34, 35]);
+  for (const n of [30, 31, 32, 36]) assert.deepEqual(orderOf(String(n)), [29, n]);
 });
 
 test("a faulty example is kept as such, and nothing else is", async () => {
@@ -93,7 +94,7 @@ test("a faulty example is kept as such, and nothing else is", async () => {
 });
 
 test("our own checks run in a whole run or alone, never with one example or in prod", async () => {
-  assert.deepEqual([ownOf(), ownOf("settings"), ownOf("9"), ownOf(undefined, true)], [["settings"], ["settings"], [], []]);
+  assert.deepEqual([ownOf(), ownOf("settings"), ownOf("9"), ownOf(undefined, true)], [["settings", "groups"], ["settings"], [], []]);
   assert.deepEqual(orderOf("settings"), []);
   const item = () => ({ cell: { check: "settings", language: "node", result: "pass", reason: "", runs: [] }, logs: [] });
   const [failed, skipped] = [item(), item()];

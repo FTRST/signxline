@@ -21,6 +21,7 @@ on_both_databases! {
     login_lock_order,organize_without_upload,disabled_fields, account_defaults, denied_cells, one_open, visit_ends, first_exit, moving_limit, view_contract, frame_policy, frame_default,
     bin_race, lost_save,
     stage_once, file_dependencies, people_rules, bulk_lock, workflow_kept, page_window, field_box, field_types, review_mail, correct_mail, one_send, revoked_stage, mixed_prepare, mixed_race, mixed_failure,
+group_review,
     full_slots, crowded_draft, long_lists, upload_room, one_review, abandoned_review,
     missing,
     edit_counter, hostile_text, revoked_download, remaining_account, evidence, first_list,
@@ -6871,3 +6872,43 @@ async fn console_without_api() {
 #[cfg(debug_assertions)]
 #[path = "console/oidc.rs"]
 mod oidc;
+
+async fn group_review() {
+    let e = common::env_pdf().await;
+    let token = e.token_a(&e.sender_a).await;
+    let admin = e.token_a(&e.admin_a).await;
+    let app = routes(&e);
+    let (c, s) = signed_in(&e, &app).await;
+    let (status,_,v)=e.call("SigningGroups_PostSigningGroups",axum::http::Method::POST,
+ &common::account_path(e.a.id,"/signing_groups"),Some(&admin),
+ Some(&json!({"groups":[{"groupName":"Team","users":[{"userName":"One","email":"one@example.org"},{"userName":"Two","email":"two@example.org"}]}]}))).await;
+    assert_eq!(status, 201, "{v}");
+    let id=e.create_envelope(&token,&json!({"status":"created","emailSubject":"Review",
+ "documents":[common::inline_doc(1,&common::pdf::letter_hello())],
+ "recipients":{"signers":[{"routingOrder":"1","roleName":"reviewer","recipientId":"1","signingGroupId":v["groups"][0]["signingGroupId"]},{"recipientId":"2","routingOrder":"2","signingGroupId":v["groups"][0]["signingGroupId"]}],"carbonCopies":[{"recipientId":"3","routingOrder":"3","signingGroupId":v["groups"][0]["signingGroupId"]}]}})).await;
+    assert!(e.run_jobs().await.into_iter().all(|r| r.is_ok()));
+    let snap = console_snapshot(&app, &c, &s, id).await;
+    let answer = write(
+        &app,
+        &c,
+        &s,
+        "POST",
+        &format!("envelopes/{id}/review"),
+        snap["revision"].as_str(),
+        &json!({"action":"send"}),
+    )
+    .await;
+    let review: Value = serde_json::from_str(&body(answer).await).unwrap();
+    assert_eq!(review["errors"], json!([]), "{review}");
+    let mut times = Vec::new();
+    for m in review["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["name"] == "Team")
+    {
+        assert_eq!(m["members"], 2, "{review}");
+        times.push(m["when"].as_str().unwrap());
+    }
+    assert_eq!(times, ["now", "later", "end", "end", "end"], "{review}");
+}

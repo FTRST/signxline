@@ -39,14 +39,14 @@ const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url
 
 const SESSION_COLUMNS: &str = "s.id, s.secret_hash, s.recipient_guid, s.auth_version,
      s.view_hash, s.access_ok, s.read_only, s.ended_at, s.created_at, s.last_seen_at,
-     s.host";
+     s.host, s.member_id, s.hold";
 
 /// Where the recipient `r` in the envelope `e` is.
 const AT_COLUMNS: &str = "e.account_id AS at_account, e.id AS at_envelope,
      r.recipient_id AS at_recipient, r.recipient_id_guid AS at_guid,
      r.auth_version AS at_auth_version";
 
-const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
+const MAIL_COLUMNS: &str = "m.id, m.recipient_guid, m.member_id, m.envelope_id, m.kind, m.status, m.generation, m.occurrence, m.address_version, m.carries_warning";
 
 fn lock_row(r: &PgRow, guid: RecipientIdGuid) -> Result<CodeLock, StoreError> {
     Ok(CodeLock {
@@ -85,6 +85,16 @@ fn view_row(r: &PgRow) -> Result<RecipientViewRow, StoreError> {
 
 fn session_row(r: &PgRow) -> Result<SigningSessionRow, StoreError> {
     Ok(SigningSessionRow {
+        member: r
+            .try_get::<Option<String>, _>("member_id")?
+            .as_deref()
+            .map(id)
+            .transpose()?
+            .map(crate::MemberId),
+        hold: r
+            .try_get::<Option<i64>, _>("hold")?
+            .map(u32_from_db)
+            .transpose()?,
         id: id(&r.try_get::<String, _>("id")?)?,
         secret_hash: hash32(r.try_get("secret_hash")?)?,
         guid: id(&r.try_get::<String, _>("recipient_guid")?)?,
@@ -123,6 +133,12 @@ fn mail_row(r: &PgRow) -> Result<MailRow, StoreError> {
         &r.try_get::<String, _>("kind")?,
         &r.try_get::<String, _>("status")?,
     )?;
+    if let Some(member) = r.try_get::<Option<String>, _>("member_id")? {
+        let MailTarget::Recipient(guid) = mail.to else {
+            return Err(missing("the recipient"));
+        };
+        mail.to = MailTarget::Member(guid, crate::MemberId(id(&member)?));
+    }
     mail.carries_warning = r.try_get("carries_warning")?;
     if let Some(generation) = r.try_get("generation")? {
         mail.notice = Some(crate::NoticeStamp {
@@ -164,7 +180,7 @@ pub(super) async fn person(
     recipient_id: u32,
 ) -> Result<Option<Person>, StoreError> {
     sqlx::query(
-        "SELECT recipient_id_guid, name, email, client_user_id FROM recipient
+        "SELECT recipient_id_guid, name, email, signing_group_id, client_user_id FROM recipient
          WHERE envelope_id = $1 AND recipient_id = $2
          FOR NO KEY UPDATE",
     )
@@ -174,6 +190,7 @@ pub(super) async fn person(
     .await?
     .map(|r| {
         Ok(Person {
+            group_id: r.try_get("signing_group_id")?,
             guid: r.try_get("recipient_id_guid")?,
             name: r.try_get("name")?,
             email: r.try_get("email")?,
@@ -231,6 +248,7 @@ pub(super) async fn delete_unused_blobs(
     for blob in blobs {
         sqlx::query(
             "DELETE FROM blob WHERE account_id = $1 AND id = $2
+               AND NOT EXISTS (SELECT 1 FROM brand WHERE $2 IN (primary_logo,secondary_logo,email_logo))
                AND NOT EXISTS (SELECT 1 FROM document WHERE blob_id = $2)
                AND NOT EXISTS (SELECT 1 FROM document WHERE source_blob_id = $2)
                AND NOT EXISTS (SELECT 1 FROM document WHERE working_blob_id = $2)
@@ -279,7 +297,7 @@ impl PgTx {
         &mut self,
         session: Uuid,
         secret_hash: [u8; 32],
-        expected: Option<&RecipientAt>,
+        expected: Option<&SessionGrant>,
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError> {
@@ -304,9 +322,12 @@ impl PgTx {
             .bind((now.unix_timestamp_nanos() / 1_000_000) as i64)
             .fetch_optional(&mut *self.tx)
             .await?;
-            if at.as_ref().map(at_row).transpose()?.as_ref() != Some(expected) {
+            if at.as_ref().map(at_row).transpose()?.as_ref() != Some(&expected.at) {
                 return Ok(None);
             }
+        }
+        if !self.valid_hold(session, secret_hash, expected).await? {
+            return Ok(None);
         }
         let held = sqlx::query(
             "UPDATE signing_session SET last_seen_at = GREATEST(last_seen_at, $3)
@@ -350,8 +371,8 @@ impl PgTx {
         sqlx::query(
             "INSERT INTO signing_session (id, secret_hash, recipient_guid, auth_version,
                                           view_hash, access_ok, read_only, ended_at, created_at,
-                                          last_seen_at, host)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                                          last_seen_at, host, member_id, hold)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(s.id.to_string())
         .bind(s.secret_hash.to_vec())
@@ -364,6 +385,8 @@ impl PgTx {
         .bind(s.created_at)
         .bind(s.last_seen_at)
         .bind(s.host)
+        .bind(s.member.map(|m| m.0.to_string()))
+        .bind(s.hold.map(i64::from))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -450,6 +473,14 @@ async fn settle_codes(
 
 #[async_trait]
 impl SigningTx for PgTx {
+    async fn enter_hold(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<crate::Hold, StoreError> {
+        self.admit(grant, idle, now).await
+    }
     async fn download_challenge(
         &mut self,
         grant: &SessionGrant,
@@ -457,6 +488,7 @@ impl SigningTx for PgTx {
     ) -> Result<(), StoreError> {
         self.insert_session(&SigningSessionRow {
             read_only: true,
+            member: grant.member,
             ..new_session(grant.session, grant.secret_hash, &grant.at, now)
         })
         .await
@@ -507,14 +539,15 @@ impl SigningTx for PgTx {
     async fn insert_signing_link(&mut self, l: &SigningLinkRow) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO signing_link (token_hash, recipient_guid, link_version, created_at,
-                                       expires_at)
-             VALUES ($1, $2, $3, $4, $5)",
+                                       expires_at, member_id)
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(l.token_hash.to_vec())
         .bind(l.guid.to_string())
         .bind(u32_to_i32(l.link_version)?)
         .bind(l.created_at)
         .bind(l.expires_at)
+        .bind(l.member.map(|m| m.0.to_string()))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -544,7 +577,7 @@ impl SigningTx for PgTx {
         // A new statement: it sees what the locks have waited for.
         let found = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT e.status IN ('sent', 'delivered') AND r.status <> 'completed' AS open,
-                    r.host_user_id IS NOT NULL AS hosted,
+                    r.host_user_id IS NOT NULL AS hosted, l.member_id,r.signing_group_id,r.access_code_hash IS NULL AS free,
                     {AT_COLUMNS}
              FROM signing_link l
              JOIN recipient r ON r.recipient_id_guid = l.recipient_guid
@@ -559,11 +592,25 @@ impl SigningTx for PgTx {
         let Some(found) = found else {
             return Ok(LinkUse::Unknown);
         };
+        let member = found
+            .try_get::<Option<String>, _>("member_id")?
+            .as_deref()
+            .map(id)
+            .transpose()?
+            .map(crate::MemberId);
+        if !self
+            .current_member(member, found.try_get("signing_group_id")?)
+            .await?
+        {
+            return Ok(LinkUse::Unknown);
+        }
         if !found.try_get::<bool, _>("open")? {
             return Ok(LinkUse::Ended);
         }
         let at = at_row(&found)?;
         let row = SigningSessionRow {
+            member,
+            access_ok: member.is_some() && found.try_get::<bool, _>("free")?,
             host: found.try_get("hosted")?,
             ..new_session(session, secret_hash, &at, now)
         };
@@ -663,16 +710,32 @@ impl SigningTx for PgTx {
         Ok(ViewUse::Opened(Box::new(view), Box::new(row), at))
     }
 
-    async fn granted_session(
+    async fn challenge_session(
         &mut self,
         grant: &SessionGrant,
         idle: Duration,
         now: OffsetDateTime,
     ) -> Result<Option<SigningSessionRow>, StoreError> {
         let held = self
-            .hold_session(grant.session, grant.secret_hash, Some(&grant.at), idle, now)
+            .hold_session(grant.session, grant.secret_hash, Some(grant), idle, now)
             .await?;
         Ok(held.map(|(session, _)| session).filter(|s| !s.host))
+    }
+
+    async fn granted_session(
+        &mut self,
+        grant: &SessionGrant,
+        idle: Duration,
+        now: OffsetDateTime,
+    ) -> Result<Option<SigningSessionRow>, StoreError> {
+        if grant.member.is_some() && grant.hold.is_none() {
+            return Ok(None);
+        }
+        let session = self.challenge_session(grant, idle, now).await?;
+        if session.is_some() {
+            self.refresh_holder(grant).await?;
+        }
+        Ok(session)
     }
 
     async fn host_session(
@@ -682,7 +745,7 @@ impl SigningTx for PgTx {
         now: OffsetDateTime,
     ) -> Result<Option<SigningSessionRow>, StoreError> {
         let held = self
-            .hold_session(grant.session, grant.secret_hash, Some(&grant.at), idle, now)
+            .hold_session(grant.session, grant.secret_hash, Some(grant), idle, now)
             .await?;
         Ok(held.map(|(session, _)| session).filter(|s| s.host))
     }
@@ -802,6 +865,7 @@ impl SigningTx for PgTx {
             .bind(grant.session.to_string())
             .execute(&mut *self.tx)
             .await?;
+        self.close_other_tabs(grant).await?;
         Ok(Checked::Done)
     }
 
@@ -813,7 +877,7 @@ impl SigningTx for PgTx {
     ) -> Result<Checked, StoreError> {
         // The host's too.
         let held = self
-            .hold_session(grant.session, grant.secret_hash, Some(&grant.at), idle, now)
+            .hold_session(grant.session, grant.secret_hash, Some(grant), idle, now)
             .await?;
         if held.is_none() {
             return Ok(Checked::Refused);
@@ -825,6 +889,7 @@ impl SigningTx for PgTx {
         .bind(grant.session.to_string())
         .execute(&mut *self.tx)
         .await?;
+        self.close_other_tabs(grant).await?;
         Ok(Checked::Done)
     }
 
@@ -835,7 +900,7 @@ impl SigningTx for PgTx {
         now: OffsetDateTime,
     ) -> Result<CodeAttempt, StoreError> {
         // This takes the recipient's lock.
-        if !session_holds(self, grant, idle, now).await? {
+        if self.challenge_session(grant, idle, now).await?.is_none() {
             return Ok(CodeAttempt::Refused);
         }
         let asked: Option<String> = sqlx::query_scalar(
@@ -871,29 +936,40 @@ impl SigningTx for PgTx {
         .bind(now + CODE_LOCK)
         .fetch_one(&mut *self.tx)
         .await?;
+        let actor = match grant.member {
+            Some(id) => Some(
+                crate::SigningGroupTx::member(self, id)
+                    .await?
+                    .ok_or_else(|| StoreError::Db("missing code actor".into()))?
+                    .name,
+            ),
+            None => None,
+        };
         sqlx::query(
             "INSERT INTO code_attempt
                 (recipient_guid, number, session_id, code_hash, name, started_at)
-             SELECT recipient_id_guid, $2, $3, access_code_hash, name, $4
+             SELECT recipient_id_guid, $2, $3, access_code_hash, COALESCE($5, name), $4
              FROM recipient WHERE recipient_id_guid = $1",
         )
         .bind(grant.at.guid.to_string())
         .bind(number)
         .bind(grant.session.to_string())
         .bind(now)
+        .bind(actor.as_deref())
         .execute(&mut *self.tx)
         .await?;
         if count >= CODES_BEFORE_LOCK.into() {
             sqlx::query(
                 "INSERT INTO code_lock
                     (recipient_guid, first_number, last_number, auth_version, name, began_at)
-                 SELECT recipient_id_guid, $2, $3, auth_version, name, $4
+                 SELECT recipient_id_guid, $2, $3, auth_version, COALESCE($5, name), $4
                  FROM recipient WHERE recipient_id_guid = $1",
             )
             .bind(grant.at.guid.to_string())
             .bind(number - count + 1)
             .bind(number)
             .bind(now)
+            .bind(actor.as_deref())
             .execute(&mut *self.tx)
             .await?;
         }
@@ -930,7 +1006,7 @@ impl SigningTx for PgTx {
     ) -> Result<Settled, StoreError> {
         // Before anything else, for the locks. A wrong code counts whether the
         // session still holds or not.
-        let holds = session_holds(self, grant, idle, now).await?;
+        let challenge = self.challenge_session(grant, idle, now).await?;
         let attempt = sqlx::query(
             "DELETE FROM code_attempt
              WHERE recipient_guid = $1 AND number = $2 AND session_id = $3
@@ -981,13 +1057,19 @@ impl SigningTx for PgTx {
             .bind(grant.session.to_string())
             .execute(&mut *self.tx)
             .await?;
-            if !holds {
+            let Some(session) = challenge else {
                 return Ok(Settled::Over);
-            }
+            };
             sqlx::query("UPDATE signing_session SET access_ok = TRUE WHERE id = $1")
                 .bind(grant.session.to_string())
                 .execute(&mut *self.tx)
                 .await?;
+            if grant.member.is_some()
+                && !session.read_only
+                && self.enter_hold(grant, idle, now).await? == crate::Hold::Over
+            {
+                return Ok(Settled::Over);
+            }
             return Ok(Settled::Right);
         }
         // Nothing can be begun while the lock stands, so the attempts that led
@@ -1248,6 +1330,22 @@ impl SigningTx for PgTx {
     async fn insert_mail(&mut self, m: &MailRow) -> Result<(), StoreError> {
         let (recipient, envelope, address) = match m.to {
             MailTarget::Sender(envelope) => (None, Some(envelope.to_string()), None),
+            MailTarget::Member(guid, member) => {
+                let Some(sqlx::types::Json(person)) =
+                    sqlx::query_scalar::<_, sqlx::types::Json<crate::Member>>(
+                        "SELECT details FROM signing_group_member WHERE id=$1",
+                    )
+                    .bind(member.0.to_string())
+                    .fetch_optional(&mut *self.tx)
+                    .await?
+                else {
+                    // Removed since the list was read. The job can finish without a mail.
+                    return Ok(());
+                };
+                let guid = guid.to_string();
+                let address = address_hash(&guid, &person.email);
+                (Some(guid), None, Some(address.to_vec()))
+            }
             MailTarget::Recipient(guid) => {
                 let guid = guid.to_string();
                 let email: Option<String> = sqlx::query_scalar(
@@ -1267,8 +1365,8 @@ impl SigningTx for PgTx {
         sqlx::query(
             "INSERT INTO email_outbox (id, recipient_guid, envelope_id, kind, status,
                                        address_hash, generation, occurrence, address_version,
-                                       carries_warning)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                                       carries_warning,member_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(m.id.to_string())
         .bind(recipient)
@@ -1280,6 +1378,7 @@ impl SigningTx for PgTx {
         .bind(m.notice.map(|n| n.occurrence))
         .bind(m.notice.map(|n| n.address_version))
         .bind(m.carries_warning)
+        .bind(m.to.member().map(|m| m.0.to_string()))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -1300,12 +1399,13 @@ impl SigningTx for PgTx {
     async fn mail_place(&mut self, mail: Uuid) -> Result<Option<MailPlace>, StoreError> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {MAIL_COLUMNS}, m.address_hash, m.in_doubt,
-                    CASE WHEN m.kind = 'completed' THEN r.email
+                    CASE WHEN m.member_id IS NOT NULL THEN gm.details ->> 'email' WHEN m.kind = 'completed' THEN r.email
                          ELSE COALESCE(r.host_email, r.email) END AS email,
                     e.account_id AS at_account,
                     e.id AS at_envelope
              FROM email_outbox m
              LEFT JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
+             LEFT JOIN signing_group_member gm ON gm.id=m.member_id AND gm.group_id=r.signing_group_id
              JOIN envelope e ON e.id = COALESCE(m.envelope_id, r.envelope_id) AND e.kind = 'envelope'
              WHERE m.id = $1"
         )))
@@ -1318,10 +1418,12 @@ impl SigningTx for PgTx {
         let mail = mail_row(&row)?;
         let same_address = match mail.to {
             MailTarget::Sender(_) => true,
-            MailTarget::Recipient(guid) => {
-                let email: String = row.try_get("email")?;
+            MailTarget::Recipient(guid) | MailTarget::Member(guid, _) => {
+                let email: Option<String> = row.try_get("email")?;
                 let stored: Option<Vec<u8>> = row.try_get("address_hash")?;
-                stored.as_deref() == Some(&address_hash(&guid.to_string(), &email)[..])
+                email.is_some_and(|email| {
+                    stored.as_deref() == Some(&address_hash(&guid.to_string(), &email)[..])
+                })
             }
         };
         Ok(Some(MailPlace {
@@ -1375,7 +1477,7 @@ impl SigningTx for PgTx {
         sqlx::query(
             "UPDATE email_outbox SET status = $3
              WHERE recipient_guid = $1 AND status = $2 AND (in_doubt > 0 OR generation IS NOT NULL)
-             RETURNING id, recipient_guid, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
+             RETURNING id, recipient_guid, member_id, envelope_id, kind, status, generation, occurrence, address_version, carries_warning",
         )
         .bind(guid.to_string())
         .bind(MailStatus::Queued.as_str())
@@ -1421,11 +1523,13 @@ impl SigningTx for PgTx {
         &mut self,
         account: AccountId,
         envelope: EnvelopeId,
-    ) -> Result<HashSet<RecipientIdGuid>, StoreError> {
+    ) -> Result<HashSet<(RecipientIdGuid, Option<crate::MemberId>)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT r.recipient_id_guid, COALESCE(r.host_email, r.email) AS email, m.address_hash
+            "SELECT r.recipient_id_guid, m.member_id, CASE WHEN m.member_id IS NOT NULL
+                    THEN gm.details ->> 'email' ELSE COALESCE(r.host_email, r.email) END AS email, m.address_hash
              FROM email_outbox m
              JOIN recipient r ON r.recipient_id_guid = m.recipient_guid
+             LEFT JOIN signing_group_member gm ON gm.id=m.member_id AND gm.group_id=r.signing_group_id
              JOIN envelope e ON e.id = r.envelope_id AND e.kind = 'envelope'
              WHERE e.account_id = $1 AND e.id = $2 AND m.kind IN ($3,'reminder','warning')
                AND (m.status = $4 OR m.in_doubt > 0)",
@@ -1439,9 +1543,17 @@ impl SigningTx for PgTx {
         let mut invited = HashSet::new();
         for row in rows {
             let guid: String = row.try_get("recipient_id_guid")?;
-            let email: String = row.try_get("email")?;
+            let Some(email) = row.try_get::<Option<String>, _>("email")? else {
+                continue;
+            };
             if hash32(row.try_get("address_hash")?)? == address_hash(&guid, &email) {
-                invited.insert(id(&guid)?);
+                let member = row
+                    .try_get::<Option<String>, _>("member_id")?
+                    .as_deref()
+                    .map(id)
+                    .transpose()?
+                    .map(crate::MemberId);
+                invited.insert((id(&guid)?, member));
             }
         }
         Ok(invited)
@@ -1487,3 +1599,5 @@ impl SigningTx for PgTx {
         Ok(deleted)
     }
 }
+
+crate::signing::group_hold!(PgTx, " FOR SHARE", std::convert::identity);

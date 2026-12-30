@@ -2117,6 +2117,7 @@ async fn completion_at_every_limit() {
             omitted: 0,
         });
         facts.recipients.push(cert::Recipient {
+            group: None,
             host: None,
             name: format!("Signer {i}"),
             email: format!("signer{i}@example.test"),

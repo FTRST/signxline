@@ -198,8 +198,10 @@ pub fn file_rights(fresh: &Fresh, target: &DownloadTarget) -> FileRights {
     use crate::visibility::Audience;
     let audience = match target {
         DownloadTarget::Recipient { guid, version }
+        | DownloadTarget::Member { guid, version, .. }
             if fresh.recipients.iter().any(|r| {
-                r.recipient_id_guid == *guid
+                r.group.is_some() == target.member().is_some()
+                    && r.recipient_id_guid == *guid
                     && r.auth_version == *version
                     && r.client_user_id.is_none()
             }) =>
@@ -220,7 +222,7 @@ pub fn file_rights(fresh: &Fresh, target: &DownloadTarget) -> FileRights {
     FileRights {
         individual,
         combined,
-        own_copy: combined && matches!(target, DownloadTarget::Recipient { .. }),
+        own_copy: combined && !matches!(target, DownloadTarget::Sender { .. }),
     }
 }
 
@@ -259,6 +261,74 @@ pub async fn session_file(
     .await
 }
 
+/// Check under the envelope lock and keep the member until commit.
+pub async fn current_recipient(
+    tx: &mut dyn signxline_store::Tx,
+    r: &signxline_store::RecipientRow,
+    member: Option<signxline_store::MemberId>,
+) -> Result<bool, signxline_store::StoreError> {
+    match (r.group_id(), member) {
+        (None, None) => Ok(true),
+        (Some(group), Some(m)) => Ok(!tx.mail_members(group, Some(m)).await?.is_empty()),
+        _ => Ok(false),
+    }
+}
+
+async fn checked_download(
+    tx: &mut dyn signxline_store::Tx,
+    t: &Target<'_>,
+    session: &DownloadSession,
+    file: &str,
+) -> Result<Fresh, ApiError> {
+    let fresh = Fresh::read_held(tx, t).await?;
+    let current = match &session.target {
+        DownloadTarget::Recipient { guid, version }
+        | DownloadTarget::Member { guid, version, .. } => {
+            match fresh.recipients.iter().find(|r| {
+                r.recipient_id_guid == *guid
+                    && r.auth_version == *version
+                    && r.client_user_id.is_none()
+            }) {
+                Some(r) => {
+                    if !current_recipient(tx, r, session.target.member())
+                        .await
+                        .map_err(store_error)?
+                    {
+                        return Err(ApiError::ResourceNotFound);
+                    }
+                    true
+                }
+                None => false,
+            }
+        }
+        DownloadTarget::Sender { user, address } => {
+            fresh.envelope.sender_user_id == *user
+                && tx
+                    .get_user(*user)
+                    .await
+                    .map_err(store_error)?
+                    .is_some_and(|u| u.email == *address)
+        }
+    };
+    if !current
+        || session.envelope != t.envelope_id
+        || session.expires_at <= t.state.oauth.clock.now()
+    {
+        return Err(ApiError::EnvelopeDoesNotExist);
+    }
+    if tx
+        .download_session(&session.hash)
+        .await
+        .map_err(store_error)?
+        .as_ref()
+        != Some(session)
+        || !file_rights(&fresh, &session.target).allows(file)
+    {
+        return Err(ApiError::ResourceNotFound);
+    }
+    Ok(fresh)
+}
+
 async fn serve(
     mut t: Target<'_>,
     base64: bool,
@@ -290,36 +360,7 @@ async fn serve(
         let fresh = if let Some((session, file)) = download {
             // A permit may have taken time. Recheck the grant against the
             // same locked snapshot that supplies the file.
-            let fresh = Fresh::read_held(&mut *tx, &t).await?;
-            let current = match &session.target {
-                DownloadTarget::Recipient { guid, version } => fresh.recipients.iter().any(|r| {
-                    r.recipient_id_guid == *guid
-                        && r.auth_version == *version
-                        && r.client_user_id.is_none()
-                }),
-                DownloadTarget::Sender { user, address } => {
-                    fresh.envelope.sender_user_id == *user
-                        && tx
-                            .get_user(*user)
-                            .await
-                            .map_err(store_error)?
-                            .is_some_and(|u| u.email == *address)
-                }
-            };
-            if !current || session.envelope != id || session.expires_at <= state.oauth.clock.now() {
-                return Err(ApiError::EnvelopeDoesNotExist);
-            }
-            if tx
-                .download_session(&session.hash)
-                .await
-                .map_err(store_error)?
-                .as_ref()
-                != Some(session)
-                || !file_rights(&fresh, &session.target).allows(file)
-            {
-                return Err(ApiError::ResourceNotFound);
-            }
-            fresh
+            checked_download(&mut *tx, &t, session, file).await?
         } else {
             Fresh::read(&mut *tx, &t).await?
         };
@@ -369,7 +410,8 @@ async fn serve(
         .map_err(|_| ApiError::Internal)??;
 
         // Preparation can outlive a grant, even for a preview.
-        if sealed || t.writer.check.is_some() {
+        let member_download = download.filter(|(session, _)| session.target.member().is_some());
+        if sealed || t.writer.check.is_some() || member_download.is_some() {
             let mut tx = state.store.begin().await.map_err(store_error)?;
             let mut current = *v;
             let held = if let Some(check) = t.writer.check {
@@ -389,6 +431,9 @@ async fn serve(
                 .map_err(store_error)?
             {
                 return Err(t.missing());
+            }
+            if let Some((session, file)) = member_download {
+                checked_download(&mut *tx, &t, session, file).await?;
             }
             // A preview must leave the head being signed alone.
             if sealed {

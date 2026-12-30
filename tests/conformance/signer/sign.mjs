@@ -255,7 +255,12 @@ const actions = {
   }),
   count: ({ since, to }) => mailCount(mail, since, to),
   snapshot: () => snapshot(mail),
-  invitation: ({ since, to }) => waitForInvitation(mail, since, to),
+  invitation: ({ since, to, company }) => waitForInvitation(mail, since, to, undefined, false, company),
+  closed: ({ url }) => accountPage(async page => {
+    await page.goto(url);
+    await page.getByRole("heading", { name: "There’s nothing left to do", exact: true }).waitFor();
+    return { refused: true };
+  }),
   sign, inspect,
 };
 try {
@@ -264,7 +269,7 @@ try {
   const request = JSON.parse(input);
   console.log(JSON.stringify(await actions[request.action](request)));
 } catch (error) {
-  const safe = ["two invitations for the signer", "no invitation for the signer", "salary not shown", "wrong document count"];
+  const safe = ["wrong company in invitation", "two invitations for the signer", "no invitation for the signer", "salary not shown", "wrong document count"];
   console.log(JSON.stringify({ error: safe.includes(error.message) ? error.message : "signer operation failed" }));
   process.exitCode = 1;
 }

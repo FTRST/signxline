@@ -215,6 +215,11 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
 }
 
 fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<(), ApiError> {
+    if rows.fresh.recipients.iter().any(|r| r.group.is_some()) {
+        return Err(ApiError::NotImplementedInThisRelease {
+            field: "signingGroupId",
+        });
+    }
     let ids = map_copy(rows, copy)?;
     let f = &mut rows.fresh;
     if let Some(s) = &copy.email_subject {
@@ -326,6 +331,12 @@ async fn stage_and_insert(
     }
     let held = copy_authority(&mut *tx, &lock, batch.owner).await?;
     let f = &mut rows.fresh;
+    // A deletion since the first read cleared the brand on the source.
+    if let Some(brand) = f.envelope.brand
+        && tx.brand(a, brand).await.map_err(store_error)?.is_none()
+    {
+        f.envelope.brand = None;
+    }
     f.envelope.id = id;
     f.envelope.created_at = target.now;
     f.envelope.last_status_at = target.now;

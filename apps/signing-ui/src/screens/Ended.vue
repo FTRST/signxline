@@ -10,6 +10,7 @@ const { state, busy, run, lost, closeLost } = useSession();
 const error = ref("");
 
 const step = computed(() => state.value.step);
+const close = computed(() => state.value.brand?.links?.closeButton);
 const words: Partial<Record<string, [Key, Key]>> = {
   waiting: ["waiting.title", "waiting.text"],
   done: ["done.title", "done.text"],
@@ -53,4 +54,6 @@ async function look() {
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <button type="button" class="main" :aria-disabled="busy" @click="look">{{ t("waiting.again") }}</button>
   </template>
+  <p v-if="step === 'over' && state.timeoutPage"><a :href="state.timeoutPage" rel="noreferrer">{{ t("timeout.link") }}</a></p>
+  <p v-if="close && ['later', 'done', 'declined', 'voided', 'returned', 'over'].includes(step)"><a :href="close.address" rel="noreferrer">{{ close.text }}</a></p>
 </template>

@@ -504,3 +504,82 @@ fn mails_to_the_host_of_a_guest() {
         }
     }
 }
+
+#[test]
+fn the_logo_travels_in_the_mail() {
+    let look = signxline_core::look::Look::new("<Farm>", &Default::default(), true);
+    let m = signxline_mail::render_branded(
+        MailKind::Invitation,
+        ("ben@example.test", "Ben"),
+        &vars(),
+        "id@example.test".into(),
+        None,
+        Some(&look),
+        Some(signxline_mail::InlineImage {
+            bytes: vec![255, 0, 255],
+            content_type: "image/png".into(),
+        }),
+    );
+    assert!(m.html.contains("&lt;Farm&gt;"));
+    assert!(!m.html.contains("<Farm>"));
+    assert!(m.html.contains("cid:logo"));
+    assert!(m.text.contains("<Farm>"));
+    let wire = String::from_utf8(
+        m.to_email(&"from@example.test".parse().unwrap())
+            .unwrap()
+            .formatted(),
+    )
+    .unwrap();
+    for part in [
+        "multipart/related",
+        "Content-ID: <logo>",
+        "image/png",
+        "/wD/",
+    ] {
+        assert!(wire.contains(part), "{part}");
+    }
+}
+
+#[test]
+fn a_mail_without_a_brand_is_unchanged() {
+    let m = message(MailKind::Invitation, &vars());
+    assert!(m.logo.is_none());
+    assert_eq!(m.subject, "Lease 2027");
+    assert_eq!(
+        m.text,
+        r#"Hello Ben Okoro,
+
+Ana Reyes (Hill Farm) has sent you “Lease 2027” and is waiting for you to go through it.
+
+Message from Ana Reyes:
+Please sign by Friday.
+
+Follow this link to read the documents and do your part:
+
+https://sign.example.test/s/dG9rZW4
+
+The link is meant for you alone. Whoever has it can act in your name, so please don't pass this mail on.
+
+Were you not expecting this? Ask the sender in another way before you open anything.
+"#
+    );
+    assert_eq!(
+        m.html,
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"></head>
+<body style="font-family: sans-serif; font-size: 16px; line-height: 1.5; color: #1a1a1a; max-width: 36em">
+<p>Hello Ben Okoro,</p>
+<p>Ana Reyes (Hill Farm) has sent you “Lease 2027” and is waiting for you to go through it.</p>
+<p>Message from Ana Reyes:</p>
+<blockquote style="white-space: pre-wrap; margin: 0 0 1em; padding-left: 1em; border-left: 3px solid #767676">Please sign by Friday.</blockquote>
+<p>Follow this link to read the documents and do your part:</p>
+<p><a href="https://sign.example.test/s/dG9rZW4" style="display: inline-block; padding: 0.6em 1.2em; background: #1a4f8b; color: #ffffff">Open the documents</a></p>
+<p style="word-break: break-all">https://sign.example.test/s/dG9rZW4</p>
+<p>The link is meant for you alone. Whoever has it can act in your name, so please don&#39;t pass this mail on.</p>
+<p>Were you not expecting this? Ask the sender in another way before you open anything.</p>
+</body>
+</html>
+"#
+    );
+}

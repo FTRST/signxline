@@ -122,6 +122,8 @@ fn draft() -> Fresh {
             email_blurb: String::new(),
             current_routing_order: None,
             voided_reason: None,
+            brand: None,
+            brand_locked: false,
             purge_state: String::new(),
             transform_pdf_fields: false,
             kind: signxline_store::EnvelopeKind::Envelope,

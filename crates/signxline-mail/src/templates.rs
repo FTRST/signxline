@@ -4,6 +4,7 @@ use signxline_core::mail::MailKind;
 
 use crate::Message;
 use crate::message::breaks_line;
+use signxline_core::look::Look;
 
 /// What a mail tells. All of it is text: markup in it is shown, not used.
 /// It has no `Debug`, because of the link and the reason.
@@ -44,9 +45,25 @@ pub fn render_with_expiry(
     message_id: String,
     expires: Option<&str>,
 ) -> Message {
+    render_branded(kind, to, vars, message_id, expires, None, None)
+}
+pub fn render_branded(
+    kind: MailKind,
+    to: (&str, &str),
+    vars: &Vars<'_>,
+    message_id: String,
+    expires: Option<&str>,
+    look: Option<&Look>,
+    logo: Option<crate::InlineImage>,
+) -> Message {
     let (to, to_name) = (one_line(to.0), one_line(to.1));
-    let [account, sender, recipient, subject] =
-        [vars.account, vars.sender, vars.recipient, vars.subject].map(one_line);
+    let [account, sender, recipient, subject] = [
+        look.map_or(vars.account, |l| &l.company),
+        vars.sender,
+        vars.recipient,
+        vars.subject,
+    ]
+    .map(one_line);
     let guest = vars.guest.map(one_line);
     let vars = Vars {
         guest: guest.as_deref(),
@@ -59,8 +76,13 @@ pub fn render_with_expiry(
     let blocks = blocks(kind, &to_name, &vars, expires);
     Message {
         subject: subject_line(kind, &vars),
-        text: text(&blocks),
-        html: html(&blocks),
+        text: if look.is_some() && kind == MailKind::Completed {
+            format!("{account}\n\n{}", text(&blocks))
+        } else {
+            text(&blocks)
+        },
+        html: html(&blocks, look),
+        logo,
         to,
         to_name,
         message_id,
@@ -271,12 +293,28 @@ fn text(blocks: &[Block<'_>]) -> String {
     blocks.collect::<Vec<_>>().join("\n\n") + "\n"
 }
 
-fn html(blocks: &[Block<'_>]) -> String {
+fn html(blocks: &[Block<'_>], look: Option<&Look>) -> String {
     let mut out = String::from(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"></head>\n\
          <body style=\"font-family: sans-serif; font-size: 16px; line-height: 1.5; \
          color: #1a1a1a; max-width: 36em\">\n",
     );
+    let (bg, fg) = if let Some(l) = look {
+        let logo = if l.logo {
+            r#"<img src="cid:logo" alt="" style="max-width:100%; max-height:4em"> "#
+        } else {
+            ""
+        };
+        out += &format!(
+            "<div style=\"padding: 1em; background: {}; color: {}\">{logo}{}</div>\n",
+            l.header.background,
+            l.header.text,
+            escape(&l.company)
+        );
+        (l.button.background.as_str(), l.button.text.as_str())
+    } else {
+        ("#1a4f8b", "#ffffff")
+    };
     for block in blocks {
         out += &match block {
             Block::Paragraph(words) => format!("<p>{}</p>\n", escape(words)),
@@ -291,7 +329,7 @@ fn html(blocks: &[Block<'_>]) -> String {
                 let link = escape(link);
                 format!(
                     "<p><a href=\"{link}\" style=\"display: inline-block; padding: 0.6em 1.2em; \
-                     background: #1a4f8b; color: #ffffff\">{words}</a></p>\n\
+                     background: {bg}; color: {fg}\">{words}</a></p>\n\
                      <p style=\"word-break: break-all\">{link}</p>\n"
                 )
             }
@@ -331,7 +369,8 @@ Block::Link("Review invitation",link),
         to_name: one_line(name),
         subject: "Your invitation to signxline".into(),
         text: text(&blocks),
-        html: html(&blocks),
+        html: html(&blocks, None),
+        logo: None,
         message_id,
     }
 }
@@ -346,7 +385,8 @@ pub fn authorization(to: &str, name: &str, principal: &str, message_id: String) 
         to_name: one_line(name),
         subject: "New shared access in signxline".into(),
         text: text(&blocks),
-        html: html(&blocks),
+        html: html(&blocks, None),
+        logo: None,
         message_id,
     }
 }

@@ -115,6 +115,11 @@ fn defaults() -> Value {
             "specialCharacterRequired": "false",
         },
         "allowBulkSend": "true",
+        "allowSigningGroups": "true",
+        "maximumSigningGroups": "50",
+        "maximumUsersPerSigningGroup": "50",
+        "canSelfBrandSign": "true",
+        "canSelfBrandSend": "true",
         "inSessionEnabled": "true",
         "tabAccountSettings": {
             "textTabsEnabled": "true",
@@ -360,6 +365,9 @@ fn enforced() -> Value {
             "specialCharacterRequired": "true",
         },
         "allowBulkSend": "false",
+        "allowSigningGroups": "false",
+        "canSelfBrandSign": "false",
+        "canSelfBrandSend": "false",
         "inSessionEnabled": "false",
         "tabAccountSettings": {
             "textTabsEnabled": "false",

@@ -190,6 +190,31 @@ impl RequestBody for UserInfoList {
     const CONTRACT: ContractType = ContractType::UserInfoList;
 }
 #[derive(serde::Deserialize)]
+pub(crate) struct Brand(pub serde_json::Value);
+impl RequestBody for Brand {
+    const CONTRACT: ContractType = ContractType::Brand;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct BrandsRequest(pub serde_json::Value);
+impl RequestBody for BrandsRequest {
+    const CONTRACT: ContractType = ContractType::BrandsRequest;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct SigningGroup(pub serde_json::Value);
+impl RequestBody for SigningGroup {
+    const CONTRACT: ContractType = ContractType::SigningGroup;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct SigningGroupUsers(pub serde_json::Value);
+impl RequestBody for SigningGroupUsers {
+    const CONTRACT: ContractType = ContractType::SigningGroupUsers;
+}
+#[derive(serde::Deserialize)]
+pub(crate) struct SigningGroupInformation(pub serde_json::Value);
+impl RequestBody for SigningGroupInformation {
+    const CONTRACT: ContractType = ContractType::SigningGroupInformation;
+}
+#[derive(serde::Deserialize)]
 pub(crate) struct GroupInformation(pub serde_json::Value);
 impl RequestBody for GroupInformation {
     const CONTRACT: ContractType = ContractType::GroupInformation;
@@ -964,6 +989,17 @@ mod tests {
             of::<super::UserInformationList>("Users_PutUsers", &mut unknown),
             of::<super::UserInfoList>("Users_DeleteUsers", &mut unknown),
             of::<super::UserInformation>("User_PutUser", &mut unknown),
+            of::<super::Brand>("Brands_PostBrands", &mut unknown),
+            of::<super::Brand>("Brand_PutBrand", &mut unknown),
+            of::<super::BrandsRequest>("Brands_DeleteBrands", &mut unknown),
+            of::<super::BrandsRequest>("Brands_DeleteGroupBrands", &mut unknown),
+            of::<super::BrandsRequest>("Brands_PutGroupBrands", &mut unknown),
+            of::<super::SigningGroupInformation>("SigningGroups_PutSigningGroups", &mut unknown),
+            of::<super::SigningGroupInformation>("SigningGroups_PostSigningGroups", &mut unknown),
+            of::<super::SigningGroupInformation>("SigningGroups_DeleteSigningGroups", &mut unknown),
+            of::<super::SigningGroup>("SigningGroups_PutSigningGroup", &mut unknown),
+            of::<super::SigningGroupUsers>("SigningGroups_PutSigningGroupUsers", &mut unknown),
+            of::<super::SigningGroupUsers>("SigningGroups_DeleteSigningGroupUsers", &mut unknown),
             of::<super::GroupInformation>("Groups_PostGroups", &mut unknown),
             of::<super::GroupInformation>("Groups_PutGroups", &mut unknown),
             of::<super::GroupInformation>("Groups_DeleteGroups", &mut unknown),
@@ -1828,7 +1864,7 @@ mod tests {
                 assert!(!is_read::<RecipientsInput>(&body));
             }
             // Nobody reads these: of the second, only that it is there.
-            for before in [r#"{"madeUp": "#, r#"{"brandId": "#] {
+            for before in [r#"{"madeUp": "#, r#"{"emailSettings": "#] {
                 let body = within(before, "}");
                 assert!(crate::fields::check_fields(&body).is_ok());
                 assert!(is_read::<EnvelopeDefinition>(&body));

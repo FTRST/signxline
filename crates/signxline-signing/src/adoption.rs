@@ -165,6 +165,12 @@ pub(crate) async fn adopt(
     let prepared = async {
         let mut tx = state.api.store.begin().await.map_err(fault)?;
         tx = signxline_api::timers::require_live(tx, &state.api, &grant.at).await?;
+        if grant.member.is_some() {
+            tx.granted_session(&grant, state.api.session_idle, state.api.oauth.clock.now())
+                .await
+                .map_err(fault)?
+                .ok_or(Error::SessionOver)?;
+        }
         tx.insert_blob_meta(&meta).await.map_err(fault)?;
         let now = state.api.oauth.clock.now();
         let row = AdoptedSignatureRow {

@@ -30,7 +30,8 @@ use crate::state::ApiState;
 /// The fields of a template's recipient that go into its definition; the
 /// others of the answer (`recipientIdGuid`, `status`, times) are the
 /// template's own.
-const RECIPIENT_FIELDS: [&str; 13] = [
+const RECIPIENT_FIELDS: [&str; 14] = [
+    "signingGroupId",
     "recipientId",
     "roleName",
     "name",
@@ -60,6 +61,7 @@ const TAB_FIELDS_LEFT: [&str; 5] = [
 /// What the create keeps of the templates used.
 #[derive(Default)]
 pub(crate) struct Used {
+    pub(crate) brands: Vec<crate::brands::TemplateBrand>,
     /// The stored templates used, each once.
     pub(crate) templates: Vec<EnvelopeId>,
     /// The roles left out because they had neither a name nor an address.
@@ -90,7 +92,7 @@ impl Used {
 
 /// The roles of `templateRoles` and the recipients of each inline template
 /// get the checks of a create's recipients first (D-0005): a field such as
-/// `signingGroupId` or `deliveryMethod` that the create refuses would
+/// `deliveryMethod` that the create refuses would
 /// otherwise be dropped with the role, or with a recipient left out for want
 /// of a name and an email. `defaultRecipient` true is refused there too
 /// (D-0216).
@@ -133,7 +135,7 @@ fn check_role_fields(request: &Value) -> Result<(), ApiError> {
 }
 
 /// The fields of an inline template's `envelope` that the create would read
-/// at the top of a request but that the template doesn't take: only
+/// at the top of a request but that the template doesn't take: the brand,
 /// `emailSubject` and `emailBlurb` are taken (spec §6), so any of these with
 /// a value is refused by name rather than dropped (D-0216, our choice).
 const LOST_FROM_INLINE_ENVELOPE: [&str; 10] = [
@@ -292,7 +294,7 @@ async fn resolve_once(
             .await
             .map_err(store_error)?;
         let mut definition = Map::new();
-        for field in ["emailSubject", "emailBlurb"] {
+        for field in ["emailSubject", "emailBlurb", "brandId", "brandLock"] {
             if let Some(v) = answer.get(field).filter(|v| v.as_str() != Some("")) {
                 definition.insert(field.to_owned(), v.clone());
             }
@@ -385,6 +387,10 @@ async fn resolve_once(
 
     let resolved =
         from_template::resolve(request, &templates).map_err(|e| role_error(e, &templates))?;
+    for (raw, locked) in resolved.brands {
+        let id = crate::brands::brand_id(&raw)?;
+        used.brands.push((Some(id), locked));
+    }
     for path in &resolved.ignored {
         tracing::debug!(path = %path, "tab item left out: neither a label nor a place");
     }

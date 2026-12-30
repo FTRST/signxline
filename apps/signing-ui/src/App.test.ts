@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 
 import { t } from "./strings.ts";
 import { ID, at, fill, held, openApp, opened, press, refused, settle, type Answer } from "./test/server.ts";
@@ -13,6 +13,7 @@ const leaving = [t("later"), t("decline"), t("help")];
 
 // What the page shows at each step: its heading, and its buttons.
 test.each([
+  ["held", t("held.title"), [t("waiting.again")]],
   ["waiting", t("waiting.title"), [t("waiting.again")]],
   ["access_code", t("code.title"), [t("continue")]],
   ["locked", t("locked.title"), [t("retry")]],
@@ -145,4 +146,43 @@ test("an error of Finish later doesn't stay at the next step", async () => {
   expect(place.querySelector(".others .error")).not.toBeNull();
   await press(place, t("continue"));
   expect(place.querySelector(".others .error")).toBeNull();
+});
+
+test.each([true, false])("a timeout link only after expiry (%s)", async (expired) => {
+  const pair = { background: "#123", text: "#fff" };
+  const brand = { name: "<b>Farm</b>", logo: false, header: pair, button: pair };
+  const timeoutPage = "https://farm.example/time";
+  const { place, run, replace } = await openApp(LINK, opened({ ...at("overview"), brand, timeoutPage }), refused(401, "session_over"));
+  expect(place.querySelector(".top")?.textContent).toContain(brand.name);
+  expect(place.querySelector(".top b")).toBeNull();
+  expect(document.documentElement.style.getPropertyValue("--header-bg")).toBe("#123");
+  expect(place.querySelector('a[href="https://farm.example/time"]')).toBeNull();
+  if (expired) vi.spyOn(Date, "now").mockReturnValue(Date.now() + 1201000);
+  try {
+    await run((await import("./api.ts")).getState);
+    expect(!!place.querySelector('a[href="https://farm.example/time"]')).toBe(expired);
+  } finally {
+    vi.restoreAllMocks();
+  }
+  expect(replace).not.toHaveBeenCalled();
+});
+
+test("the close link appears on the last screen", async () => {
+  const pair = { background: "#123", text: "#fff" };
+  const closeButton = { text: "<Return>", address: "https://farm.example/" };
+  const brand = { name: "Farm", logo: false, header: pair, button: pair, links: { closeButton } };
+  const { place, run } = await openApp(LINK, opened(at("overview", { brand })));
+  const link = () => place.querySelector('a[href="https://farm.example/"]');
+  expect(link()).toBeNull();
+  await run(async () => at("done", { brand }));
+  expect(link()?.textContent).toBe("<Return>");
+});
+
+test("a waiting member can retry without entering the code again", async () => {
+  const { place, calls } = await openApp(LINK, opened(at("held")), { body: at("held") }, { body: at("overview") });
+  await press(place, t("waiting.again"));
+  expect(place.querySelector('[role="alert"]')?.textContent).toBe(t("held.still"));
+  await press(place, t("waiting.again"));
+  expect(heading(place)?.textContent).toBe(t("overview.title"));
+  expect(calls).toHaveLength(3);
 });

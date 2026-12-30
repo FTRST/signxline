@@ -176,6 +176,7 @@ impl Signing {
     async fn link(&self, recipient_id: u32) -> SigningLinkRow {
         let r = self.read(recipient_id).await;
         let link = SigningLinkRow {
+            member: None,
             token_hash: hash(),
             guid: r.recipient_id_guid,
             link_version: r.link_version,
@@ -243,6 +244,8 @@ impl Signing {
 
     async fn grant(&self, recipient_id: u32, s: &SigningSessionRow) -> SessionGrant {
         SessionGrant {
+            member: s.member,
+            hold: s.hold,
             session: s.id,
             secret_hash: s.secret_hash,
             at: self.at(recipient_id).await,
@@ -317,6 +320,8 @@ impl Signing {
             panic!("it opens");
         };
         SessionGrant {
+            member: None,
+            hold: None,
             session: session.id,
             secret_hash: session.secret_hash,
             at,
@@ -534,6 +539,12 @@ impl Signing {
 
     async fn invited(&self) -> HashSet<RecipientIdGuid> {
         tx!(self, tx => tx.invited_recipients(self.account(), self.envelope.id))
+            .into_iter()
+            .map(|(id, member)| {
+                assert!(member.is_none());
+                id
+            })
+            .collect()
     }
 }
 
@@ -811,6 +822,8 @@ impl Signing {
         given.map(|(session, at)| {
             assert!(!session.host && session.id == id);
             SessionGrant {
+                member: None,
+                hold: None,
                 session: id,
                 secret_hash: secret,
                 at,
@@ -2678,6 +2691,26 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
         let sent = status == MailStatus::Sent;
         assert_eq!(s.invited().await.contains(&second), sent, "{status:?}");
     }
+    // A reminder and a warning tell of the envelope as well.
+    for kind in [MailKind::Reminder, MailKind::Warning] {
+        s.remove(2).await;
+        s.insert(&s.second).await;
+        let mail = MailRow {
+            notice: Some(crate::NoticeStamp {
+                generation: 1,
+                occurrence: 1,
+                address_version: 1,
+            }),
+            carries_warning: false,
+            id: Uuid::new_v4(),
+            to: MailTarget::Recipient(second),
+            kind,
+            status: MailStatus::Queued,
+        };
+        tx!(s, tx => tx.insert_mail(&mail));
+        assert!(tx!(s, tx => tx.begin_mail(mail.id)));
+        assert_eq!(s.invited().await, HashSet::from([second]), "{kind:?}");
+    }
     s.remove(2).await;
     let mail = s
         .queue(MailTarget::Recipient(first), MailKind::Invitation)
@@ -2814,4 +2847,157 @@ pub(super) async fn cleanup_waits_for_nobody(store: Arc<dyn Store>) {
     assert!(left.is_some());
     assert!(tx!(s, tx => tx.session_for_redirect(free.id, free.secret_hash)).is_none());
     assert_eq!(tx!(s, tx => tx.delete_expired_signing(much_later)), 1);
+}
+
+pub async fn group_hold(store: Arc<dyn Store>) {
+    use crate::{GroupPlace, Hold, Member, MemberId, SigningGroup};
+    let s = signing(store).await;
+    let members: Vec<_> = ["Ann", "Bob"]
+        .into_iter()
+        .map(|name| Member {
+            id: MemberId(Uuid::new_v4()),
+            name: name.into(),
+            email: format!("{name}@example.org"),
+        })
+        .collect();
+    let g = SigningGroup {
+        id: Default::default(),
+        name: "Team".into(),
+        email: String::new(),
+        created_at: at(0),
+        created_by: "sender".into(),
+        modified_at: at(0),
+        modified_by: s.team.sender.id,
+        members,
+    };
+    let mut tx = s.store.begin().await.unwrap();
+    let rights = tx.change_rights(s.account()).await.unwrap();
+    let id = tx.save_signing_group(&rights, &g).await.unwrap().unwrap();
+    tx.commit().await.unwrap();
+    s.change(1, |r| {
+        r.group = Some(GroupPlace {
+            id,
+            name: g.name.clone(),
+            ..Default::default()
+        })
+    })
+    .await;
+    let before = s.read(1).await;
+    let open = async |i: usize| {
+        let link = SigningLinkRow {
+            member: Some(g.members[i].id),
+            token_hash: hash(),
+            guid: before.recipient_id_guid,
+            link_version: before.link_version,
+            created_at: at(0),
+            expires_at: at(HOUR),
+        };
+        tx!(s,t=>t.insert_signing_link(&link));
+        let LinkUse::Opened(row, _) = s.open(&link, at(0)).await else {
+            panic!()
+        };
+        s.grant(1, &row).await
+    };
+    let enter = async |grant: &SessionGrant| tx!(s,t=>t.enter_hold(grant,IDLE,at(1)));
+    let mut a = open(0).await;
+    assert_eq!(
+        enter(&a).await,
+        Hold::Mine {
+            number: 1,
+            taken_over: true
+        }
+    );
+    a.hold = Some(1);
+    let mut tab = open(0).await;
+    assert_eq!(
+        enter(&tab).await,
+        Hold::Mine {
+            number: 1,
+            taken_over: false
+        }
+    );
+    tab.hold = Some(1);
+    s.end(&tab, at(1)).await;
+    let b = open(1).await;
+    assert_eq!(enter(&b).await, Hold::Busy);
+    assert!(tx!(s,t=>t.granted_session(&b,IDLE,at(1))).is_none());
+    assert_eq!(
+        tx!(s,t=>t.delete_signing_values(&b,IDLE,at(1))),
+        Checked::Refused
+    );
+    let field = s.field(1).await;
+    assert_eq!(
+        s.save(&a, field, 1, Some(json!({"text":"mine"}))).await,
+        Save::Saved
+    );
+    s.adopt(&a, &s.adoption(a.at.guid).await).await;
+    s.change(1, |r| {
+        r.disclosure = Some(json!({"language":"en","hash":"00"}))
+    })
+    .await;
+    s.end(&a, at(1)).await;
+    let mut back = open(0).await;
+    assert_eq!(
+        enter(&back).await,
+        Hold::Mine {
+            number: 1,
+            taken_over: false
+        }
+    );
+    back.hold = Some(1);
+    assert_eq!(s.values(&a.at).await.len(), 1);
+    let prepared = s.read(1).await;
+    assert!(prepared.disclosure.is_some());
+    assert_eq!(tx!(s,t=>t.grant_read_only(&back,IDLE,at(1))), Checked::Done);
+    assert_eq!(
+        tx!(s,t=>t.fill_tabs(&back,IDLE,at(1),&[])),
+        Checked::Refused
+    );
+    assert_eq!(
+        tx!(s,t=>t.delete_signing_values(&back,IDLE,at(1))),
+        Checked::Refused
+    );
+    assert_eq!(
+        enter(&b).await,
+        Hold::Mine {
+            number: 2,
+            taken_over: true
+        }
+    );
+    assert_eq!(
+        tx!(s,t=>t.sync_holds(b.at.envelope,IDLE,at(1))),
+        vec![(1, true)]
+    );
+    let after = s.read(1).await;
+    assert_eq!(
+        (after.auth_version, after.link_version),
+        (before.auth_version, before.link_version)
+    );
+    assert_eq!(after.person().name, "Bob");
+    assert!(after.disclosure.is_none());
+    assert!(s.values(&a.at).await.is_empty());
+    assert!(tx!(s,t=>t.adopted_signatures(&a.at)).is_empty());
+    assert!(tx!(s,t=>t.granted_session(&back,IDLE,at(1))).is_none());
+
+    // A sender may have read the old disclosure before taking the lock.
+    s.change(1, |row| *row = prepared).await;
+    assert!(s.read(1).await.disclosure.is_none());
+
+    let mut active = b;
+    active.hold = Some(2);
+    let mut next = open(0).await;
+    let later = at(20 * MINUTE + 1);
+    assert!(tx!(s,t=>t.challenge_session(&next,IDLE,at(MINUTE))).is_some());
+    assert_eq!(
+        tx!(s,t=>t.enter_hold(&next,IDLE,later)),
+        Hold::Mine {
+            number: 3,
+            taken_over: true
+        }
+    );
+    assert!(tx!(s,t=>t.granted_session(&active,IDLE,at(1))).is_none());
+    next.hold = Some(3);
+    s.change(1, |row| row.access_code_hash = Some(code_hash("new")))
+        .await;
+    assert!(tx!(s,t=>t.granted_session(&next,IDLE,later)).is_none());
 }

@@ -3,6 +3,10 @@ mod common;
 use common::rest::{on_both_databases, on_postgres};
 
 on_both_databases! {
+    blank_brand_company, use_brand_names_the_company,
+    the_old_hash_stays_without_a_brand,
+    a_changed_disclosure_is_shown_again,
+    deletion_clears_sent_and_voided,
     simultaneous_continue,
     one_word_name,
     blank_disclosure,
@@ -644,4 +648,82 @@ async fn questions_for_editable_fields() {
             "title"
         ]
     );
+}
+async fn branded(s: &Signing) -> String {
+    let v = s
+        .rest(
+            Method::POST,
+            "/brands",
+            &json!({"brandName":"Signing","brandCompany":"Example","isSigningDefault":"true"}),
+        )
+        .await;
+    s.disclosure(json!({"useBrand":"true","esignText":"Read","companyName":"Other"}))
+        .await;
+    format!("/brands/{}", v["brands"][0]["brandId"].as_str().unwrap())
+}
+async fn blank_brand_company() {
+    let s = signing().await;
+    let path = branded(&s).await;
+    s.rest(Method::PUT, &path, &json!({"brandCompany":"   "}))
+        .await;
+    let (_, b) = start(&s).await;
+    assert_eq!(
+        call(&s, &b, "/disclosure", None).await.body["company"],
+        "Other"
+    );
+}
+async fn use_brand_names_the_company() {
+    let s = signing().await;
+    branded(&s).await;
+    let (id, b) = start(&s).await;
+    let d = call(&s, &b, "/disclosure", None).await.body;
+    assert_eq!(d["company"], "Example");
+    call(&s, &b, "/disclosure", Some(json!({"hash":d["hash"]}))).await;
+    assert_eq!(
+        s.recipients(id).await[0].disclosure.as_ref().unwrap()["company"],
+        "Example"
+    );
+}
+async fn the_old_hash_stays_without_a_brand() {
+    let s = signing().await;
+    s.disclosure(json!({"useBrand":true,"esignText":"Read"}))
+        .await;
+    let (_, b) = start(&s).await;
+    assert_eq!(
+        call(&s, &b, "/disclosure", None).await.body["hash"],
+        "9b9a8d05a7ec353bda84f9c1bb3178c299de3001b5e970508ddc889c487f92ca"
+    );
+}
+async fn a_changed_disclosure_is_shown_again() {
+    let s = signing().await;
+    let path = branded(&s).await;
+    let (_, b) = start(&s).await;
+    let d = call(&s, &b, "/disclosure", None).await.body;
+    s.rest(Method::PUT, &path, &json!({"brandCompany":"Changed"}))
+        .await;
+    assert_eq!(
+        call(&s, &b, "/disclosure", Some(json!({"hash":d["hash"]})))
+            .await
+            .error(),
+        "conflict"
+    );
+    assert_eq!(
+        call(&s, &b, "/disclosure", None).await.body["company"],
+        "Changed"
+    );
+}
+
+async fn deletion_clears_sent_and_voided() {
+    let s = signing().await;
+    let path = branded(&s).await;
+    let open = s.sent(vec![signer(1, 1)]).await;
+    let finished = s.sent(vec![signer(1, 1)]).await;
+    s.void(finished).await;
+    for id in [open, finished] {
+        assert!(s.env.read_envelope(id).await.brand.is_some());
+    }
+    s.rest(Method::DELETE, &path, &json!({})).await;
+    for id in [open, finished] {
+        assert!(s.env.read_envelope(id).await.brand.is_none());
+    }
 }

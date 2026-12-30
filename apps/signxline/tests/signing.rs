@@ -62,6 +62,7 @@ async fn the_clean_up_covers_signing() {
         .unwrap();
     for (hash, left) in [([1; 32], -1), ([2; 32], 1)] {
         let link = SigningLinkRow {
+            member: None,
             token_hash: hash,
             guid: rows[0].recipient_id_guid,
             link_version: rows[0].link_version,
@@ -121,6 +122,7 @@ async fn a_worker_finds_a_lost_lock() {
         .await
         .unwrap();
     let link = SigningLinkRow {
+        member: None,
         token_hash: [1; 32],
         guid: rows[0].recipient_id_guid,
         link_version: rows[0].link_version,
@@ -134,6 +136,8 @@ async fn a_worker_finds_a_lost_lock() {
         panic!("it opens");
     };
     let grant = SessionGrant {
+        member: None,
+        hold: None,
         session,
         secret_hash,
         at,

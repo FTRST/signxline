@@ -669,11 +669,14 @@ async fn refused_recipient_fields_name_the_field() {
     let token = e.token_a(&e.sender_a).await;
     let id = create_two(&e, &token, "created").await;
     let before = e.read_envelope(id).await;
-    let mut group = person(3, 1);
-    group["signingGroupId"] = json!("7");
+    let mut verified = person(3, 1);
+    verified["identityVerification"] = json!("7");
     for (body, field) in [
         (json!({"signers": [person(3, 1)], "editors": []}), "editors"),
-        (json!({"signers": [person(4, 1), group]}), "signingGroupId"),
+        (
+            json!({"signers": [person(4, 1), verified]}),
+            "identityVerification",
+        ),
     ] {
         for op in [op_post(), op_put()] {
             let got = e.on_envelope(op, id, REST, &token, Some(&body)).await;

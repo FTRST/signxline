@@ -2534,11 +2534,6 @@ async fn template_and_role_fields_refused() {
         ]})
     };
     for (field, extra) in [
-        ("signingGroupId", json!({"signingGroupId": "12"})),
-        (
-            "signingGroupUsers",
-            json!({"signingGroupUsers": [{"email": "g@example.test"}]}),
-        ),
         ("deliveryMethod", json!({"deliveryMethod": "SMS"})),
         (
             "recipientSignatureProviders",
@@ -2552,12 +2547,12 @@ async fn template_and_role_fields_refused() {
     let composite = json!({"status": "created", "compositeTemplates": [{
         "serverTemplates": [{"sequence": "1", "templateId": id}],
         "inlineTemplates": [{"sequence": "2", "recipients": {"carbonCopies": [
-            {"recipientId": "2", "roleName": "cc", "signingGroupId": "12"},
+            {"recipientId": "2", "roleName": "cc", "identityVerification": "12"},
         ]}}],
     }]});
     refused(
         &post_envelope(&e, &token, &composite).await,
-        "signingGroupId",
+        "identityVerification",
     );
     // An inline template's `envelope` gives only its subject and message:
     // what the create would read there, or refuse, is refused by name.

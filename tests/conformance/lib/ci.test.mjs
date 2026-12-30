@@ -19,7 +19,8 @@ test("weekly issue accepts only known cells", () => {
   const validate = Function(body + "\nreturn validate")();
   const cell = { language: "node", scenario: 5, result: "fail" };
   validate([cell, { ...cell, scenario: SCENARIOS.length, result: "not_offered" }], "node");
-  validate([{ ...cell, scenario: "settings" }], "node");
+  validate([{ ...cell, scenario: "settings" }, { ...cell, scenario: "groups" }], "node");
+  assert.throws(() => validate([{ ...cell, language: "java", scenario: "groups" }], "java"));
   validate([{ language: "php", scenario: "smoke", result: "pass" }], "php");
   for (const change of [{ scenario: SCENARIOS.length + 1 }, { scenario: "1" }, { scenario: "smoke" }, { language: "@all" }, { result: "bad" }, { log: "extra" }]) {
     assert.throws(() => validate([{ ...cell, ...change }], "node"));
@@ -128,4 +129,14 @@ test("runner homes and caches live on the writable build volume", () => {
   assert.ok(runner.includes("XDG_CACHE_HOME: /build/.cache"));
   assert.ok(runner.includes("DOTNET_CLI_HOME: /build"));
   assert.ok(read("../java/build.sh").includes("-Duser.home=/build"));
+});
+
+test("weekly Node checks have separate outcomes", async () => {
+  const { weeklyCells } = await import("./weekly.mjs");
+  const own = ["settings", "groups"].map(check => ({
+    check, language: "node", result: "pass", runs: [{ result: "pass", log: "logs/" + check + ".txt" }],
+  }));
+  own[1].runs[0].result = "fail";
+  assert.deepEqual(weeklyCells({ cells: [], own }).map(c => [c.scenario, c.result]),
+    [["settings", "pass"], ["groups", "fail"]]);
 });

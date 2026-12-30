@@ -849,7 +849,7 @@ async fn refused_fields_name_the_field() {
     // On a carbon copy and a certified delivery too.
     for list in ["carbonCopies", "certifiedDeliveries"] {
         let mut recipient = signer(2);
-        recipient["signingGroupId"] = json!("17");
+        recipient["identityVerification"] = json!("17");
         let body = json!({"recipients": {"signers": [signer(1)], list: [recipient]}});
         let got = create(&e, &token, &body).await;
         assert_refused(
@@ -2501,6 +2501,8 @@ fn sent_row(e: &Env, sender: UserId, at: OffsetDateTime) -> EnvelopeRow {
         email_blurb: String::new(),
         current_routing_order: Some(1),
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     }
@@ -2948,6 +2950,7 @@ async fn mails_after(e: &Env, id: EnvelopeId, skip: usize) -> Vec<(MailKind, Opt
                 assert_eq!(envelope, id);
                 None
             }
+            MailTarget::Member(..) => panic!("unexpected group mail"),
             MailTarget::Recipient(guid) => Some(
                 recipients
                     .iter()
@@ -3241,11 +3244,27 @@ async fn a_signer_without_a_session_writes_nothing() {
     let mut wrong = signer_writer(&e, id, 1).await;
     let mut changed = wrong.signer().unwrap();
     changed.secret_hash = [8; 32];
-    wrong = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    wrong = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let mut another = signer_writer(&e, id, 1).await;
     let mut changed = another.signer().unwrap();
     changed.at.recipient = 2;
-    another = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    another = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let elsewhere = signer_writer(&e, other, 1).await;
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
@@ -3611,15 +3630,39 @@ async fn a_signer_reads_with_their_session() {
     let mut disguised = signer_writer(&e, other, 1).await;
     let mut changed = disguised.signer().unwrap();
     changed.at.envelope = id;
-    disguised = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    disguised = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let mut wrong = signer_writer(&e, id, 1).await;
     let mut changed = wrong.signer().unwrap();
     changed.secret_hash = [8; 32];
-    wrong = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    wrong = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let mut second = signer_writer(&e, id, 1).await;
     let mut changed = second.signer().unwrap();
     changed.at.guid = read_recipients(&e, id).await[1].recipient_id_guid;
-    second = Writer::recipient(e.a.clone(), e.sender_a.id, changed, "Signer 1");
+    second = Writer::recipient(
+        e.a.clone(),
+        e.sender_a.id,
+        changed,
+        signxline_store::Person {
+            name: "Signer 1",
+            email: "",
+        },
+    );
     let ended = signer_writer(&e, id, 1).await;
     let mut tx = e.store.begin().await.unwrap();
     let grant = ended.signer().unwrap();

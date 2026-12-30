@@ -43,7 +43,9 @@ test("a wrong answer of an example fails the run, and the other cells are still 
   assert.deepEqual(verdicts(report, report.pins).filter(({ result }) => result === "pass"), []);
   const parts = SCENARIOS.flatMap((_, i) => USES[i + 1] ? [] : required(i + 1));
   assert.equal(readdirSync(join(harness.cache, "report/logs")).length, parts.length + report.own.length);
-  assert.deepEqual(report.own.map(({ check, language, result }) => [check, language, result]), [["settings", "node", "fail"]]);
+  assert.deepEqual(report.own.map(({ check, language, result }) => [check, language, result]), [
+    ["settings", "node", "fail"], ["groups", "node", "fail"],
+  ]);
 });
 
 test("a mistake of the harness in a scenario ends the run, and is no failure of the example", async (t) => {

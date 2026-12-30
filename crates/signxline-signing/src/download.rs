@@ -154,6 +154,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         return Err(gone);
     }
     let mut challenge = None;
+    let member = session.target.member();
     let writer = match &mut session.target {
         DownloadTarget::Sender { user, address } => {
             let u = tx
@@ -164,7 +165,8 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                 .ok_or(gone.clone())?;
             Writer::by_link(account, *user, u.name)
         }
-        DownloadTarget::Recipient { guid, version } => {
+        DownloadTarget::Recipient { guid, version }
+        | DownloadTarget::Member { guid, version, .. } => {
             let r = tx
                 .recipients(a, &viewer, id, signxline_store::EnvelopeKind::Envelope)
                 .await
@@ -172,12 +174,15 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                 .into_iter()
                 .find(|r| r.recipient_id_guid == *guid && r.client_user_id.is_none())
                 .ok_or(gone.clone())?;
-            if *version
-                != if link.is_some() {
-                    r.link_version
-                } else {
-                    r.auth_version
-                }
+            if !signxline_api::download::current_recipient(&mut *tx, &r, member)
+                .await
+                .map_err(fault)?
+                || *version
+                    != if link.is_some() {
+                        r.link_version
+                    } else {
+                        r.auth_version
+                    }
             {
                 return Err(gone);
             }
@@ -186,6 +191,8 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
             // cookie digest and no signing secret is minted or returned.
             let session_id = Uuid::from_bytes(std::array::from_fn(|i| hash[i]));
             let grant = SessionGrant {
+                member,
+                hold: None,
                 session: session_id,
                 // A NUL cannot appear in an HTTP Cookie header.
                 secret_hash: random::hash(&format!("download\0{session_id}")),
@@ -202,7 +209,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     tx.download_challenge(&grant, now).await.map_err(fault)?;
                 }
                 let row = tx
-                    .granted_session(&grant, std::time::Duration::from_secs(1200), now)
+                    .challenge_session(&grant, std::time::Duration::from_secs(1200), now)
                     .await
                     .map_err(fault)?
                     .ok_or(Error::SessionOver)?;
@@ -221,7 +228,16 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     );
                 }
             }
-            Writer::recipient(account, e.sender_user_id, grant, &r.name)
+            let actor = match member {
+                Some(id) => Some(tx.member(id).await.map_err(fault)?.ok_or(gone.clone())?),
+                None => None,
+            };
+            Writer::recipient(
+                account,
+                e.sender_user_id,
+                grant,
+                actor.as_ref().map_or_else(|| r.person(), Into::into),
+            )
         }
     };
     let page = if let Some(c) = challenge {

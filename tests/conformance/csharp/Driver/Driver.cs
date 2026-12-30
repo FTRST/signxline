@@ -184,6 +184,16 @@ sealed class Driver
                 return new { url = InPersonSigning.SendEnvelopeForInPersonSigning(
                     (string)page["host"]["email"], (string)page["host"]["name"], name,
                     token, basePath, account, Pdf, returnUrl, PingUrl()) };
+            case "34":
+                return Read(CreateBrand.Create((string)page["brandName"], (string)page["defaultBrandLanguage"],
+                    token, basePath, account));
+            case "35":
+                return new { envelopeId = ApplyBrandToEnvelope.CreateEnvelopeWithBranding(
+                    email, name, (string)page["brandId"], token, basePath, account, "sent", Pdf).EnvelopeId };
+            case "36":
+                return new { envelopeId = ApplyBrandToTemplate.CreateEnvelopeFromTemplateWithBrand(
+                    email, name, ccEmail, ccName, (string)page["brandId"], (string)page["templateId"],
+                    token, basePath, account, "sent").EnvelopeId };
             case "29":
                 var template = CreateNewTemplate.CreateTemplate(token, basePath, account, Pdf);
                 return Read(new { template.templateId, template.createdNewTemplate, templateName = template.resultsTemplateName });

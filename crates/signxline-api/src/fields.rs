@@ -109,13 +109,12 @@ pub const REFUSED_RECIPIENT_TYPES: [&str; 9] = [
     "notaryWitnesses",
 ];
 
-/// The refused fields of one recipient: `signingGroupId` (spec §8.8), then
+/// The refused fields of one recipient:
 /// how the recipient is authenticated and how the signature is made. The
 /// last [`SIGNER_ONLY`] of them are documented on a signer only: on a
 /// carbon copy or a certified delivery they are unknown fields, ignored.
 /// `null` in any of them counts as not sent.
-pub const REFUSED_ON_RECIPIENT: [&str; 8] = [
-    "signingGroupId",
+pub const REFUSED_ON_RECIPIENT: [&str; 7] = [
     "identityVerification",
     "phoneAuthentication",
     "smsAuthentication",
@@ -160,12 +159,10 @@ pub const ASKED_ON_DOCUMENT: [&str; 5] = [
 /// something. The last [`ASKED_SIGNER_ONLY`] of them are documented on a
 /// signer only: on a carbon copy or a certified delivery they are unknown
 /// fields, ignored.
-pub const ASKED_ON_RECIPIENT: [&str; 12] = [
+pub const ASKED_ON_RECIPIENT: [&str; 10] = [
     "deliveryMethod",
     "documentVisibility",
     "excludedDocuments",
-    "signingGroupName",
-    "signingGroupUsers",
     "socialAuthentications",
     "bulkSendV2Recipient",
     "isBulkRecipient",
@@ -181,7 +178,7 @@ pub const ASKED_SIGNER_ONLY: usize = 5;
 
 /// Every field refused whatever its value, in the order they are looked for.
 /// `null` in a field of [`REFUSED_ON_RECIPIENT`] counts as not sent.
-pub const REFUSED_FIELDS: [&str; 21] = [
+pub const REFUSED_FIELDS: [&str; 20] = [
     REFUSED_TOP[0],
     REFUSED_TOP[1],
     REFUSED_TOP[2],
@@ -202,21 +199,20 @@ pub const REFUSED_FIELDS: [&str; 21] = [
     REFUSED_ON_RECIPIENT[4],
     REFUSED_ON_RECIPIENT[5],
     REFUSED_ON_RECIPIENT[6],
-    REFUSED_ON_RECIPIENT[7],
 ];
 
 /// The ignored fields of an update ([`check_update_fields`]) that are
 /// logged, all at the top level. `eventNotification` is read by the create
 /// only (Plan 1.7). `envelopeIdStamping` is not in it: create and update
 /// store it (spec §4, D-0149).
-pub const IGNORED_FIELDS: [&str; 3] = ["brandId", "emailSettings", "eventNotification"];
+pub const IGNORED_FIELDS: [&str; 2] = ["emailSettings", "eventNotification"];
 
 /// The ignored fields of a create ([`check_fields`]), which reads
 /// `eventNotification` and stores `envelopeIdStamping`.
-pub const IGNORED_ON_CREATE: [&str; 2] = ["brandId", "emailSettings"];
+pub const IGNORED_ON_CREATE: [&str; 1] = ["emailSettings"];
 
 /// The ignored fields that `PUT …/documents` ([`check_documents_fields`])
-/// logs, all at the top level of its body: [`IGNORED_FIELDS`], then
+/// logs at the top level: `brandId`, [`IGNORED_FIELDS`] and
 /// `envelopeIdStamping`, which that operation does not store.
 pub const DOCUMENTS_IGNORED_FIELDS: [&str; 4] = [
     "brandId",
@@ -308,11 +304,7 @@ pub(crate) fn check_update_fields_of(body: &Body<'_>) -> Result<Vec<&'static str
         return Err(ApiError::NotImplementedInThisRelease { field });
     }
     Ok(all(
-        [
-            probe.brand_id,
-            probe.email_settings,
-            probe.event_notification,
-        ],
+        [probe.email_settings, probe.event_notification],
         IGNORED_FIELDS,
     ))
 }
@@ -455,8 +447,6 @@ struct UpdateProbe {
     envelope_documents: bool,
     #[serde(default, deserialize_with = "present")]
     document_base64: bool,
-    #[serde(default, deserialize_with = "present")]
-    brand_id: bool,
     #[serde(default)]
     custom_fields: Option<MailingFields>,
     #[serde(default, deserialize_with = "present")]
@@ -679,8 +669,6 @@ struct DefinitionProbe {
     #[serde(default)]
     recipients: Option<RecipientsProbe>,
     #[serde(default, deserialize_with = "present")]
-    brand_id: bool,
-    #[serde(default, deserialize_with = "present")]
     email_settings: bool,
 }
 
@@ -727,8 +715,6 @@ impl RequestBody for RecipientsProbe {
 #[serde(rename_all = "camelCase")]
 struct RecipientProbe {
     #[serde(default, deserialize_with = "present_unless_null")]
-    signing_group_id: bool,
-    #[serde(default, deserialize_with = "present_unless_null")]
     identity_verification: bool,
     #[serde(default, deserialize_with = "present_unless_null")]
     phone_authentication: bool,
@@ -749,10 +735,6 @@ struct RecipientProbe {
     #[serde(default, deserialize_with = "asks")]
     excluded_documents: bool,
     #[serde(default, deserialize_with = "asks")]
-    signing_group_name: bool,
-    #[serde(default, deserialize_with = "asks")]
-    signing_group_users: bool,
-    #[serde(default, deserialize_with = "asks")]
     social_authentications: bool,
     #[serde(default, deserialize_with = "asks")]
     bulk_send_v2_recipient: bool,
@@ -772,9 +754,8 @@ impl RecipientProbe {
     /// Which of [`REFUSED_ON_RECIPIENT`] this recipient has, in that order.
     /// For a recipient other than a signer, the fields documented on a
     /// signer only are not looked at.
-    fn found(&self, signer: bool) -> [bool; 8] {
+    fn found(&self, signer: bool) -> [bool; 7] {
         let mut found = [
-            self.signing_group_id,
             self.identity_verification,
             self.phone_authentication,
             self.sms_authentication,
@@ -797,8 +778,6 @@ impl RecipientProbe {
             self.delivery_method,
             self.document_visibility,
             self.excluded_documents,
-            self.signing_group_name,
-            self.signing_group_users,
             self.social_authentications,
             self.bulk_send_v2_recipient,
             self.is_bulk_recipient,
@@ -902,7 +881,7 @@ impl DefinitionProbe {
 
     /// The ignored fields present, in the order of [`IGNORED_ON_CREATE`].
     fn ignored(&self) -> Vec<&'static str> {
-        all([self.brand_id, self.email_settings], IGNORED_ON_CREATE)
+        all([self.email_settings], IGNORED_ON_CREATE)
     }
 }
 
@@ -1398,7 +1377,7 @@ mod tests {
                 let body = match i {
                     0..=3 => json!({ field: value }),
                     4..=12 => json!({"recipients": { field: value }}),
-                    13..=18 => {
+                    13..=17 => {
                         json!({"recipients": {"certifiedDeliveries": [{}, { field: value }]}})
                     }
                     _ => json!({"recipients": {"signers": [{}, { field: value }]}}),
@@ -1445,12 +1424,12 @@ mod tests {
         let body = json!({"recipients": {
             "signers": [{"requireSignerCertificate": "x"}],
             "certifiedDeliveries": [{"phoneAuthentication": {}}],
-            "carbonCopies": [{"signingGroupId": "1"}],
+            "carbonCopies": [{"identityVerification": "1"}],
         }});
         assert_eq!(
             check(body).unwrap_err(),
             ApiError::NotImplementedInThisRelease {
-                field: "signingGroupId"
+                field: "identityVerification"
             }
         );
         let body = json!({"recipients": {"seals": [], "signers": [{"signingGroupId": "1"}]}});
@@ -1616,12 +1595,10 @@ mod tests {
         "remoteUrl",
         "signerMustAcknowledge",
     ];
-    const ON_ANY_RECIPIENT: [&str; 7] = [
+    const ON_ANY_RECIPIENT: [&str; 5] = [
         "deliveryMethod",
         "documentVisibility",
         "excludedDocuments",
-        "signingGroupName",
-        "signingGroupUsers",
         "socialAuthentications",
         "bulkSendV2Recipient",
     ];
@@ -1785,7 +1762,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(order.len(), 20);
+        assert_eq!(order.len(), 18);
         for (i, &(_, expected)) in order.iter().enumerate() {
             let mut body = json!({});
             let (mut documents, mut signers) = (Vec::new(), Vec::new());
@@ -1989,7 +1966,7 @@ mod tests {
     #[test]
     fn probes_accept_unknown_fields() {
         let p: RecipientProbe = serde_json::from_value(json!({"name": "A", "x": [1]})).unwrap();
-        assert!(!p.signing_group_id);
+        assert!(!p.identity_verification);
         assert!(check(json!({"x": {"y": 1}, "recipients": {"z": 1}})).is_ok());
     }
 }

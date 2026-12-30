@@ -289,6 +289,9 @@ pub async fn create_template(
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TemplateUpdate {
+    pub brand_id: Option<String>,
+    #[serde(default, deserialize_with = "opt_str_or_bool")]
+    pub brand_lock: Option<bool>,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -395,12 +398,14 @@ pub async fn put_template(
             .ok_or(ApiError::TemplateDoesNotExist)?;
         let name = differs(&update.name, &own.name);
         let description = differs(&update.description, &own.description);
+        let brand = crate::brands::change(row, update.brand_id.as_deref(), update.brand_lock)?;
         let email_subject = differs(&update.email_subject, &row.email_subject);
         let email_blurb = differs(&update.email_blurb, &row.email_blurb);
         let envelope_id_stamping = update
             .envelope_id_stamping
             .filter(|&new| new != fresh.prep.envelope_id_stamping);
         let fields: Vec<&str> = [
+            ("brandId", brand.is_some()),
             ("name", name.is_some()),
             ("description", description.is_some()),
             ("emailSubject", email_subject.is_some()),
@@ -428,6 +433,7 @@ pub async fn put_template(
             change
                 .events
                 .push((audit_effect(UPDATE_ACTION, details), row.status));
+            change.brand = brand;
             change.email_subject = email_subject;
             change.email_blurb = email_blurb;
             change.envelope_id_stamping = envelope_id_stamping;
@@ -455,6 +461,10 @@ pub struct OwnerResponse {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand_id: Option<signxline_store::BrandId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brand_lock: Option<String>,
     pub template_id: String,
     pub uri: String,
     pub name: String,
@@ -580,6 +590,8 @@ pub(crate) async fn template_answer(
         created: date_time(row.created_at)?,
         last_modified: date_time(own.changed_at)?,
         last_used: opt_date_time(own.last_used_at)?,
+        brand_id: answer.brand_id,
+        brand_lock: answer.brand_lock,
         email_subject: answer.email_subject,
         email_blurb: answer.email_blurb,
         envelope_id_stamping: answer.envelope_id_stamping,

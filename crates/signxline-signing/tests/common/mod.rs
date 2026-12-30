@@ -446,10 +446,13 @@ impl Signing {
         let mut tx = self.env.store.begin().await.unwrap();
         let found = tx.session_for_redirect(session, secret_hash).await;
         tx.rollback().await.unwrap();
+        let (row, at) = found.unwrap().unwrap();
         SessionGrant {
+            member: row.member,
+            hold: row.hold,
             session,
             secret_hash,
-            at: found.unwrap().unwrap().1,
+            at,
         }
     }
 

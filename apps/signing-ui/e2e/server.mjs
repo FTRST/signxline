@@ -176,9 +176,9 @@ email:
     /**
      * `html`: document 1 is made from this HTML (Plan 2.4) and carries the
      * fields itself; the signers get no positioned fields on it.
-     * @param {{twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean, html?: string}} [options]
+     * @param {{brandId?: string, twoDocuments?: boolean, count?: number, firstOrder?: number, embedded?: boolean, text?: boolean, accessCode?: string, hosted?: boolean, html?: string}} [options]
      */
-    async function send({ twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false, html = undefined } = {}) {
+    async function send({ brandId = undefined, twoDocuments = false, count = 1, firstOrder = 1, embedded = false, text = false, accessCode = undefined, hosted = false, html = undefined } = {}) {
       const id = randomUUID();
       const signers = Array.from({ length: count }, (_, index) => {
         const number = String(index + 1);
@@ -198,7 +198,7 @@ email:
         ? { inPersonSigners: signers.map(({ name, email, clientUserId, ...rest }) => ({ ...rest, ...host, signerName: name, signerEmail: email })) }
         : { signers };
       const made = await call("POST", "/envelopes", {
-        status: "sent", emailSubject: "Test agreement", recipients,
+        status: "sent", emailSubject: "Test agreement", brandId, recipients,
         documents: (twoDocuments ? ["Agreement", "Appendix"] : ["Agreement"]).map((name, i) =>
           html !== undefined && i === 0 ? { documentId: "1", name, htmlDefinition: { source: html } }
             : { documentId: String(i + 1), name, fileExtension: "pdf", documentBase64: document() }),

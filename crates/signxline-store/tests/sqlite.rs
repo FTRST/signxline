@@ -147,6 +147,8 @@ async fn stored_envelope(
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     };
@@ -422,6 +424,8 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: transform,
     };
@@ -839,4 +843,24 @@ async fn closed_host() {
     );
     let store = Arc::new(SqliteStore::open(&url).await.unwrap());
     storetest::closed_host(store).await;
+}
+
+#[tokio::test]
+async fn brand_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("brands.db").display()
+    );
+    storetest::brand_scope(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}
+
+#[tokio::test]
+async fn group_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("group_hold.db").display()
+    );
+    storetest::group_hold(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
 }

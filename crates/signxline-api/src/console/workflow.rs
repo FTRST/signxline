@@ -110,7 +110,7 @@ pub(super) async fn due(
                 all.push(Due {
                     kind,
                     at: instant(at)?,
-                    person: Some(r.name.clone()),
+                    person: Some(r.person().name.to_owned()),
                 });
             }
         }

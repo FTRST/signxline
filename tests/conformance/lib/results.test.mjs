@@ -66,6 +66,7 @@ function report(languages = LANGUAGES, more = {}) {
     cells: languages.flatMap((language) => SCENARIOS.map((scenario) => cell(scenario, language))),
     own: [
       ...languages.map(language => ({ check: "settings", ...ownCell(language) })),
+      ...(languages.includes("node") ? [{ check: "groups", ...ownCell("node", "groups") }] : []),
       ...(languages.length === 4 ? CLIENTS.map(language => ({ check: "smoke", ...ownCell(language, "smoke") })) : []),
     ],
     ...more,
@@ -240,6 +241,7 @@ test("only a full run of the pins reaches the matrix", () => {
     "a cell twice": (r) => r.cells.push(r.cells[0]),
     "a cell for another": (r) => (r.cells[0] = r.cells[1]),
     "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: labels.length + 1 }),
+    "missing groups": r => r.own = r.own.filter(c => c.check !== "groups"),
     "missing smoke": (r) => r.own.pop(),
     "older pins": (r) => (r.pins.sources.java.sdk = "docusign-esign-java 6.3.0"),
     "other tests in its pins": (r) => (r.pins.sources.node.tests[2] = []),
@@ -852,7 +854,9 @@ test("our own check must pass in each language, and is never in the table", (t) 
   const node = (of) => check(of, { languages: ["node"], matrix: intoMatrix(matrixText, toMatrix(report(), pins)), pins });
   const good = report(["node"]);
   assert.deepEqual(node(good).problems, []);
-  assert.doesNotMatch(toMatrix(report(), pins), /settings/i);
+  assert.doesNotMatch(toMatrix(report(), pins), /settings|signing groups/i);
+  const missing = { ...good, own: good.own.filter(c => c.check !== "groups") };
+  assert.match(node(missing).problems.join(), /Signing groups/);
   const failed = structuredClone(good);
   failed.own[0].result = "fail";
   const silent = structuredClone(good);
@@ -881,7 +885,7 @@ test("the matrix names the part of 43 left out and explains the profile example 
 test("only the listed cells can report a feature not offered", () => {
   const entry = ["33, node", { field: "formulaTabs", reason: "missing" }];
   assert.throws(() => notOffered([entry, entry]));
-  assert.throws(() => notOffered([["34, node", entry[1]]]));
+  assert.throws(() => notOffered([["37, node", entry[1]]]));
   assert.throws(() => notOffered([["33, other", entry[1]]]));
   const made = report();
   assert.match(toMatrix(made, pins), /^- 33, Node: not offered: .*formulaTabs/m);

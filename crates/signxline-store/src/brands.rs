@@ -1,0 +1,254 @@
+//! Account brands. A logo has its own blob and is never shared.
+use crate::{RightsLock, StoreError};
+use serde::{Deserialize, Serialize};
+use signxline_core::{AccountId, BlobId};
+use std::collections::BTreeMap;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrandId(pub Uuid);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LandingPage {
+    Completed,
+    ViewedExit,
+    FinishLater,
+    Decline,
+    Timeout,
+    AuthenticationFailure,
+}
+impl LandingPage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Completed => "Signing Completed",
+            Self::ViewedExit => "Viewed Exit",
+            Self::FinishLater => "Finish Later",
+            Self::Decline => "Decline",
+            Self::Timeout => "Session Timeout",
+            Self::AuthenticationFailure => "Authentication Failure",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        let s = s.replace(' ', "");
+        [
+            Self::Completed,
+            Self::ViewedExit,
+            Self::FinishLater,
+            Self::Decline,
+            Self::Timeout,
+            Self::AuthenticationFailure,
+        ]
+        .into_iter()
+        .find(|p| p.name().replace(' ', "").eq_ignore_ascii_case(&s))
+    }
+}
+pub type Colors = BTreeMap<String, String>;
+pub type Links = BTreeMap<String, Link>;
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Link {
+    pub text: String,
+    pub show: bool,
+    pub address: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Logo {
+    pub blob: BlobId,
+    pub content_type: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Brand {
+    pub id: BrandId,
+    pub name: String,
+    pub company: String,
+    pub overrides_company: bool,
+    pub colors: Colors,
+    pub landing_pages: BTreeMap<LandingPage, String>,
+    pub links: Links,
+    pub default_language: String,
+    pub languages: Vec<String>,
+    pub logos: [Option<Logo>; 3],
+    pub created_at: OffsetDateTime,
+    pub modified_at: OffsetDateTime,
+}
+impl Brand {
+    pub fn new(at: OffsetDateTime) -> Self {
+        Self {
+            id: BrandId(Uuid::new_v4()),
+            name: String::new(),
+            company: String::new(),
+            overrides_company: false,
+            colors: Colors::new(),
+            landing_pages: BTreeMap::new(),
+            links: Links::new(),
+            default_language: String::new(),
+            languages: vec![],
+            logos: Default::default(),
+            created_at: at,
+            modified_at: at,
+        }
+    }
+    pub(crate) fn keys(&self) -> [Option<String>; 3] {
+        self.logos
+            .each_ref()
+            .map(|l| l.as_ref().map(|l| l.blob.to_string()))
+    }
+}
+#[derive(Default, Debug)]
+pub struct BrandDefaults {
+    pub signing: Option<BrandId>,
+    pub sending: Option<BrandId>,
+}
+pub enum BrandKind {
+    Signing,
+    Sending,
+}
+pub(crate) fn parse(id: Option<String>) -> Result<Option<BrandId>, StoreError> {
+    id.map(|s| {
+        s.parse()
+            .map(BrandId)
+            .map_err(|_| StoreError::Db("invalid brand id".into()))
+    })
+    .transpose()
+}
+#[async_trait::async_trait]
+pub trait BrandTx: Send {
+    async fn brands(&mut self, account: AccountId) -> Result<Vec<Brand>, StoreError>;
+    async fn brand(&mut self, account: AccountId, id: BrandId)
+    -> Result<Option<Brand>, StoreError>;
+    async fn save_brand(&mut self, lock: &RightsLock, b: &Brand) -> Result<(), StoreError>;
+    async fn delete_brand(&mut self, lock: &RightsLock, id: BrandId) -> Result<(), StoreError>;
+    async fn brand_defaults(&mut self, account: AccountId) -> Result<BrandDefaults, StoreError>;
+    async fn set_brand_default(
+        &mut self,
+        lock: &RightsLock,
+        kind: BrandKind,
+        id: Option<BrandId>,
+    ) -> Result<(), StoreError>;
+}
+macro_rules! brand_tx {
+    ($tx:ty) => {
+        #[async_trait::async_trait]
+        impl crate::BrandTx for $tx {
+            async fn brands(&mut self, account: AccountId) -> Result<Vec<crate::Brand>, StoreError> {
+                let rows: Vec<sqlx::types::Json<crate::Brand>> =
+                    sqlx::query_scalar("SELECT details FROM brand WHERE account_id=$1 ORDER BY name_key")
+                        .bind(account.to_string())
+                        .fetch_all(&mut *self.tx)
+                        .await?;
+                Ok(rows.into_iter().map(|b| b.0).collect())
+            }
+            async fn brand(
+                &mut self,
+                account: AccountId,
+                id: crate::BrandId,
+            ) -> Result<Option<crate::Brand>, StoreError> {
+                let row: Option<sqlx::types::Json<crate::Brand>> =
+                    sqlx::query_scalar("SELECT details FROM brand WHERE account_id=$1 AND id=$2")
+                        .bind(account.to_string())
+                        .bind(id.0.to_string())
+                        .fetch_optional(&mut *self.tx)
+                        .await?;
+                Ok(row.map(|b| b.0))
+            }
+            async fn save_brand(
+                &mut self,
+                lock: &crate::RightsLock,
+                b: &crate::Brand,
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                let account = lock.account();
+                let old = self.brand(account, b.id).await?;
+                let [primary, secondary, email] = b.keys();
+                let result = sqlx::query(
+                    "INSERT INTO brand(id, account_id, name_key, details, primary_logo, secondary_logo, email_logo)
+                     VALUES ($1,$2,$3,$4,$5,$6,$7)
+                     ON CONFLICT(id) DO UPDATE SET
+                         name_key=excluded.name_key, details=excluded.details,
+                         primary_logo=excluded.primary_logo, secondary_logo=excluded.secondary_logo,
+                         email_logo=excluded.email_logo
+                     WHERE brand.account_id=excluded.account_id",
+                )
+                .bind(b.id.0.to_string())
+                .bind(account.to_string())
+                .bind(b.name.to_lowercase())
+                .bind(sqlx::types::Json(b))
+                .bind(primary)
+                .bind(secondary)
+                .bind(email)
+                .execute(&mut *self.tx)
+                .await?;
+                if result.rows_affected() == 0 {
+                    return Err(StoreError::NotFound);
+                }
+                if let Some(old) = old {
+                    signing::delete_unused_blobs(
+                        &mut self.tx,
+                        account,
+                        &old.keys().into_iter().flatten().collect::<Vec<_>>(),
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            async fn delete_brand(
+                &mut self,
+                lock: &crate::RightsLock,
+                id: crate::BrandId,
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                let account = lock.account();
+                let old = self.brand(account, id).await?.ok_or(StoreError::NotFound)?;
+                sqlx::query("DELETE FROM brand WHERE account_id=$1 AND id=$2")
+                    .bind(account.to_string())
+                    .bind(id.0.to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
+                signing::delete_unused_blobs(
+                    &mut self.tx,
+                    account,
+                    &old.keys().into_iter().flatten().collect::<Vec<_>>(),
+                )
+                .await
+            }
+            async fn brand_defaults(
+                &mut self,
+                account: AccountId,
+            ) -> Result<crate::BrandDefaults, StoreError> {
+                let (a, b): (Option<String>, Option<String>) =
+                    sqlx::query_as("SELECT signing_brand,sending_brand FROM account WHERE id=$1")
+                        .bind(account.to_string())
+                        .fetch_one(&mut *self.tx)
+                        .await?;
+                Ok(crate::BrandDefaults {
+                    signing: crate::brands::parse(a)?,
+                    sending: crate::brands::parse(b)?,
+                })
+            }
+            async fn set_brand_default(
+                &mut self,
+                lock: &crate::RightsLock,
+                kind: crate::BrandKind,
+                id: Option<crate::BrandId>,
+            ) -> Result<(), StoreError> {
+                self.locks.check_change(lock)?;
+                if let Some(id) = id
+                    && self.brand(lock.account(), id).await?.is_none()
+                {
+                    return Err(StoreError::NotFound);
+                }
+                let sql = match kind {
+                    crate::BrandKind::Signing => "UPDATE account SET signing_brand=$1 WHERE id=$2",
+                    crate::BrandKind::Sending => "UPDATE account SET sending_brand=$1 WHERE id=$2",
+                };
+                sqlx::query(sql)
+                    .bind(id.map(|i| i.0.to_string()))
+                    .bind(lock.account().to_string())
+                    .execute(&mut *self.tx)
+                    .await?;
+                Ok(())
+            }
+        }
+    };
+}
+pub(crate) use brand_tx;

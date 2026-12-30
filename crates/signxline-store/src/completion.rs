@@ -66,10 +66,34 @@ pub enum DownloadTarget {
         guid: RecipientIdGuid,
         version: u32,
     },
+    Member {
+        guid: RecipientIdGuid,
+        version: u32,
+        member: crate::MemberId,
+    },
     Sender {
         user: UserId,
         address: String,
     },
+}
+impl DownloadTarget {
+    pub fn recipient(guid: RecipientIdGuid, version: u32, member: Option<crate::MemberId>) -> Self {
+        match member {
+            Some(member) => Self::Member {
+                guid,
+                version,
+                member,
+            },
+            None => Self::Recipient { guid, version },
+        }
+    }
+    pub fn member(&self) -> Option<crate::MemberId> {
+        if let Self::Member { member, .. } = self {
+            Some(*member)
+        } else {
+            None
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadKind {

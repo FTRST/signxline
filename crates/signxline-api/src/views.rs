@@ -390,7 +390,11 @@ impl Person {
         if let Some(guest) = self.hosted(fresh)? {
             return Ok(guest);
         }
-        let named: Vec<_> = fresh.recipients.iter().filter(|r| self.names(r)).collect();
+        let named: Vec<_> = fresh
+            .recipients
+            .iter()
+            .filter(|r| r.group.is_none() && self.names(r))
+            .collect();
         if named.is_empty() {
             return Err(ApiError::NoSuchPerson);
         }

@@ -25,7 +25,6 @@ use signxline_core::{
     fields::{Field, FieldKind as Kind, Place, PlacedField, Value as Answer, effective},
     tabs::numerical::stored_text,
 };
-use signxline_oauth::random;
 use signxline_store::{TabKind, TabRow};
 use std::{collections::BTreeMap, sync::Arc};
 use time::format_description::well_known::Rfc3339;
@@ -44,18 +43,11 @@ fn shown(s: &Signer) -> Result<Value, Error> {
         .as_ref()
         .filter(|_| s.step == Step::Disclosure)
         .ok_or(Error::WrongStep)?;
-    let text = d
-        .esign_agreement
-        .as_deref()
-        .or(d.esign_text.as_deref())
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| {
-            tracing::error!("required signing disclosure is blank");
-            Error::Fault(StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
-    Ok(
-        json!({"language":d.language_code,"company":d.company_name.as_ref().unwrap_or(&s.writer.account().name),"text":text,"hash":hex(random::hash(text))}),
-    )
+    if d.text.trim().is_empty() {
+        tracing::error!("required signing disclosure is blank");
+        return Err(Error::Fault(StatusCode::INTERNAL_SERVER_ERROR));
+    }
+    Ok(json!(d))
 }
 
 pub(crate) async fn disclosure(s: Signer) -> Result<Json<Value>, Error> {
@@ -92,7 +84,7 @@ pub(crate) async fn accept(
         |fresh| {
             let mut recipient = s.recipient.clone();
             recipient.disclosure =
-                Some(json!({"time":time,"ip":ip,"hash":d["hash"],"language":d["language"]}));
+                Some(json!({"time":time,"ip":ip,"hash":d["hash"],"language":d["language"],"company":d["company"]}));
             let mut change = fresh.unchanged();
             change.events.push((
                 Effect::Audit {
@@ -188,6 +180,23 @@ pub(crate) struct VisibleContent<'a> {
 }
 
 impl VisibleContent<'_> {
+    // A directory rename leaves the holder's work valid. The signed values
+    // still include the name printed at completion.
+    pub(crate) fn revision(&self, member: Option<signxline_store::MemberId>) -> [u8; 32] {
+        let mut fields = std::borrow::Cow::Borrowed(self.fields.as_slice());
+        if let Some(id) = member {
+            for (i, p) in self.fields.iter().enumerate() {
+                if matches!(
+                    p.field.kind,
+                    Kind::FullName | Kind::FirstName | Kind::LastName
+                ) {
+                    fields.to_mut()[i].field.initial = Some(Answer::Text(id.0.to_string()));
+                }
+            }
+        }
+        signxline_core::fields::content_revision(&self.hashes, &fields)
+    }
+
     pub(crate) fn require_visible(&self, id: u32) -> Result<(), Error> {
         if self.documents.iter().any(|d| d.document_id == id) {
             Ok(())
@@ -202,7 +211,11 @@ pub(crate) fn visible_content(f: &Fresh, grant: SessionGrant) -> Result<VisibleC
     if at.account != f.envelope.account_id
         || at.envelope != f.envelope.id
         || !f.session.as_ref().is_some_and(|s| {
-            s.id == grant.session && s.guid == at.guid && s.auth_version == at.auth_version
+            s.id == grant.session
+                && s.member == grant.member
+                && s.hold == grant.hold
+                && s.guid == at.guid
+                && s.auth_version == at.auth_version
         })
     {
         return Err(Error::SessionOver);
@@ -235,6 +248,7 @@ pub(crate) fn visible_content(f: &Fresh, grant: SessionGrant) -> Result<VisibleC
 }
 fn failed(e: pages::Failed) -> Error {
     match e {
+        pages::Failed::SessionOver => Error::SessionOver,
         pages::Failed::Busy => Error::Busy,
         pages::Failed::Api(e) => e.into(),
     }
@@ -250,12 +264,15 @@ pub(crate) async fn pages(
     let pages = pages::page_list_of(&state.api, writer.account(), grant, id)
         .await
         .map_err(failed)?;
-    let text = pages::document_text(&state.api, writer.account(), grant, id, pages.len())
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(document = id, "no text for the pages of a document");
-            vec![String::new(); pages.len()]
-        });
+    let text =
+        match pages::document_text(&state.api, writer.account(), grant, id, pages.len()).await {
+            Ok(text) => text,
+            Err(pages::Failed::SessionOver) => return Err(Error::SessionOver),
+            Err(_) => {
+                tracing::warn!(document = id, "no text for the pages of a document");
+                vec![String::new(); pages.len()]
+            }
+        };
     Ok((pages, text))
 }
 pub(crate) fn readable(s: &Signer) -> Result<(), Error> {
@@ -314,7 +331,8 @@ pub(crate) async fn content(
     s: Signer,
 ) -> Result<Json<Value>, Error> {
     readable(&s)?;
-    let visible = visible_content(&s.fresh, s.writer.signer().ok_or(Error::SessionOver)?)?;
+    let grant = s.writer.signer().ok_or(Error::SessionOver)?;
+    let visible = visible_content(&s.fresh, grant)?;
     let mut documents = vec![];
     for d in &visible.documents {
         let (sizes, texts) = pages(&state, &s.writer, &visible, d.document_id).await?;
@@ -331,11 +349,8 @@ pub(crate) async fn content(
         documents.push(item);
     }
     let signed = s.recipient.signed_hash.is_some();
-    let VisibleContent {
-        fields: placed,
-        hashes,
-        ..
-    } = visible;
+    let revision = hex(visible.revision(grant.member));
+    let placed = visible.fields;
     let mut adopted = json!({});
     if signed {
         for p in &placed {
@@ -352,7 +367,6 @@ pub(crate) async fn content(
             adopted[if a.initials { "initials" } else { "signature" }] = json!(a.id);
         }
     }
-    let revision = hex(signxline_core::fields::content_revision(&hashes, &placed));
     let (fields, values) = wire(&s.fresh, &placed, signed)?;
     Ok(Json(
         json!({"documents":documents,"fields":fields,"values":values,"adopted":adopted,"revision":revision}),
@@ -478,17 +492,24 @@ pub(crate) fn project(
             Kind::SignHere | Kind::InitialHere if recipient.signed_hash.is_some() => {
                 t.value.parse().ok().map(Answer::Adopted)
             }
-            Kind::FullName => text(&recipient.name),
-            Kind::FirstName => text(recipient.name.split_whitespace().next().unwrap_or_default()),
+            Kind::FullName => text(recipient.person().name),
+            Kind::FirstName => text(
+                recipient
+                    .person()
+                    .name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default(),
+            ),
             Kind::LastName => text(
                 {
-                    let mut words = recipient.name.split_whitespace();
+                    let mut words = recipient.person().name.split_whitespace();
                     words.next();
                     words.next_back()
                 }
                 .unwrap_or_default(),
             ),
-            Kind::EmailAddress => text(&recipient.email),
+            Kind::EmailAddress => text(recipient.person().email),
             Kind::DateSigned => text(&f.signing_date),
             Kind::Numerical => t
                 .props

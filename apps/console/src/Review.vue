@@ -280,7 +280,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
           <p v-if="!rows.length">{{ words.nobody }}</p>
           <ul v-else>
             <li v-for="(row, i) in rows" :key="i">
-              {{ label(words.mail, row.kind) }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
+              {{ label(words.mail, row.kind) }}: <bdi>{{ row.name ? visible(row.name) : words.someone }}</bdi> <span v-if="row.members !== undefined">({{ row.members }} {{ row.members === 1 ? "member" : "members" }})</span> <bdi v-if="row.email">{{ visible(row.email) }}</bdi>
             </li>
           </ul>
         </template>

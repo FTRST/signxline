@@ -59,6 +59,8 @@ async fn legacy_upgrade() {
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".into(),
         transform_pdf_fields: false,
     };

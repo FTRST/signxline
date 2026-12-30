@@ -107,6 +107,22 @@ async fn respond(
         .list_envelopes(caller.account.id, &caller.viewer, filter)
         .await
         .map_err(store_error)?;
+    if includes.recipients {
+        let writer = caller.writer();
+        let mut ids: Vec<_> = rows
+            .iter()
+            .filter(|r| r.status.is_open())
+            .map(|r| r.id)
+            .collect();
+        ids.sort_unstable();
+        for id in ids {
+            crate::signing_groups::observe(
+                &mut *tx,
+                &crate::write::Target::new(state, &writer, id, None),
+            )
+            .await?;
+        }
+    }
     let mut envelopes = Vec::with_capacity(rows.len());
     for row in &rows {
         // Under READ COMMITTED a purge may commit after the list was read:
@@ -118,7 +134,7 @@ async fn respond(
             Err(e) => return Err(e),
         }
     }
-    tx.rollback().await.map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
 
     Ok(EnvelopesInformation {
         result_set_size: envelopes.len().to_string(),
