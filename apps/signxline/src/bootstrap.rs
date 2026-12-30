@@ -1,5 +1,8 @@
 //! Start-up: the master key, the store and its schema checks, the blobs.
 
+#[path = "kms.rs"]
+pub(crate) mod kms;
+
 use std::borrow::Cow;
 use std::fmt;
 use std::path::PathBuf;
@@ -149,7 +152,7 @@ impl From<StoreError> for BootError {
     }
 }
 
-fn master_key(config: &Config) -> Result<MasterKey, BootError> {
+pub(crate) fn master_key(config: &Config) -> Result<MasterKey, BootError> {
     let text = match (&config.crypto.master_key, &config.crypto.master_key_file) {
         (Some(key), _) => key.expose().to_owned(),
         (None, Some(path)) => std::fs::read_to_string(path)
@@ -190,7 +193,13 @@ fn store_url(store: &StoreConfig) -> Result<Cow<'_, str>, BootError> {
 /// Opens everything, refusing to go on when the database and this binary or
 /// its master key don't match.
 pub async fn bootstrap(config: Config, boot: Boot) -> Result<App, BootError> {
-    let master = master_key(&config)?;
+    let master = if config.crypto.wrapped_master_key_file.is_some() {
+        kms::load(&config.crypto)
+            .await
+            .map_err(BootError::BadMasterKey)?
+    } else {
+        master_key(&config)?
+    };
     let found = master.id();
     let store = store_from_url(&store_url(&config.store)?).await?;
     let mismatch = |expected: String| BootError::MasterKeyMismatch {
