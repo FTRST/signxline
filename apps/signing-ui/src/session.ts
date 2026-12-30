@@ -38,7 +38,7 @@ function closeLost() {
 
 /** One session per page, so everyone gets the same. */
 export function useSession() {
-  return { state, busy, live, run, background, start, handDevice, leave, expire, draft, lost, closeLost, savedDraft };
+  return { state, busy, show, live, run, background, start, handDevice, leave, expire, draft, lost, closeLost, savedDraft };
 }
 
 function show(next: State) {

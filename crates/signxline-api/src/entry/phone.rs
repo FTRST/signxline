@@ -332,13 +332,46 @@ pub async fn enter(
 /// A lease lost after reservation leaves an uncertain send. Only a definite
 /// busy response can put that job back in the queue.
 pub async fn run(state: &ApiState, job: &Job) -> Result<(), crate::jobs::JobFailure> {
-    deliver(state, job)
+    let work = match job.kind.as_str() {
+        SEND => Work::Send {
+            retry: job.attempts < job.max_attempts,
+        },
+        EXPIRE => Work::Expire,
+        _ => return Ok(()),
+    };
+    let id = serde_json::from_value(job.payload.clone()).map_err(|_| unfinished())?;
+    deliver(state, id, job.id, work)
         .await
-        .map_err(|_| crate::jobs::JobFailure::Retry("phone delivery unfinished".into()))
+        .map_err(|_| unfinished())
 }
 
-async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
-    let id: Uuid = serde_json::from_value(job.payload.clone()).map_err(|_| ApiError::Internal)?;
+fn unfinished() -> crate::jobs::JobFailure {
+    crate::jobs::JobFailure::Retry("phone delivery unfinished".into())
+}
+
+/// A failed job may have reached the provider. Never start a send here.
+pub async fn settle(
+    state: &ApiState,
+    job: Uuid,
+    session: Uuid,
+) -> Result<(), crate::jobs::JobFailure> {
+    deliver(state, session, signxline_core::JobId(job), Work::Settle)
+        .await
+        .map_err(|_| unfinished())
+}
+
+enum Work {
+    Send { retry: bool },
+    Expire,
+    Settle,
+}
+
+async fn deliver(
+    state: &ApiState,
+    id: Uuid,
+    job: signxline_core::JobId,
+    work: Work,
+) -> Result<(), ApiError> {
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let Some((at, hash)) = tx.phone_place(id).await.map_err(store_error)? else {
         return Ok(());
@@ -356,23 +389,30 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
         return Ok(());
     }
     let now = now_millis(&*state.oauth.clock);
-    if job.kind != SEND {
-        return Ok(());
+    if matches!(work, Work::Expire) {
+        if tx
+            .phone_code(id)
+            .await
+            .map_err(store_error)?
+            .is_some_and(|c| c.expires <= now)
+        {
+            tx.forget_phone_code(id).await.map_err(store_error)?;
+        }
+        return tx.commit().await.map_err(store_error);
     }
     // The code may already have been used or replaced. Only the worker
     // that takes the reservation records the result.
-    if let Some((way, masked)) = tx
-        .take_phone_send(job.id.0, id)
-        .await
-        .map_err(store_error)?
-    {
+    if let Some((way, masked)) = tx.take_phone_send(job.0, id).await.map_err(store_error)? {
         audit_send(&mut *tx, state, &at, way, masked, Outcome::InDoubt).await?;
         return tx.commit().await.map_err(store_error);
     }
+    let Work::Send { retry } = work else {
+        return Ok(());
+    };
     let Some(mut c) = tx.phone_code(id).await.map_err(store_error)? else {
         return Ok(());
     };
-    if c.job != job.id || c.status != "queued" {
+    if c.job != job || c.status != "queued" {
         return Ok(());
     }
     let to = number(&c.number)?;
@@ -413,17 +453,14 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
 
     let code = String::from_utf8(open(state, &c)?).map_err(|_| ApiError::Internal)?;
     c.status = "reserved".into();
-    tx.reserve_phone_send(job.id.0, id, &c.way, &to.masked())
+    tx.reserve_phone_send(job.0, id, &c.way, &to.masked())
         .await
         .map_err(store_error)?;
     tx.save_phone_code(id, &c).await.map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
     let outcome = match &state.texter {
-        Some(p) if c.way == "text" => {
-            p.text(job.id.0, &to, &signxline_sms::words::code(&code))
-                .await
-        }
-        Some(p) if p.calls() => p.call(job.id.0, &to, &code).await,
+        Some(p) if c.way == "text" => p.text(job.0, &to, &signxline_sms::words::code(&code)).await,
+        Some(p) if p.calls() => p.call(job.0, &to, &code).await,
         _ => Outcome::Refused {
             why: signxline_sms::Refusal::Other,
             code: None,
@@ -442,16 +479,12 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
     {
         return Ok(());
     }
-    let Some((way, masked)) = tx
-        .take_phone_send(job.id.0, id)
-        .await
-        .map_err(store_error)?
-    else {
+    let Some((way, masked)) = tx.take_phone_send(job.0, id).await.map_err(store_error)? else {
         return Ok(());
     };
     let latest = tx.phone_code(id).await.map_err(store_error)?;
-    let current = latest.is_some_and(|v| v.job == job.id && v.status == "reserved");
-    let busy = outcome == Outcome::Busy && job.attempts < job.max_attempts && current;
+    let current = latest.is_some_and(|v| v.job == job && v.status == "reserved");
+    let busy = outcome == Outcome::Busy && retry && current;
     let refused = matches!(outcome, Outcome::Refused { .. } | Outcome::Busy);
     if current {
         if busy {

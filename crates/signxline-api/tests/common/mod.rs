@@ -1822,6 +1822,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     copy_download_origin(hash: &[u8; 32], link: &[u8; 32]) -> Result<(), StoreError>;
     wait_for_text(envelope: EnvelopeId, job: JobId, lease: &str) -> Result<bool, StoreError>;
     reserve_phone_send(job: Uuid, session: Uuid, way: &str, masked: &str) -> Result<(), StoreError>;
+    failed_phone_sends() -> Result<Vec<(Uuid,Uuid)>,StoreError>;
     take_phone_send(job: Uuid, session: Uuid) -> Result<Option<(String,String)>, StoreError>;
     report_opt_out(envelope: EnvelopeId, number: &str, refused: bool) -> Result<(), StoreError>;
     drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;

@@ -87,3 +87,15 @@ test("a reload resumes the same download without asking for a second code", asyn
   expect(replaced.textContent).toContain("Open documents");
   expect(history.state).toBeNull();
 });
+
+test("showing the download again checks a lock", async () => {
+  visit("/signing/d/token");
+  const calls = serve({ body: { step: "locked", lockSeconds: 900 } }, { body: { step: "access_code" } });
+  const page = mount(Download);
+  await press(page, "Open documents");
+  expect.soft(page.textContent).toContain("Wait 15 minutes, then");
+  window.dispatchEvent(new Event("pageshow"));
+  await settle();
+  expect(calls).toHaveLength(2);
+  expect(page.querySelector("input")).not.toBeNull();
+});

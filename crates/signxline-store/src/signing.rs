@@ -723,6 +723,8 @@ pub trait SigningTx: Send {
         way: &str,
         masked: &str,
     ) -> Result<(), StoreError>;
+    /// Job and session IDs of reservations left by failed workers.
+    async fn failed_phone_sends(&mut self) -> Result<Vec<(Uuid, Uuid)>, StoreError>;
     async fn take_phone_send(
         &mut self,
         job: Uuid,

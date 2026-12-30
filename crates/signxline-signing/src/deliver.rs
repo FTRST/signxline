@@ -124,11 +124,21 @@ fn mail_of(job: &Job) -> Option<Uuid> {
 
 /// [`settle`] for every job that has failed and still has its mail: the worker
 /// died, or the result could not be recorded. Returns how many it ended. One
-/// that can't be ended is left for the next call.
+/// that can't be ended is left for the next call. Also settle failed phone
+/// sends, which do not count towards the number of mails.
 pub async fn settle_failed(state: &SigningState, now: OffsetDateTime) -> Result<u64, JobFailure> {
     let mut tx = state.api.store.begin().await.map_err(retry)?;
+    let sends = tx.failed_phone_sends().await.map_err(retry)?;
     let mails = tx.mails_of_failed_jobs().await.map_err(retry)?;
     tx.rollback().await.map_err(retry)?;
+    for (job, session) in sends {
+        if signxline_api::entry::phone::settle(&state.api, job, session)
+            .await
+            .is_err()
+        {
+            tracing::warn!("a phone send stays unsettled");
+        }
+    }
     let mut settled = 0;
     for mail in mails {
         match give_up(state, mail.id, now).await {

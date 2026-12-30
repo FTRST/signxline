@@ -20,7 +20,6 @@ type Page = Challenge & {
 
 const page = ref<Page>({ step: "open" });
 
-const waiting = provideWait(page);
 const busy = ref(false);
 const error = ref("");
 const code = ref("");
@@ -28,6 +27,16 @@ const api = "/signing/api/download";
 
 const logo = useBrand(() => page.value.brand, () => api + "/logo");
 const marker = "x-download-session";
+const waiting = provideWait(page, busy, async (): Promise<Page> => {
+  const response = await fetch(api);
+  if (!response.ok) throw new ApiError("fault");
+  return response.json();
+}, show);
+
+function show(answer: Page) {
+  page.value = answer;
+  if (answer.redirect) location.replace(answer.redirect);
+}
 onMounted(() => {
   if (history.state?.download) void proceed(undefined, history.state.download);
 });
@@ -57,8 +66,7 @@ async function proceed(phone?: PhoneRequest, resume?: string) {
       throw new ApiError("fault");
     } else {
       if (response.headers.get(marker)) history.replaceState({ download: response.headers.get(marker) }, "");
-      page.value = await response.json();
-      if (page.value.redirect) location.replace(page.value.redirect);
+      show(await response.json());
       if (step === "locked" && page.value.step === "locked") error.value = t("locked.still");
     }
     await nextTick();

@@ -48,8 +48,8 @@ const texts = {
   "phone.textInstead": "Text me instead",
   "phone.ready": "You can ask for another code now.",
   "locked.ready": "You can try again now.",
-  "phone.delay": "You can ask for another code in {seconds} seconds.",
-  "locked.delay": "You can try again in {seconds} seconds.",
+  "phone.delay": "Wait {duration}, then ask for another code.",
+  "locked.delay": "Wait {duration}, then try again.",
   "phone.wait": "You can ask for another code at",
 
   "code.title": "Enter your access code",

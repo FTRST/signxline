@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 on_both_databases! {
  abandoned_send, decline_proof, every_route_before_the_proof,five_wrong_from_two_sessions,a_used_code_is_used,
- limits_of_sending,replaced_code_isnt_sent,downloads_ask_too,older_forms,late_code,
+ limits_of_sending,replaced_code_isnt_sent,downloads_ask_too,older_sms,older_phone,expired_code,replacement_survives,failed_send,cleanup_first,late_code,
  changed_check,provider_refused,provider_gone,access_first,simultaneous_requests,
 }
 
@@ -386,40 +386,44 @@ async fn decline_proof() {
     );
 }
 
-async fn older_forms() {
-    for sms in [true, false] {
-        let mut r = signer(1, 1);
-        r["requireIdLookup"] = json!("true");
-        r["idCheckConfigurationName"] = json!(if sms { "SMS Auth $" } else { "Phone Auth $" });
-        r[if sms {
-            "smsAuthentication"
-        } else {
-            "phoneAuthentication"
-        }] = json!({"senderProvidedNumbers":["4155550100"]});
-        let c = setup(r).await;
-        assert!(status(&c).await.is_null());
-        assert_eq!(c.s.look(&c.b).await.body["calls"], !sms);
-        let call = post(&c.s, &c.b, "phone", json!({"index":0,"way":"call"})).await;
-        let code = if sms {
-            assert_eq!(call.status, 400);
-            send(&c, &c.b).await
-        } else {
-            assert_eq!(call.body["step"], "phone_code");
-            run(&c.s.state.api, &job(&c.s).await).await.unwrap();
-            c.p.take()
-        };
-        let field = if sms {
-            "smsAuthResult"
-        } else {
-            "phoneAuthResult"
-        };
-        check(&c.s, &c.b, "wrong").await;
-        assert_eq!(status(&c).await[field]["status"], "Fail");
-        assert_eq!(check(&c.s, &c.b, &code).await.body["step"], "overview");
-        let result = status(&c).await;
-        assert_eq!(result[field]["status"], "Pass");
-        assert!(result[field]["eventTimestamp"].is_string());
-    }
+async fn older_sms() {
+    older_form(true).await;
+}
+async fn older_phone() {
+    older_form(false).await;
+}
+async fn older_form(sms: bool) {
+    let mut r = signer(1, 1);
+    r["requireIdLookup"] = json!("true");
+    r["idCheckConfigurationName"] = json!(if sms { "SMS Auth $" } else { "Phone Auth $" });
+    r[if sms {
+        "smsAuthentication"
+    } else {
+        "phoneAuthentication"
+    }] = json!({"senderProvidedNumbers":["4155550100"]});
+    let c = setup(r).await;
+    assert!(status(&c).await.is_null());
+    assert_eq!(c.s.look(&c.b).await.body["calls"], !sms);
+    let call = post(&c.s, &c.b, "phone", json!({"index":0,"way":"call"})).await;
+    let code = if sms {
+        assert_eq!(call.status, 400);
+        send(&c, &c.b).await
+    } else {
+        assert_eq!(call.body["step"], "phone_code");
+        run(&c.s.state.api, &job(&c.s).await).await.unwrap();
+        c.p.take()
+    };
+    let field = if sms {
+        "smsAuthResult"
+    } else {
+        "phoneAuthResult"
+    };
+    check(&c.s, &c.b, "wrong").await;
+    assert_eq!(status(&c).await[field]["status"], "Fail");
+    assert_eq!(check(&c.s, &c.b, &code).await.body["step"], "overview");
+    let result = status(&c).await;
+    assert_eq!(result[field]["status"], "Pass");
+    assert!(result[field]["eventTimestamp"].is_string());
 }
 async fn provider_refused() {
     let c = setup(person()).await;
@@ -682,11 +686,37 @@ async fn downloads_ask_too() {
 
 async fn abandoned_send() {
     for used in [false, true] {
-        common::rest::apart(recover_send(used)).await;
+        common::rest::apart(recover_send(Recovery::Retry { used })).await;
     }
 }
 
-async fn recover_send(used: bool) {
+async fn failed_send() {
+    recover_send(Recovery::Failed).await;
+}
+async fn cleanup_first() {
+    recover_send(Recovery::Cleanup).await;
+}
+async fn cleanup(c: &Case, retained: bool) {
+    let mut tx = c.s.env.store.begin().await.unwrap();
+    tx.delete_expired_signing(c.s.env.clock.now() + Duration::days(365))
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.phone_place(c.b.id.parse().unwrap())
+            .await
+            .unwrap()
+            .is_some(),
+        retained
+    );
+    tx.commit().await.unwrap();
+}
+enum Recovery {
+    Retry { used: bool },
+    Failed,
+    Cleanup,
+}
+
+async fn recover_send(recovery: Recovery) {
     let c = setup(person()).await;
     ask(&c.s, &c.b).await;
     let j = job(&c.s).await;
@@ -696,10 +726,26 @@ async fn recover_send(used: bool) {
     let retry = async {
         b.wait().await;
         let code = c.p.take();
-        if used {
+        if matches!(recovery, Recovery::Retry { used: true }) {
             assert_eq!(check(&c.s, &c.b, &code).await.body["step"], "overview");
         }
-        run(api, &j).await.unwrap();
+        if matches!(recovery, Recovery::Cleanup) {
+            cleanup(&c, true).await;
+        }
+        if matches!(recovery, Recovery::Failed) {
+            api.store
+                .fail_job(j.id, j.lease.as_ref().unwrap(), "lost", true)
+                .await
+                .unwrap();
+            signxline_signing::deliver::settle_failed(&c.s.state, c.s.env.clock.now())
+                .await
+                .unwrap();
+        } else {
+            run(api, &j).await.unwrap();
+        }
+        if matches!(recovery, Recovery::Cleanup) {
+            cleanup(&c, false).await;
+        }
         let trail = c.s.trail(c.id).await;
         let event = trail
             .iter()
@@ -714,4 +760,32 @@ async fn recover_send(used: bool) {
     result.unwrap();
     assert_eq!(c.s.count(c.id, "phone_code_sent").await, 1);
     assert!(c.p.sent.lock().unwrap().is_empty());
+}
+
+async fn expired_code() {
+    expiry(false).await;
+}
+async fn replacement_survives() {
+    expiry(true).await;
+}
+async fn expiry(replace: bool) {
+    let c = setup(person()).await;
+    ask(&c.s, &c.b).await;
+    let mut j = job(&c.s).await;
+    run(&c.s.state.api, &j).await.unwrap();
+    j.kind = signxline_api::entry::phone::EXPIRE.into();
+    c.s.advance(Duration::seconds(30));
+    if replace {
+        send(&c, &c.b).await;
+    }
+    c.s.advance(Duration::seconds(570));
+    run(&c.s.state.api, &j).await.unwrap();
+    let mut tx = c.s.env.store.begin().await.unwrap();
+    assert_eq!(
+        tx.phone_code(c.b.id.parse().unwrap())
+            .await
+            .unwrap()
+            .is_some(),
+        replace
+    );
 }

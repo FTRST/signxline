@@ -1475,6 +1475,18 @@ impl SigningTx for PgTx {
         Ok(())
     }
 
+    async fn failed_phone_sends(&mut self) -> Result<Vec<(Uuid, Uuid)>, StoreError> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT p.job_id, p.session_id FROM phone_send p
+             JOIN job j ON j.id = p.job_id WHERE j.status = 'failed'",
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|(job, session)| Ok((id(&job)?, id(&session)?)))
+        .collect()
+    }
+
     async fn take_phone_send(
         &mut self,
         job: Uuid,
@@ -1771,6 +1783,7 @@ impl SigningTx for PgTx {
             "DELETE FROM signing_session WHERE id IN (
                 SELECT id FROM signing_session s
                 WHERE (ended_at <= $1 OR created_at <= $2)
+                  AND NOT EXISTS (SELECT 1 FROM phone_send p WHERE p.session_id = s.id)
                   AND NOT EXISTS (SELECT 1 FROM code_attempt a WHERE a.session_id = s.id)
                 FOR UPDATE SKIP LOCKED)",
         )
@@ -1784,7 +1797,7 @@ impl SigningTx for PgTx {
                 SELECT token_hash FROM recipient_view v
                 WHERE expires_at <= $1
                   AND NOT EXISTS (SELECT 1 FROM signing_session s
-                                  JOIN code_attempt a ON a.session_id = s.id
+                                  JOIN (SELECT session_id FROM code_attempt UNION ALL SELECT session_id FROM phone_send) a ON a.session_id = s.id
                                   WHERE s.view_hash = v.token_hash)
                 FOR UPDATE SKIP LOCKED)",
         )

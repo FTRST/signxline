@@ -1393,6 +1393,18 @@ impl SigningTx for SqliteTx {
         Ok(())
     }
 
+    async fn failed_phone_sends(&mut self) -> Result<Vec<(Uuid, Uuid)>, StoreError> {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT p.job_id, p.session_id FROM phone_send p
+             JOIN job j ON j.id = p.job_id WHERE j.status = 'failed'",
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|(job, session)| Ok((id(&job)?, id(&session)?)))
+        .collect()
+    }
+
     async fn take_phone_send(
         &mut self,
         job: Uuid,
@@ -1684,6 +1696,7 @@ impl SigningTx for SqliteTx {
         deleted += sqlx::query(
             "DELETE FROM signing_session
              WHERE (ended_at <= ?1 OR created_at <= ?2)
+               AND NOT EXISTS (SELECT 1 FROM phone_send p WHERE p.session_id = signing_session.id)
                AND NOT EXISTS (SELECT 1 FROM code_attempt a
                                WHERE a.session_id = signing_session.id)",
         )
@@ -1696,7 +1709,7 @@ impl SigningTx for SqliteTx {
             "DELETE FROM recipient_view
              WHERE expires_at <= ?1
                AND NOT EXISTS (SELECT 1 FROM signing_session s
-                               JOIN code_attempt a ON a.session_id = s.id
+                               JOIN (SELECT session_id FROM code_attempt UNION ALL SELECT session_id FROM phone_send) a ON a.session_id = s.id
                                WHERE s.view_hash = recipient_view.token_hash)",
         )
         .bind(millis(now - EXPIRED_VIEW_KEPT))

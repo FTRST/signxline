@@ -517,7 +517,17 @@ impl JobHandler for MailHandler {
     }
 
     async fn failed(&self, _app: &App, job: &Job) {
-        if matches!(job.kind.as_str(), entry::phone::SEND | entry::phone::EXPIRE)
+        if job.kind == entry::phone::SEND {
+            if let Ok(session) = serde_json::from_value(job.payload.clone())
+                && entry::phone::settle(&self.state.api, job.id.0, session)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("a phone send stays unsettled");
+            }
+            return;
+        }
+        if job.kind == entry::phone::EXPIRE
             || job.kind == signxline_store::INVITATION_KIND
             || job.kind == signxline_store::AUTHORIZATION_KIND
         {

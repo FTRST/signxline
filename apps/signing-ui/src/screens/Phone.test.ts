@@ -1,6 +1,6 @@
 import { expect, test, vi } from "vitest";
 import { t } from "../strings.ts";
-import { at, fill, held, openApp, opened, press, refused, SESSION } from "../test/server.ts";
+import { at, fill, held, openApp, opened, press, refused, settle, SESSION } from "../test/server.ts";
 
 const choose = { numbers: ["••••00", "••••01"], calls: true, idleSeconds: 1200, step: "phone" as const };
 const enter = { ...choose, step: "phone_code", index: 1, way: "text" } as const;
@@ -123,3 +123,29 @@ test.each([
     vi.useRealTimers();
   }
 });
+
+test("returning to the page checks the wait once and keeps the code", async () => {
+  const { place, calls } = await openApp("/s/t", opened({ ...enter, retrySeconds: 30 }), refused(500, "fault"), { body: enter });
+  const field = place.querySelector("input")!;
+  field.focus();
+  await fill(field, "123");
+  const before = place.textContent;
+  window.dispatchEvent(new Event("pageshow"));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(calls).toHaveLength(2);
+  expect(place.textContent).toBe(before);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(calls).toHaveLength(3);
+  expect(document.activeElement).toBe(field);
+  expect(field.value).toBe("123");
+  expect(place.textContent).toContain(t("phone.ready"));
+});
+
+test.each([[1, "1 second"], [30, "30 seconds"], [60, "1 minute"], [899, "15 minutes"]] as const)(
+  "the resend message describes a wait of %i seconds", async (retrySeconds, duration) => {
+    const { place } = await openApp("/s/t", opened({ ...enter, retrySeconds }));
+    expect(place.textContent).toContain(`Wait ${duration}, then`);
+  },
+);

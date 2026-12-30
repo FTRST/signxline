@@ -2,7 +2,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from "vue";
 
-import { phone, type Step } from "./api.ts";
+import { getState, phone, type Step } from "./api.ts";
 import Phone from "./screens/Phone.vue";
 import { provideWait } from "./deadline.ts";
 import Deadline from "./parts/Deadline.vue";
@@ -22,8 +22,8 @@ import Problem from "./screens/Problem.vue";
 import { useSession } from "./session.ts";
 import { problemText, t } from "./strings.ts";
 
-const { state, run, busy, live, start, leave, draft } = useSession();
-provideWait(state);
+const { state, show, run, busy, live, start, leave, draft } = useSession();
+provideWait(state, busy, getState, show);
 
 const screens: Partial<Record<Step, Component>> = {
   held: Held,
