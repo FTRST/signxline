@@ -3256,6 +3256,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -3265,6 +3266,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
