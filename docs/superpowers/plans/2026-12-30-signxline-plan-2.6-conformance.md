@@ -35,9 +35,9 @@
 
 **Produces:** `NOT_OFFERED: Record<"<scenario>, <language>", {field: string, reason: string}>` in `results.mjs`; `class NotOffered extends Error` in `scenarios.mjs`; result `"not_offered"`, shown as `not offered`; `isSettled` accepts it.
 
-- [ ] Tests: a cell in the list with this result is settled and shown with its reason; a cell outside the list is a problem; the list names only real cells; a release check passes with it.
-- [ ] `run.mjs` gives the result only for `NotOffered`, thrown by the scenario after it compared the server's `errorCode` and field.
-- [ ] `node --test` on both files passes. Commit.
+- [x] Tests: a cell in the list with this result is settled and shown with its reason; a cell outside the list is a problem; the list names only real cells; a release check passes with it.
+- [x] `run.mjs` gives the result only for `NotOffered`, thrown by the scenario after it compared the server's `errorCode` and field.
+- [x] `node --test` on both files passes. Commit.
 
 ### Task 2: Create and use a template (examples 8 and 9), in Node
 
@@ -45,31 +45,31 @@
 
 **Produces:** `templates(number, call, api, made, browser, language)`; scenario 8 returns `{templateId, name, tabs}`, which `USES` hands to 9, 13 and 17.
 
-- [ ] Test `a_template_without_a_tab_fails`: a stored template that lacks one tab turns 8 red.
-- [ ] Test: the second call must give the same ID and the list must hold one template of that name.
-- [ ] Driver: the arguments of the example's page.
-- [ ] 9: compare recipients, roles and tab labels with the template, sign by mail, wait for `completed`, wait for the copy's mail.
-- [ ] Run `node tests/conformance/run.mjs run --lang node --scenario N` for both. Fix server faults in the server. Commit.
+- [x] Test `a_template_without_a_tab_fails`: a stored template that lacks one tab turns 8 red.
+- [x] Test: the second call must give the same ID and the list must hold one template of that name.
+- [x] Driver: the arguments of the example's page.
+- [x] 9: compare recipients, roles and tab labels with the template, sign by mail, wait for `completed`, wait for the copy's mail.
+- [x] Run `node tests/conformance/run.mjs run --lang node --scenario N` for both. Fix server faults in the server. Commit.
 
 ### Task 3: Composite template and tab values (examples 13 and 17), in Node
 
 **Files:** as task 2.
 
-- [ ] 13: documents 1 and 2 in order with their names, tabs on both, signed in the browser.
-- [ ] 17: `list` is `green`, `ckAuthorization` and `ckAgreement` are chosen, `radio1` is `white`, `text` is `Jabberwocky!`, the custom field `app metadata item` is `1234567`: stored, then in `form_data`.
-- [ ] The browser fills a required field only if it is empty. Commit.
+- [x] 13: documents 1 and 2 in order with their names, tabs on both, signed in the browser.
+- [x] 17: `list` is `green`, `ckAuthorization` and `ckAgreement` are chosen, `radio1` is `white`, `text` is `Jabberwocky!`, the custom field `app metadata item` is `1234567`: stored, then in `form_data`.
+- [x] The browser fills a required field only if it is empty. Commit.
 
 ### Task 4: Example 38, in Node
 
-- [ ] Driver as the example's page. `NotOffered` only for `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming `formulaTabs`.
-- [ ] Tests: another refusal and a success are both failures. Commit.
+- [x] Driver as the example's page. `NotOffered` only for `NOT_IMPLEMENTED_IN_THIS_RELEASE` naming `formulaTabs`.
+- [x] Tests: another refusal and a success are both failures. Commit.
 
 ### Task 5: Python, Java and C#
 
 **Files:** modify `python/driver.py`, `java/driver/`, `csharp/Driver/`; tests `lib/{python,java,csharp}.test.mjs`.
 
-- [ ] The five examples per language, one commit per language. Where a page keeps a template ID in the person's session, the driver gives the one of 8.
-- [ ] An example that can't work goes into `FAULTY` only with a check that sees its fault.
+- [x] The five examples per language, one commit per language. Where a page keeps a template ID in the person's session, the driver gives the one of 8.
+- [x] An example that can't work goes into `FAULTY` only with a check that sees its fault.
 
 ### Task 6: PHP and Ruby
 
@@ -77,20 +77,20 @@
 
 **Produces:** `CLIENTS = ["php", "ruby"]` in `pins.mjs`; `OWN[check] = {title, languages}`; `smoke <json>` prints `{"step", "envelopeId"?, "url"?}` per step and `{"done": true}` last.
 
-- [ ] Tests: missing `done` fails; a step whose envelope the server doesn't have fails; `settings` isn't asked of PHP.
-- [ ] The eight steps of spec §4, in order. Ruby's lock file has checksums; Composer's names commits.
-- [ ] `make conformance-prepare LANG=php`, `make conformance LANG=php`, and the same for Ruby. Commit.
+- [x] Tests: missing `done` fails; a step whose envelope the server doesn't have fails; `settings` isn't asked of PHP.
+- [x] The eight steps of spec §4, in order. Ruby's lock file has checksums; Composer's names commits.
+- [x] `make conformance-prepare LANG=php`, `make conformance LANG=php`, and the same for Ruby. Commit.
 
 ### Task 7: On GitHub
 
 **Files:** modify `.github/workflows/conformance.yml`, `conformance-weekly.yml`, `lib/harness-ci.mjs`, `lib/weekly.mjs`; tests `lib/workflow.test.mjs`, `lib/harness-ci.test.mjs`, `lib/ci.test.mjs`.
 
-- [ ] Tasks `php` and `ruby` on pull requests, pushes and weekly. Split a language when its job nears 15 minutes.
-- [ ] Push the plan branch and read every job. Commit.
+- [x] Tasks `php` and `ruby` on pull requests, pushes and weekly. Split a language when its job nears 15 minutes.
+- [x] Push the plan branch and read every job. Commit.
 
 ### Task 8: Documents, review and follow-ups
 
-- [ ] D-0260 to D-0262 and what the runs found, in `docs/compat/decisions.md`; the matrix from a full run by `make conformance-matrix`; the two SDKs in prose; `CHANGELOG.md`; `docs/paths/README.md`; test dependencies in `CLEAN_ROOM.md` where an exception is needed (ask the maintainer first).
-- [ ] Spec §3.1 says what the runs really showed.
-- [ ] A ticket for formula tabs and merged cells, naming scenario and matrix row.
-- [ ] A review of the whole branch by someone who didn't build it. Then the pull request.
+- [x] D-0260 to D-0262 and what the runs found, in `docs/compat/decisions.md`; the matrix from a full run by `make conformance-matrix`; the two SDKs in prose; `CHANGELOG.md`; `docs/paths/README.md`; test dependencies in `CLEAN_ROOM.md` where an exception is needed (ask the maintainer first).
+- [x] Spec §3.1 says what the runs really showed.
+- [x] A ticket for formula tabs and merged cells, naming scenario and matrix row.
+- [x] A review of the whole branch by someone who didn't build it. Then the pull request.

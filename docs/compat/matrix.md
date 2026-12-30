@@ -150,8 +150,7 @@ to an example.
 Scenario 28 runs example 43 through invitation, activation, authorization
 and the agent's envelope list (D-0326). It leaves out opening the DocuSign
 web app. C# attempts to parse an absent rate-limit reset header during
-lookup, before it checks for null. The table below records only the last
-full run and can predate these scenarios.
+lookup, before it checks for null.
 
 ## SDK smoke tests
 
@@ -169,7 +168,7 @@ below, and only from a full run of the pinned examples. A cell that is not
 server refused `formulaTabs`. A different refusal or success fails the check.
 
 <!-- conformance:begin -->
-From a full run of the image `sha256:362207eab3a7776d36eada094140eb4591ab24342ae79b8dbb3d69352149432b`, in dev mode.
+From a full run of the image `sha256:5fe43d52a255311f563e5241061eb793c9fa9288f5f5a547030c744ec1a9428d`, in dev mode.
 Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Python `1795aa630c9159c6138f67cdf9a4405a5547aea1`, Java `e9aa39ed167cc743486cf0138a1270b884a0cbc5`, C# `523695c846123b74ba4deefbef1715c5022414ff`.
 
 | # | Scenario | Node | Python | Java | C# |
@@ -202,6 +201,11 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 | 26 | Change one profile setting | faulty example | faulty example | faulty example | faulty example |
 | 27 | Delete a permission profile | pass | pass | pass | pass |
 | 28 | Shared access (example 43, web app not run) | pass | pass | pass | faulty example |
+| 29 | Create a template | pass | pass | pass | pass |
+| 30 | Use a template | pass | pass | pass | pass |
+| 31 | Add a document to a template | pass | pass | pass | pass |
+| 32 | Set template tab values | pass | pass | pass | pass |
+| 33 | Responsive signing with formulas | not offered | not offered | not offered | not offered |
 
 - 16, Node: faulty example: the example gives the workflow under a name that its SDK ignores, so the request has no body
 - 26, Node: faulty example: the form supplies no profile name and the example ignores every checkbox
@@ -209,6 +213,10 @@ Examples at these commits: Node `079c5eb22f931932bc4480d14843071d3a3f2d01`, Pyth
 - 26, Java: faulty example: the example changes ten fields at random
 - 26, C#: faulty example: the example writes back the profile without changing a setting
 - 28, C#: faulty example: the lookup parses the optional rate limit reset before checking for null. Web app not run
+- 33, Node: not offered: The server refuses formulaTabs. The form also needs merged cells.
+- 33, Python: not offered: The server refuses formulaTabs. The form also needs merged cells.
+- 33, Java: not offered: The server refuses formulaTabs. The form also needs merged cells.
+- 33, C#: not offered: The server refuses formulaTabs. The form also needs merged cells.
 <!-- conformance:end -->
 
 ## Workflow inputs and client evidence
