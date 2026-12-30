@@ -103,10 +103,10 @@ async fn sealed_subset() {
     ] {
         assert_eq!(file(&s, &page, n).await, (404, vec![]), "{n}");
     }
-    // Visit succeeds, but the session is gone by the locked read.
+    // The visit reads the session twice and succeeds, but it is gone by the locked read.
     e.faults
         .revoke_download_on_read
-        .store(2, std::sync::atomic::Ordering::SeqCst);
+        .store(3, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(file(&s, &page, "1").await, (404, vec![]));
     let mut r = s.recipients(id).await.remove(0);
     r.email = "changed@example.test".into();

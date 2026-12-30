@@ -5,8 +5,9 @@
 //   node scripts/test-track.mjs --json      their names, for a workflow's matrix
 //   node scripts/test-track.mjs api         run one; what follows goes to `cargo test`
 //
-// Nothing is left out: a test file that no track names belongs to its crate's track, and a
-// crate that no track names to `rest`. A name that doesn't exist is an error.
+// A failing test file doesn't stop those after it. Nothing is left out: a test file that no
+// track names belongs to its crate's track, and a crate that no track names to `rest`. A
+// name that doesn't exist is an error.
 
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
@@ -94,7 +95,7 @@ function main([track, ...more]) {
   let failed = false;
   for (const args of all[track]) {
     console.log(`cargo test ${[...args, ...more].join(" ")}`);
-    failed = spawnSync("cargo", ["test", ...args, ...more], { stdio: "inherit" }).status !== 0 || failed;
+    failed = spawnSync("cargo", ["test", "--no-fail-fast", ...args, ...more], { stdio: "inherit" }).status !== 0 || failed;
   }
   if (failed) process.exitCode = 1;
 }
