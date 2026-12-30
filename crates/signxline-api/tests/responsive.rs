@@ -493,6 +493,18 @@ async fn worker_failures() {
     *e.renderer.failure.lock().unwrap() = Some(RenderFailure::Unavailable);
     let got = create(&e, &token, &body).await;
     assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", got.1);
+    // A worker that crashed or answered out of turn is never the sender's
+    // document either (review round 5).
+    for failure in [
+        RenderFailure::Crashed {
+            detail: "signal 9".to_owned(),
+        },
+        RenderFailure::Protocol,
+    ] {
+        *e.renderer.failure.lock().unwrap() = Some(failure);
+        let got = create(&e, &token, &body).await;
+        assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", got.1);
+    }
     assert_eq!(e.envelope_count().await, 0);
     assert_eq!(e.blob_count(), 0);
 }
