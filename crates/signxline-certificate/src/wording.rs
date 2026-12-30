@@ -88,6 +88,16 @@ pub fn content<'a>(a: &'a Facts, fonts: &Fonts) -> Vec<Block<'a>> {
             v.push(Row(
                 "Identification",
                 match id {
+                    Identification::TextLink { email } => {
+                        v.push(Row(
+                            "Invitation",
+                            if *email { "Email and text" } else { "Text" }.into(),
+                        ));
+                        continue;
+                    }
+                    Identification::Phone { way, number, at } => {
+                        format!("Code by {way} to {number} verified at {at}")
+                    }
                     Identification::EmailLink => "Email link".into(),
                     Identification::InPerson => "In person, named by the host".into(),
                     Identification::AccessCode => "Access code".into(),

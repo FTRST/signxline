@@ -54,6 +54,9 @@ pub(super) struct Person {
     /// The role still lacks a name or an address.
     incomplete: bool,
     has_code: bool,
+    delivery: &'static str,
+    number: Option<String>,
+    check: Option<String>,
     /// A rule or a host names them, so they can't be changed here.
     pub locked: bool,
 }
@@ -84,6 +87,26 @@ pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
         eligible: row.kind == RecipientKind::Signer,
         role: row.role_name.clone(),
         incomplete: row.incomplete_role(None),
+        delivery: if row.phone.is_some() {
+            "text"
+        } else if row.also.is_some() {
+            "both"
+        } else {
+            "email"
+        },
+        number: row
+            .phone
+            .as_ref()
+            .or(row.also.as_ref())
+            .map(|p| p.e164.clone()),
+        check: row.check.as_ref().map(|c| {
+            let method = if c.key().0 == "sms" {
+                "SMS code"
+            } else {
+                "Phone code"
+            };
+            format!("{method} ({})", c.numbers.join(", "))
+        }),
         has_code: row.access_code_hash.is_some(),
         locked: row.group.is_some() || all || row.host.is_some() || !row.status.is_unacted(),
     };

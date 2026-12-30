@@ -340,7 +340,10 @@ async fn refused() {
     let (s, p) = setup().await;
     let e = s.sent(vec![sms(1)]).await;
     for why in [Refusal::NoSuchNumber, Refusal::Other] {
-        p.answer(Outcome::Refused { why, code: None });
+        p.answer(Outcome::Refused {
+            why,
+            code: Some("+1 (415) 555-0101".into()),
+        });
         let job = s.jobs().await.remove(0);
         s.deliver(&job).await.unwrap();
         s.deliver(&job).await.unwrap();
@@ -349,6 +352,12 @@ async fn refused() {
     }
     assert_eq!(p.take().len(), 2);
     assert_eq!(s.count(e, "mail_failed").await, 2);
+    assert!(
+        s.trail(e)
+            .await
+            .iter()
+            .all(|event| !event.details.contains_key("provider_code"))
+    );
 }
 async fn doubtful() {
     let (s, p) = setup().await;

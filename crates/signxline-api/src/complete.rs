@@ -675,11 +675,33 @@ async fn prepare(
                     .cloned()
                     .unwrap_or_default(),
             )
+        } else if r.phone.is_some() || r.also.is_some() {
+            cert::Identification::TextLink {
+                email: r.also.is_some(),
+            }
         } else {
             cert::Identification::EmailLink
         }];
-        if r.access_code_hash.is_some() {
+        if r.final_proof
+            .as_ref()
+            .is_some_and(|proof| proof["accessCode"] == true)
+        {
             identification.push(cert::Identification::AccessCode)
+        }
+        if let Some(proof) = &r.final_proof
+            && proof.get("way").is_some()
+        {
+            let field = |key: &str| {
+                proof[key]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("invalid phone proof")
+            };
+            identification.push(cert::Identification::Phone {
+                way: field("way")?,
+                number: field("number")?,
+                at: field("eventTimestamp")?,
+            });
         }
         let mut signature = None;
         if let Some((id, recipient, _, _)) = input

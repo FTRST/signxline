@@ -289,6 +289,7 @@ export interface PersonEdit { op: "person"; id?: string; kind: Kind; name: strin
 export interface Assignment { fieldId: string; ownerId: string }
 export interface Person extends Id {
   kind: Kind; name: string; email: string; order: number;
+  delivery?: "email" | "text" | "both"; number?: string | null; check?: string | null;
   embedded: boolean; eligible: boolean; role?: string; incomplete: boolean; hasCode: boolean; locked: boolean;
 }
 /** Those who act together, in the order of their turns. */

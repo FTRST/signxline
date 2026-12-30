@@ -1315,6 +1315,9 @@ impl Rows {
                 .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
             recipients.push(RecipientRow {
                 delivery: r.contact.delivery(),
+                access_result: None,
+                phone_result: None,
+                final_proof: None,
                 phone: r.contact.phone.clone(),
                 also: r.contact.also.clone(),
                 check: r.contact.check.clone(),

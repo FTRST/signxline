@@ -1714,6 +1714,9 @@ fn new_row(
     let host = new.host()?;
     Ok(RecipientRow {
         delivery: new.contact.delivery(),
+        access_result: None,
+        phone_result: None,
+        final_proof: None,
         phone: new.contact.phone,
         also: new.contact.also,
         check: new.contact.check,

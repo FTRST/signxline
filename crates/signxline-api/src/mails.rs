@@ -105,13 +105,15 @@ pub async fn record_mail(
         details.insert("channel".into(), "sms".into());
     }
     if let Some(code) = mail.refusal {
-        details.insert(
-            "provider_code".into(),
-            code.chars()
-                .filter(char::is_ascii_alphanumeric)
-                .take(40)
-                .collect(),
-        );
+        // A provider can echo the destination in its error.
+        let clean: String = code
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(40)
+            .collect();
+        if clean.bytes().filter(u8::is_ascii_digit).count() < 7 {
+            details.insert("provider_code".into(), clean);
+        }
     }
     if let Some(n) = mail.notice {
         details.insert("generation".into(), n.generation.to_string());

@@ -17,7 +17,7 @@ use tokio::sync::Barrier;
 use uuid::Uuid;
 
 on_both_databases! {
- every_route_before_the_proof,five_wrong_from_two_sessions,a_used_code_is_used,
+ decline_proof, every_route_before_the_proof,five_wrong_from_two_sessions,a_used_code_is_used,
  limits_of_sending,replaced_code_isnt_sent,downloads_ask_too,older_forms,late_code,
  changed_check,provider_refused,provider_gone,access_first,simultaneous_requests,
 }
@@ -345,6 +345,37 @@ async fn changed_check() {
     run(&c.s.state.api, &j).await.unwrap();
     assert!(c.p.sent.lock().unwrap().is_empty());
 }
+async fn status(c: &Case) -> Value {
+    let path = format!("/envelopes/{}/recipients", c.id);
+    c.s.rest(Method::GET, &path, &Value::Null).await["signers"][0]["recipientAuthenticationStatus"]
+        .clone()
+}
+
+async fn decline_proof() {
+    let c = setup(person()).await;
+    let code = send(&c, &c.b).await;
+    check(&c.s, &c.b, &code).await;
+    assert!(c.s.recipients(c.id).await[0].final_proof.is_none());
+    let audit =
+        c.s.rest(
+            Method::GET,
+            &format!("/envelopes/{}/audit_events", c.id),
+            &Value::Null,
+        )
+        .await
+        .to_string();
+    assert!(audit.contains("Phone code accepted") && audit.contains("••••00"));
+    assert!(!audit.contains("4155550100"));
+    post(&c.s, &c.b, "decline", json!({"reason":"No"})).await;
+    let proof = c.s.recipients(c.id).await.remove(0).final_proof.unwrap();
+    assert_eq!(proof["number"], "••••00");
+    assert_eq!(proof["way"], "text");
+    assert_eq!(
+        proof["eventTimestamp"],
+        status(&c).await["identityVerificationResult"]["eventTimestamp"]
+    );
+}
+
 async fn older_forms() {
     for sms in [true, false] {
         let mut r = signer(1, 1);
@@ -356,6 +387,7 @@ async fn older_forms() {
             "phoneAuthentication"
         }] = json!({"senderProvidedNumbers":["4155550100"]});
         let c = setup(r).await;
+        assert!(status(&c).await.is_null());
         assert_eq!(c.s.look(&c.b).await.body["calls"], !sms);
         let call = post(&c.s, &c.b, "phone", json!({"index":0,"way":"call"})).await;
         let code = if sms {
@@ -366,7 +398,17 @@ async fn older_forms() {
             run(&c.s.state.api, &job(&c.s).await).await.unwrap();
             c.p.take()
         };
+        let field = if sms {
+            "smsAuthResult"
+        } else {
+            "phoneAuthResult"
+        };
+        check(&c.s, &c.b, "wrong").await;
+        assert_eq!(status(&c).await[field]["status"], "Fail");
         assert_eq!(check(&c.s, &c.b, &code).await.body["step"], "overview");
+        let result = status(&c).await;
+        assert_eq!(result[field]["status"], "Pass");
+        assert!(result[field]["eventTimestamp"].is_string());
     }
 }
 async fn provider_refused() {
@@ -418,7 +460,21 @@ async fn access_first() {
     assert_eq!(c.s.look(&c.b).await.body["step"], "access_code");
     assert_eq!(ask(&c.s, &c.b).await.status, 409);
     assert_eq!(check(&c.s, &c.b, "000000").await.status, 409);
+    c.s.code(&c.b, "wrong").await;
+    assert_eq!(status(&c).await["accessCodeResult"]["status"], "Fail");
     assert_eq!(c.s.code(&c.b, "right").await.body["step"], "phone");
+    let code = send(&c, &c.b).await;
+    check(&c.s, &c.b, "wrong").await;
+    assert_eq!(
+        status(&c).await["identityVerificationResult"]["status"],
+        "Fail"
+    );
+    check(&c.s, &c.b, &code).await;
+    let results = status(&c).await;
+    for name in ["accessCodeResult", "identityVerificationResult"] {
+        assert_eq!(results[name]["status"], "Pass");
+        assert!(results[name]["eventTimestamp"].is_string());
+    }
 }
 async fn downloads_ask_too() {
     let mut r = person();
@@ -452,6 +508,11 @@ async fn downloads_ask_too() {
         .await;
     assert_eq!(done.body["step"], "done", "{done:?}");
     assert_eq!(done.body["ownCopy"], true);
+    let proof = s.recipients(envelope).await.remove(0).final_proof.unwrap();
+    assert_eq!(proof["way"], "text");
+    assert_eq!(proof["number"], "••••00");
+    assert!(proof["eventTimestamp"].is_string());
+    assert_eq!(proof["accessCode"], true);
     let own = done.cookie();
     let file = async |cookie: &str, n: &str| {
         s.page(

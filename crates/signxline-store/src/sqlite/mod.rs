@@ -966,7 +966,7 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
      r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id,
-     COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) AS holder_name, r.holder_email, r.hold_active, r.signing_group_users, r.phone, r.additional_phone, r.phone_check,
+     COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) AS holder_name, r.holder_email, r.hold_active, r.signing_group_users, r.phone, r.additional_phone, r.phone_check, r.access_result, r.phone_result, r.final_proof,
      CASE WHEN EXISTS (SELECT 1 FROM text_opt_out o WHERE o.envelope_id=r.envelope_id
                        AND o.number=COALESCE(r.primary_number, r.additional_phone ->> 'e164')) THEN 'optedout'
      WHEN e.text_count >= 50 THEN 'limitreached' END AS text_status";
@@ -1090,6 +1090,22 @@ fn reflow_settings(r: &SqliteRow) -> Result<Option<crate::ReflowSettings>, Store
 
 fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
+        access_result: r
+            .try_get::<Option<String>, _>("access_result")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+        phone_result: r
+            .try_get::<Option<String>, _>("phone_result")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+        final_proof: r
+            .try_get::<Option<String>, _>("final_proof")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+
         delivery: if r.try_get::<Option<String>, _>("phone")?.is_some() {
             crate::Delivery::Sms
         } else {

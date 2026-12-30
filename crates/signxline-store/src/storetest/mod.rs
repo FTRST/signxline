@@ -2879,6 +2879,9 @@ async fn put_envelope(store: &Arc<dyn Store>, e: &EnvelopeRow) {
 fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> RecipientRow {
     RecipientRow {
         delivery: Default::default(),
+        access_result: None,
+        phone_result: None,
+        final_proof: None,
         phone: None,
         also: None,
         check: None,

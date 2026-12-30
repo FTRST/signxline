@@ -269,6 +269,9 @@ impl PhoneCheck {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecipientRow {
     pub delivery: Delivery,
+    pub access_result: Option<serde_json::Value>,
+    pub phone_result: Option<serde_json::Value>,
+    pub final_proof: Option<serde_json::Value>,
     pub phone: Option<Phone>,
     pub also: Option<Phone>,
     pub check: Option<PhoneCheck>,
@@ -743,6 +746,9 @@ mod tests {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
             delivery: Default::default(),
+            access_result: None,
+            phone_result: None,
+            final_proof: None,
             phone: None,
             also: None,
             check: None,

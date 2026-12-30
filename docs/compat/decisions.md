@@ -212,9 +212,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused recipient types:** `editors`, `agents`, `intermediaries`,
     `witnesses`, `notaries`, `seals`,
     `authorizedSignatories`, `participants`, `notaryWitnesses`.
-  - **Refused on a recipient:** `identityVerification`,
-    `phoneAuthentication`, `smsAuthentication`,
-    `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
+  - **Refused on a recipient:** `idCheckInformationInput` (for phone checks
+    see D-0345); on a signer also
     `recipientSignatureProviders` and `requireSignerCertificate`.
     All of the above count as sent whatever their value, an empty one too.
     `null` counts as sent at the top level and in a recipient type. In a
@@ -236,7 +235,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       `isDocGenDocument`, `remoteUrl`, and `signerMustAcknowledge` other
       than `no_interaction`.
     - On a recipient, in a create and in `POST` and `PUT …/recipients`:
-      `deliveryMethod` other than `email`, `documentVisibility`,
+      `deliveryMethod` outside D-0342, `documentVisibility`,
       `excludedDocuments`,
       `socialAuthentications`; on a signer also `isBulkRecipient`,
       `notaryId`, `requireSignOnPaper`, `requireUploadSignature` and
@@ -244,8 +243,8 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused on `PUT /envelopes/{envelopeId}`:** `recipients`,
     `envelopeDocuments` and `documentBase64`, which this call does not
     change; they have operations of their own.
-  - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
-    a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
+  - **Refused values:** `allowReassign` true on a create or an update
+    of an envelope is `INVALID_REQUEST_PARAMETER`.
   - **Ignored and logged:** `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
     create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
@@ -256,7 +255,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     `authoritativeCopy`, `allowMarkup`, `enableWetSign`, `canSignOffline`,
     `useDisclosure`, `display`, `includeInDownload`,
     `signatureInfo`, `embeddedRecipientStartURL`,
-    `additionalNotifications`, `phoneNumber` and `suppressEmails`.
+    and `suppressEmails`.
     `signerMustAcknowledgeUseAccountDefault` names an account setting
     signxline does not have. `password` belongs to the creation of a user,
     `expireAfter` and `expireEnabled` are documented as unused, and
@@ -2865,7 +2864,7 @@ explicit opt-out.
   recipient operations) `templateLocked` and `defaultRecipient` true. A role
   of `templateRoles` and a recipient of an inline template get the checks of
   a create's recipient before the template is filled (so
-  `recipientSignatureProviders` and `deliveryMethod` other than `email` are
+  `recipientSignatureProviders` and `deliveryMethod` outside D-0342 are
   refused by name, as on a create, even on a role that is then left out), and
   `defaultRecipient` true is refused there too. An inline template's
   `envelope` gives only `emailSubject` and `emailBlurb`: it gets a create's
@@ -4215,3 +4214,28 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - Five consecutive wrong answers clear all outstanding codes and lock
   the recipient for 15 minutes. A correct answer clears the failure count
   and proves only that session. Asking again keeps the count.
+
+## D-0347: Authentication records
+
+- **Basis:** The published `authenticationStatus` and `eventResult` schemas.
+  We chose when to show results and how to record proof.
+- **Decision:** Omit `recipientAuthenticationStatus` until the first attempt.
+  Return the latest `Pass` or `Fail` and `eventTimestamp` for each check in
+  recipient answers and Connect. Use `accessCodeResult` for access codes,
+  `identityVerificationResult` for the workflow and `smsAuthResult` or
+  `phoneAuthResult` for older requests.
+- The trail names attempts, locks and delivery outcomes. Only the last two
+  digits of the number appear. Keep the acting session’s proof at completion
+  or decline. The certificate gives the invitation method and any recorded
+  proof, including how and when the phone was checked. A later download
+  cannot change that proof. Leave earlier envelopes without invented results.
+
+## D-0348: Phone settings and the console
+
+- **Basis:** The published account settings. Console behaviour is our choice.
+- **Decision:** `allowSMSDelivery` and `allowPhoneAuthentication` default to
+  on with a provider. Keep the admin’s choices when the provider goes away,
+  but report both off and refuse to enable them until it returns.
+  Check again at send time. Disabling either leaves sent envelopes alone.
+- Show delivery, numbers and checks in the console and mark texts in the
+  review. Edits preserve those fields. Set them through the API.

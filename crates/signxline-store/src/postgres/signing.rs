@@ -1807,7 +1807,19 @@ impl PhoneTx for PgTx {
             sqlx::query("UPDATE download_session SET phone_proved_at=(SELECT phone_proved_at FROM signing_session WHERE id=$2) WHERE hash=$1 AND recipient_id_guid=$3").bind(hash.as_slice()).bind(session.to_string()).bind(at.guid.to_string()).execute(&mut *self.tx).await?;
         }
         if finish {
-            sqlx::query("UPDATE recipient SET final_proof=(SELECT phone_proof FROM signing_session WHERE id=$2) WHERE recipient_id_guid=$1").bind(at.guid.to_string()).bind(session.to_string()).execute(&mut *self.tx).await?;
+            sqlx::query(
+                r#"UPDATE recipient SET final_proof = (
+                    SELECT CASE WHEN s.access_ok AND recipient.access_code_hash IS NOT NULL
+                                  AND recipient.access_result IS NOT NULL
+                            THEN (COALESCE(s.phone_proof, '{}')::jsonb || '{"accessCode":true}'::jsonb)::text
+                            ELSE s.phone_proof END
+                    FROM signing_session s WHERE s.id=$2 AND s.recipient_guid=$1)
+                   WHERE recipient_id_guid=$1 AND final_proof IS NULL"#,
+            )
+            .bind(at.guid.to_string())
+            .bind(session.to_string())
+            .execute(&mut *self.tx)
+            .await?;
         }
         Ok(())
     }

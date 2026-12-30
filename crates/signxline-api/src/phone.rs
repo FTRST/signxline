@@ -199,6 +199,21 @@ pub fn show(r: &RecipientRow) -> Value {
             v["additionalNotifications"][0]["secondaryDeliveryStatus"] = json!(status);
         }
     }
+    let mut status = json!({});
+    if let Some(result) = &r.access_result {
+        status["accessCodeResult"] = result.clone();
+    }
+    if let (Some(check), Some(result)) = (&r.check, &r.phone_result) {
+        let field = match check.key().0 {
+            "sms" => "smsAuthResult",
+            "phone" => "phoneAuthResult",
+            _ => "identityVerificationResult",
+        };
+        status[field] = result.clone();
+    }
+    if status != json!({}) {
+        v["recipientAuthenticationStatus"] = status;
+    }
     v
 }
 pub fn reject_bulk(rows: &[RecipientRow]) -> Result<(), ApiError> {

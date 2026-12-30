@@ -2706,7 +2706,7 @@ where
         crate::visibility::after_edit(&mut *tx, target, &fresh, envelope.sent_at.is_none()).await?;
     }
     if let Some(signing) = &change.signing {
-        write_signing(&mut *tx, target, signing).await?;
+        write_signing(&mut *tx, target, signing, &recipients.updated).await?;
     }
     if clearing {
         let stored = prep.as_ref().unwrap_or(&fresh.prep);
@@ -3471,6 +3471,7 @@ async fn write_signing(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     signing: &SigningChange,
+    updated: &[RecipientRow],
 ) -> Result<(), WriteError> {
     let row = &signing.recipient;
     let grant = target
@@ -3494,11 +3495,15 @@ async fn write_signing(
         }
         done.push(tx.delete_signing_values(&grant, idle, now).await);
     }
-    if row.check.is_some()
-        && matches!(
-            row.status,
-            RecipientStatus::Completed | RecipientStatus::Declined
-        )
+    // Only the routed rows carry the result of this action.
+    if (row.check.is_some() || row.access_code_hash.is_some())
+        && updated.iter().any(|next| {
+            next.recipient_id_guid == grant.at.guid
+                && matches!(
+                    next.status,
+                    RecipientStatus::Completed | RecipientStatus::Declined
+                )
+        })
     {
         tx.keep_phone_proof(grant.session, &grant.at, None, true)
             .await
@@ -4853,6 +4858,9 @@ mod tests {
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
             delivery: Default::default(),
+            access_result: None,
+            phone_result: None,
+            final_proof: None,
             phone: None,
             also: None,
             check: None,

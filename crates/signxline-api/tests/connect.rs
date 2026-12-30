@@ -1081,3 +1081,56 @@ async fn a_later_notification_is_ignored() {
     tx.rollback().await.unwrap();
     assert_eq!(drain(&e).await, []);
 }
+
+use common::on_postgres;
+common::on_both_databases! { authentication_snapshot, }
+
+async fn authentication_snapshot() {
+    let e = common::env_built(Default::default(), |s| s.sms = Some(true)).await;
+    let token = e.token_a(&e.sender_a).await;
+    configure(
+        &e,
+        json!({"eventData":{"version":"restv2.1","includeData":["recipients"]}}),
+    )
+    .await;
+    let mut body = definition("sent", &[1]);
+    let signer = &mut body["recipients"]["signers"][0];
+    signer["requireIdLookup"] = json!("true");
+    signer["idCheckConfigurationName"] = json!("SMS Auth $");
+    signer["smsAuthentication"] = json!({"senderProvidedNumbers":["4155550100"]});
+    let id = e.create_envelope(&token, &body).await;
+    let sent = drain(&e).await;
+    let first = snapshot(&e, &sent[0]).await;
+    assert!(
+        first["recipients"]["signers"][0]
+            .get("recipientAuthenticationStatus")
+            .is_none()
+    );
+    let r = e.read_recipients(id).await.remove(0);
+    let at = signxline_store::RecipientAt {
+        account: e.a.id,
+        envelope: id,
+        recipient: 1,
+        guid: r.recipient_id_guid,
+        auth_version: r.auth_version,
+    };
+    let result = json!({"status":"Fail","eventTimestamp":"2026-12-30T12:00:00Z"});
+    let mut tx = e.store.begin().await.unwrap();
+    tx.authentication_result(&at, true, &result.to_string())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    put_envelope(
+        &e,
+        &token,
+        id,
+        json!({"status":"voided","voidedReason":"Cancelled"}),
+    )
+    .await;
+    let voided = drain(&e).await;
+    let last = snapshot(&e, &voided[0]).await;
+    assert_eq!(
+        last["recipients"]["signers"][0]["recipientAuthenticationStatus"],
+        json!({"smsAuthResult":result})
+    );
+}

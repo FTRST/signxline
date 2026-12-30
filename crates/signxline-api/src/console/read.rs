@@ -303,7 +303,11 @@ pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History,
         let r = row.record;
         events.push(EventInfo {
             at: date_time(r.at)?,
-            kind: r.action,
+            kind: if crate::audit::phone_event(&r.action, &r.details).is_some() {
+                crate::audit::message(&r.action, &r.details)
+            } else {
+                r.action
+            },
             actor: match r.actor {
                 Actor::User { name, .. } | Actor::Recipient { name, .. } => name,
                 Actor::System => "System".into(),

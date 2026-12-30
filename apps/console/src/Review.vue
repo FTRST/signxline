@@ -260,7 +260,7 @@ const mails = computed(() => (["now", "soon", "later", "end", "maybe"] as const)
                 <template v-if="person(one.id)"> · {{ words.kinds[person(one.id)!.kind] }}</template>
                 <template v-if="person(one.id)?.role"> · <bdi>{{ visible(person(one.id)!.role!) }}</bdi></template>
               </p>
-              <p>{{ label(words.methods, one.method) }} <template v-if="person(one.id)?.hasCode">{{ words.code }}</template>
+              <p>{{ label(words.methods, one.method) }} <bdi>{{ person(one.id)?.number }}</bdi> <bdi>{{ person(one.id)?.check }}</bdi> <template v-if="person(one.id)?.hasCode">{{ words.code }}</template>
                 <template v-if="one.method !== 'decided'">{{ one.completionCopy ? words.copied : words.uncopied }}</template></p>
               <dl v-if="one.method !== 'text'">
                 <dt>{{ words.subject }}</dt><dd><bdi>{{ visible(one.subject) }}</bdi></dd>

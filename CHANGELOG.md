@@ -57,6 +57,11 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- Send invitations by text or by email and text with an optional SMS
+  provider. Check a phone by text or call. The console shows delivery and
+  checks. Recipient answers and Connect include authentication results,
+  including access codes. Certificates record the signing session’s proof.
+
 - Send envelope notices by text alone or alongside email. The sender gets
   mail if a text is refused or the provider is no longer configured.
 
