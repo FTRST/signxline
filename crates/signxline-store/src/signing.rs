@@ -697,6 +697,7 @@ pub trait SigningTx: Send {
 
 /// Who a recipient is, as far as what they entered depends on it.
 pub(crate) struct Person {
+    pub(crate) group_id: Option<i64>,
     pub(crate) guid: String,
     pub(crate) name: String,
     pub(crate) email: String,
@@ -708,6 +709,7 @@ impl Person {
     pub(crate) fn is_replaced_by(&self, row: &RecipientRow) -> bool {
         self.name != row.name
             || self.email != row.email
+            || self.group_id != row.group_id().map(|id| id.0)
             || self.client_user_id != row.client_user_id
     }
 }

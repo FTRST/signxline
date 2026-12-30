@@ -82,7 +82,7 @@ impl<'a> MailSide<'a> {
         let mut out: Vec<_> = self
             .recipients
             .iter()
-            .filter(|row| !row.embedded)
+            .filter(|row| !row.embedded && !row.email.is_empty())
             .filter_map(|row| Some((row, *states.get(&row.recipient_id)?)))
             .filter(|(_, state)| state.kind.can_act())
             .collect();

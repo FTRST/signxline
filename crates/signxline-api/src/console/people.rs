@@ -83,14 +83,9 @@ pub(super) fn people(fresh: &Fresh) -> Vec<Person> {
         embedded: row.client_user_id.is_some(),
         eligible: row.kind == RecipientKind::Signer,
         role: row.role_name.clone(),
-        incomplete: crate::envelopes::incomplete_role(
-            &row.role_name,
-            &row.name,
-            &row.email,
-            row.host.is_some(),
-        ),
+        incomplete: row.incomplete_role(None),
         has_code: row.access_code_hash.is_some(),
-        locked: all || row.host.is_some() || !row.status.is_unacted(),
+        locked: row.group.is_some() || all || row.host.is_some() || !row.status.is_unacted(),
     };
     fresh.recipients.iter().map(person).collect()
 }
@@ -266,17 +261,17 @@ pub(super) fn reassign(
     Ok(())
 }
 
-/// Refuses a change of anybody a rule or a host names.
+/// The console edits ordinary recipients only.
 pub(super) fn check_unlocked(fresh: &Fresh, edits: &[PersonEdit]) -> Result<(), ApiError> {
     if edits.is_empty() {
         return Ok(());
     }
-    let hosted = |id: u32| {
+    let locked = |id: u32| {
         let mut rows = fresh.recipients.iter();
-        rows.any(|r| r.recipient_id == id && r.host.is_some())
+        rows.any(|r| r.recipient_id == id && (r.host.is_some() || r.group.is_some()))
     };
     let named = edits.iter().any(|edit| match edit {
-        PersonEdit::Put(Some(id), ..) | PersonEdit::Remove(id) => hosted(*id),
+        PersonEdit::Put(Some(id), ..) | PersonEdit::Remove(id) => locked(*id),
         PersonEdit::Put(None, ..) => false,
     });
     if ruled(fresh) || named {

@@ -450,6 +450,10 @@ fn check_source(source: &Gathered, list: &BulkList, owner: Owner) -> Result<(), 
     }
     for (asked, field) in [
         (
+            f.recipients.iter().any(|r| r.group.is_some()),
+            "signingGroupId",
+        ),
+        (
             f.recipients.iter().any(|r| r.access_code_hash.is_some()),
             "accessCode",
         ),

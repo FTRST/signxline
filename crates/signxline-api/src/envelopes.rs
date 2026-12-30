@@ -513,13 +513,14 @@ fn check_definition(
         require_ordinary_send(
             custom_fields.iter().filter_map(|f| f.name.as_deref()),
             recipients.iter().any(|r| {
-                incomplete_role(
-                    &r.role_name,
-                    &r.name,
-                    &r.email,
-                    !matches!(r.host, crate::recipients::HostOf::None)
-                        || slot == Some(r.recipient_id),
-                )
+                r.group.is_none()
+                    && incomplete_role(
+                        &r.role_name,
+                        &r.name,
+                        &r.email,
+                        !matches!(r.host, crate::recipients::HostOf::None)
+                            || slot == Some(r.recipient_id),
+                    )
             }),
         )?;
     }
@@ -937,7 +938,8 @@ async fn commit_new(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut held = caller.hold(&mut *tx).await?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
-    let (mut taken, _) = write_rows(&mut *tx, &target, &new, &rows, None, &blobs, &audit).await?;
+    let (mut taken, _) =
+        write_rows(&mut *tx, &target, &new, &mut rows, None, &blobs, &audit).await?;
     let events: Vec<_> = new
         .sent
         .iter()
@@ -961,7 +963,7 @@ async fn commit_new(
             held = caller.hold(&mut *tx).await?;
             let mut written;
             (taken, written) =
-                write_rows(&mut *tx, &target, &new, &rows, budget, &blobs, &audit).await?;
+                write_rows(&mut *tx, &target, &new, &mut rows, budget, &blobs, &audit).await?;
             // Not if the account's settings or fields have changed what is written.
             if crate::complete::accept_trial(&mut *tx, &target, &prep, None).await? {
                 break;
@@ -1311,6 +1313,10 @@ impl Rows {
                 .find(|s| s.recipient_id == r.recipient_id)
                 .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
             recipients.push(RecipientRow {
+                group: r.group.map(|id| signxline_store::GroupPlace {
+                    id,
+                    ..Default::default()
+                }),
                 template_required: r.template_required.filter(|_| new.template.is_some()),
                 envelope_id,
                 recipient_id: r.recipient_id,
@@ -1439,7 +1445,7 @@ async fn write_rows(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     new: &NewEnvelope,
-    rows: &Rows,
+    rows: &mut Rows,
     completion_budget: Option<i64>,
     metas: &[&BlobMeta],
     audit: &[AuditEventRow],
@@ -1458,6 +1464,10 @@ async fn write_rows(
         }
     };
     let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
+    crate::signing_groups::unique(rows.recipients.iter())?;
+    for row in &mut rows.recipients {
+        crate::signing_groups::resolve(tx, account, row, new.sent.is_some()).await?;
+    }
     let account_fields = fields_for(account_fields, target.kind);
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
         rules.require_embedded()?;
@@ -2550,12 +2560,7 @@ pub(crate) async fn preview(
     plan_write(&input, &work, &prepared).map_err(|(error, _)| error)
 }
 
-pub(crate) fn incomplete_role(
-    role: &Option<String>,
-    name: &str,
-    email: &str,
-    email_optional: bool,
-) -> bool {
+fn incomplete_role(role: &Option<String>, name: &str, email: &str, email_optional: bool) -> bool {
     role.is_some() && (name.trim().is_empty() || (!email_optional && email.is_empty()))
 }
 
@@ -2599,14 +2604,7 @@ async fn send_once(
     let slot = crate::workflow::open_slot(&fresh.steps)?;
     require_ordinary_send(
         fresh.custom_fields.iter().map(|f| f.name.as_str()),
-        fresh.recipients.iter().any(|r| {
-            incomplete_role(
-                &r.role_name,
-                &r.name,
-                &r.email,
-                r.host.is_some() || slot == Some(r.recipient_id),
-            )
-        }),
+        fresh.recipients.iter().any(|r| r.incomplete_role(slot)),
     )?;
     require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
     update.change(fresh, target.now)?;
@@ -2751,7 +2749,7 @@ pub(crate) async fn create_staged(
     rows.enqueue = true;
     let audit = audit_events(target, &new, &received, None, vec![])?;
     // Staging already inserted the blob metadata.
-    write_rows(tx, target, &new, &rows, None, &[], &audit).await?;
+    write_rows(tx, target, &new, &mut rows, None, &[], &audit).await?;
     commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[])
         .await
         .map(|_| ())

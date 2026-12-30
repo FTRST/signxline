@@ -137,6 +137,11 @@ fn present(v: &Value, key: &str) -> bool {
     v.get(key).is_some_and(|x| !x.is_null())
 }
 
+/// The signing group a role or a recipient names. An empty ID names none.
+fn group_of(id: Option<&Value>) -> Option<&Value> {
+    id.filter(|id| !id.is_null() && *id != "")
+}
+
 fn non_empty(v: Option<&Value>) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
 }
@@ -356,6 +361,14 @@ fn apply_roles(
         let target = recipients[list][index]
             .as_object_mut()
             .ok_or_else(|| invalid(format!("{path}.roleName")))?;
+        if let Some(id) = group_of(role.get("signingGroupId")) {
+            if group_of(target.get("signingGroupId"))
+                .is_some_and(|old| text(Some(old)) != text(Some(id)))
+            {
+                return Err(invalid(format!("{path}.signingGroupId")));
+            }
+            target.insert("signingGroupId".into(), id.clone());
+        }
         // The role's `name` and `email` are the person; on an in-person
         // signer they are its host.
         let pairs: [(&str, &str, Same); 2] = [
@@ -446,6 +459,10 @@ fn leave_out_unfilled(recipients: &mut Value, out: &mut Out) -> Result<(), FromT
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            if group_of(r.get("signingGroupId")).is_some() {
+                kept.push(r);
+                continue;
+            }
             match (non_empty(r.get(name_field)), non_empty(r.get(email_field))) {
                 (true, true) => kept.push(r),
                 (false, false) => {
@@ -849,7 +866,10 @@ fn resolve_composite(
         for list in RECIPIENT_LISTS {
             let (name, email) = person_fields(list);
             for r in recipients[list].as_array().into_iter().flatten() {
-                if !non_empty(r.get(name)) && !non_empty(r.get(email)) {
+                if group_of(r.get("signingGroupId")).is_none()
+                    && !non_empty(r.get(name))
+                    && !non_empty(r.get(email))
+                {
                     for old in local_ids(r) {
                         local.entry(old).or_default().insert(None);
                     }
@@ -1319,6 +1339,10 @@ fn same_person(list: &str, a: &Value, b: &Value) -> bool {
     let (name, email) = person_fields(list);
     let order = |v: &Value| text(v.get("routingOrder")).unwrap_or_else(|| "1".to_owned());
     let s = |v: &Value, f: &str| v.get(f).and_then(Value::as_str).map(str::to_owned);
+    let group = |v: &Value| text(group_of(v.get("signingGroupId")));
+    if group(a).is_some() || group(b).is_some() {
+        return group(a) == group(b) && order(a) == order(b);
+    }
     s(a, name).is_some()
         && s(a, name) == s(b, name)
         && match (s(a, email), s(b, email)) {

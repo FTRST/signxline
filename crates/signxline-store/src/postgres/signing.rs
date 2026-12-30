@@ -164,7 +164,7 @@ pub(super) async fn person(
     recipient_id: u32,
 ) -> Result<Option<Person>, StoreError> {
     sqlx::query(
-        "SELECT recipient_id_guid, name, email, client_user_id FROM recipient
+        "SELECT recipient_id_guid, name, email, signing_group_id, client_user_id FROM recipient
          WHERE envelope_id = $1 AND recipient_id = $2
          FOR NO KEY UPDATE",
     )
@@ -174,6 +174,7 @@ pub(super) async fn person(
     .await?
     .map(|r| {
         Ok(Person {
+            group_id: r.try_get("signing_group_id")?,
             guid: r.try_get("recipient_id_guid")?,
             name: r.try_get("name")?,
             email: r.try_get("email")?,

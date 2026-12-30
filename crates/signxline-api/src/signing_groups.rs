@@ -382,3 +382,56 @@ pub(crate) async fn handle(
         }),
     ))
 }
+
+pub(crate) fn bad_group(reason: &str) -> ApiError {
+    ApiError::InvalidParameterAt {
+        path: format!("signingGroupId ({reason})"),
+    }
+}
+
+pub(crate) async fn lookup(
+    tx: &mut dyn Tx,
+    account: signxline_core::AccountId,
+    id: Id,
+    sending: bool,
+) -> Result<Result<Group, &'static str>, ApiError> {
+    Ok(
+        match tx.signing_group(account, id).await.map_err(store_error)? {
+            None => Err("The signing group does not exist."),
+            Some(g) if sending && g.members.is_empty() => Err("The signing group has no members."),
+            Some(g) => Ok(g),
+        },
+    )
+}
+
+pub(crate) async fn resolve(
+    tx: &mut dyn Tx,
+    account: signxline_core::AccountId,
+    row: &mut signxline_store::RecipientRow,
+    sending: bool,
+) -> Result<(), ApiError> {
+    if let Some(place) = &mut row.group {
+        let g = lookup(tx, account, place.id, sending)
+            .await?
+            .map_err(bad_group)?;
+        place.name = g.name;
+        if row.name.trim().is_empty() {
+            row.name.clone_from(&place.name);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn unique<'a>(
+    rows: impl Iterator<Item = &'a signxline_store::RecipientRow>,
+) -> Result<(), ApiError> {
+    let mut seen = BTreeSet::new();
+    for r in rows {
+        if let Some(id) = r.group_id()
+            && !seen.insert((r.routing_order, id))
+        {
+            return Err(bad_group("The group occurs twice at one routing order."));
+        }
+    }
+    Ok(())
+}

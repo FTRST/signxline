@@ -234,6 +234,7 @@ pub(crate) fn source_from_db(
 /// lock are not here, so that no write of an earlier read puts old ones back.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecipientRow {
+    pub group: Option<GroupPlace>,
     pub envelope_id: EnvelopeId,
     pub recipient_id: u32,
     pub recipient_id_guid: RecipientIdGuid,
@@ -288,6 +289,49 @@ pub struct Host {
     /// but clears them when it ends the recipient's sessions.
     pub handed_at: Option<OffsetDateTime>,
     pub confirmed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct GroupPlace {
+    pub id: crate::SigningGroupId,
+    pub name: String,
+    pub hold: u32,
+    pub holder: Option<crate::Member>,
+    pub members: Option<Vec<crate::Member>>,
+}
+
+pub struct Person<'a> {
+    pub name: &'a str,
+    pub email: &'a str,
+}
+impl RecipientRow {
+    pub fn group_id(&self) -> Option<crate::SigningGroupId> {
+        self.group.as_ref().map(|g| g.id)
+    }
+    pub fn is_filled(&self) -> bool {
+        self.group.is_some() || (!self.name.trim().is_empty() && !self.email.is_empty())
+    }
+    pub fn incomplete_role(&self, slot: Option<u32>) -> bool {
+        self.role_name.is_some()
+            && !self.is_filled()
+            && (self.name.trim().is_empty()
+                || (self.host.is_none() && slot != Some(self.recipient_id)))
+    }
+
+    pub fn person(&self) -> Person<'_> {
+        if self.kind != RecipientKind::CarbonCopy
+            && let Some(holder) = self.group.as_ref().and_then(|g| g.holder.as_ref())
+        {
+            return Person {
+                name: &holder.name,
+                email: &holder.email,
+            };
+        }
+        Person {
+            name: &self.name,
+            email: &self.email,
+        }
+    }
 }
 
 impl fmt::Debug for RecipientRow {
@@ -635,6 +679,7 @@ mod tests {
     fn recipient_debug_hides_personal_data() {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
+            group: None,
             template_required: None,
             envelope_id: EnvelopeId(Uuid::nil()),
             recipient_id: 1,

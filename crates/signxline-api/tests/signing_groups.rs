@@ -7,9 +7,15 @@ use signxline_store::SigningGroupId;
 use sqlx::Connection;
 
 on_both_databases! {
- create_read_change_delete, each_entry_alone, limits_by_count, an_address_once,
- a_new_address_is_a_new_member, admins_write_all_read, other_types_are_empty,
- a_group_in_use_stays, ids_of_another_account,
+ an_empty_group_id_is_none,
+    create_read_change_delete, each_entry_alone, limits_by_count, an_address_once,
+    a_new_address_is_a_new_member, admins_write_all_read, other_types_are_empty,
+    name_defaults_to_the_groups, group_conflicts,
+    html_for_a_group, duplicate_and_hosted_groups, copies_and_certified,
+    no_switch_after_the_end, fixed_group_in_template,
+    add_a_group, no_bulk_group,
+    a_group_fills_a_role, switching_ends_links_and_work, an_empty_group_cant_be_sent, a_deleted_group_cant_be_sent, a_scheduled_send_becomes_a_draft, a_delayed_send_becomes_a_draft,
+    a_group_in_use_stays, ids_of_another_account,
 }
 
 async fn call(e: &Env, m: Method, path: &str, body: Value) -> Value {
@@ -320,4 +326,418 @@ async fn ids_of_another_account() {
         .await
         .2;
     assert!(v["groups"][0]["errorDetails"].is_object());
+}
+
+async fn name_defaults_to_the_groups() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    for list in ["signers", "carbonCopies", "certifiedDeliveries"] {
+        let envelope=e.create_envelope(&token,&json!({"status":"created","recipients":{list:[{"recipientId":"1","signingGroupId":id,"signingGroupName":"Ignored","signingGroupUsers":[user(2)]}]}})).await;
+        let r = &e.read_recipients(envelope).await[0];
+        assert_eq!(r.name, "Team");
+        assert!(r.email.is_empty());
+        assert_eq!(r.group.as_ref().unwrap().id.0.to_string(), id);
+    }
+}
+async fn group_conflicts() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let group = json!({"recipientId":"1","signingGroupId":id});
+    for (key, value) in [
+        ("email", "a@example.org"),
+        ("clientUserId", "one"),
+        ("signingGroupId", "999999"),
+    ] {
+        let mut r = group.clone();
+        r[key] = json!(value);
+        let (s, _, v) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &account_path(e.a.id, "/envelopes"),
+                Some(&token),
+                Some(&json!({"status":"created","recipients":{"signers":[r]}})),
+            )
+            .await;
+        assert_eq!(s, 400, "{v}");
+        assert_eq!(v["errorCode"], "INVALID_REQUEST_PARAMETER");
+        assert!(v["message"].as_str().unwrap().contains("signingGroupId"));
+    }
+}
+
+fn definition(id: &str) -> Value {
+    json!({"status":"sent","emailSubject":"Review","documents":[common::inline_doc(1,&common::pdf::letter_hello())],"recipients":{"signers":[{"recipientId":"1","roleName":"reviewer","signingGroupId":id}]}})
+}
+
+async fn a_group_fills_a_role() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut template = definition(&id);
+    template["name"] = json!("Review");
+    template["status"] = json!("created");
+    template["recipients"]["signers"][0] =
+        json!({"roleName":"reviewer","recipientId":"1","templateRequired":"true"});
+    let (s, _, v) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&token),
+            Some(&template),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let envelope=e.create_envelope(&token,&json!({"status":"sent","templateId":v["templateId"],"templateRoles":[{"roleName":"reviewer","signingGroupId":id}]})).await;
+    assert_eq!(e.read_recipients(envelope).await[0].name, "Team");
+    assert!(e.faults.mails().is_empty());
+}
+
+async fn switching_ends_links_and_work() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["recipients"]["signers"][0]["name"] = json!("Review");
+    let envelope = e.create_envelope(&token, &body).await;
+    let other = call(
+        &e,
+        Method::POST,
+        "",
+        json!({"groups":[{"groupName":"Other","users":[user(2)]}]}),
+    )
+    .await;
+    let next = &other["groups"][0]["signingGroupId"];
+    let (s, v) = e
+        .on_envelope(
+            ("Recipients_PutRecipients", Method::PUT),
+            envelope,
+            "/recipients",
+            &token,
+            Some(&json!({"signers":[{"recipientId":"1","signingGroupId":next,"name":"Review"}]})),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    let r = &e.read_recipients(envelope).await[0];
+    assert_eq!(r.group.as_ref().unwrap().name, "Other", "{v}");
+    assert_eq!((r.auth_version, r.link_version), (2, 2));
+    assert!(e.faults.mails().is_empty());
+}
+
+async fn empty(e: &Env, id: &str) {
+    let answer = call(
+        e,
+        Method::DELETE,
+        &format!("/{id}/users"),
+        json!({"users":[user(1)]}),
+    )
+    .await;
+    assert!(answer["users"][0]["errorDetails"].is_null(), "{answer}");
+}
+async fn an_empty_group_cant_be_sent() {
+    unsendable(false).await;
+}
+
+async fn a_deleted_group_cant_be_sent() {
+    unsendable(true).await;
+}
+
+async fn unsendable(delete: bool) {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["status"] = json!("created");
+    let envelope = e.create_envelope(&token, &body).await;
+    if delete {
+        call(
+            &e,
+            Method::DELETE,
+            "",
+            json!({"groups":[{"signingGroupId":id}]}),
+        )
+        .await;
+    } else {
+        empty(&e, &id).await;
+    }
+    let (s, v) = e
+        .on_envelope(
+            ("Envelopes_PutEnvelope", Method::PUT),
+            envelope,
+            "",
+            &token,
+            Some(&json!({"status":"sent"})),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("signingGroupId"),
+        "{v}"
+    );
+    assert!(e.faults.mails().is_empty());
+}
+
+async fn a_scheduled_send_becomes_a_draft() {
+    let plan = json!({"scheduledSending":{"rules":[{"delay":"1:00:00"}]}});
+    becomes_a_draft("dispatch", plan).await;
+}
+
+async fn a_delayed_send_becomes_a_draft() {
+    let delay = json!({"rules":[{"delay":"1:00:00"}]});
+    let plan = json!({"workflowSteps":[{"action":"pause_before","triggerOnItem":"routing_order",
+        "itemId":"1","status":"pending","delayedRouting":delay}]});
+    becomes_a_draft("delay", plan).await;
+}
+
+async fn becomes_a_draft(kind: &str, plan: serde_json::Value) {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["workflow"] = plan;
+    let envelope = e.create_envelope(&token, &body).await;
+    empty(&e, &id).await;
+    e.clock.advance(time::Duration::HOUR);
+    let mut tx = e.store.begin().await.unwrap();
+    let all = tx.scan_due(i64::MAX, None, 9).await.unwrap();
+    drop(tx);
+    let due = all.iter().find(|d| d.key.kind == kind).unwrap();
+    Box::pin(signxline_api::timers::run_due(&e.api, due))
+        .await
+        .unwrap();
+    let audit = e.audit_records(envelope).await;
+    let cancel = audit
+        .iter()
+        .find(|r| r.action == "workflow_cancel")
+        .unwrap();
+    assert_eq!(
+        cancel.details["reason"],
+        "The signing group has no members."
+    );
+    assert_eq!(
+        e.faults.mails()[0].kind,
+        signxline_core::mail::MailKind::NotSent
+    );
+    assert_eq!(
+        e.read_envelope(envelope).await.status,
+        signxline_core::envelope::EnvelopeStatus::Created
+    );
+}
+
+async fn html_for_a_group() {
+    let e = common::env_pdf().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["documents"] = json!([{"documentId":"1","name":"Terms","htmlDefinition":{
+ "source":r#"<h1>Terms</h1><p>Sign: <ds-signature data-ds-role="reviewer"/></p>"#}}]);
+    let envelope = e.create_envelope(&token, &body).await;
+    assert!(e.read_documents(envelope).await[0].reflow.is_some());
+    assert!(e.faults.mails().is_empty());
+}
+
+async fn duplicate_and_hosted_groups() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    for recipients in [
+        json!({"signers":[{"recipientId":"1","signingGroupId":id}],"carbonCopies":[{"recipientId":"2","signingGroupId":id}]}),
+        json!({"inPersonSigners":[{"recipientId":"1","signerName":"One","signingGroupId":id}]}),
+    ] {
+        let (s, _, v) = e
+            .call(
+                "Envelopes_PostEnvelopes",
+                Method::POST,
+                &account_path(e.a.id, "/envelopes"),
+                Some(&token),
+                Some(&json!({"status":"created","recipients":recipients})),
+            )
+            .await;
+        assert_eq!(s, 400, "{v}");
+        assert_eq!(v["errorCode"], "INVALID_REQUEST_PARAMETER");
+        assert!(
+            v["message"].as_str().unwrap().contains("signingGroupId"),
+            "{v}"
+        );
+    }
+}
+
+async fn copies_and_certified() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["recipients"] = json!({"certifiedDeliveries":[{"recipientId":"1","signingGroupId":id}],
+ "carbonCopies":[{"recipientId":"2","routingOrder":"2","signingGroupId":id}]});
+    let envelope = e.create_envelope(&token, &body).await;
+    let (s, v) = e
+        .on_envelope(
+            ("Recipients_GetRecipients", Method::GET),
+            envelope,
+            "/recipients",
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    for list in ["carbonCopies", "certifiedDeliveries"] {
+        assert_eq!(v[list][0]["signingGroupId"], id);
+        assert_eq!(v[list][0]["signingGroupName"], "Team");
+    }
+    assert!(e.faults.mails().is_empty());
+}
+
+async fn no_switch_after_the_end() {
+    use signxline_core::envelope::RecipientStatus;
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let other = call(
+        &e,
+        Method::POST,
+        "",
+        json!({"groups":[{"groupName":"Other","users":[user(2)]}]}),
+    )
+    .await;
+    let next = &other["groups"][0]["signingGroupId"];
+    for status in [RecipientStatus::Completed, RecipientStatus::Declined] {
+        let envelope = e.create_envelope(&token, &definition(&id)).await;
+        let mut row = e.read_recipients(envelope).await.remove(0);
+        row.status = status;
+        let mut tx = e.store.begin().await.unwrap();
+        assert!(
+            tx.update_recipient(
+                e.a.id,
+                &e.admin_viewer(),
+                envelope,
+                &row,
+                signxline_store::EnvelopeKind::Envelope
+            )
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let (s, v) = e
+            .on_envelope(
+                ("Recipients_PutRecipients", Method::PUT),
+                envelope,
+                "/recipients",
+                &token,
+                Some(&json!({"signers":[{"recipientId":"1","signingGroupId":next}]})),
+            )
+            .await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(
+            v["recipientUpdateResults"][0]["errorDetails"]["errorCode"], "RECIPIENT_UPDATE_FAILED",
+            "{v}"
+        );
+        assert_eq!(e.read_recipients(envelope).await[0], row);
+    }
+}
+
+async fn add_a_group() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let envelope = e
+        .create_envelope(&token, &json!({"status":"created","emailSubject":"Review"}))
+        .await;
+    let (s,v)=e.on_envelope(("Recipients_PostRecipients",Method::POST),envelope,"/recipients",&token,Some(&json!({"signers":[{"recipientId":"1","signingGroupId":id,"accessCode":"code123"}]}))).await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["signers"][0]["signingGroupName"], "Team", "{v}");
+    assert_eq!(v["signers"][0]["name"], "Team");
+    assert!(
+        e.read_recipients(envelope).await[0]
+            .access_code_hash
+            .is_some()
+    );
+}
+
+async fn no_bulk_group() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut body = definition(&id);
+    body["status"] = json!("created");
+    let source = e.create_envelope(&token, &body).await;
+    let (_,_,v)=e.call("BulkSendV2CRUD_PostBulkSendList",Method::POST,&account_path(e.a.id,"/bulk_send_lists"),Some(&token),Some(&json!({"name":"Test","bulkCopies":[{"recipients":[{"recipientId":"1","name":"One","email":"one@example.org"}]}]}))).await;
+    let list = v["listId"].as_str().unwrap();
+    let (_, _, v) = e
+        .call(
+            "BulkSendV2Test_PostBulkSendTestRequest",
+            Method::POST,
+            &account_path(e.a.id, &format!("/bulk_send_lists/{list}/test")),
+            Some(&token),
+            Some(&json!({"envelopeOrTemplateId":source.to_string()})),
+        )
+        .await;
+    assert_eq!(
+        v["validationErrors"],
+        json!(["NOT_IMPLEMENTED_IN_THIS_RELEASE"]),
+        "{v}"
+    );
+    assert!(
+        v["validationErrorDetails"][0]
+            .as_str()
+            .unwrap()
+            .contains("signingGroupId")
+    );
+}
+
+async fn fixed_group_in_template() {
+    let e = env().await;
+    let id = team(&e).await;
+    let token = e.token_a(&e.sender_a).await;
+    let mut template = definition(&id);
+    template["name"] = json!("Review");
+    template["status"] = json!("created");
+    let (s, _, v) = e
+        .call(
+            "Templates_PostTemplates",
+            Method::POST,
+            &account_path(e.a.id, "/templates"),
+            Some(&token),
+            Some(&template),
+        )
+        .await;
+    assert_eq!(s, 201, "{v}");
+    let body = json!({"status":"created","templateId":v["templateId"]});
+    let envelope = e.create_envelope(&token, &body).await;
+    assert_eq!(
+        e.read_recipients(envelope).await[0]
+            .group_id()
+            .unwrap()
+            .0
+            .to_string(),
+        id
+    );
+    empty(&e, &id).await;
+    let (s, _, v) = e
+        .call(
+            "Envelopes_PostEnvelopes",
+            Method::POST,
+            &account_path(e.a.id, "/envelopes"),
+            Some(&token),
+            Some(&json!({"status":"sent","templateId":v["templateId"]})),
+        )
+        .await;
+    assert_eq!(s, 400, "{v}");
+    assert!(
+        v["message"].as_str().unwrap().contains("signingGroupId"),
+        "{v}"
+    );
+}
+
+async fn an_empty_group_id_is_none() {
+    let e = env().await;
+    let token = e.token_a(&e.admin_a).await;
+    let person =
+        json!({"recipientId":"1","name":"One","email":"one@example.org","signingGroupId":""});
+    let definition = json!({"status":"created","recipients":{"signers":[person]}});
+    let envelope = e.create_envelope(&token, &definition).await;
+    let row = e.read_recipients(envelope).await.remove(0);
+    assert!(row.group.is_none());
+    assert_eq!(row.email, "one@example.org");
 }

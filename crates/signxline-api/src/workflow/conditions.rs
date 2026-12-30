@@ -470,6 +470,11 @@ impl Routing {
     ) -> Result<(), ApiError> {
         let slot = recipients.iter().find(|r| r.recipient_id == self.slot);
         let slot = slot.ok_or(Invalid)?;
+        if slot.group.is_some() {
+            return Err(crate::signing_groups::bad_group(
+                "A conditional recipient cannot be a group.",
+            ));
+        }
         let states: Vec<_> = recipients
             .iter()
             .map(|r| RecipientState::new(r.recipient_id, r.kind, Some(r.routing_order)))

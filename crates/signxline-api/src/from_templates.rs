@@ -30,7 +30,8 @@ use crate::state::ApiState;
 /// The fields of a template's recipient that go into its definition; the
 /// others of the answer (`recipientIdGuid`, `status`, times) are the
 /// template's own.
-const RECIPIENT_FIELDS: [&str; 13] = [
+const RECIPIENT_FIELDS: [&str; 14] = [
+    "signingGroupId",
     "recipientId",
     "roleName",
     "name",
@@ -91,7 +92,7 @@ impl Used {
 
 /// The roles of `templateRoles` and the recipients of each inline template
 /// get the checks of a create's recipients first (D-0005): a field such as
-/// `signingGroupId` or `deliveryMethod` that the create refuses would
+/// `deliveryMethod` that the create refuses would
 /// otherwise be dropped with the role, or with a recipient left out for want
 /// of a name and an email. `defaultRecipient` true is refused there too
 /// (D-0216).

@@ -129,6 +129,7 @@ pub(crate) async fn upcoming(
 
 fn active(r: &RecipientRow) -> bool {
     r.client_user_id.is_none()
+        && r.group.is_none()
         && r.kind.can_act()
         && matches!(r.status, RecipientStatus::Sent | RecipientStatus::Delivered)
 }

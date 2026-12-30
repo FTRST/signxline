@@ -215,6 +215,11 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
 }
 
 fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<(), ApiError> {
+    if rows.fresh.recipients.iter().any(|r| r.group.is_some()) {
+        return Err(ApiError::NotImplementedInThisRelease {
+            field: "signingGroupId",
+        });
+    }
     let ids = map_copy(rows, copy)?;
     let f = &mut rows.fresh;
     if let Some(s) = &copy.email_subject {

@@ -206,6 +206,8 @@ pub struct RecipientRef {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientInput {
+    #[serde(default, deserialize_with = "opt_str_or_num")]
+    pub signing_group_id: Option<String>,
     pub role_name: Option<String>,
     #[serde(default, deserialize_with = "opt_strs_or_nums")]
     pub excluded_documents: Option<Vec<String>>,
@@ -252,6 +254,31 @@ pub struct RecipientInput {
 }
 
 impl RecipientInput {
+    fn group(
+        &self,
+        conditional: bool,
+    ) -> Result<Option<signxline_store::SigningGroupId>, ApiError> {
+        let Some(raw) = self.signing_group_id.as_ref().filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let bad = crate::signing_groups::bad_group;
+        if self.hosted || conditional {
+            return Err(bad(
+                "A group cannot sign in person or be a conditional recipient.",
+            ));
+        }
+        if self.email.as_ref().is_some_and(|s| !s.is_empty())
+            || self.client_user_id.as_ref().is_some_and(|s| !s.is_empty())
+        {
+            return Err(bad("Leave email and clientUserId empty for a group."));
+        }
+        let id = raw
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| bad("Expected a group ID."))?;
+        Ok(Some(signxline_store::SigningGroupId(id)))
+    }
     /// What the console says of a person.
     pub(crate) fn person(name: String, email: String, order: u32, code: Option<String>) -> Self {
         RecipientInput {
@@ -331,6 +358,8 @@ pub struct EmailNotificationInput {
 /// `Secret(***)`) until the request hashes it.
 #[derive(Debug)]
 pub struct NewRecipient {
+    pub group: Option<signxline_store::SigningGroupId>,
+    group_name: String,
     pub role_name: Option<String>,
     /// `templateRequired`, kept on a template's recipient only.
     pub template_required: Option<bool>,
@@ -461,6 +490,7 @@ fn check_any(
     slot: Option<u32>,
 ) -> Result<NewRecipient, ApiError> {
     let recipient_id = checked_id(input.recipient_id.as_deref().unwrap_or_default())?;
+    let group = input.group(slot == Some(recipient_id))?;
     input.check_hosted()?;
     // A guest is somebody the host will meet, so no answer can choose them.
     if input.hosted && slot == Some(recipient_id) {
@@ -471,12 +501,13 @@ fn check_any(
     }
     let name = input.name.unwrap_or_default();
     let role_name = input.role_name.filter(|s| !s.trim().is_empty());
-    if name.trim().is_empty() && role_name.is_none() {
+    if name.trim().is_empty() && role_name.is_none() && group.is_none() {
         return Err(ApiError::InvalidRequestParameter);
     }
     let email = input.email.unwrap_or_default();
     let unknown =
-        (role_name.is_some() || input.hosted || slot == Some(recipient_id)) && email.is_empty();
+        (group.is_some() || role_name.is_some() || input.hosted || slot == Some(recipient_id))
+            && email.is_empty();
     if !unknown && !email_is_valid(&email) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
@@ -502,6 +533,8 @@ fn check_any(
         HostOf::None
     };
     Ok(NewRecipient {
+        group,
+        group_name: String::new(),
         role_name,
         template_required: input.template_required,
         host,
@@ -544,6 +577,10 @@ pub struct RecipientsResponse<R = RecipientResponse> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipientResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_group_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signing_group_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_name: Option<String>,
     pub recipient_id: String,
@@ -715,13 +752,18 @@ pub fn recipient_response(row: &RecipientRow) -> Result<RecipientResponse, ApiEr
             email_body: row.email_body.clone(),
         }
     });
-    let (name, email) = (Some(row.name.clone()), Some(row.email.clone()));
+    let (name, email) = (
+        Some(row.person().name.to_owned()),
+        Some(row.person().email.to_owned()),
+    );
     let host = row.host.as_ref();
     let (own, guest) = match host {
         None => ((name, email), (None, None)),
         Some(_) => ((None, None), (name, email)),
     };
     Ok(RecipientResponse {
+        signing_group_id: row.group_id().map(|id| id.0.to_string()),
+        signing_group_name: row.group.as_ref().map(|g| g.name.clone()),
         recipient_id: row.recipient_id.to_string(),
         role_name: row.role_name.clone(),
         recipient_id_guid: row.recipient_id_guid.to_string(),
@@ -850,6 +892,27 @@ pub(crate) async fn add_recipients_to(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let rules = rules(&mut *tx, state, account).await?;
     for (_, new, _) in &mut checked {
+        // The POST answer is built before the write. The write checks the group again.
+        if let Ok(found) = new
+            && let Some(id) = found.group
+        {
+            match crate::signing_groups::lookup(
+                &mut *tx,
+                account,
+                id,
+                first.envelope.status.is_open(),
+            )
+            .await?
+            {
+                Ok(g) => {
+                    found.group_name = g.name;
+                    if found.name.trim().is_empty() {
+                        found.name.clone_from(&found.group_name);
+                    }
+                }
+                Err(reason) => *new = Err(crate::signing_groups::bad_group(reason)),
+            }
+        }
         if let Ok(found) = new
             && let Err(e) = found.find_host(&mut *tx, account).await
         {
@@ -1598,6 +1661,11 @@ fn new_row(
 ) -> Result<RecipientRow, ApiError> {
     let host = new.host()?;
     Ok(RecipientRow {
+        group: new.group.map(|id| signxline_store::GroupPlace {
+            id,
+            name: new.group_name,
+            ..Default::default()
+        }),
         // Kept on a template's recipient only (Plan 2.1 spec §4).
         template_required: new
             .template_required
@@ -1642,6 +1710,7 @@ enum CodeChange {
 
 /// The fields of a recipient an update gives; `None` keeps the stored one.
 struct RecipientChange {
+    group: Option<signxline_store::SigningGroupId>,
     role_name: Option<String>,
     /// Applied to a template's recipient only ([`changed_row`]).
     template_required: Option<bool>,
@@ -1668,6 +1737,7 @@ fn check_change(
     recipient_id: u32,
     input: RecipientInput,
 ) -> Result<(RecipientChange, Option<Secret>), ApiError> {
+    let group = input.group(false)?;
     input.check_hosted()?;
     let hosted = input.hosted;
     if input.require_id_lookup == Some(true) {
@@ -1677,7 +1747,7 @@ fn check_change(
         return Err(ApiError::InvalidRequestParameter);
     }
     // A guest needs no address, so an empty one takes it away.
-    let usable = |e: &String| hosted && e.is_empty() || email_is_valid(e);
+    let usable = |e: &String| (hosted || group.is_some()) && e.is_empty() || email_is_valid(e);
     if input.email.as_ref().is_some_and(|e| !usable(e)) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: recipient_id.to_string(),
@@ -1699,6 +1769,7 @@ fn check_change(
         None => (None, None),
     };
     let change = RecipientChange {
+        group,
         role_name: input.role_name,
         template_required: input.template_required,
         routing_order,
@@ -1747,6 +1818,16 @@ impl RecipientChange {
     /// is not set here.
     fn applied_to(&self, row: &RecipientRow) -> RecipientRow {
         let mut next = row.clone();
+        if let Some(id) = self.group
+            && row.group_id() != Some(id)
+        {
+            next.group = Some(signxline_store::GroupPlace {
+                id,
+                ..Default::default()
+            });
+            next.email.clear();
+            next.name.clear();
+        }
         if let Some(role) = &self.role_name {
             next.role_name = Some(role.clone());
         }
@@ -2296,6 +2377,8 @@ mod tests {
     #[test]
     fn recipient_response_debug_hides_tabs() {
         let recipient = RecipientResponse {
+            signing_group_id: None,
+            signing_group_name: None,
             recipient_id: "1".to_owned(),
             role_name: None,
             recipient_id_guid: String::new(),

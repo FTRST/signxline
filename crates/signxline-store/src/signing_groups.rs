@@ -152,7 +152,10 @@ macro_rules! signing_group_tx {
                 sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM recipient r JOIN envelope e ON e.id=r.envelope_id
                      WHERE e.account_id=$1 AND r.signing_group_id=$2 AND e.status IN ('sent','delivered')
-                       AND r.status NOT IN ('completed','declined'))",
+                       AND r.status NOT IN ('completed','declined')
+                       AND NOT EXISTS (SELECT 1 FROM workflow w WHERE w.envelope_id=e.id
+                         AND w.phase IN ('armed','waiting') AND NOT EXISTS (
+                           SELECT 1 FROM recipient p WHERE p.envelope_id=e.id AND p.status <> 'created')))",
                 )
                 .bind(account.to_string())
                 .bind(id.0)

@@ -849,7 +849,7 @@ async fn refused_fields_name_the_field() {
     // On a carbon copy and a certified delivery too.
     for list in ["carbonCopies", "certifiedDeliveries"] {
         let mut recipient = signer(2);
-        recipient["signingGroupId"] = json!("17");
+        recipient["identityVerification"] = json!("17");
         let body = json!({"recipients": {"signers": [signer(1)], list: [recipient]}});
         let got = create(&e, &token, &body).await;
         assert_refused(

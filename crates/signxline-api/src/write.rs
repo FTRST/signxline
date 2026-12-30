@@ -1960,11 +1960,84 @@ where
     }
 }
 
+async fn check_groups(
+    tx: &mut dyn Tx,
+    fresh: &Fresh,
+    envelope: &EnvelopeRow,
+    recipients: &mut RecipientWrites,
+    removed: &[u32],
+    slot: Option<u32>,
+) -> Result<(), ApiError> {
+    let sending_now = fresh.envelope.status == EnvelopeStatus::Created && envelope.status.is_open();
+    if !fresh
+        .recipients
+        .iter()
+        .chain(&recipients.inserted)
+        .chain(&recipients.updated)
+        .any(|r| r.group.is_some())
+    {
+        return Ok(());
+    }
+    let updated: BTreeSet<_> = recipients.updated.iter().map(|r| r.recipient_id).collect();
+    let unchanged = fresh
+        .recipients
+        .iter()
+        .filter(|old| !removed.contains(&old.recipient_id) && !updated.contains(&old.recipient_id));
+    crate::signing_groups::unique(
+        unchanged
+            .clone()
+            .chain(&recipients.updated)
+            .chain(&recipients.inserted),
+    )?;
+    if sending_now {
+        for id in unchanged.filter_map(RecipientRow::group_id) {
+            crate::signing_groups::lookup(tx, envelope.account_id, id, true)
+                .await?
+                .map_err(crate::signing_groups::bad_group)?;
+        }
+    }
+    for row in recipients
+        .updated
+        .iter_mut()
+        .chain(&mut recipients.inserted)
+    {
+        let old = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id == row.recipient_id);
+        let switched = old.and_then(RecipientRow::group_id) != row.group_id();
+        if switched && old.is_some_and(|r| r.completed_at.is_some() || r.declined_at.is_some()) {
+            return Err(ApiError::RecipientUpdateFailed);
+        }
+        if row.group.is_some()
+            && (!row.email.is_empty()
+                || row.client_user_id.is_some()
+                || row.host.is_some()
+                || slot == Some(row.recipient_id))
+        {
+            return Err(crate::signing_groups::bad_group(
+                "Incompatible recipient fields.",
+            ));
+        }
+        if sending_now || switched {
+            crate::signing_groups::resolve(tx, envelope.account_id, row, envelope.status.is_open())
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn send_refusal(
     tx: &mut dyn Tx,
     lock: &signxline_store::RightsLock,
     sender: UserId,
+    rows: &[RecipientRow],
 ) -> Result<Option<&'static str>, ApiError> {
+    for id in rows.iter().filter_map(RecipientRow::group_id) {
+        if let Err(reason) = crate::signing_groups::lookup(tx, lock.account(), id, true).await? {
+            return Ok(Some(reason));
+        }
+    }
     Ok(
         match tx
             .rights_of(lock, sender, sender)
@@ -2284,8 +2357,13 @@ where
         && signxline_core::workflow::undispatched(&fresh.state())
     {
         let held = authority.as_ref().ok_or(ApiError::Internal)?;
-        if let Some(reason) =
-            send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id).await?
+        if let Some(reason) = send_refusal(
+            &mut *tx,
+            held.lock(),
+            fresh.envelope.sender_user_id,
+            &fresh.recipients,
+        )
+        .await?
         {
             cancel_send(&mut *tx, target, &fresh, policy.clone(), reason).await?;
             tx.commit_for(authority.ok_or(ApiError::Internal)?)
@@ -2298,7 +2376,7 @@ where
     if let Some(held) = &authority
         && fresh.envelope.status == EnvelopeStatus::Created
         && change.state.status.is_open()
-        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id)
+        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id, &[])
             .await?
             .is_some()
     {
@@ -2309,19 +2387,21 @@ where
     let envelope = change.envelope(&fresh.envelope, target.now);
     let mut recipients = change.recipients(&fresh.recipients)?;
     let slot = crate::workflow::open_slot(&fresh.steps)?;
+    check_groups(
+        &mut *tx,
+        &fresh,
+        &envelope,
+        &mut recipients,
+        &change.recipients_removed,
+        slot,
+    )
+    .await?;
     if envelope.status != EnvelopeStatus::Created
         && recipients
             .inserted
             .iter()
             .chain(&recipients.updated)
-            .any(|r| {
-                crate::envelopes::incomplete_role(
-                    &r.role_name,
-                    &r.name,
-                    &r.email,
-                    r.host.is_some() || slot == Some(r.recipient_id),
-                )
-            })
+            .any(|r| r.incomplete_role(slot))
     {
         return Err(ApiError::EnvelopeIsIncomplete.into());
     }
@@ -2707,6 +2787,7 @@ async fn write_people(
             new.recipient_id == row.recipient_id
                 && (new.name != row.name
                     || new.email != row.email
+                    || new.group_id() != row.group_id()
                     || new.client_user_id != row.client_user_id)
         });
         if removed || replaced {
@@ -3040,7 +3121,7 @@ pub(crate) async fn dispatch_due(
     let fresh = Fresh::read(tx, target).await?;
     let status = fresh.envelope.status;
     let sender = fresh.envelope.sender_user_id;
-    if let Some(reason) = send_refusal(tx, lock, sender).await? {
+    if let Some(reason) = send_refusal(tx, lock, sender, &fresh.recipients).await? {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
     if policy.manual_hold {
@@ -3120,7 +3201,8 @@ pub(crate) async fn release_due(
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
     if signxline_core::workflow::undispatched(&fresh.state())
-        && let Some(reason) = send_refusal(tx, lock, fresh.envelope.sender_user_id).await?
+        && let Some(reason) =
+            send_refusal(tx, lock, fresh.envelope.sender_user_id, &fresh.recipients).await?
     {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
@@ -4560,6 +4642,7 @@ mod tests {
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
+            group: None,
             template_required: None,
             envelope_id: EnvelopeId::new(),
             recipient_id,

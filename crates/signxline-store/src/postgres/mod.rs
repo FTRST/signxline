@@ -871,17 +871,17 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "COALESCE(host_email, email) = COALESCE($29, $9) AND client_user_id IS NOT DISTINCT FROM $10
+    "COALESCE(host_email, email) = COALESCE($29, $9) AND client_user_id IS NOT DISTINCT FROM $10 AND signing_group_id IS NOT DISTINCT FROM $32
      AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
      AND host_email IS NOT DISTINCT FROM $29";
 
 /// There too: a session or a view stays good.
-const SAME_AUTH: &str = "name = $8 AND email = $9 AND client_user_id IS NOT DISTINCT FROM $10
+const SAME_AUTH: &str = "name = $8 AND email = $9 AND client_user_id IS NOT DISTINCT FROM $10 AND signing_group_id IS NOT DISTINCT FROM $32
      AND access_code_hash IS NOT DISTINCT FROM $11
      AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
      AND host_email IS NOT DISTINCT FROM $29";
@@ -1009,6 +1009,15 @@ fn reflow_binds(reflow: Option<(&crate::ReflowSettings, &[u8])>) -> ReflowBinds 
 
 fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
+        group: match r.try_get::<Option<i64>, _>("signing_group_id")? {
+            Some(id) => Some(crate::GroupPlace {
+                id: crate::SigningGroupId(id),
+                name: r.try_get("signing_group_name")?,
+                hold: u32_from_db(r.try_get("hold")?)?,
+                ..Default::default()
+            }),
+            None => None,
+        },
         envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
         recipient_id: u32_from_db(i64::from(r.try_get::<i32, _>("recipient_id")?))?,
         recipient_id_guid: id(&r.try_get::<String, _>("recipient_id_guid")?)?,
@@ -3341,9 +3350,9 @@ impl Tx for PgTx {
                                         declined_at, delivery_ip, signing_ip, user_agent,
                                         decline_reason, signed_hash, disclosure,
                                         host_user_id, host_name, host_email, role_name,
-                                        template_required)
+                                        template_required, signing_group_id, signing_group_name)
                  SELECT e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-                        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32
+                        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -3378,6 +3387,8 @@ impl Tx for PgTx {
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
         .bind(r.template_required)
+        .bind(r.group_id().map(|id| id.0))
+        .bind(r.group.as_ref().map(|g| &g.name))
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -3408,7 +3419,7 @@ impl Tx for PgTx {
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
                     host_user_id = $27, host_name = $28, host_email = $29, role_name = $30,
-                    template_required = $31,
+                    template_required = $31, signing_group_id=$32, signing_group_name=$33,
                     handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                     guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
                  WHERE envelope_id = $2 AND recipient_id = $20
@@ -3446,6 +3457,8 @@ impl Tx for PgTx {
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
         .bind(r.template_required)
+        .bind(r.group_id().map(|id| id.0))
+        .bind(r.group.as_ref().map(|g| &g.name))
         .execute(&mut *self.tx)
         .await?;
         if done.rows_affected() != 1 {

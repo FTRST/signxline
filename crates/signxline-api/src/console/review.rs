@@ -362,8 +362,7 @@ fn problems(
     }
     let slot = crate::workflow::open_slot(&fresh.steps)?;
     for r in &fresh.recipients {
-        let optional = r.host.is_some() || slot == Some(r.recipient_id);
-        if crate::envelopes::incomplete_role(&r.role_name, &r.name, &r.email, optional) {
+        if r.incomplete_role(slot) {
             add("person", r.recipient_id.to_string(), "role");
         }
     }
@@ -641,7 +640,7 @@ pub(super) async fn effects(
     if fresh.envelope.status.is_open() && seal.action != Action::Resend {
         for r in &people {
             let waits = r.kind.can_act() && r.status == RecipientStatus::Created;
-            if waits && r.client_user_id.is_none() {
+            if r.group.is_none() && waits && r.client_user_id.is_none() {
                 mails.push(mail(Some(r), MailKind::Invitation, "later"));
             }
         }
