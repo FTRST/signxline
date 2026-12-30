@@ -309,6 +309,7 @@ async fn provider_returns() {
     e.set_settings(&json!({"allowPhoneAuthentication":"false"}))
         .await;
     provider(&mut e, None);
+    e.set_settings(&e.settings().await).await;
     assert_eq!(e.settings().await["allowSMSDelivery"], "false");
     assert_eq!(create(&e, definition(sms())).await.0, 400);
     provider(&mut e, Some(false));

@@ -204,6 +204,7 @@ enum Origin {
 
 /// What values come from, besides constants.
 struct Facts {
+    has_provider: bool,
     account_name: String,
     dates: DateSettings,
     /// `api.default_expiry_days`.
@@ -480,6 +481,7 @@ struct Change {
 
 /// The settings of an account, as one transaction sees them.
 struct Current<'r> {
+    has_provider: bool,
     /// [`ROWS`], except in tests.
     rows: &'r [Property],
     /// The value of each row, in their order.
@@ -497,6 +499,7 @@ impl Current<'static> {
 
     fn of(setup: AccountSetup, state: &ApiState, account: AccountId) -> Result<Self, ApiError> {
         let facts = Facts {
+            has_provider: state.sms.is_some(),
             account_name: setup.name,
             dates: setup.dates,
             expiry_days: state.config.default_expiry_days,
@@ -526,6 +529,7 @@ impl<'r> Current<'r> {
         let current = Current {
             rows,
             values,
+            has_provider: facts.has_provider,
             dates: facts.dates,
             stored,
         };
@@ -592,14 +596,14 @@ impl<'r> Current<'r> {
     fn change(&self, at: usize, value: &Value) -> Result<Option<Change>, ApiError> {
         let row = &self.rows[at];
         let new = row.kind.read(row.path, value)?;
-        if new == self.values[at] {
+        if new == self.shown(at) {
             return Ok(None);
         }
         // A number out of range is one also where no number can be set.
         if row.class == Class::Enforced || matches!(row.kind, Kind::Number(_)) {
             row.kind.check(row.path, &new)?;
         }
-        if row.class == Class::Fixed {
+        if row.class == Class::Fixed || self.unavailable(row) {
             return Err(ApiError::UnsupportedOption(row.path.to_owned()));
         }
         Ok(Some(Change { row: at, new }))
@@ -720,19 +724,24 @@ impl<'r> Current<'r> {
         }
     }
 
-    /// The contract's `accountSettingsInformation`.
-    fn visible(&self, admin: bool, state: &ApiState) -> Map<String, Value> {
-        let mut answer = self.answer(admin);
-        if state.sms.is_none() {
-            for key in PHONE_SETTINGS {
-                answer.insert(key.into(), json!("false"));
-            }
-        }
-        answer
+    fn unavailable(&self, row: &Property) -> bool {
+        !self.has_provider && PHONE_SETTINGS.contains(&row.path)
     }
+
+    // Compare a request with what the admin sees, even during a provider outage.
+    fn shown(&self, at: usize) -> &str {
+        if self.unavailable(&self.rows[at]) {
+            "false"
+        } else {
+            &self.values[at]
+        }
+    }
+
+    /// The contract's `accountSettingsInformation`.
     fn answer(&self, admin: bool) -> Map<String, Value> {
         let mut answer = Map::new();
-        for (row, value) in self.rows.iter().zip(&self.values) {
+        for (at, row) in self.rows.iter().enumerate() {
+            let value = self.shown(at);
             let mut object = &mut answer;
             let (parents, name) = split(row.path);
             for parent in parents {
@@ -813,7 +822,7 @@ pub(crate) async fn read(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let current = Current::read(&mut *tx, state, caller.account.id).await?;
     tx.rollback().await.map_err(store_error)?;
-    Ok(current.visible(caller.viewer.is_admin(), state))
+    Ok(current.answer(caller.viewer.is_admin()))
 }
 
 /// `Settings_GetSettings`.
@@ -896,18 +905,9 @@ async fn write(
     locked.map_err(store_error)?;
     let mut current = Current::read(&mut *tx, state, account).await?;
     let changes = current.changes(body)?;
-    if state.sms.is_none() {
-        for path in PHONE_SETTINGS {
-            if let Some(value) = body.get(path).filter(|v| !v.is_null())
-                && Kind::Flag.read(path, value)? == "true"
-            {
-                return Err(ApiError::InvalidParameterAt { path: path.into() });
-            }
-        }
-    }
     if changes.is_empty() {
         tx.rollback().await.map_err(store_error)?;
-        return Ok(current.visible(true, state));
+        return Ok(current.answer(true));
     }
     let record = current.apply(changes);
     current.check()?;
@@ -930,7 +930,7 @@ async fn write(
     recorded.map_err(store_error)?;
     tx.commit_for(held).await.map_err(store_error)?;
     tracing::info!(%account, user = %user.id, properties = %names, "account settings changed");
-    Ok(current.visible(true, state))
+    Ok(current.answer(true))
 }
 
 /// The operator's change of how the account writes dates. A new format is
@@ -1014,6 +1014,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            has_provider: true,
             account_name: "Account".to_owned(),
             dates: DateSettings {
                 date_format: "MM/dd/yyyy".to_owned(),

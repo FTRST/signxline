@@ -169,6 +169,9 @@ impl Listed for RecipientInput {
     /// The guest is who signs: `name` and `email` say nothing here.
     fn in_person(mut self) -> Self {
         self.hosted = true;
+        self.phone_number = self
+            .phone_number
+            .filter(|v| crate::fields::asks(v).unwrap_or(true));
         self.name = self.signer_name.take();
         self.email = self.signer_email.take();
         self
@@ -301,6 +304,20 @@ impl RecipientInput {
     fn check_hosted(&self) -> Result<(), ApiError> {
         if !self.hosted {
             return Ok(());
+        }
+        if self
+            .additional_notifications
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err(ApiError::NotImplementedInThisRelease {
+                field: "additionalNotifications",
+            });
+        }
+        if self.phone_number.is_some() {
+            return Err(ApiError::NotImplementedInThisRelease {
+                field: "phoneNumber",
+            });
         }
         match self.in_person_signing_type.as_deref() {
             None | Some("") => {}

@@ -1041,6 +1041,9 @@ mod tests {
         // and the tabs of a certified delivery are ignored.
         let mut expected = vec![
             "CertifiedDelivery.tabs".to_owned(),
+            // The host gets the invitation. We read these to refuse delivery to a guest.
+            "InPersonSigner.additionalNotifications".to_owned(),
+            "InPersonSigner.phoneNumber".to_owned(),
             "TextCustomField.listItems".to_owned(),
         ];
         for other in ["CarbonCopy", "CertifiedDelivery", "Signer"] {

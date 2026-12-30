@@ -114,6 +114,8 @@ fn defaults() -> Value {
             "numberRequired": "false",
             "specialCharacterRequired": "false",
         },
+        "allowSMSDelivery": "false",
+        "allowPhoneAuthentication": "false",
         "allowBulkSend": "true",
         "allowSigningGroups": "true",
         "maximumSigningGroups": "50",
