@@ -155,12 +155,13 @@ full run and can predate these scenarios.
 
 ## DocuSign's example programs
 
-The harness runs 28 scenarios in Node, Python, Java and C# with DocuSign's
+The harness runs 33 scenarios in Node, Python, Java and C# with DocuSign's
 example code unchanged (`tests/conformance`, pass rules in D-0184). No example changes account
 settings, so the harness has a check of its own for each SDK. The report keeps it apart,
 and it isn't in the table. Only `make conformance-matrix` writes the block
 below, and only from a full run of the pinned examples. A cell that is not
-`pass` has its reason under the table.
+`pass` has its reason under the table. For example 38, `not offered` means the
+server refused `formulaTabs`. A different refusal or success fails the check.
 
 <!-- conformance:begin -->
 From a full run of the image `sha256:362207eab3a7776d36eada094140eb4591ab24342ae79b8dbb3d69352149432b`, in dev mode.

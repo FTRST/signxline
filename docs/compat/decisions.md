@@ -2793,6 +2793,10 @@ explicit opt-out.
   matches nothing and has a place (a position or an anchor) is added; one with
   a label but no place is `INVALID_REQUEST_PARAMETER` with its path; one with
   neither is left out and logged. A label with `*` is compared as written.
+  A list tab's `value` without `listItems` selects the stored option with that
+  value: the same spelling first, else the only one that differs in letter
+  case. A value that fits no option or several is `INVALID_REQUEST_PARAMETER`,
+  and an empty one selects none (Plan 2.6).
 - **Rationale:** A mistyped label must not lose its value without a word. The
   Node example sends a tab whose label and place its SDK drops, and it must
   still work.
@@ -2816,7 +2820,8 @@ explicit opt-out.
   most. A later template's recipient with a known `roleName` changes it; a
   role in another recipient list is `INVALID_REQUEST_PARAMETER`. Then documents
   are numbered from 1 in item order and recipients from 1 in the order they
-  first appear. Recipients of one type with the same name, email and routing
+  first appear, within an item signers first, then carbon copies, certified
+  deliveries and in-person signers (Plan 2.6). Recipients of one type with the same name, email and routing
   order (1 when absent) become one. In-person signers must also agree on
   `signerName` and `signerEmail`. Two different values of `clientUserId`,
   `accessCode`, `note` or `emailNotification` are `INVALID_REQUEST_PARAMETER`.
