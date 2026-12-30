@@ -852,3 +852,24 @@ fn signing_section_loads() {
         Ok(())
     });
 }
+
+#[test]
+fn oidc_environment_and_redaction() {
+    Jail::expect_with(|jail| {
+        jail.set_env("SIGNXLINE_OIDC__NAME", "Example Login");
+        jail.set_env("SIGNXLINE_OIDC__ISSUER", "https://id.test/");
+        jail.set_env("SIGNXLINE_OIDC__CLIENT_ID", "example");
+        jail.set_env("SIGNXLINE_OIDC__CLIENT_SECRET", "never-print-this");
+        jail.set_env("SIGNXLINE_OIDC__CLIENT_AUTH", "post");
+        jail.set_env("SIGNXLINE_OIDC__PASSWORD_LOGIN", "false");
+        let cfg = load_config(None).unwrap();
+        assert!(!format!("{cfg:?}").contains("never-print-this"));
+        let c = cfg.oidc.unwrap();
+        let url = "https://auth.test".parse().unwrap();
+        let settings = c.check(false, Some(&url)).unwrap();
+        assert!(!format!("{settings:?}").contains("never-print-this"));
+        assert!(!settings.password_login());
+        assert_eq!(c.issuer, "https://id.test/");
+        Ok(())
+    });
+}

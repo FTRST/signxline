@@ -268,6 +268,9 @@ This replaces the link and prints a new one. Deliver it privately. Keep
 it out of logs. The recipient still has to accept within seven days.
 An access code set on the invitation still applies.
 
+People can also sign in with your organisation's OpenID Connect provider, beside
+passwords or instead of them. See [docs/sign-in.md](docs/sign-in.md).
+
 ## Operations notes
 
 - **Hosts.** `serve` (roles `api` and `all`) needs `hosts.oauth` and
@@ -593,6 +596,8 @@ veraPDF's PDF/A-2b check. The log records the other results.
 - [docs/compat/decisions.md](docs/compat/decisions.md): how undocumented
   behaviour is resolved.
 - [docs/compat/matrix.md](docs/compat/matrix.md): what is implemented.
+- [docs/sign-in.md](docs/sign-in.md): signing in with your organisation's
+  login provider.
 - [apps/desktop/README.md](apps/desktop/README.md): building and changing the
   desktop app.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.

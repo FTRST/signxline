@@ -47,6 +47,10 @@ The desktop app has versions and releases of its own.
 
 ### Added
 
+- **Sign in with your own login provider.** People can use your organisation's OpenID
+  Connect provider beside signxline's passwords, or instead of them with
+  `password_login: false`. The operator allows existing users once with
+  `user identity allow`. See [the guide](docs/sign-in.md).
 - Manage users, groups, permission profiles and shared access through the
   API. Invite members by email or print a replacement link with
   `user activate`. See [account access](README.md#account-access).
@@ -180,6 +184,9 @@ The desktop app has versions and releases of its own.
 
 ### Fixed
 
+- Applications that sign people in with DocuSign's SDKs couldn't get a token, because
+  signxline wanted the `redirect_uri` again when the code is exchanged. It is optional
+  now, as DocuSign documents it (D-0317).
 - The two downloads that signers are offered no longer have the same file name. A
   signer's own copy is saved as `my-copy.pdf`, and all documents with the certificate
   as `combined-with-certificate.pdf`. The API's file names stay as they were.

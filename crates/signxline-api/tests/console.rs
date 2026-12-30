@@ -471,6 +471,7 @@ fn hooked_login(e: &common::Env) -> Router {
     use signxline_oauth::{OAuthState, TokenKeys};
     let store = e.api.store.clone();
     signxline_oauth::console::login_router(std::sync::Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), e.ring.clone(), e.clock.clone()),
         store,
         keyring: e.ring.clone(),
@@ -6866,3 +6867,7 @@ async fn console_without_api() {
     .await;
     assert!(r.status().is_success());
 }
+
+#[cfg(debug_assertions)]
+#[path = "console/oidc.rs"]
+mod oidc;

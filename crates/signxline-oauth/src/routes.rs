@@ -47,19 +47,23 @@ pub const PATHS: [&str; 10] = [
 /// method: another host gets `404` with an empty body, never a `405` with
 /// an `Allow` header (axum adds that header outside a route's layers).
 pub fn router(state: Arc<OAuthState>) -> Router {
+    let enabled = state.oidc.is_some();
     let guarded = Router::new()
         .fallback_service(inner(state.clone()))
         .layer(middleware::from_fn_with_state(state, require_oauth_host))
         // `route_service` takes a service, not a `Router`.
         .into_service::<Body>();
-    PATHS.iter().fold(Router::new(), |router, path| {
-        router.route_service(path, guarded.clone())
-    })
+    PATHS
+        .iter()
+        .chain(crate::oidc::PATHS.iter().filter(|_| enabled))
+        .fold(Router::new(), |router, path| {
+            router.route_service(path, guarded.clone())
+        })
 }
 
 /// The OAuth routes by method, without the host check.
 fn inner(state: Arc<OAuthState>) -> Router {
-    Router::new()
+    crate::oidc::routes(&state)
         .route(
             "/oauth/activate",
             get(crate::activate::start).post(crate::activate::submit),
@@ -78,6 +82,10 @@ fn inner(state: Arc<OAuthState>) -> Router {
         .route("/logout", get(logout::logout))
         .route("/oauth/logout", get(logout::logout))
         // `layer`, not `route_layer`: a `405` on an OAuth host is no-store too.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::oidc::canonical,
+        ))
         .layer(middleware::from_fn(no_store))
         .with_state(state)
 }

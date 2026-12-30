@@ -124,6 +124,7 @@ async fn env_limits(dev_http: bool, limits: LimitsConfig) -> Env {
     tx.commit().await.unwrap();
 
     let state = OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),
@@ -1709,6 +1710,7 @@ async fn totp_accepted_once() {
     assert_totp_page(&wrong, true, "a wrong code");
     assert!(set_cookies(&wrong).is_empty());
 
+    e.clock.advance(Duration::seconds(5));
     let code = code_at(&e, &secret, 0);
     let res = post_totp(&e, &step, &code).await;
     assert_next_step(&res, "the right code");
@@ -2540,4 +2542,332 @@ async fn totp_step_refused_without_totp() {
     assert_eq!(row.totp_failures, 0);
     assert!(!row.totp_passed);
     assert!(pending(&e, &step.request_id, &step.session).await);
+}
+
+fn oidc_get(path: &str, cookie: &str) -> Request<Body> {
+    Request::get(path)
+        .header(header::HOST, OAUTH_HOST)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap()
+}
+#[tokio::test]
+async fn oidc_disabled() {
+    let e = env().await;
+    for path in ["/oauth/oidc/start", "/oauth/oidc/callback"] {
+        assert_eq!(send(&e.app, oidc_get(path, "")).await.status, 404);
+    }
+}
+
+#[cfg(all(feature = "oidc-testing", debug_assertions))]
+mod federation {
+    use super::*;
+    use signxline_oauth::oidc::{
+        OidcConfig,
+        testing::{ID, ISSUER, Provider},
+    };
+    async fn setup() -> (Env, Provider) {
+        let mut e = env().await;
+        let p = Provider::default();
+        let clock: Arc<dyn Clock> = e.clock.clone();
+        let config = OidcConfig {
+            name: "Test".into(),
+            issuer: ISSUER.into(),
+            client_id: ID.into(),
+            client_secret: Some(Secret("secret".into())),
+            ..Default::default()
+        }
+        .check(false, Some(&"https://auth.example".parse().unwrap()))
+        .unwrap();
+        let state = Arc::new(OAuthState {
+            oidc: Some(Arc::new(config)),
+            store: e.store.clone(),
+            keyring: e.ring.clone(),
+            token_keys: TokenKeys::new(e.store.clone(), e.ring.clone(), clock.clone()),
+            clock,
+            hosts: HostsConfig {
+                oauth: vec![OAUTH_HOST.into(), "other.example".into()],
+                rest: vec![REST_HOST.into()],
+            },
+            limits: LimitsConfig::default(),
+            dev_http: true,
+            scope_log: ScopeLog::default(),
+            limiter: Limiter::default(),
+        });
+        e.app = router(state.clone())
+            .merge(signxline_oauth::console::login_router(state))
+            .layer(axum::Extension(p.clone()))
+            .layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 1], 40000))));
+        (e, p)
+    }
+    async fn attempt(e: &Env, p: &Provider, cookie: &str, id: &str) -> String {
+        attempt_with(e, p, cookie, id, false).await
+    }
+    async fn attempt_with(e: &Env, p: &Provider, cookie: &str, id: &str, prompt: bool) -> String {
+        let res = send(
+            &e.app,
+            oidc_get(&format!("/oauth/oidc/start?request_id={id}"), cookie),
+        )
+        .await;
+        assert!(res.status.is_redirection(), "{}", res.status);
+        let params = url::Url::parse(location(&res))
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        // The provider is asked for a fresh sign-in only if the client asked.
+        for (name, value) in [("prompt", "login"), ("max_age", "0")] {
+            let sent = params.get(name).map(String::as_str);
+            assert_eq!(sent, prompt.then_some(value), "{name}");
+        }
+        p.edit(|s| {
+            s.claims["nonce"] = json!(params["nonce"]);
+            s.claims["iat"] = json!(t0().unix_timestamp());
+            s.claims["exp"] = json!(t0().unix_timestamp() + 600);
+        });
+        format!(
+            "/oauth/oidc/callback?state={}&code=testcode",
+            params["state"]
+        )
+    }
+    #[tokio::test]
+    async fn single_use() {
+        let (e, p) = setup().await;
+        let u = add_user(&e, "USER@example.org", None, UserStatus::Active).await;
+        let mut tx = e.store.begin().await.unwrap();
+        tx.permit_identity(u.id, t0() + time::Duration::days(1))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let key = add_key(&e, "Test app", &[REDIRECT], true).await;
+        let s = start(&e, &params(key, &[]), &[]).await;
+        let c = pre_cookie(&e, &s.pre);
+        let old = attempt(&e, &p, &c, &s.request_id).await;
+        let path = attempt(&e, &p, &c, &s.request_id).await;
+        for (url, cookie) in [
+            (&old, &c),
+            (&path, &pre_cookie(&e, "wrong")),
+            (&format!("{path}&iss=wrong"), &c),
+        ] {
+            assert!(
+                send(&e.app, oidc_get(url, cookie))
+                    .await
+                    .status
+                    .is_client_error()
+            );
+        }
+        assert_eq!(p.counts()[1], 0);
+        let prior = live_session(&e, u.id).await;
+        let cookies = format!("{c}; {}", session_cookie(&e, prior.expose()));
+        let run = || send(&e.app, oidc_get(&path, &cookies));
+        let (a, b) = tokio::join!(run(), run());
+        let (yes, no) = if a.status == 200 { (a, b) } else { (b, a) };
+        assert_consent_page(&yes, "oidc");
+        let mut tx = e.store.begin().await.unwrap();
+        assert!(
+            tx.get_login_session(random::hash(prior.expose()), t0())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!tx.take_identity_permit(u.id, t0()).await.unwrap());
+        tx.rollback().await.unwrap();
+        assert!(no.status.is_client_error());
+        assert_eq!(p.counts()[1], 1);
+        assert_eq!(yes.headers[header::REFERRER_POLICY], "no-referrer");
+    }
+    async fn begin(e: &Env, p: &Provider, prompt: bool) -> (String, String) {
+        let key = add_key(e, "Test app", &[REDIRECT], true).await;
+        let extra = if prompt {
+            &[("prompt", "login")][..]
+        } else {
+            &[]
+        };
+        let s = start(e, &params(key, extra), &[]).await;
+        let c = pre_cookie(e, &s.pre);
+        let path = attempt_with(e, p, &c, &s.request_id, prompt).await;
+        (c, path)
+    }
+
+    #[tokio::test]
+    async fn refusals() {
+        let mut expected = None;
+        for reason in [
+            "no invitation",
+            "missing",
+            "unverified",
+            "long",
+            "malformed",
+            "no permit",
+            "expired",
+            "other",
+            "disabled",
+            "known disabled",
+        ] {
+            let pair = setup().await;
+            let (e, p) = (&pair.0, &pair.1);
+            if matches!(
+                reason,
+                "no permit"
+                    | "expired"
+                    | "other"
+                    | "disabled"
+                    | "known disabled"
+                    | "unverified"
+                    | "missing"
+            ) {
+                let status = if reason.ends_with("disabled") {
+                    UserStatus::Disabled
+                } else {
+                    UserStatus::Active
+                };
+                let u = add_user(e, "user@example.org", None, status).await;
+                let mut tx = e.store.begin().await.unwrap();
+                if reason != "no permit" {
+                    let until = if reason == "expired" {
+                        t0()
+                    } else {
+                        t0() + time::Duration::days(1)
+                    };
+                    tx.permit_identity(u.id, until).await.unwrap();
+                }
+                if matches!(reason, "other" | "known disabled") {
+                    tx.insert_identity(&signxline_store::Identity {
+                        issuer: ISSUER.into(),
+                        subject: if reason == "other" { "else" } else { "user" }.into(),
+                        user_id: u.id,
+                        linked_at: t0(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                tx.commit().await.unwrap();
+            }
+            p.edit(|s| match reason {
+                "unverified" => s.claims["email_verified"] = json!(false),
+                "missing" => s.claims["email"] = json!(null),
+                "long" => s.claims["email"] = json!(format!("{}@x", "a".repeat(319))),
+                "malformed" => s.claims["email"] = json!("invalid"),
+                _ => {}
+            });
+            let (c, path) = begin(e, p, false).await;
+            let r = send(&e.app, oidc_get(&path, &c)).await;
+            assert_eq!(r.status, 403, "{reason}");
+            assert!(r.body.contains("Ask an administrator"));
+            assert_eq!(expected.get_or_insert_with(|| r.body.clone()), &r.body);
+        }
+    }
+    #[tokio::test]
+    async fn prompt_and_totp() {
+        let (e, p) = setup().await;
+        let u = add_user(&e, "other@example.org", None, UserStatus::Active).await;
+        enable_totp(&e, u.id).await;
+        let mut tx = e.store.begin().await.unwrap();
+        tx.insert_identity(&signxline_store::Identity {
+            issuer: ISSUER.into(),
+            subject: "user".into(),
+            user_id: u.id,
+            linked_at: t0(),
+        })
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for offset in [None, Some(61), Some(60)] {
+            let (c, path) = begin(&e, &p, true).await;
+            p.edit(|s| {
+                s.claims["email"] = json!(null);
+                if let Some(age) = offset {
+                    s.claims["auth_time"] = json!(t0().unix_timestamp() - age)
+                } else {
+                    s.claims.as_object_mut().unwrap().remove("auth_time");
+                }
+            });
+            let r = send(&e.app, oidc_get(&path, &c)).await;
+            if offset == Some(60) {
+                assert_totp_page(&r, false, "known identity")
+            } else {
+                assert_eq!(r.status, 502);
+                assert!(
+                    r.body.contains("Continue with Test") && r.body.contains("current-password")
+                );
+                assert!(
+                    r.body
+                        .contains("Sign-in with Test did not work. Try again later.")
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn issuer_and_cancel() {
+        let (e, p) = setup().await;
+        p.edit(|s| s.metadata["authorization_response_iss_parameter_supported"] = json!(true));
+        let (c, path) = begin(&e, &p, false).await;
+        for suffix in ["", "&iss=wrong", "&iss=", "&iss=x&iss=y", "&state=bad"] {
+            assert_eq!(
+                send(&e.app, oidc_get(&format!("{path}{suffix}"), &c))
+                    .await
+                    .status,
+                403
+            );
+        }
+        let url = format!(
+            "{}&iss={ISSUER}&error=private&error_description=private",
+            path.split('&').next().unwrap()
+        );
+        let r = send(&e.app, oidc_get(&url, &c)).await;
+        assert_eq!(r.status, 200);
+        assert!(!r.body.contains("private"));
+        assert!(r.body.contains("Sign-in did not finish"));
+        assert!(r.body.contains("Continue with Test") && r.body.contains("current-password"));
+        assert_eq!(
+            send(&e.app, oidc_get(&format!("{path}&iss={ISSUER}"), &c))
+                .await
+                .status,
+            403
+        );
+        assert_eq!(p.counts(), [1, 0, 0]);
+    }
+    #[tokio::test]
+    async fn host_and_limits() {
+        let (e, p) = setup().await;
+        for path in ["/oauth/auth", "/oauth/oidc/start", "/console/login"] {
+            let url = format!("{path}?x=//evil.example&y=%2F");
+            for method in [axum::http::Method::GET, axum::http::Method::POST] {
+                let mut req = oidc_get(&url, "");
+                req.headers_mut()
+                    .insert(header::HOST, "other.example".parse().unwrap());
+                *req.method_mut() = method.clone();
+                let r = send(&e.app, req).await;
+                if method == axum::http::Method::GET {
+                    assert_eq!(location(&r), format!("https://auth.example{url}"));
+                    assert!(set_cookies(&r).is_empty())
+                } else {
+                    assert_eq!(r.status, 405)
+                }
+            }
+        }
+        for path in ["/oauth/oidc/start", "/oauth/oidc/callback"] {
+            let mut req = oidc_get(path, "");
+            req.headers_mut()
+                .insert(header::HOST, REST_HOST.parse().unwrap());
+            assert_eq!(send(&e.app, req).await.status, 404);
+            for _ in 0..10 {
+                assert_eq!(send(&e.app, oidc_get(path, "")).await.status, 403)
+            }
+            assert_eq!(send(&e.app, oidc_get(path, "")).await.status, 429);
+        }
+        assert_eq!(p.counts(), [0, 0, 0]);
+    }
+    #[tokio::test]
+    async fn unknown_and_expired() {
+        let (e, p) = setup().await;
+        let (c, path) = begin(&e, &p, false).await;
+        for state in ["?".to_owned(), random::token().expose().to_string()] {
+            let url = format!("/oauth/oidc/callback?state={state}&code=private");
+            assert_eq!(send(&e.app, oidc_get(&url, &c)).await.status, 403);
+        }
+        e.clock.advance(time::Duration::minutes(10));
+        assert_eq!(send(&e.app, oidc_get(&path, &c)).await.status, 400);
+        assert_eq!(p.counts(), [1, 0, 0]);
+    }
 }

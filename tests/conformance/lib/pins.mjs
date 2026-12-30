@@ -70,7 +70,7 @@ export function parsePins(text) {
     const pinned = pinnedTests(tests, (ok) => need(ok, language, "tests"));
     sources[language] = { repository, commit, sdk, added, tests: pinned };
   }
-  for (const name of ["gotenberg", "node"]) {
+  for (const name of ["gotenberg", "node", "zeroauthy"]) {
     need(matches(images[name], /@sha256:[0-9a-f]{64}$/), "images", name);
   }
   return { sources, images };

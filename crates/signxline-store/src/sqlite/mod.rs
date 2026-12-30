@@ -200,8 +200,13 @@ pub static MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 29,
+        name: "identity",
+        sql: include_str!("../../migrations/sqlite/0029_identity.sql"),
+    },
+    Migration {
+        version: 30,
         name: "reflow",
-        sql: include_str!("../../migrations/sqlite/0029_reflow.sql"),
+        sql: include_str!("../../migrations/sqlite/0030_reflow.sql"),
     },
 ];
 
@@ -843,7 +848,7 @@ fn signing_key_row(r: &SqliteRow) -> Result<SigningKey, StoreError> {
 
 const AUTH_REQUEST_COLUMNS: &str =
     "id_hash, session_hash, integration_key_id, redirect_uri, scopes, state, code_challenge,
-     expires_at";
+     expires_at, force_login_at";
 
 const AUTH_CODE_COLUMNS: &str =
     "code_hash, integration_key_id, user_id, redirect_uri, scopes, code_challenge,
@@ -857,6 +862,7 @@ const LOGIN_SESSION_COLUMNS: &str =
 
 fn auth_request_row(r: &SqliteRow) -> Result<AuthRequest, StoreError> {
     Ok(AuthRequest {
+        force_login_at: opt_time(r, "force_login_at")?,
         id_hash: hash32(r.try_get("id_hash")?)?,
         session_hash: hash32(r.try_get("session_hash")?)?,
         integration_key_id: id(&r.try_get::<String, _>("integration_key_id")?)?,
@@ -2312,14 +2318,18 @@ impl Tx for SqliteTx {
         request: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let q = sqlx::query(
-            "UPDATE console_pending SET session_hash = ?
-             WHERE id_hash = ? AND session_hash = ? AND destination = 'console'",
+            "UPDATE console_pending SET session_hash = $1
+             WHERE id_hash = $2 AND session_hash = $3 AND destination = 'console' AND expires_at > $4
+             AND (force_login_at IS NULL OR EXISTS (
+                 SELECT 1 FROM login_session WHERE session_hash = $1
+                 AND created_at >= force_login_at))",
         )
         .bind(new.to_vec())
         .bind(request.to_vec())
-        .bind(old.to_vec());
+        .bind(old.to_vec()).bind(millis(now));
         Ok(q.execute(&mut *self.tx).await?.rows_affected() == 1)
     }
 
@@ -2768,8 +2778,8 @@ impl Tx for SqliteTx {
     async fn insert_auth_request(&mut self, a: &AuthRequest) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO auth_request (id_hash, session_hash, integration_key_id, redirect_uri,
-                                       scopes, state, code_challenge, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                       scopes, state, code_challenge, expires_at, force_login_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(a.id_hash.to_vec())
         .bind(a.session_hash.to_vec())
@@ -2779,6 +2789,7 @@ impl Tx for SqliteTx {
         .bind(a.state.as_deref())
         .bind(a.code_challenge.as_deref())
         .bind(millis(a.expires_at))
+        .bind(opt_millis(a.force_login_at))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -2809,13 +2820,17 @@ impl Tx for SqliteTx {
         id_hash: [u8; 32],
         old: [u8; 32],
         new: [u8; 32],
+        now: OffsetDateTime,
     ) -> Result<bool, StoreError> {
         let done = sqlx::query(
-            "UPDATE auth_request SET session_hash = ? WHERE id_hash = ? AND session_hash = ?",
+            "UPDATE auth_request SET session_hash = $1 WHERE id_hash = $2 AND session_hash = $3 AND expires_at > $4
+             AND (force_login_at IS NULL OR EXISTS (
+                 SELECT 1 FROM login_session WHERE session_hash = $1
+                 AND created_at >= force_login_at))",
         )
         .bind(new.to_vec())
         .bind(id_hash.to_vec())
-        .bind(old.to_vec())
+        .bind(old.to_vec()).bind(millis(now))
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -3063,6 +3078,11 @@ impl Tx for SqliteTx {
         let cutoff = millis(used_code_cutoff(now)?);
         let now = millis(now);
         let mut deleted = 0;
+        deleted += sqlx::query("DELETE FROM oidc_attempt WHERE expires_at <= ?")
+            .bind(now)
+            .execute(&mut *self.tx)
+            .await?
+            .rows_affected();
         deleted += sqlx::query("DELETE FROM auth_request WHERE expires_at <= ?")
             .bind(now)
             .execute(&mut *self.tx)
@@ -5296,3 +5316,5 @@ mod tests {
     }
 }
 crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);
+
+crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);

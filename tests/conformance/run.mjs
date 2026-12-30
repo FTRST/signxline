@@ -28,6 +28,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { addSettings } from "./lib/added.mjs";
+import { configureIdentity, checkIdentity } from "./lib/identity.mjs";
 import { connect } from "./lib/api.mjs";
 import { listsOf, readCheckout, recipeOf } from "./lib/checkout.mjs";
 import { docker, isMistake, isPodman, keepRunning, resume, run, stopAll } from "./lib/command.mjs";
@@ -157,6 +158,7 @@ async function prepare(languages) {
     Object.assign(prepared, { server, checkout });
   }
   for (const [name, image] of Object.entries(pins.images)) {
+    if (name === "zeroauthy" && !languages.includes("node")) continue;
     if (!(await imageId(image))) {
       console.log(`${name}: fetching the image`);
       await run("docker", ["pull", image], { timeout: 1_800_000 });
@@ -282,12 +284,12 @@ async function addOwn({ language, added }, pin, dir) {
 // The run's own certificate, keys and accounts. `server` is for signxline alone,
 // `trust` for the examples. The authority's key stays in the container that made
 // it and is gone with it.
-async function makeSecrets(project, image, dir, timestamp, prod) {
+async function makeSecrets(project, image, dir, timestamp, prod, identity) {
   const server = join(dir, "server");
   const trust = join(dir, "trust");
   await mkdir(server);
   await mkdir(trust);
-  const names = HOSTS.map((host) => `--name ${host}`).join(" ");
+  const names = (identity ? [...HOSTS, "login.example.test"] : HOSTS).map((host) => `--name ${host}`).join(" ");
   const { stdout } = await run("docker", [
     "run", "--rm", "--pull", "never", "--name", `${project}-keys`, "--label", `${LABEL}=${project}`,
     "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -326,7 +328,6 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
     ],
     consents: [{ user, key, scopes }, { user: observer, key, scopes }, { user: viewer, key, scopes }],
   };
-  await writeFile(join(server, "seed.json"), JSON.stringify(seed));
   let config = await readFile(join(here, "server.yaml"), "utf8");
   if (prod) config = config.replace("mode: dev", "mode: prod");
   if (timestamp) {
@@ -334,6 +335,8 @@ async function makeSecrets(project, image, dir, timestamp, prod) {
     keep(...keySecrets(await readFile(join(dir, "tsa/key"), "utf8")));
     config += "  tsa_url: http://tsa:8080\n  tsa_ca_file: /run/conformance/tsa.pem\n";
   }
+  if (identity) config += await configureIdentity(dir, seed, identity);
+  await writeFile(join(server, "seed.json"), JSON.stringify(seed));
   await writeFile(join(server, "config.yaml"), config);
   await writeFile(join(trust, "app.key"), app.privateKey);
   await writeFile(join(trust, "app.json"), JSON.stringify({ account, user, observer, viewer, integrationKey: key }));
@@ -594,7 +597,7 @@ async function runScenarios({ languages, scenario, jobs, prod }) {
   return tell(found, languages, images.program);
 }
 
-async function serverRun(language, images, pins, cells, checks, prod, level, progress) {
+async function serverRun(language, images, pins, cells, checks, prod, level, progress, identity) {
   const timestamp = level === "B-T";
   const pin = pins.sources[language];
   const project = `signxline-conformance-${randomBytes(6).toString("hex")}`;
@@ -604,7 +607,7 @@ async function serverRun(language, images, pins, cells, checks, prod, level, pro
   try {
     console.log(`run ${project}, signxline ${images.server}, ${images.program}`);
     const source = await checkedCopy(language, pin, dir);
-    await makeSecrets(project, images.server, dir, timestamp, prod);
+    await makeSecrets(project, images.server, dir, timestamp, prod, identity);
     await addOwn(source, pin, dir);
     const runners = images.runners[language] ? [language] : [];
     const podman = await isPodman();
@@ -625,7 +628,14 @@ async function serverRun(language, images, pins, cells, checks, prod, level, pro
     }
     const services = ["client", "gotenberg", "server", "signer", ...runners];
     if (timestamp) services.push("tsa");
-    const profiles = timestamp ? [...runners, "timestamp"] : runners;
+    const profiles = [...runners];
+    if (timestamp) profiles.push("timestamp");
+    if (identity) {
+      profiles.push("identity");
+      services.push("identity");
+      env.RUN_IDENTITY_IMAGE = images.identity;
+      console.log("identity: starting signxline and zeroauthy with SQLite");
+    }
     const up = ["up", "-d", "--wait", "--wait-timeout", "300", ...services.sort()];
     await run("docker", [...composeArgs(project, podman, profiles), ...up], { env, timeout: 300_000 });
 
@@ -647,7 +657,13 @@ async function serverRun(language, images, pins, cells, checks, prod, level, pro
 
     await needClosedNetworks(project, services);
     const app = JSON.parse(await readFile(join(dir, "trust/app.json"), "utf8"));
-    const api = await connect(`${project}-client-1`, app, await readFile(join(dir, "trust/app.key"), "utf8"));
+    const privateKey = await readFile(join(dir, "trust/app.key"), "utf8");
+    const connectApi = () => connect(`${project}-client-1`, app, privateKey);
+    if (identity) {
+      await checkIdentity(project, dir, app, identity, connectApi, () => needClosedNetworks(project, services));
+      return source;
+    }
+    const api = await connectApi();
     const context = { project, dir, language, app, api, prod, pin };
     const perform = runners.length ? runPart.bind(null, context) : null;
     await runParts(cells, level, perform, progress);
@@ -745,8 +761,9 @@ function parse(args) {
     allowPositionals: true,
   });
   const [command, ...rest] = positionals;
+  if (command === "identity" && args.length === 1) return { command, languages: ["node"] };
   if (!["prepare", "run"].includes(command) || rest.length > 0 || (command === "prepare" && (values.scenario || values.prod || values.jobs))) {
-    throw new Error("usage: node run.mjs prepare|run [--lang <language>] [--scenario <number>] [--jobs 1..4] [--prod]");
+    throw new Error("usage: node run.mjs identity OR prepare|run [--lang <language>] [--scenario <number>] [--jobs 1..4] [--prod]");
   }
   if (values.lang !== undefined && !LANGUAGES.includes(values.lang)) {
     throw new Error(`no such language: ${values.lang}. There are ${LANGUAGES.join(", ")}`);
@@ -788,7 +805,16 @@ try {
         delete process.env[name];
       }
     }
-    process.exitCode = await runScenarios(what);
+    if (what.command === "identity") {
+      const pins = await readPins();
+      const images = await findImages(what.languages, pins);
+      images.identity = await imageId(pins.images.zeroauthy);
+      if (!images.identity) throw new CannotStart("Run make conformance-prepare LANG=node first");
+      await serverRun("node", images, pins, [], [], false, null, null, {});
+      console.log("identity: all checks passed");
+    } else {
+      process.exitCode = await runScenarios(what);
+    }
   }
 } catch (error) {
   if (!signalled && !crashed) {

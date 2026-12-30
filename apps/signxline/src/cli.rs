@@ -137,7 +137,39 @@ pub enum AccountCommand {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum IdentityCommand {
+    List {
+        #[arg(long)]
+        user: UserId,
+    },
+    Link {
+        #[arg(long)]
+        user: UserId,
+        #[arg(long)]
+        subject: String,
+    },
+    /// Vouch for the current addresses of the selected users.
+    Allow {
+        #[arg(long, required_unless_present = "all", conflicts_with = "all")]
+        user: Option<UserId>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u32).range(1..))]
+        days: u32,
+    },
+    /// Remove the configured issuer's link, revoke permission and end all login sessions.
+    Unlink {
+        #[arg(long)]
+        user: UserId,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum UserCommand {
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
+    },
     /// Replace an open invitation link and print it for private delivery.
     Activate {
         #[arg(long)]
@@ -589,6 +621,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 .map_err(Failure::other)?;
                 tx.commit().await.map_err(Failure::other)?;
                 println!("{}", link.expose());
+                Ok(())
+            }
+            Command::User {
+                command: UserCommand::Identity { command },
+            } => {
+                let output = crate::admin::identity(&app, command)
+                    .await
+                    .map_err(Failure::other)?;
+                print!("{output}");
                 Ok(())
             }
             Command::User {

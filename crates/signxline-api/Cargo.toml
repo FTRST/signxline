@@ -38,6 +38,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+signxline-oauth = { workspace = true, features = ["oidc-testing"] }
 signxline-store = { workspace = true, features = ["storetest"] }
 flate2.workspace = true
 lopdf.workspace = true

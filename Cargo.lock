@@ -4071,10 +4071,12 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "signxline-core",
+ "signxline-oauth",
  "signxline-store",
  "sqlx",
  "tempfile",
@@ -4083,6 +4085,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "url",
  "uuid",
 ]
 

@@ -10,8 +10,8 @@
 //! - unknown or expired: rolled back, `invalid_grant`;
 //! - used before (a replay): every refresh token of its family is revoked
 //!   and that is committed, then `invalid_grant` (RFC 6749 §4.1.2);
-//! - unused: it must be the client's, `redirect_uri` must equal the stored
-//!   one exactly, PKCE must hold (a challenge needs its S256 verifier; a
+//! - unused: it must be the client's, `redirect_uri`, if sent, must equal the
+//!   stored one exactly (D-0317), PKCE must hold (a challenge needs its S256 verifier; a
 //!   verifier for a code without a challenge is a downgrade; a public client
 //!   needs a challenge), its user must be active, the key still there, and
 //!   every scope of the code still allowed on the key (`scopes_allowed`).
@@ -58,8 +58,8 @@ pub const ACCESS_TOKEN_LIFETIME: Duration = Duration::hours(8);
 /// refresh when its scopes hold `extended` (D-0123).
 pub const REFRESH_LIFETIME: Duration = Duration::days(30);
 
-/// `grant_type=authorization_code` with `code`, `redirect_uri` and,
-/// optionally, `code_verifier`: answers `200` with `access_token`,
+/// `grant_type=authorization_code` with `code` and, optionally,
+/// `redirect_uri` and `code_verifier`: answers `200` with `access_token`,
 /// `token_type` `Bearer`, `expires_in` `28800`, `refresh_token` and `scope`.
 pub(crate) async fn grant(
     state: &OAuthState,
@@ -68,7 +68,7 @@ pub(crate) async fn grant(
 ) -> Result<Response, OAuthError> {
     let client = client_auth::authenticate(state, headers, params).await?;
     let code = single(params, "code").ok_or(OAuthError::InvalidRequest)?;
-    let redirect_uri = single(params, "redirect_uri").ok_or(OAuthError::InvalidRequest)?;
+    let redirect_uri = optional(params, "redirect_uri")?;
     let verifier = optional(params, "code_verifier")?;
     if verifier.is_some_and(|v| !verifier_well_formed(v)) {
         return Err(refused(
@@ -109,7 +109,7 @@ pub(crate) async fn grant(
 struct Exchange<'a> {
     client: &'a Client,
     code: &'a str,
-    redirect_uri: &'a str,
+    redirect_uri: Option<&'a str>,
     verifier: Option<&'a str>,
     refresh: &'a Secret,
     refresh_expires_at: OffsetDateTime,
@@ -198,13 +198,15 @@ async fn redeem(
 }
 
 /// Why the used code `code` does not fit the exchange `x`, if it does not:
-/// another key's code, another redirect URI (exact string equality), or
+/// another key's code, another redirect URI, if one is sent (exact string
+/// equality), or
 /// PKCE that does not hold.
 fn code_mismatch(code: &AuthCode, x: &Exchange<'_>) -> Option<&'static str> {
     if code.integration_key_id != x.client.key.id {
         return Some("code of another integration key");
     }
-    if code.redirect_uri != x.redirect_uri {
+    // DocuSign documents the exchange without it (D-0317).
+    if x.redirect_uri.is_some_and(|uri| uri != code.redirect_uri) {
         return Some("redirect URI differs");
     }
     let pkce_holds = match (code.code_challenge.as_deref(), x.verifier) {

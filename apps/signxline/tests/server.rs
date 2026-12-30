@@ -428,3 +428,39 @@ async fn unreadable_build_id_refuses_before_anything() {
     assert!(!logs_contain("serving"));
     std::net::TcpListener::bind(listen).expect("the listen port is still free");
 }
+
+#[tokio::test]
+async fn oidc_startup_checks_are_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = common::app(dir.path()).await;
+    let cfg = &mut std::sync::Arc::get_mut(&mut app).unwrap().config;
+    cfg.oidc = Some(signxline_oauth::oidc::OidcConfig {
+        ca_file: Some(
+            signxline::devcerts::write_dev_certs(&dir.path().join("certs"), &[], false)
+                .unwrap()
+                .ca_cert,
+        ),
+        name: "Example".into(),
+        issuer: "http://127.0.0.1:1".into(),
+        client_id: "client".into(),
+        client_secret: Some(signxline_core::Secret("not-shown".into())),
+        ..Default::default()
+    });
+    let refused = |cfg: &signxline::config::Config| {
+        signxline::config::check_serve_config(cfg)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(refused(cfg).contains("oauth_url"));
+    cfg.oauth_url = Some("https://other.example".parse().unwrap());
+    assert!(refused(cfg).contains("hosts.oauth"));
+    cfg.oauth_url = Some("http://localhost:8080".parse().unwrap());
+    signxline::config::check_serve_config(cfg).unwrap();
+    let state = signxline::server::api_state(&app, &common::render_setup());
+    assert_eq!(
+        state.oauth.oidc.as_ref().unwrap().callback.as_str(),
+        "http://localhost:8080/oauth/oidc/callback"
+    );
+    let http = signxline::server::router_with(app, state);
+    assert_eq!(get(http, "/readyz", None).await.0, StatusCode::OK);
+}

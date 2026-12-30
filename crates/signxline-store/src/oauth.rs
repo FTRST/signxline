@@ -81,6 +81,7 @@ impl fmt::Debug for Redacted {
 /// no hash.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuthRequest {
+    pub force_login_at: Option<OffsetDateTime>,
     /// SHA-256 of the opaque request ID the forms carry.
     pub id_hash: [u8; 32],
     /// SHA-256 of the ID of the session the request is bound to.
@@ -320,6 +321,7 @@ mod tests {
         let hash = [0xab; 32];
         let (nil, at) = (Uuid::nil(), OffsetDateTime::UNIX_EPOCH);
         let request = AuthRequest {
+            force_login_at: None,
             id_hash: hash,
             session_hash: hash,
             integration_key_id: IntegrationKeyId(nil),

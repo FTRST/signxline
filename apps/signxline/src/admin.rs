@@ -21,6 +21,8 @@ pub use signxline_oauth::password::verify_password;
 
 #[derive(thiserror::Error, Debug)]
 pub enum AdminError {
+    #[error("{0}")]
+    Identity(&'static str),
     #[error("an account with id {0} already exists")]
     AccountExists(AccountId),
     #[error("a user with email {0} already exists")]
@@ -637,6 +639,101 @@ pub async fn disable_totp(app: &App, user: UserId) -> Result<(), AdminError> {
     tx.delete_user_sessions(user).await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub async fn identity(
+    app: &App,
+    command: crate::cli::IdentityCommand,
+) -> Result<String, AdminError> {
+    use crate::cli::IdentityCommand::*;
+    use signxline_oauth::{Clock, SystemClock};
+    let issuer = || {
+        let config = app
+            .config
+            .oidc
+            .as_ref()
+            .ok_or(AdminError::Identity("oidc.issuer is required"))?;
+        config
+            .check_issuer(app.config.server.mode == crate::config::Mode::Dev)
+            .map_err(|_| AdminError::Identity("invalid oidc.issuer"))?;
+        Ok::<_, AdminError>(config.issuer.as_str())
+    };
+    let mut tx = app.store.begin().await?;
+    let mut output = String::new();
+    match command {
+        List { user } => {
+            require_user(&mut *tx, user).await?;
+            for link in tx.identities_of(user).await? {
+                writeln!(
+                    output,
+                    "{:?} {:?} {}",
+                    link.issuer, link.subject, link.linked_at
+                )
+                .unwrap();
+            }
+        }
+        Link { user, subject } => {
+            if !(1..=255).contains(&subject.chars().count()) || subject.contains('\0') {
+                return Err(AdminError::Identity(
+                    "subject needs 1 to 255 characters without NUL",
+                ));
+            }
+            let issuer = issuer()?.to_owned();
+            tx.lock_seed_user(user).await?;
+            require_user(&mut *tx, user).await?;
+            if !tx
+                .insert_identity(&signxline_store::Identity {
+                    issuer,
+                    subject,
+                    user_id: user,
+                    linked_at: SystemClock.now(),
+                })
+                .await?
+            {
+                return Err(AdminError::Identity(
+                    "subject or user already linked at this issuer",
+                ));
+            }
+            tx.revoke_identity_permit(user).await?;
+        }
+        Unlink { user } => {
+            let issuer = issuer()?;
+            tx.lock_seed_user(user).await?;
+            require_user(&mut *tx, user).await?;
+            tx.delete_identity(issuer, user).await?;
+            tx.revoke_identity_permit(user).await?;
+            tx.delete_user_sessions(user).await?;
+        }
+        Allow { user, all, days } => {
+            let until = SystemClock
+                .now()
+                .checked_add(time::Duration::days(days.into()))
+                .ok_or(AdminError::Identity("days out of range"))?;
+            let users = match (user, all) {
+                (Some(id), false) => vec![id],
+                (None, true) => tx.active_identity_users().await?,
+                _ => return Err(AdminError::Identity("choose one of --user or --all")),
+            };
+            let mut count = 0;
+            for id in users {
+                tx.lock_seed_user(id).await?;
+                let record = require_user(&mut *tx, id).await?;
+                if record.status != UserStatus::Active || !tx.identities_of(id).await?.is_empty() {
+                    if all {
+                        continue;
+                    }
+                    return Err(AdminError::Identity(
+                        "requires an active user without an identity",
+                    ));
+                }
+                tx.permit_identity(id, until).await?;
+                count += 1;
+            }
+            writeln!(output, "Users allowed: {count}").unwrap();
+        }
+    }
+    tx.commit().await?;
+    Ok(output)
 }
 
 #[cfg(test)]

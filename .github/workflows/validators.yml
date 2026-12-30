@@ -23,8 +23,13 @@ permissions:
 
 jobs:
   validators:
+    name: validators (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [sealed, templates]
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -36,7 +41,9 @@ jobs:
         with:
           node-version: 24
       - uses: ./.github/actions/dss-image
+        if: matrix.part == 'sealed'
       - name: Build the validator images while building the server
+        if: matrix.part == 'sealed'
         run: |
           for image in pyhanko dss verapdf; do
             tests/validators/image.sh "$image" || exit 1
@@ -46,7 +53,12 @@ jobs:
           cargo build --locked -p signxline
           wait "$images"
       - run: node_modules/.bin/playwright install --with-deps chromium
+        if: matrix.part == 'sealed'
         working-directory: apps/signing-ui
       - run: make test-validators
+        if: matrix.part == 'sealed'
       - name: Templates as PDF/A
-        run: tests/validators/templates.sh
+        if: matrix.part == 'templates'
+        run: |
+          tests/validators/image.sh verapdf
+          tests/validators/templates.sh

@@ -110,6 +110,7 @@ async fn env() -> Env {
             .unwrap()
     );
     let state = Arc::new(OAuthState {
+        oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),
         keyring: ring.clone(),

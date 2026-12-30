@@ -134,6 +134,7 @@ impl Input {
         invite: &Invitation,
         account: &str,
         password: bool,
+        provider: Option<&crate::oidc::Oidc>,
         error: Option<(&str, &str)>,
     ) -> Response {
         let mut main = format!(
@@ -177,6 +178,9 @@ impl Input {
             field("password", "Choose a password", "new-password")
         }
         main.push_str(r#"<button type="submit">Accept invitation</button></form>"#);
+        if password && let Some(p) = provider {
+            main.push_str(&sign_in_link(p, true, false));
+        }
         pages::invitation(&main, None)
     }
 }
@@ -212,6 +216,40 @@ fn rules(settings: &Value) -> Option<PasswordRules> {
     }
 }
 
+fn sign_in_link(p: &crate::oidc::Oidc, alternative: bool, switch: bool) -> String {
+    let query = if switch { "?switch=1" } else { "" };
+    let suffix = if alternative { " instead" } else { "" };
+    format!(
+        r#"<p><a class="provider" href="/console/login{query}" target="_blank" rel="noopener noreferrer">Sign in with {}{suffix}</a></p><p>After you sign in on the new tab, reopen your invitation link.</p>"#,
+        escape(&p.name)
+    )
+}
+
+async fn needs_password(
+    tx: &mut dyn signxline_store::Tx,
+    provider: Option<&crate::oidc::Oidc>,
+    user: Option<&User>,
+) -> Result<bool, StoreError> {
+    if user.is_some_and(|u| u.password_hash.is_some()) {
+        return Ok(false);
+    }
+    if let Some(p) = provider {
+        if !p.password_login() {
+            return Ok(false);
+        }
+        if let Some(u) = user
+            && tx
+                .identities_of(u.id)
+                .await?
+                .iter()
+                .any(|i| i.issuer == p.issuer)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn accept(
     state: &OAuthState,
     headers: &HeaderMap,
@@ -228,8 +266,9 @@ async fn accept(
     };
     let account = candidate.account;
     let existing = read.find_user_by_email(&candidate.email).await?;
+    let provider = state.oidc.as_deref();
+    let prepare_password = needs_password(&mut *read, provider, existing.as_ref()).await?;
     read.rollback().await?;
-    let needs_password = existing.as_ref().is_none_or(|u| u.password_hash.is_none());
     let password = Secret(input.password.clone());
     let mut encoded = None;
     let mut correct = true;
@@ -241,7 +280,7 @@ async fn accept(
                     .await
                     .unwrap_or(false);
         }
-        if correct && needs_password && password.expose().len() <= crate::MAX_PASSWORD_LEN {
+        if correct && prepare_password && password.expose().len() <= crate::MAX_PASSWORD_LEN {
             let secret = password.clone();
             encoded = Some(
                 tokio::task::spawn_blocking(move || password::hash_password(&secret))
@@ -280,6 +319,20 @@ async fn accept(
             }
             None => None,
         };
+        if let Some(p) = provider
+            && login
+                .as_ref()
+                .is_some_and(|l| found.as_ref().is_none_or(|u| u.id != l.user_id))
+        {
+            return Ok(pages::invitation(
+                &format!(
+                    "<h1>Wrong account</h1><p>You are signed in with another address. Sign in as {}.</p>{}",
+                    escape(&invite.email),
+                    sign_in_link(p, false, true)
+                ),
+                None,
+            ));
+        }
         let mut user = match found {
             Some(found) => {
                 if login.as_ref().is_some_and(|l| l.user_id != found.id) {
@@ -315,7 +368,9 @@ async fn accept(
                 "This account cannot be used. Contact the server operator.",
             ));
         }
-        let set_password = user.password_hash.is_none();
+        // The preflight read only decided whether to prepare a hash.
+        // Recheck the issuer after locking the invited user.
+        let set_password = needs_password(&mut *tx, provider, (!new_user).then_some(&user)).await?;
         if !set_password || tx.get_totp(user.id).await?.is_some() {
             let authorized = match &login {
                 Some(l) => {
@@ -324,6 +379,17 @@ async fn accept(
                 None => false,
             };
             if !authorized {
+                if let Some(p) = provider {
+                    return Ok(pages::invitation(
+                        &format!(
+                            "<h1>Join {}</h1><p>Sign in as {} to accept this invitation.</p>{}",
+                            escape(&target.name),
+                            escape(&invite.email),
+                            sign_in_link(p, false, false)
+                        ),
+                        None,
+                    ));
+                }
                 return Ok(pages::invitation(
                     &format!(
                         r#"<h1>Sign in to join {}</h1><p>Sign in as {} in a new tab. Then return here.</p>
@@ -345,8 +411,8 @@ async fn accept(
                 ));
             }
         }
-        if !input.accept || set_password != needs_password {
-            return Ok(input.review(&invite, &target.name, set_password, None));
+        if !input.accept || set_password != prepare_password {
+            return Ok(input.review(&invite, &target.name, set_password, provider, None));
         }
         if !correct {
             tx.wrong_code(&lock, &invite.id).await?;
@@ -359,6 +425,7 @@ async fn accept(
                 &invite,
                 &target.name,
                 set_password,
+                provider,
                 Some(("code", "Check your access code and try again.")),
             ));
         }
@@ -368,6 +435,7 @@ async fn accept(
                     &invite,
                     &target.name,
                     true,
+                    provider,
                     Some(("password", "Choose a shorter password.")),
                 ));
             };
@@ -388,6 +456,7 @@ async fn accept(
                         &invite,
                         &target.name,
                         true,
+                        provider,
                         Some(("password", &format!("Choose another password: {why}."))),
                     ));
                 }

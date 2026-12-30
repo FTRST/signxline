@@ -52,6 +52,7 @@ impl Default for LimitsConfig {
 /// What the OAuth routes need. `Debug` shows the configuration only,
 /// nothing of the store or the keys.
 pub struct OAuthState {
+    pub oidc: Option<Arc<crate::oidc::Oidc>>,
     pub store: Arc<dyn Store>,
     pub keyring: KeyRing,
     pub token_keys: TokenKeys,

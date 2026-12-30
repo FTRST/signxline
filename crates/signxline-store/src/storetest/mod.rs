@@ -120,6 +120,10 @@ const CASES: &[(&str, Case)] = cases![
     revoke_family_revokes_all_members,
     take_auth_request_once_concurrently,
     rebind_auth_request_moves_binding,
+    identity_constraints,
+    oldest_live_invitation,
+    one_shot_identity_rows,
+    fresh_rebind,
     replay_during_redeem_leaves_no_live_token,
     reuse_during_refresh_leaves_no_live_token,
     reuse_during_other_rotation_leaves_no_live_token,
@@ -1724,6 +1728,7 @@ fn auth_request(
     expires_at: OffsetDateTime,
 ) -> AuthRequest {
     AuthRequest {
+        force_login_at: None,
         id_hash: hash(),
         session_hash: session,
         integration_key_id: key,
@@ -2187,7 +2192,7 @@ async fn rebind_auth_request_moves_binding(store: Arc<dyn Store>) {
     let mut tx = store.begin().await.unwrap();
     tx.insert_auth_request(&request).await.unwrap();
     assert!(
-        !tx.rebind_auth_request(id, wrong, new).await.unwrap(),
+        !tx.rebind_auth_request(id, wrong, new, t).await.unwrap(),
         "bound to another session"
     );
     assert_eq!(
@@ -2196,7 +2201,7 @@ async fn rebind_auth_request_moves_binding(store: Arc<dyn Store>) {
         "a refused rebind changes nothing"
     );
     assert_eq!(tx.get_auth_request(id, new, t).await.unwrap(), None);
-    assert!(tx.rebind_auth_request(id, old, new).await.unwrap());
+    assert!(tx.rebind_auth_request(id, old, new, t).await.unwrap());
     let moved = AuthRequest {
         session_hash: new,
         ..request.clone()
@@ -2207,12 +2212,12 @@ async fn rebind_auth_request_moves_binding(store: Arc<dyn Store>) {
         Some(moved.clone())
     );
     assert!(
-        !tx.rebind_auth_request(id, old, wrong).await.unwrap(),
+        !tx.rebind_auth_request(id, old, wrong, t).await.unwrap(),
         "the old session no longer holds it"
     );
     assert_eq!(tx.take_auth_request(id, old, t).await.unwrap(), None);
     assert_eq!(tx.take_auth_request(id, new, t).await.unwrap(), Some(moved));
-    assert!(!tx.rebind_auth_request(hash(), old, new).await.unwrap());
+    assert!(!tx.rebind_auth_request(hash(), old, new, t).await.unwrap());
     tx.commit().await.unwrap();
 }
 
@@ -9213,4 +9218,159 @@ async fn templates_are_listed(store: Arc<dyn Store>) {
     assert!(rows.is_empty());
     assert_eq!(ids.len(), 6);
     tx.commit().await.unwrap();
+}
+
+async fn identity_constraints(store: Arc<dyn Store>) {
+    let (_, a, _) = oauth_setup(&store).await;
+    let b = user("bob@example.test");
+    put_user(&store, &b).await;
+    let mut tx = store.begin().await.unwrap();
+    let mut i = crate::Identity {
+        issuer: "https://id.test".into(),
+        subject: "Alice".into(),
+        user_id: a.id,
+        linked_at: now(),
+    };
+    assert!(tx.insert_identity(&i).await.unwrap());
+    assert_eq!(
+        tx.identity(&i.issuer, "Alice").await.unwrap(),
+        Some(i.clone())
+    );
+    i.user_id = b.id;
+    assert!(!tx.insert_identity(&i).await.unwrap());
+    i.subject = "alice".into();
+    assert!(tx.insert_identity(&i).await.unwrap());
+    i.subject = "other".into();
+    assert!(!tx.insert_identity(&i).await.unwrap());
+    i.issuer.push('/');
+    assert!(tx.insert_identity(&i).await.unwrap());
+    assert_eq!(tx.identities_of(b.id).await.unwrap().len(), 2);
+    assert!(tx.delete_identity(&i.issuer, b.id).await.unwrap());
+    assert!(
+        tx.invitation_for("missing@test", now())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+async fn one_shot_identity_rows(store: Arc<dyn Store>) {
+    let (_, u, _) = oauth_setup(&store).await;
+    let (state, pre, request, old, t) = (hash(), hash(), hash(), hash(), now());
+    let mut tx = store.begin().await.unwrap();
+    tx.permit_identity(u.id, t).await.unwrap();
+    assert!(!tx.take_identity_permit(u.id, t).await.unwrap());
+    tx.permit_identity(u.id, plus(t, 1)).await.unwrap();
+    tx.put_oidc_attempt(old, request, pre, t).await.unwrap();
+    assert_eq!(tx.take_oidc_attempt(old, pre, t).await.unwrap(), None);
+    assert_eq!(tx.delete_expired_oauth(t).await.unwrap(), 1);
+    tx.put_oidc_attempt(old, request, pre, plus(t, 1))
+        .await
+        .unwrap();
+    tx.put_oidc_attempt(state, request, pre, plus(t, 1))
+        .await
+        .unwrap();
+    assert_eq!(tx.take_oidc_attempt(old, pre, t).await.unwrap(), None);
+    assert_eq!(tx.take_oidc_attempt(state, hash(), t).await.unwrap(), None);
+    tx.commit().await.unwrap();
+    let take = || async {
+        let mut tx = store.begin().await.unwrap();
+        let p = tx.take_identity_permit(u.id, t).await.unwrap();
+        tx.commit().await.unwrap();
+        p
+    };
+    let (a, b) = tokio::join!(take(), take());
+    assert_ne!(a, b);
+
+    let callback = || async {
+        let mut tx = store.begin().await.unwrap();
+        let request = tx.take_oidc_attempt(state, pre, t).await.unwrap();
+        tx.commit().await.unwrap();
+        request
+    };
+    let (a, b) = tokio::join!(callback(), callback());
+    assert_ne!(a, b);
+    assert_eq!(a.or(b), Some(request));
+}
+async fn fresh_rebind(store: Arc<dyn Store>) {
+    let (_, u, k) = oauth_setup(&store).await;
+    let (old, t) = (hash(), now());
+    let mut tx = store.begin().await.unwrap();
+    let mut a = auth_request(k.id, old, plus(t, 1));
+    a.force_login_at = Some(t);
+    tx.insert_auth_request(&a).await.unwrap();
+    assert_eq!(
+        tx.get_auth_request(a.id_hash, old, t).await.unwrap(),
+        Some(a.clone())
+    );
+    let mut s = login_session(u.id, plus(t, 60));
+    tx.insert_login_session(&s).await.unwrap();
+    assert!(
+        !tx.rebind_auth_request(a.id_hash, old, s.session_hash, t)
+            .await
+            .unwrap()
+    );
+    s.session_hash = hash();
+    s.created_at = t;
+    tx.insert_login_session(&s).await.unwrap();
+    tx.insert_console_pending(a.id_hash, old, plus(t, 1))
+        .await
+        .unwrap();
+    assert!(
+        !tx.rebind_console_pending(a.id_hash, old, s.session_hash, plus(t, 1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tx.rebind_auth_request(a.id_hash, old, s.session_hash, plus(t, 1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tx.rebind_auth_request(a.id_hash, old, s.session_hash, t)
+            .await
+            .unwrap()
+    );
+}
+
+async fn oldest_live_invitation(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = now();
+    let mut expected = vec![];
+    for day in [1, 0] {
+        let a = account("Inviting account");
+        put_account(&store, &a).await;
+        let mut tx = store.begin().await.unwrap();
+        let lock = tx.change_rights(a.id).await.unwrap();
+        let profile = tx.profiles(a.id).await.unwrap()[0].id;
+        let mail = crate::InvitationMail {
+            user: crate::DirectoryUser {
+                id: UserId::new().to_string(),
+                name: "A".into(),
+                email: "Invite@example.test".into(),
+                status: "invited".into(),
+                profile,
+                added: None,
+                invited: true,
+                elsewhere: false,
+                groups: BTreeSet::new(),
+            },
+            hash: hash(),
+            nonce: "test".into(),
+            access: None,
+        };
+        expected.push((a.id, mail.hash));
+        tx.insert_invitation(&lock, &[mail], t + time::Duration::days(day), true)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut tx = store.begin().await.unwrap();
+    for (day, want) in [(2, Some(expected[1])), (7, Some(expected[0])), (8, None)] {
+        assert_eq!(
+            tx.invitation_for("invite@example.test", t + time::Duration::days(day))
+                .await
+                .unwrap(),
+            want
+        );
+    }
 }
