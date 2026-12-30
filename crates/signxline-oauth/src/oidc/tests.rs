@@ -36,6 +36,8 @@ async fn signed_cases() {
         ("nonce", json!("wrong"), json!("nonce")),
         ("exp", json!(-61), json!(-59)),
         ("iat", json!(61), json!(60)),
+        ("nbf", json!(61), json!(60)),
+        ("nbf", json!("0"), json!(0)),
         ("auth_time", json!(-61), json!(-60)),
     ] {
         p.edit(|s| s.claims[field] = bad);

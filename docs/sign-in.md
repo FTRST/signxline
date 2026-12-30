@@ -1,9 +1,13 @@
 # Signing in with your own login provider
 
 People can sign in to signxline with the login they already have at your
-organisation. Any provider that speaks OpenID Connect works if it signs its ID
-tokens with RS256 or ES256 and takes a client secret. The tests use
-[zeroauthy](https://github.com/occupysaas/zeroauthy) 1.0.0.
+organisation. The provider has to speak OpenID Connect and must
+
+- publish its metadata at `<issuer>/.well-known/openid-configuration`
+- offer the authorization code flow with PKCE (S256) and a client secret
+- sign ID tokens with RS256 or ES256, for signxline's client ID and no other audience
+
+The tests use [zeroauthy](https://github.com/occupysaas/zeroauthy) 1.0.0.
 
 One provider serves the whole server. Applications don't notice: they get the same
 codes, tokens and consent page as before.
@@ -46,7 +50,7 @@ It learns that ID once:
 | Person | What it takes |
 |---|---|
 | New, with an open invitation | The provider gives the invited address and says `email_verified: true`. |
-| Has a signxline user already | The same, and you have allowed it once. |
+| Has a signxline user already | The provider gives the user's address and says `email_verified: true`, and you have allowed it once. |
 | Anybody else | No access. signxline never creates users for them. |
 
 Why existing users need your permission: an address can have passed to another person
@@ -55,7 +59,7 @@ run one of these:
 
 ```sh
 signxline user identity allow --user "$user"
-signxline user identity allow --all            # everybody active right now
+signxline user identity allow --all            # active users without a link
 ```
 
 The permission works once and lasts 14 days. `--days` changes that.
@@ -67,6 +71,9 @@ The subject is the provider's ID for the person, the `sub` of their ID token.
 signxline user identity link --user "$user" --subject "$subject"
 signxline user identity list --user "$user"
 ```
+
+This needs a user. If your provider leaves out `email_verified`, make one for a new person
+first with `signxline user create`, see [account access](../README.md#account-access).
 
 A new person still has to open the invitation again after signing in, and accept it.
 Until then they belong to no account.
@@ -91,8 +98,10 @@ Blocking somebody at the provider stops new sign-ins only. A session at signxlin
 up to 8 hours, and an application may hold a refresh token for longer. So do both in
 signxline too:
 
-1. Close the person's membership in each account through the API, see
-   [account access](../README.md#account-access).
+1. Close the person's membership in each account. An admin of the account does this
+   through the API, with `DELETE /restapi/v2.1/accounts/{accountId}/users` and the body
+   `{"users": [{"userId": "…"}]}`. The last active admin can't be closed: make somebody
+   else an admin first.
 2. Remove the link. This also ends their sessions, and the same login can't come back
    until you allow it again.
 
@@ -107,6 +116,10 @@ Signing out of signxline doesn't sign anybody out of the provider.
 
 ## Change the provider
 
-Links belong to one issuer. After a change of `issuer`, nobody is linked, and everybody
-needs a permission or a link again. `user identity allow` skips or refuses users who
+Links belong to one issuer. After a change of `issuer` the old ones don't count, but they
+stay and count again if you change back. `user identity allow` skips or refuses users who
 still have an old link, so use `user identity link` for them.
+
+A permission isn't tied to an issuer. One that hasn't been used yet also works with the new
+provider. If you don't want that, run `user identity unlink` for these users before the
+change.

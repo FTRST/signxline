@@ -3475,10 +3475,14 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   `src/ApiClient.js`, python `docusign_esign/client/api_client.py`, java `ApiClient.java`,
   C# `DocuSignClient.cs`.
 - **Decision:** `redirect_uri` is optional in the exchange. One that is sent must equal
-  the one of the authorization request exactly; sent twice, the request is refused.
+  the one of the authorization request exactly; sent twice, the request is refused. An
+  empty one counts as not sent, as everywhere (RFC 6749 §3.1).
 - **Rationale:** A code still works only for the application it was made for, which proves
   itself with its secret or, without one, by PKCE. An authorization request still needs a
-  registered address.
+  registered address. This departs from RFC 6749 and costs something: if an application
+  with a secret uses no PKCE, and a code leaks at another of its registered addresses,
+  whoever has it can slip it into a sign-in at the application (RFC 9700 §4.5). PKCE
+  prevents that and works with every key. Requiring either would shut out the SDKs.
 
 ## D-0350 Classes of account settings
 

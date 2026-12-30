@@ -87,6 +87,8 @@ impl Client {
         let now = self.clock.now().unix_timestamp();
         if c["exp"].as_i64().is_none_or(|exp| exp <= now - 60)
             || c["iat"].as_i64().is_none_or(|iat| iat > now + 60)
+            || c.get("nbf")
+                .is_some_and(|nbf| nbf.as_i64().is_none_or(|nbf| nbf > now + 60))
         {
             return Err(IdToken("time"));
         }

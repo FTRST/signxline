@@ -134,8 +134,8 @@ from a limit per client address, `login_per_minute`, of its own.
   but by the key's type; RSA keys of 2048 to 8192 bits; a key with `use` other than `sig`
   is passed over; unknown `crit` is refused. Without a `kid`, only a set with one usable
   key works. `iss` equal; `aud` the client ID alone, also as a list of one, since no
-  other audience is trusted; `azp`, if there, is the client ID; `exp` and `iat` with
-  60 seconds of difference; `nonce` equal in constant time; `sub` 1 to 255 characters.
+  other audience is trusted; `azp`, if there, is the client ID; `exp`, `iat` and,
+  if there, `nbf` with 60 seconds of difference; `nonce` equal in constant time; `sub` 1 to 255 characters.
 - The token answer has an `access_token`, the `token_type` Bearer and no `error`.
 - The access token is dropped unused. No refresh token is asked for.
 
