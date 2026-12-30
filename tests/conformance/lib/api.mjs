@@ -60,6 +60,9 @@ function client(container, app, key, token) {
     });
   return {
     token, user: app.user,
+    userInfo: () => send(container, {
+      method: "GET", url: `https://${OAUTH}/oauth/userinfo`, headers: { authorization: `Bearer ${token}` },
+    }),
     viewer: () => connect(container, { ...app, user: app.viewer }, key),
     async signIn(browser, email, password) {
       const verifier = randomBytes(32).toString("base64url");

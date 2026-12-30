@@ -49,7 +49,7 @@ test("CI joins reports from only one image", async () => {
 
 test("weekly recipes use the selected SDK and commit for every language", async t => {
   const { update } = await import("./weekly.mjs");
-  const { parsePins, LANGUAGES } = await import("./pins.mjs");
+  const { parsePins, CLIENTS, LANGUAGES } = await import("./pins.mjs");
   const { cpSync, mkdtempSync, rmSync } = await import("node:fs");
   const cwd = process.cwd();
   const dir = mkdtempSync("weekly-test-");
@@ -57,10 +57,18 @@ test("weekly recipes use the selected SDK and commit for every language", async 
     process.chdir(cwd);
     rmSync(dir, { recursive: true, force: true });
   });
-  for (const path of ["pins.toml", ...LANGUAGES]) {
+  for (const path of ["pins.toml", ...LANGUAGES, ...CLIENTS]) {
     cpSync(new URL("../" + path, import.meta.url), dir + "/" + path, { recursive: true });
   }
   process.chdir(dir);
+  for (const language of CLIENTS) {
+    update(language, null, "99.1.2");
+    const pin = parsePins(readFileSync("pins.toml", "utf8")).clients[language];
+    assert.ok(pin.sdk.endsWith(" 99.1.2"));
+    const file = language === "php" ? "php/composer.json" : "ruby/Gemfile";
+    assert.match(readFileSync(file, "utf8"), /"99\.1\.2"/);
+    assert.match(readFileSync(language + "/Dockerfile", "utf8"), /update docusign/);
+  }
   for (const [index, language] of LANGUAGES.entries()) {
     const commit = String(index).repeat(40);
     update(language, commit, "99.1.2", "98.7.6");

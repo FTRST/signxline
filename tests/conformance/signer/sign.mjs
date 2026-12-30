@@ -74,8 +74,10 @@ export async function sign({ url, accessCode, wrongCode, values = {}, expect }) 
       if (await docs.count() !== 1) throw new Error("wrong document count");
     }
     await button("Continue").click();
-    const empty = page.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
+    const fields = expect.reflow ? page.locator("[data-reflow='1']") : page;
+    const empty = fields.getByRole("button", { name: /^(Sign|Initial) .*, empty$/ });
     await empty.first().waitFor();
+    if (expect.reflow) await fields.getByRole("textbox").fill(expect.reflow);
     const seen = {};
     if (content) seen.documents = (await (await content).json()).documents.map(d => String(d.id));
     if (expect.template) await templateFields(page, expect.values, seen);

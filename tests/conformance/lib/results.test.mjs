@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
 import { folder } from "./fixture.mjs";
-import { LANGUAGES, parsePins } from "./pins.mjs";
+import { CLIENTS, LANGUAGES, parsePins } from "./pins.mjs";
 import {
   SCENARIOS as labels, PUBLISHED, isSettled, notOffered,
   check, checkLogs, intoMatrix, keySecrets, kindOf, redact, required, SHORTEST_SECRET, toMatrix, verdicts, writeLog, writeReport,
@@ -48,9 +48,9 @@ function withLogs(t, of) {
 const SCENARIOS = labels.map((_, i) => i + 1);
 const total = SCENARIOS.length * LANGUAGES.length;
 
-const ownCell = (language) => ({
+const ownCell = (language, check = "settings") => ({
   language, result: "pass", reason: "",
-  runs: [{ part: "driver", level: null, result: "pass", seconds: 1, tests: [], log: `logs/settings-${language}-driver.txt` }],
+  runs: [{ part: "driver", level: null, result: "pass", seconds: 1, tests: [], log: `logs/${check}-${language}-driver.txt` }],
 });
 
 function report(languages = LANGUAGES, more = {}) {
@@ -64,7 +64,10 @@ function report(languages = LANGUAGES, more = {}) {
     mode: "dev",
     kind: languages.length === 4 ? "full" : "partial",
     cells: languages.flatMap((language) => SCENARIOS.map((scenario) => cell(scenario, language))),
-    own: languages.map((language) => ({ check: "settings", ...ownCell(language) })),
+    own: [
+      ...languages.map(language => ({ check: "settings", ...ownCell(language) })),
+      ...(languages.length === 4 ? CLIENTS.map(language => ({ check: "smoke", ...ownCell(language, "smoke") })) : []),
+    ],
     ...more,
   };
 }
@@ -237,6 +240,7 @@ test("only a full run of the pins reaches the matrix", () => {
     "a cell twice": (r) => r.cells.push(r.cells[0]),
     "a cell for another": (r) => (r.cells[0] = r.cells[1]),
     "a cell too many": (r) => r.cells.push({ ...r.cells[0], scenario: labels.length + 1 }),
+    "missing smoke": (r) => r.own.pop(),
     "older pins": (r) => (r.pins.sources.java.sdk = "docusign-esign-java 6.3.0"),
     "other tests in its pins": (r) => (r.pins.sources.node.tests[2] = []),
     "a source less": (r) => r.sources.pop(),
@@ -250,7 +254,8 @@ test("only a full run of the pins reaches the matrix", () => {
 });
 
 test("a result from a named image, or of a part, isn't a full run", () => {
-  const all = { languages: LANGUAGES };
+  const all = { languages: [...LANGUAGES, ...CLIENTS] };
+  assert.equal(kindOf({ languages: LANGUAGES }), "partial");
   assert.equal(kindOf(all), "full");
   assert.equal(kindOf({ ...all, named: true }), "partial");
   assert.equal(kindOf({ ...all, scenario: 3 }), "partial");
@@ -322,7 +327,7 @@ test("a Node-only report finds a wrong Node cell, and ignores the other language
   assert.notDeepEqual(node(report(["node"], { kind: "weekly" })).problems, []);
   assert.notDeepEqual(node(report(["node"], { mode: "prod" })).problems, []);
   assert.throws(() => check(report(["node"]), { matrix, pins }), /release or languages/);
-  assert.throws(() => check(report(["node"]), { languages: ["ruby"], matrix, pins }), /no such language/);
+  assert.throws(() => check(report(["node"]), { languages: ["unknown"], matrix, pins }), /no such language/);
 });
 
 test("CI compares the Node cells already published", () => {

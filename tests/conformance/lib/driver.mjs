@@ -1,7 +1,8 @@
 // Runs a language's driver, which calls one of DocuSign's examples.
 
 import { BASE_PATH } from "./api.mjs";
-import { run } from "./command.mjs";
+import { HOSTS } from "./network.mjs";
+import { dialogue, run } from "./command.mjs";
 import { answerOf, linksOf, PEOPLE, RETURN } from "./scenarios.mjs";
 import { keep, keepLink } from "./secrets.mjs";
 
@@ -14,6 +15,10 @@ export function driverOf(container, scenario, { account, token, log, returnUrl =
   return async (input, bearer = token) => {
     const page = { account, basePath: BASE_PATH, returnUrl };
     const all = { ...page, ...PEOPLE, ...input };
+    if (scenario === "smoke") {
+      const settings = JSON.stringify({ ...all, oauth: HOSTS[0] });
+      return dialogue("docker", ["exec", "-i", container, "smoke", settings], timeout);
+    }
     if (scenario === 20) all.host = HOST;
     log(`driver ${scenario}`);
     if (input.accessCode) {

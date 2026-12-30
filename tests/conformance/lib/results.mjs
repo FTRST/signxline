@@ -31,7 +31,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { LANGUAGES, parsePins } from "./pins.mjs";
+import { CLIENTS, LANGUAGES, parsePins } from "./pins.mjs";
 
 export const SCENARIOS = [
   "Embedded signing", "Signing via email", "Send binary documents", "List envelopes", "Envelope info",
@@ -49,7 +49,10 @@ export const SCENARIOS = [
 export const PUBLISHED = 28;
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
-export const OWN = { settings: "Account settings (signxline's own check)" };
+export const OWN = {
+  settings: { title: "Account settings (signxline's own check)", languages: LANGUAGES },
+  smoke: { title: "SDK smoke test", languages: CLIENTS },
+};
 // The scenario whose envelope or template each of these uses.
 export const USES = { 4: 1, 5: 1, 6: 2, 7: 2, 8: 2, 9: 10, 12: 10, 16: 15, 30: 29, 31: 29, 32: 29 };
 // Examples with upstream tests, and those repeated for both seal levels.
@@ -104,7 +107,7 @@ export function kindOf({ languages, scenario, named, standIn, weekly }) {
   if (weekly || standIn) {
     return weekly ? "weekly" : "stand_in";
   }
-  const all = LANGUAGES.every((language) => languages.includes(language));
+  const all = [...LANGUAGES, ...CLIENTS].every((language) => languages.includes(language));
   return all && !scenario && !named ? "full" : "partial";
 }
 
@@ -258,13 +261,14 @@ function cellProblems(report, languages) {
 }
 
 // What is wrong with our own checks in these languages: each once, and passed.
-function ownProblems(report, languages) {
-  return Object.entries(OWN).flatMap(([check, name]) => languages.flatMap((language) => {
+export function ownProblems(report, languages) {
+  return Object.entries(OWN).flatMap(([check, { title, languages: supported }]) => languages.flatMap((language) => {
+    if (!supported.includes(language)) return [];
     const found = list(report.own).filter((own) => own?.check === check && own?.language === language);
     const [own] = found;
     const passed = found.length === 1 && own.result === "pass" && list(own.runs).length === 1 &&
       own.runs[0].result === "pass" && isLog(own.runs[0].log);
-    return passed ? [] : [`${name}, ${language}: ${own ? "didn't pass" : "not in the report"}`];
+    return passed ? [] : [`${title}, ${language}: ${own ? "didn't pass" : "not in the report"}`];
   }));
 }
 
@@ -308,7 +312,7 @@ function heading(report, pins) {
 // What the marked block of the matrix gets. Only a full run of the pins gives
 // it, and the same report always the same.
 export function toMatrix(report, pins = ownPins()) {
-  const problems = notFull(report, pins);
+  const problems = [...notFull(report, pins), ...ownProblems(report, [...LANGUAGES, ...CLIENTS])];
   if (problems.length > 0) {
     throw new Error(`not a full run of the pins:\n  ${problems.join("\n  ")}`);
   }
@@ -380,11 +384,12 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (!release && !languages?.length) {
     throw new Error("check needs release or languages");
   }
-  const unknown = list(languages).find((language) => !LANGUAGES.includes(language));
+  const unknown = list(languages).find((language) => ![...LANGUAGES, ...CLIENTS].includes(language));
   if (unknown) {
     throw new Error(`no such language: ${unknown}`);
   }
-  const wanted = release ? LANGUAGES : languages;
+  const selected = release ? [...LANGUAGES, ...CLIENTS] : languages;
+  const wanted = selected.filter(language => LANGUAGES.includes(language));
   const problems = release ? notFull(report, pins) : cellProblems(report, wanted);
   if (!release && !["full", "partial"].includes(report.kind)) {
     problems.push(`a ${report.kind} report isn't compared with the matrix`);
@@ -392,7 +397,13 @@ export function check(report, { release, languages, folder, matrix = readFileSyn
   if (!release && report.mode !== "dev") {
     problems.push(`a report of the mode ${report.mode} isn't compared with the matrix`);
   }
-  problems.push(...ownProblems(report, wanted));
+  problems.push(...ownProblems(report, selected));
+  for (const language of selected.filter(language => CLIENTS.includes(language))) {
+    const sdk = pins.clients[language].sdk;
+    if (report.pins?.clients?.[language]?.sdk !== sdk || !matrix.includes("`" + sdk + "`")) {
+      problems.push(language + ": report and matrix must name " + sdk);
+    }
+  }
   const said = table(matrix);
   if (release && said.size === 0) {
     problems.push("the matrix holds no full run yet");

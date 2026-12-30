@@ -180,3 +180,38 @@ export async function isPodman() {
   podman ??= /podman/i.test(await docker(["--version"], { timeout: 5000 }));
   return podman;
 }
+
+// Each line waits for the harness to check it before the client goes on.
+export async function* dialogue(program, args, timeout = 300_000) {
+  const child = start(program, args);
+  const closed = new Promise(resolve => {
+    child.on("error", () => resolve(null));
+    child.on("close", resolve);
+  });
+  // Neither a backtrace nor a malformed line belongs in a log.
+  child.stderr.resume();
+  const timer = setTimeout(() => terminate(child), timeout);
+  try {
+    let pending = "";
+    for await (const chunk of child.stdout.setEncoding("utf8")) {
+      pending += chunk;
+      while (pending.includes("\n")) {
+        const end = pending.indexOf("\n");
+        let answer;
+        try {
+          answer = JSON.parse(pending.slice(0, end));
+        } catch {
+          throw new Error("invalid smoke response");
+        }
+        pending = pending.slice(end + 1);
+        yield answer;
+        if (!answer?.done) child.stdin.write("ok\n");
+      }
+    }
+    if (pending || await closed !== 0) throw new Error("smoke client stopped");
+  } finally {
+    clearTimeout(timer);
+    if (running.has(child)) terminate(child);
+    await closed;
+  }
+}

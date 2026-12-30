@@ -135,6 +135,18 @@ services:
       - ${RUN_DIR}/trust:/trust:ro,z
       - ./node:/harness:ro,z
       - build-node:/build
+  php:
+    <<: *runner
+    profiles: [php]
+    image: ${RUN_PHP_IMAGE:-none}
+    volumes:
+      - ${RUN_DIR}/trust:/trust:ro,z
+  ruby:
+    <<: *runner
+    profiles: [ruby]
+    image: ${RUN_RUBY_IMAGE:-none}
+    volumes:
+      - ${RUN_DIR}/trust:/trust:ro,z
   python:
     <<: *runner
     profiles: [python]

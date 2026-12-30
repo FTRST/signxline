@@ -42,9 +42,9 @@ export async function runParts(cells, level, perform, progress) {
 }
 
 // The checks of our own that a run has.
-export function ownOf(scenario, prod) {
-  if (scenario) return Object.hasOwn(OWN, scenario) ? [scenario] : [];
-  return prod ? [] : Object.keys(OWN);
+export function ownOf(scenario, prod, language = "node") {
+  return prod ? [] : Object.keys(OWN).filter(check =>
+    (!scenario || scenario === check) && OWN[check].languages.includes(language));
 }
 
 // They come after the examples, as they change the account.

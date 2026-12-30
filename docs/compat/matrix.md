@@ -153,6 +153,11 @@ web app. C# attempts to parse an absent rate-limit reset header during
 lookup, before it checks for null. The table below records only the last
 full run and can predate these scenarios.
 
+## SDK smoke tests
+
+The harness also runs its own smoke test with PHP `docusign/esign-client 10.0.0`
+and Ruby `docusign_esign 8.0.0`. These checks appear separately in the report.
+
 ## DocuSign's example programs
 
 The harness runs 33 scenarios in Node, Python, Java and C# with DocuSign's
