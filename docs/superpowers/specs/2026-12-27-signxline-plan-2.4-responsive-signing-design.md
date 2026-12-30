@@ -873,8 +873,8 @@ each of the first eight. What changed:
     schema for the `{}` answer; §6 no longer says the pages show another
     signer's values.
 
-The migration is planned as `0030_reflow.sql`: Plan 3.1 (#121) takes 0029
-and merges first. A follow-up issue asks that the 100,000-element limit be
+The migration is `0030_reflow.sql`: Plan 3.1 (#121) took 0029 and merged
+first (§12.4). A follow-up issue asks that the 100,000-element limit be
 counted while the document is built.
 
 ### 12.3 The maintainer's second review of PR #124 (2026-12-30)
@@ -909,6 +909,24 @@ for four more changes, with a test for the last three:
    quote, comment, `url(…)` or bracket that is never closed, or a bracket
    closed by another kind, is refused. Test:
    `styles_are_tokenized_as_css_tokenizes_them`.
+
+### 12.4 The maintainer's third review of PR #124 (2026-12-30)
+
+The review of commit `4808fa1` found the four points fixed and asked for two
+more changes before the merge:
+
+1. **The migration** is `0030_reflow.sql` in both databases: Plan 3.1 (#121)
+   merged with `0029_identity.sql`. The branch took `main` at `ac5f261` in
+   one merge commit, which resolved the migration lists of both drivers.
+2. **`#url(` and `@url(`** (§4.3, D-0241). In CSS, `#url` is a hash and
+   `@url` an at-keyword, so the bracket after them is an ordinary one and a
+   quote inside it opens a string. The style reader took both for a URL;
+   now `url(` is a URL only when neither a name character nor `#` or `@`
+   comes before it. `color:#url(a')');display:none` is refused for
+   `display: none`; the review's examples, which end in a string never
+   closed (`…;a:'`), are refused as an unclosed quote. A CSS escape such as
+   `u\72l(` can't make a URL that the reader misses, since a style with a
+   backslash is refused whole. Test: `styles_are_tokenized_as_css_tokenizes_them`.
 
 ## 13. Full-spec pass (2026-12-29)
 

@@ -843,7 +843,9 @@ const FONT_SIZE_WORDS: &[&str] = &[
 /// The declarations of an inline style, split on the `;`s that end one,
 /// as CSS tokenizes them: comments go wherever they are outside a string
 /// and an unquoted `url(…)`, whose quotes and comments are its own text. A
-/// line break ends a string. `None` when a string, comment, `url(…)` or
+/// line break ends a string. After `#` or `@`, `url` is a hash or an
+/// at-keyword, not a function name, so its bracket is an ordinary one
+/// (PR #124 review 3.2). `None` when a string, comment, `url(…)` or
 /// bracket is never closed or a bracket is closed by another kind: such a
 /// style can't be read the way a browser reads it (PR #124 review 2.4).
 fn declarations(style: &str) -> Option<Vec<String>> {
@@ -887,7 +889,7 @@ fn declarations(style: &str) -> Option<Vec<String>> {
                     .iter()
                     .collect::<String>()
                     .eq_ignore_ascii_case("url")
-                && (i == 4 || !ident(chars[i - 5])) =>
+                && (i == 4 || !(ident(chars[i - 5]) || matches!(chars[i - 5], '#' | '@'))) =>
             {
                 cur.push(c);
                 let mut j = i;

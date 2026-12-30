@@ -878,6 +878,29 @@ fn styles_are_tokenized_as_css_tokenizes_them() {
         "<p style=\"x:myurl(a'b);display:none\">x</p>",
         "never closed",
     );
+    // After `#` or `@`, `url` is a hash or an at-keyword: the bracket is an
+    // ordinary one and the quote in it opens a string (PR #124 review 3.2).
+    // The review's examples end in a string never closed, which is refused
+    // on its own; without that end, `display: none` is what is read.
+    for style in [
+        "color:#url(a')');display:none;a:'",
+        "color:@url(a')');display:none;a:'",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "never closed",
+        );
+    }
+    for style in [
+        "color:#url(a')');display:none",
+        "color:@url(a')');display:none",
+        "color:#URL(a')');display:none",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "The style display: none",
+        );
+    }
     shown("<p style=\"background:url('a;b');color:red\">x</p>");
     shown("<p style=\"background:url(a/*b*/c);color:red\">x</p>");
     shown("<p style=\"font-family:'a)b';color:rgb(0,0,0)\">x</p>");

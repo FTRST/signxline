@@ -37,7 +37,7 @@
 ### Task 1: The migration
 
 **Files:**
-- Create: `crates/signxline-store/migrations/sqlite/<next>_reflow.sql`, `crates/signxline-store/migrations/postgres/<next>_reflow.sql` (now `0029_reflow.sql`, after Plan 2.1's `0027_templates.sql` and Plan 3.2's `0028_rights.sql` merged; renumbered again at merge time if another migration lands first)
+- Create: `crates/signxline-store/migrations/sqlite/<next>_reflow.sql`, `crates/signxline-store/migrations/postgres/<next>_reflow.sql` (now `0030_reflow.sql`, after Plan 2.1's `0027_templates.sql`, Plan 3.2's `0028_rights.sql` and Plan 3.1's `0029_identity.sql` merged)
 - Modify: `CHANGELOG.md` ("Upgrade"), `crates/signxline-store/src/storetest/` (migration cases)
 - Test: storetest cases in `crates/signxline-store/src/storetest/`
 

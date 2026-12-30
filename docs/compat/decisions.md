@@ -3190,6 +3190,8 @@ explicit opt-out.
   read as CSS tokenizes it: a `/*` or `;` inside a quoted string or an
   unquoted `url(…)` neither starts a comment nor ends a declaration, a quote
   inside an unquoted `url(…)` is text, and comments count inside brackets.
+  The word `url` after `#` or `@` is a hash or an at-keyword in CSS, not a
+  function name, so the bracket after it is an ordinary one.
   A style with a quote, comment, `url(…)` or bracket that is never closed,
   a bracket closed by another kind, or a line break inside a string is
   refused, since a browser would read the rest differently. A style value that could
