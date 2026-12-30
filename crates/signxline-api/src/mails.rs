@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use signxline_core::mail::MailKind;
-use signxline_store::{Account, EnvelopeRow, RecipientRow, Tx};
+use signxline_store::{Account, EnvelopeRow, MailTarget, Member, RecipientRow, StoreError, Tx};
 use time::OffsetDateTime;
 
 use crate::envelopes::store_error;
@@ -112,6 +112,49 @@ pub async fn record_mail(
         now,
         client_ip: None,
     };
+    if mail.envelope.status.is_open() {
+        crate::signing_groups::holds(tx, &target, false).await?;
+    }
     let event = (audit_effect(action, details), mail.envelope.status);
     append_audit(tx, &target, vec![event]).await
+}
+
+/// Expand a recipient. Void and decline also need the invitation history.
+pub fn mail_targets(r: &RecipientRow, members: &[Member], kind: MailKind) -> Vec<MailTarget> {
+    use signxline_core::envelope::RecipientStatus;
+    let guid = r.recipient_id_guid;
+    let Some(group) = &r.group else {
+        return vec![MailTarget::Recipient(guid)];
+    };
+    let except = match kind {
+        MailKind::Completed => None,
+        MailKind::NotSent | MailKind::NoMatch => return vec![],
+        _ if !r.kind.can_act() => return vec![],
+        MailKind::Declined if r.status == RecipientStatus::Declined => {
+            group.holder.as_ref().map(|m| m.id)
+        }
+        MailKind::Invitation | MailKind::Reminder | MailKind::Warning
+            if !matches!(r.status, RecipientStatus::Sent | RecipientStatus::Delivered) =>
+        {
+            return vec![];
+        }
+        _ => None,
+    };
+    members
+        .iter()
+        .filter(|m| Some(m.id) != except)
+        .map(|m| MailTarget::Member(guid, m.id))
+        .collect()
+}
+
+pub(crate) async fn targets(
+    tx: &mut dyn Tx,
+    r: &RecipientRow,
+    kind: MailKind,
+) -> Result<Vec<MailTarget>, StoreError> {
+    let members = match r.group_id() {
+        Some(id) => tx.mail_members(id, None).await?,
+        None => Vec::new(),
+    };
+    Ok(mail_targets(r, &members, kind))
 }

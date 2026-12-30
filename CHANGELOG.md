@@ -45,8 +45,20 @@ The desktop app has versions and releases of its own.
 - The operator can't set a password of less than six characters any more. Existing
   passwords stay valid, and a seed file that holds one can run again.
 
+- **Brands and signing groups: stop all servers and workers for their migration.**
+  An older server doesn't know a group as a recipient and would write to an empty
+  address. Take a backup first; older versions refuse to start afterwards.
+- An envelope or template with a `brandId` that the account doesn't have is now
+  refused. Until now the field was ignored.
+
 ### Added
 
+- **Brands.** Give mails and the signing page your name, logo and colours.
+  Add links and landing pages to the signing page. Choose a brand for one
+  envelope, a template or the whole account.
+- **Signing groups.** Send to a team, and any one member signs. Each member gets
+  a link of their own, and one at a time can have the documents open. The
+  certificate names the member who signed.
 - The PHP and Ruby SDKs are tested against signxline, and so are DocuSign's
   template examples in Node, Python, Java and C#.
 - **Sign in with your own login provider.** People can use your organisation's OpenID

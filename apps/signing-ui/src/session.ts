@@ -54,7 +54,7 @@ function show(next: State) {
     }
   }
   const retryable = next.step === "problem" && ["offline", "too_many", "fault"].includes(next.problem ?? "");
-  const terminal = !LIVE.includes(next.step) && !["checking", "waiting", "locked"].includes(next.step)
+  const terminal = !LIVE.includes(next.step) && !["checking", "held", "waiting", "locked"].includes(next.step)
     && !retryable;
   if (draft.size && (terminal || next.redirect)) {
     destination = next.redirect;
@@ -89,7 +89,8 @@ const fail = (problem: Problem) => show({ step: "problem", problem });
 function ending(error: unknown): State | undefined {
   const { code, redirect } = error instanceof ApiError ? error : new ApiError("fault");
   if (code === "session_over") {
-    return { step: "over", redirect };
+    const expired = state.value.step === "checking" || overdue(state.value);
+    return { step: "over", redirect, timeoutPage: expired ? state.value.timeoutPage : undefined, brand: state.value.brand };
   }
   if (code === "no_cookie") {
     // It was set a moment ago, or this is a reload, perhaps in another browser.
@@ -264,7 +265,7 @@ function leave(): Promise<void> {
     }
     // Only at the host's own step it says who was to come.
     const { step, inPerson } = state.value;
-    return { step: step === "read_only" ? "done" : "later", inPerson };
+    return { ...next, step: step === "read_only" ? "done" : "later", inPerson };
   });
 }
 
@@ -275,7 +276,7 @@ function leave(): Promise<void> {
  */
 async function expire(): Promise<void> {
   const end = answered.value.received + (state.value.idleSeconds ?? 0) * 1000 + 1000;
-  show({ step: "checking" });
+  show({ step: "checking", timeoutPage: state.value.timeoutPage, brand: state.value.brand });
   if (end > Date.now()) {
     await new Promise((resolve) => setTimeout(resolve, end - Date.now()));
   }

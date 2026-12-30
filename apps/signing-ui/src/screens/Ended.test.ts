@@ -36,3 +36,12 @@ test("a second tap says nothing before the answer", async () => {
   expect(place.querySelector('[role="alert"]')).toBeNull();
   expect(calls).toHaveLength(2);
 });
+
+test("a group member can retry without a new link", async () => {
+  const state = { step: "held", idleSeconds: 1200 } as const;
+  const { place } = await openApp("/s/t", opened(state), { body: state }, { body: at("overview") });
+  await press(place, t("waiting.again"));
+  expect(place.querySelector('[role="alert"]')?.textContent).toBe(t("held.still"));
+  await press(place, t("waiting.again"));
+  expect(place.querySelector("h1")?.textContent).toBe(t("overview.title"));
+});

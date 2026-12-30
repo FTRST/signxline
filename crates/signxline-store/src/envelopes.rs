@@ -40,6 +40,8 @@ impl Viewer {
 /// starts at 1 whatever the row says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvelopeRow {
+    pub brand: Option<crate::BrandId>,
+    pub brand_locked: bool,
     pub id: EnvelopeId,
     pub account_id: AccountId,
     pub sender_user_id: UserId,
@@ -232,6 +234,7 @@ pub(crate) fn source_from_db(
 /// lock are not here, so that no write of an earlier read puts old ones back.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecipientRow {
+    pub group: Option<GroupPlace>,
     pub envelope_id: EnvelopeId,
     pub recipient_id: u32,
     pub recipient_id_guid: RecipientIdGuid,
@@ -286,6 +289,62 @@ pub struct Host {
     /// but clears them when it ends the recipient's sessions.
     pub handed_at: Option<OffsetDateTime>,
     pub confirmed_at: Option<OffsetDateTime>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct GroupPlace {
+    pub id: crate::SigningGroupId,
+    pub name: String,
+    pub hold: u32,
+    pub holder: Option<crate::Member>,
+    /// Whether the last check found a session that still counts.
+    pub active: bool,
+    pub members: Option<Vec<crate::Member>>,
+}
+
+pub struct Person<'a> {
+    pub name: &'a str,
+    pub email: &'a str,
+}
+impl<'a> From<&'a crate::Member> for Person<'a> {
+    fn from(m: &'a crate::Member) -> Self {
+        Self {
+            name: &m.name,
+            email: &m.email,
+        }
+    }
+}
+impl RecipientRow {
+    pub fn group_id(&self) -> Option<crate::SigningGroupId> {
+        self.group.as_ref().map(|g| g.id)
+    }
+    pub fn is_filled(&self) -> bool {
+        self.group.is_some() || (!self.name.trim().is_empty() && !self.email.is_empty())
+    }
+    pub fn incomplete_role(&self, slot: Option<u32>) -> bool {
+        self.role_name.is_some()
+            && !self.is_filled()
+            && (self.name.trim().is_empty()
+                || (self.host.is_none() && slot != Some(self.recipient_id)))
+    }
+
+    pub fn person(&self) -> Person<'_> {
+        if self.kind != RecipientKind::CarbonCopy
+            && let Some(group) = &self.group
+            && (group.active
+                || matches!(
+                    self.status,
+                    RecipientStatus::Completed | RecipientStatus::Declined
+                ))
+            && let Some(holder) = &group.holder
+        {
+            return holder.into();
+        }
+        Person {
+            name: &self.name,
+            email: &self.email,
+        }
+    }
 }
 
 impl fmt::Debug for RecipientRow {
@@ -633,6 +692,7 @@ mod tests {
     fn recipient_debug_hides_personal_data() {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
+            group: None,
             template_required: None,
             envelope_id: EnvelopeId(Uuid::nil()),
             recipient_id: 1,

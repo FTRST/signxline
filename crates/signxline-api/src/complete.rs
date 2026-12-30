@@ -397,6 +397,9 @@ pub async fn complete(
                     "audit write failed"
                 )
             }
+            crate::signing_groups::freeze(&mut *tx, &t)
+                .await
+                .map_err(|_| anyhow::anyhow!("group snapshot"))?;
             queue(&mut *tx, &t, &input).await?;
             crate::connect::enqueue(
                 &mut *tx,
@@ -547,7 +550,7 @@ pub fn download_token(ring: &KeyRing, account: &Account, id: Uuid) -> Result<Str
 /// Whether they get the completed files by mail. A guest who signed in person
 /// may have given no address.
 pub(crate) fn gets_copy(r: &RecipientRow) -> bool {
-    r.client_user_id.is_none() && !r.email.is_empty()
+    r.client_user_id.is_none() && (r.group.is_some() || !r.email.is_empty())
 }
 
 async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
@@ -558,21 +561,16 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
             address: input.sender.email.clone(),
         },
     );
-    let recipients = input
-        .fresh
-        .recipients
-        .iter()
-        .filter(|r| gets_copy(r))
-        .map(|r| {
-            (
-                MailTarget::Recipient(r.recipient_id_guid),
-                DownloadTarget::Recipient {
-                    guid: r.recipient_id_guid,
-                    version: r.link_version,
-                },
-            )
-        });
-    for (to, target) in std::iter::once(sender).chain(recipients) {
+    let mut deliveries = vec![sender];
+    for r in input.fresh.recipients.iter().filter(|r| gets_copy(r)) {
+        for to in crate::mails::targets(tx, r, MailKind::Completed).await? {
+            deliveries.push((
+                to,
+                DownloadTarget::recipient(r.recipient_id_guid, r.link_version, to.member()),
+            ));
+        }
+    }
+    for (to, target) in deliveries {
         let id = Uuid::new_v4();
         let token = download_token(&t.state.oauth.keyring, t.account(), id)?;
         tx.insert_download_link(&DownloadLink {
@@ -714,6 +712,8 @@ async fn prepare(
                 rgba,
             });
         }
+        let person = r.person();
+        let (name, email) = (person.name.to_owned(), person.email.to_owned());
         let host = r.host.map(|h| cert::Host {
             name: h.name,
             email: h.email,
@@ -722,8 +722,9 @@ async fn prepare(
         });
         facts.recipients.push(cert::Recipient {
             host,
-            name: r.name,
-            email: r.email,
+            name,
+            email,
+            group: r.group.map(|g| g.name),
             role: r.kind.as_str().into(),
             identification,
             delivery_ip: r.delivery_ip,
@@ -1796,13 +1797,14 @@ fn trial_reservation(base: u32, workers: usize) -> (usize, u32) {
 
 /// What a field of this type gets from the person or the day.
 fn own_value(kind: TabType, r: &RecipientRow, printed: &str) -> String {
+    let r = r.person();
     let mut words = r.name.split_whitespace();
     let first = words.next().unwrap_or_default();
     match kind {
-        TabType::FullName => r.name.clone(),
+        TabType::FullName => r.name.to_owned(),
         TabType::FirstName => first.into(),
         TabType::LastName => words.next_back().unwrap_or_default().into(),
-        TabType::EmailAddress => r.email.clone(),
+        TabType::EmailAddress => r.email.to_owned(),
         _ => printed.to_owned(),
     }
 }
@@ -1923,8 +1925,9 @@ async fn run_trial(
     }
     for r in &mut f.recipients {
         let host = r.host.as_ref();
-        if !printable(&r.name)
-            || !printable(&r.email)
+        if !printable(r.person().name)
+            || !printable(r.person().email)
+            || r.group.as_ref().is_some_and(|g| !printable(&g.name))
             || host.is_some_and(|h| !printable(&h.name) || !printable(&h.email))
         {
             return Err(invalid(first));

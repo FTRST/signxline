@@ -434,6 +434,10 @@ async fn add_member(store: &dyn Store, user: UserId, account: AccountId, role: B
 }
 
 impl Env {
+    pub fn sqlite_path(&self) -> PathBuf {
+        self._dir.path().join("db.sqlite")
+    }
+
     /// A further user, active, with no membership yet.
     pub async fn add_user(&self, name: &str, email: &str) -> User {
         add_user(&*self.store, name, email).await
@@ -1772,6 +1776,8 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     recipient_view(token_hash: [u8; 32]) -> Result<Option<RecipientViewRow>, StoreError>;
     open_recipient_view(token_hash: [u8; 32], session: Uuid, secret_hash: [u8; 32], now: OffsetDateTime) -> Result<ViewUse, StoreError>;
     signing_session(id: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
+    enter_hold(grant:&SessionGrant,idle:StdDuration,now:OffsetDateTime)->Result<signxline_store::Hold,StoreError>;
+    challenge_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     granted_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     host_session(grant: &SessionGrant, idle: StdDuration, now: OffsetDateTime) -> Result<Option<SigningSessionRow>, StoreError>;
     hand_over(grant: &SessionGrant, session: Uuid, secret_hash: [u8; 32], idle: StdDuration, now: OffsetDateTime) -> Result<Option<(SigningSessionRow, RecipientAt)>, StoreError>;
@@ -1802,7 +1808,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
     drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
-    invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
+    invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<(RecipientIdGuid,Option<MemberId>)>, StoreError>;
     delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;
 }
 
@@ -2249,11 +2255,13 @@ pub async fn signer_writer(
     };
     tx.commit().await.unwrap();
     let grant = SessionGrant {
+        member: None,
+        hold: None,
         session: session.id,
         secret_hash,
         at,
     };
-    signxline_api::write::Writer::recipient(e.a.clone(), e.sender_a.id, grant, &row.name)
+    signxline_api::write::Writer::recipient(e.a.clone(), e.sender_a.id, grant, row.person())
 }
 
 /// The token of a new link of the recipient.
@@ -2261,6 +2269,7 @@ pub async fn link(e: &Env, row: &RecipientRow) -> String {
     let token = random::token().expose().to_owned();
     let mut tx = e.store.begin().await.unwrap();
     tx.insert_signing_link(&SigningLinkRow {
+        member: None,
         token_hash: random::hash(&token),
         guid: row.recipient_id_guid,
         link_version: row.link_version,
@@ -2336,4 +2345,25 @@ oidc_attempt_matches(state:[u8;32], request:[u8;32], pre:[u8;32]) -> Result<bool
 console_expiry(request:[u8;32], pre:[u8;32]) -> Result<Option<OffsetDateTime>, StoreError>;
 put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], until:OffsetDateTime) -> Result<(), StoreError>;
 take_oidc_attempt(state:[u8;32], pre:[u8;32], now:OffsetDateTime) -> Result<Option<[u8;32]>, StoreError>;
+}
+use signxline_store::{Brand, BrandDefaults, BrandId, BrandKind};
+forward_tx! {BrandTx,
+brands(account:AccountId)->Result<Vec<Brand>,StoreError>;
+brand(account:AccountId,id:BrandId)->Result<Option<Brand>,StoreError>;
+save_brand(lock:&RightsLock,b:&Brand)->Result<(),StoreError>;
+delete_brand(lock:&RightsLock,id:BrandId)->Result<(),StoreError>;
+brand_defaults(account:AccountId)->Result<BrandDefaults,StoreError>;
+set_brand_default(lock:&RightsLock,kind:BrandKind,id:Option<BrandId>)->Result<(),StoreError>;
+}
+use signxline_store::{Member, MemberId, SigningGroup, SigningGroupId};
+forward_tx! {SigningGroupTx,
+sync_holds(envelope:EnvelopeId,idle:StdDuration,now:OffsetDateTime)->Result<Vec<(u32,bool)>,StoreError>;
+freeze_members(guid:RecipientIdGuid,members:&[Member])->Result<(),StoreError>;
+signing_groups(account:AccountId,with_members:bool)->Result<Vec<SigningGroup>,StoreError>;
+signing_group(account:AccountId,id:SigningGroupId)->Result<Option<SigningGroup>,StoreError>;
+save_signing_group(lock:&RightsLock,g:&SigningGroup)->Result<Option<SigningGroupId>,StoreError>;
+delete_signing_group(lock:&RightsLock,id:SigningGroupId)->Result<bool,StoreError>;
+waiting_for(account:AccountId,id:SigningGroupId)->Result<bool,StoreError>;
+mail_members(group:SigningGroupId,member:Option<MemberId>)->Result<Vec<Member>,StoreError>;
+member(id:MemberId)->Result<Option<Member>,StoreError>;
 }

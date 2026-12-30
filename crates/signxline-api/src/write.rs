@@ -302,15 +302,20 @@ impl Writer {
         self.viewer
     }
 
-    /// The recipient `name` who signs in the session of `grant` an envelope
+    /// The recipient who signs in the session of `grant` an envelope
     /// that `sender` sent.
-    pub fn recipient(account: Account, sender: UserId, grant: SessionGrant, name: &str) -> Writer {
+    pub fn recipient(
+        account: Account,
+        sender: UserId,
+        grant: SessionGrant,
+        person: signxline_store::Person<'_>,
+    ) -> Writer {
         Writer {
             account,
             viewer: Viewer::new(sender, false),
             actor: Actor::Recipient {
                 guid: grant.at.guid,
-                name: name.to_owned(),
+                name: person.name.to_owned(),
             },
             check: None,
             bulk: false,
@@ -487,6 +492,7 @@ pub struct Fresh {
 /// What a signer may be told, by the first steps of the spec's table (Plan 1.5
 /// spec §6). Until they have given the code, nothing of the envelope is in it.
 pub enum SignerView {
+    Held,
     /// It isn't their turn: someone was put before them.
     Waiting,
     /// The session has not given the access code.
@@ -671,6 +677,25 @@ impl Fresh {
         };
         let tx = target.state.store.begin().await.map_err(store_error)?;
         let mut tx = crate::timers::enter(tx, target.state, &grant.at).await?;
+        if grant.member.is_some() && grant.hold.is_none() {
+            let session = tx
+                .challenge_session(grant, target.state.session_idle, target.now)
+                .await
+                .map_err(store_error)?
+                .ok_or(WriteError::SessionOver)?;
+            let view = if session.access_ok {
+                SignerView::Held
+            } else {
+                SignerView::AccessCode {
+                    locked_until: tx
+                        .code_locked_until(&grant.at, target.now)
+                        .await
+                        .map_err(store_error)?,
+                }
+            };
+            tx.commit().await.map_err(store_error)?;
+            return Ok(view);
+        }
         if check_host(&mut *tx, target, grant).await? {
             let fresh = Fresh::read_held(&mut *tx, target).await?;
             let row = signer_row(&fresh, grant)?;
@@ -1180,6 +1205,8 @@ pub struct Change<T> {
     /// The new state. The status, routing order and times of every
     /// recipient's row come from here, an added one's too.
     pub state: EnvelopeState,
+    /// The new brand and its lock, when one of them changes.
+    pub(crate) brand: Option<(signxline_store::BrandId, bool)>,
     /// The new subject, when it changes. The core does not know it.
     pub(crate) email_subject: Option<String>,
     /// The new blurb, when it changes.
@@ -1311,6 +1338,7 @@ impl<T> Change<T> {
             events: effects.into_iter().map(|e| (e, status)).collect(),
             several: false,
             state,
+            brand: None,
             email_subject: None,
             email_blurb: None,
             transform_pdf_fields: false,
@@ -1344,6 +1372,7 @@ impl<T> Change<T> {
             events: self.events,
             several: self.several,
             state: self.state,
+            brand: self.brand,
             email_subject: self.email_subject,
             email_blurb: self.email_blurb,
             transform_pdf_fields: self.transform_pdf_fields,
@@ -1532,6 +1561,7 @@ impl<T> Change<T> {
         if self.notice.is_some()
             || self.access.is_some()
             || self.definition.is_some()
+            || self.brand.is_some()
             || self.email_subject.is_some()
             || self.email_blurb.is_some()
             || self.transform_pdf_fields
@@ -1670,6 +1700,10 @@ impl<T> Change<T> {
         row.voided_at = state.status_times.voided;
         row.current_routing_order = state.current_routing_order;
         row.voided_reason = state.voided_reason.clone();
+        if let Some((id, lock)) = self.brand {
+            row.brand = Some(id);
+            row.brand_locked = lock;
+        }
         if let Some(subject) = &self.email_subject {
             row.email_subject = subject.clone();
         }
@@ -1951,11 +1985,94 @@ where
     }
 }
 
+async fn check_groups(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    fresh: &Fresh,
+    envelope: &EnvelopeRow,
+    recipients: &mut RecipientWrites,
+    removed: &[u32],
+    slot: Option<u32>,
+) -> Result<(), ApiError> {
+    let sending_now = fresh.envelope.status == EnvelopeStatus::Created && envelope.status.is_open();
+    if !fresh
+        .recipients
+        .iter()
+        .chain(&recipients.inserted)
+        .chain(&recipients.updated)
+        .any(|r| r.group.is_some())
+    {
+        return Ok(());
+    }
+    let updated: BTreeSet<_> = recipients.updated.iter().map(|r| r.recipient_id).collect();
+    let unchanged = fresh
+        .recipients
+        .iter()
+        .filter(|old| !removed.contains(&old.recipient_id) && !updated.contains(&old.recipient_id));
+    crate::signing_groups::unique(
+        unchanged
+            .clone()
+            .chain(&recipients.updated)
+            .chain(&recipients.inserted),
+    )?;
+    if sending_now {
+        for id in unchanged.filter_map(RecipientRow::group_id) {
+            crate::signing_groups::lookup(tx, state, envelope.account_id, id, true)
+                .await?
+                .map_err(crate::signing_groups::bad_group)?;
+        }
+    }
+    for row in recipients
+        .updated
+        .iter_mut()
+        .chain(&mut recipients.inserted)
+    {
+        let old = fresh
+            .recipients
+            .iter()
+            .find(|r| r.recipient_id == row.recipient_id);
+        let switched = old.and_then(RecipientRow::group_id) != row.group_id();
+        if switched && old.is_some_and(|r| r.completed_at.is_some() || r.declined_at.is_some()) {
+            return Err(ApiError::RecipientUpdateFailed);
+        }
+        if row.group.is_some()
+            && (!row.email.is_empty()
+                || row.client_user_id.is_some()
+                || row.host.is_some()
+                || slot == Some(row.recipient_id))
+        {
+            return Err(crate::signing_groups::bad_group(
+                "Incompatible recipient fields.",
+            ));
+        }
+        if sending_now || switched {
+            crate::signing_groups::resolve(
+                tx,
+                state,
+                envelope.account_id,
+                row,
+                envelope.status.is_open(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn send_refusal(
     tx: &mut dyn Tx,
+    state: &ApiState,
     lock: &signxline_store::RightsLock,
     sender: UserId,
+    rows: &[RecipientRow],
 ) -> Result<Option<&'static str>, ApiError> {
+    for id in rows.iter().filter_map(RecipientRow::group_id) {
+        if let Err(reason) =
+            crate::signing_groups::lookup(tx, state, lock.account(), id, true).await?
+        {
+            return Ok(Some(reason));
+        }
+    }
     Ok(
         match tx
             .rights_of(lock, sender, sender)
@@ -2206,6 +2323,27 @@ where
         Held::default()
     };
     let mut change = f(&fresh, &held)?;
+    if let Some((id, _)) = change.brand {
+        crate::brands::validate(&mut *tx, account, id).await?;
+    }
+    // The account disclosure or company may change without an envelope edit.
+    if let Some(signing) = &change.signing
+        && let Some(accepted) = &signing.recipient.disclosure
+        && fresh
+            .recipients
+            .iter()
+            .any(|r| r.recipient_id == signing.recipient.recipient_id && r.disclosure.is_none())
+    {
+        let lang = accepted["language"].as_str().ok_or(WriteError::Lost)?;
+        let d = crate::disclosure::in_language(&mut *tx, account, lang).await?;
+        let shown =
+            crate::disclosure::effective(&mut *tx, target.account(), fresh.envelope.brand, d)
+                .await?;
+        if !shown.required || accepted["hash"] != shown.hash || accepted["company"] != shown.company
+        {
+            return Err(WriteError::Lost);
+        }
+    }
     if let Some(permission) = authority.as_ref().and_then(|h| h.permission) {
         use signxline_store::Permission;
         let needed = if target
@@ -2254,8 +2392,14 @@ where
         && signxline_core::workflow::undispatched(&fresh.state())
     {
         let held = authority.as_ref().ok_or(ApiError::Internal)?;
-        if let Some(reason) =
-            send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id).await?
+        if let Some(reason) = send_refusal(
+            &mut *tx,
+            target.state,
+            held.lock(),
+            fresh.envelope.sender_user_id,
+            &fresh.recipients,
+        )
+        .await?
         {
             cancel_send(&mut *tx, target, &fresh, policy.clone(), reason).await?;
             tx.commit_for(authority.ok_or(ApiError::Internal)?)
@@ -2268,9 +2412,15 @@ where
     if let Some(held) = &authority
         && fresh.envelope.status == EnvelopeStatus::Created
         && change.state.status.is_open()
-        && send_refusal(&mut *tx, held.lock(), fresh.envelope.sender_user_id)
-            .await?
-            .is_some()
+        && send_refusal(
+            &mut *tx,
+            target.state,
+            held.lock(),
+            fresh.envelope.sender_user_id,
+            &[],
+        )
+        .await?
+        .is_some()
     {
         return Err(ApiError::UserLacksPermissions.into());
     }
@@ -2279,19 +2429,22 @@ where
     let envelope = change.envelope(&fresh.envelope, target.now);
     let mut recipients = change.recipients(&fresh.recipients)?;
     let slot = crate::workflow::open_slot(&fresh.steps)?;
+    check_groups(
+        &mut *tx,
+        target.state,
+        &fresh,
+        &envelope,
+        &mut recipients,
+        &change.recipients_removed,
+        slot,
+    )
+    .await?;
     if envelope.status != EnvelopeStatus::Created
         && recipients
             .inserted
             .iter()
             .chain(&recipients.updated)
-            .any(|r| {
-                crate::envelopes::incomplete_role(
-                    &r.role_name,
-                    &r.name,
-                    &r.email,
-                    r.host.is_some() || slot == Some(r.recipient_id),
-                )
-            })
+            .any(|r| r.incomplete_role(slot))
     {
         return Err(ApiError::EnvelopeIsIncomplete.into());
     }
@@ -2677,6 +2830,7 @@ async fn write_people(
             new.recipient_id == row.recipient_id
                 && (new.name != row.name
                     || new.email != row.email
+                    || new.group_id() != row.group_id()
                     || new.client_user_id != row.client_user_id)
         });
         if removed || replaced {
@@ -2687,15 +2841,7 @@ async fn write_people(
                 guid: row.recipient_id_guid,
                 auth_version: row.auth_version,
             };
-            for adoption in tx.adopted_signatures(&at).await.map_err(store_error)? {
-                if let Some(meta) = tx
-                    .get_blob_meta(account, adoption.blob)
-                    .await
-                    .map_err(store_error)?
-                {
-                    images.push(meta);
-                }
-            }
+            images.extend(adopted_images(tx, &at).await?);
             if !removed {
                 continue;
             }
@@ -2707,6 +2853,29 @@ async fn write_people(
         }
     }
     write_recipients(tx, target, gone, recipients).await?;
+    without_row(tx, account, images).await
+}
+
+/// The images of the signatures a recipient has adopted.
+pub(crate) async fn adopted_images(
+    tx: &mut (dyn Tx + '_),
+    at: &RecipientAt,
+) -> Result<Vec<BlobMeta>, ApiError> {
+    let mut images = Vec::new();
+    for adoption in tx.adopted_signatures(at).await.map_err(store_error)? {
+        let meta = tx.get_blob_meta(at.account, adoption.blob).await;
+        images.extend(meta.map_err(store_error)?);
+    }
+    Ok(images)
+}
+
+/// Those of `images` that the store has dropped. Their files may go once the
+/// transaction is committed.
+pub(crate) async fn without_row(
+    tx: &mut (dyn Tx + '_),
+    account: signxline_core::AccountId,
+    images: Vec<BlobMeta>,
+) -> Result<Vec<BlobMeta>, ApiError> {
     let mut discard = Vec::new();
     for meta in images {
         if tx
@@ -3010,7 +3179,7 @@ pub(crate) async fn dispatch_due(
     let fresh = Fresh::read(tx, target).await?;
     let status = fresh.envelope.status;
     let sender = fresh.envelope.sender_user_id;
-    if let Some(reason) = send_refusal(tx, lock, sender).await? {
+    if let Some(reason) = send_refusal(tx, target.state, lock, sender, &fresh.recipients).await? {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
     if policy.manual_hold {
@@ -3090,7 +3259,14 @@ pub(crate) async fn release_due(
 ) -> Result<(), ApiError> {
     let fresh = Fresh::read(tx, target).await?;
     if signxline_core::workflow::undispatched(&fresh.state())
-        && let Some(reason) = send_refusal(tx, lock, fresh.envelope.sender_user_id).await?
+        && let Some(reason) = send_refusal(
+            tx,
+            target.state,
+            lock,
+            fresh.envelope.sender_user_id,
+            &fresh.recipients,
+        )
+        .await?
     {
         return cancel_send(tx, target, &fresh, policy, reason).await;
     }
@@ -3110,6 +3286,18 @@ pub(crate) async fn commit_route(
 ) -> Result<Vec<mail::Mail>, ApiError> {
     if before.is_some_and(|f| f.failed() && f.envelope.status == after.status) {
         return Ok(vec![]);
+    }
+    if envelope.sent_at.is_some() && before.is_none_or(|f| f.envelope.sent_at.is_none()) {
+        crate::signing_groups::sent(tx, target, after.status).await?;
+    }
+    if before.is_some_and(|f| f.recipients.iter().any(|r| r.group.is_some())) {
+        crate::signing_groups::holds(tx, target, false).await?;
+    }
+    if matches!(
+        after.status,
+        EnvelopeStatus::Voided | EnvelopeStatus::Declined
+    ) {
+        crate::signing_groups::freeze(tx, target).await?;
     }
     if after.all_acted() {
         let version = before.map_or(envelope.version, |f| f.envelope.version + 1);
@@ -3180,7 +3368,17 @@ pub(crate) async fn append_audit(
         .await
         .map_err(store_error)?
         .map(|row| (row.record, row.hash));
-    write_audit_rows(tx, target, &audit_rows(target, last, events)?).await
+    let mut actor = target.writer.actor.clone();
+    // The writer was read in an earlier transaction. A member may have a new
+    // name since, and the signed values have it.
+    if let (Actor::Recipient { name, .. }, Some(id)) =
+        (&mut actor, target.writer.signer.and_then(|s| s.member))
+        && let Some(member) = tx.member(id).await.map_err(store_error)?
+    {
+        *name = member.name;
+    }
+    let rows = audit_rows_by(target, &actor, last, events)?;
+    write_audit_rows(tx, target, &rows).await
 }
 
 pub(crate) async fn write_audit_rows(
@@ -3257,10 +3455,11 @@ async fn write_signing(
                 hash,
                 kind: DownloadKind::OwnCopy,
                 envelope: grant.at.envelope,
-                target: DownloadTarget::Recipient {
-                    guid: grant.at.guid,
-                    version: grant.at.auth_version,
-                },
+                target: DownloadTarget::recipient(
+                    grant.at.guid,
+                    grant.at.auth_version,
+                    grant.member,
+                ),
                 created_at: now,
                 expires_at: now + time::Duration::minutes(20),
             })
@@ -3281,7 +3480,7 @@ async fn write_signing(
 
 /// The mails of a change, and the recipients' rows after it.
 pub(crate) struct Caused {
-    pub(crate) mails: Vec<mail::Mail>,
+    pub(crate) mails: Vec<(mail::Mail, MailTarget)>,
     rows: Vec<RecipientRow>,
 }
 
@@ -3309,13 +3508,26 @@ pub(crate) async fn caused_mails(
         recipient_id: row.recipient_id,
         guid: row.recipient_id_guid,
         // About a guest, the host is told.
-        email: row.host.as_ref().map_or(&row.email, |h| &h.email).clone(),
+        // The route compares addresses. A group's identity stays the same as members change.
+        email: row
+            .group_id()
+            .map(|g| format!("group:{}", g.0))
+            .unwrap_or_else(|| row.host.as_ref().map_or(&row.email, |h| &h.email).clone()),
         embedded: row.client_user_id.is_some(),
         invited_before,
     };
     let now: Vec<_> = rows
         .iter()
-        .map(|row| recipient(row, invited.contains(&row.recipient_id_guid)))
+        .map(|row| {
+            recipient(
+                row,
+                invited.contains(&(row.recipient_id_guid, None))
+                    || (row.group.is_some()
+                        && invited
+                            .iter()
+                            .any(|(guid, _)| *guid == row.recipient_id_guid)),
+            )
+        })
         .collect();
     // Who was invited before counts on the side after the change only.
     let old = before.map(|fresh| {
@@ -3329,8 +3541,46 @@ pub(crate) async fn caused_mails(
         state: after,
         recipients: &now,
     };
-    let mails = mail::mails(old, new, resend);
-    Ok(Caused { mails, rows })
+    let mut mails = mail::mails(old, new, resend);
+    // The route excludes the declining recipient. Its other members still need word.
+    if mails.iter().any(|m| m.kind == mail::MailKind::Declined)
+        && let Some(r) = rows
+            .iter()
+            .find(|r| r.group.is_some() && r.status == RecipientStatus::Declined)
+    {
+        mails.push(mail::Mail {
+            kind: mail::MailKind::Declined,
+            to: MailTo::Recipient(r.recipient_id),
+        });
+    }
+    let mut deliveries = Vec::new();
+    for mail in mails {
+        match mail.to {
+            MailTo::Sender => deliveries.push((mail, MailTarget::Sender(envelope_id))),
+            MailTo::Recipient(id) => {
+                let r = rows
+                    .iter()
+                    .find(|r| r.recipient_id == id)
+                    .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?;
+                for to in mails::targets(tx, r, mail.kind)
+                    .await
+                    .map_err(store_error)?
+                {
+                    if let MailTarget::Member(guid, m) = to
+                        && matches!(mail.kind, mail::MailKind::Declined | mail::MailKind::Voided)
+                        && !invited.contains(&(guid, Some(m)))
+                    {
+                        continue;
+                    }
+                    deliveries.push((mail, to));
+                }
+            }
+        }
+    }
+    Ok(Caused {
+        mails: deliveries,
+        rows,
+    })
 }
 
 /// Queues in `tx` the [`caused_mails`], each with its job.
@@ -3357,21 +3607,13 @@ pub(crate) async fn queue_mails(
         None => false,
     };
     let mut warned = Vec::new();
-    for mail in &mails {
+    for &(mail, to) in &mails {
         if late
             && mail.kind == mail::MailKind::Invitation
             && let MailTo::Recipient(id) = mail.to
         {
             warned.push(id);
         }
-        let to = match mail.to {
-            MailTo::Sender => MailTarget::Sender(envelope_id),
-            MailTo::Recipient(id) => rows
-                .iter()
-                .find(|row| row.recipient_id == id)
-                .map(|row| MailTarget::Recipient(row.recipient_id_guid))
-                .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?,
-        };
         let row = MailRow {
             notice: None,
             carries_warning: late && mail.kind == mail::MailKind::Invitation,
@@ -3401,7 +3643,10 @@ pub(crate) async fn queue_mails(
         )
         .await?;
     }
-    Ok(mails)
+    // Review shows one line per recipient and kind, even for a group.
+    let mut preview: Vec<_> = mails.into_iter().map(|(mail, _)| mail).collect();
+    preview.dedup();
+    Ok(preview)
 }
 pub(crate) async fn enqueue_mail(tx: &mut dyn Tx, row: &MailRow) -> Result<(), ApiError> {
     enqueue_mail_at(tx, row, None).await
@@ -4319,6 +4564,15 @@ pub(crate) fn audit_rows(
     last: Option<(AuditRecord, [u8; 32])>,
     events: Vec<(Effect, EnvelopeStatus)>,
 ) -> Result<Vec<AuditEventRow>, ApiError> {
+    audit_rows_by(target, &target.writer.actor, last, events)
+}
+
+fn audit_rows_by(
+    target: &Target<'_>,
+    actor: &Actor,
+    last: Option<(AuditRecord, [u8; 32])>,
+    events: Vec<(Effect, EnvelopeStatus)>,
+) -> Result<Vec<AuditEventRow>, ApiError> {
     let mut rows = Vec::with_capacity(events.len());
     let mut prev = last;
     for (effect, envelope_status) in events {
@@ -4352,7 +4606,7 @@ pub(crate) fn audit_rows(
             AuditEvent {
                 envelope_id: target.envelope_id,
                 at: target.now,
-                actor: target.writer.actor.clone(),
+                actor: actor.clone(),
                 action: action.to_owned(),
                 details,
                 client_ip: target.client_ip.clone(),
@@ -4530,6 +4784,7 @@ mod tests {
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
+            group: None,
             template_required: None,
             envelope_id: EnvelopeId::new(),
             recipient_id,

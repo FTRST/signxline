@@ -195,6 +195,8 @@ async fn stored_envelope(
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     };
@@ -521,6 +523,8 @@ async fn transform_drafts(store: &dyn Store, url: &str) -> (AccountId, Viewer, [
         email_blurb: String::new(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: transform,
     };
@@ -934,4 +938,22 @@ async fn closed_host() {
         .execute(&mut admin)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn brand_scope() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::brand_scope(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
+
+#[tokio::test]
+async fn group_hold() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::group_hold(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
 }

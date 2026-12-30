@@ -204,8 +204,8 @@ fn refused_fields_in_any_case() {
     }
     // The fields of a recipient on the lists of the other two types.
     for list in ["carbonCopies", "certifiedDeliveries"] {
-        let recipients = json!({ list: [{"signingGroupId": "x"}] });
-        assert_refused(check_recipients, &recipients, "signingGroupId");
+        let recipients = json!({ list: [{"identityVerification": "x"}] });
+        assert_refused(check_recipients, &recipients, "identityVerification");
     }
     for field in REFUSED_FIELDS {
         assert!(looked_at.contains(&field), "{field} was not tried");

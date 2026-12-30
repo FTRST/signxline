@@ -212,7 +212,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
   - **Refused recipient types:** `editors`, `agents`, `intermediaries`,
     `witnesses`, `notaries`, `seals`,
     `authorizedSignatories`, `participants`, `notaryWitnesses`.
-  - **Refused on a recipient:** `signingGroupId`, `identityVerification`,
+  - **Refused on a recipient:** `identityVerification`,
     `phoneAuthentication`, `smsAuthentication`,
     `idCheckConfigurationName`, `idCheckInformationInput`; on a signer also
     `recipientSignatureProviders` and `requireSignerCertificate`.
@@ -237,7 +237,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
       than `no_interaction`.
     - On a recipient, in a create and in `POST` and `PUT …/recipients`:
       `deliveryMethod` other than `email`, `documentVisibility`,
-      `excludedDocuments`, `signingGroupName`, `signingGroupUsers`,
+      `excludedDocuments`,
       `socialAuthentications`; on a signer also `isBulkRecipient`,
       `notaryId`, `requireSignOnPaper`, `requireUploadSignature` and
       `signInEachLocation`.
@@ -246,7 +246,7 @@ collide: Plan N.M owns D-0NM0 to D-0NM9. See
     change; they have operations of their own.
   - **Refused values:** `requireIdLookup` true, and `allowReassign` true on
     a create or an update of an envelope, are `INVALID_REQUEST_PARAMETER`.
-  - **Ignored and logged:** `brandId`, `emailSettings`,
+  - **Ignored and logged:** `emailSettings`,
     `eventNotification` in a `PUT` of an envelope or its documents (a
     create reads it, D-0171) and `envelopeIdStamping` in a `PUT` of the
     documents (a create and a draft's `PUT` store it, D-0149). The log names the field, never its value, once per account
@@ -2864,7 +2864,7 @@ explicit opt-out.
   and a `newPassword` that isn't blank; on its recipients (create and
   recipient operations) `templateLocked` and `defaultRecipient` true. A role
   of `templateRoles` and a recipient of an inline template get the checks of
-  a create's recipient before the template is filled (so `signingGroupId`,
+  a create's recipient before the template is filled (so
   `recipientSignatureProviders` and `deliveryMethod` other than `email` are
   refused by name, as on a create, even on a role that is then left out), and
   `defaultRecipient` true is refused there too. An inline template's
@@ -4023,3 +4023,112 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   an unknown ID, and an envelope's audit events leave out which template and
   empty roles it came from. `allowedTemplateAccess`
   is stored and returned without effect.
+
+## D-0330: Brands
+
+- **Basis:** The `accountbrands` reference, the published API description and
+  the public blog posts on brand colours and brand mails.
+- **Status:** Built in Plan 3.3, like D-0331 to D-0339.
+- **Decision:** Brands and their logos can be listed, created, changed and
+  deleted. Any member reads them, since a sender picks one. Admins write, and
+  only while `canSelfBrandSign` or `canSelfBrandSend` is on. An account has at
+  most 100 brands, and names differ by more than case.
+- **Not offered:** Resource files, brand export and brands for user groups are
+  `NOT_IMPLEMENTED_IN_THIS_RELEASE`. Resource files replace DocuSign's own
+  texts, which signxline doesn't have. `emailContent` is refused unless empty.
+  Brand languages are stored without effect, since our texts are in English
+  only.
+
+## D-0331: Which brand an envelope has
+
+- **Basis:** The reference says that a brand's settings apply to every envelope
+  that uses it, and advises sending `brandId` along with a branded template.
+  The order below is our own.
+- **Decision:** The request's `brandId` comes first, then the template's, then
+  the account's signing default. With several templates the first in their order
+  that has a brand counts. This is settled when the envelope is created; a draft
+  can change it. A deleted brand leaves its envelopes with signxline's own look.
+- An unknown `brandId` is `400` `INVALID_REQUEST_PARAMETER`. Before Plan 3.3 it
+  was ignored.
+- `brandLock` on a template or draft refuses another brand. Two templates locked
+  to different brands can't be combined. A lock without a brand locks nothing.
+
+## D-0332: Colours of a brand
+
+- **Basis:** signxline's choice, so that no brand makes the page fail WCAG AA.
+- **Decision:** Four colours are taken: `headerBackground`, `headerText`,
+  `buttonPrimaryBackground` and `buttonPrimaryText`. If a pair has a contrast
+  below 4.5, its text is shown in black or white, whichever is easier to read.
+  The stored value doesn't change.
+
+## D-0333: Logos of a brand
+
+- **Basis:** The three logo types are documented. The limits are our own.
+- **Decision:** PNG, JPEG or GIF of at most 300 KB and 4,000 pixels a side. The
+  content decides, not the `Content-Type`. SVG is refused, because it can hold
+  scripts. Mails carry the logo inside them, so opening one tells the server
+  nothing.
+
+## D-0334: Landing pages and links of a brand
+
+- **Basis:** The reference names the pages and links.
+- **Decision:** Landing pages are `https` addresses and count only for somebody
+  who came by a mailed link. A recipient view's `returnUrl` always wins, and
+  signing in person never uses them. After a session times out the page is
+  offered as a link and not opened by itself. *Authentication Failure* means a
+  locked access code, not one wrong code. Links may also be `mailto`.
+
+## D-0335: A signing group as recipient
+
+- **Basis:** The `signinggroups` reference and the blog post on requesting a
+  signature from a group.
+- **Decision:** A signer, a carbon copy or a certified delivery can be a group,
+  also in a template and in `templateRoles`. `name` defaults to the group's and
+  `email` must be empty. Any one member signs for all.
+- **Refused with a group:** `clientUserId`, signing in person, conditional
+  recipients, bulk copies, and the same group twice in one routing order.
+- An account has at most 50 groups of 50 members. Admins change them, and every
+  member can use them. Members need no signxline account. While
+  `allowSigningGroups` is off, new uses are refused and envelopes that are out
+  go on.
+  `signingGroupName` and `signingGroupUsers` are ignored in a request.
+
+## D-0336: One member of a group at a time
+
+- **Basis:** Our own design. The pages that we may read don't say what happens
+  when two members open the envelope.
+- **Decision:** While one member has it open, another sees that someone in the
+  group is working on it, and not who. *Finish Later*, an idle session's
+  end and leaving the group free it. A member whose name changes keeps their
+  work, and signs under the new name. If somebody else then takes over, the former
+  member's values, signature and accepted disclosure are deleted. If the same
+  member returns, their work is still there.
+- **Rationale:** One recipient has one signature and one acceptance of the
+  disclosure. Two people filling them at once would mix what each agreed to.
+
+## D-0337: Membership counts when it is used
+
+- **Basis:** Our own choice; the pages that we may read don't say.
+- **Decision:** A removed member's links, sessions and downloads stop at once.
+  A new member is reached with `resend`. A new address is a new member. A group
+  that an open envelope waits for can't be deleted or emptied.
+- **Rationale:** Copying the members when sending would let somebody sign who
+  has left the organisation since.
+
+## D-0338: Mails to a signing group
+
+- **Basis:** The reference says that all members are notified.
+- **Decision:** Every member gets each mail with a link of their own. Void and
+  decline mails go to those who were invited. Completed documents go to the
+  members at that moment. `groupEmail` is stored but gets no mail: a link in a
+  shared mailbox can't tell who signs.
+
+## D-0339: The name of a group recipient
+
+- **Basis:** The reference says that history and certificate name the group and
+  the members who viewed and signed.
+- **Decision:** Answers and Connect messages show the member who has the
+  envelope open or has signed it, and otherwise the sender's name for the
+  recipient or the group's. The certificate adds the group's name. The trail names the
+  member whose link was used, and records each taking, giving back and lapse.
+  When the envelope ends, `signingGroupUsers` is kept as it was.

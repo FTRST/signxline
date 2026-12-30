@@ -447,12 +447,15 @@ async fn unknown_fields_dropped() {
         "madeUpField": {"nested": [1, "two", null]},
         "languageCode": "fr",
     });
-    let expected = json!({"languageCode": "en", "companyName": "Example Co"});
+    let expected = json!({"languageCode": "en", "companyName": "Example Co","useBrand":"true"});
     assert_eq!(admin_put(&e, "en", &body).await, expected);
     let sender = e.token_a(&e.sender_a).await;
     assert_eq!(read(&e, &sender, "/en").await, expected);
     let row = stored_row(&e, "en").await.unwrap();
-    assert_eq!(row.fields, json!({"companyName": "Example Co"}));
+    assert_eq!(
+        row.fields,
+        json!({"companyName": "Example Co","useBrand":"true"})
+    );
     // The body's `languageCode` named no language: nothing is in `fr`.
     assert!(stored_row(&e, "fr").await.is_none());
     assert_eq!(read(&e, &sender, "/fr").await, expected);

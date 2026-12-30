@@ -210,6 +210,15 @@ pub(crate) async fn create_from(
     } else {
         signxline_store::EnvelopeKind::Envelope
     };
+    let brands = used.as_ref().map_or(&[][..], |u| u.brands.as_slice());
+    let brand = crate::brands::choose_brand(
+        crate::brands::asked(definition.brand_id.as_deref())?,
+        brands,
+        None,
+    )?;
+    let brand_locked = brand.is_some()
+        && (definition.brand_lock.unwrap_or(false)
+            || brands.iter().any(|(id, lock)| *lock && id.is_some()));
     let mut signer_tabs = take_definition_tabs(definition.recipients.as_mut())?;
     let assigned = assigned_recipients(definition.documents.as_deref())?;
     let notification = match definition.event_notification.take() {
@@ -348,6 +357,8 @@ pub(crate) async fn create_from(
     };
     let tooltip = signer_tabs.iter().any(|t| t.tooltip);
     let mut new = NewEnvelope {
+        brand,
+        brand_locked,
         kind,
         template,
         used,
@@ -502,13 +513,14 @@ fn check_definition(
         require_ordinary_send(
             custom_fields.iter().filter_map(|f| f.name.as_deref()),
             recipients.iter().any(|r| {
-                incomplete_role(
-                    &r.role_name,
-                    &r.name,
-                    &r.email,
-                    !matches!(r.host, crate::recipients::HostOf::None)
-                        || slot == Some(r.recipient_id),
-                )
+                r.group.is_none()
+                    && incomplete_role(
+                        &r.role_name,
+                        &r.name,
+                        &r.email,
+                        !matches!(r.host, crate::recipients::HostOf::None)
+                            || slot == Some(r.recipient_id),
+                    )
             }),
         )?;
     }
@@ -705,6 +717,8 @@ impl From<ApiError> for Failure {
 
 /// What the transaction of a create writes, besides the documents.
 struct NewEnvelope {
+    brand: Option<signxline_store::BrandId>,
+    brand_locked: bool,
     /// `template` for a template (Plan 2.1).
     kind: signxline_store::EnvelopeKind,
     /// A template's own row; none for an envelope.
@@ -924,7 +938,8 @@ async fn commit_new(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let mut held = caller.hold(&mut *tx).await?;
     let blobs: Vec<&BlobMeta> = metas.iter().chain(pdfs.iter().flatten()).collect();
-    let (mut taken, _) = write_rows(&mut *tx, &target, &new, &rows, None, &blobs, &audit).await?;
+    let (mut taken, _) =
+        write_rows(&mut *tx, &target, &new, &mut rows, None, &blobs, &audit).await?;
     let events: Vec<_> = new
         .sent
         .iter()
@@ -948,7 +963,7 @@ async fn commit_new(
             held = caller.hold(&mut *tx).await?;
             let mut written;
             (taken, written) =
-                write_rows(&mut *tx, &target, &new, &rows, budget, &blobs, &audit).await?;
+                write_rows(&mut *tx, &target, &new, &mut rows, budget, &blobs, &audit).await?;
             // Not if the account's settings or fields have changed what is written.
             if crate::complete::accept_trial(&mut *tx, &target, &prep, None).await? {
                 break;
@@ -1237,6 +1252,8 @@ impl Rows {
         let fin = new.sent.as_ref().map_or(&new.draft, |t| &t.state);
         let now = new.now;
         let envelope = EnvelopeRow {
+            brand: new.brand,
+            brand_locked: new.brand_locked,
             kind: new.kind,
             id: envelope_id,
             account_id: caller.account.id,
@@ -1296,6 +1313,10 @@ impl Rows {
                 .find(|s| s.recipient_id == r.recipient_id)
                 .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
             recipients.push(RecipientRow {
+                group: r.group.map(|id| signxline_store::GroupPlace {
+                    id,
+                    ..Default::default()
+                }),
                 template_required: r.template_required.filter(|_| new.template.is_some()),
                 envelope_id,
                 recipient_id: r.recipient_id,
@@ -1424,7 +1445,7 @@ async fn write_rows(
     tx: &mut (dyn Tx + '_),
     target: &Target<'_>,
     new: &NewEnvelope,
-    rows: &Rows,
+    rows: &mut Rows,
     completion_budget: Option<i64>,
     metas: &[&BlobMeta],
     audit: &[AuditEventRow],
@@ -1443,6 +1464,10 @@ async fn write_rows(
         }
     };
     let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
+    crate::signing_groups::unique(rows.recipients.iter())?;
+    for row in &mut rows.recipients {
+        crate::signing_groups::resolve(tx, target.state, account, row, new.sent.is_some()).await?;
+    }
     let account_fields = fields_for(account_fields, target.kind);
     if rows.recipients.iter().any(|r| r.client_user_id.is_some()) {
         rules.require_embedded()?;
@@ -1456,7 +1481,30 @@ async fn write_rows(
     let sources = rows.tabs.sources.iter().map(|s| s.tab_type);
     rules.require_tabs(sent.chain(sources))?;
     rules.require_tabs(rows.preparation.iter().flat_map(|p| p.made()))?;
-    tx.insert_envelope(account, &rows.envelope)
+    let mut envelope = rows.envelope.clone();
+    if let Some(used) = &new.used {
+        let mut seen = std::collections::HashSet::new();
+        for id in used
+            .brands
+            .iter()
+            .filter_map(|t| t.0)
+            .filter(|id| Some(*id) != envelope.brand)
+        {
+            if seen.insert(id.0) {
+                crate::brands::validate(tx, account, id).await?;
+            }
+        }
+    }
+    if let Some(id) = envelope.brand {
+        crate::brands::validate(tx, account, id).await?;
+    } else if new.template.is_none() {
+        envelope.brand = tx
+            .brand_defaults(account)
+            .await
+            .map_err(store_error)?
+            .signing;
+    }
+    tx.insert_envelope(account, &envelope)
         .await
         .map_err(store_error)?;
     let prep = EnvelopePrepRow {
@@ -1661,6 +1709,9 @@ pub async fn get_envelope(
         .await
         .map_err(store_error)?
         .ok_or(ApiError::EnvelopeDoesNotExist)?;
+    let writer = caller.writer();
+    crate::signing_groups::observe(&mut *tx, &Target::new(&state, &writer, envelope_id, None))
+        .await?;
     let mut response = embedded_response(&mut *tx, &caller, &row, includes).await?;
     let policy = tx
         .workflow(caller.account.id, envelope_id)
@@ -1693,7 +1744,7 @@ pub async fn get_envelope(
             crate::tabs::read_all(&mut *tx, &caller, envelope_id, row.kind).await?;
         crate::tabs::embed(recipients, &rows, &tabs, &sources)?;
     }
-    tx.rollback().await.map_err(store_error)?;
+    tx.commit().await.map_err(store_error)?;
     Ok(Json(response))
 }
 
@@ -1811,6 +1862,11 @@ pub(crate) fn envelope_response(
         declined_date_time: opt_date_time(row.declined_at)?,
         voided_date_time: opt_date_time(row.voided_at)?,
         deleted_date_time: opt_date_time(row.deleted_at)?,
+        brand_id: row.brand,
+        brand_lock: row
+            .brand
+            .filter(|_| row.brand_locked)
+            .map(|_| "true".into()),
         email_subject: row.email_subject.clone(),
         email_blurb: row.email_blurb.clone(),
         envelope_id_stamping: bool_text(prep.envelope_id_stamping),
@@ -1898,6 +1954,8 @@ enum WorkflowUpdate {
 /// What an update asks for, checked as far as it can be without the
 /// envelope.
 struct Update {
+    brand_id: Option<String>,
+    brand_lock: Option<bool>,
     workflow: Option<WorkflowUpdate>,
     notice: Option<crate::notices::EffectiveNotification>,
     /// `status` `sent` or `voided`, or a resend.
@@ -1957,6 +2015,8 @@ fn check_update(
         workflow,
         action,
         expects_draft: status.is_some_and(|s| s == "created"),
+        brand_id: body.brand_id,
+        brand_lock: body.brand_lock,
         email_subject: body.email_subject,
         email_blurb: body.email_blurb,
         envelope_id_stamping: body.envelope_id_stamping,
@@ -1983,6 +2043,10 @@ impl Update {
         let draft = row.status == EnvelopeStatus::Created;
         let notice = self.notice.filter(|n| draft || !n.neutral);
         let mut fields = Vec::new();
+        let brand = crate::brands::change(row, self.brand_id.as_deref(), self.brand_lock)?;
+        if brand.is_some() {
+            fields.push("brandId");
+        }
         if notice.is_some() {
             fields.push("notification");
         }
@@ -2046,6 +2110,7 @@ impl Update {
             change
                 .events
                 .insert(0, (audit_effect(UPDATE_ACTION, details), row.status));
+            change.brand = brand;
             change.email_subject = email_subject;
             change.email_blurb = email_blurb;
             change.envelope_id_stamping = envelope_id_stamping;
@@ -2498,12 +2563,7 @@ pub(crate) async fn preview(
     plan_write(&input, &work, &prepared).map_err(|(error, _)| error)
 }
 
-pub(crate) fn incomplete_role(
-    role: &Option<String>,
-    name: &str,
-    email: &str,
-    email_optional: bool,
-) -> bool {
+fn incomplete_role(role: &Option<String>, name: &str, email: &str, email_optional: bool) -> bool {
     role.is_some() && (name.trim().is_empty() || (!email_optional && email.is_empty()))
 }
 
@@ -2547,14 +2607,7 @@ async fn send_once(
     let slot = crate::workflow::open_slot(&fresh.steps)?;
     require_ordinary_send(
         fresh.custom_fields.iter().map(|f| f.name.as_str()),
-        fresh.recipients.iter().any(|r| {
-            incomplete_role(
-                &r.role_name,
-                &r.name,
-                &r.email,
-                r.host.is_some() || slot == Some(r.recipient_id),
-            )
-        }),
+        fresh.recipients.iter().any(|r| r.incomplete_role(slot)),
     )?;
     require_filled(fresh.account_fields()?, &fresh.custom_fields)?;
     update.change(fresh, target.now)?;
@@ -2660,6 +2713,8 @@ pub(crate) async fn create_staged(
         reflow: None,
     };
     let new = NewEnvelope {
+        brand: None,
+        brand_locked: false,
         workflow: None,
         notice: None,
         visibility: None,
@@ -2697,7 +2752,7 @@ pub(crate) async fn create_staged(
     rows.enqueue = true;
     let audit = audit_events(target, &new, &received, None, vec![])?;
     // Staging already inserted the blob metadata.
-    write_rows(tx, target, &new, &rows, None, &[], &audit).await?;
+    write_rows(tx, target, &new, &mut rows, None, &[], &audit).await?;
     commit_route(tx, target, None, &rows.envelope, &new.draft, false, &[])
         .await
         .map(|_| ())
@@ -2711,6 +2766,8 @@ pub(crate) fn draft_text(
 ) -> Result<Change<()>, ApiError> {
     fresh.check_open()?;
     Update {
+        brand_id: None,
+        brand_lock: None,
         workflow: None,
         notice: None,
         action: None,

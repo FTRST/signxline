@@ -16,6 +16,7 @@ const texts = {
   retry: "Try again",
   back: "Go back",
   close: "Close",
+  "timeout.link": "Visit the sender’s page",
   later: "Finish later",
   decline: "Decline",
   help: "Help",
@@ -73,6 +74,9 @@ const texts = {
   "returned.text": "Nothing of the documents is shown here any more.",
   "returned.to": "Please give the device back to {host}.",
 
+  "held.title": "Someone in your group is working on this",
+  "held.text": "You can open these documents when they leave.",
+  "held.still": "Someone in your group is still working on this.",
   "waiting.title": "It isn’t your turn yet",
   "waiting.text": "Someone else has to deal with these documents before you. Please come back later.",
   "waiting.again": "Check again",

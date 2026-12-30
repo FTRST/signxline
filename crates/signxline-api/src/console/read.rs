@@ -120,6 +120,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
     let id = input.id;
     let writer = open(ctx, Operation::Snapshot(input), id).await?;
     let target = Target::new(ctx.state, &writer, id, None);
+    crate::signing_groups::observe(ctx.tx, &target).await?;
     let gathered = crate::envelopes::Gathered::read_in(ctx.tx, &target)
         .await?
         .ok_or(ApiError::Busy)?;
@@ -219,7 +220,7 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
         .into_iter()
         .map(|r| Turn {
             order: r.routing_order,
-            name: r.name,
+            name: r.person().name.to_owned(),
             state: match r.status {
                 _ if state.route_plan.skipped.contains(&r.recipient_id) => "skipped",
                 R::Completed => "done",
@@ -284,6 +285,8 @@ pub(super) async fn snapshot(ctx: &mut Context<'_>, input: Id) -> Result<Snapsho
 
 pub(super) async fn history(ctx: &mut Context<'_>, input: Id) -> Result<History, ApiError> {
     let writer = open(ctx, Operation::History(input), input.id).await?;
+    crate::signing_groups::observe(ctx.tx, &Target::new(ctx.state, &writer, input.id, None))
+        .await?;
     let rows = ctx
         .tx
         .audit_events(

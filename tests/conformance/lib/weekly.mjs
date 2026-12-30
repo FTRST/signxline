@@ -12,7 +12,7 @@ export function weeklyCells(report) {
   for (const [scenario, { languages }] of Object.entries(OWN)) {
     for (const language of languages) {
       if (!report.own?.some(own => own.check === scenario && own.language === language)) continue;
-      cells.push({ language, scenario, result: ownProblems(report, [language]).length ? "fail" : "pass" });
+      cells.push({ language, scenario, result: ownProblems(report, [language], scenario).length ? "fail" : "pass" });
     }
   }
   return cells;

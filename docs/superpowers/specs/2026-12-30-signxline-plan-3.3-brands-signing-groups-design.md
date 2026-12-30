@@ -302,9 +302,9 @@ One migration, numbered at merge, for both databases.
 
 **Locks.** The order is: account rights, bulk copy, envelope, recipient, member, the rest.
 
-- A transaction that opens, resumes, settles a code, reads, saves, signs, declines or
-  queues a mail locks the envelope as today and then reads the member's row `FOR SHARE`, kept
-  until the commit.
+- After the envelope and recipient, lock only the member the transaction acts for or
+  serves, `FOR SHARE` until commit. Read lists and queue mail without locking members.
+  Skip an address that has gone. Delivery checks membership again.
 - Changing a group takes the rights lock `FOR UPDATE` and locks member rows. It reads whether
   open envelopes need the group **without locking them**, and never writes to an envelope,
   recipient or trail. So nobody waits in a circle. A removal waits for a signature that is
@@ -312,7 +312,7 @@ One migration, numbered at merge, for both databases.
 - Whoever sends, resends or corrects holds the shared rights lock already, so a group can't
   change under them. A planned send (`timers.rs`) takes it before its envelope, as
   Plan 3.2 orders. A signer doesn't take it: finishing can make another recipient's turn come,
-  and that turn's members are read `FOR SHARE` after the envelope. If they are all gone
+  and that turn's members are read without a lock. If they are all gone
   at that moment, which the refusals of §4.3 prevent, the turn stands and `resend` reaches
   whoever is added.
 

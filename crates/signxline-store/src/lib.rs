@@ -3,6 +3,10 @@
 
 mod account_settings;
 mod blobs;
+mod brands;
+mod signing_groups;
+pub use brands::*;
+pub use signing_groups::*;
 mod bulk;
 mod completion;
 mod connect;
@@ -60,8 +64,9 @@ pub use connect::{
 };
 pub use envelopes::{
     AuditEventRow, CustomFieldRow, DisclosureRow, DocumentReflow, DocumentRow, EnvelopeFilter,
-    EnvelopeKind, EnvelopeRow, Host, Purge, RecipientRow, ReflowKind, ReflowSettings,
-    SourceDocument, StoredReflow, TemplateFilter, TemplateOrder, TemplateRow, Viewer,
+    EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Purge, RecipientRow, ReflowKind,
+    ReflowSettings, SourceDocument, StoredReflow, TemplateFilter, TemplateOrder, TemplateRow,
+    Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};
@@ -74,7 +79,7 @@ pub use oauth::{
 pub use seal::{RevokedCertificate, SealAuthority, SealCrl, SealKey, SealTx};
 pub use signing::{
     AdoptedSignatureRow, CODE_CHECK_MAX, Checked, CodeAttempt, CodeLock, DELIVER_MAIL_KIND,
-    DELIVER_MAIL_MAX_ATTEMPTS, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
+    DELIVER_MAIL_MAX_ATTEMPTS, Hold, LinkUse, LostCode, LostCodes, MailPlace, MailRow, MailStatus,
     MailTarget, NoticeStamp, RecipientAt, RecipientViewRow, SIGNING_SESSION_MAX, Save,
     SessionGrant, Settled, SigningLinkRow, SigningSessionRow, SigningTx, ViewUse,
 };
@@ -199,6 +204,8 @@ pub trait Store: Send + Sync {
 pub trait Tx:
     ProfileTx
     + DirectoryTx
+    + BrandTx
+    + SigningGroupTx
     + IdentityTx
     + RightsTx
     + ConnectTx

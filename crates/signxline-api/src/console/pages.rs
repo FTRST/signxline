@@ -182,6 +182,7 @@ impl ImageRequest {
             images::page_image_of(state, &self.account, scope, document_id, page, width).await;
         match made {
             Ok(response) => Ok(response),
+            Err(Failed::SessionOver) => Err(ApiError::ResourceNotFound),
             Err(Failed::Busy) => Ok(images::busy()),
             Err(Failed::Api(e)) => Err(e),
         }

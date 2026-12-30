@@ -41,7 +41,7 @@ works on it now. The store decides in each transaction whether a session counts.
 ## Delivery
 
 One pull request, `Closes #19`, one commit or more per task. The migration takes its number
-at the merge; `0031_brands_groups.sql` until then (0030 is Plan 2.4's). It is one file that
+at the merge; `0031_brands_groups.sql` as Plan 2.4 (#124) took 0030. It is one file that
 tasks 1, 3, 5, 7 and 8 add to.
 
 ## Review Focus

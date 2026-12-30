@@ -191,6 +191,31 @@ pub enum Operation {
     UsersDeleteUsers,
     UserGetUser,
     UserPutUser,
+    BrandsGetBrands,
+    BrandsPostBrands,
+    BrandsDeleteBrands,
+    BrandGetBrand,
+    BrandPutBrand,
+    BrandDeleteBrand,
+    BrandExportGetBrandExportFile,
+    BrandLogoGetBrandLogo,
+    BrandLogoPutBrandLogo,
+    BrandLogoDeleteBrandLogo,
+    BrandResourcesGetBrandResourcesList,
+    BrandResourcesGetBrandResources,
+    BrandResourcesPutBrandResources,
+    BrandsGetGroupBrands,
+    BrandsPutGroupBrands,
+    BrandsDeleteGroupBrands,
+    SigningGroupsGetSigningGroups,
+    SigningGroupsPutSigningGroups,
+    SigningGroupsPostSigningGroups,
+    SigningGroupsDeleteSigningGroups,
+    SigningGroupsGetSigningGroup,
+    SigningGroupsPutSigningGroup,
+    SigningGroupsGetSigningGroupUsers,
+    SigningGroupsPutSigningGroupUsers,
+    SigningGroupsDeleteSigningGroupUsers,
     GroupsGetGroups,
     GroupsPostGroups,
     GroupsPutGroups,
@@ -445,6 +470,35 @@ impl Operation {
             Operation::UsersDeleteUsers => "Users_DeleteUsers",
             Operation::UserGetUser => "User_GetUser",
             Operation::UserPutUser => "User_PutUser",
+            Operation::BrandsGetBrands => "Brands_GetBrands",
+            Operation::BrandsPostBrands => "Brands_PostBrands",
+            Operation::BrandsDeleteBrands => "Brands_DeleteBrands",
+            Operation::BrandGetBrand => "Brand_GetBrand",
+            Operation::BrandPutBrand => "Brand_PutBrand",
+            Operation::BrandDeleteBrand => "Brand_DeleteBrand",
+            Operation::BrandExportGetBrandExportFile => "BrandExport_GetBrandExportFile",
+            Operation::BrandLogoGetBrandLogo => "BrandLogo_GetBrandLogo",
+            Operation::BrandLogoPutBrandLogo => "BrandLogo_PutBrandLogo",
+            Operation::BrandLogoDeleteBrandLogo => "BrandLogo_DeleteBrandLogo",
+            Operation::BrandResourcesGetBrandResourcesList => {
+                "BrandResources_GetBrandResourcesList"
+            }
+            Operation::BrandResourcesGetBrandResources => "BrandResources_GetBrandResources",
+            Operation::BrandResourcesPutBrandResources => "BrandResources_PutBrandResources",
+            Operation::BrandsGetGroupBrands => "Brands_GetGroupBrands",
+            Operation::BrandsPutGroupBrands => "Brands_PutGroupBrands",
+            Operation::BrandsDeleteGroupBrands => "Brands_DeleteGroupBrands",
+            Operation::SigningGroupsGetSigningGroups => "SigningGroups_GetSigningGroups",
+            Operation::SigningGroupsPutSigningGroups => "SigningGroups_PutSigningGroups",
+            Operation::SigningGroupsPostSigningGroups => "SigningGroups_PostSigningGroups",
+            Operation::SigningGroupsDeleteSigningGroups => "SigningGroups_DeleteSigningGroups",
+            Operation::SigningGroupsGetSigningGroup => "SigningGroups_GetSigningGroup",
+            Operation::SigningGroupsPutSigningGroup => "SigningGroups_PutSigningGroup",
+            Operation::SigningGroupsGetSigningGroupUsers => "SigningGroups_GetSigningGroupUsers",
+            Operation::SigningGroupsPutSigningGroupUsers => "SigningGroups_PutSigningGroupUsers",
+            Operation::SigningGroupsDeleteSigningGroupUsers => {
+                "SigningGroups_DeleteSigningGroupUsers"
+            }
             Operation::GroupsGetGroups => "Groups_GetGroups",
             Operation::GroupsPostGroups => "Groups_PostGroups",
             Operation::GroupsPutGroups => "Groups_PutGroups",
@@ -1086,6 +1140,111 @@ pub const ROUTES: &[(Method, &str, Operation)] = &[
     (Method::DELETE, "/users", Operation::UsersDeleteUsers),
     (Method::GET, "/users/{userId}", Operation::UserGetUser),
     (Method::PUT, "/users/{userId}", Operation::UserPutUser),
+    (Method::GET, "/brands", Operation::BrandsGetBrands),
+    (Method::POST, "/brands", Operation::BrandsPostBrands),
+    (Method::DELETE, "/brands", Operation::BrandsDeleteBrands),
+    (Method::GET, "/brands/{brandId}", Operation::BrandGetBrand),
+    (Method::PUT, "/brands/{brandId}", Operation::BrandPutBrand),
+    (
+        Method::DELETE,
+        "/brands/{brandId}",
+        Operation::BrandDeleteBrand,
+    ),
+    (
+        Method::GET,
+        "/brands/{brandId}/file",
+        Operation::BrandExportGetBrandExportFile,
+    ),
+    (
+        Method::GET,
+        "/brands/{brandId}/logos/{logoType}",
+        Operation::BrandLogoGetBrandLogo,
+    ),
+    (
+        Method::PUT,
+        "/brands/{brandId}/logos/{logoType}",
+        Operation::BrandLogoPutBrandLogo,
+    ),
+    (
+        Method::DELETE,
+        "/brands/{brandId}/logos/{logoType}",
+        Operation::BrandLogoDeleteBrandLogo,
+    ),
+    (
+        Method::GET,
+        "/brands/{brandId}/resources",
+        Operation::BrandResourcesGetBrandResourcesList,
+    ),
+    (
+        Method::GET,
+        "/brands/{brandId}/resources/{resourceContentType}",
+        Operation::BrandResourcesGetBrandResources,
+    ),
+    (
+        Method::PUT,
+        "/brands/{brandId}/resources/{resourceContentType}",
+        Operation::BrandResourcesPutBrandResources,
+    ),
+    (
+        Method::GET,
+        "/groups/{groupId}/brands",
+        Operation::BrandsGetGroupBrands,
+    ),
+    (
+        Method::PUT,
+        "/groups/{groupId}/brands",
+        Operation::BrandsPutGroupBrands,
+    ),
+    (
+        Method::DELETE,
+        "/groups/{groupId}/brands",
+        Operation::BrandsDeleteGroupBrands,
+    ),
+    (
+        Method::GET,
+        "/signing_groups",
+        Operation::SigningGroupsGetSigningGroups,
+    ),
+    (
+        Method::PUT,
+        "/signing_groups",
+        Operation::SigningGroupsPutSigningGroups,
+    ),
+    (
+        Method::POST,
+        "/signing_groups",
+        Operation::SigningGroupsPostSigningGroups,
+    ),
+    (
+        Method::DELETE,
+        "/signing_groups",
+        Operation::SigningGroupsDeleteSigningGroups,
+    ),
+    (
+        Method::GET,
+        "/signing_groups/{signingGroupId}",
+        Operation::SigningGroupsGetSigningGroup,
+    ),
+    (
+        Method::PUT,
+        "/signing_groups/{signingGroupId}",
+        Operation::SigningGroupsPutSigningGroup,
+    ),
+    (
+        Method::GET,
+        "/signing_groups/{signingGroupId}/users",
+        Operation::SigningGroupsGetSigningGroupUsers,
+    ),
+    (
+        Method::PUT,
+        "/signing_groups/{signingGroupId}/users",
+        Operation::SigningGroupsPutSigningGroupUsers,
+    ),
+    (
+        Method::DELETE,
+        "/signing_groups/{signingGroupId}/users",
+        Operation::SigningGroupsDeleteSigningGroupUsers,
+    ),
     (Method::GET, "/groups", Operation::GroupsGetGroups),
     (Method::POST, "/groups", Operation::GroupsPostGroups),
     (Method::PUT, "/groups", Operation::GroupsPutGroups),
@@ -1466,6 +1625,41 @@ fn handler_for(
         Operation::UsersDeleteUsers => delete(crate::users::handle).layer(small),
         Operation::UserGetUser => get(crate::users::handle).layer(small),
         Operation::UserPutUser => put(crate::users::handle).layer(small),
+        Operation::BrandsGetBrands => get(crate::brands::handle).layer(small),
+        Operation::BrandsPostBrands => post(crate::brands::handle).layer(small),
+        Operation::BrandsDeleteBrands => delete(crate::brands::handle).layer(small),
+        Operation::BrandGetBrand => get(crate::brands::handle).layer(small),
+        Operation::BrandPutBrand => put(crate::brands::handle).layer(small),
+        Operation::BrandDeleteBrand => delete(crate::brands::handle).layer(small),
+        Operation::BrandExportGetBrandExportFile => get(unsupported).layer(small),
+        Operation::BrandLogoGetBrandLogo => get(crate::brands::handle).layer(small),
+        Operation::BrandLogoPutBrandLogo => put(crate::brands::handle).layer(small),
+        Operation::BrandLogoDeleteBrandLogo => delete(crate::brands::handle).layer(small),
+        Operation::BrandResourcesGetBrandResourcesList => get(unsupported).layer(small),
+        Operation::BrandResourcesGetBrandResources => get(unsupported).layer(small),
+        Operation::BrandResourcesPutBrandResources => put(unsupported).layer(small),
+        Operation::BrandsGetGroupBrands => get(unsupported).layer(small),
+        Operation::BrandsPutGroupBrands => put(unsupported).layer(small),
+        Operation::BrandsDeleteGroupBrands => delete(unsupported).layer(small),
+        Operation::SigningGroupsGetSigningGroups => get(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsPutSigningGroups => put(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsPostSigningGroups => {
+            post(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsDeleteSigningGroups => {
+            delete(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsGetSigningGroup => get(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsPutSigningGroup => put(crate::signing_groups::handle).layer(small),
+        Operation::SigningGroupsGetSigningGroupUsers => {
+            get(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsPutSigningGroupUsers => {
+            put(crate::signing_groups::handle).layer(small)
+        }
+        Operation::SigningGroupsDeleteSigningGroupUsers => {
+            delete(crate::signing_groups::handle).layer(small)
+        }
         Operation::GroupsGetGroups => get(crate::users::handle).layer(small),
         Operation::GroupsPostGroups => post(crate::users::handle).layer(small),
         Operation::GroupsPutGroups => put(crate::users::handle).layer(small),

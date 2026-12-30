@@ -40,7 +40,7 @@ test("Node supplies the page inputs to the later examples", async () => {
   const code = readFileSync(join(harness, "node/driver.js"), "utf8");
   const person = name => ({ name, email: name + "@example.test" });
   const page = {
-    templateId: "stored", startingView: "tagging",
+    brandName: "Company", defaultBrandLanguage: "en", brandId: "b", templateId: "stored", startingView: "tagging",
     profileName: "Team", profileId: "7", groupId: "9", step: "invite", accessCode: "example", userName: "Agent",
     returnUrl: "https://app.example.test/ds-return", envelopeId: "paused", date: "2030-04-05",
     signer: person("one"), second: person("two"), alternate: person("three"),
@@ -52,6 +52,7 @@ test("Node supplies the page inputs to the later examples", async () => {
     "sendEnvelopeUsingEmbeddedSending", "createEmbeddedConsoleView",
     "createPermission", "setPermission", "updatePermissionProfile", "deletePermission", "createAgent",
     "createTemplate", "sendEnvelopeFromTemplate", "addDocToTemplate", "setTemplateTabValues", "sendEnvelope",
+    "createBrand", "applyBrandToEnvelope", "applyBrandToTemplate",
   ];
   const inputs = [];
   for (const [i, method] of methods.entries()) {
@@ -89,5 +90,48 @@ test("Node supplies the page inputs to the later examples", async () => {
   for (const { envelopeArgs } of inputs.slice(16, 19)) assert.equal(envelopeArgs.templateId, "stored");
   assert.equal(inputs[17].envelopeArgs.quantity, "20");
   assert.equal(inputs[18].envelopeArgs.signerClientId, 1000);
+  assert.equal(inputs[20].brandName, page.brandName);
+  assert.equal(inputs[20].defaultBrandLanguage, "en");
+  assert.equal(inputs[21].envelopeArgs.brandId, "b");
+  assert.equal(inputs[21].envelopeArgs.status, "sent");
+  assert.equal(inputs[22].brandId, "b");
+  assert.equal(inputs[22].templateId, "stored");
+  assert.deepEqual(Array.from(inputs[22].templateRoles, r => r.roleName), ["signer", "cc"]);
   assert.match(inputs[19].envelopeArgs.docFile, /order_form.html$/);
+});
+
+test("Node sends to the group returned by the SDK", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { createRequire } = await import("node:module");
+  const builtin = createRequire(import.meta.url);
+  const code = readFileSync(join(harness, "node/driver.js"), "utf8");
+  const users = ["A", "B"].map(userName => ({ userName, email: userName + "@example.test" }));
+  const page = { account: "a", returnUrl: "https://app.example.test/", signer: {}, copy: {}, users, document: {} };
+  let created, sent;
+  const sdk = {
+    ApiClient: class { setBasePath() {} addDefaultHeader() {} },
+    SigningGroupsApi: class {
+      createList(account, { signingGroupInformation }) {
+        created = [account, signingGroupInformation.groups[0].users];
+        return { groups: [{ signingGroupId: "7" }] };
+      }
+    },
+    EnvelopesApi: class {
+      createEnvelope(account, { envelopeDefinition }) {
+        sent = [account, envelopeDefinition];
+        return { envelopeId: "e" };
+      }
+    },
+  };
+  const answer = await new Promise(resolve => runInNewContext(code, {
+    process: { argv: ["node", "driver", "groups", JSON.stringify(page)] },
+    URL, require: file => file === "docusign-esign" ? sdk : builtin(file),
+    console: { log: text => resolve(JSON.parse(text)) },
+  }));
+  assert.deepEqual(answer, { envelopeId: "e", data: { signingGroupId: "7" } });
+  assert.deepEqual(structuredClone(created), ["a", users]);
+  const [account, envelope] = sent;
+  const [signer] = envelope.recipients.signers;
+  assert.deepEqual([account, envelope.status, signer.signingGroupId, signer.email], ["a", "sent", "7", undefined]);
+  assert.equal(signer.tabs.signHereTabs.length, 1);
 });

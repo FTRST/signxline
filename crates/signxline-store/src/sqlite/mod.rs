@@ -210,6 +210,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "reflow",
         sql: include_str!("../../migrations/sqlite/0030_reflow.sql"),
     },
+    Migration {
+        version: 31,
+        name: "brands_groups",
+        sql: include_str!("../../migrations/sqlite/0031_brands_groups.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -943,7 +948,7 @@ fn login_session_row(r: &SqliteRow) -> Result<LoginSession, StoreError> {
 const ENVELOPE_COLUMNS: &str = "id, account_id, sender_user_id, status, version, folder,
      deleted_at, created_at, sent_at, delivered_at, completed_at, declined_at, voided_at,
      last_status_at, email_subject, email_blurb, current_routing_order, voided_reason,
-     purge_state, transform_pdf_fields, kind";
+     purge_state, transform_pdf_fields, kind, brand_id, brand_lock";
 
 const DOCUMENT_COLUMNS: &str = "d.envelope_id, d.document_id, d.doc_order, d.name,
      d.file_extension, d.blob_id, d.size, d.sha256, d.source_blob_id, d.source_extension,
@@ -955,19 +960,20 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id,
+     COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) AS holder_name, r.holder_email, r.hold_active, r.signing_group_users";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
     "COALESCE(recipient.host_email, recipient.email) = COALESCE(new.host_email, new.email)
-     AND recipient.client_user_id IS new.client_user_id
+     AND recipient.signing_group_id IS new.signing_group_id AND recipient.client_user_id IS new.client_user_id
      AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
      AND recipient.host_email IS new.host_email";
 
 /// There too: a session or a view stays good.
 const SAME_AUTH: &str = "recipient.name = new.name AND recipient.email = new.email
-     AND recipient.client_user_id IS new.client_user_id
+     AND recipient.signing_group_id IS new.signing_group_id AND recipient.client_user_id IS new.client_user_id
      AND recipient.access_code_hash IS new.access_code_hash
      AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
      AND recipient.host_email IS new.host_email";
@@ -1016,6 +1022,8 @@ fn opt_time(r: &SqliteRow, column: &str) -> Result<Option<OffsetDateTime>, Store
 
 fn envelope_row(r: &SqliteRow) -> Result<EnvelopeRow, StoreError> {
     Ok(EnvelopeRow {
+        brand: crate::brands::parse(r.try_get("brand_id")?)?,
+        brand_locked: r.try_get("brand_lock")?,
         id: id(&r.try_get::<String, _>("id")?)?,
         account_id: id(&r.try_get::<String, _>("account_id")?)?,
         sender_user_id: id(&r.try_get::<String, _>("sender_user_id")?)?,
@@ -1074,6 +1082,28 @@ fn reflow_settings(r: &SqliteRow) -> Result<Option<crate::ReflowSettings>, Store
 
 fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
+        group: match r.try_get::<Option<i64>, _>("signing_group_id")? {
+            Some(group) => Some(crate::GroupPlace {
+                id: crate::SigningGroupId(group),
+                name: r.try_get("signing_group_name")?,
+                hold: u32_from_db(r.try_get("hold")?)?,
+                holder: match r.try_get::<Option<String>, _>("holder_id")? {
+                    Some(key) => Some(crate::Member {
+                        id: crate::MemberId(id(&key)?),
+                        name: r.try_get("holder_name")?,
+                        email: r.try_get("holder_email")?,
+                    }),
+                    None => None,
+                },
+                active: r.try_get("hold_active")?,
+                members: r
+                    .try_get::<Option<sqlx::types::Json<Vec<crate::Member>>>, _>(
+                        "signing_group_users",
+                    )?
+                    .map(|m| m.0),
+            }),
+            None => None,
+        },
         envelope_id: id(&r.try_get::<String, _>("envelope_id")?)?,
         recipient_id: u32_from_db(r.try_get("recipient_id")?)?,
         recipient_id_guid: id(&r.try_get::<String, _>("recipient_id_guid")?)?,
@@ -3183,7 +3213,7 @@ impl Tx for SqliteTx {
         check_account(e.account_id, account)?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO envelope ({ENVELOPE_COLUMNS})
-             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(e.id.to_string())
         .bind(account.to_string())
@@ -3205,6 +3235,8 @@ impl Tx for SqliteTx {
         .bind(&e.purge_state)
         .bind(e.transform_pdf_fields)
         .bind(e.kind.as_str())
+        .bind(e.brand.map(|id| id.0.to_string()))
+        .bind(e.brand_locked)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -3261,7 +3293,7 @@ impl Tx for SqliteTx {
                 status = ?, folder = ?, deleted_at = ?, sent_at = ?, delivered_at = ?,
                 completed_at = ?, declined_at = ?, voided_at = ?, last_status_at = ?,
                 email_subject = ?, email_blurb = ?, current_routing_order = ?,
-                voided_reason = ?, purge_state = ?, transform_pdf_fields = ?,
+                voided_reason = ?, purge_state = ?, transform_pdf_fields = ?, brand_id=?, brand_lock=?,
                 edit_revision = edit_revision + ?,
                 edit_changed_at = CASE WHEN edit_changed_at > ? THEN edit_changed_at
                     ELSE COALESCE(?, edit_changed_at) END,
@@ -3283,7 +3315,7 @@ impl Tx for SqliteTx {
         .bind(e.current_routing_order.map(i64::from))
         .bind(&e.voided_reason)
         .bind(&e.purge_state)
-        .bind(e.transform_pdf_fields)
+        .bind(e.transform_pdf_fields).bind(e.brand.map(|id|id.0.to_string())).bind(e.brand_locked)
         .bind(i64::from(edited.is_some()))
         .bind(opt_millis(edited))
         .bind(opt_millis(edited))
@@ -3309,7 +3341,7 @@ impl Tx for SqliteTx {
         envelope: EnvelopeId,
         kind: EnvelopeKind,
     ) -> Result<Vec<RecipientRow>, StoreError> {
-        bind_visible(
+        let mut rows = bind_visible(
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT {RECIPIENT_COLUMNS}
                  FROM recipient r JOIN envelope e ON e.id = r.envelope_id
@@ -3325,7 +3357,15 @@ impl Tx for SqliteTx {
         .await?
         .iter()
         .map(recipient_row)
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+        for row in &mut rows {
+            if let Some(g) = &mut row.group
+                && g.members.is_none()
+            {
+                g.members = Some(self.group_members(g.id, false).await?);
+            }
+        }
+        Ok(rows)
     }
 
     async fn insert_recipient(
@@ -3344,8 +3384,8 @@ impl Tx for SqliteTx {
                                     sent_at, delivered_at, completed_at, declined_at,
                                     delivery_ip, signing_ip, user_agent, decline_reason,
                                     signed_hash, disclosure, host_user_id, host_name,
-                                    host_email, role_name, template_required)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    host_email, role_name, template_required, signing_group_id, signing_group_name)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -3374,7 +3414,7 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
-        .bind(r.template_required);
+        .bind(r.template_required).bind(r.group_id().map(|id|id.0)).bind(r.group.as_ref().map(|g|&g.name));
         let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
@@ -3390,6 +3430,9 @@ impl Tx for SqliteTx {
         kind: EnvelopeKind,
     ) -> Result<bool, StoreError> {
         check_envelope(r.envelope_id, envelope)?;
+        // A sender can have read the disclosure before a takeover.
+        // Only a row from the same hold can supply it.
+        let hold = r.group.as_ref().map(|g| i64::from(g.hold));
         let person = signing::person(&mut self.tx, envelope, r.recipient_id).await?;
         let q = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE recipient SET
@@ -3399,19 +3442,25 @@ impl Tx for SqliteTx {
                 signed_hash = ?, name = new.name, email = new.email,
                 client_user_id = new.client_user_id, access_code_hash = new.access_code_hash,
                 disclosure = CASE WHEN recipient.name = new.name AND {SAME_WAY_IN}
-                                  THEN new.disclosure END,
+                    THEN CASE WHEN recipient.signing_group_id IS NULL OR recipient.hold = new.hold
+                              THEN new.disclosure ELSE recipient.disclosure END
+                END,
                 auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                 link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                 code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                 locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
                 host_user_id = new.host_user_id, host_name = new.host_name,
                 host_email = new.host_email, role_name = new.role_name,
-                template_required = new.template_required,
+                template_required = new.template_required, signing_group_id=new.signing_group_id, signing_group_name=new.signing_group_name,
+                    hold_active = hold_active AND (recipient.signing_group_id IS new.signing_group_id),
+                    holder_id = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_id END,
+                    holder_name = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_name END,
+                    holder_email = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_email END,
                 handed_at = CASE WHEN {SAME_AUTH} THEN handed_at END,
                 guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
                           ? AS disclosure, ? AS host_user_id, ? AS host_name,
-                          ? AS host_email, ? AS role_name, ? AS template_required) new
+                          ? AS host_email, ? AS role_name, ? AS template_required, ? AS signing_group_id, ? AS signing_group_name, ? AS hold) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -3440,7 +3489,8 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
-        .bind(r.template_required)
+        .bind(r.template_required).bind(r.group_id().map(|id|id.0)).bind(r.group.as_ref().map(|g|&g.name))
+        .bind(hold)
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));
         let done = bind_visible(q, account, envelope, viewer, kind)
@@ -4067,7 +4117,7 @@ impl Tx for SqliteTx {
         ids: &[EnvelopeId],
     ) -> Result<Vec<(EnvelopeId, String)>, StoreError> {
         let mut q = QueryBuilder::<Sqlite>::new(
-            "SELECT e.id, r.name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
+            "SELECT e.id, CASE WHEN r.hold_active THEN COALESCE((SELECT m.details->>'name' FROM signing_group_member m WHERE m.id = r.holder_id AND r.status IN ('sent','delivered')), r.holder_name) ELSE r.name END AS name FROM envelope e JOIN recipient r ON r.envelope_id = e.id
              WHERE e.status IN ('sent','delivered') AND r.routing_order = e.current_routing_order
              AND r.status IN ('sent','delivered') AND r.kind <> 'carbon_copy'
              AND e.kind = 'envelope' AND e.account_id = ",
@@ -5369,5 +5419,7 @@ mod tests {
     }
 }
 crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);
+crate::brands::brand_tx!(SqliteTx);
 
 crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);
+crate::signing_groups::signing_group_tx!(SqliteTx, "", "", millis);

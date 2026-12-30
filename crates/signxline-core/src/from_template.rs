@@ -74,6 +74,8 @@ pub struct Resolved {
     pub ignored: Vec<String>,
     /// The stored templates used, each once, in the order first named.
     pub templates_used: Vec<String>,
+    /// Brand IDs and locks in the order the templates apply.
+    pub brands: Vec<(String, bool)>,
     /// Where each document of the definition comes from, in its order.
     pub documents: Vec<DocumentSource>,
 }
@@ -133,6 +135,11 @@ pub fn uses_templates(request: &Value) -> bool {
 /// A field that is there and not `null`.
 fn present(v: &Value, key: &str) -> bool {
     v.get(key).is_some_and(|x| !x.is_null())
+}
+
+/// The signing group a role or a recipient names. An empty ID names none.
+fn group_of(id: Option<&Value>) -> Option<&Value> {
+    id.filter(|id| !id.is_null() && *id != "")
 }
 
 fn non_empty(v: Option<&Value>) -> bool {
@@ -209,6 +216,7 @@ pub fn resolve(
             template_id: id.to_owned(),
         })?;
     let mut out = Out::default();
+    out.brand(template)?;
     let mut recipients = template
         .get("recipients")
         .filter(|v| v.is_object())
@@ -263,6 +271,7 @@ pub fn resolve(
         definition: Value::Object(definition),
         roles_left_out: out.left_out,
         ignored: out.ignored,
+        brands: out.brands,
         templates_used: vec![id.to_owned()],
         documents,
     })
@@ -276,11 +285,31 @@ fn documents_of(v: &Value) -> &[Value] {
 
 #[derive(Default)]
 struct Out {
+    brands: Vec<(String, bool)>,
     documents: usize,
     recipients: usize,
     tabs: usize,
     left_out: Vec<String>,
     ignored: Vec<String>,
+}
+
+impl Out {
+    fn brand(&mut self, envelope: &Value) -> Result<(), FromTemplateError> {
+        if let Some(id) = envelope.get("brandId").filter(|v| !v.is_null() && *v != "") {
+            let id = id.as_str().ok_or_else(|| invalid("brandId"))?;
+            let locked = match envelope.get("brandLock") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s
+                    .to_ascii_lowercase()
+                    .parse()
+                    .map_err(|_| invalid("brandLock"))?,
+                _ => return Err(invalid("brandLock")),
+            };
+            self.brands.push((id.to_owned(), locked));
+        }
+        Ok(())
+    }
 }
 
 /// The name and address fields of a recipient list.
@@ -332,6 +361,14 @@ fn apply_roles(
         let target = recipients[list][index]
             .as_object_mut()
             .ok_or_else(|| invalid(format!("{path}.roleName")))?;
+        if let Some(id) = group_of(role.get("signingGroupId")) {
+            if group_of(target.get("signingGroupId"))
+                .is_some_and(|old| text(Some(old)) != text(Some(id)))
+            {
+                return Err(invalid(format!("{path}.signingGroupId")));
+            }
+            target.insert("signingGroupId".into(), id.clone());
+        }
         // The role's `name` and `email` are the person; on an in-person
         // signer they are its host.
         let pairs: [(&str, &str, Same); 2] = [
@@ -422,6 +459,10 @@ fn leave_out_unfilled(recipients: &mut Value, out: &mut Out) -> Result<(), FromT
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            if group_of(r.get("signingGroupId")).is_some() {
+                kept.push(r);
+                continue;
+            }
             match (non_empty(r.get(name_field)), non_empty(r.get(email_field))) {
                 (true, true) => kept.push(r),
                 (false, false) => {
@@ -869,7 +910,10 @@ fn resolve_composite(
         for list in RECIPIENT_LISTS {
             let (name, email) = person_fields(list);
             for r in recipients[list].as_array().into_iter().flatten() {
-                if !non_empty(r.get(name)) && !non_empty(r.get(email)) {
+                if group_of(r.get("signingGroupId")).is_none()
+                    && !non_empty(r.get(name))
+                    && !non_empty(r.get(email))
+                {
                     for old in local_ids(r) {
                         local.entry(old).or_default().insert(None);
                     }
@@ -1015,6 +1059,7 @@ fn resolve_composite(
         definition: Value::Object(definition),
         roles_left_out: out.left_out,
         ignored: out.ignored,
+        brands: out.brands,
         templates_used,
         documents: sources,
     })
@@ -1197,6 +1242,7 @@ fn build_item(
             p.value.get("envelope")
         };
         if let Some(e) = envelope {
+            out.brand(e)?;
             if non_empty(e.get("emailSubject")) {
                 subject = e.get("emailSubject").cloned();
             }
@@ -1343,6 +1389,10 @@ fn same_person(list: &str, a: &Value, b: &Value) -> bool {
     let (name, email) = person_fields(list);
     let order = |v: &Value| text(v.get("routingOrder")).unwrap_or_else(|| "1".to_owned());
     let s = |v: &Value, f: &str| v.get(f).and_then(Value::as_str).map(str::to_owned);
+    let group = |v: &Value| text(group_of(v.get("signingGroupId")));
+    if group(a).is_some() || group(b).is_some() {
+        return group(a) == group(b) && order(a) == order(b);
+    }
     s(a, name).is_some()
         && s(a, name) == s(b, name)
         && match (s(a, email), s(b, email)) {

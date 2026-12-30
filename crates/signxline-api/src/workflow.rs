@@ -293,7 +293,7 @@ pub(crate) fn open_slot(steps: &[StepRow]) -> Result<Option<u32>, ApiError> {
 }
 
 /// Ties the conditions to the fields that were placed, when the envelope is
-/// sent. Only the conditional signer and a guest who
+/// sent. Groups, a conditional signer and a guest who
 /// signs in person may be without an address.
 pub(crate) async fn bind(
     tx: &mut dyn signxline_store::Tx,
@@ -307,9 +307,7 @@ pub(crate) async fn bind(
         .await
         .map_err(store_error)?;
     let slot = open_slot(steps)?;
-    let mut nobody = rows
-        .iter()
-        .filter(|r| r.email.is_empty() && r.host.is_none());
+    let mut nobody = rows.iter().filter(|r| !r.is_filled() && r.host.is_none());
     if let Some(r) = nobody.find(|r| Some(r.recipient_id) != slot) {
         return Err(ApiError::InvalidEmailAddressForRecipient {
             recipient_id: r.recipient_id.to_string(),

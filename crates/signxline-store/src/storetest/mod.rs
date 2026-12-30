@@ -46,6 +46,7 @@ use completion::*;
 use connect::*;
 use reflow::*;
 use seal::*;
+pub use signing::group_hold;
 use signing::*;
 
 type Case = fn(Arc<dyn Store>) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -2862,6 +2863,8 @@ fn envelope(t: &Team, at: OffsetDateTime) -> EnvelopeRow {
         email_blurb: "A blurb".to_owned(),
         current_routing_order: None,
         voided_reason: None,
+        brand: None,
+        brand_locked: false,
         purge_state: "unpurged".to_owned(),
         transform_pdf_fields: false,
     }
@@ -2875,6 +2878,7 @@ async fn put_envelope(store: &Arc<dyn Store>, e: &EnvelopeRow) {
 
 fn recipient(envelope: EnvelopeId, recipient_id: u32, routing_order: u32) -> RecipientRow {
     RecipientRow {
+        group: None,
         template_required: None,
         envelope_id: envelope,
         recipient_id,
@@ -9373,4 +9377,49 @@ async fn oldest_live_invitation(store: Arc<dyn Store>) {
             want
         );
     }
+}
+
+pub async fn brand_scope(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let a = account("A");
+    let b = account("B");
+    put_account(&store, &a).await;
+    put_account(&store, &b).await;
+    let mut brand = crate::Brand::new(now());
+    brand.name = "Example".into();
+    let mut tx = store.begin().await.unwrap();
+    let lock = tx.change_rights(a.id).await.unwrap();
+    tx.save_brand(&lock, &brand).await.unwrap();
+    tx.set_brand_default(&lock, crate::BrandKind::Signing, Some(brand.id))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let lock = tx.change_rights(b.id).await.unwrap();
+    assert!(tx.brands(b.id).await.unwrap().is_empty());
+    assert!(matches!(
+        tx.set_brand_default(&lock, crate::BrandKind::Sending, Some(brand.id))
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        tx.delete_brand(&lock, brand.id).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(matches!(
+        tx.save_brand(&lock, &brand).await,
+        Err(StoreError::NotFound)
+    ));
+    tx.rollback().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    let lock = tx.change_rights(a.id).await.unwrap();
+    assert_eq!(
+        tx.brand_defaults(a.id).await.unwrap().signing,
+        Some(brand.id)
+    );
+    tx.delete_brand(&lock, brand.id).await.unwrap();
+    assert!(tx.brand_defaults(a.id).await.unwrap().signing.is_none());
+    tx.commit().await.unwrap();
 }

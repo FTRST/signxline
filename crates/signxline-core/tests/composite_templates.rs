@@ -584,6 +584,16 @@ fn single_template_drops_the_assignment_of_a_left_out_role() {
 }
 
 #[test]
+fn two_groups_of_one_name_differ() {
+    let item = |id: &str| {
+        json!({"document":{"documentId":"1","name":"Terms"},
+ "inlineTemplates":[inline("1",json!([{"recipientId":"1","name":"Review","signingGroupId":id}]))]})
+    };
+    let r = ok(json!({"compositeTemplates":[item("1"),item("2"),item("1")]}));
+    assert_eq!(signers(&r).len(), 2);
+}
+
+#[test]
 fn signers_are_numbered_before_copies() {
     let people = json!({
         "carbonCopies": [{"name": "Cora", "email": "cora@example.org", "recipientId": "2"}],
