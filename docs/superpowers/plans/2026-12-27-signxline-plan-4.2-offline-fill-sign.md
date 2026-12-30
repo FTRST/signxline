@@ -66,8 +66,7 @@ plan's commit makes in the spec too.
 - Nothing outside `apps/desktop` changes, except `crates/signxline-seal`
   (Task 1), the root `Makefile` (Task 1: one test and one clippy run; Task 9: a second
   line in `desktop-start-test`; Task 10: the comment above it), `NOTICE` (Task 11: where
-  the second copy of the script fonts is), `CHANGELOG.md`,
-  `README.md` and `docs/` (Task 13).
+  the second copy of the script fonts is), `README.md` and `docs/` (Task 13).
   `signxline-pdf`, `signxline-fonts` and `signxline-core` don't change. No change in `.github/`, `scripts/`, any
   `deny.toml` or `rust-toolchain.toml`.
 - `make lint`, `make deny` and `make test` behave as before, plus the test
@@ -1563,8 +1562,8 @@ Spec §8 point 4.
 
 **Files:**
 - Modify: `apps/desktop/README.md`, `src-tauri/tauri.conf.json`
-  (`longDescription`), `CHANGELOG.md` (Unreleased),
-  `README.md` (the desktop section), `docs/compat/matrix.md` only if it
+  (`longDescription`), `README.md` (the desktop section; not `CHANGELOG.md`,
+  which is for the server only, as its first lines say), `docs/compat/matrix.md` only if it
   lists the desktop app
 - Create: none
 
