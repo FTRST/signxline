@@ -229,8 +229,8 @@ today; only a command that needs the key refuses it.
 - **The file** is JSON: a version, the KMS and key it was made with, the master key's ID and the
   wrapped key. The ID is checked after unwrapping, and the database's own check stays.
 - **Bound to its purpose:** AWS gets an encryption context, transit `associated_data`: the word
-  `signxline-master-key` and the key's ID. OpenBao's and Vault's pages both have to
-  confirm the field for decrypting; if one doesn't, it is left out for both, and D-0364 says so.
+  `signxline-master-key` and the key's ID. Both transit pages have the field for encrypting and
+  decrypting (read on 2026-12-30) but not for `rewrap`, so `rewrap-master` unwraps and wraps again.
 - **Calls:** ten seconds each, three tries with growing pauses, no redirects, https only unless
   the host is a loopback address. An error names the KMS, the step and the status, never the token
   or the answer's body.

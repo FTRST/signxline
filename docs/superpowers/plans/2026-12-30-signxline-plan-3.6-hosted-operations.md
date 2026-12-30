@@ -58,7 +58,6 @@ and the sign-up and day rows
 
 **Files:** `apps/signxline/src/kms.rs`, `bootstrap.rs`, `config.rs`, `cli.rs`, `docs/kms.md`
 
-- [ ] Read OpenBao's and Vault's pages on `associated_data` when decrypting; settle D-0364
 - [ ] The test server with both protocols, then `vault` and `aws`, then the three commands
 - [ ] OpenBao in a container in the PostgreSQL workflow
 
