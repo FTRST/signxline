@@ -33,6 +33,8 @@ fn job(source: &[u8]) -> HtmlJob {
             id: "1".into(),
             role_name: Some("Tenant".into()),
             signer: true,
+            names: None,
+
         }],
         tabs: vec![MarkerTab {
             kind: SpotKind::Date,

@@ -340,6 +340,7 @@ pub(crate) async fn create_from(
             &envelope,
             &tabs,
             now,
+            used.as_ref().map_or(&BTreeMap::new(), |u| &u.html_scopes),
         )
         .await?;
         tabs.extend(placed);

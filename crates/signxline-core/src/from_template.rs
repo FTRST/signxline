@@ -86,6 +86,12 @@ pub struct DocumentSource {
     pub document_id: String,
     /// What it was.
     pub from: DocumentFrom,
+    /// For a document of a composite item, the recipients of that item
+    /// only: each one's `recipientId` in the resolved definition, with the
+    /// IDs the item named it by. An HTML source's tags name its item's
+    /// recipients by those IDs (Plan 2.4, PR #124 review 1). `None` outside
+    /// `compositeTemplates`.
+    pub recipients: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// The origin of a resolved document.
@@ -239,6 +245,7 @@ pub fn resolve(
                 template_id: id.to_owned(),
                 document_id: d,
             },
+            recipients: None,
         })
         .collect();
     Ok(Resolved {
@@ -782,6 +789,7 @@ fn resolve_composite(
             sources.push(DocumentSource {
                 document_id: new_id.clone(),
                 from,
+                recipients: None,
             });
             ids.push(new_id);
         }
@@ -839,6 +847,20 @@ fn resolve_composite(
                     local.entry(old).or_default().insert(Some(new.clone()));
                 }
             }
+        }
+        // The item's recipients, by the IDs the item named them: an ID that
+        // names several (or one left out) names none.
+        let mut scope = BTreeMap::<String, BTreeSet<String>>::new();
+        for (old, news) in &local {
+            for new in news.iter().flatten() {
+                let names = scope.entry(new.clone()).or_default();
+                if news.len() == 1 {
+                    names.insert(old.clone());
+                }
+            }
+        }
+        for source in &mut sources[first_doc..] {
+            source.recipients = Some(scope.clone());
         }
         for (j, d) in documents[first_doc..].iter_mut().enumerate() {
             let field = "assignTabsToRecipientId";

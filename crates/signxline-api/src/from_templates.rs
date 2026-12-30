@@ -72,6 +72,11 @@ pub(crate) struct Used {
     /// The reflow of each copied template document that has one, by its
     /// `documentId` in the envelope (Plan 2.4 spec §7).
     pub(crate) reflows: BTreeMap<u32, signxline_store::DocumentReflow>,
+    /// For each document of a composite item, by its `documentId` in the
+    /// envelope: the item's recipients (by `recipientId` in the envelope)
+    /// with the IDs the item named them by. An HTML source's tags name only
+    /// these (PR #124 review 1).
+    pub(crate) html_scopes: BTreeMap<u32, BTreeMap<u32, Vec<String>>>,
 }
 
 impl Used {
@@ -402,6 +407,19 @@ async fn resolve_once(
         return Ok(None);
     };
     // The content of the templates' documents, as if it had been sent.
+    for source in &resolved.documents {
+        let (Some(scope), Ok(document_id)) = (&source.recipients, caller_id(&source.document_id))
+        else {
+            continue;
+        };
+        let scope = scope
+            .iter()
+            .filter_map(|(new, names)| {
+                Some((caller_id(new).ok()?, names.iter().cloned().collect()))
+            })
+            .collect();
+        used.html_scopes.insert(document_id, scope);
+    }
     for (source, meta) in resolved.documents.iter().zip(metas) {
         match &source.from {
             DocumentFrom::Template { .. } => {}

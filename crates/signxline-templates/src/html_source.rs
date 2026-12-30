@@ -67,6 +67,19 @@ pub struct HtmlRecipient {
     pub role_name: Option<String>,
     /// Whether the recipient can have fields (a signer of any kind).
     pub signer: bool,
+    /// The IDs `data-ds-recipient-id` names it by, when not `id`: a
+    /// composite item's own IDs for its recipients.
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+}
+
+impl HtmlRecipient {
+    fn named(&self, id: &str) -> bool {
+        match &self.names {
+            Some(names) => names.iter().any(|n| n == id),
+            None => self.id == id,
+        }
+    }
 }
 
 /// A tab of the request on this document, placed by a `{{"tabLabel": …}}`
@@ -1136,7 +1149,7 @@ impl Reader<'_> {
 
     /// The role of recipient `id`, added to the document's roles.
     fn recipient_by_id(&mut self, id: &str, path: &str) -> Option<String> {
-        let Some(r) = self.recipients.iter().find(|r| r.id == id) else {
+        let Some(r) = self.recipients.iter().find(|r| r.named(id)) else {
             self.problems.add(
                 path,
                 Code::Reference,

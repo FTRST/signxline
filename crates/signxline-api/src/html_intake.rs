@@ -377,6 +377,7 @@ pub fn html_recipients<'a>(
             id: id.to_string(),
             role_name: role_name.map(str::to_owned),
             signer: kind == RecipientKind::Signer,
+            names: None,
         })
         .collect()
 }
@@ -611,6 +612,7 @@ pub async fn read_sources(
     envelope: &EnvelopeTabs<'_>,
     planned: &TabWrites,
     made_at: OffsetDateTime,
+    scopes: &BTreeMap<u32, BTreeMap<u32, Vec<String>>>,
 ) -> Result<(Vec<Option<axum::body::Bytes>>, TabWrites), ApiError> {
     let deadline = call_deadline(state);
     let mut pdfs = vec![None; received.len()];
@@ -635,6 +637,9 @@ pub async fn read_sources(
         };
         let document_id = doc.document_id;
         let items = markers.get(&document_id).unwrap_or(&no_markers);
+        let scoped = scopes
+            .get(&document_id)
+            .map(|scope| scoped(&html_recipients, scope));
         let (pdf, laid) = read_source(
             state,
             account,
@@ -644,7 +649,7 @@ pub async fn read_sources(
             &doc.name,
             &doc.bytes,
             &spec,
-            &html_recipients,
+            scoped.as_deref().unwrap_or(&html_recipients),
             items,
             signers,
             made_at,
@@ -663,6 +668,21 @@ pub async fn read_sources(
         pdfs[index] = Some(pdf);
     }
     Ok((pdfs, added))
+}
+
+/// The recipients of a composite item's document: those of `scope` only
+/// (each new `recipientId` with the IDs the item named it by), named by
+/// the item's IDs (PR #124 review 1).
+fn scoped(all: &[HtmlRecipient], scope: &BTreeMap<u32, Vec<String>>) -> Vec<HtmlRecipient> {
+    all.iter()
+        .filter_map(|r| {
+            let names = scope.get(&r.id.parse().ok()?)?;
+            Some(HtmlRecipient {
+                names: Some(names.clone()),
+                ..r.clone()
+            })
+        })
+        .collect()
 }
 
 /// The end of a call's one `api.send_budget_secs` for its HTML reads.

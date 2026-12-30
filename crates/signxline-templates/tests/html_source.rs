@@ -21,6 +21,8 @@ fn signer(id: &str, role: &str) -> HtmlRecipient {
         id: id.into(),
         role_name: Some(role.into()),
         signer: true,
+        names: None,
+
     }
 }
 
@@ -431,6 +433,8 @@ fn field_recipients() {
         id: "3".into(),
         role_name: Some("Copy".into()),
         signer: false,
+        names: None,
+
     };
     let p = problems(read_html(
         "<ds-signature data-ds-role=\"Copy\"></ds-signature>",

@@ -1242,3 +1242,108 @@ async fn a_reply_without_a_tab_for_each_field_is_refused() {
     let got = create(&e, &token, &draft(html_doc(json!({"source": FORM})))).await;
     assert_eq!(got.0, StatusCode::CREATED, "{}", got.1);
 }
+
+/// The documents each signer of `id` has a sign-here field on, by name.
+async fn signs_by_name(
+    e: &Env,
+    token: &str,
+    id: EnvelopeId,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let (status, body) = e
+        .on_envelope(
+            ("Recipients_GetRecipients", Method::GET),
+            id,
+            "/recipients",
+            token,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut out = std::collections::BTreeMap::new();
+    for s in body["signers"].as_array().unwrap() {
+        let rid = s["recipientId"].as_str().unwrap();
+        let (status, tabs) = e
+            .on_envelope(
+                ("Recipients_GetRecipientTabs", Method::GET),
+                id,
+                &format!("/recipients/{rid}/tabs"),
+                token,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{tabs}");
+        let docs = tabs["signHereTabs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| t["documentId"].as_str().unwrap().to_owned())
+            .collect();
+        out.insert(s["name"].as_str().unwrap().to_owned(), docs);
+    }
+    out
+}
+
+/// PR #124 review, finding 1: in `compositeTemplates`, an HTML source's
+/// tags name the recipients of its own item, by the item's IDs and roles,
+/// though the items' recipients get new IDs.
+#[tokio::test]
+async fn a_composite_source_names_its_own_items_recipients() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let item = |n: u32, tag: &str| {
+        let mut signer = person(1, 1);
+        signer["name"] = json!(format!("Person {n}"));
+        signer["email"] = json!(format!("person{n}@example.test"));
+        signer["roleName"] = json!("Signer");
+        json!({
+            "document": {"documentId": "1", "name": format!("Doc {n}"),
+                "htmlDefinition": {"source": format!("<p>Sign {tag}</p>")}},
+            "inlineTemplates": [{"sequence": "1", "recipients": {"signers": [signer]}}],
+        })
+    };
+    for tag in [
+        "<ds-signature data-ds-recipient-id=\"1\"></ds-signature>",
+        "<ds-signature data-ds-role=\"Signer\"></ds-signature>",
+        "<ds-signature></ds-signature>",
+    ] {
+        let body = json!({
+            "emailSubject": "Composite",
+            "status": "created",
+            "compositeTemplates": [item(1, tag), item(2, tag)],
+        });
+        let got = create(&e, &token, &body).await;
+        assert_eq!(got.0, StatusCode::CREATED, "{tag}: {}", got.1);
+        let id = envelope_id(&got);
+        let signs = signs_by_name(&e, &token, id).await;
+        assert_eq!(signs["Person 1"], vec!["1".to_owned()], "{tag}: {signs:?}");
+        assert_eq!(signs["Person 2"], vec!["2".to_owned()], "{tag}: {signs:?}");
+    }
+    // An ID the item doesn't have is refused, though the envelope has it.
+    let mut second = item(
+        2,
+        "<ds-signature data-ds-recipient-id=\"2\"></ds-signature>",
+    );
+    second["inlineTemplates"][0]["recipients"]["signers"][0]["recipientId"] = json!("1");
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [item(1, "<ds-signature></ds-signature>"), second],
+    });
+    let got = create(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    // An ID the item gave two recipients names neither.
+    let mut both = item(1, "<ds-signature data-ds-recipient-id=\"1\"></ds-signature>");
+    let mut cc = person(1, 1);
+    cc["name"] = json!("Copy");
+    cc["email"] = json!("copy@example.test");
+    cc["roleName"] = json!("Copy");
+    both["inlineTemplates"][0]["recipients"]["carbonCopies"] = json!([cc]);
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [both],
+    });
+    let got = create(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert!(got.1["message"].as_str().unwrap().contains("recipientId"), "{}", got.1);
+}
