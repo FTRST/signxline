@@ -165,6 +165,18 @@ async fn laid_out_pdfs_keep_to_the_limits() {
         both(laid - 100, fits + 2000).await,
         (StatusCode::PAYLOAD_TOO_LARGE, StatusCode::PAYLOAD_TOO_LARGE)
     );
+    // The same on `PUT …/documents` (review round 5): the laid-out PDF is
+    // checked after the read, and over the limit nothing is stored.
+    let put = |doc_max| async move {
+        let e = env_with(sized(doc_max, 1 << 30)).await;
+        let token = e.token_a(&e.sender_a).await;
+        let id = pdf_draft(&e, &token).await;
+        let docs = json!([{"documentId": "2", "htmlDefinition": {"source": FORM}}]);
+        let (status, _) = put_documents(&e, &token, id, docs).await;
+        (status, e.read_documents(id).await.len())
+    };
+    assert_eq!(put(fits).await, (StatusCode::OK, 2));
+    assert_eq!(put(laid - 100).await, (StatusCode::PAYLOAD_TOO_LARGE, 1));
 }
 
 #[tokio::test]

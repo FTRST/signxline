@@ -177,8 +177,10 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     let metas: Vec<BlobMeta> = (0..6).map(|_| blob_meta(&c.team.account)).collect();
     let [pdf, html, pdf2, html2, plain, pdf3] = <[BlobMeta; 6]>::try_from(metas).unwrap();
     let first = html_document(e, 2, &pdf, &html, &settings(), b"[1]");
+    let o = super::team(&store, "B").await;
+    let (foreign, pdf4) = (blob_meta(&o.account), blob_meta(&c.team.account));
     let mut tx = store.begin().await.unwrap();
-    for b in [&pdf, &html, &pdf2, &html2, &plain, &pdf3] {
+    for b in [&pdf, &html, &pdf2, &html2, &plain, &pdf3, &foreign, &pdf4] {
         tx.insert_blob_meta(b).await.unwrap();
     }
     assert!(
@@ -219,6 +221,22 @@ pub(super) async fn reflow_replaced_and_deleted(store: Arc<dyn Store>) {
     assert_eq!(
         tx.get_blob_meta(a, html2.id).await.unwrap(),
         Some(html2.clone())
+    );
+    // A source blob of another account: nothing changes.
+    let stolen = html_document(e, 2, &pdf4, &foreign, &other, b"[4]");
+    assert_eq!(
+        tx.replace_document(a, &v, e, &stolen, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        tx.document_reflow(a, &v, e, 2, crate::EnvelopeKind::Envelope)
+            .await
+            .unwrap()
+            .unwrap()
+            .document,
+        b"[3]"
     );
     // A replace without a reflow is refused.
     let mut missing = relaid.clone();
