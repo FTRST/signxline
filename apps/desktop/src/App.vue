@@ -341,13 +341,15 @@ function press(action: "open" | "close") {
 // page is locked first. The app looks for unsaved work only after the download, and nothing
 // could be saved until then, so that is asked now.
 async function beforeInstall(): Promise<boolean> {
-  // What is in a dialog would be lost.
-  if (hasDialog.value) return false;
+  // Until the app has said which document is open, nobody could see or save its work. And
+  // what is in a dialog would be lost.
+  if (!ready.value || hasDialog.value) return false;
   isInstalling.value = true;
   await nextTick();
-  if (!view.value || !(await hasWork())) return true;
+  // Also without a document here: the app may have one that it couldn't show.
+  if (!(await hasWork())) return true;
   isInstalling.value = false;
-  void say(strings.unsaved);
+  void sayUnsaved();
   return false;
 }
 

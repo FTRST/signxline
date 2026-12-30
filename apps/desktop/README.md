@@ -45,15 +45,17 @@ What to know about the copy:
   and a long text no smaller than a short one. The copy has the app's own fonts, and a text
   that is too long for its place gets smaller, down to 6 points. So lines can break
   elsewhere, and what you have to scroll to on the screen is there in the copy. Look at the
-  copy before you pass it on.
+  copy before you pass it on. A text that is still too long at 6 points stops the save, and
+  is marked.
 - It can have at most 16 MiB of text, with the names of the fields, and 256 MiB of images,
   each counted once for every place where it is drawn. The app refuses to save more, and
   nothing is lost then.
 - The app writes Latin, Greek, Cyrillic and Hebrew letters. It doesn't save a copy
   with a text that it can't draw, and marks that text.
 
-The app never installs an update over work that isn't saved. While one is installed, nothing
-can be changed in the document.
+The app never installs an update over work that isn't saved. From the click on "Install and
+restart" on, also during the download, nothing can be changed in the document, nor in one
+that is opened then, until the app starts again or the update ends without being installed.
 
 The app keeps no drafts. It asks before it closes over work that isn't saved, but it
 can't ask when the system ends it. macOS does that when you log out, and when you choose

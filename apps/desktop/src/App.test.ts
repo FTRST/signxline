@@ -2122,6 +2122,70 @@ describe("the document", () => {
       },
     );
 
+    test("none is begun before the app has said which document is open", async () => {
+      const answer = later<DocumentView | null>();
+      answers.document = () => answer.promise;
+      const page = mountPage();
+      await pass(1);
+      await page.press(strings.updates.install);
+      expect(calls("install_update")).toEqual([]);
+
+      // The document is shown then, and can be changed and saved.
+      answer.resolve(withWork());
+      await pass();
+      expect(page.name()).toBe("1.pdf");
+      expect(page.isLocked()).toBe(false);
+      expect(calls("install_update")).toEqual([]);
+    });
+
+    test("none is begun over the work of a document that couldn't be shown", async () => {
+      answers.document = throwKind("crashed");
+      const page = await startWithUpdate(null);
+      expect(page.messages()).toEqual([strings.documentFailed]);
+      // Nobody knows whether there is work.
+      await page.press(strings.updates.install);
+      expect(calls("install_update")).toEqual([]);
+      expect(page.messages()).toEqual([strings.documentFailed]);
+
+      // Now the app says so, and it is shown, so that it can be saved.
+      answers.document = withWork;
+      await page.press(strings.updates.install);
+      expect(calls("install_update")).toEqual([]);
+      expect(page.name()).toBe("1.pdf");
+      expect(page.messages()).toEqual([strings.unsaved, strings.loadedAgain]);
+      expect(page.isLocked()).toBe(false);
+    });
+
+    test("one can be installed without a document", async () => {
+      answers.install_update = () => null;
+      const page = await startWithUpdate(null);
+      await page.press(strings.updates.install);
+      expect(calls("install_update")).toEqual([{ version: "1.3.0" }]);
+    });
+
+    test("no seal key is made, replaced, exported or deleted", async () => {
+      const notAfter = "2031-01-15T12:00:00Z";
+      answers.seal_key = () => ({ subject: "Ada", issuer: "Ada", notAfter, selfSigned: true });
+      answers.install_update = () => {
+        update = { state: "installing" };
+        return null;
+      };
+      const { make, import: bring, export: give, delete: remove } = strings.sealKey;
+      const labels = [make, bring, give, remove];
+      const page = await startWithUpdate();
+      const held = () => labels.map((label) => page.find(label)!.getAttribute("aria-disabled"));
+      expect(held()).toEqual(labels.map(() => "false"));
+      await page.press(strings.updates.install);
+      expect(held()).toEqual(labels.map(() => "true"));
+      for (const label of labels) await page.press(label);
+      expect(page.dialog()).toBeNull();
+      expect(commands()).toEqual(["install_update"]);
+
+      update = { state: "failed", error: { kind: "installFailed" } };
+      await pass(1000);
+      expect(held()).toEqual(labels.map(() => "false"));
+    });
+
     test("none is installed behind a dialog, whose work would be lost", async () => {
       const page = await startWithUpdate();
       await page.press(strings.editor.signature);
