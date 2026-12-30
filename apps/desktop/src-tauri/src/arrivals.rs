@@ -1,8 +1,9 @@
 //! Files that come from outside the app: from the file manager, from a second start,
 //! or dropped on the window (Plan 4.2 spec §7.3).
 //!
-//! The page gets a token for each and never the path. It asks the person first if
-//! there is unsaved work, then opens the file with the command `open_dropped`.
+//! The page gets a token for each and never the path. With it, the command
+//! `open_dropped` opens the file. If there is unsaved work, it only says so, and the
+//! token still works after that, so that the page can ask the person.
 //! Nothing here logs a path, a name or a token.
 
 use std::collections::VecDeque;

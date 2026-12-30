@@ -62,7 +62,7 @@ export const strings = {
   loadedAgain:
     "This page was loaded again. Your last entries may be missing, so please check them before you save.",
   refused:
-    "The app could not take your last changes, and makes no copy without them. Try to save again. If that doesn't help, change or clear what you entered last, for example a text that is too long.",
+    "The app could not take your last changes, and makes no copy without them. Saving tries it once more. If that doesn't help, change or clear what you entered last, for example a text that is too long.",
   documentFailed: "The open document could not be shown. Please open a file again.",
   openFailed: "The file could not be opened. Please try again.",
   closeFailed: "The document could not be closed. Please try again.",
