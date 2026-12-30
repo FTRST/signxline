@@ -1275,12 +1275,28 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     be used, and an input would show a text that no value has. So where it is missing, and
     only there, everything behind a dialog does nothing while any dialog of the page is open,
     this one, the editor, `SaveDialog` or a form for the key: the inputs of the document are
-    disabled, its placed items and its toolbar are locked, and so are the buttons of
-    `App.vue`. Only the copy that `SaveDialog` begins isn't stopped, so this isn't the
-    `locked` that `write()` looks at.
-  - While any dialog is open, with `showModal` or without, none of the code in `onUpdated` of
-    `DocumentView.vue` moves the focus, or it would take it from the dialog. What had it when
-    the inputs were locked (`lockedOut`) is kept until the dialog is closed.
+    disabled, its placed items and its toolbar are locked. For all buttons and switches,
+    wherever they are, `Modal.vue` does it: only without `showModal`, and only while a dialog
+    is open, a listener on the document stops and prevents each `click` outside the dialog
+    before anything else gets it (`capture`). A key that presses a button is a `click` too. So
+    the toolbar, "save anyway", "go back", the buttons of `App.vue` and of `SealKey.vue`, the
+    notice of updates, the switch for automatic checks and `Licences` don't change for it.
+    Only the copy that `SaveDialog` begins isn't stopped, so this isn't the `locked` that
+    `write()` looks at.
+  - Without `showModal`, nothing keeps the focus in the dialog either. So `Modal.vue` does it
+    itself, only then: Tab on the last element that can have the focus goes to the first, and
+    Shift+Tab on the first, or on the heading, to the last. If the focus is outside, the next
+    Tab brings it back. If two dialogs are open for a moment, only the one that was opened
+    last does all this, and the other one is behind it.
+  - While any dialog is open, with `showModal` or without, nothing in `DocumentView.vue` moves
+    the focus, or it would take it from the dialog: not the code in `onUpdated`, and not
+    `focusEntry()`, which `explain()` calls when a copy has failed while the editor is open.
+    What had the focus when the inputs were locked (`lockedOut`) is kept until the dialog is
+    closed. The place that `explain()` names doesn't get the focus later either: the person
+    is somewhere else by then. Where Task 10 marks it, it is marked.
+  - What the page says while a dialog is open can't be heard. So the last such text is said
+    again when the last dialog is closed, unless something newer is said in that step. After a
+    "yes" nothing is said again: what follows says what has happened.
   - `strings.unsaved` is still said on the page, as in Task 10, and after "no" it stays.
   - While a question is there, `App.vue` begins nothing else: what comes from outside only
     changes the question. So an answer never meets a `busy` page. And while another dialog
@@ -1333,17 +1349,35 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     a failed copy without unsaved work (below), after a yes to the end that `saving` or an
     error answered, and after a `close_document(false)` that failed. Before the next
     `close_document` that isn't about the end (the button to close, or a "yes" to the button
-    to open or to a file), it sends the values again, also if the app has them. The app takes
-    the same values as no work, but forgets the wish. So closing a document doesn't end the
-    app. A new `closeAsked` makes this pointless, and it is forgotten.
+    to open or to a file), it makes the app forget the wish. So closing a document doesn't
+    end the app.
+    - It reads `document()`. If that says `unsaved`, `close_document(false)` does it: the app
+      answers `unsaved`, closes nothing and forgets the wish, also if it takes no values. It
+      forgets it with `saving` too. Should it answer `closed`, because a copy from before the
+      page was loaded again has just ended, nothing was unsaved any more, and that is dealt
+      with as each `closed`.
+    - If `document()` says that there is no unsaved work, that call would end the app. So
+      then, and also if `document()` or that call failed, the values are sent again, also if
+      the app has them. The app takes the same values as no work, but forgets the wish.
     - `values.ts` gets a function of its own for that, `sendAgain()`: it sends the values
       once and waits as `settled()` does. `readyToCopy()` sends nothing that the app has, and
       `resend()` is only for after `updating`.
     - For the button to close, it comes before the look whether there is something to ask.
+    - The wish isn't left any more, and nothing extra is called, once the app has accepted
+      values that were sent after `App.vue` noted it, has opened or closed a document, or has
+      answered `unsaved` or `saving` to `close_document(false)`. An image doesn't count: the
+      app remembers the wish then. Values that were already on their way don't count either,
+      because they can have come before the wish. `values.ts` numbers its calls of
+      `set_values` for that, and says the number of the last one that was sent and of the
+      last one that was accepted.
+    - A new `closeAsked` takes the place of the wish that was left: it is dealt with as
+      above, and nothing is sent before its `close_document`.
     - Nothing is sent at once after a failed copy, because `the app doesn't end when the save
       failed for which that waited` expects no further call.
     - If the app doesn't take the values then either, the app ends with the document: a known
-      limit, and nothing is lost that nobody was asked about.
+      limit, and nothing is lost that nobody was asked about. That is left only where the app
+      takes no values and either knows of no unsaved work, or `document()` or
+      `close_document(false)` has failed.
   - Yes doesn't go through `mayLeave()`: its rule that nothing is closed or opened while a
     document is `isUnheard` holds only where nobody was asked. Until this task, such work
     can only be left by ending the process.
@@ -1354,7 +1388,10 @@ Spec §3 steps 4 to 6, §6.1, §7.1.
     is `isUnheard`, it says `strings.unsaved` and doesn't install.
   - Known limits: if a call has failed without one of its errors and the app knows of no
     unsaved work, the app ends without asking the page when the person closes the window,
-    and an update that was already being downloaded then is installed.
+    and an update that was already being downloaded then is installed. And a page that is
+    loaded again while a wish is left gets `closeAsked` once more (`notice.rs`), because the
+    app can't know that the person has said no. With unsaved work the question comes again.
+    Without, the app ends. What only the page had is gone by then anyway.
   - If `close_document(false)` answers `unsaved` although there was nothing to ask, the page
     says `strings.unsaved` and asks nothing: something came between, and the app has
     forgotten the wish to end.
@@ -1428,6 +1465,12 @@ begins; nothing else may change.
   - `App.test.ts`: with an image from before the page was loaded again, that is said, and
     placing a signature doesn't open the editor.
   - `UpdateNotice.test.ts`: nothing is installed while the app may lack work.
+  - `Modal.test.ts`: without `showModal`, Tab and Shift+Tab stay in the dialog, also from its
+    heading and from outside, and a click outside it presses no button and turns no switch.
+    With two, only the last one that was opened can be used, and after it the other. Once all
+    are closed, the page works again. With `showModal`, `Modal.vue` leaves both to the browser.
+  - `values.test.ts`: the numbers of the last call that was sent and of the last that was
+    accepted, also when an earlier one is refused, and while one is on its way.
   - `App.test.ts`, for each of the four things that the person can want:
     - "yes" gives the work up and does it, also when the document is `isUnheard`; "no" keeps
       the document and its inputs. The calls and their order are as above:
@@ -1440,17 +1483,28 @@ begins; nothing else may change.
       no unsaved work, there is no `close_document` either, and the file is opened. All four
       are tested.
     - Where the wish may be left in the app (after such a "no" without unsaved work, after a
-      failed copy without it, and after a yes to the end that `saving` or an error answered),
-      the button to close sends the values before `close_document(false)`, and
-      so does a "yes" to a file before `close_document(true)`. Without a wish that is left,
-      neither sends anything.
+      failed copy without it, after a yes to the end that `saving` or an error answered, after
+      a `close_document(false)` that failed, and after a "no" when `document()` didn't
+      answer), the app forgets it before the next `close_document` for something else. Each
+      of these five is tested with the button to close, and one of them with a "yes" to a file
+      and with a "yes" to the button to open. If `document()` says `unsaved`,
+      `close_document(false)` comes before `close_document(true)`, and no values are sent; if
+      it doesn't, or if that call fails, the values are sent, and then comes the call that the
+      person wanted.
+    - Nothing extra is called without a wish that is left, nor after one that is over: once
+      values that were sent later are accepted, once a document was opened, and when a new
+      `closeAsked` has come. An image that is accepted doesn't end it.
     - For a file while the document is `isUnheard`, the values go first: if they are
       accepted, or refused with a kind, `open_dropped` comes before the question, and `gone`
       asks nothing; if the document is `isUnheard` still, the question comes first.
     - Without `showModal`, while a question or another dialog is open, the inputs of the
-      document are disabled, a placed item doesn't move by its keys, and the button to close
-      does nothing. The focus is in the dialog, and after it where it was. `SaveDialog` still
-      saves. With `showModal`, the inputs aren't disabled.
+      document are disabled, a placed item doesn't move by its keys, and these do nothing: the
+      button to close, "save anyway", "go back", the buttons for a seal key, the button to
+      install, the switch for automatic checks and `Licences`. The focus is in the dialog,
+      and after it where it was. `SaveDialog` still saves. With `showModal`, the inputs aren't
+      disabled.
+    - A copy that fails while the editor is open marks the place and leaves the focus in the
+      editor, and why it failed is said again once the editor is closed.
     - After "yes" to the end, `closed` is said on the page, and a file that waited isn't
       opened. After "yes", `saving` and an error leave the document, and nothing is opened.
     - Without a document on the page, it is read and shown before the question; if that
