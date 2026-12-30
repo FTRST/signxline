@@ -238,11 +238,25 @@ impl Renderer for LocalRenderer {
         for part in &j.parts {
             let pdf = match part {
                 Part::Certificate(b) => b.clone(),
-                Part::Document { source, items } => Document::open(source.clone())
+                Part::Document { source, items } => {
+                    let doc = Document::open(source.clone()).map_err(failed)?;
+                    if j.in_progress {
+                        doc.draw_in_progress(items, &f, &j.meta)
+                    } else {
+                        doc.draw(items, &f, &j.meta)
+                    }
                     .map_err(failed)?
-                    .draw(items, &f, &j.meta)
-                    .map_err(failed)?,
+                }
             };
+            if j.space == 0 && j.parts.len() == 1 {
+                return Ok((
+                    pdf,
+                    signxline_api::render::Space {
+                        contents: 0..0,
+                        byte_range: 0..0,
+                    },
+                ));
+            }
             parts.push(Document::open(pdf).map_err(failed)?);
         }
         let doc = if parts.len() == 1 {

@@ -539,6 +539,12 @@ impl Signing {
 
     async fn invited(&self) -> HashSet<RecipientIdGuid> {
         tx!(self, tx => tx.invited_recipients(self.account(), self.envelope.id))
+            .into_iter()
+            .map(|(id, member)| {
+                assert!(member.is_none());
+                id
+            })
+            .collect()
     }
 }
 
@@ -2684,6 +2690,26 @@ pub(super) async fn invited_at_this_address(store: Arc<dyn Store>) {
         assert!(tx!(s, tx => tx.refuse_mail(mail.id)));
         let sent = status == MailStatus::Sent;
         assert_eq!(s.invited().await.contains(&second), sent, "{status:?}");
+    }
+    // A reminder and a warning tell of the envelope as well.
+    for kind in [MailKind::Reminder, MailKind::Warning] {
+        s.remove(2).await;
+        s.insert(&s.second).await;
+        let mail = MailRow {
+            notice: Some(crate::NoticeStamp {
+                generation: 1,
+                occurrence: 1,
+                address_version: 1,
+            }),
+            carries_warning: false,
+            id: Uuid::new_v4(),
+            to: MailTarget::Recipient(second),
+            kind,
+            status: MailStatus::Queued,
+        };
+        tx!(s, tx => tx.insert_mail(&mail));
+        assert!(tx!(s, tx => tx.begin_mail(mail.id)));
+        assert_eq!(s.invited().await, HashSet::from([second]), "{kind:?}");
     }
     s.remove(2).await;
     let mail = s

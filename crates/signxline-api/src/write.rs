@@ -3404,10 +3404,11 @@ async fn write_signing(
                 hash,
                 kind: DownloadKind::OwnCopy,
                 envelope: grant.at.envelope,
-                target: DownloadTarget::Recipient {
-                    guid: grant.at.guid,
-                    version: grant.at.auth_version,
-                },
+                target: DownloadTarget::recipient(
+                    grant.at.guid,
+                    grant.at.auth_version,
+                    grant.member,
+                ),
                 created_at: now,
                 expires_at: now + time::Duration::minutes(20),
             })
@@ -3428,7 +3429,7 @@ async fn write_signing(
 
 /// The mails of a change, and the recipients' rows after it.
 pub(crate) struct Caused {
-    pub(crate) mails: Vec<mail::Mail>,
+    pub(crate) mails: Vec<(mail::Mail, MailTarget)>,
     rows: Vec<RecipientRow>,
 }
 
@@ -3456,13 +3457,26 @@ pub(crate) async fn caused_mails(
         recipient_id: row.recipient_id,
         guid: row.recipient_id_guid,
         // About a guest, the host is told.
-        email: row.host.as_ref().map_or(&row.email, |h| &h.email).clone(),
+        // The route compares addresses. A group's identity stays the same as members change.
+        email: row
+            .group_id()
+            .map(|g| format!("group:{}", g.0))
+            .unwrap_or_else(|| row.host.as_ref().map_or(&row.email, |h| &h.email).clone()),
         embedded: row.client_user_id.is_some(),
         invited_before,
     };
     let now: Vec<_> = rows
         .iter()
-        .map(|row| recipient(row, invited.contains(&row.recipient_id_guid)))
+        .map(|row| {
+            recipient(
+                row,
+                invited.contains(&(row.recipient_id_guid, None))
+                    || (row.group.is_some()
+                        && invited
+                            .iter()
+                            .any(|(guid, _)| *guid == row.recipient_id_guid)),
+            )
+        })
         .collect();
     // Who was invited before counts on the side after the change only.
     let old = before.map(|fresh| {
@@ -3476,8 +3490,46 @@ pub(crate) async fn caused_mails(
         state: after,
         recipients: &now,
     };
-    let mails = mail::mails(old, new, resend);
-    Ok(Caused { mails, rows })
+    let mut mails = mail::mails(old, new, resend);
+    // The route excludes the declining recipient. Its other members still need word.
+    if mails.iter().any(|m| m.kind == mail::MailKind::Declined)
+        && let Some(r) = rows
+            .iter()
+            .find(|r| r.group.is_some() && r.status == RecipientStatus::Declined)
+    {
+        mails.push(mail::Mail {
+            kind: mail::MailKind::Declined,
+            to: MailTo::Recipient(r.recipient_id),
+        });
+    }
+    let mut deliveries = Vec::new();
+    for mail in mails {
+        match mail.to {
+            MailTo::Sender => deliveries.push((mail, MailTarget::Sender(envelope_id))),
+            MailTo::Recipient(id) => {
+                let r = rows
+                    .iter()
+                    .find(|r| r.recipient_id == id)
+                    .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?;
+                for to in mails::targets(tx, r, mail.kind)
+                    .await
+                    .map_err(store_error)?
+                {
+                    if let MailTarget::Member(guid, m) = to
+                        && matches!(mail.kind, mail::MailKind::Declined | mail::MailKind::Voided)
+                        && !invited.contains(&(guid, Some(m)))
+                    {
+                        continue;
+                    }
+                    deliveries.push((mail, to));
+                }
+            }
+        }
+    }
+    Ok(Caused {
+        mails: deliveries,
+        rows,
+    })
 }
 
 /// Queues in `tx` the [`caused_mails`], each with its job.
@@ -3504,21 +3556,13 @@ pub(crate) async fn queue_mails(
         None => false,
     };
     let mut warned = Vec::new();
-    for mail in &mails {
+    for &(mail, to) in &mails {
         if late
             && mail.kind == mail::MailKind::Invitation
             && let MailTo::Recipient(id) = mail.to
         {
             warned.push(id);
         }
-        let to = match mail.to {
-            MailTo::Sender => MailTarget::Sender(envelope_id),
-            MailTo::Recipient(id) => rows
-                .iter()
-                .find(|row| row.recipient_id == id)
-                .map(|row| MailTarget::Recipient(row.recipient_id_guid))
-                .ok_or_else(|| ApiError::internal("write", &"a mail to no recipient"))?,
-        };
         let row = MailRow {
             notice: None,
             carries_warning: late && mail.kind == mail::MailKind::Invitation,
@@ -3548,7 +3592,7 @@ pub(crate) async fn queue_mails(
         )
         .await?;
     }
-    Ok(mails)
+    Ok(mails.into_iter().map(|(mail, _)| mail).collect())
 }
 pub(crate) async fn enqueue_mail(tx: &mut dyn Tx, row: &MailRow) -> Result<(), ApiError> {
     enqueue_mail_at(tx, row, None).await

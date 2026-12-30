@@ -2950,6 +2950,7 @@ async fn mails_after(e: &Env, id: EnvelopeId, skip: usize) -> Vec<(MailKind, Opt
                 assert_eq!(envelope, id);
                 None
             }
+            MailTarget::Member(..) => panic!("unexpected group mail"),
             MailTarget::Recipient(guid) => Some(
                 recipients
                     .iter()

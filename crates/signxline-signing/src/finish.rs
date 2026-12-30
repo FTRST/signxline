@@ -252,10 +252,7 @@ async fn decide(
             && recipient.host.is_none()
             && signxline_api::download::file_rights(
                 f,
-                &signxline_store::DownloadTarget::Recipient {
-                    guid: recipient.recipient_id_guid,
-                    version: recipient.auth_version,
-                },
+                &signxline_store::DownloadTarget::recipient(recipient.recipient_id_guid,recipient.auth_version,s.session.member),
             )
             .own_copy;
         let ended = s.session.member.is_some() && !own;

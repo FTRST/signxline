@@ -129,7 +129,6 @@ pub(crate) async fn upcoming(
 
 fn active(r: &RecipientRow) -> bool {
     r.client_user_id.is_none()
-        && r.group.is_none()
         && r.kind.can_act()
         && matches!(r.status, RecipientStatus::Sent | RecipientStatus::Delivered)
 }
@@ -319,18 +318,24 @@ async fn queue_notice(
         NoticeKind::Reminder => MailKind::Reminder,
         NoticeKind::Warning => MailKind::Warning,
     };
-    enqueue_mail(
-        tx,
-        &MailRow {
-            id: Uuid::new_v4(),
-            to: MailTarget::Recipient(r.recipient_id_guid),
-            kind,
-            notice: Some(notice),
-            carries_warning: false,
-            status: MailStatus::Queued,
-        },
-    )
-    .await
+    for to in crate::mails::targets(tx, r, kind)
+        .await
+        .map_err(store_error)?
+    {
+        enqueue_mail(
+            tx,
+            &MailRow {
+                id: Uuid::new_v4(),
+                to,
+                kind,
+                notice: Some(notice),
+                carries_warning: false,
+                status: MailStatus::Queued,
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Recheck the recipient and settings immediately before making a signing link.
@@ -345,7 +350,7 @@ pub async fn notice_applies(
         return Ok(false);
     };
     if r.envelope_id != w.envelope_id
-        || mail.to != MailTarget::Recipient(r.recipient_id_guid)
+        || !matches!(mail.to,MailTarget::Recipient(g)|MailTarget::Member(g,_) if g==r.recipient_id_guid)
         || !active(r)
         || w.failure_code.is_some()
         || w.notification.is_none()

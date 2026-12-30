@@ -1808,7 +1808,7 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     drop_doubtful_mails(guid: RecipientIdGuid) -> Result<Vec<MailRow>, StoreError>;
     drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
-    invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<RecipientIdGuid>, StoreError>;
+    invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<(RecipientIdGuid,Option<MemberId>)>, StoreError>;
     delete_expired_signing(now: OffsetDateTime) -> Result<u64, StoreError>;
 }
 
@@ -2362,5 +2362,6 @@ signing_group(account:AccountId,id:SigningGroupId)->Result<Option<SigningGroup>,
 save_signing_group(lock:&RightsLock,g:&SigningGroup)->Result<Option<SigningGroupId>,StoreError>;
 delete_signing_group(lock:&RightsLock,id:SigningGroupId)->Result<bool,StoreError>;
 waiting_for(account:AccountId,id:SigningGroupId)->Result<bool,StoreError>;
+mail_members(group:SigningGroupId,member:Option<MemberId>)->Result<Vec<Member>,StoreError>;
 member(id:MemberId)->Result<Option<Member>,StoreError>;
 }

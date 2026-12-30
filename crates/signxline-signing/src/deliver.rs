@@ -147,7 +147,8 @@ struct Held {
     /// An earlier attempt may have been taken.
     in_doubt: bool,
     /// Whoever may have got an invitation at the address they have now.
-    invited: HashSet<RecipientIdGuid>,
+    invited: HashSet<(RecipientIdGuid, Option<signxline_store::MemberId>)>,
+    member: Option<signxline_store::Member>,
 }
 
 /// Locks the mail's envelope and reads both. None if the mail is gone.
@@ -186,15 +187,28 @@ async fn hold(tx: &mut (dyn Tx + '_), id: Uuid) -> Result<Option<Held>, StoreErr
     else {
         return Ok(None);
     };
+    let recipients = tx
+        .recipients(
+            account.id,
+            &viewer,
+            place.envelope,
+            signxline_store::EnvelopeKind::Envelope,
+        )
+        .await?;
+    let member = match place.mail.to {
+        MailTarget::Member(guid, id) => match recipients
+            .iter()
+            .find(|r| r.recipient_id_guid == guid)
+            .and_then(RecipientRow::group_id)
+        {
+            Some(group) => tx.mail_members(group, Some(id)).await?.pop(),
+            None => None,
+        },
+        _ => None,
+    };
     Ok(Some(Held {
-        recipients: tx
-            .recipients(
-                account.id,
-                &viewer,
-                place.envelope,
-                signxline_store::EnvelopeKind::Envelope,
-            )
-            .await?,
+        recipients,
+        member,
         mail: place.mail,
         same_address: place.same_address,
         invited: tx.invited_recipients(account.id, place.envelope).await?,
@@ -218,14 +232,24 @@ impl Held {
         use EnvelopeStatus::{Declined, Delivered, Sent, Voided};
         let to = match self.mail.to {
             MailTarget::Sender(_) => None,
-            MailTarget::Recipient(guid) => match self.recipient(guid) {
+            MailTarget::Recipient(guid) | MailTarget::Member(guid, _) => match self.recipient(guid)
+            {
                 // Someone who signs in the sender's app gets no mail.
-                Some(to) if to.client_user_id.is_none() => Some(to),
+                Some(to)
+                    if to.client_user_id.is_none()
+                        && to.group.is_some() == self.member.is_some()
+                        && self.mail.to.member().is_some() == self.member.is_some() =>
+                {
+                    Some(to)
+                }
                 _ => return false,
             },
         };
         let status = self.envelope.status;
-        let told = to.is_none_or(|to| self.invited.contains(&to.recipient_id_guid));
+        let told = to.is_none_or(|to| {
+            self.invited
+                .contains(&(to.recipient_id_guid, self.mail.to.member()))
+        });
         match self.mail.kind {
             // At a new address another one is queued.
             MailKind::Invitation | MailKind::Reminder | MailKind::Warning => {
@@ -287,7 +311,9 @@ impl Held {
             return Ok(false);
         }
         let to = match self.mail.to {
-            MailTarget::Recipient(guid) => self.recipient(guid).map(|to| to.recipient_id),
+            MailTarget::Recipient(guid) | MailTarget::Member(guid, _) => {
+                self.recipient(guid).map(|to| to.recipient_id)
+            }
             MailTarget::Sender(_) => None,
         };
         let ended = EndedMail {
@@ -347,7 +373,7 @@ async fn send(
     }
     if notice && applies {
         applies = false;
-        if let MailTarget::Recipient(guid) = held.mail.to
+        if let MailTarget::Recipient(guid) | MailTarget::Member(guid, _) = held.mail.to
             && let Some(r) = held.recipient(guid)
             && let Some(w) = tx
                 .workflow(held.account.id, held.envelope.id)
@@ -397,11 +423,11 @@ async fn send(
         .ok_or_else(|| JobFailure::Permanent("the envelope has no sender".to_owned()))?;
     let (to, link) = match held.mail.to {
         MailTarget::Sender(_) => (None, None),
-        MailTarget::Recipient(guid) => {
+        MailTarget::Recipient(guid) | MailTarget::Member(guid, _) => {
             let to = held.recipient(guid);
             let link = match (held.mail.kind, to) {
                 (MailKind::Invitation | MailKind::Reminder | MailKind::Warning, Some(to)) => {
-                    Some(link(&mut *tx, state, to, now).await?)
+                    Some(link(&mut *tx, state, to, held.mail.to.member(), now).await?)
                 }
                 _ => None,
             };
@@ -414,10 +440,11 @@ async fn send(
             signxline_api::complete::download_token(&state.api.oauth.keyring, &held.account, id)
                 .map_err(|_| JobFailure::Retry("cannot open download key".into()))?;
         let expected = match to {
-            Some(r) => DownloadTarget::Recipient {
-                guid: r.recipient_id_guid,
-                version: r.link_version,
-            },
+            Some(r) => DownloadTarget::recipient(
+                r.recipient_id_guid,
+                r.link_version,
+                held.mail.to.member(),
+            ),
             None => DownloadTarget::Sender {
                 user: sender.id,
                 address: sender.email.clone(),
@@ -510,6 +537,9 @@ async fn send(
         },
     };
     let address = to.map_or((&*sender.email, &*sender.name), |to| {
+        if let Some(m) = &held.member {
+            return (&*m.email, &*m.name);
+        }
         match &to.host {
             // The guest gets the completed documents, the host all the rest.
             Some(host) if held.mail.kind != MailKind::Completed => (&*host.email, &*host.name),
@@ -568,11 +598,12 @@ async fn link(
     tx: &mut (dyn Tx + '_),
     state: &SigningState,
     to: &RecipientRow,
+    member: Option<signxline_store::MemberId>,
     now: OffsetDateTime,
 ) -> Result<String, JobFailure> {
     let token = random::token();
     let row = SigningLinkRow {
-        member: None,
+        member,
         token_hash: random::hash(token.expose()),
         guid: to.recipient_id_guid,
         link_version: to.link_version,

@@ -18,7 +18,8 @@ struct TargetColumns<'a> {
 
 fn columns(target: &DownloadTarget) -> TargetColumns<'_> {
     match target {
-        DownloadTarget::Recipient { guid, version } => TargetColumns {
+        DownloadTarget::Recipient { guid, version }
+        | DownloadTarget::Member { guid, version, .. } => TargetColumns {
             guid: Some(guid.to_string()),
             version: Some(i64::from(*version)),
             sender: None,
@@ -36,10 +37,15 @@ fn columns(target: &DownloadTarget) -> TargetColumns<'_> {
 fn target(row: &SqliteRow, version: &str) -> Result<DownloadTarget, StoreError> {
     Ok(
         match row.try_get::<Option<String>, _>("recipient_id_guid")? {
-            Some(guid) => DownloadTarget::Recipient {
-                guid: id(&guid)?,
-                version: u32_from_db(row.try_get(version)?)?,
-            },
+            Some(guid) => DownloadTarget::recipient(
+                id(&guid)?,
+                u32_from_db(row.try_get(version)?)?,
+                row.try_get::<Option<String>, _>("member_id")?
+                    .as_deref()
+                    .map(id)
+                    .transpose()?
+                    .map(crate::MemberId),
+            ),
             None => DownloadTarget::Sender {
                 user: id(row.try_get("sender_user_id")?)?,
                 address: row.try_get("address")?,
@@ -148,8 +154,8 @@ impl CompletionTx for SqliteTx {
         let c = columns(&link.target);
         sqlx::query(
             "INSERT INTO download_link(hash,envelope_id,recipient_id_guid,
-                link_version,sender_user_id,address,created_at,expires_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                link_version,sender_user_id,address,created_at,expires_at,member_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         )
         .bind(link.hash.as_slice())
         .bind(link.envelope.to_string())
@@ -159,6 +165,7 @@ impl CompletionTx for SqliteTx {
         .bind(c.address)
         .bind(millis(link.created_at))
         .bind(millis(link.expires_at))
+        .bind(link.target.member().map(|m| m.0.to_string()))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -167,7 +174,7 @@ impl CompletionTx for SqliteTx {
     async fn download_link(&mut self, hash: &[u8; 32]) -> Result<Option<DownloadLink>, StoreError> {
         sqlx::query(
             "SELECT envelope_id,recipient_id_guid,link_version,sender_user_id,address,
-                    created_at,expires_at FROM download_link WHERE hash=?1",
+                    created_at,expires_at,member_id FROM download_link WHERE hash=?1",
         )
         .bind(hash.as_slice())
         .fetch_optional(&mut *self.tx)
@@ -196,8 +203,8 @@ impl CompletionTx for SqliteTx {
         };
         sqlx::query(
             "INSERT INTO download_session(hash,envelope_id,recipient_id_guid,
-                auth_version,sender_user_id,address,created_at,expires_at,kind)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                auth_version,sender_user_id,address,created_at,expires_at,kind,member_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         )
         .bind(session.hash.as_slice())
         .bind(session.envelope.to_string())
@@ -208,6 +215,7 @@ impl CompletionTx for SqliteTx {
         .bind(millis(session.created_at))
         .bind(millis(session.expires_at))
         .bind(kind)
+        .bind(session.target.member().map(|m| m.0.to_string()))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -219,7 +227,7 @@ impl CompletionTx for SqliteTx {
     ) -> Result<Option<DownloadSession>, StoreError> {
         sqlx::query(
             "SELECT envelope_id,kind,recipient_id_guid,auth_version,sender_user_id,address,
-                    created_at,expires_at FROM download_session WHERE hash=?1",
+                    created_at,expires_at,member_id FROM download_session WHERE hash=?1",
         )
         .bind(hash.as_slice())
         .fetch_optional(&mut *self.tx)

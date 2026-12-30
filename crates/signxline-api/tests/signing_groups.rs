@@ -59,6 +59,15 @@ async fn team(e: &Env) -> String {
     .await;
     v["groups"][0]["signingGroupId"].as_str().unwrap().into()
 }
+/// Every mail so far is an invitation, each to a member.
+fn invitations(e: &Env, count: usize) {
+    let mails = e.faults.mails();
+    assert_eq!(mails.len(), count);
+    for mail in mails {
+        assert_eq!(mail.kind, signxline_core::mail::MailKind::Invitation);
+        assert!(matches!(mail.to, signxline_store::MailTarget::Member(..)));
+    }
+}
 async fn create_read_change_delete() {
     let e = env().await;
     let id = team(&e).await;
@@ -392,7 +401,7 @@ async fn a_group_fills_a_role() {
     assert_eq!(s, 201, "{v}");
     let envelope=e.create_envelope(&token,&json!({"status":"sent","templateId":v["templateId"],"templateRoles":[{"roleName":"reviewer","signingGroupId":id}]})).await;
     assert_eq!(e.read_recipients(envelope).await[0].name, "Team");
-    assert!(e.faults.mails().is_empty());
+    invitations(&e, 1);
 }
 
 async fn switching_ends_links_and_work() {
@@ -423,7 +432,7 @@ async fn switching_ends_links_and_work() {
     let r = &e.read_recipients(envelope).await[0];
     assert_eq!(r.group.as_ref().unwrap().name, "Other", "{v}");
     assert_eq!((r.auth_version, r.link_version), (2, 2));
-    assert!(e.faults.mails().is_empty());
+    invitations(&e, 2);
 }
 
 async fn empty(e: &Env, id: &str) {
@@ -535,7 +544,7 @@ async fn html_for_a_group() {
  "source":r#"<h1>Terms</h1><p>Sign: <ds-signature data-ds-role="reviewer"/></p>"#}}]);
     let envelope = e.create_envelope(&token, &body).await;
     assert!(e.read_documents(envelope).await[0].reflow.is_some());
-    assert!(e.faults.mails().is_empty());
+    invitations(&e, 1);
 }
 
 async fn duplicate_and_hosted_groups() {
@@ -586,7 +595,7 @@ async fn copies_and_certified() {
         assert_eq!(v[list][0]["signingGroupId"], id);
         assert_eq!(v[list][0]["signingGroupName"], "Team");
     }
-    assert!(e.faults.mails().is_empty());
+    invitations(&e, 1);
 }
 
 async fn no_switch_after_the_end() {

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct SigningGroupId(pub i64);
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct MemberId(pub Uuid);
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Member {
@@ -58,6 +58,12 @@ pub trait SigningGroupTx: Send {
         account: AccountId,
         id: SigningGroupId,
     ) -> Result<bool, StoreError>;
+    /// Read all members, or one, under a shared lock.
+    async fn mail_members(
+        &mut self,
+        group: SigningGroupId,
+        member: Option<MemberId>,
+    ) -> Result<Vec<Member>, StoreError>;
     async fn member(&mut self, id: MemberId) -> Result<Option<Member>, StoreError>;
 }
 
@@ -162,6 +168,21 @@ macro_rules! signing_group_tx {
                 .fetch_one(&mut *self.tx)
                 .await
                 .map_err(Into::into)
+            }
+            async fn mail_members(
+                &mut self,
+                group: crate::SigningGroupId,
+                member: Option<crate::MemberId>,
+            ) -> Result<Vec<crate::Member>, StoreError> {
+                let rows: Vec<sqlx::types::Json<crate::Member>> = sqlx::query_scalar(concat!(
+                    "SELECT details FROM signing_group_member WHERE group_id=$1
+                     AND (CAST($2 AS TEXT) IS NULL OR id=$2) ORDER BY id", $share
+                ))
+                .bind(group.0)
+                .bind(member.map(|m| m.0.to_string()))
+                .fetch_all(&mut *self.tx)
+                .await?;
+                Ok(rows.into_iter().map(|m| m.0).collect())
             }
             async fn member(&mut self, id: crate::MemberId) -> Result<Option<crate::Member>, StoreError> {
                 let row: Option<sqlx::types::Json<crate::Member>> = sqlx::query_scalar(concat!(

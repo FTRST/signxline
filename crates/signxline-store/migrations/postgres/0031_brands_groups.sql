@@ -48,3 +48,10 @@ ALTER TABLE signing_session ADD COLUMN member_id TEXT;
 ALTER TABLE signing_session ADD COLUMN hold BIGINT;
 CREATE INDEX signing_session_hold ON signing_session(recipient_guid, hold)
     WHERE hold IS NOT NULL AND ended_at IS NULL;
+
+ALTER TABLE email_outbox ADD COLUMN member_id TEXT;
+CREATE UNIQUE INDEX member_notice ON email_outbox
+    (recipient_guid, member_id, kind, generation, occurrence)
+    WHERE member_id IS NOT NULL AND generation IS NOT NULL;
+ALTER TABLE download_link ADD COLUMN member_id TEXT;
+ALTER TABLE download_session ADD COLUMN member_id TEXT;

@@ -302,8 +302,18 @@ pub enum Save {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MailTarget {
     Recipient(RecipientIdGuid),
+    Member(RecipientIdGuid, crate::MemberId),
     /// The sender of this envelope.
     Sender(EnvelopeId),
+}
+impl MailTarget {
+    pub fn member(self) -> Option<crate::MemberId> {
+        if let Self::Member(_, m) = self {
+            Some(m)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,7 +719,7 @@ pub trait SigningTx: Send {
         &mut self,
         account: AccountId,
         envelope: EnvelopeId,
-    ) -> Result<HashSet<RecipientIdGuid>, StoreError>;
+    ) -> Result<HashSet<(RecipientIdGuid, Option<crate::MemberId>)>, StoreError>;
 
     /// Deletes links that have expired, sessions 24 hours after their end and
     /// views 30 days after they expired. One that nobody ended counts as ended

@@ -547,7 +547,7 @@ pub fn download_token(ring: &KeyRing, account: &Account, id: Uuid) -> Result<Str
 /// Whether they get the completed files by mail. A guest who signed in person
 /// may have given no address.
 pub(crate) fn gets_copy(r: &RecipientRow) -> bool {
-    r.client_user_id.is_none() && !r.email.is_empty()
+    r.client_user_id.is_none() && (r.group.is_some() || !r.email.is_empty())
 }
 
 async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
@@ -558,21 +558,16 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
             address: input.sender.email.clone(),
         },
     );
-    let recipients = input
-        .fresh
-        .recipients
-        .iter()
-        .filter(|r| gets_copy(r))
-        .map(|r| {
-            (
-                MailTarget::Recipient(r.recipient_id_guid),
-                DownloadTarget::Recipient {
-                    guid: r.recipient_id_guid,
-                    version: r.link_version,
-                },
-            )
-        });
-    for (to, target) in std::iter::once(sender).chain(recipients) {
+    let mut deliveries = vec![sender];
+    for r in input.fresh.recipients.iter().filter(|r| gets_copy(r)) {
+        for to in crate::mails::targets(tx, r, MailKind::Completed).await? {
+            deliveries.push((
+                to,
+                DownloadTarget::recipient(r.recipient_id_guid, r.link_version, to.member()),
+            ));
+        }
+    }
+    for (to, target) in deliveries {
         let id = Uuid::new_v4();
         let token = download_token(&t.state.oauth.keyring, t.account(), id)?;
         tx.insert_download_link(&DownloadLink {
