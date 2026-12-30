@@ -1607,7 +1607,7 @@ mod tests {
             let start = Instant::now();
             let read = Body::new(body.as_bytes(), ContractType::EnvelopeDefinition);
             let ok = read.is_ok_and(|read| {
-                let checked = crate::fields::check_fields_of(&read);
+                let checked = crate::fields::check_fields_of(&read, false);
                 checked.is_ok() && read.parse::<EnvelopeDefinition>().is_ok()
             });
             let took = start.elapsed();

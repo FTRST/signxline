@@ -116,6 +116,9 @@ fn plain_state(
         renderer,
         build,
     );
+    state.sms = crate::config::sms_config(&app.config)
+        .expect("checked SMS configuration")
+        .map(|p| p.calls());
     if let Some(signing) = &app.config.signing {
         state.session_idle = signing.session_idle();
         state.signing_url = Some(signing.url.clone());

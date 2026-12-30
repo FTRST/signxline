@@ -550,7 +550,7 @@ pub fn download_token(ring: &KeyRing, account: &Account, id: Uuid) -> Result<Str
 /// Whether they get the completed files by mail. A guest who signed in person
 /// may have given no address.
 pub(crate) fn gets_copy(r: &RecipientRow) -> bool {
-    r.client_user_id.is_none() && (r.group.is_some() || !r.email.is_empty())
+    r.phone.is_none() && r.client_user_id.is_none() && (r.group.is_some() || !r.email.is_empty())
 }
 
 async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {

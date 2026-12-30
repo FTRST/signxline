@@ -229,11 +229,47 @@ pub(crate) fn source_from_db(
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Delivery {
+    #[default]
+    Email,
+    Sms,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Phone {
+    pub given: serde_json::Value,
+    pub e164: String,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhoneCheck {
+    pub given: serde_json::Value,
+    pub numbers: Vec<String>,
+}
+
+impl PhoneCheck {
+    pub fn key(&self) -> (&str, &[String]) {
+        let form = if self.given.get("smsAuthentication").is_some() {
+            "sms"
+        } else if self.given.get("phoneAuthentication").is_some() {
+            "phone"
+        } else {
+            "identity"
+        };
+        (form, &self.numbers)
+    }
+}
+
 /// A recipient of an envelope. `Debug` shows no personal data, and the access
 /// code hash only as `Secret(***)`. The count of wrong access codes and the
 /// lock are not here, so that no write of an earlier read puts old ones back.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecipientRow {
+    pub delivery: Delivery,
+    pub phone: Option<Phone>,
+    pub also: Option<Phone>,
+    pub check: Option<PhoneCheck>,
     pub group: Option<GroupPlace>,
     pub envelope_id: EnvelopeId,
     pub recipient_id: u32,
@@ -315,11 +351,23 @@ impl<'a> From<&'a crate::Member> for Person<'a> {
     }
 }
 impl RecipientRow {
+    pub fn number(&self) -> Option<&str> {
+        self.phone.as_ref().map(|p| p.e164.as_str())
+    }
+    pub fn has_phone(&self) -> bool {
+        self.phone.is_some() || self.also.is_some() || self.check.is_some()
+    }
+    pub fn reachable(&self) -> bool {
+        self.phone.is_some()
+            || self.group.is_some()
+            || self.host.is_some()
+            || !self.email.is_empty()
+    }
     pub fn group_id(&self) -> Option<crate::SigningGroupId> {
         self.group.as_ref().map(|g| g.id)
     }
     pub fn is_filled(&self) -> bool {
-        self.group.is_some() || (!self.name.trim().is_empty() && !self.email.is_empty())
+        self.group.is_some() || (!self.name.trim().is_empty() && self.reachable())
     }
     pub fn incomplete_role(&self, slot: Option<u32>) -> bool {
         self.role_name.is_some()
@@ -692,6 +740,10 @@ mod tests {
     fn recipient_debug_hides_personal_data() {
         let hidden = || "marker".to_owned();
         let r = RecipientRow {
+            delivery: Default::default(),
+            phone: None,
+            also: None,
+            check: None,
             group: None,
             template_required: None,
             envelope_id: EnvelopeId(Uuid::nil()),

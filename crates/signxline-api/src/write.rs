@@ -749,6 +749,9 @@ impl Fresh {
         if signer.access_code_hash.is_some() && !session.access_ok {
             return Err(WriteError::Barred(Barred::AccessCode));
         }
+        if signer.check.is_some() && session.phone_proved_at.is_none() {
+            return Err(WriteError::Refused(ApiError::UserLacksPermissions));
+        }
         if signer
             .host
             .as_ref()
@@ -1985,7 +1988,7 @@ where
     }
 }
 
-async fn check_groups(
+async fn check_contacts(
     tx: &mut dyn Tx,
     state: &ApiState,
     fresh: &Fresh,
@@ -1995,6 +1998,23 @@ async fn check_groups(
     slot: Option<u32>,
 ) -> Result<(), ApiError> {
     let sending_now = fresh.envelope.status == EnvelopeStatus::Created && envelope.status.is_open();
+    let updated: BTreeSet<_> = recipients.updated.iter().map(|r| r.recipient_id).collect();
+    let unchanged = fresh
+        .recipients
+        .iter()
+        .filter(|old| !removed.contains(&old.recipient_id) && !updated.contains(&old.recipient_id));
+    let all = unchanged
+        .clone()
+        .chain(&recipients.updated)
+        .chain(&recipients.inserted);
+    if sending_now || !recipients.updated.is_empty() || !recipients.inserted.is_empty() {
+        crate::phone::validate(
+            all.clone(),
+            if sending_now { &[] } else { &fresh.recipients },
+            slot,
+            crate::account_settings::phones(tx, state, envelope.account_id).await?,
+        )?;
+    }
     if !fresh
         .recipients
         .iter()
@@ -2004,17 +2024,7 @@ async fn check_groups(
     {
         return Ok(());
     }
-    let updated: BTreeSet<_> = recipients.updated.iter().map(|r| r.recipient_id).collect();
-    let unchanged = fresh
-        .recipients
-        .iter()
-        .filter(|old| !removed.contains(&old.recipient_id) && !updated.contains(&old.recipient_id));
-    crate::signing_groups::unique(
-        unchanged
-            .clone()
-            .chain(&recipients.updated)
-            .chain(&recipients.inserted),
-    )?;
+    crate::signing_groups::unique(all)?;
     if sending_now {
         for id in unchanged.filter_map(RecipientRow::group_id) {
             crate::signing_groups::lookup(tx, state, envelope.account_id, id, true)
@@ -2066,6 +2076,15 @@ async fn send_refusal(
     sender: UserId,
     rows: &[RecipientRow],
 ) -> Result<Option<&'static str>, ApiError> {
+    if rows.iter().any(RecipientRow::has_phone) {
+        let (delivery, check) = crate::account_settings::phones(tx, state, lock.account()).await?;
+        if !delivery && rows.iter().any(|r| r.phone.is_some() || r.also.is_some()) {
+            return Ok(Some("SMS delivery is unavailable."));
+        }
+        if !check && rows.iter().any(|r| r.check.is_some()) {
+            return Ok(Some("Phone authentication is unavailable."));
+        }
+    }
     for id in rows.iter().filter_map(RecipientRow::group_id) {
         if let Err(reason) =
             crate::signing_groups::lookup(tx, state, lock.account(), id, true).await?
@@ -2429,7 +2448,7 @@ where
     let envelope = change.envelope(&fresh.envelope, target.now);
     let mut recipients = change.recipients(&fresh.recipients)?;
     let slot = crate::workflow::open_slot(&fresh.steps)?;
-    check_groups(
+    check_contacts(
         &mut *tx,
         target.state,
         &fresh,
@@ -2829,7 +2848,8 @@ async fn write_people(
         let replaced = recipients.updated.iter().any(|new| {
             new.recipient_id == row.recipient_id
                 && (new.name != row.name
-                    || new.email != row.email
+                    || new.number() != row.number()
+                    || (row.phone.is_none() && new.email != row.email)
                     || new.group_id() != row.group_id()
                     || new.client_user_id != row.client_user_id)
         });
@@ -3503,7 +3523,7 @@ pub(crate) async fn caused_mails(
             .group_id()
             .map(|g| format!("group:{}", g.0))
             .unwrap_or_else(|| row.host.as_ref().map_or(&row.email, |h| &h.email).clone()),
-        embedded: row.client_user_id.is_some(),
+        embedded: row.client_user_id.is_some() || row.phone.is_some(),
         invited_before,
     };
     let now: Vec<_> = rows
@@ -4765,6 +4785,10 @@ mod tests {
 
     fn row(recipient_id: u32, name: &str) -> RecipientRow {
         RecipientRow {
+            delivery: Default::default(),
+            phone: None,
+            also: None,
+            check: None,
             group: None,
             template_required: None,
             envelope_id: EnvelopeId::new(),

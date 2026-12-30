@@ -29,6 +29,7 @@ pub mod connect;
 mod console;
 mod groups;
 mod invitations;
+mod phone;
 mod profiles;
 mod signing_groups;
 mod users;

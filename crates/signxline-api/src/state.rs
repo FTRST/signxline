@@ -47,6 +47,8 @@ pub const SESSION_IDLE: Duration = Duration::from_secs(20 * 60);
 /// shows the configuration and the build ID only, nothing of the store,
 /// blobs, keys or renderer.
 pub struct ApiState {
+    /// Whether the configured text provider can also call.
+    pub sms: Option<bool>,
     pub oauth: Arc<OAuthState>,
     pub store: Arc<dyn Store>,
     pub blobs: Blobs,
@@ -91,6 +93,7 @@ impl ApiState {
         build: BuildId,
     ) -> ApiState {
         ApiState {
+            sms: None,
             oauth,
             store,
             blobs,

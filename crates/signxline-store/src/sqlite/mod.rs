@@ -215,6 +215,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "brands_groups",
         sql: include_str!("../../migrations/sqlite/0031_brands_groups.sql"),
     },
+    Migration {
+        version: 32,
+        name: "sms",
+        sql: include_str!("../../migrations/sqlite/0032_sms.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -960,18 +965,18 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users, r.phone, r.additional_phone, r.phone_check";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "COALESCE(recipient.host_email, recipient.email) = COALESCE(new.host_email, new.email)
+    "recipient.primary_number IS new.primary_number AND (recipient.primary_number IS NOT NULL OR COALESCE(recipient.host_email, recipient.email) = COALESCE(new.host_email, new.email))
      AND recipient.signing_group_id IS new.signing_group_id AND recipient.client_user_id IS new.client_user_id
      AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
      AND recipient.host_email IS new.host_email";
 
 /// There too: a session or a view stays good.
-const SAME_AUTH: &str = "recipient.name = new.name AND recipient.email = new.email
+const SAME_AUTH: &str = "recipient.name = new.name AND recipient.primary_number IS new.primary_number AND (recipient.primary_number IS NOT NULL OR recipient.email = new.email) AND recipient.check_key IS new.check_key
      AND recipient.signing_group_id IS new.signing_group_id AND recipient.client_user_id IS new.client_user_id
      AND recipient.access_code_hash IS new.access_code_hash
      AND recipient.host_user_id IS new.host_user_id AND recipient.host_name IS new.host_name
@@ -1081,6 +1086,26 @@ fn reflow_settings(r: &SqliteRow) -> Result<Option<crate::ReflowSettings>, Store
 
 fn recipient_row(r: &SqliteRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
+        delivery: if r.try_get::<Option<String>, _>("phone")?.is_some() {
+            crate::Delivery::Sms
+        } else {
+            crate::Delivery::Email
+        },
+        phone: r
+            .try_get::<Option<String>, _>("phone")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+        also: r
+            .try_get::<Option<String>, _>("additional_phone")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+        check: r
+            .try_get::<Option<String>, _>("phone_check")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
         group: match r.try_get::<Option<i64>, _>("signing_group_id")? {
             Some(group) => Some(crate::GroupPlace {
                 id: crate::SigningGroupId(group),
@@ -3383,8 +3408,8 @@ impl Tx for SqliteTx {
                                     sent_at, delivered_at, completed_at, declined_at,
                                     delivery_ip, signing_ip, user_agent, decline_reason,
                                     signed_hash, disclosure, host_user_id, host_name,
-                                    host_email, role_name, template_required, signing_group_id, signing_group_name)
-             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                                    host_email, role_name, template_required, signing_group_id, signing_group_name, delivery, phone, primary_number, additional_phone, phone_check, check_key)
+             SELECT e.id, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
              FROM envelope e WHERE {VISIBLE}"
         )))
         .bind(i64::from(r.recipient_id))
@@ -3413,7 +3438,13 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| &h.name))
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
-        .bind(r.template_required).bind(r.group_id().map(|id|id.0)).bind(r.group.as_ref().map(|g|&g.name));
+        .bind(r.template_required).bind(r.group_id().map(|id|id.0)).bind(r.group.as_ref().map(|g|&g.name))
+        .bind(if r.phone.is_some() { "SMS" } else { "email" })
+        .bind(r.phone.as_ref().map(to_json))
+        .bind(r.number())
+        .bind(r.also.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(|c| to_json(&c.key())));
         let done = bind_visible(q, account, envelope, viewer, kind)
             .execute(&mut *self.tx)
             .await?;
@@ -3448,9 +3479,13 @@ impl Tx for SqliteTx {
                 link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                 code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                 locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
+                phone_failures = CASE WHEN {SAME_AUTH} THEN phone_failures ELSE 0 END,
+                phone_locked_until = CASE WHEN {SAME_AUTH} THEN phone_locked_until END,
+                phone_result = CASE WHEN {SAME_AUTH} THEN phone_result END,
+                access_result = CASE WHEN {SAME_AUTH} THEN access_result END,
                 host_user_id = new.host_user_id, host_name = new.host_name,
                 host_email = new.host_email, role_name = new.role_name,
-                template_required = new.template_required, signing_group_id=new.signing_group_id, signing_group_name=new.signing_group_name,
+                template_required = new.template_required, signing_group_id=new.signing_group_id, signing_group_name=new.signing_group_name, delivery=new.delivery, phone=new.phone, primary_number=new.primary_number, additional_phone=new.additional_phone, phone_check=new.phone_check, check_key=new.check_key,
                     hold_active = hold_active AND (recipient.signing_group_id IS new.signing_group_id),
                     holder_id = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_id END,
                     holder_name = CASE WHEN recipient.signing_group_id IS new.signing_group_id THEN holder_name END,
@@ -3459,7 +3494,7 @@ impl Tx for SqliteTx {
                 guest_confirmed_at = CASE WHEN {SAME_AUTH} THEN guest_confirmed_at END
              FROM (SELECT ? AS name, ? AS email, ? AS client_user_id, ? AS access_code_hash,
                           ? AS disclosure, ? AS host_user_id, ? AS host_name,
-                          ? AS host_email, ? AS role_name, ? AS template_required, ? AS signing_group_id, ? AS signing_group_name, ? AS hold) new
+                          ? AS host_email, ? AS role_name, ? AS template_required, ? AS signing_group_id, ? AS signing_group_name, ? AS delivery, ? AS phone, ? AS primary_number, ? AS additional_phone, ? AS phone_check, ? AS check_key, ? AS hold) new
              WHERE envelope_id = ? AND recipient_id = ?
                AND EXISTS (SELECT 1 FROM envelope e
                            WHERE e.id = recipient.envelope_id AND {VISIBLE})"
@@ -3489,6 +3524,12 @@ impl Tx for SqliteTx {
         .bind(r.host.as_ref().map(|h| &h.email))
         .bind(&r.role_name)
         .bind(r.template_required).bind(r.group_id().map(|id|id.0)).bind(r.group.as_ref().map(|g|&g.name))
+        .bind(if r.phone.is_some() { "SMS" } else { "email" })
+        .bind(r.phone.as_ref().map(to_json))
+        .bind(r.number())
+        .bind(r.also.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(|c| to_json(&c.key())))
         .bind(hold)
         .bind(envelope.to_string())
         .bind(i64::from(r.recipient_id));

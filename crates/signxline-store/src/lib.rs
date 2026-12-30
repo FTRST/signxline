@@ -63,10 +63,10 @@ pub use connect::{
     DeliveryRow, DeliveryStatus, HmacKeyRow, NewDelivery,
 };
 pub use envelopes::{
-    AuditEventRow, CustomFieldRow, DisclosureRow, DocumentReflow, DocumentRow, EnvelopeFilter,
-    EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Purge, RecipientRow, ReflowKind,
-    ReflowSettings, SourceDocument, StoredReflow, TemplateFilter, TemplateOrder, TemplateRow,
-    Viewer,
+    AuditEventRow, CustomFieldRow, Delivery, DisclosureRow, DocumentReflow, DocumentRow,
+    EnvelopeFilter, EnvelopeKind, EnvelopeRow, GroupPlace, Host, Person, Phone, PhoneCheck, Purge,
+    RecipientRow, ReflowKind, ReflowSettings, SourceDocument, StoredReflow, TemplateFilter,
+    TemplateOrder, TemplateRow, Viewer,
 };
 pub use error::{MismatchReason, StoreError};
 pub use jobs::{Job, JobStatus, NewJob, backoff};

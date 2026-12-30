@@ -1,0 +1,301 @@
+//! The address for a text and the numbers used to prove identity are independent.
+use crate::{
+    envelopes::store_error, error::ApiError, guard::Caller, recipients::RecipientInput,
+    state::ApiState,
+};
+use axum::{
+    Json,
+    extract::{Query, State},
+};
+use serde_json::{Value, json};
+use signxline_store::{Phone, PhoneCheck, RecipientRow};
+use std::sync::Arc;
+
+const ID: &str = "fd2a2133-6361-4af4-91bf-034000000001";
+fn bad(path: &str) -> ApiError {
+    ApiError::InvalidParameterAt { path: path.into() }
+}
+fn number(v: &Value, field: &str) -> Result<Phone, ApiError> {
+    let n = signxline_sms::Number::parse(
+        v["countryCode"].as_str().unwrap_or_default(),
+        v["number"].as_str().unwrap_or_default(),
+    )
+    .map_err(|_| bad(field))?;
+    Ok(Phone {
+        given: v.clone(),
+        e164: n.e164().into(),
+    })
+}
+fn legacy(v: &Value, field: &str) -> Result<String, ApiError> {
+    let s = v.as_str().ok_or_else(|| bad(field))?.trim();
+    let parsed = if let Some(s) = s.strip_prefix('+') {
+        (1..=3)
+            .filter_map(|i| Some((s.get(..i)?, s.get(i..)?)))
+            .find_map(|(c, n)| signxline_sms::Number::parse(c, n).ok())
+    } else {
+        signxline_sms::Number::parse("1", s).ok()
+    };
+    parsed.map(|n| n.e164().into()).ok_or_else(|| bad(field))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Contact {
+    pub phone: Option<Phone>,
+    pub also: Option<Phone>,
+    pub check: Option<PhoneCheck>,
+    delivery_given: bool,
+    also_given: bool,
+    check_given: bool,
+}
+impl std::fmt::Debug for Contact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Contact(..)")
+    }
+}
+impl Contact {
+    pub fn read(r: &RecipientInput) -> Result<Self, ApiError> {
+        let mut c = Self {
+            delivery_given: r.delivery_method.is_some() || r.phone_number.is_some(),
+            also_given: r.additional_notifications.is_some(),
+            check_given: r.require_id_lookup.is_some() || r.identity_verification.is_some(),
+            ..Self::default()
+        };
+        let method = r.delivery_method.as_deref().unwrap_or("email").trim();
+        if method.eq_ignore_ascii_case("SMS") {
+            c.phone = Some(number(
+                r.phone_number.as_ref().ok_or_else(|| bad("phoneNumber"))?,
+                "phoneNumber",
+            )?);
+        } else if !method.eq_ignore_ascii_case("email") {
+            return Err(bad("deliveryMethod"));
+        } else if r.phone_number.is_some() {
+            return Err(bad("phoneNumber"));
+        }
+        if let Some(items) = &r.additional_notifications
+            && !items.is_empty()
+        {
+            if items.len() != 1 || c.phone.is_some() || items[0]["secondaryDeliveryMethod"] != "SMS"
+            {
+                return Err(bad("additionalNotifications"));
+            }
+            c.also = Some(number(
+                &items[0]["phoneNumber"],
+                "additionalNotifications.phoneNumber",
+            )?);
+        }
+        let old = r.sms_authentication.is_some()
+            || r.phone_authentication.is_some()
+            || r.id_check_configuration_name.is_some();
+        if let Some(v) = &r.identity_verification {
+            if old || r.require_id_lookup == Some(true) {
+                return Err(bad("identityVerification"));
+            }
+            if v["workflowId"] != ID {
+                return Err(bad("identityVerification.workflowId"));
+            }
+            let options = &v["inputOptions"];
+            let o = &options[0];
+            if options.as_array().map(Vec::len) != Some(1)
+                || o["name"] != "phone_number_list"
+                || o["valueType"] != "PhoneNumberList"
+            {
+                return Err(bad("identityVerification.inputOptions"));
+            }
+            let path = "identityVerification.inputOptions.phoneNumberList";
+            let list = o["phoneNumberList"]
+                .as_array()
+                .filter(|a| (1..=5).contains(&a.len()))
+                .ok_or_else(|| bad(path))?;
+            let numbers = list
+                .iter()
+                .map(|n| number(n, path).map(|p| p.e164))
+                .collect::<Result<_, _>>()?;
+            c.check = Some(PhoneCheck {
+                numbers,
+                given: json!({"identityVerification":v}),
+            });
+        } else if old || r.require_id_lookup == Some(true) {
+            let (key, value) = match r.id_check_configuration_name.as_deref() {
+                Some("SMS Auth $") if r.phone_authentication.is_none() => {
+                    ("smsAuthentication", &r.sms_authentication)
+                }
+                Some("Phone Auth $") if r.sms_authentication.is_none() => {
+                    ("phoneAuthentication", &r.phone_authentication)
+                }
+                _ => {
+                    return Err(bad(if r.id_check_configuration_name.is_some() {
+                        "idCheckConfigurationName"
+                    } else if r.sms_authentication.is_some() {
+                        "smsAuthentication"
+                    } else if r.phone_authentication.is_some() {
+                        "phoneAuthentication"
+                    } else {
+                        "requireIdLookup"
+                    }));
+                }
+            };
+            if r.require_id_lookup != Some(true) {
+                return Err(bad("requireIdLookup"));
+            }
+            let value = value.as_ref().ok_or_else(|| bad(key))?;
+            for k in ["recipMayProvideNumber", "recordVoicePrint"] {
+                if !matches!(value.get(k), None | Some(Value::Bool(false))) && value[k] != "false" {
+                    return Err(bad(k));
+                }
+            }
+            let list = value["senderProvidedNumbers"]
+                .as_array()
+                .filter(|a| (1..=5).contains(&a.len()))
+                .ok_or_else(|| bad(key))?;
+            let numbers = list
+                .iter()
+                .map(|n| legacy(n, key))
+                .collect::<Result<_, _>>()?;
+            c.check = Some(PhoneCheck {
+                numbers,
+                given: json!({"requireIdLookup":"true","idCheckConfigurationName":r.id_check_configuration_name,(key):value}),
+            });
+        }
+        Ok(c)
+    }
+    pub fn apply(&self, r: &mut RecipientRow) {
+        if self.delivery_given {
+            r.phone = self.phone.clone();
+            r.delivery = self.delivery();
+            if r.phone.is_some() {
+                r.also = None
+            }
+        }
+        if self.also_given {
+            r.also = self.also.clone()
+        }
+        if self.check_given {
+            r.check = self.check.clone()
+        }
+    }
+    pub fn delivery(&self) -> signxline_store::Delivery {
+        if self.phone.is_some() {
+            signxline_store::Delivery::Sms
+        } else {
+            signxline_store::Delivery::Email
+        }
+    }
+}
+pub fn show(r: &RecipientRow) -> Value {
+    let mut v = r
+        .check
+        .as_ref()
+        .map_or_else(|| json!({}), |c| c.given.clone());
+    if let Some(p) = &r.phone {
+        v["deliveryMethod"] = json!("SMS");
+        v["phoneNumber"] = p.given.clone()
+    }
+    if let Some(p) = &r.also {
+        v["deliveryMethod"] = json!("email");
+        v["additionalNotifications"] =
+            json!([{"secondaryDeliveryMethod":"SMS","phoneNumber":p.given}])
+    }
+    v
+}
+pub fn reject_bulk(rows: &[RecipientRow]) -> Result<(), ApiError> {
+    for r in rows {
+        let field = if r.phone.is_some() {
+            "deliveryMethod"
+        } else if r.also.is_some() {
+            "additionalNotifications"
+        } else if let Some(c) = &r.check {
+            if c.given.get("identityVerification").is_some() {
+                "identityVerification"
+            } else {
+                "requireIdLookup"
+            }
+        } else {
+            continue;
+        };
+        return Err(ApiError::NotImplementedInThisRelease { field });
+    }
+    Ok(())
+}
+
+pub fn validate<'a>(
+    rows: impl Iterator<Item = &'a RecipientRow>,
+    old: &[RecipientRow],
+    slot: Option<u32>,
+    allowed: (bool, bool),
+) -> Result<(), ApiError> {
+    let mut count = 0;
+    for r in rows {
+        let before = old.iter().find(|o| o.recipient_id == r.recipient_id);
+        if before.is_some_and(|o| o.phone.is_some()) && !r.reachable() {
+            return Err(bad("email"));
+        }
+        if !r.has_phone() {
+            continue;
+        }
+        if r.group.is_some() {
+            return Err(bad("signingGroupId"));
+        }
+        if r.host.is_some() {
+            return Err(bad("inPersonSigners"));
+        }
+        if slot == Some(r.recipient_id) {
+            return Err(bad("conditionalRecipients"));
+        }
+        if r.phone.is_some() && r.also.is_some() {
+            return Err(bad("additionalNotifications"));
+        }
+        if r.phone.is_some() || r.also.is_some() {
+            count += 1;
+            if count > 10
+                || (!allowed.0
+                    && !before.is_some_and(|o| {
+                        o.number() == r.number()
+                            && o.also.as_ref().map(|p| &p.e164) == r.also.as_ref().map(|p| &p.e164)
+                    }))
+            {
+                return Err(bad(if r.phone.is_some() {
+                    "deliveryMethod"
+                } else {
+                    "additionalNotifications"
+                }));
+            }
+        }
+        if let Some(c) = &r.check
+            && (!r.kind.can_act()
+                || (!allowed.1
+                    && !before
+                        .is_some_and(|o| o.check.as_ref().is_some_and(|v| v.key() == c.key()))))
+        {
+            return Err(bad(if c.given.get("identityVerification").is_some() {
+                "identityVerification"
+            } else {
+                "requireIdLookup"
+            }));
+        }
+    }
+    Ok(())
+}
+pub(crate) async fn list(
+    State(state): State<Arc<ApiState>>,
+    caller: Caller,
+    Query(q): Query<crate::users::Options>,
+) -> Result<Json<Value>, ApiError> {
+    let active = match q
+        .get("identity_verification_workflow_status")
+        .map(String::as_str)
+    {
+        None | Some("active" | "all") => true,
+        Some("deactivated") => false,
+        _ => return Err(bad("identity_verification_workflow_status")),
+    };
+    let mut tx = state.store.begin().await.map_err(store_error)?;
+    let enabled = crate::account_settings::phones(&mut *tx, &state, caller.account.id)
+        .await?
+        .1;
+    tx.rollback().await.map_err(store_error)?;
+    let mut items = vec![];
+    if enabled && active {
+        items.push(json!({"defaultName":"Phone Authentication","workflowId":ID,"inputOptions":[{"optionName":"phone_number_list","valueType":"PhoneNumberList"}]}))
+    }
+    Ok(Json(json!({"identityVerification":items})))
+}

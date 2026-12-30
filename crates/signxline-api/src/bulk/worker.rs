@@ -215,6 +215,7 @@ async fn dispatch(state: &ApiState, child: EnvelopeId) -> Result<(), ApiError> {
 }
 
 fn overlay(rows: &mut Gathered, child: EnvelopeId, copy: &ListCopy) -> Result<(), ApiError> {
+    crate::phone::reject_bulk(&rows.fresh.recipients)?;
     if rows.fresh.recipients.iter().any(|r| r.group.is_some()) {
         return Err(ApiError::NotImplementedInThisRelease {
             field: "signingGroupId",

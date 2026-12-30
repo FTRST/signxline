@@ -165,6 +165,7 @@ pub struct SigningSessionRow {
     pub view: Option<[u8; 32]>,
     /// The access code was given in this session.
     pub access_ok: bool,
+    pub phone_proved_at: Option<OffsetDateTime>,
     pub read_only: bool,
     /// It is the host's, who only hands the device over.
     pub host: bool,
@@ -734,6 +735,7 @@ pub trait SigningTx: Send {
 
 /// Who a recipient is, as far as what they entered depends on it.
 pub(crate) struct Person {
+    pub(crate) number: Option<String>,
     pub(crate) group_id: Option<i64>,
     pub(crate) guid: String,
     pub(crate) name: String,
@@ -745,7 +747,8 @@ impl Person {
     /// Whether `row` makes the recipient someone else.
     pub(crate) fn is_replaced_by(&self, row: &RecipientRow) -> bool {
         self.name != row.name
-            || self.email != row.email
+            || self.number.as_deref() != row.number()
+            || (self.number.is_none() && self.email != row.email)
             || self.group_id != row.group_id().map(|id| id.0)
             || self.client_user_id != row.client_user_id
     }
@@ -767,6 +770,7 @@ pub(crate) fn new_session(
         auth_version: at.auth_version,
         view: None,
         access_ok: false,
+        phone_proved_at: None,
         read_only: false,
         host: false,
         ended_at: None,
@@ -1139,6 +1143,7 @@ mod tests {
             auth_version: 1,
             view: Some(hash),
             access_ok: false,
+            phone_proved_at: None,
             read_only: false,
             host: false,
             ended_at: None,

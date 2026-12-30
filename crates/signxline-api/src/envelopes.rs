@@ -182,7 +182,7 @@ fn checked_definition<'a>(
     raw: &'a [u8],
 ) -> Result<Body<'a>, ApiError> {
     let body = Body::new(raw, EnvelopeDefinition::CONTRACT)?;
-    let ignored = crate::fields::check_fields_of(&body)?;
+    let ignored = crate::fields::check_fields_of(&body, state.sms.is_some())?;
     state.ignored.note_all(caller.account.id, &ignored);
     Ok(body)
 }
@@ -518,7 +518,8 @@ fn check_definition(
                         &r.role_name,
                         &r.name,
                         &r.email,
-                        !matches!(r.host, crate::recipients::HostOf::None)
+                        r.contact.phone.is_some()
+                            || !matches!(r.host, crate::recipients::HostOf::None)
                             || slot == Some(r.recipient_id),
                     )
             }),
@@ -1313,6 +1314,10 @@ impl Rows {
                 .find(|s| s.recipient_id == r.recipient_id)
                 .ok_or_else(|| ApiError::internal("create", &"a recipient has no state"))?;
             recipients.push(RecipientRow {
+                delivery: r.contact.delivery(),
+                phone: r.contact.phone.clone(),
+                also: r.contact.also.clone(),
+                check: r.contact.check.clone(),
                 group: r.group.map(|id| signxline_store::GroupPlace {
                     id,
                     ..Default::default()
@@ -1464,6 +1469,12 @@ async fn write_rows(
         }
     };
     let (rules, account_fields) = rules_and_fields(&mut *tx, target.state, account).await?;
+    crate::phone::validate(
+        rows.recipients.iter(),
+        &[],
+        None,
+        crate::account_settings::phones(tx, target.state, account).await?,
+    )?;
     crate::signing_groups::unique(rows.recipients.iter())?;
     for row in &mut rows.recipients {
         crate::signing_groups::resolve(tx, target.state, account, row, new.sent.is_some()).await?;

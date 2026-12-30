@@ -212,6 +212,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "brands_groups",
         sql: include_str!("../../migrations/postgres/0031_brands_groups.sql"),
     },
+    Migration {
+        version: 32,
+        name: "sms",
+        sql: include_str!("../../migrations/postgres/0032_sms.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -871,17 +876,17 @@ const RECIPIENT_COLUMNS: &str = "r.envelope_id, r.recipient_id, r.recipient_id_g
      r.email_subject, r.email_body, r.status, r.sent_at, r.delivered_at, r.completed_at,
      r.declined_at, r.auth_version, r.link_version, r.delivery_ip, r.signing_ip, r.user_agent,
      r.disclosure, r.decline_reason, r.signed_hash, r.host_user_id, r.host_name, r.host_email, r.role_name, r.template_required,
-     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users";
+     r.handed_at, r.guest_confirmed_at, r.signing_group_id, r.signing_group_name, r.hold, r.holder_id, r.holder_name, r.holder_email, r.hold_active, r.signing_group_users, r.phone, r.additional_phone, r.phone_check";
 
 /// In [`Tx::update_recipient`]: the stored recipient has the new address and
 /// client user ID, so a link stays good.
 const SAME_WAY_IN: &str =
-    "COALESCE(host_email, email) = COALESCE($29, $9) AND client_user_id IS NOT DISTINCT FROM $10 AND signing_group_id IS NOT DISTINCT FROM $32
+    "primary_number IS NOT DISTINCT FROM $36 AND (primary_number IS NOT NULL OR COALESCE(host_email, email) = COALESCE($29, $9)) AND client_user_id IS NOT DISTINCT FROM $10 AND signing_group_id IS NOT DISTINCT FROM $32
      AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
      AND host_email IS NOT DISTINCT FROM $29";
 
 /// There too: a session or a view stays good.
-const SAME_AUTH: &str = "name = $8 AND email = $9 AND client_user_id IS NOT DISTINCT FROM $10 AND signing_group_id IS NOT DISTINCT FROM $32
+const SAME_AUTH: &str = "name = $8 AND primary_number IS NOT DISTINCT FROM $36 AND (primary_number IS NOT NULL OR email = $9) AND check_key IS NOT DISTINCT FROM $39 AND client_user_id IS NOT DISTINCT FROM $10 AND signing_group_id IS NOT DISTINCT FROM $32
      AND access_code_hash IS NOT DISTINCT FROM $11
      AND host_user_id IS NOT DISTINCT FROM $27 AND host_name IS NOT DISTINCT FROM $28
      AND host_email IS NOT DISTINCT FROM $29";
@@ -1009,6 +1014,26 @@ fn reflow_binds(reflow: Option<(&crate::ReflowSettings, &[u8])>) -> ReflowBinds 
 
 fn recipient_row(r: &PgRow) -> Result<RecipientRow, StoreError> {
     Ok(RecipientRow {
+        delivery: if r.try_get::<Option<String>, _>("phone")?.is_some() {
+            crate::Delivery::Sms
+        } else {
+            crate::Delivery::Email
+        },
+        phone: r
+            .try_get::<Option<String>, _>("phone")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+        also: r
+            .try_get::<Option<String>, _>("additional_phone")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
+        check: r
+            .try_get::<Option<String>, _>("phone_check")?
+            .as_deref()
+            .map(json)
+            .transpose()?,
         group: match r.try_get::<Option<i64>, _>("signing_group_id")? {
             Some(group) => Some(crate::GroupPlace {
                 id: crate::SigningGroupId(group),
@@ -3371,9 +3396,9 @@ impl Tx for PgTx {
                                         declined_at, delivery_ip, signing_ip, user_agent,
                                         decline_reason, signed_hash, disclosure,
                                         host_user_id, host_name, host_email, role_name,
-                                        template_required, signing_group_id, signing_group_name)
+                                        template_required, signing_group_id, signing_group_name, delivery, phone, primary_number, additional_phone, phone_check, check_key)
                  SELECT e.id, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-                        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34
+                        $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40
                  FROM envelope e WHERE {VISIBLE}"
             ),
             account,
@@ -3410,6 +3435,12 @@ impl Tx for PgTx {
         .bind(r.template_required)
         .bind(r.group_id().map(|id| id.0))
         .bind(r.group.as_ref().map(|g| &g.name))
+        .bind(if r.phone.is_some() { "SMS" } else { "email" })
+        .bind(r.phone.as_ref().map(to_json))
+        .bind(r.number())
+        .bind(r.also.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(|c| to_json(&c.key())))
         .execute(&mut *self.tx)
         .await?;
         Ok(done.rows_affected() == 1)
@@ -3438,14 +3469,18 @@ impl Tx for PgTx {
                     delivery_ip = $21, signing_ip = $22, user_agent = $23,
                     decline_reason = $24, signed_hash = $25,
                     disclosure = CASE WHEN name = $8 AND {SAME_WAY_IN} THEN
-                        CASE WHEN signing_group_id IS NULL OR hold = $34 THEN $26 ELSE disclosure END
+                        CASE WHEN signing_group_id IS NULL OR hold = $40 THEN $26 ELSE disclosure END
                     END,
                     auth_version = auth_version + CASE WHEN {SAME_AUTH} THEN 0 ELSE 1 END,
                     link_version = link_version + CASE WHEN {SAME_WAY_IN} THEN 0 ELSE 1 END,
                     code_settled = CASE WHEN {SAME_AUTH} THEN code_settled ELSE code_attempts END,
                     locked_until = CASE WHEN {SAME_AUTH} THEN locked_until END,
+                phone_failures = CASE WHEN {SAME_AUTH} THEN phone_failures ELSE 0 END,
+                phone_locked_until = CASE WHEN {SAME_AUTH} THEN phone_locked_until END,
+                phone_result = CASE WHEN {SAME_AUTH} THEN phone_result END,
+                access_result = CASE WHEN {SAME_AUTH} THEN access_result END,
                     host_user_id = $27, host_name = $28, host_email = $29, role_name = $30,
-                    template_required = $31, signing_group_id=$32, signing_group_name=$33,
+                    template_required = $31, signing_group_id=$32, signing_group_name=$33, delivery=$34, phone=$35, primary_number=$36, additional_phone=$37, phone_check=$38, check_key=$39,
                     hold_active = hold_active AND (signing_group_id IS NOT DISTINCT FROM $32),
                     holder_id = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_id END,
                     holder_name = CASE WHEN signing_group_id IS NOT DISTINCT FROM $32 THEN holder_name END,
@@ -3489,6 +3524,12 @@ impl Tx for PgTx {
         .bind(r.template_required)
         .bind(r.group_id().map(|id| id.0))
         .bind(r.group.as_ref().map(|g| &g.name))
+        .bind(if r.phone.is_some() { "SMS" } else { "email" })
+        .bind(r.phone.as_ref().map(to_json))
+        .bind(r.number())
+        .bind(r.also.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(to_json))
+        .bind(r.check.as_ref().map(|c| to_json(&c.key())))
         .bind(hold)
         .execute(&mut *self.tx)
         .await?;

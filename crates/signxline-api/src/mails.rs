@@ -122,6 +122,9 @@ pub async fn record_mail(
 /// Expand a recipient. Void and decline also need the invitation history.
 pub fn mail_targets(r: &RecipientRow, members: &[Member], kind: MailKind) -> Vec<MailTarget> {
     use signxline_core::envelope::RecipientStatus;
+    if r.phone.is_some() {
+        return vec![];
+    }
     let guid = r.recipient_id_guid;
     let Some(group) = &r.group else {
         return vec![MailTarget::Recipient(guid)];

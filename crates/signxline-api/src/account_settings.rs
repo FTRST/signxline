@@ -253,6 +253,8 @@ const fn days(path: &'static str) -> Property {
 
 /// Every property that is shown.
 const ROWS: &[Property] = &[
+    switch("allowSMSDelivery", "true"),
+    switch("allowPhoneAuthentication", "true"),
     switch("allowSigningGroups", "true"),
     fixed("maximumSigningGroups", Kind::Number(50), Origin::Is("50")),
     fixed(
@@ -719,6 +721,15 @@ impl<'r> Current<'r> {
     }
 
     /// The contract's `accountSettingsInformation`.
+    fn visible(&self, admin: bool, state: &ApiState) -> Map<String, Value> {
+        let mut answer = self.answer(admin);
+        if state.sms.is_none() {
+            for key in PHONE_SETTINGS {
+                answer.insert(key.into(), json!("false"));
+            }
+        }
+        answer
+    }
     fn answer(&self, admin: bool) -> Map<String, Value> {
         let mut answer = Map::new();
         for (row, value) in self.rows.iter().zip(&self.values) {
@@ -802,7 +813,7 @@ pub(crate) async fn read(
     let mut tx = state.store.begin().await.map_err(store_error)?;
     let current = Current::read(&mut *tx, state, caller.account.id).await?;
     tx.rollback().await.map_err(store_error)?;
-    Ok(current.answer(caller.viewer.is_admin()))
+    Ok(current.visible(caller.viewer.is_admin(), state))
 }
 
 /// `Settings_GetSettings`.
@@ -885,9 +896,18 @@ async fn write(
     locked.map_err(store_error)?;
     let mut current = Current::read(&mut *tx, state, account).await?;
     let changes = current.changes(body)?;
+    if state.sms.is_none() {
+        for path in PHONE_SETTINGS {
+            if let Some(value) = body.get(path).filter(|v| !v.is_null())
+                && Kind::Flag.read(path, value)? == "true"
+            {
+                return Err(ApiError::InvalidParameterAt { path: path.into() });
+            }
+        }
+    }
     if changes.is_empty() {
         tx.rollback().await.map_err(store_error)?;
-        return Ok(current.answer(true));
+        return Ok(current.visible(true, state));
     }
     let record = current.apply(changes);
     current.check()?;
@@ -910,7 +930,7 @@ async fn write(
     recorded.map_err(store_error)?;
     tx.commit_for(held).await.map_err(store_error)?;
     tracing::info!(%account, user = %user.id, properties = %names, "account settings changed");
-    Ok(current.answer(true))
+    Ok(current.visible(true, state))
 }
 
 /// The operator's change of how the account writes dates. A new format is
@@ -947,6 +967,21 @@ pub async fn set_dates(
     Ok(true)
 }
 
+const PHONE_SETTINGS: [&str; 2] = ["allowSMSDelivery", "allowPhoneAuthentication"];
+pub(crate) async fn phones(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+) -> Result<(bool, bool), ApiError> {
+    if state.sms.is_none() {
+        return Ok((false, false));
+    }
+    let c = Current::read(tx, state, account).await?;
+    Ok((
+        c.flag("allowSMSDelivery"),
+        c.flag("allowPhoneAuthentication"),
+    ))
+}
 pub(crate) async fn allow_signing_groups(
     tx: &mut dyn Tx,
     state: &ApiState,

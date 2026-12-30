@@ -38,7 +38,7 @@ const VIEW_COLUMNS: &str = "token_hash, recipient_guid, auth_version, return_url
      frame_ancestors, authentication, created_at, expires_at, used_at";
 
 const SESSION_COLUMNS: &str = "s.id, s.secret_hash, s.recipient_guid, s.auth_version,
-     s.view_hash, s.access_ok, s.read_only, s.ended_at, s.created_at, s.last_seen_at,
+     s.view_hash, s.phone_proved_at, s.access_ok, s.read_only, s.ended_at, s.created_at, s.last_seen_at,
      s.host, s.member_id, s.hold";
 
 /// Where the recipient `r` in the envelope `e` is.
@@ -104,6 +104,7 @@ fn session_row(r: &PgRow) -> Result<SigningSessionRow, StoreError> {
             .map(hash32)
             .transpose()?,
         access_ok: r.try_get("access_ok")?,
+        phone_proved_at: r.try_get("phone_proved_at")?,
         read_only: r.try_get("read_only")?,
         host: r.try_get("host")?,
         ended_at: r.try_get("ended_at")?,
@@ -180,7 +181,7 @@ pub(super) async fn person(
     recipient_id: u32,
 ) -> Result<Option<Person>, StoreError> {
     sqlx::query(
-        "SELECT recipient_id_guid, name, email, signing_group_id, client_user_id FROM recipient
+        "SELECT recipient_id_guid, name, email, primary_number, signing_group_id, client_user_id FROM recipient
          WHERE envelope_id = $1 AND recipient_id = $2
          FOR NO KEY UPDATE",
     )
@@ -190,7 +191,7 @@ pub(super) async fn person(
     .await?
     .map(|r| {
         Ok(Person {
-            group_id: r.try_get("signing_group_id")?,
+            number:r.try_get("primary_number")?,group_id: r.try_get("signing_group_id")?,
             guid: r.try_get("recipient_id_guid")?,
             name: r.try_get("name")?,
             email: r.try_get("email")?,

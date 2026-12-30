@@ -4132,3 +4132,36 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   recipient or the group's. The certificate adds the group's name. The trail names the
   member whose link was used, and records each taking, giving back and lapse.
   When the envelope ends, `signingGroupUsers` is kept as it was.
+
+## D-0340: Text and call providers
+
+- **Basis:** The published API description and the public guides to SMS delivery
+  and phone authentication. The choice of provider is ours.
+- **Status:** Plan 3.4, like D-0341 and D-0342.
+- **Decision:** The operator can use Twilio, an HTTP adapter or files for tests.
+  A provider may offer calls too. Without one, both account switches read false,
+  the list of checks is empty and requests for texts or checks fail by field name.
+  The account keeps its choices for when the provider returns.
+
+## D-0341: Phone numbers
+
+- **Basis:** The published recipient phone number fields and the guide to phone
+  authentication.
+- **Decision:** Keep the country code and number as given. Accept spaces, dots,
+  dashes and brackets, and a leading plus on the country code. Check with
+  `phonenumber` and compare and dial in international form. An older request
+  gives a single string per number. Without a plus we use country code 1.
+  An impossible number gives `INVALID_REQUEST_PARAMETER` with the field name.
+
+## D-0342: Delivery by text
+
+- **Basis:** The public SMS delivery guide, the developer blog on SMS delivery
+  and the published API description.
+- **Decision:** Signers, carbon copies and certified deliveries can use SMS alone
+  or as the one additional notification beside email. At most ten recipients
+  get texts. Count embedded recipients too, though they get no invitations.
+  We also accept these fields on templates and roles. A role replaces delivery
+  and authentication separately. A new primary address ends links and sessions.
+  Changing only the additional number keeps both.
+- **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
+  copies, in-person signing or conditional recipients.

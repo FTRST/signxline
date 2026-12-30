@@ -719,6 +719,13 @@ definitions:
       valueType:
         type: string
     type: object
+  accountIdentityVerificationResponse:
+    properties:
+      identityVerification:
+        items:
+          $ref: '#/definitions/accountIdentityVerificationWorkflow'
+        type: array
+    type: object
   accountIdentityVerificationWorkflow:
     properties:
       defaultDescription:
@@ -23423,6 +23430,31 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupusers/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/identity_verification:
+    get:
+      operationId: AccountIdentityVerification_GetAccountIdentityVerification
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: identity_verification_workflow_status
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/accountIdentityVerificationResponse'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/identityverifications/list/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

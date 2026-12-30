@@ -864,3 +864,25 @@ async fn group_hold() {
     );
     storetest::group_hold(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
 }
+
+#[tokio::test]
+async fn sms_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("m.db").display());
+    let store = SqliteStore::open(&url).await.unwrap();
+    store
+        .migrate_with(migrations_before(&store, "sms"))
+        .await
+        .unwrap();
+    let (_, _, [_, _, _, sent]) = transform_drafts(&store, &url).await;
+    let mut raw = SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query("INSERT INTO recipient(envelope_id,recipient_id,recipient_id_guid,kind,routing_order,name,email,status) VALUES ($1,1,'g','signer',1,'Jo','jo@example.org','sent')").bind(sent.to_string()).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO signing_link(token_hash,recipient_guid,link_version,created_at,expires_at) VALUES ($1,'g',1,1000,1800000000000)").bind(vec![1u8;32]).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO signing_session(id,secret_hash,recipient_guid,auth_version,access_ok,read_only,created_at,last_seen_at) VALUES ('s',$1,'g',1,FALSE,FALSE,1000,1000)").bind(vec![2u8;32]).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO notice_cursor(envelope_id,recipient_guid,activated_at,next_index,address_version,generation,reminder_generation) VALUES ($1,'g',1000,1,1,1,1)").bind(sent.to_string()).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO email_outbox(id,recipient_guid,kind,status,address_hash,generation,occurrence,address_version) VALUES ('m','g','reminder','queued',$1,1,1,1)").bind(vec![3u8;32]).execute(&mut raw).await.unwrap();
+    store.migrate().await.unwrap();
+    let hash:Vec<u8>=sqlx::query_scalar("SELECT m.address_hash FROM recipient r JOIN signing_link l ON l.recipient_guid=r.recipient_id_guid AND l.link_version=r.link_version JOIN signing_session s ON s.recipient_guid=l.recipient_guid AND s.auth_version=r.auth_version JOIN email_outbox m ON m.recipient_guid=l.recipient_guid JOIN notice_cursor n ON n.recipient_guid=m.recipient_guid WHERE r.delivery='email' AND r.phone_check IS NULL AND s.phone_proved_at IS NULL AND m.channel='email' AND m.status='queued' AND n.next_index=1").fetch_one(&mut raw).await.unwrap();
+    assert_eq!(hash, vec![3u8; 32]);
+    raw.close().await.unwrap();
+}
