@@ -163,10 +163,10 @@ action, pin of the image by digest), `CLEAN_ROOM.md`, the workflow's matrix.
 **Tests:** the "done when" of the spec, also with TOTP at zeroauthy off and passwords off
 at signxline; the check fails when the provider's user is unverified.
 
-- [ ] Tests, code, commit
+- [x] Tests, code, commit
 
 ### Task 7: Documents
 
 `docs/sign-in.md`, README, D-0310 to D-0316, roadmap, paths README.
 
-- [ ] Text, commit
+- [x] Text, commit
