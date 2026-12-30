@@ -48,7 +48,8 @@ for (const language of ["en", "de", "he"] as const) {
     await page.setViewportSize({ width: 320, height: 640 });
     await page.goto(await (await server.send({ html: source(language) })).mail());
     await review(page);
-    const text = page.locator(`[data-reflow='1'] [lang='${language}']`);
+    // The text view's own box: the page's words inside it carry lang="en" too (review finding 10).
+    const text = page.locator(`[data-reflow='1'] .text[lang='${language}']`);
     await expect(text.getByRole("heading", { name: TEXTS[language][0] })).toBeVisible();
     if (language === "he") await expect(text).toHaveAttribute("dir", "rtl");
     else await expect(text).not.toHaveAttribute("dir");
