@@ -47,7 +47,7 @@ export const SCENARIOS = [
   "Create a brand", "Apply a brand to an envelope", "Apply a brand to a template",
 ];
 // Rows in the last published matrix. New scenarios come after them.
-export const PUBLISHED = 33;
+export const PUBLISHED = 36;
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
 export const OWN = {
