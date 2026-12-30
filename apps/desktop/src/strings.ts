@@ -288,7 +288,10 @@ export const strings = {
     wrongPassphrase:
       "Nothing was saved, because the passphrase is not that of the seal key. Please type it again.",
     io: "Nothing was saved, because the files of the seal key could not be read or written. The passphrase is not the reason. Make sure that there is enough space, then try again.",
-    noKey: "Nothing was saved, because there is no seal key any more.",
+    // Also said before anything was to be saved, if the key goes while the dialog is open. It
+    // can stay on the page after the dialog, so it must be true with another key too.
+    noKey:
+      "The copy isn't saved yet. The seal key is gone, but the copy can still be saved without a seal.",
     expired:
       "Nothing was saved. By this computer's clock, the certificate of the seal key has expired. If the clock is right, you need another key for a seal.",
     notYetValid:

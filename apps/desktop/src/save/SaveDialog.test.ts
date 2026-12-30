@@ -271,6 +271,30 @@ test("a key that goes while the dialog is open or opens is missed", async () => 
   expect(late.alert.textContent).toBe(strings.sealErrors.noKey);
 });
 
+test.each([
+  undefined,
+  "noKey",
+  "wrongPassphrase",
+] as const)("once there is a key again, nothing older is said, after the error %s", async (error) => {
+  const { state, alert, input } = mount();
+  state.error = error;
+  await settle();
+  state.sealKey = { state: "none" };
+  await settle();
+  expect(alert.textContent).toBe(strings.sealErrors.noKey);
+  state.sealKey = KNOWN;
+  // In the same step as the input.
+  await nextTick();
+  expect(input()).not.toBeNull();
+  expect(alert.textContent).toBe("");
+  await settle();
+  expect(alert.textContent).toBe("");
+  // The next error is said.
+  state.error = "expired";
+  await settle();
+  expect(alert.textContent).toBe(strings.sealErrors.expired);
+});
+
 test("whoever wants no seal doesn't miss the key", async () => {
   const { state, alert, box } = mount();
   box().click();

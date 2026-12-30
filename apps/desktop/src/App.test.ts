@@ -1869,6 +1869,60 @@ describe("the document", () => {
       expect(ways).toEqual(new Set(["asked", "copied"]));
     });
 
+    test("nor one whose key is known only after the wish", async () => {
+      const titles = new Set<string | undefined>();
+      for (let steps = 0; steps < 40; steps++) {
+        invoke.mockClear();
+        const key = later<unknown>();
+        answers.seal_key = () => key.promise;
+        const page = await startWithWork();
+        await page.press(strings.toolbar.save);
+        const asked = page.askToClose();
+        for (let step = 0; step < steps; step++) await Promise.resolve();
+        // The question is being prepared, or it is there.
+        titles.add(page.title());
+        key.resolve(null);
+        await asked;
+        expect([steps, page.title()]).toEqual([steps, strings.questions.end.title]);
+        await page.answer("no");
+        // The copy isn't made later either.
+        expect([steps, commands()]).toEqual([steps, ["close_document"]]);
+        expect(forced()).toEqual([false]);
+        unmount();
+      }
+      unmount = () => {};
+      expect(titles).toEqual(new Set([undefined, strings.questions.end.title]));
+    });
+
+    test("nor one whose key is known only after the `no`, until that is heard", async () => {
+      const ways = new Set<number>();
+      for (let steps = 0; steps < 40; steps++) {
+        invoke.mockClear();
+        const key = later<unknown>();
+        answers.seal_key = () => key.promise;
+        const page = await startWithWork();
+        const copy = later<string>();
+        answers.save_copy = () => copy.promise;
+        await page.press(strings.toolbar.save);
+        await page.askToClose();
+        const answered = page.answer("no");
+        for (let step = 0; step < steps; step++) await Promise.resolve();
+        key.resolve(null);
+        await answered;
+        const copies = calls("save_copy").length;
+        ways.add(copies);
+        const wanted = ["close_document", "save_copy"].slice(0, 1 + copies);
+        expect([steps, commands()]).toEqual([steps, wanted]);
+        expect(forced()).toEqual([false]);
+        copy.resolve("cancelled");
+        await pass();
+        expect(page.title()).toBeUndefined();
+        unmount();
+      }
+      unmount = () => {};
+      expect(ways).toEqual(new Set([0, 1]));
+    });
+
     test("one that is deleted while the dialog for saving opens is missed there", async () => {
       answers.seal_key = () => ({ ...info, selfSigned: true });
       const deleted = later<string>();

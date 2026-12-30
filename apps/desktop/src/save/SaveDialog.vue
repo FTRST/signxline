@@ -111,6 +111,13 @@ watch(
   { flush: "post" },
 );
 
+// Before the input is there again: nothing that was said before is about this key.
+watch(hasKey, (isBack) => {
+  if (!isBack) return;
+  isKeyLost.value = false;
+  isOld.value = true;
+});
+
 // The passphrase goes with the key, and the focus with it.
 watch(
   hasKey,
