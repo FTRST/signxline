@@ -6,5 +6,6 @@
   "channels": "the festival website and printed programs",
   "end": "2027-09-30",
   "contact": "events@example.org",
+  "removal_period": "48 hours",
   "law": "Oregon"
 }

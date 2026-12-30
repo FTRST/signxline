@@ -56,7 +56,7 @@
     {
       "id": "hours",
       "label": "Schedule",
-      "help": "Include hours and days. Example: 9 a.m. to 5 p.m. Monday through Friday",
+      "help": "List the workdays, hours and time zone. Example: Monday through Friday, 9 a.m. to 5 p.m. Pacific time",
       "type": "text",
       "required": true
     },

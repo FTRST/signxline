@@ -49,7 +49,7 @@
     {
       "id": "end",
       "label": "Last day of protection",
-      "help": "Give the last day the information must stay private. Example: 2029-06-30",
+      "help": "Give the last day of protection. Backup copies that cannot be erased separately stay protected longer. Example: 2029-06-30",
       "type": "date",
       "format": "MMMM D, YYYY",
       "required": true
@@ -160,7 +160,7 @@
           },
           {
             "type": "text",
-            "text": ". These limits exclude information the receiving side already knew, developed independently or got from a public source without breaking this agreement."
+            "text": ". These limits do not cover information the Recipient already knew or developed independently. They also exclude information that is or becomes public without anyone breaking this agreement."
           }
         ]
       },
@@ -199,7 +199,7 @@
         "content": [
           {
             "type": "text",
-            "text": "Anyone may report suspected unlawful conduct to authorities and share evidence with them without notice or permission."
+            "text": "Anyone may report suspected violations of law and share evidence with authorities without notice or permission."
           }
         ]
       },
@@ -239,7 +239,7 @@
           },
           {
             "type": "text",
-            "text": ", the Recipient must return the originals to the Discloser and destroy all copies."
+            "text": ", the Recipient must return the originals to the Discloser and destroy all copies. If a backup copy cannot be erased separately, these limits still apply to it until it is overwritten."
           }
         ]
       },

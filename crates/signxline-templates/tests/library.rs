@@ -1,3 +1,4 @@
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use signxline_fonts::Fonts;
 use signxline_templates::*;
@@ -29,15 +30,58 @@ fn values(name: &str) -> Values {
     serde_json::from_slice(&fs::read(format!("tests/files/library/{name}.json")).unwrap()).unwrap()
 }
 
+// Value maps lose the source order. Restore the library's field order at
+// every level before letting serde_json handle indentation and escaping.
+struct LibraryOrder<'a>(&'a Value);
+
+impl Serialize for LibraryOrder<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let order: &[&str] = if map.contains_key("version") {
+                    &[
+                        "format",
+                        "version",
+                        "title",
+                        "language",
+                        "page",
+                        "roles",
+                        "variables",
+                        "notice",
+                        "body",
+                    ]
+                } else if map.contains_key("help") {
+                    &[
+                        "id", "label", "help", "type", "format", "required", "options",
+                    ]
+                } else if map.contains_key("type") {
+                    &["type", "attrs", "text", "content"]
+                } else {
+                    // Role, page and spot attributes are alphabetical.
+                    &[]
+                };
+                let mut fields: Vec<_> = map.iter().collect();
+                fields.sort_by_key(|(key, _)| {
+                    (
+                        order.iter().position(|k| k == key).unwrap_or(order.len()),
+                        *key,
+                    )
+                });
+                serializer.collect_map(fields.into_iter().map(|(k, v)| (k, LibraryOrder(v))))
+            }
+            Value::Array(items) => serializer.collect_seq(items.iter().map(LibraryOrder)),
+            value => value.serialize(serializer),
+        }
+    }
+}
+
 #[test]
 fn every_template_is_canonical() {
     for (name, t) in library() {
         let text = fs::read_to_string(format!("../../templates/{name}.sxl.json")).unwrap();
-        let value: Value = serde_json::from_str(&text).unwrap();
         let written: Value = serde_json::from_slice(&t.to_json()).unwrap();
-        assert!(value == written, "{name}");
-        // Spread over lines, so that a change can be read in a review.
-        assert!(text.lines().count() > 100, "{name}");
+        let pretty = serde_json::to_string_pretty(&LibraryOrder(&written)).unwrap();
+        assert_eq!(text, format!("{pretty}\n"), "{name}");
         assert_eq!(t.page().size, PageSize::Letter);
         assert_eq!(t.language(), "en-US");
     }
@@ -264,9 +308,13 @@ fn the_index_is_complete() {
     }
     assert!(files.keys().eq(listed.keys()));
     for (name, t) in files {
-        for r in t.roles() {
-            assert!(listed[&name].contains(&r.name));
-        }
+        let mut lines = listed[&name]
+            .lines()
+            .filter_map(|line| line.strip_prefix("Roles: "));
+        let roles = lines.next().unwrap().strip_suffix('.').unwrap();
+        assert!(lines.next().is_none(), "{name}: duplicate roles list");
+        let expected: Vec<_> = t.roles().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(roles.split(", ").collect::<Vec<_>>(), expected, "{name}");
         for v in t.variables() {
             assert!(listed[&name].contains(&format!("`{}`", v.id)));
         }

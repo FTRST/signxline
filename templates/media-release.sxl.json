@@ -69,6 +69,13 @@
       "required": true
     },
     {
+      "id": "removal_period",
+      "label": "Time to remove posts",
+      "help": "Count from the end of permission, even if it ends early. Example: 48 hours",
+      "type": "text",
+      "required": true
+    },
+    {
       "id": "law",
       "label": "Governing law",
       "help": "Name the state or country whose law both sides choose. Example: Oregon",
@@ -234,7 +241,17 @@
         "content": [
           {
             "type": "text",
-            "text": "When permission ends, the Organization must immediately stop new uses and remove posts it controls. It need not collect copies already handed out."
+            "text": "When permission ends, the Organization must stop new uses right away and remove posts it controls within "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "removal_period"
+            }
+          },
+          {
+            "type": "text",
+            "text": ". It need not collect copies already handed out."
           }
         ]
       },

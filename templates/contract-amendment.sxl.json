@@ -49,7 +49,7 @@
     {
       "id": "replacement",
       "label": "New wording",
-      "help": "Write the complete replacement including deadlines and consequences. Example: Party B must deliver 500 copies by July 1, 2027. If delivery is late, Party A may cancel the order.",
+      "help": "Write the full replacement. Set deadlines that still work if either side signs late. Example: Party B must deliver 500 copies within 30 days after this change takes effect. If delivery is late, Party A may cancel the order.",
       "type": "multiline",
       "required": true
     },

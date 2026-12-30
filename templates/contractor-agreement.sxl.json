@@ -35,7 +35,7 @@
     {
       "id": "work",
       "label": "Work and delivery",
-      "help": "Describe what to deliver and how. Example: a print-ready cover by email",
+      "help": "Describe what to deliver and how. Example: three finished drawings by email",
       "type": "text",
       "required": true
     },
@@ -64,7 +64,14 @@
     {
       "id": "fix",
       "label": "Time to fix a missed deadline",
-      "help": "Count from written notice. Example: 5 days",
+      "help": "Count from the day the other side receives written notice. Example: 5 calendar days",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "early_payment",
+      "label": "Payment if the job ends early",
+      "help": "Give the rate for completed work, the currency and the payment deadline. Example: USD 300 per finished drawing within 10 days after the job ends",
       "type": "text",
       "required": true
     },
@@ -191,7 +198,7 @@
         "content": [
           {
             "type": "text",
-            "text": "The Client must pay the Contractor the full fee, including expenses."
+            "text": "If the Contractor completes the job, the Client must pay the full fee, including expenses."
           }
         ]
       },
@@ -277,7 +284,22 @@
         "content": [
           {
             "type": "text",
-            "text": "If the problem continues past that deadline, the other side may end the job in writing. The Client still owes the fee for work delivered as agreed."
+            "text": "If the problem remains after that deadline, the side that sent the notice may end the job in writing."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the job ends early, the Client must pay the Contractor for completed work as follows: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "early_payment"
+            }
           }
         ]
       },

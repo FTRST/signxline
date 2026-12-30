@@ -212,7 +212,7 @@
         "content": [
           {
             "type": "text",
-            "text": "Review period after delivery: "
+            "text": "Review period after the Client receives the work: "
           },
           {
             "type": "variable",
@@ -248,7 +248,7 @@
         "content": [
           {
             "type": "text",
-            "text": "The Provider must correct reported problems at no extra charge. The Client accepts the corrected work when it passes the test."
+            "text": "The Provider must correct the problems in the first report and send the work back at no extra charge."
           }
         ]
       },
@@ -257,13 +257,22 @@
         "content": [
           {
             "type": "text",
-            "text": "Time to correct problems after receiving the report: "
+            "text": "Time to send corrections after the Provider receives the report: "
           },
           {
             "type": "variable",
             "attrs": {
               "id": "fix"
             }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The same review period and acceptance rules apply once the Client receives the corrected work."
           }
         ]
       },
@@ -302,7 +311,7 @@
         "content": [
           {
             "type": "text",
-            "text": "If delivery, correction or payment is late or the corrected work fails the test, either side may follow the steps in the existing agreement."
+            "text": "If the Client reports a second failure on time, the existing agreement sets the next steps. It also covers late delivery, correction or payment."
           }
         ]
       },

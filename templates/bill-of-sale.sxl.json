@@ -190,7 +190,7 @@
         "content": [
           {
             "type": "text",
-            "text": "The Seller must let the Buyer inspect the item before payment. If the item differs from the description, the Buyer may cancel the sale."
+            "text": "Both must meet at pickup. The Seller must let the Buyer inspect the item before payment. If the item differs from the description, the Buyer may cancel the sale."
           }
         ]
       },
@@ -229,7 +229,7 @@
         "content": [
           {
             "type": "text",
-            "text": "Both must meet at pickup. The Buyer must pay the Seller in full by the method above. The Seller must hand over the item at the same time. The Buyer becomes the owner when the exchange is complete."
+            "text": "If the Buyer cancels after inspection, neither person has to complete the exchange. Otherwise, the Buyer must pay in full by the listed method at pickup. The Seller must hand over the item at the same time. The Buyer then owns it."
           }
         ]
       },
@@ -238,7 +238,7 @@
         "content": [
           {
             "type": "text",
-            "text": "If either person misses the meeting or fails to make the exchange, the other may cancel right away. If the sale is canceled, each must immediately return anything received."
+            "text": "If either person misses pickup or fails to pay or hand over the item as required, the other may cancel right away. If the sale is canceled, each must immediately return anything received."
           }
         ]
       },
