@@ -155,7 +155,8 @@ function input(event: Event) {
   }}</output>
   <button v-else-if="kind === 'signHere' || kind === 'initialHere'" type="button"
     :aria-label="t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') + ' ' + name + t(modelValue ? 'ink.signed' : 'ink.empty')" :disabled="locked" @click="emit('adopt', field)">
-    <SignatureImage v-if="modelValue && typeof modelValue === 'object'" :id="modelValue.adopted" :alt="name" />
+    <SignatureImage v-if="modelValue && typeof modelValue === 'object'" :id="modelValue.adopted" :alt="name"
+      :class="{ reserved: placement === 'card' }" />
     <template v-else>{{ t(kind === 'signHere' ? 'field.signHere' : 'field.initialHere') }}</template>
   </button>
   <input v-else-if="kind === 'checkbox'" v-bind="attributes" type="checkbox" :disabled="locked"
@@ -226,5 +227,13 @@ img {
   background: white;
   max-width: 100%;
   max-height: 100%;
+}
+/* Its place is there before the image is. Otherwise the buttons below move when it
+   comes, and a press on one at that moment is lost (#133). */
+.reserved {
+  display: block;
+  width: 12rem;
+  height: 3rem;
+  object-fit: contain;
 }
 </style>
