@@ -10,6 +10,7 @@ mod workflow;
 
 use std::collections::{BTreeSet, HashSet};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::RightsTx;
@@ -25,6 +26,7 @@ use sqlx::sqlite::{
 };
 use sqlx::{Connection, QueryBuilder, Row, Sqlite, SqliteConnection, Transaction};
 use time::OffsetDateTime;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use uuid::Uuid;
 
 use crate::envelopes::{
@@ -219,8 +221,15 @@ const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// How long `migrate` does, for another process that is migrating too.
 const MIGRATE_WAIT: Duration = Duration::from_secs(300);
 
+/// How long a write waits for its turn in this process. It ends only a fault,
+/// such as a transaction opened by the holder of another.
+const QUEUE_WAIT: Duration = Duration::from_secs(60);
+
 pub struct SqliteStore {
     pool: SqlitePool,
+    /// Writers of this process queue here, first come first served. SQLite's own
+    /// waiting is by polling: under load one can lose until its time is up.
+    writer: Arc<Mutex<()>>,
 }
 
 impl SqliteStore {
@@ -260,7 +269,18 @@ impl SqliteStore {
                 }
             }
         };
-        Ok(SqliteStore { pool })
+        Ok(SqliteStore {
+            pool,
+            writer: Arc::default(),
+        })
+    }
+
+    /// The right to write, until it is dropped. Take it before a connection, so
+    /// that those who wait leave the pool to the others.
+    async fn turn(&self) -> Result<OwnedMutexGuard<()>, StoreError> {
+        tokio::time::timeout(QUEUE_WAIT, self.writer.clone().lock_owned())
+            .await
+            .map_err(|_| StoreError::Db("another write of this process doesn't end".into()))
     }
 
     async fn migrate_on(
@@ -406,9 +426,11 @@ impl Store for SqliteStore {
     }
 
     async fn begin(&self) -> Result<Box<dyn Tx + '_>, StoreError> {
+        let turn = self.turn().await?;
         Ok(Box::new(SqliteTx {
             locks: Default::default(),
             tx: self.pool.begin_with(BEGIN).await?,
+            _turn: turn,
         }))
     }
 
@@ -446,8 +468,10 @@ impl Store for SqliteStore {
         per_lane: u32,
         lease: Duration,
     ) -> Result<Vec<Job>, StoreError> {
-        let now = millis(OffsetDateTime::now_utc());
+        let _turn = self.turn().await?;
         let mut tx = self.pool.begin_with(BEGIN).await?;
+        // After the wait, so that the lease has its whole length.
+        let now = millis(OffsetDateTime::now_utc());
         sqlx::query(
             "UPDATE job SET status = 'failed', locked_by = NULL, locked_until = NULL,
                 last_error = ?
@@ -500,6 +524,7 @@ impl Store for SqliteStore {
     }
 
     async fn heartbeat(&self, id: JobId, token: &str, lease: Duration) -> Result<(), StoreError> {
+        let _turn = self.turn().await?;
         let until = millis(OffsetDateTime::now_utc()) + lease_millis(lease)?;
         let done = sqlx::query(
             "UPDATE job SET locked_until = ?
@@ -514,6 +539,7 @@ impl Store for SqliteStore {
     }
 
     async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
+        let _turn = self.turn().await?;
         let done = sqlx::query(
             "UPDATE job SET status = 'done', payload = CASE WHEN kind='invite_user' THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
              WHERE id = ? AND locked_by = ? AND status = 'running'",
@@ -532,6 +558,7 @@ impl Store for SqliteStore {
         error: &str,
         permanent: bool,
     ) -> Result<(), StoreError> {
+        let _turn = self.turn().await?;
         let mut tx = self.pool.begin_with(BEGIN).await?;
         let row = sqlx::query(
             "SELECT attempts, max_attempts FROM job
@@ -685,6 +712,8 @@ async fn enqueue(conn: &mut SqliteConnection, job: NewJob) -> Result<JobId, Stor
 struct SqliteTx {
     locks: crate::rights::Locks,
     tx: Transaction<'static, Sqlite>,
+    /// Last, so that it outlives the transaction.
+    _turn: OwnedMutexGuard<()>,
 }
 
 fn account_row(r: &SqliteRow) -> Result<Account, StoreError> {
@@ -5283,6 +5312,30 @@ impl Tx for SqliteTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writers take turns in the order they came.
+    #[tokio::test]
+    async fn writers_queue_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}/q.db?mode=rwc", dir.path().display());
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.migrate().await.unwrap();
+        let first = store.begin().await.unwrap();
+        let mut waiting: Vec<_> = (0..20).map(|_| store.begin()).collect();
+        // The first look puts each in the queue.
+        let mut look = std::task::Context::from_waker(std::task::Waker::noop());
+        for turn in &mut waiting {
+            assert!(turn.as_mut().poll(&mut look).is_pending());
+        }
+        first.rollback().await.unwrap();
+        // Only the front one can get in, so each of the others still waits.
+        while !waiting.is_empty() {
+            for later in waiting.iter_mut().skip(1) {
+                assert!(later.as_mut().poll(&mut look).is_pending());
+            }
+            waiting.remove(0).await.unwrap().rollback().await.unwrap();
+        }
+    }
 
     /// A migration waits longer for the lock than a write may. A cancelled one
     /// leaves no such connection behind.
