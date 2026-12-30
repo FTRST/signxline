@@ -199,6 +199,8 @@ const busy = ref(false);
 // The same, and also the moment before in which a dialog gives the focus back.
 let isWorking = false;
 let isCopying = false;
+// An update is being installed, which ends the app. True from the click on.
+const isInstalling = ref(false);
 const question = shallowRef<Question>();
 let questions = 0;
 
@@ -335,11 +337,16 @@ function press(action: "open" | "close") {
   void alone(action === "open" ? open : close);
 }
 
-// Before an update is installed, which ends the app. Nothing is locked meanwhile: the app
-// refuses the update if there is work that it knows of.
+// Before an update is installed. What is typed later wouldn't reach the app any more, so the
+// page is locked first. The app looks for unsaved work only after the download, and nothing
+// could be saved until then, so that is asked now.
 async function beforeInstall(): Promise<boolean> {
-  await part.value?.settled();
-  if (!part.value?.isUnheard()) return true;
+  // What is in a dialog would be lost.
+  if (hasDialog.value) return false;
+  isInstalling.value = true;
+  await nextTick();
+  if (!view.value || !(await hasWork())) return true;
+  isInstalling.value = false;
   void say(strings.unsaved);
   return false;
 }
@@ -672,7 +679,7 @@ const images = useImages();
 const editing = ref<Which>();
 
 function edit(which: Which) {
-  if (view.value && !isWorking && !hasDialog.value) editing.value = which;
+  if (view.value && !isWorking && !isInstalling.value && !hasDialog.value) editing.value = which;
 }
 </script>
 
@@ -687,7 +694,7 @@ function edit(which: Which) {
           v-for="which in WHICH"
           :key="which"
           type="button"
-          :aria-disabled="busy || hasDialog"
+          :aria-disabled="busy || isInstalling || hasDialog"
           @click="edit(which)"
         >
           {{ strings.editor[which] }}
@@ -703,7 +710,7 @@ function edit(which: Which) {
       :key="view.id"
       :view="view"
       :loaded-again="loadedAgain"
-      :busy="busy"
+      :busy="busy || isInstalling"
       :images="images"
       :seal-key="sealKey"
       :until-key-read="untilKeyRead"
@@ -734,7 +741,11 @@ function edit(which: Which) {
     </div>
     <p v-if="version">{{ strings.version(version) }}</p>
     <p>{{ strings.privacy }}</p>
-    <UpdateNotice :updates="updates" :before-install="beforeInstall" />
+    <UpdateNotice
+      :updates="updates"
+      :before-install="beforeInstall"
+      @installing="isInstalling = $event"
+    />
     <!-- A build without updates has nothing to switch, and the notice says so. -->
     <p v-if="updates !== 'off'">
       <label>
@@ -742,7 +753,11 @@ function edit(which: Which) {
         {{ strings.autoCheck }}
       </label>
     </p>
-    <SealKey :seal-key="sealKey" :held="busy || hasDialog || isReadingKey" @changed="readSealKey" />
+    <SealKey
+      :seal-key="sealKey"
+      :held="busy || isInstalling || hasDialog || isReadingKey"
+      @changed="readSealKey"
+    />
     <Licences />
     <!-- Always there, because a screen reader only announces a change in it. -->
     <p role="alert">{{ error }}</p>

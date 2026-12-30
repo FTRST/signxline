@@ -29,9 +29,12 @@ const MAX_NOTES = 5000;
 const props = defineProps<{
   updates?: AppInfo["updates"];
   // Asked before an installation, which ends the app. If it answers false, nothing is
-  // installed: the page has work that the app may not know of, and says so itself.
+  // installed: something would be lost, and the page says so itself.
   beforeInstall?: () => Promise<boolean>;
 }>();
+// Whether an update is being installed. After one that succeeds, the app says so until it
+// starts again, so false means that it has failed or was refused.
+const emit = defineEmits<{ installing: [isInstalling: boolean] }>();
 
 // What the app said last. Nothing else decides what is shown, except the few
 // things below that the app doesn't keep.
@@ -50,6 +53,12 @@ const busy = computed(
     installing.value ||
     ["checking", "downloading", "installing"].includes(state.value.state),
 );
+
+// Also after the page was loaded again meanwhile. A check alone ends nothing.
+const isInstalling = computed(
+  () => installing.value || ["downloading", "installing"].includes(state.value.state),
+);
+watch(isInstalling, (is) => emit("installing", is));
 
 const message = computed(() => {
   if (props.updates === "off") return strings.updates.off;

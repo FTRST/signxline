@@ -66,7 +66,8 @@ export type DocumentField = {
   bounds: Rect;
   readOnly: boolean;
   required: boolean;
-  // The value is still that of the file, which can't be drawn. It must be changed or cleared.
+  // The value is still that of the file, but it can't be drawn, or it can mean several
+  // options of a list. It must be changed or cleared.
   unusable: boolean;
 } & (
   | { kind: "text"; multiline: boolean; maxLength: number | null }
@@ -85,7 +86,7 @@ export type FieldValue =
   | { kind: "text"; value: string }
   // The onState of the buttons that are on, for check boxes and radio buttons.
   | { kind: "button"; value: string | null }
-  // The export value of an option.
+  // The export value of an option. "" is one without a text, which counts as no choice.
   | { kind: "choice"; value: string | null }
   // Whether the signature is drawn there.
   | { kind: "signature"; value: boolean };

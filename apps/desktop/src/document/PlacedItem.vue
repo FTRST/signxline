@@ -256,6 +256,10 @@ watch(
   -webkit-user-select: text;
   user-select: text;
 }
+/* While it is edited, it must be readable on a dark part of the page too. */
+.item :is(textarea, input):focus {
+  background: var(--background);
+}
 .item .sign {
   display: flex;
   align-items: center;

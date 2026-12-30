@@ -2009,6 +2009,129 @@ describe("the document", () => {
     expect(calls("install_update")).toEqual([{ version: "1.3.0" }]);
   });
 
+  describe("while an update is installed", () => {
+    beforeEach(() => {
+      answers.app_info = () => ({ version: "1.0.0", platform: "macos", updates: "inPlace" });
+      update = { state: "available", version: "1.3.0", notes: null };
+    });
+
+    // Vue ignores a click in the same millisecond in which the button was made.
+    async function startWithUpdate(open?: DocumentView | null) {
+      const page = await start(open);
+      await pass(1);
+      return page;
+    }
+
+    test("nothing can be changed, from before the last values are sent", async () => {
+      const sent = later<null>();
+      answers.set_values = () => sent.promise;
+      const installation = later<null>();
+      answers.install_update = () => {
+        update = { state: "downloading", percent: null };
+        return installation.promise;
+      };
+      const page = await startWithUpdate();
+      const before = page.input();
+      enter(before, "typed");
+      await page.press(strings.updates.install);
+      expect(page.isLocked()).toBe(true);
+      expect(calls("install_update")).toEqual([]);
+      sent.resolve(null);
+      await pass();
+      expect(calls("install_update")).toHaveLength(1);
+      expect(page.isLocked()).toBe(true);
+
+      const edit = page.find(strings.editor.signature)!;
+      expect(edit.getAttribute("aria-disabled")).toBe("true");
+      await page.press(strings.editor.signature);
+      expect(page.dialog()).toBeNull();
+      await page.press(strings.toolbar.save);
+      expect(calls("save_copy")).toEqual([]);
+
+      // The app has refused it.
+      update = { state: "failed", error: { kind: "installFailed" } };
+      installation.reject({ kind: "installFailed" });
+      await pass();
+      expect(page.isLocked()).toBe(false);
+      expect(edit.getAttribute("aria-disabled")).toBe("false");
+      // Nothing was lost or sent twice.
+      expect(page.input()).toBe(before);
+      expect(before.value).toBe("typed");
+      expect(calls("set_values")).toHaveLength(1);
+    });
+
+    test("it stays locked until the app starts again, or says that it failed", async () => {
+      answers.install_update = () => {
+        update = { state: "installing" };
+        return null;
+      };
+      const page = await startWithUpdate();
+      await page.press(strings.updates.install);
+      await pass(5000);
+      expect(calls("install_update")).toHaveLength(1);
+      expect(page.isLocked()).toBe(true);
+      update = { state: "failed", error: { kind: "installFailed" } };
+      await pass(1000);
+      expect(page.isLocked()).toBe(false);
+    });
+
+    test("a newer one than the one that was shown leaves nothing locked", async () => {
+      const page = await startWithUpdate();
+      update = { state: "available", version: "1.4.0", notes: null };
+      await page.press(strings.updates.install);
+      expect(calls("install_update")).toEqual([]);
+      expect(page.isLocked()).toBe(false);
+    });
+
+    test("an automatic check that comes in between keeps nothing locked", async () => {
+      const page = await startWithUpdate();
+      update = { state: "checking" };
+      await page.press(strings.updates.install);
+      await pass();
+      expect(calls("install_update")).toEqual([]);
+      expect(page.isLocked()).toBe(false);
+    });
+
+    test("none is begun over work that the app knows of, so that it can be saved", async () => {
+      const page = await startWithUpdate();
+      current = withWork();
+      await page.press(strings.updates.install);
+      await pass();
+      expect(calls("install_update")).toEqual([]);
+      expect(page.messages()).toEqual([strings.unsaved]);
+      expect(page.isLocked()).toBe(false);
+
+      // Nor if nobody knows whether there is work.
+      answers.document = noAnswer;
+      await page.press(strings.updates.install);
+      await pass();
+      expect(calls("install_update")).toEqual([]);
+      expect(page.isLocked()).toBe(false);
+    });
+
+    test.each(["downloading", "installing"] as const)(
+      "a page that was loaded again meanwhile is locked too: %s",
+      async (state) => {
+        update = state === "downloading" ? { state, percent: 5 } : { state };
+        const page = await start();
+        await pass();
+        expect(page.isLocked()).toBe(true);
+        update = { state: "failed", error: { kind: "installFailed" } };
+        await pass(1000);
+        expect(page.isLocked()).toBe(false);
+      },
+    );
+
+    test("none is installed behind a dialog, whose work would be lost", async () => {
+      const page = await startWithUpdate();
+      await page.press(strings.editor.signature);
+      expect(page.dialog()).not.toBeNull();
+      await page.press(strings.updates.install);
+      expect(calls("install_update")).toEqual([]);
+      expect(page.isLocked()).toBe(false);
+    });
+  });
+
   type Page = ReturnType<typeof mountPage>;
 });
 

@@ -532,6 +532,30 @@ describe("saving", () => {
     expect(calls("save_copy")).toHaveLength(2);
   });
 
+  test("a required list is empty with a blank option too", async () => {
+    const options = [
+      { export: "", display: " " },
+      { export: "r", display: "Red" },
+    ];
+    const { root, press } = await mount(openView([choice("colour", { required: true, options })]));
+    const list = root.querySelector("select")!;
+    const choose = async (option: string) => {
+      list.value = option;
+      list.dispatchEvent(new Event("change", { bubbles: true }));
+      await settle();
+    };
+    await choose("0");
+    expect(lastValues().fields).toEqual({ "=colour": { kind: "choice", value: "" } });
+    await press(save);
+    expect(calls("save_copy")).toEqual([]);
+    expect(document.activeElement?.textContent).toBe(strings.missing.question);
+    await press(strings.missing.back);
+
+    await choose("1");
+    await press(save);
+    expect(calls("save_copy")).toHaveLength(1);
+  });
+
   test("with a mark, nothing is saved", async () => {
     const field = textField("name", { unusable: true });
     const view = openView([field], { "=name": textValue("\u0001") });
