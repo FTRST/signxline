@@ -1,0 +1,486 @@
+//! Account quotas and sign-up. Calendar days and months are UTC.
+use crate::{RightsLock, StoreError};
+use signxline_core::{AccountId, EnvelopeId};
+use std::collections::BTreeMap;
+use time::{Date, OffsetDateTime};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendLimits {
+    pub envelopes_per_month: Option<u32>,
+    pub recipients_per_day: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendReservation {
+    Counted,
+    AlreadyCounted,
+    EnvelopesPerMonth,
+    RecipientsPerDay,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountUsage {
+    pub month_envelopes: i64,
+    pub day_recipients: i64,
+    pub month_recipients: i64,
+    pub total_envelopes: i64,
+    pub total_recipients: i64,
+    pub users: i64,
+    pub stored_bytes: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspensionLevel {
+    Sending,
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suspension {
+    pub level: SuspensionLevel,
+    pub reason: String,
+    pub since: OffsetDateTime,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignupProvider {
+    pub issuer: String,
+    pub subject: String,
+    pub binding: [u8; 32],
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signup {
+    pub id: Uuid,
+    pub email: String,
+    pub token_hash: [u8; 32],
+    pub created_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+    pub used_at: Option<OffsetDateTime>,
+    pub provider: Option<SignupProvider>,
+}
+
+pub(crate) fn month(day: Date) -> String {
+    format!("{:04}-{:02}", day.year(), u8::from(day.month()))
+}
+
+#[async_trait::async_trait]
+pub trait HostedTx: Send {
+    /// Missing fields inherit the default. A null value means unlimited.
+    async fn account_limits(
+        &mut self,
+        account: AccountId,
+    ) -> Result<BTreeMap<String, Option<u32>>, StoreError>;
+    /// None restores the default. Some(None) removes the limit.
+    async fn set_quota(
+        &mut self,
+        lock: &RightsLock,
+        field: &str,
+        value: Option<Option<u32>>,
+    ) -> Result<(), StoreError>;
+    /// Call under the rights and envelope locks with defaults already applied.
+    async fn reserve_send(
+        &mut self,
+        account: AccountId,
+        envelope: EnvelopeId,
+        recipients: u32,
+        limits: SendLimits,
+        now: OffsetDateTime,
+    ) -> Result<SendReservation, StoreError>;
+    /// Recipients added by a correction count even over the limit.
+    async fn add_recipients(
+        &mut self,
+        account: AccountId,
+        recipients: u32,
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError>;
+    async fn stored_bytes(&mut self, account: AccountId) -> Result<i64, StoreError>;
+    /// An invitation takes a seat until closed or accepted, even after expiry.
+    async fn users_in_use(&mut self, account: AccountId) -> Result<i64, StoreError>;
+    async fn usage(&mut self, account: AccountId, day: Date) -> Result<AccountUsage, StoreError>;
+    async fn suspension(&mut self, account: AccountId) -> Result<Option<Suspension>, StoreError>;
+    async fn set_suspension(
+        &mut self,
+        lock: &RightsLock,
+        value: Option<&Suspension>,
+    ) -> Result<(), StoreError>;
+    /// Replace the pending link and discard any identity bound to it.
+    async fn insert_signup(&mut self, row: &Signup) -> Result<(), StoreError>;
+    /// Used and expired links are visible until cleanup.
+    async fn signup(&mut self, token_hash: [u8; 32]) -> Result<Option<Signup>, StoreError>;
+    async fn signup_by_id(&mut self, id: Uuid) -> Result<Option<Signup>, StoreError>;
+    async fn set_signup_provider(
+        &mut self,
+        id: Uuid,
+        provider: &SignupProvider,
+        now: OffsetDateTime,
+    ) -> Result<bool, StoreError>;
+    async fn use_signup(&mut self, id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError>;
+    /// Use a keyed address hash or an empty key for a server count.
+    async fn raise_day(
+        &mut self,
+        day: Date,
+        kind: &str,
+        key: &[u8],
+        limit: u32,
+    ) -> Result<bool, StoreError>;
+    async fn cleanup_signups(&mut self, now: OffsetDateTime) -> Result<(), StoreError>;
+}
+
+macro_rules! hosted_tx {
+    ($tx:ty, $row:ty, $stamp:path, $read:expr, $lock:literal) => {
+        const _: () = {
+            use crate::RightsLock;
+            use crate::hosted::*;
+            use std::collections::BTreeMap;
+            use time::{Date, UtcOffset};
+            fn signup_row(r: $row) -> Result<Signup, StoreError> {
+                let provider = if let Some(issuer) = r.try_get("issuer")? {
+                    Some(SignupProvider {
+                        issuer,
+                        subject: r.try_get("subject")?,
+                        binding: hash32(r.try_get("binding")?)?,
+                        expires_at: ($read)(r.try_get("provider_expires_at")?)?,
+                    })
+                } else {
+                    None
+                };
+                Ok(Signup {
+                    id: crate::time_text::id(r.try_get("id")?)?,
+                    email: r.try_get("email")?,
+                    token_hash: hash32(r.try_get("token_hash")?)?,
+                    created_at: ($read)(r.try_get("created_at")?)?,
+                    expires_at: ($read)(r.try_get("expires_at")?)?,
+                    used_at: r
+                        .try_get::<Option<_>, _>("used_at")?
+                        .map($read)
+                        .transpose()?,
+                    provider,
+                })
+            }
+
+            impl $tx {
+                async fn lock_month(&mut self, a: &str, m: &str) -> Result<i64, StoreError> {
+                    sqlx::query(
+                        "INSERT INTO account_month(account_id,month) VALUES ($1,$2)
+                                 ON CONFLICT(account_id,month) DO NOTHING",
+                    )
+                    .bind(a)
+                    .bind(m)
+                    .execute(&mut *self.tx)
+                    .await?;
+                    Ok(sqlx::query_scalar(concat!(
+                        "SELECT envelopes FROM account_month WHERE account_id=$1 AND month=$2",
+                        $lock
+                    ))
+                    .bind(a)
+                    .bind(m)
+                    .fetch_one(&mut *self.tx)
+                    .await?)
+                }
+
+                async fn add_day(&mut self, a: &str, day: Date, n: u32) -> Result<(), StoreError> {
+                    sqlx::query("INSERT INTO account_day(account_id,day,recipients) VALUES ($1,$2,$3)
+                           ON CONFLICT(account_id,day) DO UPDATE SET recipients=account_day.recipients+excluded.recipients")
+                        .bind(a).bind(day.to_string()).bind(i64::from(n)).execute(&mut *self.tx).await?;
+                    Ok(())
+                }
+            }
+
+            #[async_trait::async_trait]
+            impl HostedTx for $tx {
+                async fn account_limits(
+                    &mut self,
+                    account: AccountId,
+                ) -> Result<BTreeMap<String, Option<u32>>, StoreError> {
+                    let rows: Vec<(String, Option<i64>)> =
+                        sqlx::query_as("SELECT field,value FROM account_quota WHERE account_id=$1")
+                            .bind(account.to_string())
+                            .fetch_all(&mut *self.tx)
+                            .await?;
+                    rows.into_iter()
+                        .map(|(k, v)| Ok((k, v.map(u32_from_db).transpose()?)))
+                        .collect()
+                }
+
+                async fn set_quota(
+                    &mut self,
+                    lock: &RightsLock,
+                    field: &str,
+                    value: Option<Option<u32>>,
+                ) -> Result<(), StoreError> {
+                    self.locks.check_change(lock)?;
+                    let a = lock.account().to_string();
+                    if let Some(v) = value {
+                        sqlx::query(
+                            "INSERT INTO account_quota(account_id,field,value) VALUES ($1,$2,$3)
+                              ON CONFLICT(account_id,field) DO UPDATE SET value=excluded.value",
+                        )
+                        .bind(a)
+                        .bind(field)
+                        .bind(v.map(i64::from))
+                        .execute(&mut *self.tx)
+                        .await?;
+                    } else {
+                        sqlx::query("DELETE FROM account_quota WHERE account_id=$1 AND field=$2")
+                            .bind(a)
+                            .bind(field)
+                            .execute(&mut *self.tx)
+                            .await?;
+                    }
+                    Ok(())
+                }
+
+                async fn reserve_send(
+                    &mut self,
+                    account: AccountId,
+                    envelope: EnvelopeId,
+                    recipients: u32,
+                    limits: SendLimits,
+                    now: OffsetDateTime,
+                ) -> Result<SendReservation, StoreError> {
+                    let a = account.to_string();
+                    let id = envelope.to_string();
+                    let counted: bool = sqlx::query_scalar(concat!(
+                        "SELECT counted_at IS NOT NULL FROM envelope
+                        WHERE account_id=$1 AND id=$2 AND kind='envelope'",
+                        $lock
+                    ))
+                    .bind(&a)
+                    .bind(&id)
+                    .fetch_optional(&mut *self.tx)
+                    .await?
+                    .ok_or(StoreError::NotFound)?;
+                    if counted {
+                        return Ok(SendReservation::AlreadyCounted);
+                    }
+                    let day = now.to_offset(UtcOffset::UTC).date();
+                    let m = month(day);
+                    let sent = self.lock_month(&a, &m).await?;
+                    let today: i64 = sqlx::query_scalar(
+                        "SELECT recipients FROM account_day WHERE account_id=$1 AND day=$2",
+                    )
+                    .bind(&a)
+                    .bind(day.to_string())
+                    .fetch_optional(&mut *self.tx)
+                    .await?
+                    .unwrap_or(0);
+                    if limits
+                        .envelopes_per_month
+                        .is_some_and(|n| sent >= i64::from(n))
+                    {
+                        return Ok(SendReservation::EnvelopesPerMonth);
+                    }
+                    if limits
+                        .recipients_per_day
+                        .is_some_and(|n| today > i64::from(n) - i64::from(recipients))
+                    {
+                        return Ok(SendReservation::RecipientsPerDay);
+                    }
+                    sqlx::query(
+                        "UPDATE account_month SET envelopes=envelopes+1 WHERE account_id=$1 AND month=$2",
+                    )
+                    .bind(&a)
+                    .bind(m)
+                    .execute(&mut *self.tx)
+                    .await?;
+                    self.add_day(&a, day, recipients).await?;
+                    sqlx::query("UPDATE envelope SET counted_at=$3 WHERE account_id=$1 AND id=$2")
+                        .bind(a)
+                        .bind(id)
+                        .bind($stamp(now))
+                        .execute(&mut *self.tx)
+                        .await?;
+                    Ok(SendReservation::Counted)
+                }
+
+                async fn add_recipients(
+                    &mut self,
+                    account: AccountId,
+                    recipients: u32,
+                    now: OffsetDateTime,
+                ) -> Result<(), StoreError> {
+                    let a = account.to_string();
+                    let day = now.to_offset(UtcOffset::UTC).date();
+                    self.lock_month(&a, &month(day)).await?;
+                    self.add_day(&a, day, recipients).await
+                }
+
+                async fn stored_bytes(&mut self, account: AccountId) -> Result<i64, StoreError> {
+                    Ok(sqlx::query_scalar(
+                        "SELECT CAST(coalesce(sum(size),0) AS BIGINT) FROM blob WHERE account_id=$1",
+                    )
+                    .bind(account.to_string())
+                    .fetch_one(&mut *self.tx)
+                    .await?)
+                }
+
+                async fn users_in_use(&mut self, account: AccountId) -> Result<i64, StoreError> {
+                    Ok(sqlx::query_scalar("SELECT
+                        (SELECT count(*) FROM membership WHERE account_id=$1 AND status='active') +
+                        (SELECT count(*) FROM invitation WHERE account_id=$1 AND user_id IS NULL AND closed_at IS NULL)")
+                        .bind(account.to_string()).fetch_one(&mut *self.tx).await?)
+                }
+
+                async fn usage(
+                    &mut self,
+                    account: AccountId,
+                    day: Date,
+                ) -> Result<AccountUsage, StoreError> {
+                    let a = account.to_string();
+                    let m = month(day);
+                    let (total_envelopes,month_envelopes)=sqlx::query_as("SELECT CAST(coalesce(sum(envelopes),0) AS BIGINT),
+                        coalesce(max(CASE WHEN month=$2 THEN envelopes END),0) FROM account_month WHERE account_id=$1")
+                        .bind(&a).bind(&m).fetch_one(&mut *self.tx).await?;
+                    let (total_recipients,month_recipients,day_recipients)=sqlx::query_as("SELECT CAST(coalesce(sum(recipients),0) AS BIGINT),
+                        CAST(coalesce(sum(CASE WHEN substr(day,1,7)=$2 THEN recipients END),0) AS BIGINT),
+                        coalesce(max(CASE WHEN day=$3 THEN recipients END),0) FROM account_day WHERE account_id=$1")
+                        .bind(a).bind(m).bind(day.to_string()).fetch_one(&mut *self.tx).await?;
+                    Ok(AccountUsage {
+                        month_envelopes,
+                        day_recipients,
+                        month_recipients,
+                        total_envelopes,
+                        total_recipients,
+                        users: self.users_in_use(account).await?,
+                        stored_bytes: self.stored_bytes(account).await?,
+                    })
+                }
+
+                async fn suspension(
+                    &mut self,
+                    account: AccountId,
+                ) -> Result<Option<Suspension>, StoreError> {
+                    sqlx::query("SELECT level,reason,since FROM account_suspension WHERE account_id=$1")
+                        .bind(account.to_string())
+                        .fetch_optional(&mut *self.tx)
+                        .await?
+                        .map(|r| {
+                            let level = match r.try_get("level")? {
+                                "sending" => SuspensionLevel::Sending,
+                                "all" => SuspensionLevel::All,
+                                _ => return Err(StoreError::Db("invalid suspension level".into())),
+                            };
+                            Ok(Suspension {
+                                level,
+                                reason: r.try_get("reason")?,
+                                since: ($read)(r.try_get("since")?)?,
+                            })
+                        })
+                        .transpose()
+                }
+
+                async fn set_suspension(
+                    &mut self,
+                    lock: &RightsLock,
+                    value: Option<&Suspension>,
+                ) -> Result<(), StoreError> {
+                    self.locks.check_change(lock)?;
+                    let a = lock.account().to_string();
+                    if let Some(s) = value {
+                        let level = match s.level {
+                            SuspensionLevel::Sending => "sending",
+                            SuspensionLevel::All => "all",
+                        };
+                        sqlx::query("INSERT INTO account_suspension(account_id,level,reason,since) VALUES ($1,$2,$3,$4)
+                            ON CONFLICT(account_id) DO UPDATE SET level=excluded.level,reason=excluded.reason,since=excluded.since")
+                            .bind(a).bind(level).bind(&s.reason).bind($stamp(s.since)).execute(&mut *self.tx).await?;
+                    } else {
+                        sqlx::query("DELETE FROM account_suspension WHERE account_id=$1")
+                            .bind(a)
+                            .execute(&mut *self.tx)
+                            .await?;
+                    }
+                    Ok(())
+                }
+
+                async fn insert_signup(&mut self, row: &Signup) -> Result<(), StoreError> {
+                    sqlx::query("INSERT INTO signup(id,email,token_hash,created_at,expires_at) VALUES ($1,$2,$3,$4,$5)
+                        ON CONFLICT(lower(email)) WHERE used_at IS NULL DO UPDATE SET
+                        id=excluded.id,email=excluded.email,token_hash=excluded.token_hash,
+                        created_at=excluded.created_at,expires_at=excluded.expires_at,
+                        issuer=NULL,subject=NULL,binding=NULL,provider_expires_at=NULL")
+                        .bind(row.id.to_string()).bind(&row.email).bind(row.token_hash.to_vec())
+                        .bind($stamp(row.created_at)).bind($stamp(row.expires_at)).execute(&mut *self.tx).await?;
+                    Ok(())
+                }
+
+                async fn signup(&mut self, token_hash: [u8; 32]) -> Result<Option<Signup>, StoreError> {
+                    sqlx::query("SELECT * FROM signup WHERE token_hash=$1")
+                        .bind(token_hash.to_vec())
+                        .fetch_optional(&mut *self.tx)
+                        .await?
+                        .map(signup_row)
+                        .transpose()
+                }
+
+                async fn signup_by_id(&mut self, id: Uuid) -> Result<Option<Signup>, StoreError> {
+                    sqlx::query("SELECT * FROM signup WHERE id=$1")
+                        .bind(id.to_string())
+                        .fetch_optional(&mut *self.tx)
+                        .await?
+                        .map(signup_row)
+                        .transpose()
+                }
+
+                async fn set_signup_provider(
+                    &mut self,
+                    id: Uuid,
+                    provider: &SignupProvider,
+                    now: OffsetDateTime,
+                ) -> Result<bool, StoreError> {
+                    Ok(sqlx::query(
+                        "UPDATE signup SET issuer=$2,subject=$3,binding=$4,provider_expires_at=$5
+                        WHERE id=$1 AND used_at IS NULL AND expires_at>$6",
+                    )
+                    .bind(id.to_string())
+                    .bind(&provider.issuer)
+                    .bind(&provider.subject)
+                    .bind(provider.binding.to_vec())
+                    .bind($stamp(provider.expires_at))
+                    .bind($stamp(now))
+                    .execute(&mut *self.tx)
+                    .await?
+                    .rows_affected()
+                        == 1)
+                }
+
+                async fn use_signup(&mut self, id: Uuid, now: OffsetDateTime) -> Result<bool, StoreError> {
+                    Ok(sqlx::query("UPDATE signup SET used_at=$2,issuer=NULL,subject=NULL,binding=NULL,provider_expires_at=NULL
+                        WHERE id=$1 AND used_at IS NULL AND expires_at>$2")
+                        .bind(id.to_string()).bind($stamp(now)).execute(&mut *self.tx).await?.rows_affected()==1)
+                }
+
+                async fn raise_day(
+                    &mut self,
+                    day: Date,
+                    kind: &str,
+                    key: &[u8],
+                    limit: u32,
+                ) -> Result<bool, StoreError> {
+                    Ok(sqlx::query("INSERT INTO signup_day(day,kind,key,count)
+                        SELECT $1,$2,$3,1 WHERE CAST($4 AS BIGINT)>0
+                        ON CONFLICT(day,kind,key) DO UPDATE SET count=signup_day.count+1 WHERE signup_day.count<$4")
+                        .bind(day.to_string()).bind(kind).bind(key).bind(i64::from(limit))
+                        .execute(&mut *self.tx).await?.rows_affected()==1)
+                }
+
+                async fn cleanup_signups(&mut self, now: OffsetDateTime) -> Result<(), StoreError> {
+                    let now = now.to_offset(UtcOffset::UTC);
+                    sqlx::query("DELETE FROM signup WHERE created_at<=$1")
+                        .bind($stamp(now - time::Duration::days(7)))
+                        .execute(&mut *self.tx)
+                        .await?;
+                    sqlx::query("DELETE FROM signup_day WHERE day<=$1")
+                        .bind((now.date() - time::Duration::days(2)).to_string())
+                        .execute(&mut *self.tx)
+                        .await?;
+                    Ok(())
+                }
+            }
+        };
+    };
+}
+pub(crate) use hosted_tx;

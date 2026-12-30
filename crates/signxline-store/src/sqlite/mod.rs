@@ -220,6 +220,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "sms",
         sql: include_str!("../../migrations/sqlite/0032_sms.sql"),
     },
+    Migration {
+        version: 33,
+        name: "hosted",
+        sql: include_str!("../../migrations/sqlite/0033_hosted.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -5509,3 +5514,5 @@ crate::brands::brand_tx!(SqliteTx);
 
 crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);
 crate::signing_groups::signing_group_tx!(SqliteTx, "", "", millis);
+
+crate::hosted::hosted_tx!(SqliteTx, SqliteRow, millis, from_millis, "");

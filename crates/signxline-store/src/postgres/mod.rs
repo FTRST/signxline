@@ -217,6 +217,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "sms",
         sql: include_str!("../../migrations/postgres/0032_sms.sql"),
     },
+    Migration {
+        version: 33,
+        name: "hosted",
+        sql: include_str!("../../migrations/postgres/0033_hosted.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -5591,3 +5596,11 @@ crate::brands::brand_tx!(PgTx);
 
 crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);
 crate::signing_groups::signing_group_tx!(PgTx, " FOR SHARE", " FOR UPDATE", std::convert::identity);
+
+crate::hosted::hosted_tx!(
+    PgTx,
+    PgRow,
+    std::convert::identity,
+    Ok::<_, StoreError>,
+    " FOR UPDATE"
+);

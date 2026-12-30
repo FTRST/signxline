@@ -1032,3 +1032,39 @@ async fn sms_upgrade() {
     raw.close().await.unwrap();
     drop_schema(&base, &schema).await;
 }
+
+#[tokio::test]
+async fn hosted_upgrade() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::hosted_upgrade(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
+
+#[tokio::test]
+async fn hosted_accounts() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::hosted_accounts(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
+
+#[tokio::test]
+async fn hosted_signup() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::hosted_signup(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}
+
+#[tokio::test]
+async fn hosted_races() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::hosted::hosted_races(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}

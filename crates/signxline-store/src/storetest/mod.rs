@@ -8,6 +8,7 @@
 mod account_settings;
 pub mod completion;
 mod connect;
+pub mod hosted;
 mod reflow;
 mod seal;
 mod signing;

@@ -1,0 +1,349 @@
+use super::*;
+use crate::{SendLimits, SendReservation::*, Signup, SignupProvider, Suspension, SuspensionLevel};
+
+pub async fn hosted_upgrade(store: Arc<dyn Store>) {
+    let all = store.migrations();
+    // 0017 also has the name hosted.
+    let before = all.iter().rposition(|m| m.name == "hosted").unwrap();
+    assert_eq!(all[before].oldest_server(), all[before].version);
+    store.migrate_with(&all[..before]).await.unwrap();
+    let t = team(&store, "A").await;
+    let a = t.account.id;
+    let jan = OffsetDateTime::from_unix_timestamp(2678400).unwrap() - ms(1);
+    let feb = jan + ms(1);
+    let mut ids = Vec::new();
+    for phase in ["routing", "armed", "waiting", "draft"] {
+        let mut e = envelope(&t, jan - time::Duration::days(2));
+        e.status = EnvelopeStatus::Sent;
+        e.sent_at = Some(jan - time::Duration::DAY);
+        e.folder = Folder::SentItems;
+        put_envelope(&store, &e).await;
+        ids.push(e.id);
+        let mut tx = store.begin().await.unwrap();
+        let policy = crate::WorkflowRow {
+            account_id: a,
+            envelope_id: e.id,
+            generation: 1,
+            definition: json!({"version":1}),
+            phase: phase.into(),
+            current_step_id: (phase == "waiting").then(|| "step".into()),
+            manual_hold: phase == "armed",
+            schedule_ready: false,
+            armed_at: (phase == "armed").then_some(1),
+            send_due: None,
+            released_at: matches!(phase, "waiting" | "routing").then_some(1),
+            expires_at: None,
+            notification: None,
+            visibility_enabled: false,
+            failure_code: None,
+        };
+        if phase == "draft" {
+            e.sent_at = None;
+            e.status = EnvelopeStatus::Created;
+            e.folder = Folder::Draft;
+            assert!(
+                tx.update_with_policy(a, &t.sender(), &e, 1, Some(&policy))
+                    .await
+                    .unwrap()
+            );
+        } else {
+            tx.put_workflow(&policy).await.unwrap();
+        }
+        for n in 1..=4 {
+            let mut r = recipient(e.id, n, n);
+            if phase == "routing" && n != 3 {
+                r.status = RecipientStatus::Sent;
+                r.sent_at = Some(match n {
+                    1 => feb,
+                    2 => jan,
+                    _ => jan - time::Duration::DAY,
+                });
+            }
+            assert!(
+                tx.insert_recipient(a, &t.sender(), e.id, &r, e.kind)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert!(
+            tx.delete_recipient(a, &t.sender(), e.id, 4, e.kind)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+    }
+    store.migrate().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let u = tx.usage(a, jan.date()).await.unwrap();
+    assert_eq!((u.month_envelopes, u.day_recipients), (1, 3));
+    let u = tx.usage(a, feb.date()).await.unwrap();
+    assert_eq!((u.month_envelopes, u.day_recipients), (0, 0));
+    for (i, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            tx.reserve_send(a, id, 3, SendLimits::default(), feb)
+                .await
+                .unwrap(),
+            if i == 0 { AlreadyCounted } else { Counted }
+        );
+    }
+}
+
+pub async fn hosted_accounts(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let a = t.account.id;
+    let b = team(&store, "B").await.account.id;
+    let at = OffsetDateTime::UNIX_EPOCH;
+    let e = envelope(&t, at);
+    let f = envelope(&t, at);
+    put_envelope(&store, &e).await;
+    put_envelope(&store, &f).await;
+    let mut tx = store.begin().await.unwrap();
+    let lock = tx.change_rights(a).await.unwrap();
+    tx.upsert_membership(&Membership {
+        account_id: a,
+        user_id: t.sender.id,
+        is_default: true,
+        status: crate::MemberStatus::Active,
+        profile: Builtin::Sender.into(),
+        added_at: Some(at),
+        closed_at: None,
+    })
+    .await
+    .unwrap();
+    let invitation = crate::InvitationMail {
+        user: crate::DirectoryUser {
+            id: Uuid::new_v4().to_string(),
+            name: "Sam".into(),
+            email: "sam@example.test".into(),
+            status: "ActivationSent".into(),
+            profile: tx.profiles(a).await.unwrap()[0].id,
+            added: Some(at),
+            invited: true,
+            elsewhere: false,
+            groups: BTreeSet::new(),
+        },
+        nonce: "test".into(),
+        hash: hash(),
+        access: None,
+    };
+    tx.insert_invitation(&lock, &[invitation], at, true)
+        .await
+        .unwrap();
+    assert_eq!(tx.users_in_use(a).await.unwrap(), 2);
+    let field = "envelopes_per_month";
+    tx.set_quota(&lock, field, Some(Some(0))).await.unwrap();
+    assert_eq!(tx.account_limits(a).await.unwrap()[field], Some(0));
+    tx.set_quota(&lock, field, Some(None)).await.unwrap();
+    assert_eq!(tx.account_limits(a).await.unwrap()[field], None);
+    let s = Suspension {
+        level: SuspensionLevel::Sending,
+        reason: "test".into(),
+        since: at,
+    };
+    tx.set_suspension(&lock, Some(&s)).await.unwrap();
+    assert_eq!(tx.suspension(a).await.unwrap(), Some(s.clone()));
+    let all = Suspension {
+        level: SuspensionLevel::All,
+        ..s
+    };
+    tx.set_suspension(&lock, Some(&all)).await.unwrap();
+    assert_eq!(tx.suspension(a).await.unwrap(), Some(all));
+    tx.insert_blob_meta(&blob_meta(&t.account)).await.unwrap();
+    assert_eq!(tx.stored_bytes(a).await.unwrap(), 4321);
+    let zero = SendLimits {
+        envelopes_per_month: Some(0),
+        recipients_per_day: None,
+    };
+    assert_eq!(
+        tx.reserve_send(a, e.id, 1, zero, at).await.unwrap(),
+        EnvelopesPerMonth
+    );
+    let zero = SendLimits {
+        envelopes_per_month: None,
+        recipients_per_day: Some(0),
+    };
+    assert_eq!(
+        tx.reserve_send(a, e.id, 1, zero, at).await.unwrap(),
+        RecipientsPerDay
+    );
+    let limits = SendLimits {
+        envelopes_per_month: Some(1),
+        recipients_per_day: Some(2),
+    };
+    assert!(matches!(
+        tx.reserve_send(b, e.id, 1, limits, at).await,
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(
+        tx.reserve_send(a, e.id, 3, limits, at).await.unwrap(),
+        RecipientsPerDay
+    );
+    assert_eq!(
+        tx.reserve_send(a, e.id, 2, limits, at).await.unwrap(),
+        Counted
+    );
+    tx.add_recipients(a, 1, at).await.unwrap();
+    assert_eq!(
+        tx.reserve_send(
+            a,
+            f.id,
+            1,
+            SendLimits {
+                envelopes_per_month: None,
+                ..limits
+            },
+            at
+        )
+        .await
+        .unwrap(),
+        RecipientsPerDay
+    );
+    let next = at + time::Duration::DAY;
+    assert_eq!(
+        tx.reserve_send(a, e.id, 4, limits, next).await.unwrap(),
+        AlreadyCounted
+    );
+    assert_eq!(
+        tx.reserve_send(a, f.id, 1, limits, next).await.unwrap(),
+        EnvelopesPerMonth
+    );
+    let u = tx.usage(a, at.date()).await.unwrap();
+    assert_eq!(
+        (u.month_envelopes, u.day_recipients, u.month_recipients),
+        (1, 3, 3)
+    );
+    assert_eq!(tx.usage(a, next.date()).await.unwrap().day_recipients, 0);
+    assert_eq!(
+        tx.reserve_send(a, f.id, 2, limits, at + time::Duration::days(31))
+            .await
+            .unwrap(),
+        Counted
+    );
+    let u = tx.usage(a, at.date()).await.unwrap();
+    assert_eq!((u.total_envelopes, u.total_recipients), (2, 5));
+    assert!(tx.account_limits(b).await.unwrap().is_empty());
+    assert!(tx.suspension(b).await.unwrap().is_none());
+    assert_eq!(
+        tx.usage(b, at.date()).await.unwrap(),
+        crate::AccountUsage::default()
+    );
+    tx.set_quota(&lock, field, None).await.unwrap();
+    tx.set_suspension(&lock, None).await.unwrap();
+    assert!(tx.account_limits(a).await.unwrap().is_empty());
+    assert!(tx.suspension(a).await.unwrap().is_none());
+}
+
+fn signup(at: OffsetDateTime) -> Signup {
+    Signup {
+        id: Uuid::new_v4(),
+        email: "jo@example.test".into(),
+        token_hash: hash(),
+        created_at: at,
+        expires_at: at + time::Duration::DAY,
+        used_at: None,
+        provider: None,
+    }
+}
+
+pub async fn hosted_signup(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let mut tx = store.begin().await.unwrap();
+    let at = now();
+    let old = signup(at);
+    let mut row = signup(at);
+    tx.insert_signup(&old).await.unwrap();
+    let provider = SignupProvider {
+        issuer: "issuer".into(),
+        subject: "id".into(),
+        binding: hash(),
+        expires_at: plus(at, 600),
+    };
+    assert!(tx.set_signup_provider(old.id, &provider, at).await.unwrap());
+    row.email = "Jo@example.test".into();
+    tx.insert_signup(&row).await.unwrap();
+    assert!(!tx.use_signup(old.id, at).await.unwrap());
+    assert!(tx.signup(old.token_hash).await.unwrap().is_none());
+    assert!(tx.signup(row.token_hash).await.unwrap() == Some(row.clone()));
+    assert!(tx.set_signup_provider(row.id, &provider, at).await.unwrap());
+    assert!(tx.signup_by_id(row.id).await.unwrap().unwrap().provider == Some(provider.clone()));
+    assert!(!tx.use_signup(row.id, row.expires_at).await.unwrap());
+    assert!(tx.use_signup(row.id, at).await.unwrap());
+    assert!(!tx.use_signup(row.id, at).await.unwrap());
+    assert!(!tx.set_signup_provider(row.id, &provider, at).await.unwrap());
+    let new = signup(at);
+    tx.insert_signup(&new).await.unwrap();
+    assert_eq!(
+        tx.signup(row.token_hash).await.unwrap().unwrap().used_at,
+        Some(at)
+    );
+    let d = at.date();
+    let key = hash();
+    assert!(!tx.raise_day(d, "mail", &key, 0).await.unwrap());
+    assert!(tx.raise_day(d, "mail", &key, 1).await.unwrap());
+    assert!(!tx.raise_day(d, "mail", &key, 1).await.unwrap());
+    assert!(tx.raise_day(d, "mail", &[], 1).await.unwrap());
+    assert!(tx.raise_day(d, "accounts", &key, 1).await.unwrap());
+    tx.cleanup_signups(at + time::Duration::days(3))
+        .await
+        .unwrap();
+    assert!(tx.raise_day(d, "mail", &key, 1).await.unwrap());
+    assert!(tx.signup(new.token_hash).await.unwrap().is_some());
+    tx.cleanup_signups(at + time::Duration::days(8))
+        .await
+        .unwrap();
+    assert!(tx.signup(new.token_hash).await.unwrap().is_none());
+    assert!(tx.signup(row.token_hash).await.unwrap().is_none());
+}
+
+pub async fn hosted_races(store: Arc<dyn Store>) {
+    migrated(&store).await;
+    let t = team(&store, "A").await;
+    let a = t.account.id;
+    let at = OffsetDateTime::UNIX_EPOCH;
+    let row = signup(at);
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_signup(&row).await.unwrap();
+    tx.commit().await.unwrap();
+    for race in 0..4 {
+        let gate = overlap_gate(&store);
+        let left = envelope(&t, at);
+        let right = envelope(&t, at);
+        put_envelope(&store, &left).await;
+        put_envelope(&store, &right).await;
+        let compete = async |id, day| {
+            let mut tx = store.begin().await.unwrap();
+            if let Some(g) = &gate {
+                g.wait().await;
+            }
+            let won = match race {
+                0 | 1 => {
+                    let limits = SendLimits {
+                        envelopes_per_month: Some(race + 1),
+                        recipients_per_day: None,
+                    };
+                    match tx.reserve_send(a, id, 1, limits, day).await.unwrap() {
+                        Counted => true,
+                        EnvelopesPerMonth => false,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                2 => tx.raise_day(at.date(), "accounts", &[], 1).await.unwrap(),
+                _ => tx.use_signup(row.id, at).await.unwrap(),
+            };
+            tx.commit().await.unwrap();
+            won
+        };
+        let other = if race == 1 {
+            at + time::Duration::DAY
+        } else {
+            at
+        };
+        let (x, y) = timeout(RACE_WAIT, async {
+            tokio::join!(compete(left.id, at), compete(right.id, other))
+        })
+        .await
+        .expect("deadlock");
+        assert_ne!(x, y);
+    }
+}
