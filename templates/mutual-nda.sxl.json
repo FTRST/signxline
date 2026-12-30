@@ -1,0 +1,433 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Keeping each other’s information private",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "party_a",
+      "name": "Party A"
+    },
+    {
+      "id": "party_b",
+      "name": "Party B"
+    }
+  ],
+  "variables": [
+    {
+      "id": "party_a",
+      "label": "Party A name",
+      "help": "Give the full name of the organization. Example: Elm Press",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "party_b",
+      "label": "Party B name",
+      "help": "Give the full name of the organization. Example: Sky Mill",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "information",
+      "label": "Private information",
+      "help": "Describe the records or details to protect. Example: unpublished book designs and print costs",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "purpose",
+      "label": "Purpose",
+      "help": "Start with a verb that describes the permitted use. Example: estimate the cost of a joint print run",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "end",
+      "label": "Last day of protection",
+      "help": "Give the last day the information must stay private. Example: 2029-06-30",
+      "type": "date",
+      "format": "MMMM D, YYYY",
+      "required": true
+    },
+    {
+      "id": "law",
+      "label": "Governing law",
+      "help": "Name the state or country whose law both sides choose. Example: Oregon",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Check that both sides need protection for the same period and can delete all copies.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Keeping each other’s information private"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Party A: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "party_a"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Party B: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "party_b"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "What we agree to protect"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Private information: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "information"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Only permitted use: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "purpose"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Each side must keep the information private from the time both sides sign through "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "end"
+            }
+          },
+          {
+            "type": "text",
+            "text": ". These limits exclude information the receiving side already knew, developed independently or got from a public source without breaking this agreement."
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Who may see it"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Each side may share it only with employees and advisers who need it for that purpose and must keep it private."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If a law or court requires disclosure, the side that receives the request must share only what is required and tell the other side beforehand if allowed."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Anyone may report suspected unlawful conduct to authorities and share evidence with them without notice or permission."
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Misuse and cleanup"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If either side learns of misuse or unauthorized sharing, it must immediately tell the other side and act to stop it. The other side may stop sharing information."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "By the end of "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "end"
+            }
+          },
+          {
+            "type": "text",
+            "text": ", each side must delete or destroy all copies of the other side’s information."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Law both sides choose for this agreement: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "law"
+            }
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Party A: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "party_a"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_name",
+                  "kind": "name",
+                  "role": "party_a",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "party_a",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_sign",
+                  "kind": "sign",
+                  "role": "party_a"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_a_date",
+                  "kind": "date",
+                  "role": "party_a"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Party B: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "party_b"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_name",
+                  "kind": "name",
+                  "role": "party_b",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "party_b",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_sign",
+                  "kind": "sign",
+                  "role": "party_b"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "party_b_date",
+                  "kind": "date",
+                  "role": "party_b"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

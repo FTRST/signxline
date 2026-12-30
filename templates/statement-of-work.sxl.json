@@ -1,0 +1,481 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Statement of work",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "client",
+      "name": "Client"
+    },
+    {
+      "id": "provider",
+      "name": "Provider"
+    }
+  ],
+  "variables": [
+    {
+      "id": "client",
+      "label": "Client name",
+      "help": "Give the full name of the organization. Example: Elm Press",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "provider",
+      "label": "Provider name",
+      "help": "Give the full name of the organization. Example: Sky Mill",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "agreement",
+      "label": "Existing agreement",
+      "help": "Identify it by title and date. Example: Design services agreement of March 1, 2027",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "work",
+      "label": "Delivery",
+      "help": "Say what to deliver and how. Example: a digital proof by email",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "due",
+      "label": "Due date",
+      "help": "Give the delivery deadline. Example: 2027-05-03",
+      "type": "date",
+      "format": "MMMM D, YYYY",
+      "required": true
+    },
+    {
+      "id": "test",
+      "label": "Acceptance test",
+      "help": "Describe a result the client can check in a full sentence. Example: The proof shows all six ink colors.",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "review",
+      "label": "Review period",
+      "help": "Count from receipt. Example: 4 days",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "fix",
+      "label": "Correction period",
+      "help": "Count from receipt of the report. Example: 3 days",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "price",
+      "label": "Job price",
+      "help": "Give the total and currency. Example: USD 600",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "pay",
+      "label": "Payment period",
+      "help": "Count from acceptance. Example: 14 days",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Compare the deadlines, acceptance test, fees and remedies with the signed agreement.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Statement of work"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Client: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "client"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Provider: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "provider"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Agreement that governs this job: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "agreement"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If the terms conflict, that agreement controls."
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Delivery and review"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The Provider must send the Client the following by "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "due"
+            }
+          },
+          {
+            "type": "text",
+            "text": ": "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "work"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Acceptance test: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "test"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Review period after delivery: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "review"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "By the end of that period, the Client must accept the work or tell the Provider in writing how it fails the test. If the Client reports no failure by then, the work counts as accepted."
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Corrections and payment"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "The Provider must correct reported problems at no extra charge. The Client accepts the corrected work when it passes the test."
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Time to correct problems after receiving the report: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "fix"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Total the Client must pay the Provider: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "price"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Time to pay after acceptance: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "pay"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "If delivery, correction or payment is late or the corrected work fails the test, either side may follow the steps in the existing agreement."
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Client: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "client"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_name",
+                  "kind": "name",
+                  "role": "client",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "client",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_sign",
+                  "kind": "sign",
+                  "role": "client"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "client_date",
+                  "kind": "date",
+                  "role": "client"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Provider: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "provider"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "provider_name",
+                  "kind": "name",
+                  "role": "provider",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "provider_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "provider",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "provider_sign",
+                  "kind": "sign",
+                  "role": "provider"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "provider_date",
+                  "kind": "date",
+                  "role": "provider"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

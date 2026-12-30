@@ -1,6 +1,6 @@
 # Starter library Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Eight original contract templates in the `.sxl.json` format, tested and indexed.
 
@@ -27,7 +27,7 @@
 
 **Files:** `crates/signxline-templates/tests/library.rs`, `crates/signxline-templates/tests/files/library/`
 
-- [ ] `every_template_is_canonical`, `every_notice_says_it`, `every_blank_and_role_is_used`,
+- [x] `every_template_is_canonical`, `every_notice_says_it`, `every_blank_and_role_is_used`,
   `every_role_signs_in_one_block`, `each_renders_on_both_sizes`, `long_names_fit`,
   `an_empty_blank_is_named`, `the_index_is_complete`. They fail while `templates/` is empty.
 
@@ -35,14 +35,14 @@
 
 **Files:** the eight files of spec §3, their values, `templates/README.md`
 
-- [ ] Write each, then its values; the tests of task 1 pass
-- [ ] Read every rendered page
+- [x] Write each, then its values; the tests of task 1 pass
+- [x] Read every rendered page
 
 ### Task 3: Validators and documents
 
 **Files:** `tests/validators/templates.sh`, `docs/template-format/README.md`, `docs/compat/decisions.md`,
 `README.md`, `CHANGELOG.md`, `docs/paths/README.md`
 
-- [ ] veraPDF for each on both sizes
-- [ ] D-0440, D-0441; the index says that no lawyer has reviewed the texts
-- [ ] Review by someone who didn't write them, one round of fixes
+- [x] veraPDF for each on both sizes
+- [x] D-0440, D-0441; the index says that no lawyer has reviewed the texts
+- [x] Review by someone who didn't write them, one round of fixes

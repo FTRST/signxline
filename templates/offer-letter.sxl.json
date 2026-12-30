@@ -1,0 +1,477 @@
+{
+  "format": "signxline-template",
+  "version": 1,
+  "title": "Job offer",
+  "language": "en-US",
+  "page": {
+    "margin": 48,
+    "size": "letter"
+  },
+  "roles": [
+    {
+      "id": "employer",
+      "name": "Employer"
+    },
+    {
+      "id": "candidate",
+      "name": "Candidate"
+    }
+  ],
+  "variables": [
+    {
+      "id": "employer",
+      "label": "Employer name",
+      "help": "Give the full name of the organization. Example: Elm Press",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "candidate",
+      "label": "Candidate name",
+      "help": "Give the full name of the person. Example: Sam Hill",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "job",
+      "label": "Job",
+      "help": "Give the job title. Example: Production editor",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "duties",
+      "label": "Duties",
+      "help": "Begin each task with a verb. Example: check proofs and schedule print runs",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "place",
+      "label": "Workplace",
+      "help": "Give the work location. Example: our Portland office",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "hours",
+      "label": "Schedule",
+      "help": "Include hours and days. Example: 9 a.m. to 5 p.m. Monday through Friday",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "start",
+      "label": "Start date",
+      "help": "Give the first day of work. Example: 2027-06-07",
+      "type": "date",
+      "format": "MMMM D, YYYY",
+      "required": true
+    },
+    {
+      "id": "pay",
+      "label": "Pay and payday",
+      "help": "Include currency, rate and payday. Example: USD 32 per hour every Friday",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "benefits",
+      "label": "Benefits",
+      "help": "Describe benefits and when they start in full sentences. Example: Paid transit passes start on the first day.",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "ending",
+      "label": "Ending the job",
+      "help": "Explain how each side may end the job and what notice each must give. Example: Either side may end the job by giving the other two weeks of written notice.",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "accept",
+      "label": "Acceptance deadline",
+      "help": "Include time and time zone. Example: 5 p.m. Pacific time on May 14, 2027",
+      "type": "text",
+      "required": true
+    },
+    {
+      "id": "law",
+      "label": "Governing law",
+      "help": "Name the state or country whose law both sides choose. Example: Oregon",
+      "type": "text",
+      "required": true
+    }
+  ],
+  "notice": "This template is not legal advice. Laws differ from place to place, so have a lawyer check it before you rely on it. Check pay, hours, benefits and the terms for ending the job where the candidate will work.",
+  "body": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 1
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Job offer"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Employer: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "employer"
+            }
+          },
+          {
+            "type": "text",
+            "text": "     Candidate: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "candidate"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Your job"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Job title: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "job"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Start date: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "start"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Your duties: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "duties"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Work location: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "place"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Work schedule: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "hours"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Pay and benefits"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "We must pay you as follows: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "pay"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Benefits: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "benefits"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "How the job can end"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "ending"
+            }
+          }
+        ]
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "How to accept"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "We must sign first. The offer expires unless you sign by this deadline: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "accept"
+            }
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Law we agree applies to this offer and the job that follows: "
+          },
+          {
+            "type": "variable",
+            "attrs": {
+              "id": "law"
+            }
+          }
+        ]
+      },
+      {
+        "type": "keepTogether",
+        "content": [
+          {
+            "type": "horizontalRule"
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Employer: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "employer"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Name "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "employer_name",
+                  "kind": "name",
+                  "role": "employer",
+                  "width": 380
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Title "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "employer_title",
+                  "kind": "title",
+                  "label": "Job title",
+                  "role": "employer",
+                  "width": 240
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "employer_sign",
+                  "kind": "sign",
+                  "role": "employer"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "employer_date",
+                  "kind": "date",
+                  "role": "employer"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Candidate: "
+              },
+              {
+                "type": "variable",
+                "attrs": {
+                  "id": "candidate"
+                }
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "content": [
+              {
+                "type": "text",
+                "text": "Signature "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "candidate_sign",
+                  "kind": "sign",
+                  "role": "candidate"
+                }
+              },
+              {
+                "type": "text",
+                "text": "      Date "
+              },
+              {
+                "type": "spot",
+                "attrs": {
+                  "id": "candidate_date",
+                  "kind": "date",
+                  "role": "candidate"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

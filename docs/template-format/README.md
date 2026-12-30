@@ -30,6 +30,22 @@ Each company name appears twice. Each signer gets a signature and a date.
 Assign people to the two roles separately. A variable supplies contract
 text. A spot reserves room for a signer or for a value set at signing.
 
+## Try a starter agreement
+
+The [library](../../templates/README.md) lists the roles, blanks and limits
+of each agreement. No lawyer has reviewed these texts yet. Read the file's
+`notice` before use. To try one with fictional values, run
+
+```sh
+cargo run -p signxline-templates --example render -- \
+  templates/bill-of-sale.sxl.json \
+  crates/signxline-templates/tests/files/library/bill-of-sale.json out
+```
+
+For another agreement, change both filenames to match. Replace the sample
+values in your own copy before sending. To print on A4, change `page.size`
+to `a4` in a copy of the template and render again.
+
 ## Set up the file
 
 Keep `format` set to `signxline-template` and `version` set to 1.

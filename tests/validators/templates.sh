@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Draws templates as PDFs and asks veraPDF whether each is PDF/A-2b: the example
-# of docs/template-format in both paper sizes, and one with every kind of block.
+# of docs/template-format, every block and the starter library on both sizes.
 # Exit 0: all are. Else the first that isn't ends it.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -25,4 +25,9 @@ check() { # <template> <size> <values>
 for size in letter a4; do
   check docs/template-format/example.sxl.json "$size" '{"a": "Copper Kite", "b": "Fern Parcel"}'
   check "$here/templates/every-block.sxl.json" "$size" '{}'
+  for template in templates/*.sxl.json; do
+    name="$(basename "$template" .sxl.json)"
+    values="crates/signxline-templates/tests/files/library/$name.json"
+    check "$template" "$size" "$(<"$values")"
+  done
 done
