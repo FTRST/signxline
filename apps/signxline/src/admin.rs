@@ -115,13 +115,12 @@ pub async fn create_account(
     let id = id.unwrap_or_else(AccountId::new);
     let mut tx = app.store.begin().await?;
     if !tx
-        .insert_account(&Account {
+        .insert_account(&Account::new(
             id,
-            name: name.to_owned(),
-            wrapped_key: app.keys.new_account_key().1,
-            settings: serde_json::json!({}),
-            created_at: OffsetDateTime::now_utc(),
-        })
+            name,
+            &app.keys,
+            OffsetDateTime::now_utc(),
+        ))
         .await?
     {
         return Err(AdminError::AccountExists(id));

@@ -287,6 +287,7 @@ enum Preparing {
 
 pub fn oauth_state(store: Arc<dyn Store>, ring: KeyRing, clock: Arc<dyn Clock>) -> Arc<OAuthState> {
     Arc::new(OAuthState {
+        signup: Default::default(),
         oidc: None,
         token_keys: TokenKeys::new(store.clone(), ring.clone(), clock.clone()),
         store: store.clone(),

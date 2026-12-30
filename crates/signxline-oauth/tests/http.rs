@@ -52,6 +52,7 @@ async fn env() -> Env {
     let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
     let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(now));
     let state = OAuthState {
+        signup: Default::default(),
         oidc: None,
         token_keys: TokenKeys::new(store.clone(), keyring.clone(), clock.clone()),
         store,

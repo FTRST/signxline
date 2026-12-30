@@ -18,6 +18,23 @@ pub struct Account {
     pub created_at: OffsetDateTime,
 }
 
+impl Account {
+    pub fn new(
+        id: AccountId,
+        name: &str,
+        keys: &signxline_core::KeyRing,
+        created_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            wrapped_key: keys.new_account_key().1,
+            settings: serde_json::json!({}),
+            created_at,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserStatus {
     Active,

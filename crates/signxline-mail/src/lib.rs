@@ -20,7 +20,9 @@ pub use config::{Driver, EmailConfig, EmailConfigError, Tls};
 pub use log::LogMailer;
 pub use message::{InlineImage, Message};
 pub use smtp::{SmtpMailer, SmtpOptions};
-pub use templates::{Vars, activation, authorization, render, render_branded, render_with_expiry};
+pub use templates::{
+    Vars, activation, authorization, render, render_branded, render_with_expiry, signup,
+};
 
 /// Why a mail wasn't sent. The text says at which step, with the server's reply
 /// code if there is one, and holds nothing of the mail.

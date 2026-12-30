@@ -495,7 +495,7 @@ impl Store for PgStore {
 
     async fn complete_job(&self, id: JobId, token: &str) -> Result<(), StoreError> {
         let done = sqlx::query(
-            "UPDATE job SET status = 'done', payload = CASE WHEN kind='invite_user' THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
+            "UPDATE job SET status = 'done', payload = CASE WHEN kind IN ('invite_user','signup_request','signup_mail') THEN '{}' ELSE payload END, locked_by = NULL, locked_until = NULL
              WHERE id = $1 AND locked_by = $2 AND status = 'running'",
         )
         .bind(id.to_string())
@@ -533,7 +533,7 @@ impl Store for PgStore {
             None => (JobStatus::Failed, None),
         };
         sqlx::query(
-            "UPDATE job SET status = $1, payload = CASE WHEN kind='invite_user' AND $1='failed' THEN '{}' ELSE payload END, run_at = coalesce($2, run_at), last_error = $3,
+            "UPDATE job SET status = $1, payload = CASE WHEN kind IN ('invite_user','signup_request','signup_mail') AND $1='failed' THEN '{}' ELSE payload END, run_at = coalesce($2, run_at), last_error = $3,
                 locked_by = NULL, locked_until = NULL
              WHERE id = $4",
         )

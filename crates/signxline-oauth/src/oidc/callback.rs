@@ -24,6 +24,17 @@ pub(super) async fn callback(
         Ok(Err(error)) => return Err(error),
         Err(_) => return provider(&state, &b, OidcError::Late).await,
     };
+    if let Some(id) = crate::signup::signup_id(&b.pre) {
+        return crate::signup::verified(
+            &state,
+            &b.pre,
+            id,
+            address(&claims),
+            &b.client.config.issuer,
+            &claims.subject,
+        )
+        .await;
+    }
     let old = CookieKind::Session
         .read(req.headers(), state.dev_http)
         .map(|v| random::hash(v.expose()));

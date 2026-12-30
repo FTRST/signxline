@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 /// returns how many it deleted.
 pub async fn run(store: &dyn Store, now: OffsetDateTime) -> Result<u64, StoreError> {
     let mut tx = store.begin().await?;
+    tx.cleanup_signups(now).await?;
     let deleted = tx.delete_expired_oauth(now).await?;
     tx.commit().await?;
     Ok(deleted)

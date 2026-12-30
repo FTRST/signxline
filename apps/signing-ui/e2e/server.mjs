@@ -30,7 +30,7 @@ export function link(mail, address, completed = false) {
     if (/encoding: quoted-printable/i.test(headers)) {
       body = body.replace(/=\r\n/g, "").replace(/=([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
     }
-    return body.split(/\s+/).find(word => word.startsWith(origin + (completed ? "/signing/d/" : "/s/")));
+    return body.split(/\s+/).find(word => word.startsWith(origin + (completed ? "/signing/d/" : "/s/")) || (!completed && word.startsWith(origin + "/oauth/signup/finish#")));
   }
 }
 
@@ -101,7 +101,13 @@ export async function start(idle, waitFor, login = "password") {
     writeFileSync(join(cwd, "data/master.key"), run("keys", "generate-master"), { mode: 0o600 });
     run("dev", "certs", "--out", "certs");
     writeFileSync(join(cwd, "dev.yaml"), `
-${login === "password" ? "" : `
+${login === "signup" ? `
+oauth_url: ${origin}
+signup:
+  enabled: true
+  quotas: {}
+  terms_url: ${origin}/terms
+` : login === "password" ? "" : `
 oauth_url: ${origin}
 oidc:
   issuer: https://provider.example

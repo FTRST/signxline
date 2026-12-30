@@ -171,6 +171,7 @@ pub fn oauth_state(app: &App) -> OAuthState {
 fn oauth_state_with(app: &App, oidc: Option<signxline_oauth::oidc::Oidc>) -> OAuthState {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     OAuthState {
+        signup: app.config.signup.clone(),
         oidc: oidc.map(Arc::new),
         store: app.store.clone(),
         keyring: app.keys.clone(),

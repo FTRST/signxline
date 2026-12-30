@@ -124,6 +124,7 @@ pub(crate) async fn authorize(
         Binding::PreLogin => {
             let csrf = csrf::token(&state.keyring, pre.expose());
             let page = LoginPage {
+                signup: state.signup.enabled,
                 oidc: state.oidc.as_deref(),
                 key_name: &key.name,
                 request_id: request_id.expose(),

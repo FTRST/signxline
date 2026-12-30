@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { audit, banner, button, drawn, embedded, expect, test } from "./fixture";
+import { audit, banner, button, drawn, embedded, expect, journey, test } from "./fixture";
 
 for (const [name, height] of [["phone", 640], ["1280 × 800 at 400%", 200]] as const) {
   test(`accessibility: reflow and focus on a ${name}`, async ({ page, server }) => {
@@ -142,3 +142,33 @@ for (const login of ["password", "both", "provider"]) {
     });
   });
 }
+
+const signup = test.extend({ login: ["signup", { scope: "worker" }] });
+signup("accessibility: sign up and create the first envelope", async ({ page, server }) => {
+  const email = `owner-${crypto.randomUUID()}@example.test`;
+  await page.goto(server.origin + "/console/login");
+  await page.getByRole("link", { name: "Create an account" }).click();
+  await expect(page.getByLabel("Email address")).toBeFocused();
+  await audit(page);
+  await page.getByLabel("Email address").fill(email);
+  await button(page, "Continue").click();
+  await expect(page.getByText(/Check your email/)).toBeVisible();
+  await audit(page);
+  await page.goto(await server.mail(email));
+  await expect(page.getByLabel("Account name")).toBeFocused();
+  expect(new URL(page.url()).hash).toBe("");
+  await audit(page);
+  await page.getByLabel("Account name").fill("Orchard");
+  await page.getByLabel("Your name").fill("Ada Lane");
+  await page.getByLabel("Choose a password").fill("SpringDays3!");
+  await page.getByLabel("I agree to the terms").check();
+  await button(page, "Create account").click();
+  await expect(page.getByText(/Your account is ready/)).toBeVisible();
+  await audit(page);
+  await page.getByRole("link", { name: "Sign in" }).click();
+  await page.getByLabel("Email address").fill(email);
+  await page.getByLabel("Password").fill("SpringDays3!");
+  await button(page, "Sign in").click();
+  await journey(page, "mouse", true);
+  await audit(page);
+});

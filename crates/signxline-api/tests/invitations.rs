@@ -2,7 +2,7 @@ mod common;
 use axum::http::Method;
 use common::{Env, account_path, env, on_both_databases, on_postgres};
 use serde_json::{Value, json};
-on_both_databases! {invalid_text, reopen_form, simultaneous_invitations, old_mail, known_and_new_addresses_look_the_same,the_link_works_once,expired,replaced,five_wrong_codes,passwords_follow_this_account_and_active_ones,someone_with_a_password_signs_in,a_disabled_user, the_old_id_still_works, #[tracing_test::traced_test] no_secret_in_the_logs, works_without_mail, batch_limits,}
+on_both_databases! {signup_answers,signup_twice,signup_invited,signup_limits,invalid_text, reopen_form, simultaneous_invitations, old_mail, known_and_new_addresses_look_the_same,the_link_works_once,expired,replaced,five_wrong_codes,passwords_follow_this_account_and_active_ones,someone_with_a_password_signs_in,a_disabled_user, the_old_id_still_works, #[tracing_test::traced_test] no_secret_in_the_logs, works_without_mail, batch_limits,}
 async fn invite(e: &Env, rows: Value) -> Value {
     let t = e.token_a(&e.admin_a).await;
     let (s, _, v) = e
@@ -82,11 +82,24 @@ async fn links(e: &Env) -> Vec<String> {
 }
 
 async fn page(e: &Env, cookie: &str, body: &[(&str, &str)]) -> (String, String) {
+    let (_, set, html) = oauth_page(e, "/oauth/activate", cookie, body).await;
+    (set, html)
+}
+async fn oauth_page(
+    e: &Env,
+    path: &str,
+    cookie: &str,
+    body: &[(&str, &str)],
+) -> (
+    (axum::http::StatusCode, axum::http::HeaderMap),
+    String,
+    String,
+) {
     let data = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(body.iter().copied())
         .finish();
     let req = Request::builder()
-        .uri("/oauth/activate")
+        .uri(path)
         .method(if body.is_empty() { "GET" } else { "POST" })
         .header(header::HOST, common::OAUTH_HOST)
         .header(header::COOKIE, cookie)
@@ -108,6 +121,7 @@ async fn page(e: &Env, cookie: &str, body: &[(&str, &str)]) -> (String, String) 
         .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_owned())
         .unwrap_or_default();
     (
+        (res.status(), res.headers().clone()),
         set,
         String::from_utf8(to_bytes(res.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap(),
     )
@@ -641,4 +655,259 @@ async fn old_mail() {
             .unwrap()
         );
     }
+}
+
+use signxline_oauth::signup;
+const FINISH: &str = "/oauth/signup/finish";
+async fn hosted() -> Env {
+    let mut e = env().await;
+    let mut state = common::oauth_state(e.store.clone(), e.ring.clone(), e.clock.clone());
+    std::sync::Arc::get_mut(&mut state).unwrap().signup = signup::Config {
+        enabled: true,
+        per_day: 1,
+        blocked_domains: vec!["blocked.test".into()],
+        terms_url: Some("https://example.org/terms".parse().unwrap()),
+        quotas: Some(signxline_core::quotas::Quotas {
+            users: Some(3),
+            ..Default::default()
+        }),
+    };
+    e.oauth = state;
+    e
+}
+async fn jobs(e: &Env, kind: &str) -> Vec<signxline_store::Job> {
+    e.store
+        .claim_jobs("test", &[kind], 20, std::time::Duration::from_secs(120))
+        .await
+        .unwrap()
+}
+async fn prepare(e: &Env, email: &str) {
+    signup::prepare(&*e.store, &e.ring, &e.oauth.signup, email, common::t0())
+        .await
+        .unwrap();
+}
+async fn signup_answers() {
+    let e = hosted().await;
+    let mut disabled = e.add_user("Disabled", "disabled@example.org").await;
+    disabled.status = UserStatus::Disabled;
+    let mut tx = e.store.begin().await.unwrap();
+    tx.upsert_user(&disabled).await.unwrap();
+    tx.commit().await.unwrap();
+    let path = "/oauth/signup";
+    let (_, cookie, html) = oauth_page(&e, path, "", &[]).await;
+    let mut previous = None;
+    for _ in 0..3 {
+        prepare(&e, EMAIL).await;
+    }
+    for email in [
+        "fresh@example.org",
+        &e.admin_a.email,
+        "a@blocked.test",
+        &disabled.email,
+        EMAIL,
+        "limited@example.org",
+    ] {
+        let (meta, _, answer) = oauth_page(
+            &e,
+            path,
+            &cookie,
+            &[("email", email), ("csrf", csrf(&html))],
+        )
+        .await;
+        assert_eq!(meta.0, 200);
+        assert!(answer.contains("Check your email"));
+        let result = (meta, answer);
+        if let Some(old) = previous.as_ref() {
+            assert_eq!(old, &result)
+        }
+        previous = Some(result);
+    }
+    let requests = jobs(&e, signup::REQUEST).await;
+    assert_eq!(requests.len(), 5);
+    for job in requests {
+        let (email, _) = signup::read_job(&e.ring, signup::REQUEST, &job.payload).unwrap();
+        assert!(!job.payload.to_string().contains(&email));
+        prepare(&e, &email).await;
+        e.store
+            .complete_job(job.id, job.lease.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            e.store.get_job(job.id).await.unwrap().unwrap().payload,
+            json!({})
+        );
+    }
+    let mails = jobs(&e, signup::MAIL).await;
+    assert_eq!(mails.len(), 5);
+    let mut known = 0;
+    for job in mails {
+        let (email, token) = signup::read_job(&e.ring, signup::MAIL, &job.payload).unwrap();
+        if let Some(t) = token {
+            assert!(email == EMAIL || email == "fresh@example.org");
+            assert!(!job.payload.to_string().contains(t.expose()));
+        } else {
+            assert_eq!(email, e.admin_a.email);
+            known += 1
+        }
+        e.store
+            .fail_job(job.id, job.lease.as_ref().unwrap(), "failed", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            e.store.get_job(job.id).await.unwrap().unwrap().payload,
+            json!({})
+        );
+    }
+    assert_eq!(known, 1);
+    for i in 0..6 {
+        prepare(&e, &format!("new{i}@example.org")).await;
+    }
+    assert_eq!(jobs(&e, signup::MAIL).await.len(), 5);
+}
+async fn signup_form(e: &Env) -> Review {
+    prepare(e, EMAIL).await;
+    let job = jobs(e, signup::MAIL).await.pop().unwrap();
+    let link = signup::read_job(&e.ring, signup::MAIL, &job.payload)
+        .unwrap()
+        .1
+        .unwrap();
+    let (_, cookie, start) = oauth_page(e, FINISH, "", &[]).await;
+    let (_, _, bad) = oauth_page(
+        e,
+        FINISH,
+        &cookie,
+        &[
+            ("csrf", csrf(&start)),
+            ("link", &format!("{}x", link.expose())),
+        ],
+    )
+    .await;
+    assert!(bad.contains("no longer valid"));
+    let (_, _, html) = oauth_page(
+        e,
+        FINISH,
+        &cookie,
+        &[("csrf", csrf(&start)), ("link", link.expose())],
+    )
+    .await;
+    assert!(html.contains("Read the terms"));
+    Review {
+        cookie,
+        html,
+        link: link.expose().into(),
+    }
+}
+impl Review {
+    async fn create(&self, e: &Env, terms: &str) -> String {
+        oauth_page(
+            e,
+            FINISH,
+            &self.cookie,
+            &[
+                ("link", &self.link),
+                ("csrf", csrf(&self.html)),
+                ("create", "true"),
+                ("terms", terms),
+                ("name", "Ada"),
+                ("account", "Test"),
+                ("password", PASS),
+            ],
+        )
+        .await
+        .2
+    }
+}
+async fn signup_twice() {
+    let e = hosted().await;
+    issue(&e).await;
+    let form = signup_form(&e).await;
+    assert!(
+        form.create(&e, "false")
+            .await
+            .contains("Agree to the terms")
+    );
+    let (a, b) = tokio::join!(form.create(&e, "true"), form.create(&e, "true"));
+    assert_eq!(
+        [&a, &b]
+            .iter()
+            .filter(|s| s.contains("account is ready"))
+            .count(),
+        1,
+        "{a} {b}"
+    );
+    assert!(a.contains("already have") || b.contains("already have"));
+    assert!(form.create(&e, "true").await.contains("already have"));
+    let mut tx = e.store.begin().await.unwrap();
+    let u = tx.find_user_by_email(EMAIL).await.unwrap().unwrap();
+    let memberships = tx.memberships_for_user(u.id).await.unwrap();
+    assert_eq!(memberships.len(), 1);
+    let m = &memberships[0];
+    assert!(m.is_default);
+    assert_eq!(m.profile, Builtin::Admin.into());
+    let changes = tx.account_changes(m.account_id).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    let change = &changes[0].1;
+    assert_eq!(change.action, "account.signup");
+    assert_eq!(change.actor.as_ref().unwrap().0, u.id);
+    assert_eq!(change.at, common::t0());
+    assert_eq!(change.client_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(change.details["terms_url"], "https://example.org/terms");
+    assert_eq!(
+        tx.account_limits(m.account_id).await.unwrap()["users"],
+        Some(3)
+    );
+    tx.rollback().await.unwrap();
+    let r = review(&e, &links(&e).await[0], &session(&e, u.id).await).await;
+    assert!(r.accept(&e, "", "").await.contains("have joined"));
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.memberships_for_user(u.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|n| n.account_id == m.account_id && n.is_default)
+    );
+}
+async fn signup_invited() {
+    let e = hosted().await;
+    let form = signup_form(&e).await;
+    issue(&e).await;
+    let r = review(&e, &links(&e).await[0], "").await;
+    assert!(r.accept(&e, PASS, "").await.contains("have joined"));
+    assert!(form.create(&e, "true").await.contains("already have"));
+}
+async fn signup_limits() {
+    let e = hosted().await;
+    let form = signup_form(&e).await;
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.raise_day(common::t0().date(), "account", &[], 1)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert!(form.create(&e, "true").await.contains("tomorrow"));
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(
+        tx.signup(random::hash(&form.link))
+            .await
+            .unwrap()
+            .unwrap()
+            .used_at
+            .is_none()
+    );
+    tx.rollback().await.unwrap();
+    e.clock.advance(Duration::days(1));
+    assert!(form.create(&e, "true").await.contains("no longer valid"));
+
+    signxline_oauth::cleanup::run(&*e.store, common::t0() + Duration::days(7))
+        .await
+        .unwrap();
+    let mut tx = e.store.begin().await.unwrap();
+    assert!(tx.signup(random::hash(&form.link)).await.unwrap().is_none());
+    assert!(
+        tx.raise_day(common::t0().date(), "account", &[], 1)
+            .await
+            .unwrap()
+    );
 }
