@@ -28,7 +28,9 @@ function inline(node: Inline, field: Slot | undefined): VNode | string {
   return h("span", { class: "other" }, otherKind(node.other));
 }
 
-function block(node: Block, field: Slot | undefined): VNode {
+// A header cell names its column in a row of header cells only; beside
+// other cells it names its row, as the PDF layout tags it.
+function block(node: Block, field: Slot | undefined, scope = "col"): VNode {
   const style = node.align ? { textAlign: node.align } : undefined;
   const children = () => (node.content ?? []).map(child =>
     isBlock(child) ? block(child, field) : inline(child, field));
@@ -39,8 +41,14 @@ function block(node: Block, field: Slot | undefined): VNode {
       return h("hr");
     case "table":
       return h("div", { class: "table" }, [h("table", [h("tbody", children())])]);
+    case "tableRow": {
+      const cells = node.content ?? [];
+      const inner = cells.every(c => isBlock(c) && c.type === "tableHeader") ? "col" : "row";
+      return h("tr", { style }, cells.map(child =>
+        isBlock(child) ? block(child, field, inner) : inline(child, field)));
+    }
     case "tableHeader":
-      return h("th", { scope: "col" }, children());
+      return h("th", { scope }, children());
     case "orderedList":
       return h("ol", { start: node.start, type: node.style }, children());
     default:

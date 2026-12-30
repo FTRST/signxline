@@ -20,7 +20,8 @@ onMounted(async () => {
     if (!answer) return;
     const shown = checked(answer.reflow, props.fields);
     // Every field of the signer on this document has to be in the text.
-    if (shown && [...props.fields].every(id => drawn(shown.blocks).has(id))) tree.value = shown;
+    const ids = shown && drawn(shown.blocks);
+    if (shown && ids && [...props.fields].every(id => ids.has(id))) tree.value = shown;
   } catch {
     // A 404 says the fields moved since the layout. The pages show them all.
   }

@@ -225,7 +225,11 @@ pub fn check(
     if !has_tag(&source) {
         return Err(at(index, "source"));
     }
-    if let Some(raw) = input.document_id.as_deref().filter(|s| !s.is_empty())
+    // Blank text asks for nothing, as for the other settings (D-0242).
+    if let Some(raw) = input
+        .document_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
         && caller_id(raw).ok() != Some(document_id)
     {
         return Err(at(index, "documentId"));
@@ -411,7 +415,9 @@ mod tests {
             }
         );
         assert_eq!(got.stored_tags().as_deref(), Some("h1,p,td"));
-        let bare = spec(json!({"source": P, "maxScreenWidth": 10000, "headerLabel": " "}));
+        let bare = spec(
+            json!({"source": P, "maxScreenWidth": 10000, "headerLabel": " ", "documentId": " "}),
+        );
         assert_eq!(bare.max_screen_width, Some(10000));
         assert_eq!(bare.header_label, None);
         assert_eq!(bare.toggle, None);

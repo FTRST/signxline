@@ -22,7 +22,10 @@ const BLOCKS: Block[] = [
   { type: "bulletList", content: [{ type: "listItem", content: [{ type: "paragraph", content: [{ other: "sign" }] }] }] },
   { type: "table", content: [{ type: "tableRow", content: [
     { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Item" }] }] },
-    { type: "tableCell", content: [{ type: "paragraph", content: [{ text: "Chair" }] }] }] }] },
+    { type: "tableCell", content: [{ type: "paragraph", content: [{ text: "Chair" }] }] }] },
+  { type: "tableRow", content: [
+    { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Kind" }] }] },
+    { type: "tableHeader", content: [{ type: "paragraph", content: [{ text: "Count" }] }] }] }] },
   { type: "horizontalRule" },
 ];
 
@@ -50,6 +53,8 @@ test("a document from HTML opens as text on a phone, each field in its line", as
   expect(text.querySelector("ol")?.getAttribute("start")).toBe("3");
   expect(text.querySelector("ol")?.getAttribute("type")).toBe("a");
   expect(text.querySelector("th")?.textContent).toBe("Item");
+  // A header beside a cell names its row; a row of headers, their columns.
+  expect([...text.querySelectorAll("th")].map(th => th.getAttribute("scope"))).toEqual(["row", "col", "col"]);
   expect(text.querySelector("td")?.textContent).toBe("Chair");
   expect(text.querySelector("hr")).toBeTruthy();
   expect(text.querySelector("br")).toBeTruthy();

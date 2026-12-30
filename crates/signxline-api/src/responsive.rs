@@ -130,12 +130,32 @@ enum Gathered {
     Resolved(Filled),
 }
 
+/// The definitions of the chosen documents. A source blob is read after
+/// the transaction, so a `PUT …/documents` that commits meanwhile can delete
+/// it: the read is made again once, as a download does.
 async fn originals(
     state: &Arc<ApiState>,
     caller: &Caller,
     params: &PathParams,
     one: Option<Option<u32>>,
 ) -> Result<Originals, ApiError> {
+    match read_originals(state, caller, params, one, false).await? {
+        Some(read) => Ok(read),
+        None => read_originals(state, caller, params, one, true)
+            .await?
+            .ok_or(ApiError::Internal),
+    }
+}
+
+/// One read of [`originals`]; `None` when a source blob had gone and this
+/// was not the `last` try.
+async fn read_originals(
+    state: &Arc<ApiState>,
+    caller: &Caller,
+    params: &PathParams,
+    one: Option<Option<u32>>,
+    last: bool,
+) -> Result<Option<Originals>, ApiError> {
     let envelope_id = path_envelope_id(params)?;
     let writer = caller.writer();
     let target = Target::new(state, &writer, envelope_id, None);
@@ -178,17 +198,17 @@ async fn originals(
     }
     tx.rollback().await.map_err(store_error)?;
     if gathered.is_empty() && one.is_some() {
-        return Ok(Originals::default());
+        return Ok(Some(Originals::default()));
     }
     let mut out = Vec::with_capacity(gathered.len());
     for (document_id, settings, what) in gathered {
         let source = match what {
             Gathered::Sent(meta) => {
-                let bytes = state
-                    .blobs
-                    .get(target.account(), &meta)
-                    .await
-                    .map_err(|e| ApiError::internal("html definition", &e))?;
+                let bytes = match state.blobs.get(target.account(), &meta).await {
+                    Ok(bytes) => bytes,
+                    Err(_) if !last => return Ok(None),
+                    Err(e) => return Err(ApiError::internal("html definition", &e)),
+                };
                 String::from_utf8(bytes).map_err(|e| ApiError::internal("html definition", &e))?
             }
             Gathered::Resolved(filled) => signxline_templates::html(&filled)
@@ -199,9 +219,9 @@ async fn originals(
             html_definition: definition(&settings, source),
         });
     }
-    Ok(Originals {
+    Ok(Some(Originals {
         html_definitions: Some(out),
-    })
+    }))
 }
 
 /// `ResponsiveHtml_GetEnvelopeHtmlDefinitions`.
@@ -291,10 +311,12 @@ async fn previews(
             },
         });
     }
-    let mut out = Vec::with_capacity(docs.len());
+    // Gathered under the transaction, drawn after it: SQLite's
+    // transaction holds the one writer while it is open.
+    let mut gathered = Vec::with_capacity(docs.len());
     for d in docs {
         let Some(reflow) = &d.reflow else {
-            out.push(String::new());
+            gathered.push(None);
             continue;
         };
         let stored = tx
@@ -308,10 +330,16 @@ async fn previews(
             .await
             .map_err(store_error)?
             .ok_or_else(|| ApiError::internal("preview", &"no reflow"))?;
-        let filled = stored_filled(&stored.document)?;
-        out.push(preview_of(&filled, &reflow.settings, &body)?);
+        gathered.push(Some((reflow.settings.clone(), stored.document)));
     }
     tx.rollback().await.map_err(store_error)?;
+    let mut out = Vec::with_capacity(gathered.len());
+    for g in gathered {
+        out.push(match g {
+            None => String::new(),
+            Some((settings, document)) => preview_of(&stored_filled(&document)?, &settings, &body)?,
+        });
+    }
     Ok((
         StatusCode::CREATED,
         Json(Previews {

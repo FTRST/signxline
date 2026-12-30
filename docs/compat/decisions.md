@@ -3183,7 +3183,8 @@ explicit opt-out.
   `<del>`, `<script>`, images, merged cells, the inline styles that strike
   text or set it as a subscript or superscript, and text hidden by inline
   style (`display: none`, `visibility: hidden`, zero size or opacity, the
-  `hidden` attribute). Ignore `<style>`, `<link>` and `<base>` and log their names.
+  `font` shorthand with a zero size included, the `hidden` attribute), and
+  `value` or `type` on `<li>`, which would renumber a list. Ignore `<style>`, `<link>` and `<base>` and log their names.
   `number` is a spot kind of the resolved document only.
 - **Rationale:** The signer must see what the sender wrote. Ignoring a tag
   that hides or strikes text would change what is signed.
@@ -3207,6 +3208,9 @@ explicit opt-out.
   call shares one `api.send_budget_secs`, as the worker work of
   `POST …/recipients` does: a read still running at its end fails its
   document with `UNABLE_TO_LOAD_DOCUMENT`, and a later read is not started.
+  A read still waiting for a render slot then is the server's being busy,
+  503, as for a send, and a worker that can't start is 500. A create that
+  also sends spends this budget on its HTML reads, then the send's own.
   Refuse HTML beside `documentBase64`, a multipart part or a
   `fileExtension`, and refuse `displayAnchors` and `displayAnchorPrefix` when
   they ask for something. On `PUT …/documents`, a refused document gets its
@@ -3296,6 +3300,14 @@ explicit opt-out.
   the spot's, a `fontSize` doesn't make it taller, and `scaleValue` is
   ignored and logged. Each placed field passes the
   same tab rules as a JSON tab, and a refusal names the field in the source.
+  A field is never dropped without a word: one on `<li>`, on a table's own
+  tags (`tr`, `td`, `th`, `thead`, `tbody`, `tfoot`, `caption`) or on a tag
+  the reader passes over (`style`, `col`, …) is refused by name, and
+  `removeEmptyTags` never removes a field. The layout's limits are checked
+  where the sender wrote them: a tag's `name` at most 60 characters and 64
+  bytes, a tag's `title` or a marker's tab `tooltip` at most 200 characters
+  without control or direction characters, a marker's `tabLabel` at most 64
+  bytes.
 - **Rationale:** A field the server can't place where the sender meant must
   fail loudly.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4.1 and §13.4 item 6; [Responsive signing](https://developers.docusign.com/docs/esign-rest-api/esign101/concepts/responsive/).
@@ -3306,7 +3318,7 @@ explicit opt-out.
 - **Status:** Built in Plan 2.4.
 - **Decision:** Parse and lay out HTML in the render worker child, under its
   CPU, time and memory limits. Stop the parser past 20,000 nodes or 128
-  levels. Never serve sender markup to the signing page.
+  levels, and refuse a source nested more than 32 deep. Never serve sender markup to the signing page.
 - **Rationale:** Untrusted HTML must not run in a signer's browser or tie up
   the server.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §9.
@@ -3316,7 +3328,7 @@ explicit opt-out.
 - **Basis:** signxline's own limits.
 - **Status:** Built in Plan 2.4.
 - **Decision:** Reuse the template format's limits: at most 2 MiB of HTML,
-  refused before a worker starts. A layout past the worker's limits is
+  refused before a worker starts, and at most 12 columns in a table. A layout past the worker's limits is
   `UNABLE_TO_LOAD_DOCUMENT` naming the document.
 - **Rationale:** One set of limits for both sources of a resolved document.
 - **Sources:** [Responsive signing design](../superpowers/specs/2026-12-27-signxline-plan-2.4-responsive-signing-design.md), §4.2.

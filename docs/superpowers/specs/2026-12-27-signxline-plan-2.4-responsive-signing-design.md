@@ -151,7 +151,8 @@ tagged text, spots and tabs; a second one doubles the work and the bugs.
 ```
 
 A document with `htmlDefinition.source` HTML has no bytes of its own: no
-`documentBase64`, `fileExtension` or `contentType` (D-0242). An HTML document
+`documentBase64` or `fileExtension` (D-0242; the contract's `document` has no
+`contentType`). An HTML document
 sent as bytes (`.html` with `documentBase64`, no `htmlDefinition`) stays as
 today: Gotenberg converts it at send (D-0177), page view only.
 
@@ -179,8 +180,8 @@ the family). Its fields, as the swagger gives them:
 | `displayOrder`, `displayPageNumber`, `documentGuid` | Ignored and logged: they place or name a section of a paged document. |
 | `documentId` | If present it must equal the document's ID, else 400 naming `documentId`. |
 
-A document with `htmlDefinition` HTML has no bytes of its own: `documentBase64`,
-`fileExtension` or `contentType` beside it is 400 naming both. A document
+A document with `htmlDefinition` HTML has no bytes of its own: `documentBase64`
+or `fileExtension` beside it is 400 naming both. A document
 with bytes and no `htmlDefinition` is as today; so is a document with neither.
 `htmlDefinition` works the same on create, on replace documents and on a
 draft's documents. Every refusal is 400 with the field, tag, attribute or
@@ -379,6 +380,21 @@ choices, to point out to the maintainer:
   differed in size, and the signer's text view never opened (the tree
   matches a spot to its tab by page, place and size).
 - **`!important`** is read with or without space after the `!`.
+- **Fields are never lost without a word (review round 5).** A field on
+  `<li>`, `<tr>`, `<td>`, `<th>`, a table section or `<caption>` is refused
+  by name: the list and table code reads those tags and makes no spot. So
+  is a field on a tag that is passed over (`style`, `meta`, `title`,
+  `link`, `base`, `col`, `colgroup`, `wbr`). `removeEmptyTags` never
+  removes an element that is itself a field. `value` and `type` on `<li>`
+  are refused (they would renumber the list), and so is a zero size in the
+  `font` shorthand.
+- **The layout's limits, named (review round 5).** The layout refuses a
+  field ID over 64 bytes, a label over 200 characters or with control or
+  direction characters, and a table over 12 columns, with a message that
+  names nothing. The reader checks each first and names the tag. A marker
+  tab's `tooltip` becomes its spot's label, so the API checks it before a
+  worker is asked (`textTabs[0].tooltip`), which also keeps a very long
+  tooltip from passing the worker's 16 MiB request limit as a crash.
 
 ## 5. `htmlDefinitions` operations (D-0243)
 
@@ -692,6 +708,11 @@ beside that definition (`from_templates::Used::reflows`, by the copy's
   number of attributes costs time that grows with their square. The child's
   CPU limit and this budget bound it; signxline adds no cap of its own on
   attributes per tag.
+- A read still waiting for a render slot when the budget ends is the
+  server's being busy: 503 with a warning in the log, as for a send
+  (`run_until`; `a_read_waiting_for_a_slot_is_busy`). A worker that can't
+  start is 500, as in a send, and the pool now logs why. A create that also
+  sends spends this budget on its HTML reads, then the send's own.
 - HTML-source documents are like any document: visibility, signing sessions,
   access codes, revision and completion as today.
 

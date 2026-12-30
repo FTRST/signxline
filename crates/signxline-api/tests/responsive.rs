@@ -405,7 +405,32 @@ async fn markers_place_request_tabs() {
         json!({"textTabs": [{"documentId": "1", "tabLabel": "street", "width": "500"}]});
     let got = create(&e, &token, &body).await;
     refused(&got, BAD, "textTabs[0].width");
-    assert_eq!(e.envelope_count().await, 1);
+    // The tooltip becomes the field's label: 200 characters, no control or
+    // direction characters, checked before a worker is asked.
+    let reads = e
+        .renderer
+        .html_reads
+        .load(std::sync::atomic::Ordering::SeqCst);
+    for tooltip in [
+        "t".repeat(201),
+        "a\u{202e}b".to_owned(),
+        "t".repeat(17 << 20),
+    ] {
+        body["recipients"]["signers"][0]["tabs"] =
+            json!({"textTabs": [{"documentId": "1", "tabLabel": "street", "tooltip": tooltip}]});
+        let got = create(&e, &token, &body).await;
+        refused(&got, BAD, "textTabs[0].tooltip");
+    }
+    assert_eq!(
+        e.renderer
+            .html_reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        reads
+    );
+    body["recipients"]["signers"][0]["tabs"] = json!({"textTabs": [
+        {"documentId": "1", "tabLabel": "street", "tooltip": "t".repeat(200)}]});
+    envelope_id(&create(&e, &token, &body).await);
+    assert_eq!(e.envelope_count().await, 2);
 }
 
 /// The reader's refusals name the tag; a tab rule's refusal of a field made
@@ -452,8 +477,37 @@ async fn worker_failures() {
     *e.renderer.failure.lock().unwrap() = Some(RenderFailure::Busy);
     let got = create(&e, &token, &body).await;
     assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE, "{}", got.1);
+    // A worker that can't start is the server's fault, as in a send.
+    *e.renderer.failure.lock().unwrap() = Some(RenderFailure::Unavailable);
+    let got = create(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::INTERNAL_SERVER_ERROR, "{}", got.1);
     assert_eq!(e.envelope_count().await, 0);
     assert_eq!(e.blob_count(), 0);
+}
+
+/// A read still waiting for a render slot when the call's budget ends is
+/// the server's being busy, `503`, as for a send (review round 4): never
+/// the document's `UNABLE_TO_LOAD_DOCUMENT`. The slot never comes free, so
+/// the call waits out the budget however fast the machine is.
+#[tokio::test]
+async fn a_read_waiting_for_a_slot_is_busy() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let e = env_with(signxline_api::config::ApiConfig {
+        send_budget_secs: 1,
+        ..Default::default()
+    })
+    .await;
+    let token = e.token_a(&e.sender_a).await;
+    let id = pdf_draft(&e, &token).await;
+    let blobs = e.blob_count();
+    e.renderer.html_waits.store(true, SeqCst);
+    let got = create(&e, &token, &draft(html_doc(json!({"source": FORM})))).await;
+    assert_eq!(got.0, StatusCode::SERVICE_UNAVAILABLE, "{}", got.1);
+    let docs = json!([{"documentId": "2", "htmlDefinition": {"source": HTML}}]);
+    let (status, body) = put_documents(&e, &token, id, docs).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(e.read_documents(id).await.len(), 1);
+    assert_eq!(e.blob_count(), blobs);
 }
 
 /// One `api.send_budget_secs` holds for every HTML read of a call (review

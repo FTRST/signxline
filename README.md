@@ -343,7 +343,9 @@ An access code set on the invitation still applies.
   (`document_max_bytes`, 25 MiB) and envelope (`envelope_max_bytes`,
   100 MiB, at most 1 GiB), how long a deleted draft can be restored
   (`draft_retention_days`, 30) and how long a send may spend preparing its
-  documents (`send_budget_secs`, 30; more for conversion and completion checks, see below). A request body is read into memory
+  documents (`send_budget_secs`, 30; more for conversion and completion checks, see below). The HTML
+  documents of one call get the same budget for their reading, so a create
+  that also sends can take it twice. A request body is read into memory
   whole and may be a third larger than `envelope_max_bytes`, as base64
   needs, plus 1 MiB, so plan the memory for several at once. Reading its
   JSON can take up to about 800 MB on top with these defaults. A JSON body
@@ -354,8 +356,9 @@ An access code set on the invitation still applies.
 - **PDF worker.** Every PDF is opened, searched and rendered in a child
   process of the `signxline` binary, one per request, with its own limits.
   The `render` section sets how many children may run at once, in three
-  kinds of slot, each 1 to 64: `send_workers` (2) for sends and for tabs
-  added after a send, `job_workers` (1) for preparing drafts in the
+  kinds of slot, each 1 to 64: `send_workers` (2) for sends, for tabs
+  added after a send and for reading HTML documents (`htmlDefinition`) on a
+  create or a `PUT …/documents`, `job_workers` (1) for preparing drafts in the
   background, and `image_workers` (2) for page images. It also sets each
   child's limits: `memory_mib` (2048, 256 to 65,536) of address space,
   `prepare_cpu_secs` and `prepare_wall_secs` (20 and 30) to prepare one

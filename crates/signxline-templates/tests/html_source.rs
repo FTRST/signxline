@@ -660,3 +660,106 @@ fn large_sources_stop_the_parser_early() {
         "20,000 nodes",
     );
 }
+
+/// Review round 5: a field is never lost without a word. One on a tag the
+/// reader passes over or on a list's or table's own tags is refused by
+/// name; removing empty tags keeps a field.
+#[test]
+fn fields_never_vanish() {
+    refused(
+        "<ul><li data-ds-type=\"sign\">x</li></ul>",
+        "can't be on <li>",
+    );
+    refused(
+        "<table><tr><td data-ds-type=\"sign\">x</td></tr></table>",
+        "can't be on <td>",
+    );
+    refused(
+        "<table><tr><th data-ds-type=\"text\">x</th><td>y</td></tr></table>",
+        "can't be on <th>",
+    );
+    refused(
+        "<table><tr data-ds-type=\"sign\"><td>x</td></tr></table>",
+        "can't be on <tr>",
+    );
+    refused(
+        "<table><tbody data-ds-type=\"sign\"><tr><td>x</td></tr></tbody></table>",
+        "can't be on <tbody>",
+    );
+    refused(
+        "<table><caption data-ds-type=\"sign\">c</caption><tr><td>x</td></tr></table>",
+        "can't be on <caption>",
+    );
+    refused(
+        "<table><colgroup data-ds-type=\"sign\"></colgroup><tr><td>x</td></tr></table>",
+        "can't be on <colgroup>",
+    );
+    refused(
+        "<ul><style data-ds-type=\"sign\"></style><li>x</li></ul>",
+        "can't be on <style>",
+    );
+    // The field on a cell's own span stays.
+    let doc = read("<table><tr><td><span data-ds-type=\"sign\"></span></td></tr></table>").unwrap();
+    assert_eq!(doc.tabs.len(), 1);
+    let mut s = settings();
+    s.remove_empty_tags = vec!["div".into(), "p".into()];
+    let doc = read_html(
+        "<p>a</p><div data-ds-type=\"sign\"></div><p data-ds-type=\"text\" name=\"t\"></p>",
+        &s,
+        &[signer("1", "Signer")],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(doc.tabs.len(), 2);
+    let out = html(&doc.filled).unwrap();
+    assert!(out.contains("data-tab-label=\"t\""), "{out}");
+    assert!(out.contains("data-tab-label=\"sign_1\""), "{out}");
+}
+
+/// Review round 5: what would renumber a list, hide text in a shorthand or
+/// break a limit of the layout is refused by name, not as a layout failure.
+#[test]
+fn layout_limits_named() {
+    refused(
+        "<ol><li value=\"5\">a</li></ol>",
+        "value isn't offered on <li>",
+    );
+    refused(
+        "<ul><li type=\"square\">a</li></ul>",
+        "type isn't offered on <li>",
+    );
+    refused("<p style=\"font: 0 serif\">a</p>", "font: 0 serif");
+    refused(
+        "<p style=\"font: italic 0px/1.2 serif\">a</p>",
+        "would show text",
+    );
+    assert_eq!(
+        shown("<p style=\"font: italic 12px/1.2 serif\">a</p>"),
+        "<p>a</p>"
+    );
+    // A name: 60 characters, and 64 bytes as the layout's field IDs.
+    let field = |name: &str| format!("<p><input data-ds-type=\"text\" name=\"{name}\"></p>");
+    shown(&field(&"\u{3042}".repeat(21)));
+    refused(&field(&"\u{3042}".repeat(22)), "64 bytes");
+    shown(&field(&"a".repeat(60)));
+    refused(&field(&"a".repeat(61)), "1 to 60");
+    let titled = |title: &str| format!("<p><input data-ds-type=\"text\" title=\"{title}\"></p>");
+    shown(&titled(&"t".repeat(200)));
+    refused(&titled(&"t".repeat(201)), "title must be");
+    refused(&titled("a\u{202e}b"), "direction characters");
+    // Tables: 12 columns.
+    let table = |n: usize| format!("<table><tr>{}</tr></table>", "<td>x</td>".repeat(n));
+    shown(&table(12));
+    refused(&table(13), "12 columns");
+    // A marker's tabLabel: 64 bytes.
+    let marked = |label: &str| {
+        read_html(
+            &format!("<p>{{{{\"tabLabel\": \"{label}\"}}}}</p>"),
+            &settings(),
+            &[signer("1", "Signer")],
+            &[tab(label, false)],
+        )
+    };
+    marked(&"m".repeat(64)).unwrap();
+    assert!(problems(marked(&"m".repeat(65))).contains("64 bytes"));
+}

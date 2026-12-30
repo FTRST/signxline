@@ -12,7 +12,7 @@ use signxline_templates::{
 
 const SOURCE: &str = "<html lang=\"en\"><body><h1>Lease</h1>\
     <p>Rent is due on the first. {{\"tabLabel\": \"start\"}}</p>\
-    <p>Item: <input data-ds-type=\"text\" name=\"item\" title=\"The item\" maxlength=\"20\"></p>\
+    <p>Item: <input data-ds-type=\"text\" name=\"item\" title=\"The item\" maxlength=\"20\" width=\"200\"></p>\
     <ds-signature data-ds-recipient-id=\"1\"/></body></html>";
 
 fn job(source: &[u8]) -> HtmlJob {
@@ -131,9 +131,10 @@ fn a_tab_crosses_the_wire_with_its_fields() {
     assert_eq!(back.input.tab_label.as_deref(), Some("item"));
     assert_eq!(back.input.tooltip.as_deref(), Some("The item"));
     assert_eq!(back.input.max_length.as_deref(), Some("20"));
+    assert_eq!(back.input.width.as_deref(), Some("200"));
     assert_eq!(back.input.recipient_id.as_deref(), Some("1"));
     assert_eq!(serde_json::to_string(&back).unwrap(), json);
-    let unknown = json.replacen('{', "{\"width\":\"9\",", 1);
+    let unknown = json.replacen('{', "{\"height\":\"9\",", 1);
     assert!(serde_json::from_str::<HtmlTab>(&unknown).is_err());
 }
 

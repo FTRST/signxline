@@ -171,6 +171,8 @@ pub struct LocalRenderer {
     pub send_slots: Mutex<Option<usize>>,
     /// HTML reads never answer while set, as a child past its limits.
     pub html_hangs: std::sync::atomic::AtomicBool,
+    /// HTML reads wait for a slot that never comes free while set.
+    pub html_waits: std::sync::atomic::AtomicBool,
     /// How many HTML reads it was asked for.
     pub html_reads: std::sync::atomic::AtomicUsize,
     log: Log,
@@ -282,8 +284,20 @@ impl Renderer for LocalRenderer {
         if self.html_hangs.load(std::sync::atomic::Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        if self.html_waits.load(std::sync::atomic::Ordering::SeqCst) {
+            signxline_api::render::waiting_for_slot(std::future::pending::<()>()).await;
+        }
         let fonts = signxline_fonts::Fonts::load(None).expect("the bundled fonts");
-        Ok(convert::read_html(job, &fonts))
+        // The child sends the read document as JSON: cross the same wire,
+        // so a field the wire drops is dropped here too.
+        Ok(match convert::read_html(job, &fonts) {
+            signxline_api::render::HtmlRead::Laid(mut laid) => {
+                let json = serde_json::to_vec(&laid.document).expect("the read document as JSON");
+                laid.document = serde_json::from_slice(&json).expect("the read document back");
+                signxline_api::render::HtmlRead::Laid(laid)
+            }
+            refused => refused,
+        })
     }
     async fn flatten(&self, source: &[u8]) -> Result<signxline_pdf::Flattened, RenderError> {
         signxline_pdf::Document::open(source.to_vec())

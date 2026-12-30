@@ -525,7 +525,10 @@ impl RenderPool {
         let running = self
             .start_child(times(cpu), false, held, deadline)
             .await
-            .map_err(|_| error(RenderFailure::Unavailable))?;
+            .map_err(|failure| {
+                log_spawn_failure(failure);
+                error(RenderFailure::Unavailable)
+            })?;
         Ok((running, deadline))
     }
 

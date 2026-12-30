@@ -34,7 +34,9 @@ use crate::error::ApiError;
 use crate::html_definition::HtmlSpec;
 use crate::intake::Received;
 use crate::recipients::NewRecipient;
-use crate::render::{HtmlJob, HtmlLaid, HtmlRead, RenderFailure, for_account, html_too_large};
+use crate::render::{
+    HtmlJob, HtmlLaid, HtmlRead, OutOfTime, RenderFailure, for_account, html_too_large, run_until,
+};
 use crate::state::ApiState;
 use crate::tabs::{EnvelopeTabs, ParsedTabs, TabItem, TabWrites};
 
@@ -268,7 +270,11 @@ fn refused(index: usize, problems: &Problems, markers: &[MarkerItem]) -> ApiErro
 /// A worker failure while reading the source of document `document_id`.
 fn worker_error(document_id: u32, failure: RenderFailure) -> ApiError {
     match failure {
-        RenderFailure::Busy | RenderFailure::Unavailable => ApiError::Busy,
+        RenderFailure::Busy => ApiError::Busy,
+        // A worker that can't start is the server's fault, as in a send.
+        RenderFailure::Unavailable => {
+            ApiError::internal("html source", &"no render worker could start")
+        }
         RenderFailure::Pdf(_)
         | RenderFailure::Cpu
         | RenderFailure::Wall
@@ -291,6 +297,17 @@ fn marker_tab(m: &MarkerItem, recipient_id: u32) -> Result<MarkerTab, ApiError> 
         Some(label) if !label.is_empty() => label.to_owned(),
         _ => return Err(at("tabLabel")),
     };
+    // The tooltip becomes the field's label in the layout, which takes 200
+    // characters without control or direction characters. Checked before a
+    // worker is asked, so a long one is the sender's 400, never the
+    // worker's limit on its request.
+    if input
+        .tooltip
+        .as_deref()
+        .is_some_and(|t| !signxline_templates::spot_label_ok(t))
+    {
+        return Err(at("tooltip"));
+    }
     let required = match input.required.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(r) if r.eq_ignore_ascii_case("true") => Some(true),
@@ -338,7 +355,12 @@ fn placed_input(mut input: TabInput, document_id: u32, spot: &PlacedSpot) -> Tab
         input.height = Some(spot.height.to_string());
     }
     if named(&input.scale_value) {
-        tracing::info!(spot = %spot.id, "a placed tab's scaleValue gives way to the layout");
+        // The spot's ID can be the sender's tabLabel: not logged.
+        tracing::info!(
+            document = document_id,
+            field = "scaleValue",
+            "a placed tab's scaleValue gives way to the layout"
+        );
         input.scale_value = None;
     }
     input
@@ -410,13 +432,21 @@ pub async fn read_source(
     if tokio::time::Instant::now() >= deadline {
         return Err(late);
     }
-    let read = tokio::time::timeout_at(
+    // A wait for a slot that outlasts the budget is the server's being
+    // busy (503), as for a send; a read that does is the document's.
+    let read = match run_until(
         deadline,
         for_account(account, state.renderer.read_html(&job)),
     )
     .await
-    .map_err(|_| late)?
-    .map_err(|e| worker_error(document_id, e.failure))?;
+    {
+        Ok(read) => read.map_err(|e| worker_error(document_id, e.failure))?,
+        Err(OutOfTime::NoSlot) => {
+            tracing::warn!("no render slot came free within the budget of an HTML read");
+            return Err(ApiError::Busy);
+        }
+        Err(OutOfTime::Working) => return Err(late),
+    };
     let mut laid = match read {
         HtmlRead::Laid(laid) => laid,
         HtmlRead::Refused(problems) => return Err(refused(index, &problems, items)),

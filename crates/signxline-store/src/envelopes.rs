@@ -89,8 +89,9 @@ pub struct DocumentRow {
 pub enum ReflowKind {
     /// An HTML source (`documents[].htmlDefinition`).
     Html,
-    /// A native template's filled document. Nothing writes it yet; it is in
-    /// the column's CHECK so a later plan adds no value older servers lack.
+    /// A resolved document without the HTML as sent: a create's copy of a
+    /// template's HTML-source document (D-0245). Its definition is HTML
+    /// written from the resolved document.
     Template,
 }
 

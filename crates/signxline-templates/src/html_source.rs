@@ -124,6 +124,7 @@ struct TabWire {
     tab_label: Option<String>,
     tooltip: Option<String>,
     required: Option<String>,
+    width: Option<String>,
     value: Option<String>,
     selected: Option<String>,
     locked: Option<String>,
@@ -142,6 +143,7 @@ impl From<HtmlTab> for TabWire {
             tab_label: input.tab_label,
             tooltip: input.tooltip,
             required: input.required,
+            width: input.width,
             value: input.value,
             selected: input.selected,
             locked: input.locked,
@@ -162,6 +164,7 @@ impl From<TabWire> for HtmlTab {
                 tab_label: w.tab_label,
                 tooltip: w.tooltip,
                 required: w.required,
+                width: w.width,
                 value: w.value,
                 selected: w.selected,
                 locked: w.locked,
@@ -180,6 +183,18 @@ pub struct HtmlDocument {
     pub tabs: Vec<HtmlTab>,
     /// Tags and attributes passed over, for the log: `<style>`, `class`, …
     pub ignored: BTreeSet<String>,
+}
+
+/// The layout's limits on a field's ID and on a table (`page.rs`), checked
+/// here so that the sender is told which tag or tab broke them.
+const MAX_SPOT_ID: usize = 64;
+const MAX_COLUMNS: usize = 12;
+
+/// Whether `label` can be a field's label in the layout: at most 200
+/// characters, without control or direction characters. A marker tab's
+/// `tooltip` becomes its label.
+pub fn spot_label_ok(label: &str) -> bool {
+    label.chars().count() <= 200 && crate::parse::safe(label, false)
 }
 
 // ------------------------------------------------------------------ arena
@@ -943,6 +958,13 @@ impl Reader<'_> {
     }
 
     fn marker(&mut self, label: &str, path: &str, flow: &mut Flow, place: Place) {
+        if label.len() > MAX_SPOT_ID {
+            return self.problems.add(
+                path,
+                Code::Invalid,
+                "A marker's tabLabel is at most 64 bytes in UTF-8.",
+            );
+        }
         let found: Vec<_> = (0..self.tabs.len())
             .filter(|i| self.tabs[*i].tab_label == label)
             .collect();
@@ -1084,8 +1106,16 @@ impl Reader<'_> {
         if !self.attributes(&tag, &attrs, path, spot) {
             return;
         }
-        if self.remove.contains(tag.as_str()) && !self.has_content(node) {
+        if !spot && self.remove.contains(tag.as_str()) && !self.has_content(node) {
             return;
+        }
+        if spot && matches!(class(&tag), Class::Ignored | Class::Empty) {
+            // Such a tag is passed over, and a field on it would be lost.
+            return self.problems.add(
+                path,
+                Code::Invalid,
+                &format!("A field can't be on <{tag}>: put it on a <span> in the text."),
+            );
         }
         if spot {
             self.spot(&tag, &attrs, path, flow, place);
@@ -1225,6 +1255,24 @@ impl Reader<'_> {
                 }
                 "colspan" | "rowspan" => (),
                 "start" | "type" | "reversed" if tag == "ol" => (),
+                "value" | "type" if tag == "li" => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!(
+                            "The attribute {name} isn't offered on <li>: the numbers would change."
+                        ),
+                    );
+                    ok = false
+                }
+                "data-ds-type" if !spot => {
+                    self.problems.add(
+                        path,
+                        Code::Invalid,
+                        &format!("A field can't be on <{tag}>: put it on a <span> inside it."),
+                    );
+                    ok = false
+                }
                 "lang" if tag == "html" => (),
                 _ if spot && REFUSED_SPOT_ATTRS.contains(&name) => {
                     self.problems.add(
@@ -1306,6 +1354,16 @@ impl Reader<'_> {
                 "visibility" => value == "hidden" || value == "collapse",
                 "content-visibility" => value == "hidden",
                 "opacity" | "font-size" => number.is_ok_and(|v| v <= 0.),
+                // The shorthand's size is its number before any `/`; a
+                // weight is never 0 or less.
+                "font" => value.split_whitespace().any(|t| {
+                    t.split('/')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%')
+                        .parse::<f64>()
+                        .is_ok_and(|v| v <= 0.)
+                }),
                 _ => false,
             };
             if hides {
@@ -1484,14 +1542,20 @@ impl Reader<'_> {
         let mut ok = role.is_some();
         let name = attr(attrs, "name");
         let title = attr(attrs, "title");
-        if name.is_some_and(|n| !(1..=60).contains(&n.chars().count())) {
-            self.problems
-                .add(path, Code::Invalid, "name must be 1 to 60 characters.");
+        if name.is_some_and(|n| !(1..=60).contains(&n.chars().count()) || n.len() > MAX_SPOT_ID) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "name must be 1 to 60 characters, and at most 64 bytes in UTF-8.",
+            );
             ok = false
         }
-        if title.is_some_and(|t| !(1..=200).contains(&t.chars().count())) {
-            self.problems
-                .add(path, Code::Invalid, "title must be 1 to 200 characters.");
+        if title.is_some_and(|t| !spot_label_ok(t) || t.is_empty()) {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "title must be 1 to 200 characters, without control or direction characters.",
+            );
             ok = false
         }
         let required = match attr(attrs, "required").map(str::trim) {
@@ -1859,6 +1923,11 @@ impl Reader<'_> {
         }
         // Short rows get empty cells, as a browser leaves the space blank.
         let width = built.iter().map(Vec::len).max().unwrap_or(0);
+        if width > MAX_COLUMNS {
+            return self
+                .problems
+                .add(path, Code::Limit, "A table can have at most 12 columns.");
+        }
         let rows: Vec<_> = built
             .into_iter()
             .map(|mut content| {
