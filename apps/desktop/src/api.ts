@@ -224,7 +224,7 @@ export function pageReady(): Promise<void> {
   return invoke("page_ready");
 }
 
-export function pageError(text: string): Promise<void> {
+function pageError(text: string): Promise<void> {
   return invoke("page_error", { text });
 }
 
@@ -398,7 +398,9 @@ async function send(text: () => string): Promise<void> {
 function placeOf({ name, message, stack = "" }: Error): string | undefined {
   let frames = stack;
   // On Windows, the stack begins with the name and the message, which could look like a
-  // place. If one of them was changed since, nobody knows where the frames begin.
+  // place. If one of them was changed since, nobody knows where the frames begin. One
+  // case can't be told apart: a message that was cut right before a line that looks like
+  // a frame itself. No code of the page changes a message.
   if (stack.startsWith(`${name}:`) || /^ {4}at /m.test(stack)) {
     const head = message ? `${name}: ${message}\n` : `${name}\n`;
     if (!stack.startsWith(`${head}    at `)) return undefined;

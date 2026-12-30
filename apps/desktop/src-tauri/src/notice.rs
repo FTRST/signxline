@@ -14,7 +14,8 @@ const MAX_KEPT: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum Notice {
-    /// The person wants to end the app, and there is unsaved work.
+    /// The person wants to end the app, and there is unsaved work or a copy is being
+    /// saved.
     CloseAsked,
     /// A file came from outside. The page gets no path: `open_dropped` takes the
     /// token.

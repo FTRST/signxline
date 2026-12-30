@@ -420,7 +420,8 @@ itself (4.1 §4.3).
    Closing the window over unsaved work asks first.
 4. **No document content in errors.** The page stops sending an error's message text.
    From this plan on, `api.ts` sends only the error's kind and where it happened. The kind
-   is the constructor name. The place is a file of the bundle with its line and column. A
+   is the constructor name. The place is a file of the bundle with its line and column, or,
+   where the error has none, a fixed name of where it was caught, such as the command. A
    breach of the content policy is sent as its directive only. The command `page_error`
    and its tests stay as they are. Its limits on length and number still hold, so no existing
    assertion changes. The page's own tests check that no message text is sent. The log and every

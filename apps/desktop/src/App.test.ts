@@ -2066,7 +2066,7 @@ describe("a logged error", () => {
     ]);
   });
 
-  test("a message that was cut at a line break doesn't give the rest of it away", async () => {
+  test("a message that was cut doesn't give away the rest, which doesn't look like a frame", async () => {
     const text = "first line\n/assets/secret.js:1:2";
     const error = withStack(new Error(text), `Error: ${text}\n${LINES}`);
     error.message = "first line";

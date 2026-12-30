@@ -1544,8 +1544,8 @@ Spec §8 point 4.
   `page_error("<kind> at <file>:<line>:<column>")`. `kind` is the
   constructor name (`Error`, `TypeError`, …) or `"unknown"`; the place is
   taken from the first stack frame that points into the app's bundle
-  (`/assets/…`), file name only; none → `"unknown place"`. The message is
-  never sent.
+  (`/assets/…`), file name only; none → `where`, a
+  name from the code, such as the command. The message is never sent.
 - A `securitypolicyviolation` sends `"csp <effectiveDirective>"` only.
 - Unhandled rejections go through `reportError`.
 - `page_error` in Rust and its tests don't change.
