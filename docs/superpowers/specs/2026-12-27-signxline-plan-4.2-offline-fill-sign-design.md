@@ -366,7 +366,7 @@ Each is listed in `build.rs`, in `generate_handler!` and in the capability file;
 | `make_seal_key(name, email?, passphrase)` | §6.1 |
 | `import_seal_key(file_password, passphrase)` | Shows the open dialog; §6.1 |
 | `export_seal_key()` / `delete_seal_key()` | Save dialog / deletes after the page asked the person |
-| `watch(channel)` | The page passes a channel once. The app sends it a token when a file arrives from outside (§7.3), and a notice when the window is closed over unsaved work. The page can't listen to Tauri events, which 4.1 refuses |
+| `watch(channel)` | The page passes a channel once. The app sends it a token when a file arrives from outside (§7.3), and a notice when the window is closed over unsaved work or while a copy is being saved. The page can't listen to Tauri events, which 4.1 refuses |
 
 File dialogs come from `tauri-plugin-dialog`, called from Rust only. The capability file
 grants none of the plugin's permissions, so the page can't open dialogs or read paths

@@ -21,8 +21,8 @@ Releases are made by the maintainer, as
 
 ## What it does
 
-None of this uses the network. The app's only request is the check for updates,
-which a build of your own doesn't make.
+None of this uses the network. The app's only requests are for its updates: the check,
+and the download when you install one. A build of your own makes neither.
 
 1. **Open a PDF:** with the button, by dropping it on the window, from the file
    manager, or as the only argument on the command line. The packages offer the
@@ -45,11 +45,12 @@ What to know about the copy:
   with a text that it can't draw, and marks that text.
 
 The app keeps no drafts. It asks before it closes over work that isn't saved, but it
-can't ask when the system ends it, as macOS does when you log out.
+can't ask when the system ends it. macOS does that when you log out, and when you choose
+Quit in the Dock.
 
 The app refuses some files, and says why: those that need a password, are signed
-already, have layers, are larger than 256 MiB, or have something in them that it
-can't draw.
+already, have layers, are larger than 256 MiB, are too complex, or have something in
+them that it can't draw. It also refuses a file that is damaged or isn't a PDF.
 
 A signature here is an image on the page. The app makes no claim about what a
 signature or a seal means in law.
@@ -300,7 +301,8 @@ Its test is beside it, as `<name>.test.mjs`.
   found itself, never what the page names.
 - **The content policy in `tauri.conf.json` stays strict.** Nothing is loaded
   from the network, and there is no inline script.
-- **The app makes no request except the check for updates,** until Plan 4.6.
+- **The app makes no request except for its updates,** until Plan 4.6: the check, and
+  the download when the user installs one.
 - **Texts for people are in `src/strings.ts` only.** A test looks for others
   in the `.vue` files.
 - **The log has no path, no file name and nothing from a document.** Name an
