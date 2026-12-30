@@ -328,6 +328,7 @@ struct Edits {
 }
 struct UserBudget {
     invitations: i64,
+    suspended: bool,
     seats: i64,
 }
 
@@ -397,6 +398,16 @@ impl Directory {
                 continue;
             }
             let opening = old.status == "Closed" && new.status != "Closed";
+            if opening && budget_left.suspended {
+                let refused = ApiError::AccountLacksPermissions {
+                    setting: "suspended",
+                };
+                if one.is_some() {
+                    return Err(refused);
+                }
+                results.push(failure(refused.code(), "userId", v));
+                continue;
+            }
             if opening && budget_left.seats <= 0 {
                 if one.is_some() {
                     return Err(ApiError::AccountLacksPermissions {
@@ -532,7 +543,7 @@ pub(crate) async fn handle(
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;
-    caller.check.require(held.rights)?;
+    caller.check.member(held.rights, held.suspension)?;
     let codes = codes?;
     let admin = held.rights.has(Right::Admin);
     let rows = match input.as_ref() {
@@ -753,6 +764,7 @@ pub(crate) async fn handle(
             &actor,
             UserBudget {
                 invitations: quota,
+                suspended: held.suspension.is_some(),
                 seats: crate::limits::seats(&mut *tx, &state, account).await?,
             },
         )?;

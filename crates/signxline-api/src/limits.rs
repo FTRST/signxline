@@ -14,6 +14,26 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+pub async fn available(tx: &mut dyn Tx, a: AccountId, sending: bool) -> Result<(), ApiError> {
+    check(
+        tx.suspension(a)
+            .await
+            .map_err(store_error)?
+            .map(|s| s.level),
+        sending,
+    )
+}
+pub fn check(
+    level: Option<signxline_store::SuspensionLevel>,
+    sending: bool,
+) -> Result<(), ApiError> {
+    if level.is_some_and(|l| sending || l == signxline_store::SuspensionLevel::All) {
+        return Err(ApiError::AccountLacksPermissions {
+            setting: "suspended",
+        });
+    }
+    Ok(())
+}
 pub const SEND: &str = "ENVELOPE_ALLOWANCE_EXCEEDED";
 pub async fn limits(tx: &mut dyn Tx, state: &ApiState, a: AccountId) -> Result<Quotas, ApiError> {
     Ok(state
@@ -61,7 +81,12 @@ pub async fn reserve(tx: &mut dyn Tx, t: &Target<'_>, s: &EnvelopeState) -> Resu
         return Ok(());
     }
     let a = t.account().id;
-    let q = limits(tx, t.state, a).await?;
+    let overrides = tx.dispatch_limits(a).await.map_err(store_error)?.ok_or(
+        ApiError::AccountLacksPermissions {
+            setting: "suspended",
+        },
+    )?;
+    let q = t.state.quotas.resolve(&overrides);
     let limits = SendLimits {
         envelopes_per_month: q.envelopes_per_month,
         recipients_per_day: q.recipients_per_day,

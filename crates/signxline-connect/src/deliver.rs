@@ -98,6 +98,7 @@ struct Parts {
 enum Begun {
     /// Sent or given up already, or purged with its envelope.
     Nothing,
+    Suspended(DeliveryRow),
     /// Its receiver is gone, turned off or not the one it was for.
     Drop(DeliveryRow),
     /// It has no attempts left: the last ended without a result.
@@ -155,6 +156,11 @@ impl Deliverer {
         let payload = Payload::deserialize(payload).map_err(|_| DeliverError::BadPayload)?;
         let (delivery, max_attempts, read) = match self.begin(store, keys, &payload, lease).await? {
             Begun::Nothing => return Ok(None),
+            Begun::Suspended(delivery) => {
+                return self
+                    .give_up(store, lease, &delivery, None, "account suspended")
+                    .await;
+            }
             Begun::Drop(delivery) => {
                 let dropped = DeliveryStatus::Dropped;
                 let ended = end(store, lease, &delivery, dropped, None, None).await?;
@@ -282,6 +288,13 @@ impl Deliverer {
             }
             Err(Unmade::Store(e)) => return Err(e),
         };
+        if tx
+            .suspension(account_id)
+            .await?
+            .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+        {
+            return Ok(Begun::Suspended(delivery));
+        }
         tx.commit().await?;
         delivery.attempts = attempts;
         Ok(Begun::Attempt(delivery, max_attempts, read))

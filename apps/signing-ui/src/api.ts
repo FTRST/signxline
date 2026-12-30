@@ -31,6 +31,7 @@ export type Step =
 
 /** Why nothing could be opened. */
 export type Problem =
+  | "unavailable"
   | "link"
   | "view"
   | "cookies"
@@ -84,6 +85,7 @@ export interface Challenge {
 }
 
 export interface State extends Challenge {
+  abuseUrl?: string;
   brand?: import("./brand.ts").Brand;
   timeoutPage?: string;
   step: Step;
@@ -293,7 +295,7 @@ function tell(sent: number) {
 }
 
 /** By these errors the server refused the session itself, not what was asked of it. */
-const NOT_RENEWED = ["session_over", "no_cookie", "unknown_link"];
+const NOT_RENEWED = ["session_over", "no_cookie", "unknown_link", "unavailable"];
 
 async function request(method: string, url: string, body?: unknown): Promise<any> {
   const headers = headersFor(url);

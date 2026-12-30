@@ -143,6 +143,18 @@ pub enum QuotaCommand {
 }
 #[derive(Subcommand, Debug)]
 pub enum AccountCommand {
+    Suspend {
+        #[arg(long)]
+        account: AccountId,
+        #[arg(long, value_parser=["sending","all"])]
+        level: String,
+        #[arg(long)]
+        reason: String,
+    },
+    Resume {
+        #[arg(long)]
+        account: AccountId,
+    },
     Quota {
         #[command(subcommand)]
         command: QuotaCommand,
@@ -601,6 +613,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 println!("{report}");
                 Ok(())
             }
+            Command::Account {
+                command:
+                    AccountCommand::Suspend {
+                        account,
+                        level,
+                        reason,
+                    },
+            } => {
+                let level = if level == "all" {
+                    signxline_store::SuspensionLevel::All
+                } else {
+                    signxline_store::SuspensionLevel::Sending
+                };
+                crate::admin::suspension(&app, account, Some((level, reason)))
+                    .await
+                    .map_err(Failure::other)
+            }
+            Command::Account {
+                command: AccountCommand::Resume { account },
+            } => crate::admin::suspension(&app, account, None)
+                .await
+                .map_err(Failure::other),
             Command::Account {
                 command:
                     AccountCommand::Quota {

@@ -486,6 +486,14 @@ impl MailHandler {
         let Some(account) = tx.get_account(invite.account).await.map_err(retry)? else {
             return Ok(());
         };
+        if tx
+            .suspension(invite.account)
+            .await
+            .map_err(retry)?
+            .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+        {
+            return Err(JobError::Permanent("account suspended".into()));
+        }
         tx.rollback().await.map_err(retry)?;
         let link = activation_link(app, &token)
             .ok_or_else(|| JobError::Permanent("No OAuth host".into()))?;
@@ -555,6 +563,14 @@ impl JobHandler for MailHandler {
                         .map_err(store_error)?
                         .ok_or_else(bad)?,
                 );
+            }
+            if tx
+                .suspension(account)
+                .await
+                .map_err(store_error)?
+                .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+            {
+                return Err(JobError::Permanent("account suspended".into()));
             }
             tx.rollback().await.map_err(store_error)?;
             let message = signxline_mail::authorization(

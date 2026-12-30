@@ -3245,7 +3245,7 @@ pub(crate) async fn dispatch_due(
     let next = signxline_core::workflow::resume(&fresh.state(), target.now)
         .map_err(|_| ApiError::Internal)?;
     if let Err(e) = crate::limits::reserve(tx, target, &next.state).await {
-        if e.code() == crate::limits::SEND {
+        if matches!(e.code(), crate::limits::SEND | "ACCOUNT_SUSPENDED") {
             return cancel_send(tx, target, &fresh, policy, e.code()).await;
         }
         return Err(e);
@@ -3334,7 +3334,7 @@ pub(crate) async fn release_due(
     if !crate::limits::dispatched(&fresh.state())
         && let Err(e) = crate::limits::reserve(tx, target, &next.state).await
     {
-        if e.code() == crate::limits::SEND {
+        if matches!(e.code(), crate::limits::SEND | "ACCOUNT_SUSPENDED") {
             return cancel_send(tx, target, &fresh, policy, e.code()).await;
         }
         return Err(e);

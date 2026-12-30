@@ -36,6 +36,21 @@ pub enum SuspensionLevel {
     All,
 }
 
+impl SuspensionLevel {
+    pub(crate) fn read(level: &str) -> Result<Self, StoreError> {
+        match level {
+            "sending" => Ok(Self::Sending),
+            "all" => Ok(Self::All),
+            _ => Err(StoreError::Db("invalid suspension level".into())),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sending => "sending",
+            Self::All => "all",
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suspension {
     pub level: SuspensionLevel,
@@ -76,6 +91,16 @@ pub trait HostedTx: Send {
         &mut self,
         account: AccountId,
     ) -> Result<BTreeMap<String, Option<u32>>, StoreError>;
+    /// No first dispatch is allowed at either suspension level.
+    async fn dispatch_limits(
+        &mut self,
+        account: AccountId,
+    ) -> Result<Option<BTreeMap<String, Option<u32>>>, StoreError> {
+        if self.suspension(account).await?.is_some() {
+            return Ok(None);
+        }
+        self.account_limits(account).await.map(Some)
+    }
     /// None restores the default. Some(None) removes the limit.
     async fn set_quota(
         &mut self,
@@ -239,6 +264,26 @@ macro_rules! hosted_tx {
                         .collect()
                 }
 
+                async fn dispatch_limits(
+                    &mut self,
+                    account: AccountId,
+                ) -> Result<Option<BTreeMap<String, Option<u32>>>, StoreError> {
+                    // Only a suspension has no field name.
+                    let rows: Vec<(Option<String>, Option<i64>)> = sqlx::query_as(
+                        "SELECT field,value FROM account_quota WHERE account_id=$1
+                         UNION ALL SELECT NULL,NULL FROM account_suspension WHERE account_id=$1",
+                    )
+                    .bind(account.to_string())
+                    .fetch_all(&mut *self.tx)
+                    .await?;
+                    let mut limits = BTreeMap::new();
+                    for (field, value) in rows {
+                        let Some(field) = field else { return Ok(None) };
+                        limits.insert(field, value.map(u32_from_db).transpose()?);
+                    }
+                    Ok(Some(limits))
+                }
+
                 async fn set_quota(
                     &mut self,
                     lock: &RightsLock,
@@ -392,11 +437,7 @@ macro_rules! hosted_tx {
                         .fetch_optional(&mut *self.tx)
                         .await?
                         .map(|r| {
-                            let level = match r.try_get("level")? {
-                                "sending" => SuspensionLevel::Sending,
-                                "all" => SuspensionLevel::All,
-                                _ => return Err(StoreError::Db("invalid suspension level".into())),
-                            };
+                            let level = SuspensionLevel::read(r.try_get("level")?)?;
                             Ok(Suspension {
                                 level,
                                 reason: r.try_get("reason")?,
@@ -414,10 +455,7 @@ macro_rules! hosted_tx {
                     self.locks.check_change(lock)?;
                     let a = lock.account().to_string();
                     if let Some(s) = value {
-                        let level = match s.level {
-                            SuspensionLevel::Sending => "sending",
-                            SuspensionLevel::All => "all",
-                        };
+                        let level = s.level.as_str();
                         sqlx::query("INSERT INTO account_suspension(account_id,level,reason,since) VALUES ($1,$2,$3,$4)
                             ON CONFLICT(account_id) DO UPDATE SET level=excluded.level,reason=excluded.reason,since=excluded.since")
                             .bind(a).bind(level).bind(&s.reason).bind($stamp(s.since)).execute(&mut *self.tx).await?;

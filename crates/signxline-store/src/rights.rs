@@ -70,7 +70,9 @@ impl Profile {
     }
 }
 // Everyone is implicit. Join the active member before looking up any group.
-pub(crate) const PROFILE_SETTINGS: &str = "SELECT p.settings FROM membership m
+pub(crate) const PROFILE_SETTINGS: &str =
+    "SELECT p.settings, s.level AS suspension FROM membership m
+     LEFT JOIN account_suspension s ON s.account_id = m.account_id
      JOIN app_user u ON u.id = m.user_id AND u.status = 'active'
      JOIN permission_profile p ON p.account_id = m.account_id
      WHERE m.account_id = $1 AND m.user_id = $2 AND m.status = 'active'
@@ -83,7 +85,7 @@ pub(crate) const PROFILE_SETTINGS: &str = "SELECT p.settings FROM membership m
                    AND gm.user_id = m.user_id))))";
 
 #[async_trait::async_trait]
-pub trait RightsTx: crate::DirectoryTx {
+pub trait RightsTx: crate::DirectoryTx + crate::HostedTx {
     fn check_lock(&self, lock: &RightsLock) -> Result<(), StoreError>;
     async fn share_rights(&mut self, account: AccountId) -> Result<RightsLock, StoreError>;
     async fn change_rights(&mut self, account: AccountId) -> Result<RightsLock, StoreError>;
@@ -91,7 +93,16 @@ pub trait RightsTx: crate::DirectoryTx {
         &mut self,
         account: AccountId,
         actor: UserId,
-    ) -> Result<Option<signxline_core::rights::Rights>, StoreError>;
+    ) -> Result<Option<Rights>, StoreError>;
+    async fn member_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<Option<(Rights, Option<crate::SuspensionLevel>)>, StoreError> {
+        let rights = self.read_rights(account, actor).await?;
+        let level = self.suspension(account).await?.map(|s| s.level);
+        Ok(rights.map(|r| (r, level)))
+    }
     async fn rights_of(
         &mut self,
         lock: &RightsLock,
@@ -99,10 +110,11 @@ pub trait RightsTx: crate::DirectoryTx {
         owner: UserId,
     ) -> Result<Option<Held>, StoreError> {
         self.check_lock(lock)?;
-        let Some(rights) = self.read_rights(lock.0, actor).await? else {
+        let Some((rights, suspension)) = self.member_rights(lock.0, actor).await? else {
             return Ok(None);
         };
         let mut held = Held {
+            suspension,
             actor,
             owner,
             rights,
@@ -202,6 +214,7 @@ pub enum Permission {
     Send,
 }
 pub struct Held {
+    pub suspension: Option<crate::SuspensionLevel>,
     grant: Option<(Rights, crate::Authorization)>,
     pub permission: Option<Permission>,
     pub actor: UserId,

@@ -157,6 +157,8 @@ pub struct PageBrand {
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub abuse_url: Option<String>,
     pub step: Step,
     #[serde(flatten)]
     pub phone: Option<signxline_api::entry::phone::Challenge>,
@@ -234,6 +236,7 @@ impl State {
             step,
             phone: None,
             redirect: None,
+            abuse_url: None,
             brand: None,
             timeout_page: None,
             locked_until: None,

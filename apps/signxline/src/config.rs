@@ -37,6 +37,8 @@ pub struct Config {
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
+    pub abuse_url: Option<url::Url>,
+    #[serde(default)]
     pub quotas: signxline_core::quotas::Quotas,
     /// The REST API's limits (Plan 1.3 spec §9.3). [`check_api`] checks
     /// their ranges. `serve` runs it for every role, the worker included
@@ -282,6 +284,7 @@ impl Default for Config {
             },
             hosts: HostsConfig::default(),
             limits: LimitsConfig::default(),
+            abuse_url: None,
             quotas: Default::default(),
             api: ApiConfig::default(),
             console: ConsoleConfig::default(),
@@ -484,6 +487,25 @@ pub fn check_mail_config(config: &Config) -> Result<(), ConfigError> {
     email_config(config)?;
     sms_config(config)?;
     check_oauth_url(config)?;
+    if let Some(url) = &config.abuse_url
+        && !match url.scheme() {
+            "https" => {
+                url.host().is_some() && url.username().is_empty() && url.password().is_none()
+            }
+            "mailto" => {
+                url.host().is_none()
+                    && url
+                        .path()
+                        .split_once('@')
+                        .is_some_and(|(user, host)| !user.is_empty() && !host.is_empty())
+            }
+            _ => false,
+        }
+    {
+        return Err(ConfigError::Invalid(
+            "abuse_url needs an https or mailto address".into(),
+        ));
+    }
     signing_config(config)?;
     Ok(())
 }

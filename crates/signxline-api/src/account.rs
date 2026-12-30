@@ -109,7 +109,7 @@ pub async fn get_account(
         if let Some(s) = suspended {
             usage.insert(
                 "suspensionStatus".into(),
-                Value::String(format!("{:?}", s.level).to_lowercase()),
+                Value::String(s.level.as_str().into()),
             );
             usage.insert(
                 "suspensionDate".into(),

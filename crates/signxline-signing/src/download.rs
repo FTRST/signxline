@@ -133,6 +133,15 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         .await
         .map_err(fault)?
         .ok_or(gone.clone())?;
+    if !matches!(session.target, DownloadTarget::Sender { .. })
+        && tx
+            .suspension(a)
+            .await
+            .map_err(fault)?
+            .is_some_and(|s| s.level == signxline_store::SuspensionLevel::All)
+    {
+        return Err(Error::Unavailable);
+    }
     let account = tx
         .get_account(a)
         .await

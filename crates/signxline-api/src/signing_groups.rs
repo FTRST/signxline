@@ -184,7 +184,7 @@ pub(crate) async fn handle(
         .await
         .map_err(store_error)?
         .ok_or(Denied)?;
-    caller.check.require(held.rights)?;
+    caller.check.member(held.rights, held.suspension)?;
     let path_id = || {
         path_param(&params, "signingGroupId")?
             .parse()

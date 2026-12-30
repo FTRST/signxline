@@ -1667,6 +1667,19 @@ impl RightsTx for PgTx {
         account: AccountId,
         actor: UserId,
     ) -> Result<Option<signxline_core::rights::Rights>, StoreError> {
+        Ok(self.member_rights(account, actor).await?.map(|(r, _)| r))
+    }
+    async fn member_rights(
+        &mut self,
+        account: AccountId,
+        actor: UserId,
+    ) -> Result<
+        Option<(
+            signxline_core::rights::Rights,
+            Option<crate::SuspensionLevel>,
+        )>,
+        StoreError,
+    > {
         use signxline_core::rights::Rights;
         let rows = sqlx::query(crate::rights::PROFILE_SETTINGS)
             .bind(account.to_string())
@@ -1676,12 +1689,17 @@ impl RightsTx for PgTx {
         if rows.is_empty() {
             return Ok(None);
         }
+        let suspension = rows[0]
+            .try_get::<Option<String>, _>("suspension")?
+            .as_deref()
+            .map(crate::SuspensionLevel::read)
+            .transpose()?;
         let mut rights = Rights::default();
         for r in rows {
             let settings = r.try_get::<Json<_>, _>("settings")?.0;
             rights = rights.union(Rights::of(&settings));
         }
-        Ok(Some(rights))
+        Ok(Some((rights, suspension)))
     }
     async fn create_account_rights(&mut self, account: AccountId) -> Result<(), StoreError> {
         let account = account.to_string();

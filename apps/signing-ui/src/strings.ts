@@ -115,6 +115,9 @@ const texts = {
   "later.text": "You haven’t finished signing yet.",
   "later.host": "Nobody has signed yet. You can come back when your guest is with you.",
 
+  "problem.unavailable.title": "This envelope isn’t available now",
+  "problem.unavailable.text": "Please try again later.",
+  "help.abuse": "Report abuse",
   "problem.link.title": "This link doesn’t work",
   "problem.link.text":
     "It may be too old, or a part of it may be missing. Open it from the email again. If that doesn’t help, ask the sender for a new one.",

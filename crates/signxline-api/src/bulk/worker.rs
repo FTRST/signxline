@@ -46,13 +46,16 @@ pub(crate) async fn copy_authority(
     owner: Owner,
 ) -> Result<Held, ApiError> {
     use signxline_core::rights::Right;
-    tx.rights_of(lock, owner.user, owner.user)
+    let held = tx
+        .rights_of(lock, owner.user, owner.user)
         .await
         .map_err(store_error)?
         .filter(|h| {
             h.account() == owner.account && h.rights.has(Right::Send) && h.rights.has(Right::Bulk)
         })
-        .ok_or(ApiError::UserLacksPermissions)
+        .ok_or(ApiError::UserLacksPermissions)?;
+    crate::limits::check(held.suspension, true)?;
+    Ok(held)
 }
 
 async fn settle(state: &ApiState, child: EnvelopeId, error: Option<&str>) -> Result<(), ApiError> {

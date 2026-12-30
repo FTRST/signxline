@@ -78,6 +78,7 @@ pub(crate) enum PageError {
     /// The form's CSRF token or its cookie is missing or wrong, or the
     /// session may not post this form yet: `403`.
     Forbidden,
+    AccountUnavailable,
     NoIdentity,
     /// The pending request or the login session is unknown, bound to
     /// another cookie, or expired: `400`.
@@ -97,7 +98,9 @@ impl PageError {
             PageError::BadRequest | PageError::Expired | PageError::TooManyCodes => {
                 StatusCode::BAD_REQUEST
             }
-            PageError::NoIdentity | PageError::Forbidden => StatusCode::FORBIDDEN,
+            PageError::AccountUnavailable | PageError::NoIdentity | PageError::Forbidden => {
+                StatusCode::FORBIDDEN
+            }
             PageError::TooManyAttempts(_) => StatusCode::TOO_MANY_REQUESTS,
             PageError::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -106,7 +109,7 @@ impl PageError {
     fn title(self) -> &'static str {
         match self {
             PageError::BadRequest => "Request not valid",
-            PageError::NoIdentity => "Sign-in refused",
+            PageError::AccountUnavailable | PageError::NoIdentity => "Sign-in refused",
             PageError::Forbidden => "Form not accepted",
             PageError::Expired => "Sign-in expired",
             PageError::TooManyCodes => "Too many wrong codes",
@@ -119,6 +122,9 @@ impl PageError {
         match self {
             PageError::BadRequest => {
                 "This sign-in request cannot be used. Go back to the application and try again."
+            }
+            PageError::AccountUnavailable => {
+                "This account cannot be used. Contact the server operator."
             }
             PageError::NoIdentity => "This login has no user here. Ask an administrator for help.",
             PageError::Forbidden => {

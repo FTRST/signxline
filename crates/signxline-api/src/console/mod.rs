@@ -301,12 +301,12 @@ async fn dispatch(
             event.account = grant.account_id;
             if before_body {
                 let account = grant.account_id.ok_or(ApiError::UserLacksPermissions)?;
-                let rights = tx
-                    .read_rights(account, grant.user_id)
+                let (rights, suspension) = tx
+                    .member_rights(account, grant.user_id)
                     .await
                     .map_err(store_error)?
                     .ok_or(ApiError::UserAuthenticationFailed)?;
-                op.check().require(rights)?;
+                op.check().member(rights, suspension)?;
                 return Ok(None);
             }
             let mut ctx = Context {

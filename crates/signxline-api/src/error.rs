@@ -315,6 +315,7 @@ impl ApiError {
             ApiError::UserAuthenticationFailed => "USER_AUTHENTICATION_FAILED",
             ApiError::UserLacksPermissions => "USER_LACKS_PERMISSIONS",
             ApiError::AccountLacksPermissions { setting } => match *setting {
+                "suspended" => "ACCOUNT_SUSPENDED",
                 "quotas.envelopes_per_month" | "quotas.recipients_per_day" => crate::limits::SEND,
                 "quotas.users" => "USER_LIMIT_EXCEEDED",
                 "quotas.storage_mib" => "STORAGE_LIMIT_EXCEEDED",
@@ -379,7 +380,10 @@ impl ApiError {
     pub fn status(&self) -> StatusCode {
         match self {
             ApiError::UserAuthenticationFailed => StatusCode::UNAUTHORIZED,
-            ApiError::UserLacksPermissions => StatusCode::FORBIDDEN,
+            ApiError::AccountLacksPermissions {
+                setting: "suspended",
+            }
+            | ApiError::UserLacksPermissions => StatusCode::FORBIDDEN,
             ApiError::UserNotFound => StatusCode::BAD_REQUEST,
             ApiError::ResourceNotFound | ApiError::TemplateDoesNotExist => StatusCode::NOT_FOUND,
             ApiError::RequestTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -549,6 +553,9 @@ impl ApiError {
             ApiError::UserLacksPermissions => {
                 "The user lacks the permission this operation needs.".to_owned()
             }
+            ApiError::AccountLacksPermissions {
+                setting: "suspended",
+            } => "This account cannot be used now.".into(),
             ApiError::AccountLacksPermissions { setting } => {
                 format!("The account's settings do not allow this: {setting}")
             }

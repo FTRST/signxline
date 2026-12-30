@@ -29,6 +29,10 @@ pub enum AdminError {
     UserExists(String),
     #[error("there is no account with id {0}")]
     NoAccount(AccountId),
+    #[error("give a reason")]
+    MissingReason,
+    #[error("account is not suspended")]
+    NotSuspended,
     #[error("there is no user with id {0}")]
     NoUser(UserId),
     #[error("there is no integration key with id {0}")]
@@ -65,6 +69,51 @@ pub enum AdminError {
     Hash(#[from] PasswordError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+pub(crate) async fn suspension(
+    app: &App,
+    account: AccountId,
+    change: Option<(signxline_store::SuspensionLevel, String)>,
+) -> Result<(), AdminError> {
+    let mut tx = app.store.begin().await?;
+    tx.get_account(account)
+        .await?
+        .ok_or(AdminError::NoAccount(account))?;
+    let lock = tx.change_rights(account).await?;
+    let at = OffsetDateTime::now_utc();
+    let (action, value) = match change {
+        Some((level, reason)) => {
+            if reason.trim().is_empty() {
+                return Err(AdminError::MissingReason);
+            }
+            let s = signxline_store::Suspension {
+                level,
+                reason,
+                since: at,
+            };
+            tx.set_suspension(&lock, Some(&s)).await?;
+            ("account.suspend", s)
+        }
+        None => {
+            let s = tx
+                .suspension(account)
+                .await?
+                .ok_or(AdminError::NotSuspended)?;
+            tx.set_suspension(&lock, None).await?;
+            ("account.resume", s)
+        }
+    };
+    let record = signxline_store::AccountChange {
+        account_id: account,
+        at,
+        actor: None,
+        client_ip: None,
+        action: action.into(),
+        details: serde_json::json!({"level":value.level.as_str(),"reason":value.reason}),
+    };
+    tx.audit_directory(&lock, &[record]).await?;
+    Ok(tx.commit().await?)
 }
 
 /// Refuses an email address `POST /oauth/login` would treat as a wrong one.
