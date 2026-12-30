@@ -874,15 +874,66 @@ async fn sms_upgrade() {
         .migrate_with(migrations_before(&store, "sms"))
         .await
         .unwrap();
-    let (_, _, [_, _, _, sent]) = transform_drafts(&store, &url).await;
+    let (account, _, [_, _, _, sent]) = transform_drafts(&store, &url).await;
     let mut raw = SqliteConnection::connect(&url).await.unwrap();
-    sqlx::query("INSERT INTO recipient(envelope_id,recipient_id,recipient_id_guid,kind,routing_order,name,email,status) VALUES ($1,1,'g','signer',1,'Jo','jo@example.org','sent')").bind(sent.to_string()).execute(&mut raw).await.unwrap();
-    sqlx::query("INSERT INTO signing_link(token_hash,recipient_guid,link_version,created_at,expires_at) VALUES ($1,'g',1,1000,1800000000000)").bind(vec![1u8;32]).execute(&mut raw).await.unwrap();
-    sqlx::query("INSERT INTO signing_session(id,secret_hash,recipient_guid,auth_version,access_ok,read_only,created_at,last_seen_at) VALUES ('s',$1,'g',1,FALSE,FALSE,1000,1000)").bind(vec![2u8;32]).execute(&mut raw).await.unwrap();
-    sqlx::query("INSERT INTO notice_cursor(envelope_id,recipient_guid,activated_at,next_index,address_version,generation,reminder_generation) VALUES ($1,'g',1000,1,1,1,1)").bind(sent.to_string()).execute(&mut raw).await.unwrap();
-    sqlx::query("INSERT INTO email_outbox(id,recipient_guid,kind,status,address_hash,generation,occurrence,address_version) VALUES ('m','g','reminder','queued',$1,1,1,1)").bind(vec![3u8;32]).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO recipient(envelope_id,recipient_id,recipient_id_guid,kind,routing_order,name,email,status) VALUES ($1,1,'11111111-1111-4111-8111-111111111111','signer',1,'Jo','jo@example.org','sent')").bind(sent.to_string()).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO signing_link(token_hash,recipient_guid,link_version,created_at,expires_at) VALUES ($1,'11111111-1111-4111-8111-111111111111',1,1000,1800000000000)").bind(vec![1u8;32]).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO signing_session(id,secret_hash,recipient_guid,auth_version,access_ok,read_only,created_at,last_seen_at) VALUES ('22222222-2222-4222-8222-222222222222',$1,'11111111-1111-4111-8111-111111111111',1,TRUE,FALSE,1000,1000)").bind(vec![2u8;32]).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO notice_cursor(envelope_id,recipient_guid,activated_at,next_index,address_version,generation,reminder_generation) VALUES ($1,'11111111-1111-4111-8111-111111111111',1000,1,1,1,1)").bind(sent.to_string()).execute(&mut raw).await.unwrap();
+    sqlx::query("INSERT INTO email_outbox(id,recipient_guid,kind,status,address_hash,generation,occurrence,address_version) VALUES ('33333333-3333-4333-8333-333333333333','11111111-1111-4111-8111-111111111111','reminder','queued',$1,1,1,1)").bind(vec![7u8, 86, 72, 153, 127, 28, 42, 184, 201, 222, 227, 95, 51, 74, 212, 154, 133, 218, 172, 112, 155, 144, 229, 114, 86, 68, 124, 138, 2, 71, 5, 203]).execute(&mut raw).await.unwrap();
+    sqlx::query("UPDATE recipient SET access_code_hash='old' WHERE envelope_id=$1")
+        .bind(sent.to_string())
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    for (id, status) in [(2, "completed"), (3, "declined")] {
+        sqlx::query("INSERT INTO recipient(envelope_id,recipient_id,recipient_id_guid,kind,routing_order,name,email,status,access_code_hash) VALUES ($1,$2,$3,'signer',1,'Bo','bo@example.org',$4,'old')").bind(sent.to_string()).bind(id).bind(status).bind(status).execute(&mut raw).await.unwrap();
+    }
     store.migrate().await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    let at = signxline_store::RecipientAt {
+        account,
+        envelope: sent,
+        recipient: 1,
+        guid: "11111111-1111-4111-8111-111111111111".parse().unwrap(),
+        auth_version: 1,
+    };
+    tx.keep_phone_proof(
+        "22222222-2222-4222-8222-222222222222".parse().unwrap(),
+        &at,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let mail = tx
+        .mail_place("33333333-3333-4333-8333-333333333333".parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mail.same_address);
+    tx.commit().await.unwrap();
+    let proofs: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT final_proof FROM recipient WHERE envelope_id=$1 ORDER BY recipient_id",
+    )
+    .bind(sent.to_string())
+    .fetch_all(&mut raw)
+    .await
+    .unwrap();
+    assert_eq!(proofs.len(), 3);
+    for proof in proofs {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&proof.unwrap()).unwrap(),
+            serde_json::json!({"accessCode":true})
+        );
+    }
     let hash:Vec<u8>=sqlx::query_scalar("SELECT m.address_hash FROM recipient r JOIN signing_link l ON l.recipient_guid=r.recipient_id_guid AND l.link_version=r.link_version JOIN signing_session s ON s.recipient_guid=l.recipient_guid AND s.auth_version=r.auth_version JOIN email_outbox m ON m.recipient_guid=l.recipient_guid JOIN notice_cursor n ON n.recipient_guid=m.recipient_guid WHERE r.delivery='email' AND r.phone_check IS NULL AND s.phone_proved_at IS NULL AND m.channel='email' AND m.status='queued' AND n.next_index=1").fetch_one(&mut raw).await.unwrap();
-    assert_eq!(hash, vec![3u8; 32]);
+    assert_eq!(
+        hash,
+        vec![
+            7, 86, 72, 153, 127, 28, 42, 184, 201, 222, 227, 95, 51, 74, 212, 154, 133, 218, 172,
+            112, 155, 144, 229, 114, 86, 68, 124, 138, 2, 71, 5, 203
+        ]
+    );
     raw.close().await.unwrap();
 }

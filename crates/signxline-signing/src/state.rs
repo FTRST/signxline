@@ -170,6 +170,8 @@ pub struct State {
     /// RFC 3339, in UTC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_seconds: Option<i64>,
     /// How long a session lasts without a request.
     pub idle_seconds: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,6 +237,7 @@ impl State {
             brand: None,
             timeout_page: None,
             locked_until: None,
+            lock_seconds: None,
             idle_seconds: idle.as_secs(),
             sender: None,
             envelope: None,

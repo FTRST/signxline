@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, ref } from "vue";
 import { ApiError, type Challenge, type PhoneRequest } from "../api.ts";
 import { problemText, t } from "../strings.ts";
+import { useWait } from "../deadline.ts";
 import PhoneCode from "./PhoneCode.vue";
 
 const props = defineProps<{
@@ -15,15 +16,7 @@ const index = ref(choosing.value && props.page.index === 0 ? 1 : 0);
 const entering = computed(() => props.page.step === "phone_code" && !choosing.value);
 const error = ref("");
 const wrong = ref("");
-const waiting = ref(false);
-let timer: ReturnType<typeof setTimeout>;
-watch(() => props.page, page => {
-  clearTimeout(timer);
-  const delay = Date.parse(page.retryAt ?? "") - Date.now();
-  waiting.value = delay > 0;
-  if (waiting.value) timer = setTimeout(() => waiting.value = false, delay);
-}, { immediate: true });
-onUnmounted(() => clearTimeout(timer));
+const waiting = useWait();
 
 async function choose() {
   if (props.busy) return;

@@ -17,13 +17,14 @@ use tokio::sync::Barrier;
 use uuid::Uuid;
 
 on_both_databases! {
- decline_proof, every_route_before_the_proof,five_wrong_from_two_sessions,a_used_code_is_used,
+ abandoned_send, decline_proof, every_route_before_the_proof,five_wrong_from_two_sessions,a_used_code_is_used,
  limits_of_sending,replaced_code_isnt_sent,downloads_ask_too,older_forms,late_code,
  changed_check,provider_refused,provider_gone,access_first,simultaneous_requests,
 }
 
 #[derive(Default)]
 struct Provider {
+    wait: Mutex<Option<Arc<Barrier>>>,
     sent: Mutex<Vec<String>>,
     answer: Mutex<Option<Outcome>>,
 }
@@ -48,6 +49,11 @@ impl Texter for Provider {
     async fn call(&self, _: Uuid, n: &Number, code: &str) -> Outcome {
         assert_eq!(n.e164(), "+14155550100");
         self.sent.lock().unwrap().push(code.into());
+        let wait = self.wait.lock().unwrap().take();
+        if let Some(b) = wait {
+            b.wait().await;
+            b.wait().await;
+        }
         self.answer.lock().unwrap().take().unwrap_or(Outcome::Taken)
     }
     fn calls(&self) -> bool {
@@ -248,6 +254,7 @@ async fn five_wrong_from_two_sessions() {
     assert_eq!(s.count(c.id, "phone_locked").await, 1);
     let locked = check(s, &c.b, &first).await.body;
     assert_eq!(locked["step"], "locked");
+    assert_eq!(locked["lockSeconds"], 900);
     assert!(locked["lockedUntil"].is_string());
     assert_eq!(locked, check(s, &b, "wrong").await.body);
     assert_eq!(locked, ask(s, &b).await.body);
@@ -279,6 +286,9 @@ async fn limits_of_sending() {
         for i in 0..5 {
             let a = ask(s, &c.b).await;
             assert!(a.body["retryAt"].is_string());
+            if batch == 0 && i == 0 {
+                assert_eq!(a.body["retrySeconds"], 30);
+            }
             job(s).await;
             s.advance(Duration::seconds(29));
             if batch == 0 && i == 0 {
@@ -668,4 +678,40 @@ async fn downloads_ask_too() {
     s.advance(Duration::minutes(20));
     assert_eq!(file(&own, "own-copy").await.status, 401);
     assert_eq!(file(&cookie, "1").await.status, 401);
+}
+
+async fn abandoned_send() {
+    for used in [false, true] {
+        common::rest::apart(recover_send(used)).await;
+    }
+}
+
+async fn recover_send(used: bool) {
+    let c = setup(person()).await;
+    ask(&c.s, &c.b).await;
+    let j = job(&c.s).await;
+    let b = Arc::new(Barrier::new(2));
+    *c.p.wait.lock().unwrap() = Some(b.clone());
+    let api = &c.s.state.api;
+    let retry = async {
+        b.wait().await;
+        let code = c.p.take();
+        if used {
+            assert_eq!(check(&c.s, &c.b, &code).await.body["step"], "overview");
+        }
+        run(api, &j).await.unwrap();
+        let trail = c.s.trail(c.id).await;
+        let event = trail
+            .iter()
+            .find(|r| r.action == "phone_code_sent")
+            .unwrap();
+        assert_eq!(event.details["uncertain"], "true");
+        assert_eq!(event.details["way"], "text");
+        assert_eq!(event.details["number"], "••••00");
+        b.wait().await;
+    };
+    let (result, ()) = tokio::join!(run(api, &j), retry);
+    result.unwrap();
+    assert_eq!(c.s.count(c.id, "phone_code_sent").await, 1);
+    assert!(c.p.sent.lock().unwrap().is_empty());
 }

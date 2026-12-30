@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { t } from "../strings.ts";
 import { at, fill, held, openApp, opened, press, refused, SESSION } from "../test/server.ts";
 
@@ -74,7 +74,7 @@ test("no provider names the sender", async () => {
 test("one live region gives the resend time then the lock time", async () => {
   const retryAt = new Date(Date.now() + 86400000).toISOString();
   const lockedUntil = "2099-01-01T01:15:00Z";
-  const { place, calls } = await openApp("/s/t", opened({ ...enter, retryAt }), { body: at("locked", { lockedUntil }) });
+  const { place, calls } = await openApp("/s/t", opened({ ...enter, retryAt, retrySeconds: 30 }), { body: at("locked", { lockedUntil }) });
   const region = place.querySelector('main [role="status"]')!;
   expect(region.querySelector("time")?.dateTime).toBe(retryAt);
   await press(place, t("phone.again"));
@@ -98,4 +98,28 @@ test("another tab has already used the right code", async () => {
   await press(place, t("continue"));
   expect(calls[2].method).toBe("GET");
   expect(place.querySelector("h1")?.textContent).toBe(t("overview.title"));
+});
+
+test.each([
+  ["phone", -7200000], ["locked", -7200000],
+  ["phone", 7200000], ["locked", 7200000],
+] as const)("a %s wait ignores a device offset of %i", async (step, offset) => {
+  vi.useFakeTimers();
+  try {
+    const end = new Date(Date.now() + 30000 - offset).toISOString();
+    const page = step === "phone" ? { ...choose, retryAt: end, retrySeconds: 30 }
+      : { ...choose, step, lockedUntil: end, lockSeconds: 30 };
+    const { place } = await openApp("/s/t", opened(page));
+    const region = place.querySelector('main [role="status"]')!;
+    const button = place.querySelector("main button")!;
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    await vi.advanceTimersByTimeAsync(29999);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(button.getAttribute("aria-disabled")).toBe("false");
+    expect(region.textContent).toContain(step === "phone" ? "You can ask for another code now." : "You can try again now.");
+    expect(region.querySelector("time")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });

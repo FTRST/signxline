@@ -15,7 +15,7 @@ use tokio::sync::Barrier;
 use uuid::Uuid;
 
 on_both_databases! {
- each_message_by_its_way,second_reminder_by_mail,fifty_and_no_more,number_changed_on_the_way,
+ additional_in_flight, legacy_delivery, each_message_by_its_way,second_reminder_by_mail,fifty_and_no_more,number_changed_on_the_way,
  opted_out_is_told,both_ways_at_once,no_provider_any_more,name_with_line_breaks,
  refused_after_removal, skipped_reminder, doubtful, busy_reminder, changed_additional, declined, completion, refused,
 }
@@ -227,20 +227,30 @@ async fn fifty_and_no_more() {
     assert_eq!(p.take().len(), 49);
     resend(&s, e).await;
     resend(&s, e).await;
+    resend(&s, e).await;
     let jobs = s.jobs().await;
-    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs.len(), 3);
+    p.answer(Outcome::Busy);
     let barrier = p.pause();
     let other = async {
         barrier.wait().await;
-        s.deliver(&jobs[1]).await.unwrap();
+        assert!(s.deliver(&jobs[1]).await.is_err());
+        let waiting = s.env.store.get_job(jobs[1].id).await.unwrap().unwrap();
+        assert_eq!(waiting.attempts, 0);
+        assert!(s.deliver(&jobs[2]).await.is_err());
+
         barrier.wait().await;
     };
     let (done, ()) = tokio::join!(s.deliver(&jobs[0]), other);
-    done.unwrap();
+    assert!(done.is_err());
+    p.take();
+    s.deliver(&jobs[1]).await.unwrap();
+    assert_eq!(p.take().len(), 1);
     resend(&s, e).await;
     s.mails().await;
-    assert_eq!(p.take().len(), 1);
+    assert!(p.take().is_empty());
     s.change(e, both(1)).await;
+    s.deliver(&jobs[2]).await.unwrap();
     assert_eq!(s.mails().await.len(), 1);
     assert!(p.take().is_empty());
     let r = s
@@ -292,7 +302,9 @@ async fn changed_additional() {
     let link = s.invitation().await;
     s.change(e, both(1)).await;
     assert!(s.mails().await.is_empty());
-    assert_eq!(p.take().len(), 1);
+    let text = p.take().remove(0);
+    let old = s.enter("link", token(&text)).await;
+    let email = s.enter("link", &link).await;
     resend(&s, e).await;
     s.change(e, json!({"recipientId":"1","additionalNotifications":[]}))
         .await;
@@ -305,17 +317,32 @@ async fn changed_additional() {
     s.change(e, both(1)).await;
     assert!(s.mails().await.is_empty());
     assert_eq!(p.take().len(), 1);
+    assert_eq!(s.look(&old).await.status, 401);
+    assert_ne!(s.open("link", token(&text)).await.status, 201);
+    assert_eq!(s.look(&email).await.status, 200);
     s.enter("link", &link).await;
 }
 async fn opted_out_is_told() {
     let (s, p) = setup().await;
-    let e = s.sent(vec![both(1), sms(2)]).await;
+    let e = s.sent(vec![both(1)]).await;
     p.answer(Outcome::Refused {
         why: Refusal::OptedOut,
         code: Some("STOP-12".into()),
     });
     assert_eq!(s.mails().await.len(), 1);
     assert_eq!(s.mails().await.len(), 1);
+    let r = s
+        .rest(
+            Method::GET,
+            &format!("/envelopes/{e}/recipients"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(
+        r["signers"][0]["additionalNotifications"][0]["secondaryDeliveryStatus"],
+        "optedout"
+    );
+    assert_eq!(p.take().len(), 1);
     resend(&s, e).await;
     assert_eq!(s.mails().await.len(), 1);
     assert_eq!(p.take().len(), 1);
@@ -326,7 +353,7 @@ async fn opted_out_is_told() {
             &json!({}),
         )
         .await;
-    assert_eq!(
+    assert_ne!(
         r["signers"][0]["additionalNotifications"][0]["secondaryDeliveryStatus"],
         "optedout"
     );
@@ -473,6 +500,29 @@ async fn completion() {
         )
         .await;
     assert!(open.status.is_success());
+    s.set_first(id, |r| r.also = None).await;
+    assert!(
+        !s.page(
+            Method::GET,
+            "/signing/api/download",
+            Some(&open.cookie()),
+            None
+        )
+        .await
+        .status
+        .is_success()
+    );
+    assert!(
+        !s.page(
+            Method::POST,
+            "/signing/api/download/open",
+            None,
+            Some(&json!({"token":token}))
+        )
+        .await
+        .status
+        .is_success()
+    );
 }
 
 async fn refused_after_removal() {
@@ -530,4 +580,87 @@ async fn skipped_reminder() {
     day(&mut s, 1).await;
     s.mails().await;
     assert!(p.take().is_empty());
+}
+
+async fn legacy_delivery() {
+    use common::rest::{BEFORE_SMS, POSTGRES};
+    use signxline_oauth::random;
+    use sqlx::Connection;
+    let s = BEFORE_SMS
+        .scope((), common::with_default_disclosure(URL, |_| {}))
+        .await;
+    let e = EnvelopeId::new();
+    let mail = Uuid::new_v4();
+    let session = Uuid::new_v4();
+    let now = s.env.clock.now();
+    macro_rules! seed {
+        ($raw:expr, $now:expr, $end:expr) => {{
+            let mut raw = $raw;
+            sqlx::query("INSERT INTO envelope(id,account_id,sender_user_id,status,version,folder,created_at,sent_at,last_status_at,email_subject,email_blurb,current_routing_order,purge_state,transform_pdf_fields) VALUES ($1,$2,$3,'sent',1,'sentitems',$4,$4,$4,'Old mail','',1,'unpurged',FALSE)")
+                .bind(e.to_string()).bind(s.env.a.id.to_string()).bind(s.env.admin_a.id.to_string()).bind($now).execute(&mut raw).await.unwrap();
+            sqlx::query("INSERT INTO recipient(envelope_id,recipient_id,recipient_id_guid,kind,routing_order,name,email,status) VALUES ($1,1,'11111111-1111-4111-8111-111111111111','signer',1,'Jo','jo@example.org','sent')").bind(e.to_string()).execute(&mut raw).await.unwrap();
+            sqlx::query("INSERT INTO signing_link(token_hash,recipient_guid,link_version,created_at,expires_at) VALUES ($1,'11111111-1111-4111-8111-111111111111',1,$2,$3)").bind(random::hash("old-link").to_vec()).bind($now).bind($end).execute(&mut raw).await.unwrap();
+            sqlx::query("INSERT INTO signing_session(id,secret_hash,recipient_guid,auth_version,access_ok,read_only,created_at,last_seen_at) VALUES ($1,$2,'11111111-1111-4111-8111-111111111111',1,FALSE,FALSE,$3,$3)").bind(session.to_string()).bind(random::hash("old-secret").to_vec()).bind($now).execute(&mut raw).await.unwrap();
+            sqlx::query("INSERT INTO email_outbox(id,recipient_guid,kind,status,address_hash) VALUES ($1,'11111111-1111-4111-8111-111111111111','invitation','queued',$2)").bind(mail.to_string()).bind(vec![7u8, 86, 72, 153, 127, 28, 42, 184, 201, 222, 227, 95, 51, 74, 212, 154, 133, 218, 172, 112, 155, 144, 229, 114, 86, 68, 124, 138, 2, 71, 5, 203]).execute(&mut raw).await.unwrap();
+        }}
+    }
+    if let Ok(url) = POSTGRES.try_with(String::clone) {
+        seed!(
+            sqlx::PgConnection::connect(&url).await.unwrap(),
+            now,
+            now + Duration::days(1)
+        );
+    } else {
+        let url = format!("sqlite://{}", s.env._dir.path().join("db.sqlite").display());
+        seed!(
+            sqlx::SqliteConnection::connect(&url).await.unwrap(),
+            now.unix_timestamp() * 1000,
+            (now.unix_timestamp() + 86400) * 1000
+        );
+    }
+    let mut tx = s.env.store.begin().await.unwrap();
+    tx.enqueue_job(signxline_store::NewJob {
+        kind: signxline_store::DELIVER_MAIL_KIND.into(),
+        payload: json!({"mail":mail}),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    s.env.store.migrate().await.unwrap();
+    let old = s
+        .page(
+            Method::GET,
+            &format!("/signing/api/sessions/{session}"),
+            Some("__Secure-signxline_signing=old-secret"),
+            None,
+        )
+        .await;
+    assert_eq!(old.status, 200, "{}", old.body);
+    s.enter("link", "old-link").await;
+    let delivered = s.invitation().await;
+    s.enter("link", &delivered).await;
+}
+
+async fn additional_in_flight() {
+    let (s, p) = setup().await;
+    let e = s.sent(vec![signer(1, 1)]).await;
+    let email = s.invitation().await;
+    s.change(e, both(1)).await;
+    let job = s.jobs().await.remove(0);
+    let barrier = p.pause();
+    let change = async {
+        barrier.wait().await;
+        let mut next = both(1);
+        next["additionalNotifications"][0]["phoneNumber"] = number(2);
+        s.change(e, next).await;
+        barrier.wait().await;
+    };
+    let (done, ()) = tokio::join!(s.deliver(&job), change);
+    done.unwrap();
+    let old = p.take().remove(0);
+    assert_ne!(s.open("link", token(&old)).await.status, 201);
+    s.enter("link", &email).await;
+    assert!(s.mails().await.is_empty());
+    s.enter("link", token(&p.take()[0])).await;
 }

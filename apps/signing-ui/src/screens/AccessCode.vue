@@ -1,5 +1,6 @@
 <!-- Asks for the sender's code, or says until when none can be tried. -->
 <script setup lang="ts">
+import { useWait } from "../deadline.ts";
 import { ref } from "vue";
 
 import { ApiError, getState, sendCode } from "../api.ts";
@@ -7,6 +8,7 @@ import { useSession } from "../session.ts";
 import { problemText, t } from "../strings.ts";
 
 const { state, busy, run } = useSession();
+const waiting = useWait();
 const code = ref("");
 /** What is wrong with the code itself. */
 const wrong = ref("");
@@ -37,7 +39,7 @@ async function send() {
 }
 
 async function look() {
-  if (busy.value) {
+  if (busy.value || waiting.value) {
     return;
   }
   error.value = "";
@@ -57,7 +59,7 @@ async function look() {
     <h1 tabindex="-1">{{ t("locked.title") }}</h1>
     <p>{{ t("locked.help") }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
-    <button type="button" class="main" :aria-disabled="busy" @click="look">{{ t("retry") }}</button>
+    <button type="button" class="main" :aria-disabled="busy || waiting" @click="look">{{ t("retry") }}</button>
   </template>
   <form v-else novalidate @submit.prevent="send">
     <h1 tabindex="-1">{{ t("code.title") }}</h1>

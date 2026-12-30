@@ -704,7 +704,36 @@ pub trait SigningTx: Send {
     /// True once, when no outstanding attempt can give a slot back.
     async fn stop_texts(&mut self, envelope: EnvelopeId) -> Result<bool, StoreError>;
 
-    async fn opt_out(&mut self, envelope: EnvelopeId, number: &str) -> Result<(), StoreError>;
+    async fn mark_text_link(&mut self, hash: &[u8; 32], download: bool) -> Result<(), StoreError>;
+    async fn copy_download_origin(
+        &mut self,
+        hash: &[u8; 32],
+        link: &[u8; 32],
+    ) -> Result<(), StoreError>;
+    async fn wait_for_text(
+        &mut self,
+        envelope: EnvelopeId,
+        job: signxline_core::JobId,
+        lease: &str,
+    ) -> Result<bool, StoreError>;
+    async fn reserve_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+        way: &str,
+        masked: &str,
+    ) -> Result<(), StoreError>;
+    async fn take_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+    ) -> Result<Option<(String, String)>, StoreError>;
+    async fn report_opt_out(
+        &mut self,
+        envelope: EnvelopeId,
+        number: &str,
+        refused: bool,
+    ) -> Result<(), StoreError>;
 
     /// Stores a mail, and with one to a recipient a hash of the address they
     /// have now. Mails about a guest go to the host's, but for the completed
@@ -757,6 +786,7 @@ pub trait SigningTx: Send {
 
 /// Who a recipient is, as far as what they entered depends on it.
 pub(crate) struct Person {
+    pub(crate) additional: Option<String>,
     pub(crate) number: Option<String>,
     pub(crate) group_id: Option<i64>,
     pub(crate) guid: String,

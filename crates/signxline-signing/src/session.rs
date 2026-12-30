@@ -177,6 +177,7 @@ impl Visit {
                 if let Some(until) = &c.locked_until {
                     return Ok(State {
                         locked_until: Some(until.clone()),
+                        lock_seconds: c.lock_seconds,
                         redirect: self.redirect(state, "access_code_failed").await?,
                         ..only(Step::Locked)
                     });
@@ -201,11 +202,16 @@ impl Visit {
             SignerView::AccessCode {
                 locked_until: Some(until),
             } => {
+                let lock_seconds = Some(signxline_api::entry::phone::seconds_left(
+                    *until,
+                    state.api.oauth.clock.now(),
+                ));
                 let until = until
                     .format(&Rfc3339)
                     .map_err(|e| ApiError::internal("signing", &e))?;
                 return Ok(State {
                     locked_until: Some(until),
+                    lock_seconds,
                     redirect: self.redirect(state, "access_code_failed").await?,
                     ..only(Step::Locked)
                 });

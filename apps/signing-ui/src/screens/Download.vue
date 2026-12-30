@@ -3,6 +3,7 @@ import { nextTick, ref, onMounted } from "vue";
 
 import { ApiError, type Challenge, type PhoneRequest } from "../api.ts";
 import { useBrand, type Brand } from "../brand.ts";
+import { provideWait } from "../deadline.ts";
 import Deadline from "../parts/Deadline.vue";
 import { t } from "../strings.ts";
 import Phone from "./Phone.vue";
@@ -19,6 +20,7 @@ type Page = Challenge & {
 
 const page = ref<Page>({ step: "open" });
 
+const waiting = provideWait(page);
 const busy = ref(false);
 const error = ref("");
 const code = ref("");
@@ -31,7 +33,7 @@ onMounted(() => {
 });
 
 async function proceed(phone?: PhoneRequest, resume?: string) {
-  if (busy.value) return;
+  if (busy.value || (page.value.step === "locked" && waiting.value)) return;
   busy.value = true;
   error.value = "";
   const step = page.value.step;
@@ -96,11 +98,11 @@ async function proceed(phone?: PhoneRequest, resume?: string) {
         </template>
         <p v-if="page.step === 'locked'">{{ t("locked.help") }}</p>
         <p v-if="error" role="alert">{{ error }}</p>
-        <button type="submit" class="main" :aria-disabled="busy">{{ page.step === "open" ?
+        <button type="submit" class="main" :aria-disabled="busy || waiting">{{ page.step === "open" ?
           t("download.open") : page.step === "locked" ? t("retry") : t("continue") }}</button>
       </form>
     </template>
-    <Deadline :retry="page.retryAt" :lock="page.lockedUntil" />
+    <Deadline :seconds="page.lockSeconds ?? page.retrySeconds" :locked="page.step === 'locked'" :retry="page.retryAt" :lock="page.lockedUntil" />
   </main>
 </template>
 

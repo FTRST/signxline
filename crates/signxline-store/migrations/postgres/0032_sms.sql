@@ -45,3 +45,19 @@ CREATE TABLE text_opt_out (
     number TEXT NOT NULL,
     PRIMARY KEY (envelope_id, number)
 );
+
+-- Before this migration, finishing with an access code required passing it.
+UPDATE recipient SET final_proof='{"accessCode":true}'
+WHERE access_code_hash IS NOT NULL AND status IN ('completed','declined');
+
+CREATE TABLE phone_send (
+    job_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES signing_session(id) ON DELETE CASCADE,
+    way TEXT NOT NULL,
+    masked TEXT NOT NULL
+);
+
+ALTER TABLE signing_link ADD COLUMN by_text INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE signing_session ADD COLUMN by_text INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE download_link ADD COLUMN by_text INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE download_session ADD COLUMN by_text INTEGER NOT NULL DEFAULT 0;

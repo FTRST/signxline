@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from 
 
 import { phone, type Step } from "./api.ts";
 import Phone from "./screens/Phone.vue";
+import { provideWait } from "./deadline.ts";
 import Deadline from "./parts/Deadline.vue";
 import Announcer from "./parts/Announcer.vue";
 import DeclineDialog from "./parts/DeclineDialog.vue";
@@ -22,6 +23,7 @@ import { useSession } from "./session.ts";
 import { problemText, t } from "./strings.ts";
 
 const { state, run, busy, live, start, leave, draft } = useSession();
+provideWait(state);
 
 const screens: Partial<Record<Step, Component>> = {
   held: Held,
@@ -84,7 +86,7 @@ start();
     <Phone v-else-if="state.step === 'phone' || state.step === 'phone_code'"
       :page="state" :busy="busy" :request="body => run(() => phone(body))" />
     <component :is="screens[state.step] ?? Ended" v-else :key="state.step" />
-    <Deadline :retry="state.retryAt" :lock="state.lockedUntil" />
+    <Deadline :seconds="state.lockSeconds ?? state.retrySeconds" :locked="state.step === 'locked'" :retry="state.retryAt" :lock="state.lockedUntil" />
     <div v-if="canLeave" class="others" role="group" :aria-label="t('actions')">
       <button type="button" class="quiet" :aria-disabled="busy" @click="finishLater">{{ t("later") }}</button>
       <button type="button" class="quiet" @click="dialog = 'decline'">{{ t("decline") }}</button>

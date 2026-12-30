@@ -583,6 +583,9 @@ async fn queue(tx: &mut dyn Tx, t: &Target<'_>, input: &Input) -> Result<()> {
             expires_at: t.now + Duration::days(90),
         })
         .await?;
+        if channel == signxline_store::Channel::Sms {
+            tx.mark_text_link(&random::hash(&token), true).await?;
+        }
         tx.insert_mail(&MailRow {
             channel,
             notice: None,

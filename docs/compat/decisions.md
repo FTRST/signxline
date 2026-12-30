@@ -4171,7 +4171,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
   get texts. Count embedded recipients too, though they get no invitations.
   We also accept these fields on templates and roles. A role replaces delivery
   and authentication separately. A new primary address ends links and sessions.
-  Changing only the additional number keeps both.
+  Removing or replacing the additional number ends signing and download
+  links sent to it and sessions opened from them. Email links and their
+  sessions stay valid. Restoring the number does not restore old links.
 - **Not offered:** WhatsApp, fax, offline delivery, and texts for groups, bulk
   copies, in-person signing or conditional recipients.
 
@@ -4197,9 +4199,9 @@ rights (D-0326). Only the sender sends in bulk. The first dispatch checks the se
 - **Decision:** A refusal goes in the trail with the provider's code and causes
   one mail to the sender. A missing provider also ends the text and causes
   that mail. An uncertain handoff counts as sent and is never tried again.
-- Stop texting an opted-out number for this envelope, even for another
-  recipient. Other envelopes ask the provider again. Report `optedout` on
-  the additional number and `limitreached` when the envelope runs out of texts.
+- Ask the provider each time. Report `optedout` for the additional number
+  until the provider takes a text for it on this envelope. Report
+  `limitreached` when the envelope runs out of texts.
 
 ## D-0345: Phone Authentication
 

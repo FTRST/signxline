@@ -44,6 +44,10 @@ pub struct Challenge {
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    retry_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_seconds: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub locked_until: Option<String>,
@@ -54,6 +58,10 @@ fn number(s: &str) -> Result<Number, ApiError> {
 }
 fn calls(state: &ApiState, check: &PhoneCheck) -> bool {
     check.key().0 != "sms" && state.texter.as_ref().is_some_and(|p| p.calls())
+}
+
+pub fn seconds_left(end: OffsetDateTime, now: OffsetDateTime) -> i64 {
+    (end - now).as_seconds_f64().ceil().max(0.0) as i64
 }
 
 // Rolling windows. Times are milliseconds, including on PostgreSQL.
@@ -95,6 +103,7 @@ pub async fn challenge(
     let l = tx.phone_limits(&g.at).await.map_err(store_error)?;
     let c = live(tx, g, now).await?;
     let unavailable = state.texter.is_none();
+    let retry_at = retry(&l, now)?;
     Ok(Challenge {
         numbers: check
             .numbers
@@ -118,7 +127,12 @@ pub async fn challenge(
             .filter(|t| *t > now)
             .map(rfc3339)
             .transpose()?,
-        retry_at: retry(&l, now)?.map(rfc3339).transpose()?,
+        retry_seconds: retry_at.map(|end| seconds_left(end, now)),
+        lock_seconds: l
+            .locked_until
+            .filter(|end| *end > now)
+            .map(|end| seconds_left(end, now)),
+        retry_at: retry_at.map(rfc3339).transpose()?,
     })
 }
 
@@ -342,16 +356,31 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
         return Ok(());
     }
     let now = now_millis(&*state.oauth.clock);
+    if job.kind != SEND {
+        return Ok(());
+    }
+    // The code may already have been used or replaced. Only the worker
+    // that takes the reservation records the result.
+    if let Some((way, masked)) = tx
+        .take_phone_send(job.id.0, id)
+        .await
+        .map_err(store_error)?
+    {
+        audit_send(&mut *tx, state, &at, way, masked, Outcome::InDoubt).await?;
+        return tx.commit().await.map_err(store_error);
+    }
     let Some(mut c) = tx.phone_code(id).await.map_err(store_error)? else {
         return Ok(());
     };
+    if c.job != job.id || c.status != "queued" {
+        return Ok(());
+    }
+    let to = number(&c.number)?;
     if c.expires <= now {
         tx.forget_phone_code(id).await.map_err(store_error)?;
         return tx.commit().await.map_err(store_error);
     }
-    if job.kind != SEND || c.job != job.id || c.status != "queued" {
-        return Ok(());
-    }
+
     let Some((s, current)) = tx
         .session_for_redirect(id, hash)
         .await
@@ -381,9 +410,12 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
         tx.forget_phone_code(id).await.map_err(store_error)?;
         return tx.commit().await.map_err(store_error);
     }
-    let to = number(&c.number)?;
+
     let code = String::from_utf8(open(state, &c)?).map_err(|_| ApiError::Internal)?;
     c.status = "reserved".into();
+    tx.reserve_phone_send(job.id.0, id, &c.way, &to.masked())
+        .await
+        .map_err(store_error)?;
     tx.save_phone_code(id, &c).await.map_err(store_error)?;
     tx.commit().await.map_err(store_error)?;
     let outcome = match &state.texter {
@@ -397,7 +429,7 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
             code: None,
         },
     };
-    let mut tx = state.store.begin().await.map_err(store_error)?;
+    tx = state.store.begin().await.map_err(store_error)?;
     if !tx
         .lock_envelope(
             at.account,
@@ -410,51 +442,70 @@ async fn deliver(state: &ApiState, job: &Job) -> Result<(), ApiError> {
     {
         return Ok(());
     }
-    let current = tx
-        .phone_code(id)
+    let Some((way, masked)) = tx
+        .take_phone_send(job.id.0, id)
         .await
         .map_err(store_error)?
-        .is_some_and(|v| v.job == job.id);
+    else {
+        return Ok(());
+    };
+    let latest = tx.phone_code(id).await.map_err(store_error)?;
+    let current = latest.is_some_and(|v| v.job == job.id && v.status == "reserved");
     let busy = outcome == Outcome::Busy && job.attempts < job.max_attempts && current;
     let refused = matches!(outcome, Outcome::Refused { .. } | Outcome::Busy);
-    if current && (busy || refused) {
+    if current {
         if busy {
             c.status = "queued".into()
-        } else {
+        } else if refused {
             c.status = "refused".into();
             c.encrypted = None;
+        } else {
+            c.status = "sent".into();
         }
         tx.save_phone_code(id, &c).await.map_err(store_error)?;
     }
     if !busy && (current || outcome != Outcome::Busy) {
-        let writer = Writer::system(
-            tx.get_account(at.account)
-                .await
-                .map_err(store_error)?
-                .ok_or_else(gone)?,
-        );
-        let t = Target::new(state, &writer, at.envelope, None);
-        let action = if refused {
-            "phone_code_refused"
-        } else {
-            "phone_code_sent"
-        };
-        record(
-            &mut *tx,
-            &t,
-            &at,
-            action,
-            [
-                ("way", c.way),
-                ("number", to.masked()),
-                ("uncertain", (outcome == Outcome::InDoubt).to_string()),
-            ],
-        )
-        .await?;
+        audit_send(&mut *tx, state, &at, way, masked, outcome).await?;
     }
     tx.commit().await.map_err(store_error)?;
     if busy {
         return Err(ApiError::Busy);
     }
+    Ok(())
+}
+
+async fn audit_send(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    at: &RecipientAt,
+    way: String,
+    masked: String,
+    outcome: Outcome,
+) -> Result<(), ApiError> {
+    let refused = matches!(outcome, Outcome::Refused { .. } | Outcome::Busy);
+    let writer = Writer::system(
+        tx.get_account(at.account)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(gone)?,
+    );
+    let t = Target::new(state, &writer, at.envelope, None);
+    let action = if refused {
+        "phone_code_refused"
+    } else {
+        "phone_code_sent"
+    };
+    record(
+        tx,
+        &t,
+        at,
+        action,
+        [
+            ("way", way),
+            ("number", masked),
+            ("uncertain", (outcome == Outcome::InDoubt).to_string()),
+        ],
+    )
+    .await?;
     Ok(())
 }

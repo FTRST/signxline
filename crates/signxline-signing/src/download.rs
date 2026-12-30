@@ -72,10 +72,15 @@ pub(crate) enum Page {
     PhoneLock {
         #[serde(rename = "lockedUntil")]
         locked_until: String,
+        #[serde(rename = "lockSeconds")]
+        lock_seconds: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         redirect: Option<String>,
     },
-    Locked,
+    Locked {
+        #[serde(rename = "lockSeconds")]
+        lock_seconds: i64,
+    },
     OwnCopy,
     Ready {
         #[serde(rename = "canCombine")]
@@ -161,7 +166,12 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
         }
     }
     let now = s.api.oauth.clock.now();
-    if session.expires_at <= now {
+    // A correction may have withdrawn the link or session while we waited.
+    let withdrawn = match link {
+        Some(token) => tx.download_link(&token).await.map_err(fault)?.is_none(),
+        None => tx.download_session(&hash).await.map_err(fault)?.is_none(),
+    };
+    if withdrawn || session.expires_at <= now {
         return Err(gone);
     }
     let e = tx
@@ -238,13 +248,12 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     .ok_or(Error::SessionOver)?;
                 if r.access_code_hash.is_some() && !row.access_ok {
                     challenge = Some(
-                        if tx
-                            .code_locked_until(&grant.at, now)
-                            .await
-                            .map_err(fault)?
-                            .is_some()
+                        if let Some(end) =
+                            tx.code_locked_until(&grant.at, now).await.map_err(fault)?
                         {
-                            Page::Locked
+                            Page::Locked {
+                                lock_seconds: signxline_api::entry::phone::seconds_left(end, now),
+                            }
                         } else {
                             Page::AccessCode
                         },
@@ -279,6 +288,7 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
                     };
                     Page::PhoneLock {
                         locked_until: until.clone(),
+                        lock_seconds: c.lock_seconds,
                         redirect,
                     }
                 } else {
@@ -342,8 +352,11 @@ async fn visit(s: &SigningState, hash: [u8; 32], link: Option<[u8; 32]>) -> Resu
             }
         }
     };
-    if link.is_some() {
+    if let Some(token) = link {
         tx.insert_download_session(&session).await.map_err(fault)?;
+        tx.copy_download_origin(&hash, &token)
+            .await
+            .map_err(fault)?;
     }
     match held {
         Some(h) => tx.commit_for(h).await,

@@ -186,7 +186,7 @@ pub(super) async fn person(
     recipient_id: u32,
 ) -> Result<Option<Person>, StoreError> {
     sqlx::query(
-        "SELECT recipient_id_guid, name, email, primary_number, signing_group_id, client_user_id FROM recipient
+        "SELECT recipient_id_guid, name, email, primary_number, additional_phone::jsonb ->> 'e164' AS additional, signing_group_id, client_user_id FROM recipient
          WHERE envelope_id = $1 AND recipient_id = $2
          FOR NO KEY UPDATE",
     )
@@ -196,7 +196,7 @@ pub(super) async fn person(
     .await?
     .map(|r| {
         Ok(Person {
-            number:r.try_get("primary_number")?,group_id: r.try_get("signing_group_id")?,
+            additional:r.try_get("additional")?,number:r.try_get("primary_number")?,group_id: r.try_get("signing_group_id")?,
             guid: r.try_get("recipient_id_guid")?,
             name: r.try_get("name")?,
             email: r.try_get("email")?,
@@ -621,6 +621,8 @@ impl SigningTx for PgTx {
             ..new_session(session, secret_hash, &at, now)
         };
         self.insert_session(&row).await?;
+        sqlx::query("UPDATE signing_session SET by_text=(SELECT by_text FROM signing_link WHERE token_hash=$1) WHERE id=$2")
+            .bind(token_hash.to_vec()).bind(session.to_string()).execute(&mut *self.tx).await?;
         Ok(LinkUse::Opened(Box::new(row), at))
     }
 
@@ -1404,14 +1406,105 @@ impl SigningTx for PgTx {
         Ok(changed.rows_affected() == 1)
     }
 
-    async fn opt_out(&mut self, envelope: EnvelopeId, number: &str) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO text_opt_out (envelope_id,number) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+    async fn mark_text_link(&mut self, hash: &[u8; 32], download: bool) -> Result<(), StoreError> {
+        let statement = if download {
+            "UPDATE download_link SET by_text=1 WHERE hash=$1"
+        } else {
+            "UPDATE signing_link SET by_text=1 WHERE token_hash=$1"
+        };
+        sqlx::query(statement)
+            .bind(hash.as_slice())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn copy_download_origin(
+        &mut self,
+        hash: &[u8; 32],
+        link: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE download_session SET by_text=(SELECT by_text FROM download_link WHERE hash=$1) WHERE hash=$2")
+            .bind(link.as_slice()).bind(hash.as_slice()).execute(&mut *self.tx).await?;
+        Ok(())
+    }
+
+    async fn wait_for_text(
+        &mut self,
+        envelope: EnvelopeId,
+        job: signxline_core::JobId,
+        lease: &str,
+    ) -> Result<bool, StoreError> {
+        // The worker will put the job back with its usual backoff.
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM email_outbox m JOIN recipient r
+              ON r.recipient_id_guid=m.recipient_guid WHERE r.envelope_id=$1
+              AND m.text_reserved=1 AND m.status='queued')",
         )
         .bind(envelope.to_string())
-        .bind(number)
+        .fetch_one(&mut *self.tx)
+        .await?;
+        if !pending {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE job SET attempts=attempts-1
+            WHERE id=$1 AND locked_by=$2 AND attempts>0 AND status='running'",
+        )
+        .bind(job.to_string())
+        .bind(lease)
         .execute(&mut *self.tx)
         .await?;
+        Ok(true)
+    }
+
+    async fn reserve_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+        way: &str,
+        masked: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("INSERT INTO phone_send(job_id,session_id,way,masked) VALUES ($1,$2,$3,$4)")
+            .bind(job.to_string())
+            .bind(session.to_string())
+            .bind(way)
+            .bind(masked)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    async fn take_phone_send(
+        &mut self,
+        job: Uuid,
+        session: Uuid,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(sqlx::query_as(
+            "DELETE FROM phone_send WHERE job_id=$1 AND session_id=$2 RETURNING way,masked",
+        )
+        .bind(job.to_string())
+        .bind(session.to_string())
+        .fetch_optional(&mut *self.tx)
+        .await?)
+    }
+
+    async fn report_opt_out(
+        &mut self,
+        envelope: EnvelopeId,
+        number: &str,
+        refused: bool,
+    ) -> Result<(), StoreError> {
+        let statement = if refused {
+            "INSERT INTO text_opt_out (envelope_id,number) VALUES ($1,$2) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM text_opt_out WHERE envelope_id=$1 AND number=$2"
+        };
+        sqlx::query(statement)
+            .bind(envelope.to_string())
+            .bind(number)
+            .execute(&mut *self.tx)
+            .await?;
         Ok(())
     }
 
@@ -1810,7 +1903,6 @@ impl PhoneTx for PgTx {
             sqlx::query(
                 r#"UPDATE recipient SET final_proof = (
                     SELECT CASE WHEN s.access_ok AND recipient.access_code_hash IS NOT NULL
-                                  AND recipient.access_result IS NOT NULL
                             THEN (COALESCE(s.phone_proof, '{}')::jsonb || '{"accessCode":true}'::jsonb)::text
                             ELSE s.phone_proof END
                     FROM signing_session s WHERE s.id=$2 AND s.recipient_guid=$1)

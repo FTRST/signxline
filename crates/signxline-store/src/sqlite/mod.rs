@@ -3567,6 +3567,22 @@ impl Tx for SqliteTx {
         if done.rows_affected() != 1 {
             return Ok(false);
         }
+        if let Some(old) = person
+            .as_ref()
+            .filter(|old| old.additional.as_deref() != r.also.as_ref().map(|p| p.e164.as_str()))
+        {
+            for statement in [
+                "DELETE FROM signing_link WHERE recipient_guid=$1 AND by_text=1",
+                "UPDATE signing_session SET ended_at=last_seen_at WHERE recipient_guid=$1 AND by_text=1 AND ended_at IS NULL",
+                "DELETE FROM download_link WHERE recipient_id_guid=$1 AND by_text=1",
+                "DELETE FROM download_session WHERE recipient_id_guid=$1 AND by_text=1",
+            ] {
+                sqlx::query(statement)
+                    .bind(&old.guid)
+                    .execute(&mut *self.tx)
+                    .await?;
+            }
+        }
         sqlx::query("DELETE FROM phone_code WHERE recipient_guid=$1 AND auth_version <> (SELECT auth_version FROM recipient WHERE recipient_id_guid=$1)")
             .bind(r.recipient_id_guid.to_string()).execute(&mut *self.tx).await?;
         if let Some(person) = person.filter(|person| person.is_replaced_by(r)) {

@@ -78,6 +78,8 @@ export interface Challenge {
   index?: number;
   way?: Way;
   retryAt?: string;
+  retrySeconds?: number;
+  lockSeconds?: number;
   expiresAt?: string;
 }
 

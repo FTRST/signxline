@@ -68,7 +68,7 @@ pub async fn run(
         let error = "the mail job's payload is not valid";
         return Err(JobFailure::Permanent(error.to_owned()));
     };
-    Err(match send(state, mailer, id, now).await {
+    Err(match send(state, mailer, job, id, now).await {
         Ok(()) => return Ok(()),
         Err(Failure::NotSent(failure)) => failure,
         Err(Failure::Refused(failure)) => {
@@ -353,6 +353,7 @@ impl Held {
 async fn send(
     state: &SigningState,
     mailer: &dyn Mailer,
+    job: &Job,
     id: Uuid,
     now: OffsetDateTime,
 ) -> Result<(), Failure> {
@@ -435,8 +436,7 @@ async fn send(
         _ => None,
     };
     if text {
-        applies &=
-            held.same_address && phone.is_some_and(|p| p.status.as_deref() != Some("optedout"));
+        applies &= held.same_address && phone.is_some();
         if applies
             && held.mail.kind == MailKind::Reminder
             && let (Some(p), MailTarget::Recipient(guid)) = (phone, held.mail.to)
@@ -470,8 +470,10 @@ async fn send(
         MailTarget::Recipient(guid) | MailTarget::Member(guid, _) => {
             let to = held.recipient(guid);
             let link = match (held.mail.kind, to) {
-                (MailKind::Invitation | MailKind::Reminder | MailKind::Warning, Some(to)) => {
-                    Some(link(&mut *tx, state, to, held.mail.to.member(), now).await?)
+                (MailKind::Invitation | MailKind::Reminder | MailKind::Warning, Some(to))
+                    if !text =>
+                {
+                    Some(make_link(&mut *tx, state, to, held.mail.to.member(), false, now).await?)
                 }
                 _ => None,
             };
@@ -518,12 +520,30 @@ async fn send(
             return Ok(tx.commit().await.map_err(retry)?);
         };
         if !tx.reserve_text(held.envelope.id, id).await.map_err(retry)? {
+            if tx
+                .wait_for_text(
+                    held.envelope.id,
+                    job.id,
+                    job.lease.as_deref().unwrap_or_default(),
+                )
+                .await
+                .map_err(retry)?
+            {
+                tx.commit().await.map_err(retry)?;
+                return Err(JobFailure::Retry("waiting for a text reservation".into()).into());
+            }
             stopped(&mut *tx, state, &held, now).await.map_err(retry)?;
             held.finish(&mut *tx, state, MailStatus::Dropped, MailEnd::Dropped, now)
                 .await
                 .map_err(retry)?;
             return Ok(tx.commit().await.map_err(retry)?);
         }
+        let link = match (held.mail.kind, to) {
+            (MailKind::Invitation | MailKind::Reminder | MailKind::Warning, Some(to)) => {
+                Some(make_link(&mut *tx, state, to, None, true, now).await?)
+            }
+            _ => link,
+        };
         let address = Number::parse(
             phone.given["countryCode"].as_str().unwrap_or_default(),
             phone.given["number"].as_str().unwrap_or_default(),
@@ -695,11 +715,12 @@ async fn record<T: Send + 'static>(
 }
 
 /// Makes a link of the recipient `to` and stores its hash.
-async fn link(
+async fn make_link(
     tx: &mut (dyn Tx + '_),
     state: &SigningState,
     to: &RecipientRow,
     member: Option<signxline_store::MemberId>,
+    text: bool,
     now: OffsetDateTime,
 ) -> Result<String, JobFailure> {
     let token = random::token();
@@ -712,6 +733,11 @@ async fn link(
         expires_at: now + Duration::days(state.config.link_days.into()),
     };
     tx.insert_signing_link(&row).await.map_err(retry)?;
+    if text {
+        tx.mark_text_link(&row.token_hash, false)
+            .await
+            .map_err(retry)?;
+    }
     Ok(state.config.link(token.expose()))
 }
 
@@ -752,11 +778,14 @@ async fn text_result(
             tx.return_text(envelope, id).await?;
             return tx.commit().await;
         }
-        Outcome::Taken => (MailStatus::Sent, MailEnd::Sent),
+        Outcome::Taken => {
+            tx.report_opt_out(envelope, address.e164(), false).await?;
+            (MailStatus::Sent, MailEnd::Sent)
+        }
         Outcome::InDoubt => (MailStatus::Sent, MailEnd::Unconfirmed),
         Outcome::Refused { why, code } => {
             if why == Refusal::OptedOut {
-                tx.opt_out(envelope, address.e164()).await?;
+                tx.report_opt_out(envelope, address.e164(), true).await?;
             }
             tx.refuse_mail(id).await?;
             held.refusal = code;

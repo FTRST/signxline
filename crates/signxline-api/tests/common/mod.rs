@@ -103,7 +103,7 @@ pub fn created() -> OffsetDateTime {
 }
 
 pub struct Env {
-    _dir: tempfile::TempDir,
+    pub _dir: tempfile::TempDir,
     /// The real store (the REST state's is a [`FaultStore`] around it).
     pub store: Arc<dyn Store>,
     pub ring: KeyRing,
@@ -155,6 +155,7 @@ pub const TEST_BUILD: &str = "test-build-1";
 tokio::task_local! {
     /// The database of the environments a test makes, if it is PostgreSQL.
     pub static POSTGRES: String;
+    pub static BEFORE_SMS: ();
 }
 
 /// Runs `test` with its environments in one schema of its own in the database of
@@ -316,7 +317,13 @@ async fn build_env(
         Ok(url) => Arc::new(PgStore::open(&url).await.unwrap()),
         Err(_) => Arc::new(SqliteStore::open(&url).await.unwrap()),
     };
-    store.migrate().await.unwrap();
+    if BEFORE_SMS.try_with(|_| ()).is_ok() {
+        let all = store.migrations();
+        let sms = all.iter().position(|m| m.name == "sms").unwrap();
+        store.migrate_with(&all[..sms]).await.unwrap();
+    } else {
+        store.migrate().await.unwrap();
+    }
     let ring = KeyRing::new(MasterKey::generate());
     let fixed = Arc::new(FixedClock::new(t0()));
     let clock: Arc<dyn Clock> = fixed.clone();
@@ -1811,7 +1818,12 @@ download_challenge(grant: &SessionGrant, now: OffsetDateTime) -> Result<(), Stor
     reserve_text(envelope: EnvelopeId, mail: Uuid) -> Result<bool, StoreError>;
     return_text(envelope: EnvelopeId, mail: Uuid) -> Result<(), StoreError>;
     stop_texts(envelope: EnvelopeId) -> Result<bool, StoreError>;
-    opt_out(envelope: EnvelopeId, number: &str) -> Result<(), StoreError>;
+    mark_text_link(hash: &[u8; 32], download: bool) -> Result<(), StoreError>;
+    copy_download_origin(hash: &[u8; 32], link: &[u8; 32]) -> Result<(), StoreError>;
+    wait_for_text(envelope: EnvelopeId, job: JobId, lease: &str) -> Result<bool, StoreError>;
+    reserve_phone_send(job: Uuid, session: Uuid, way: &str, masked: &str) -> Result<(), StoreError>;
+    take_phone_send(job: Uuid, session: Uuid) -> Result<Option<(String,String)>, StoreError>;
+    report_opt_out(envelope: EnvelopeId, number: &str, refused: bool) -> Result<(), StoreError>;
     drop_invitations(guid: RecipientIdGuid) -> Result<u64, StoreError>;
     mails_of_failed_jobs() -> Result<Vec<MailRow>, StoreError>;
     invited_recipients(account: AccountId, envelope: EnvelopeId) -> Result<HashSet<(RecipientIdGuid,Option<MemberId>)>, StoreError>;
