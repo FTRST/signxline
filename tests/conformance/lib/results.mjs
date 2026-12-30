@@ -45,8 +45,8 @@ export const SCENARIOS = [
   "Create a template", "Use a template", "Add a document to a template",
   "Set template tab values", "Responsive signing with formulas",
 ];
-// Rows in the last published matrix, before the template examples.
-export const PUBLISHED = 28;
+// Rows in the last published matrix. New scenarios come after them.
+export const PUBLISHED = 33;
 const NUMBERS = SCENARIOS.map((_, i) => i + 1);
 // Our own checks, by what `--scenario` and the drivers call them.
 export const OWN = {
