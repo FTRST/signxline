@@ -378,6 +378,7 @@ pub fn html_recipients<'a>(
             role_name: role_name.map(str::to_owned),
             signer: kind == RecipientKind::Signer,
             names: None,
+            roles: None,
         })
         .collect()
 }
@@ -612,7 +613,7 @@ pub async fn read_sources(
     envelope: &EnvelopeTabs<'_>,
     planned: &TabWrites,
     made_at: OffsetDateTime,
-    scopes: &BTreeMap<u32, BTreeMap<u32, Vec<String>>>,
+    scopes: &BTreeMap<u32, BTreeMap<u32, signxline_core::from_template::ItemRecipient>>,
 ) -> Result<(Vec<Option<axum::body::Bytes>>, TabWrites), ApiError> {
     let deadline = call_deadline(state);
     let mut pdfs = vec![None; received.len()];
@@ -671,14 +672,24 @@ pub async fn read_sources(
 }
 
 /// The recipients of a composite item's document: those of `scope` only
-/// (each new `recipientId` with the IDs the item named it by), named by
-/// the item's IDs (PR #124 review 1).
-fn scoped(all: &[HtmlRecipient], scope: &BTreeMap<u32, Vec<String>>) -> Vec<HtmlRecipient> {
+/// (each new `recipientId` with the IDs and roles the item named it by),
+/// named by the item's IDs and roles (PR #124 review 1 and 2.3). The role
+/// the document shows is the item's when it gave one.
+fn scoped(
+    all: &[HtmlRecipient],
+    scope: &BTreeMap<u32, signxline_core::from_template::ItemRecipient>,
+) -> Vec<HtmlRecipient> {
     all.iter()
         .filter_map(|r| {
-            let names = scope.get(&r.id.parse().ok()?)?;
+            let named = scope.get(&r.id.parse().ok()?)?;
+            let role_name = match &named.roles.iter().collect::<Vec<_>>()[..] {
+                [role] => Some((*role).clone()),
+                _ => r.role_name.clone(),
+            };
             Some(HtmlRecipient {
-                names: Some(names.clone()),
+                role_name,
+                names: Some(named.ids.iter().cloned().collect()),
+                roles: Some(named.roles.iter().cloned().collect()),
                 ..r.clone()
             })
         })

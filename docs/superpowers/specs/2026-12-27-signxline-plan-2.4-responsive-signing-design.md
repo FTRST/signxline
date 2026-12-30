@@ -877,6 +877,39 @@ The migration is planned as `0030_reflow.sql`: Plan 3.1 (#121) takes 0029
 and merges first. A follow-up issue asks that the 100,000-element limit be
 counted while the document is built.
 
+### 12.3 The maintainer's second review of PR #124 (2026-12-30)
+
+The review of commit `01ea46b` found the first round's cases fixed and asked
+for four more changes, with a test for the last three:
+
+1. **The fuzz workspaces' lock files** take the HTML reader's crates
+   (`crates/signxline-{api,templates}/fuzz/Cargo.lock`), at the versions of
+   the main lock file; nothing else moved.
+2. **A marker's tab in a composite item** (§7, D-0245) is looked up by the
+   envelope's recipient ID, which its tab already carries once the items'
+   recipients are renumbered; only `data-ds-recipient-id` is matched against
+   the item's own IDs. Two items whose signers both have `recipientId` 1 and
+   a `{{"tabLabel": "here"}}` marker each were refused; an item whose IDs
+   were swapped by the renumbering could have given the spot the other
+   signer's role. Test: `a_composite_marker_keeps_its_own_signer`.
+3. **The role an item gave** (§7, D-0245). `DocumentSource` carries, for
+   each new recipient, the `roleName`s the item gave it
+   (`ItemRecipient { ids, roles }`); `data-ds-role` is matched against
+   those, and the resolved document shows the item's role for the spot.
+   A person who is "Buyer" in one item and "Tenant" in another is named by
+   "Buyer" in the first item's source and by "Tenant" in the second's; an
+   item that gave the person no role, or another one, doesn't name it by
+   the envelope's role. Test: `a_composite_source_names_the_role_its_item_gave`.
+4. **Styles tokenized as CSS tokenizes them** (§4.3, D-0241). The style
+   reader follows the CSS tokenizer: an unquoted `url(…)` (the word `url`
+   not preceded by a name character) runs to its `)` with quotes and
+   comments as text, comments are removed inside brackets too, and a line
+   break inside a string is refused as an unclosed quote (our choice: CSS
+   ends the string there, and refusing is the safe reading). A style with a
+   quote, comment, `url(…)` or bracket that is never closed, or a bracket
+   closed by another kind, is refused. Test:
+   `styles_are_tokenized_as_css_tokenizes_them`.
+
 ## 13. Full-spec pass (2026-12-29)
 
 The pass the maintainer's reply asked for, against `main` at `f865421` and the

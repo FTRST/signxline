@@ -3187,8 +3187,12 @@ explicit opt-out.
   `value` or `type` on `<li>`, which would renumber a list. A refused tag
   stays refused when it carries a field attribute; only form controls
   (`<input>`, `<select>`, `<textarea>`, …) become fields. An inline style is
-  read as CSS reads it: a `/*` or `;` inside a quoted string or `url(…)`
-  neither starts a comment nor ends a declaration. A style value that could
+  read as CSS tokenizes it: a `/*` or `;` inside a quoted string or an
+  unquoted `url(…)` neither starts a comment nor ends a declaration, a quote
+  inside an unquoted `url(…)` is text, and comments count inside brackets.
+  A style with a quote, comment, `url(…)` or bracket that is never closed,
+  a bracket closed by another kind, or a line break inside a string is
+  refused, since a browser would read the rest differently. A style value that could
   hide text and can't be checked, such as `calc(…)`, `var(…)` or an
   unknown font size, is refused. A list inside a heading becomes lines of
   the heading. Ignore `<style>`, `<link>` and `<base>` and log their names.
@@ -3289,7 +3293,9 @@ explicit opt-out.
   place. An HTML source sent in a composite template's item names only
   that item's recipients: a tag's recipient ID or role is matched against
   the ID or role the item gave each recipient, without rewriting the HTML,
-  and an ID or role the item gives two recipients names neither. The spots of a role left out are dropped and read as plain text.
+  and an ID or role the item gives two recipients names neither. A
+  `{{"tabLabel": …}}` marker's tab is the envelope's own, so it keeps the
+  recipient the item gave it. The spots of a role left out are dropped and read as plain text.
   The copy holds the PDF, not the HTML as sent, so it is stored as a
   `template` reflow, and its `htmlDefinitions` answer is the HTML written
   from the resolved document. A bulk send copies the resolved document with

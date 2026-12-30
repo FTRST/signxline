@@ -88,10 +88,21 @@ pub struct DocumentSource {
     pub from: DocumentFrom,
     /// For a document of a composite item, the recipients of that item
     /// only: each one's `recipientId` in the resolved definition, with the
-    /// IDs the item named it by. An HTML source's tags name its item's
-    /// recipients by those IDs (Plan 2.4, PR #124 review 1). `None` outside
-    /// `compositeTemplates`.
-    pub recipients: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// IDs and roles the item named it by. An HTML source's tags name its
+    /// item's recipients by those (Plan 2.4, PR #124 review 1 and 2.3).
+    /// `None` outside `compositeTemplates`.
+    pub recipients: Option<BTreeMap<String, ItemRecipient>>,
+}
+
+/// A recipient of a composite item, as the item named it. An ID or role
+/// the item gives several recipients names none of them, so it is in
+/// neither set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemRecipient {
+    /// The item's `recipientId`s for it.
+    pub ids: BTreeSet<String>,
+    /// The item's `roleName`s for it.
+    pub roles: BTreeSet<String>,
 }
 
 /// The origin of a resolved document.
@@ -809,6 +820,8 @@ fn resolve_composite(
                 .unwrap_or_else(|| text(r.get("recipientId")).into_iter().collect())
         };
         let mut local = BTreeMap::<String, BTreeSet<Option<String>>>::new();
+        // Each role the item gives, with the recipients it was given to.
+        let mut local_roles = BTreeMap::<String, BTreeSet<String>>::new();
         for list in RECIPIENT_LISTS {
             let (name, email) = person_fields(list);
             for r in recipients[list].as_array().into_iter().flatten() {
@@ -835,6 +848,11 @@ fn resolve_composite(
             for mut r in people {
                 place_documents(&mut r, &map, all_to.as_deref(), sole.as_deref(), &at)?;
                 let old_ids = local_ids(&r);
+                let role = r
+                    .get("roleName")
+                    .and_then(Value::as_str)
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_owned);
                 let new = join(
                     &mut joined,
                     &list,
@@ -846,17 +864,29 @@ fn resolve_composite(
                 for old in old_ids {
                     local.entry(old).or_default().insert(Some(new.clone()));
                 }
+                if let Some(role) = role {
+                    local_roles.entry(role).or_default().insert(new.clone());
+                }
             }
         }
         // The item's recipients, by the IDs the item named them: an ID that
         // names several (or one left out) names none.
-        let mut scope = BTreeMap::<String, BTreeSet<String>>::new();
+        let mut scope = BTreeMap::<String, ItemRecipient>::new();
         for (old, news) in &local {
             for new in news.iter().flatten() {
                 let names = scope.entry(new.clone()).or_default();
                 if news.len() == 1 {
-                    names.insert(old.clone());
+                    names.ids.insert(old.clone());
                 }
+            }
+        }
+        for (role, news) in &local_roles {
+            if let [new] = &news.iter().collect::<Vec<_>>()[..] {
+                scope
+                    .entry((*new).clone())
+                    .or_default()
+                    .roles
+                    .insert(role.clone());
             }
         }
         for source in &mut sources[first_doc..] {

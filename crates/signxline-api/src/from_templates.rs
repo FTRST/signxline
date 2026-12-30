@@ -74,9 +74,10 @@ pub(crate) struct Used {
     pub(crate) reflows: BTreeMap<u32, signxline_store::DocumentReflow>,
     /// For each document of a composite item, by its `documentId` in the
     /// envelope: the item's recipients (by `recipientId` in the envelope)
-    /// with the IDs the item named them by. An HTML source's tags name only
-    /// these (PR #124 review 1).
-    pub(crate) html_scopes: BTreeMap<u32, BTreeMap<u32, Vec<String>>>,
+    /// with the IDs and roles the item named them by. An HTML source's tags
+    /// name only these (PR #124 review 1 and 2.3).
+    pub(crate) html_scopes:
+        BTreeMap<u32, BTreeMap<u32, signxline_core::from_template::ItemRecipient>>,
 }
 
 impl Used {
@@ -414,9 +415,7 @@ async fn resolve_once(
         };
         let scope = scope
             .iter()
-            .filter_map(|(new, names)| {
-                Some((caller_id(new).ok()?, names.iter().cloned().collect()))
-            })
+            .filter_map(|(new, named)| Some((caller_id(new).ok()?, named.clone())))
             .collect();
         used.html_scopes.insert(document_id, scope);
     }

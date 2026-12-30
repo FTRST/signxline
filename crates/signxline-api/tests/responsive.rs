@@ -21,6 +21,8 @@ on_both_databases! {
     html_definitions_answer_the_source_as_sent,
     put_documents_reads_html_sources,
     an_html_source_is_laid_out_and_stored,
+    a_composite_marker_keeps_its_own_signer,
+    a_composite_source_names_the_role_its_item_gave,
 }
 
 const CREATE: &str = "Envelopes_PostEnvelopes";
@@ -312,13 +314,21 @@ async fn tabs_of(e: &Env, token: &str, id: EnvelopeId) -> Value {
 }
 
 async fn reflow_of(e: &Env, id: EnvelopeId) -> Option<signxline_store::StoredReflow> {
+    reflow_of_document(e, id, 1).await
+}
+
+async fn reflow_of_document(
+    e: &Env,
+    id: EnvelopeId,
+    document: u32,
+) -> Option<signxline_store::StoredReflow> {
     let mut tx = e.store.begin().await.unwrap();
     let got = tx
         .document_reflow(
             e.a.id,
             &e.admin_viewer(),
             id,
-            1,
+            document,
             signxline_store::EnvelopeKind::Envelope,
         )
         .await
@@ -1350,6 +1360,169 @@ async fn a_composite_source_names_its_own_items_recipients() {
     assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
     assert!(
         got.1["message"].as_str().unwrap().contains("recipientId"),
+        "{}",
+        got.1
+    );
+}
+
+/// The recipient IDs of the spots of `document`'s resolved document, and
+/// the role names the document shows for them.
+async fn spot_roles(e: &Env, id: EnvelopeId, document: u32) -> Vec<(String, String)> {
+    let stored = reflow_of_document(e, id, document)
+        .await
+        .expect("the resolved document");
+    let stored: Value = serde_json::from_slice(&stored.document).unwrap();
+    let roles = stored["filled"]["roles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    stored["spots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let rid = s["recipientId"].as_str().unwrap().to_owned();
+            let name = roles
+                .iter()
+                .find(|r| r["id"] == rid.as_str())
+                .map(|r| r["name"].as_str().unwrap().to_owned())
+                .unwrap_or_default();
+            (rid, name)
+        })
+        .collect()
+}
+
+/// PR #124 review 2, finding 2: a marker's tab carries the envelope's
+/// recipient ID once the items' recipients are renumbered, so it is looked
+/// up by that ID, not by the item's.
+async fn a_composite_marker_keeps_its_own_signer() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let signer = |n: u32, id: u32, role: &str| {
+        let mut s = person(id, 1);
+        s["name"] = json!(format!("Person {n}"));
+        s["email"] = json!(format!("person{n}@example.test"));
+        s["roleName"] = json!(role);
+        s
+    };
+    let item = |n: u32, signers: Vec<Value>| {
+        json!({
+            "document": {"documentId": "1", "name": format!("Doc {n}"),
+                "htmlDefinition": {"source": "<p>Sign {{\"tabLabel\": \"here\"}}</p>"}},
+            "inlineTemplates": [{"sequence": "1", "recipients": {"signers": signers}}],
+        })
+    };
+    let here = || json!({"signHereTabs": [{"documentId": "1", "tabLabel": "here"}]});
+    let with_tab = |mut s: Value| {
+        s["tabs"] = here();
+        s
+    };
+    // Two items, each with its own signer "1": one alone was accepted, both
+    // were refused.
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [
+            item(1, vec![with_tab(signer(1, 1, "Signer"))]),
+            item(2, vec![with_tab(signer(2, 1, "Signer"))]),
+        ],
+    });
+    let got = create(&e, &token, &body).await;
+    let id = envelope_id(&got);
+    let signs = signs_by_name(&e, &token, id).await;
+    assert_eq!(signs["Person 1"], vec!["1".to_owned()], "{signs:?}");
+    assert_eq!(signs["Person 2"], vec!["2".to_owned()], "{signs:?}");
+    assert_eq!(
+        spot_roles(&e, id, 2).await,
+        vec![("2".into(), "Signer".into())]
+    );
+    // The second item's IDs swap: its "2" is Person 1 (the envelope's 1)
+    // and its "1" is Person 3 (the envelope's 2). The marker is Person 3's,
+    // and so is its spot, with Person 3's role.
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [
+            item(1, vec![with_tab(signer(1, 1, "Buyer"))]),
+            item(2, vec![with_tab(signer(3, 1, "Witness")), signer(1, 2, "Buyer")]),
+        ],
+    });
+    let got = create(&e, &token, &body).await;
+    let id = envelope_id(&got);
+    let signs = signs_by_name(&e, &token, id).await;
+    assert_eq!(signs["Person 1"], vec!["1".to_owned()], "{signs:?}");
+    assert_eq!(signs["Person 3"], vec!["2".to_owned()], "{signs:?}");
+    assert_eq!(
+        spot_roles(&e, id, 2).await,
+        vec![("2".into(), "Witness".into())]
+    );
+}
+
+/// PR #124 review 2, finding 3: a tag's role is matched against the role
+/// its item gave, also when another item gave the same person another role.
+async fn a_composite_source_names_the_role_its_item_gave() {
+    let e = env().await;
+    let token = e.token_a(&e.sender_a).await;
+    let item = |n: u32, role: &str, tag_role: &str| {
+        let mut signer = person(1, 1);
+        signer["roleName"] = json!(role);
+        json!({
+            "document": {"documentId": "1", "name": format!("Doc {n}"),
+                "htmlDefinition": {"source": format!(
+                    "<p>Sign <ds-signature data-ds-role=\"{tag_role}\"></ds-signature></p>")}},
+            "inlineTemplates": [{"sequence": "1", "recipients": {"signers": [signer]}}],
+        })
+    };
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [item(1, "Buyer", "Buyer"), item(2, "Tenant", "Tenant")],
+    });
+    let got = create(&e, &token, &body).await;
+    let id = envelope_id(&got);
+    let signs = signs_by_name(&e, &token, id).await;
+    assert_eq!(
+        signs["Person 1"],
+        vec!["1".to_owned(), "2".to_owned()],
+        "{signs:?}"
+    );
+    assert_eq!(
+        spot_roles(&e, id, 1).await,
+        vec![("1".into(), "Buyer".into())]
+    );
+    assert_eq!(
+        spot_roles(&e, id, 2).await,
+        vec![("1".into(), "Tenant".into())]
+    );
+    // The envelope's role for the person is the first item's, but the
+    // second item never gave it.
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [item(1, "Buyer", "Buyer"), item(2, "Tenant", "Buyer")],
+    });
+    let got = create(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert!(
+        got.1["message"].as_str().unwrap().contains("roleName"),
+        "{}",
+        got.1
+    );
+    // Nor when the second item gave the person no role at all.
+    let mut second = item(2, "Tenant", "Buyer");
+    second["inlineTemplates"][0]["recipients"]["signers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("roleName");
+    let body = json!({
+        "emailSubject": "Composite",
+        "status": "created",
+        "compositeTemplates": [item(1, "Buyer", "Buyer"), second],
+    });
+    let got = create(&e, &token, &body).await;
+    assert_eq!(got.0, StatusCode::BAD_REQUEST, "{}", got.1);
+    assert!(
+        got.1["message"].as_str().unwrap().contains("roleName"),
         "{}",
         got.1
     );

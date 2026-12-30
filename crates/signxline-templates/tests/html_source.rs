@@ -22,6 +22,7 @@ fn signer(id: &str, role: &str) -> HtmlRecipient {
         role_name: Some(role.into()),
         signer: true,
         names: None,
+        roles: None,
     }
 }
 
@@ -433,6 +434,7 @@ fn field_recipients() {
         role_name: Some("Copy".into()),
         signer: false,
         names: None,
+        roles: None,
     };
     let p = problems(read_html(
         "<ds-signature data-ds-role=\"Copy\"></ds-signature>",
@@ -830,4 +832,53 @@ fn styles_read_as_css_reads_them() {
     shown("<p style=\"/* display:none */ color:red\">x</p>");
     shown("<p style=\"font-family:'a;display:none'\">x</p>");
     shown("<p style=\"font-size:small;opacity:0.5;font-size:12pt\">x</p>");
+}
+
+/// PR #124 review 2, finding 4: an unquoted `url(…)` takes its quotes as
+/// text, comments count inside brackets, a line break ends a string, and a
+/// style with a quote, comment or bracket never closed can't be read.
+#[test]
+fn styles_are_tokenized_as_css_tokenizes_them() {
+    for style in [
+        "background:url(a'b);display:none",
+        "background:URL( a\"b );display:none",
+        "color:rgb(/*'*/0,0,0);display:none",
+        "background:url('a)b');display:none",
+    ] {
+        refused(
+            &format!(
+                "<p style=\"{}\">Additional fee</p>",
+                style.replace('"', "&quot;")
+            ),
+            "The style display: none",
+        );
+    }
+    // A line break ends a string unclosed.
+    for style in [
+        "font-family:'x\n;display:none",
+        "font-family:'a\nb';color:red",
+        "font-family:&quot;x\r;display:none",
+        "font-family:'x",
+        "color:rgb(0,0,0",
+        "color:red;/* display:none",
+        "background:url(a",
+        "color:rgb(0,0,0];display:none",
+        "color:red)",
+        "grid-area:[a;display:none",
+        "x:{a;display:none",
+    ] {
+        refused(
+            &format!("<p style=\"{style}\">Additional fee</p>"),
+            "never closed",
+        );
+    }
+    // A function whose name ends in "url" isn't a URL, so its quote opens a
+    // string; `url("…")` is a function like any other.
+    refused(
+        "<p style=\"x:myurl(a'b);display:none\">x</p>",
+        "never closed",
+    );
+    shown("<p style=\"background:url('a;b');color:red\">x</p>");
+    shown("<p style=\"background:url(a/*b*/c);color:red\">x</p>");
+    shown("<p style=\"font-family:'a)b';color:rgb(0,0,0)\">x</p>");
 }

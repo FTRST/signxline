@@ -71,6 +71,10 @@ pub struct HtmlRecipient {
     /// composite item's own IDs for its recipients.
     #[serde(default)]
     pub names: Option<Vec<String>>,
+    /// The roles `data-ds-role` names it by, when not `role_name`: a
+    /// composite item's own roles for its recipients.
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
 }
 
 impl HtmlRecipient {
@@ -78,6 +82,13 @@ impl HtmlRecipient {
         match &self.names {
             Some(names) => names.iter().any(|n| n == id),
             None => self.id == id,
+        }
+    }
+
+    fn has_role(&self, role: &str) -> bool {
+        match &self.roles {
+            Some(roles) => roles.iter().any(|r| r == role),
+            None => self.role_name.as_deref() == Some(role),
         }
     }
 }
@@ -829,52 +840,94 @@ const FONT_SIZE_WORDS: &[&str] = &[
     "revert-layer",
 ];
 
-/// The declarations of an inline style, as CSS reads them: comments are
-/// dropped, but not inside a quoted string or `url(…)`, and a `;` there
-/// doesn't end a declaration.
-fn declarations(style: &str) -> Vec<String> {
+/// The declarations of an inline style, split on the `;`s that end one,
+/// as CSS tokenizes them: comments go wherever they are outside a string
+/// and an unquoted `url(…)`, whose quotes and comments are its own text. A
+/// line break ends a string. `None` when a string, comment, `url(…)` or
+/// bracket is never closed or a bracket is closed by another kind: such a
+/// style can't be read the way a browser reads it (PR #124 review 2.4).
+fn declarations(style: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = style.chars().collect();
     let mut out = vec![String::new()];
-    let mut chars = style.chars().peekable();
-    let mut quote = None::<char>;
-    let mut parens = 0usize;
-    while let Some(c) = chars.next() {
+    let mut open = Vec::<char>::new();
+    let mut i = 0;
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii();
+    while i < chars.len() {
+        let c = chars[i];
         let cur = out.last_mut().expect("never empty");
-        if let Some(q) = quote {
-            cur.push(c);
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
+        i += 1;
         match c {
             '"' | '\'' => {
-                quote = Some(c);
-                cur.push(c)
-            }
-            '(' => {
-                parens += 1;
-                cur.push(c)
-            }
-            ')' => {
-                parens = parens.saturating_sub(1);
-                cur.push(c)
-            }
-            '/' if parens == 0 && chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut last = ' ';
-                for c in chars.by_ref() {
-                    if last == '*' && c == '/' {
+                cur.push(c);
+                loop {
+                    let next = *chars.get(i)?;
+                    i += 1;
+                    if matches!(next, '\n' | '\r' | '\x0c') {
+                        return None;
+                    }
+                    cur.push(next);
+                    if next == c {
                         break;
                     }
-                    last = c;
+                }
+            }
+            '/' if chars.get(i) == Some(&'*') => {
+                i += 1;
+                loop {
+                    if chars.get(i)? == &'*' && chars.get(i + 1) == Some(&'/') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
                 }
                 cur.push(' ')
             }
-            ';' if parens == 0 => out.push(String::new()),
+            '(' if i >= 4
+                && chars[i - 4..i - 1]
+                    .iter()
+                    .collect::<String>()
+                    .eq_ignore_ascii_case("url")
+                && (i == 4 || !ident(chars[i - 5])) =>
+            {
+                cur.push(c);
+                let mut j = i;
+                while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                if matches!(chars.get(j), Some('"' | '\'')) {
+                    // `url("…")` is a function like any other.
+                    open.push(')');
+                    continue;
+                }
+                // An unquoted URL runs to its `)`, quotes and all.
+                loop {
+                    let next = *chars.get(i)?;
+                    i += 1;
+                    cur.push(next);
+                    if next == ')' {
+                        break;
+                    }
+                }
+            }
+            '(' | '[' | '{' => {
+                open.push(match c {
+                    '(' => ')',
+                    '[' => ']',
+                    _ => '}',
+                });
+                cur.push(c)
+            }
+            ')' | ']' | '}' => {
+                if open.pop() != Some(c) {
+                    return None;
+                }
+                cur.push(c)
+            }
+            ';' if open.is_empty() => out.push(String::new()),
             _ => cur.push(c),
         }
     }
-    out
+    open.is_empty().then_some(out)
 }
 
 /// Drop hard breaks at the ends of a heading's lines.
@@ -1100,7 +1153,9 @@ impl Reader<'_> {
             );
         }
         let tab = &self.tabs[index];
-        let Some(role) = self.recipient_by_id(&tab.recipient_id, path) else {
+        // A marker's tab already carries the envelope's recipient ID, not
+        // the item's (PR #124 review 2.2).
+        let Some(role) = self.recipient_by_id(&tab.recipient_id, path, true) else {
             return;
         };
         self.out_tabs.push(HtmlTab {
@@ -1147,9 +1202,15 @@ impl Reader<'_> {
         flow.spot(spot);
     }
 
-    /// The role of recipient `id`, added to the document's roles.
-    fn recipient_by_id(&mut self, id: &str, path: &str) -> Option<String> {
-        let Some(r) = self.recipients.iter().find(|r| r.named(id)) else {
+    /// The role of recipient `id`, added to the document's roles: `id` is
+    /// the envelope's ID when `own`, otherwise one the source's tags name it
+    /// by (a composite item's own ID).
+    fn recipient_by_id(&mut self, id: &str, path: &str, own: bool) -> Option<String> {
+        let found = self
+            .recipients
+            .iter()
+            .find(|r| if own { r.id == id } else { r.named(id) });
+        let Some(r) = found else {
             self.problems.add(
                 path,
                 Code::Reference,
@@ -1442,8 +1503,16 @@ impl Reader<'_> {
             );
             return false;
         }
+        let Some(declarations) = declarations(style) else {
+            self.problems.add(
+                path,
+                Code::Invalid,
+                "A style attribute with a quote, comment or bracket that is never closed can't be read.",
+            );
+            return false;
+        };
         let mut ok = true;
-        for d in declarations(style) {
+        for d in declarations {
             let Some((prop, value)) = d.split_once(':') else {
                 continue;
             };
@@ -1614,12 +1683,12 @@ impl Reader<'_> {
                 );
                 None
             }
-            (None, Some(id)) => self.recipient_by_id(id, path),
+            (None, Some(id)) => self.recipient_by_id(id, path, false),
             (Some(role), None) => {
                 let found: Vec<_> = self
                     .recipients
                     .iter()
-                    .filter(|r| r.role_name.as_deref() == Some(role))
+                    .filter(|r| r.has_role(role))
                     .cloned()
                     .collect();
                 match &found[..] {
