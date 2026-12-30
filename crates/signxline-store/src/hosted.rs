@@ -30,6 +30,16 @@ pub struct AccountUsage {
     pub stored_bytes: i64,
 }
 
+#[derive(Default)]
+pub struct AccountMetrics {
+    pub envelopes: i64,
+    pub recipients: i64,
+    pub users: i64,
+    pub storage: i64,
+    pub level: Option<String>,
+    pub limits: BTreeMap<String, Option<u32>>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuspensionLevel {
     Sending,
@@ -68,6 +78,7 @@ pub(crate) fn month(day: Date) -> String {
 
 #[async_trait::async_trait]
 pub trait HostedTx: Send {
+    async fn account_metrics(&mut self) -> Result<BTreeMap<AccountId, AccountMetrics>, StoreError>;
     async fn hosted_accounts(&mut self) -> Result<Vec<AccountId>, StoreError> {
         Err(StoreError::Db("Account listing unavailable".into()))
     }
@@ -204,6 +215,39 @@ macro_rules! hosted_tx {
 
             #[async_trait::async_trait]
             impl HostedTx for $tx {
+                async fn account_metrics(&mut self) -> Result<BTreeMap<AccountId, AccountMetrics>, StoreError> {
+                    let rows = sqlx::query("SELECT a.id, s.level,
+                        CAST(coalesce(m.n,0) AS BIGINT) AS envelopes,
+                        CAST(coalesce(d.n,0) AS BIGINT) AS recipients,
+                        coalesce(u.n,0)+coalesce(i.n,0) AS users,
+                        CAST(coalesce(b.n,0) AS BIGINT) AS storage
+                        FROM account a
+                        LEFT JOIN account_suspension s ON s.account_id=a.id
+                        LEFT JOIN (SELECT account_id,sum(envelopes) n FROM account_month GROUP BY account_id) m ON m.account_id=a.id
+                        LEFT JOIN (SELECT account_id,sum(recipients) n FROM account_day GROUP BY account_id) d ON d.account_id=a.id
+                        LEFT JOIN (SELECT account_id,count(*) n FROM membership WHERE status='active' GROUP BY account_id) u ON u.account_id=a.id
+                        LEFT JOIN (SELECT account_id,count(*) n FROM invitation WHERE user_id IS NULL AND closed_at IS NULL GROUP BY account_id) i ON i.account_id=a.id
+                        LEFT JOIN (SELECT account_id,sum(size) n FROM blob GROUP BY account_id) b ON b.account_id=a.id")
+                        .fetch_all(&mut *self.tx).await?;
+                    let mut accounts = BTreeMap::new();
+                    for r in rows {
+                        accounts.insert(crate::time_text::id(r.try_get("id")?)?, AccountMetrics {
+                            envelopes:r.try_get("envelopes")?, recipients:r.try_get("recipients")?,
+                            users:r.try_get("users")?, storage:r.try_get("storage")?,
+                            level:r.try_get("level")?, limits:BTreeMap::new(),
+                        });
+                    }
+                    let limits: Vec<(String,String,Option<i64>)> = sqlx::query_as(
+                        "SELECT account_id,field,value FROM account_quota").fetch_all(&mut *self.tx).await?;
+                    for (id,field,value) in limits {
+                        let id: AccountId = crate::time_text::id(&id)?;
+                        if let Some(account) = accounts.get_mut(&id) {
+                            account.limits.insert(field,value.map(u32_from_db).transpose()?);
+                        }
+                    }
+                    Ok(accounts)
+                }
+
                 async fn hosted_accounts(&mut self) -> Result<Vec<AccountId>, StoreError> {
                     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM account ORDER BY id")
                         .fetch_all(&mut *self.tx)

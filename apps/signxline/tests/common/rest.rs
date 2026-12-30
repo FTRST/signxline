@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use signxline::config::Config;
-use signxline::server::router;
+use signxline::server::{api_state, router_with};
 use signxline::{App, Boot, bootstrap};
 use signxline_core::{IntegrationKeyId, UserId};
 use signxline_oauth::{AccessClaims, SystemClock, TokenKeys, random, token};
@@ -19,6 +19,7 @@ pub struct Rest {
     _dir: tempfile::TempDir,
     pub app: Arc<App>,
     http: Router,
+    pub state: Arc<signxline_api::ApiState>,
     pub owner: Account,
     pub account: signxline_core::AccountId,
     pub admin: UserId,
@@ -81,9 +82,11 @@ pub async fn rest(change: impl FnOnce(&mut Config)) -> Rest {
         accounts: vec![account],
     };
     let token = token::issue(&keys.signer().await.unwrap(), &claims).unwrap();
+    let state = api_state(&app, &super::render_setup());
     Rest {
         _dir: dir,
-        http: router(app.clone(), &super::render_setup()),
+        http: router_with(app.clone(), state.clone()),
+        state,
         app,
         owner,
         account,

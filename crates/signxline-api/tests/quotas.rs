@@ -202,6 +202,7 @@ async fn calls(field: &str, header: &str, code: &str) {
         .await
     };
     assert!(!get().await.1.contains_key(header));
+    assert_eq!(e.api.api_calls()[&e.a.id], 1);
     set(&e, field, Some(1)).await;
     let (s, h, b) = get().await;
     assert_eq!(s, 200);
@@ -211,6 +212,7 @@ async fn calls(field: &str, header: &str, code: &str) {
     assert!(v.get("seatsAllowed").is_none());
     let (s, h, b) = get().await;
     assert_eq!(s, 429);
+    assert_eq!(e.api.api_calls()[&e.a.id], 3);
     assert_eq!(
         serde_json::from_slice::<Value>(&b).unwrap()["errorCode"],
         code
@@ -232,6 +234,7 @@ async fn calls(field: &str, header: &str, code: &str) {
     assert_eq!(get().await.0, 200);
     set(&e, field, Some(0)).await;
     assert_eq!(get().await.0, 429);
+    assert_eq!(e.api.api_calls()[&e.a.id], 5);
 }
 async fn submit(e: &Env, token: &str, n: usize) -> serde_json::Value {
     let tab = json!({

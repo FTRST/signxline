@@ -1914,6 +1914,7 @@ forward_tx! { HostedTx,
     users_in_use(account: AccountId) -> Result<i64, StoreError>;
     usage(account: AccountId, day: time::Date) -> Result<signxline_store::AccountUsage, StoreError>;
     suspension(account: AccountId) -> Result<Option<signxline_store::Suspension>, StoreError>;
+    account_metrics() -> Result<std::collections::BTreeMap<AccountId, signxline_store::AccountMetrics>, StoreError>;
     set_suspension(lock: &RightsLock, value: Option<&signxline_store::Suspension>) -> Result<(), StoreError>;
     insert_signup(row: &signxline_store::Signup) -> Result<(), StoreError>;
     signup(token_hash: [u8; 32]) -> Result<Option<signxline_store::Signup>, StoreError>;
