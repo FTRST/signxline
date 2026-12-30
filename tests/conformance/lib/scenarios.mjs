@@ -904,7 +904,7 @@ async function templates(number, call, api, made, browser, language, returnUrl) 
     same("shown to signer", seen.values, { ...values, list: "Green" });
     const form = formValues(await api.get(path + "/form_data"));
     // No example gives the number, so the signer types it.
-    for (const [name, value] of Object.entries({ ...values, numericalCurrency: "10.00" })) {
+    for (const [name, value] of Object.entries({ ...values, numericalCurrency: "$10.00" })) {
       same("signed " + name, form.filter(f => f.name === name).map(f => f.value), [value]);
     }
   }

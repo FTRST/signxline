@@ -524,7 +524,7 @@ test("the values must reach storage, the signer and the signed form", async () =
       tabs.textTabs.push({ tabLabel: "added text field", documentId: "1", pageNumber: "1",
         xPosition: "280", yPosition: "172", value: values["added text field"] });
     }
-    const formData = Object.entries({ ...values, numericalCurrency: "10.00" }).map(([name, value]) => ({ name, value }));
+    const formData = Object.entries({ ...values, numericalCurrency: "$10.00" }).map(([name, value]) => ({ name, value }));
     const api = { get: async path => ({
       "recipients?include_tabs=true": recipients,
       custom_fields: { textCustomFields: [{ name: "app metadata item", value: "1234567" }] },

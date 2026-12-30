@@ -37,7 +37,8 @@ async function templateFields(page, values, seen) {
   for (const field of await page.locator('input[type="radio"]:required:visible').all()) {
     if (await field.evaluate(f => f.validity.valueMissing)) await field.check();
   }
-  for (const field of await page.locator('input[inputmode="decimal"]:required:visible').all()) {
+  // The number is optional and no example gives it. Typed here, it has to arrive.
+  for (const field of await page.locator('input[inputmode="decimal"]:visible').all()) {
     if (!await field.inputValue()) await field.fill("10");
   }
 }
