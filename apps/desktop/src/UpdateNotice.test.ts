@@ -411,7 +411,9 @@ describe("errors of the commands", () => {
       throw "not allowed";
     };
     await press(texts.check);
-    expect(invoke).toHaveBeenCalledWith("page_error", { text: "not allowed" });
+    expect(invoke).toHaveBeenCalledWith("page_error", {
+      text: "unknown at check_for_update",
+    });
     expect(button(texts.check).getAttribute("aria-disabled")).toBe("false");
   });
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { createApp } from "vue";
-import { logError, type DocumentView, type Notice, type Placed, type UpdateState } from "./api";
+import { reportError, type DocumentView, type Notice, type Placed, type UpdateState } from "./api";
 import App from "./App.vue";
 import { strings } from "./strings";
 import { enter, later, openView, signatureField, textField, textValue } from "./test/document";
@@ -205,7 +205,7 @@ describe("the page", () => {
     await settle();
     expect(alert.textContent).toBe(strings.loadFailed);
     expect(box.disabled).toBe(true);
-    expect(calls("page_error")).toEqual([{ text: "refused" }]);
+    expect(calls("page_error")).toEqual([{ text: "unknown at app_info or get_settings" }]);
   });
 });
 
@@ -2013,38 +2013,93 @@ describe("the document", () => {
 });
 
 describe("a logged error", () => {
-  const place = "[address or path]";
+  const FRAMES =
+    "run@tauri://localhost/assets/index-B_x1.js:1:23\nrun@tauri://localhost/assets/b.js:4:5";
+  // So it is in the web view of Windows, after the name and the message.
+  const LINES = `    at <anonymous>
+    at run (http://tauri.localhost/assets/index-B_x1.js:1:23)
+    at run (http://tauri.localhost/assets/b.js:4:5)`;
+
+  function withStack<E extends Error>(error: E, stack: string | undefined): E {
+    error.stack = stack;
+    return error;
+  }
+
+  const logged = () => calls("page_error").map((args) => args?.text);
 
   test.each([
-    ["can't load https://example.com/private.js now", `can't load ${place}`],
-    ["can't load tauri://localhost/a", `can't load ${place}`],
-    ["can't load blob:tauri://localhost/a", `can't load ${place}`],
-    ["can't load data:text/html,private", `can't load ${place}`],
-    ["can't open /home/anna/My contract.pdf", `can't open ${place}`],
-    ["can't open '/a/b'", `can't open '${place}`],
-    ["/a/b: not found", place],
-    ["can't open C:\\Users\\Anna\\My contract.pdf", `can't open ${place}`],
-    ["can't open c:/Users/Anna", `can't open ${place}`],
-    ["can't open \\\\server\\share\\a", `can't open ${place}`],
-    ["first line\n/a/b\nlast line", `first line\n${place}`],
-    ["https://example.com/a and /b/c", place],
-    // Nothing to replace.
-    ["read and/or write failed: 1 / 2", "read and/or write failed: 1 / 2"],
-    ["TypeError: a is undefined", "TypeError: a is undefined"],
-  ])("has no address and no path: %j", async (text, expected) => {
-    await logError(text);
-    expect(calls("page_error")).toEqual([{ text: expected }]);
-
-    // The same in the message of an error. The place in the code stays.
-    const error = new Error(text);
-    error.stack = "run@tauri://localhost/assets/index.js:1:23";
-    await logError(error);
-    expect(calls("page_error")[1]).toEqual({ text: `Error: ${expected} (index.js:1:23)` });
+    "secret-text",
+    "can't load https://example.com/private.js now",
+    "can't load tauri://localhost/a",
+    "can't load blob:tauri://localhost/a",
+    "can't load data:text/html,private",
+    "can't open /home/anna/My contract.pdf",
+    "can't open '/a/b'",
+    "/a/b: not found",
+    "can't open C:\\Users\\Anna\\My contract.pdf",
+    "can't open c:/Users/Anna",
+    "can't open \\\\server\\share\\a",
+    "first line\n/a/b\nlast line",
+    "https://example.com/a and /b/c",
+    "read and/or write failed: 1 / 2",
+    "TypeError: a is undefined",
+    // Like a place in the bundle.
+    "at /assets/secret.js:1:2",
+    "x".repeat(1_000_000),
+  ])("has its kind and its place, but no text: sample %#", async (text) => {
+    await reportError(text, "command");
+    await reportError(withStack(new Error(text), FRAMES), "command");
+    await reportError(withStack(new TypeError(text), `TypeError: ${text}\n${LINES}`), "command");
+    // The stack still has the message of before.
+    for (const message of ["", "other", "/assets/other.js:3:4"]) {
+      for (const stack of [`Error: ${text}\n${LINES}`, `Error: ${text}`]) {
+        const changed = withStack(new Error(text), stack);
+        changed.message = message;
+        await reportError(changed, "command");
+      }
+    }
+    expect(logged()).toEqual([
+      "unknown at command",
+      "Error at index-B_x1.js:1:23",
+      "TypeError at index-B_x1.js:1:23",
+      ...Array(6).fill("Error at command"),
+    ]);
   });
 
-  test("is cut before it is searched", async () => {
-    await logError("x".repeat(1_000_000));
-    expect(calls("page_error")).toEqual([{ text: "x".repeat(1000) }]);
+  test("a message that was cut at a line break doesn't give the rest of it away", async () => {
+    const text = "first line\n/assets/secret.js:1:2";
+    const error = withStack(new Error(text), `Error: ${text}\n${LINES}`);
+    error.message = "first line";
+    await reportError(error, "command");
+    expect(logged()).toEqual(["Error at command"]);
+  });
+
+  test("without a message, it has its place too", async () => {
+    await reportError(withStack(new Error(), `Error\n${LINES}`), "command");
+    expect(logged()).toEqual(["Error at index-B_x1.js:1:23"]);
+  });
+
+  test("without a place in the bundle, it has the name of where it was caught", async () => {
+    for (const stack of [undefined, "", "run@file:///home/anna/secret-text.js:1:2"]) {
+      await reportError(withStack(new RangeError("secret-text"), stack), "command");
+    }
+    expect(logged()).toEqual(Array(3).fill("RangeError at command"));
+  });
+
+  test.each([null, undefined, 1, { content: "secret-text" }])("%j is unknown", async (value) => {
+    await reportError(value, "command");
+    expect(logged()).toEqual(["unknown at command"]);
+  });
+
+  test("one that can't be described is no other error", async () => {
+    const error = new Error("secret-text");
+    Object.defineProperty(error, "stack", {
+      get: () => {
+        throw new Error("secret-text");
+      },
+    });
+    await reportError(error, "command");
+    expect(calls("page_error")).toEqual([]);
   });
 });
 
@@ -2086,21 +2141,24 @@ describe("the start", () => {
       return added[0]?.text;
     };
 
-    const place = /^TypeError: broken \(App\.test\.ts:\d+:\d+\)$/;
     const error = new TypeError("broken");
-    expect(await reported("error", { error, message: "unused" })).toMatch(place);
-    expect(await reported("error", { error: null, message: "only text" })).toBe("only text");
-    expect(await reported("unhandledrejection", { reason: error })).toMatch(place);
-    expect(await reported("unhandledrejection", { reason: "refused" })).toBe("refused");
+    expect(await reported("error", { error, message: "unused" })).toBe("TypeError at window error");
+    expect(await reported("error", { error: null, message: "only text" })).toBe(
+      "unknown at window error",
+    );
+    expect(await reported("unhandledrejection", { reason: error })).toBe(
+      "TypeError at unhandled rejection",
+    );
+    expect(await reported("unhandledrejection", { reason: "refused" })).toBe(
+      "unknown at unhandled rejection",
+    );
     const reason = { content: "private" };
-    expect(await reported("unhandledrejection", { reason })).toBe("not an error but: object");
+    expect(await reported("unhandledrejection", { reason })).toBe("unknown at unhandled rejection");
 
     const violation = (blockedURI: string) =>
       reported("securitypolicyviolation", { effectiveDirective: "script-src-elem", blockedURI });
-    expect(await violation("inline")).toBe("content policy: script-src-elem blocked inline");
-    expect(await violation("https://example.com/private.js")).toBe(
-      "content policy: script-src-elem blocked an address",
-    );
+    expect(await violation("inline")).toBe("csp script-src-elem");
+    expect(await violation("https://example.com/private.js")).toBe("csp script-src-elem");
 
     // A report that fails isn't reported. Vitest fails on an unhandled rejection.
     answers.page_error = refuse;
@@ -2123,6 +2181,6 @@ describe("the start", () => {
     await settle();
     expect(shown).toHaveBeenCalled();
     expect(calls("page_error")).toHaveLength(1);
-    expect(calls("page_error")[0]?.text).toMatch(/^Error: broken setup/);
+    expect(calls("page_error")[0]?.text).toBe("Error at component");
   });
 });

@@ -15,9 +15,9 @@ import {
   getDocument,
   getSettings,
   knownError,
-  logError,
   openDocument,
   openDropped,
+  reportError,
   sealKey as getSealKey,
   setAutoCheck,
   watch as watchNotices,
@@ -58,7 +58,7 @@ onMounted(async () => {
     loaded.value = true;
   } catch (reason) {
     // These two can't fail in a working app, so the log must have it.
-    void logError(reason);
+    void reportError(reason, "app_info or get_settings");
     error.value = strings.loadFailed;
   }
 });
@@ -218,7 +218,7 @@ const hasDialog = computed(() => question.value !== undefined || openDialogs.val
 
 onMounted(async () => {
   // This can't fail in a working app either.
-  watchNotices(onNotice).catch(logError);
+  watchNotices(onNotice).catch((reason) => reportError(reason, "watch"));
   readSealKey();
   // A page that was loaded again has lost the document, but the app hasn't.
   const isAnswered = await show();

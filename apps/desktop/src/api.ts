@@ -366,49 +366,43 @@ export function knownError<E extends { kind: string }>(
   command: string,
 ): E | undefined {
   if (typeof error === "object" && error !== null && "kind" in error) return error as E;
-  void logError(`${command} failed without a known error`);
+  void report(`${command} failed without a known error`);
   return undefined;
 }
 
-// Writes an error to the app's log. Never fails: an error in here would be
-// reported too, and so on without end.
-export async function logError(error: unknown): Promise<void> {
+// Writes to the app's log what kind of error there was, and where in the code. Never its
+// text, which could quote something of a document. `where` is a name from the code, for an
+// error that doesn't say its place.
+export function reportError(error: unknown, where: string): Promise<void> {
+  return send(() => {
+    if (!(error instanceof Error)) return `unknown at ${where}`;
+    return `${error.constructor.name} at ${placeOf(error) ?? where}`;
+  });
+}
+
+// Only for a text from the code or a name that the web view has, never for what an error says.
+export function report(text: string): Promise<void> {
+  return send(() => text);
+}
+
+// Never fails: an error in here would be reported too, and so on without end.
+async function send(text: () => string): Promise<void> {
   try {
-    await pageError(describe(error));
+    await pageError(text());
   } catch {
     // There is nowhere else to report it.
   }
 }
 
-// The name, the message and the first place in the code, as a file name without
-// its folder. Of other values only text is used, because an object could hold
-// anything.
-function describe(error: unknown): string {
-  if (error instanceof Error) {
-    const place = error.stack?.match(/[^/\\()\s@]+:\d+:\d+/)?.[0];
-    const text = withoutPlaces(`${error.name}: ${error.message}`);
-    return `${text}${place ? ` (${place})` : ""}`;
+// The first place in the app's bundle, as a file name without its folder.
+function placeOf({ name, message, stack = "" }: Error): string | undefined {
+  let frames = stack;
+  // On Windows, the stack begins with the name and the message, which could look like a
+  // place. If one of them was changed since, nobody knows where the frames begin.
+  if (stack.startsWith(`${name}:`) || /^ {4}at /m.test(stack)) {
+    const head = message ? `${name}: ${message}\n` : `${name}\n`;
+    if (!stack.startsWith(`${head}    at `)) return undefined;
+    frames = stack.slice(head.length);
   }
-  return typeof error === "string" ? withoutPlaces(error) : `not an error but: ${typeof error}`;
-}
-
-// Replaces the first address or path and everything after it. A path can have
-// spaces in it, so nobody can say where it ends.
-//
-// Plan 4.2, which opens documents, must look at this again: a file name without
-// a folder, or text of a document, is not recognised.
-function withoutPlaces(text: string): string {
-  const place = "[address or path]";
-  return (
-    text
-      // More isn't logged anyway, and the patterns are slow on a very long text.
-      .slice(0, 1000)
-      // Half a character at the cut, which the Rust side would refuse.
-      .replace(/[\uD800-\uDBFF]$/, "")
-      // scheme://…, data:…, blob:…, C:\…, C:/… and \\server\…
-      .replace(/(?:\b[a-z][a-z\d+.-]*:\/\/|\b(?:data|blob):\S|\b[a-z]:[\\/]|\\\\)[^]*/i, place)
-      // /…, but not the one in "and/or". No lookbehind, which older versions of
-      // macOS don't know.
-      .replace(/(^|[^\w/])\/\S[^]*/, `$1${place}`)
-  );
+  return frames.match(/\/assets\/([\w-]+\.js:\d+:\d+)/)?.[1];
 }

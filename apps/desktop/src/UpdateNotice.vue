@@ -13,8 +13,8 @@ import {
   checkForUpdate,
   getUpdateState,
   installUpdate,
-  logError,
   openDownloadPage,
+  reportError,
   type AppInfo,
   type UpdateInfo,
   type UpdateState,
@@ -126,7 +126,7 @@ function refresh(): Promise<UpdateState | undefined> {
       return now;
     } catch (error) {
       // Once, or there would be a line each second.
-      if (!failureLogged) void logError(error);
+      if (!failureLogged) void reportError(error, "get_update_state");
       failureLogged = true;
       return undefined;
     }
@@ -156,8 +156,9 @@ onBeforeUnmount(() => {
 
 // The state says what went wrong, and "busy" means that it shows something else
 // that runs. So only what isn't an UpdateError is left, and that is a bug.
-function logUnexpected(error: unknown) {
-  if (typeof error !== "object" || error === null || !("kind" in error)) void logError(error);
+function logUnexpected(error: unknown, command: string) {
+  if (typeof error === "object" && error !== null && "kind" in error) return;
+  void reportError(error, command);
 }
 
 async function check() {
@@ -169,7 +170,7 @@ async function check() {
   try {
     found = await checkForUpdate();
   } catch (error) {
-    logUnexpected(error);
+    logUnexpected(error, "check_for_update");
   }
   const now = await refresh();
   newest.value = found === null && now?.state === "idle";
@@ -194,7 +195,7 @@ async function install() {
     try {
       await installUpdate(shown.version);
     } catch (error) {
-      logUnexpected(error);
+      logUnexpected(error, "install_update");
     }
     await refresh();
   }
