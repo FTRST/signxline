@@ -15,6 +15,12 @@ const TAGS: Record<string, string> = {
   tableCell: "td",
 };
 
+/** The page's own words sit in the contract's language: mark them with the page's (WCAG 3.1.2). */
+function own(): { lang: string; dir: string } {
+  const root = document.documentElement;
+  return { lang: root.lang || "en", dir: root.dir || "ltr" };
+}
+
 function inline(node: Inline, field: Slot | undefined): VNode | string {
   if ("text" in node) {
     let out: VNode | string = node.text;
@@ -24,8 +30,10 @@ function inline(node: Inline, field: Slot | undefined): VNode | string {
     return out;
   }
   if ("break" in node) return h("br");
-  if ("field" in node) return h("span", { class: "spot", "data-field": node.field }, field?.({ id: node.field }));
-  return h("span", { class: "other" }, otherKind(node.other));
+  if ("field" in node) {
+    return h("span", { class: "spot", "data-field": node.field, ...own() }, field?.({ id: node.field }));
+  }
+  return h("span", { class: "other", ...own() }, otherKind(node.other));
 }
 
 // A header cell names its column in a row of header cells only; beside

@@ -123,6 +123,7 @@ const texts = {
   "reflow.textOf": "Text view of {document}",
   "reflow.other": "Field for another signer: {kind}",
   "reflow.field": "Field",
+  "reflow.table": "Table, scrolls sideways",
   "pages.next": "Next",
   "pages.finish": "Finish",
   "pages.save": "Please wait while we save your changes.",

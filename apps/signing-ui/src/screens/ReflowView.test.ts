@@ -214,3 +214,43 @@ test("coming back from simple mode focuses the field on the pages when the text 
   expect(town).toBeTruthy();
   expect(document.activeElement).toBe(town);
 });
+
+test("the page's own words keep the page's language inside a contract in another", async () => {
+  const { place } = await open(390, html(), { body: { reflow: { ...SETTINGS, blocks: BLOCKS, language: "he" } } });
+  const text = place.querySelector<HTMLElement>("[data-reflow='7'] .text")!;
+  expect(text.getAttribute("lang")).toBe("he");
+  expect(text.getAttribute("dir")).toBe("rtl");
+  for (const own of [text.querySelector(".other")!, text.querySelector('[data-field="Town"]')!]) {
+    expect(own.getAttribute("lang")).toBe("en");
+    expect(own.getAttribute("dir")).toBe("ltr");
+  }
+});
+
+test("a table wider than the screen takes the focus, with a role and a name", async () => {
+  const wide = vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("table") ? 900 : 300;
+  });
+  const narrow = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(300);
+  try {
+    const { place } = await open(390, html(), tree());
+    const box = place.querySelector<HTMLElement>("[data-reflow='7'] .table")!;
+    expect(box.tabIndex).toBe(0);
+    expect(box.getAttribute("role")).toBe("region");
+    expect(box.getAttribute("aria-label")).toBe("Table, scrolls sideways");
+    // Once it fits, it is no stop for the keyboard.
+    wide.mockReturnValue(300);
+    dispatchEvent(new Event("resize"));
+    expect(box.hasAttribute("tabindex")).toBe(false);
+    expect(box.hasAttribute("role")).toBe(false);
+  } finally {
+    wide.mockRestore();
+    narrow.mockRestore();
+  }
+});
+
+test("a table that fits is no stop for the keyboard", async () => {
+  const { place } = await open(390, html(), tree());
+  const box = place.querySelector<HTMLElement>("[data-reflow='7'] .table")!;
+  expect(box.hasAttribute("tabindex")).toBe(false);
+  expect(box.hasAttribute("role")).toBe(false);
+});

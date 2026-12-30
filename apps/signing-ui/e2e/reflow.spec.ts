@@ -63,3 +63,38 @@ for (const language of ["en", "de", "he"] as const) {
     }
   });
 }
+
+// PR #124 review, findings 5 and 9: the text view keeps what the PDF shows of a list's levels
+// and of a <pre>'s columns, and a wide table can be scrolled with the keyboard.
+test("lists keep their levels, <pre> its spaces, and a wide table scrolls by keyboard", async ({ page, server }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const cells = Array.from({ length: 12 }, (_, i) => `<td>Column${i}</td>`).join("");
+  const html = "<h1>Terms</h1><ul><li>Obligation<ul><li>Exception</li></ul></li><li>Second</li></ul>" +
+    "<pre>Item     Debit     Credit\nRent               500</pre>" +
+    `<table><tr>${cells}</tr></table><p><ds-signature></ds-signature></p>`;
+  await page.goto(await (await server.send({ html })).mail());
+  await review(page);
+  const text = page.locator("[data-reflow='1']");
+  const outer = text.locator("ul").first();
+  const inner = outer.locator("ul");
+  await expect(inner).toContainText("Exception");
+  const style = (el: typeof outer, name: string) => el.evaluate((e, n) => getComputedStyle(e).getPropertyValue(n), name);
+  expect(await style(outer, "list-style-type")).toBe("disc");
+  expect(await style(inner, "list-style-type")).toBe("circle");
+  // The exception sits further in than the obligation it belongs to.
+  const x = async (el: ReturnType<typeof text.locator>) => (await el.boundingBox())!.x;
+  expect(await x(inner.locator("li"))).toBeGreaterThan(await x(outer.locator("> li").first()));
+  // Both are announced as list items.
+  await expect(text.getByRole("listitem")).toHaveCount(3);
+  // The columns of the <pre> line up as sent.
+  const pre = text.getByText(/^Item/);
+  expect(await pre.evaluate(e => (e as HTMLElement).innerText)).toContain("Item     Debit     Credit");
+  const box = text.locator(".table");
+  await expect(box).toHaveAttribute("tabindex", "0");
+  await expect(box).toHaveAttribute("role", "region");
+  await box.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => box.evaluate(e => e.scrollLeft)).toBeGreaterThan(0);
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  await audit(page);
+});
