@@ -907,3 +907,47 @@ fn sms_settings() {
         Ok(())
     });
 }
+
+#[test]
+fn kms_sources_and_endpoints() {
+    Jail::expect_with(|jail| {
+        let vault = "vault: {url: https://vault.example, key: app, token_file: token}";
+        let aws = "aws: {region: eu-central-1, key_id: example}";
+        for (fields, name) in [
+            ("wrapped_master_key_file: file", "crypto.kms"),
+            (
+                "wrapped_master_key_file: file, master_key: secret",
+                "crypto.master_key",
+            ),
+            (
+                "wrapped_master_key_file: file, master_key_file: plain",
+                "crypto.master_key_file",
+            ),
+            ("kms: {}", "crypto.kms.vault"),
+            (&format!("kms: {{{vault}, {aws}}}"), "crypto.kms.aws"),
+            (
+                &format!("kms: {{{}}}", vault.replace("https:", "http:")),
+                "crypto.kms.vault.url",
+            ),
+            (
+                "kms: {aws: {region: eu, key_id: app, endpoint: 'http://example.org'}}",
+                "crypto.kms.aws.endpoint",
+            ),
+        ] {
+            jail.create_file("c.yaml", &format!("crypto: {{{fields}}}"))?;
+            let err = load_config(Some("c.yaml".as_ref()))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(name) && !err.contains("secret"), "{err}");
+        }
+        for fields in [
+            format!("kms: {{{vault}}}"),
+            format!("master_key: secret, kms: {{{aws}}}"),
+            format!("wrapped_master_key_file: file, kms: {{{vault}}}"),
+        ] {
+            jail.create_file("c.yaml", &format!("crypto: {{{fields}}}"))?;
+            load_config(Some("c.yaml".as_ref())).unwrap();
+        }
+        Ok(())
+    });
+}

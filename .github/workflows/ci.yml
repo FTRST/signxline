@@ -198,6 +198,24 @@ jobs:
           node-version: 24
       - run: make console
         if: matrix.track == 'console'
+      - name: Start OpenBao for the master key test
+        if: matrix.track == 'server'
+        run: |
+          token_file="$RUNNER_TEMP/bao-token"
+          (umask 077 && openssl rand -hex 32 > "$token_file")
+          export BAO_DEV_ROOT_TOKEN_ID="$(cat "$token_file")"
+          docker run -d --name bao -p 127.0.0.1:8200:8200 \
+            -e BAO_DEV_ROOT_TOKEN_ID -e BAO_DEV_LISTEN_ADDRESS=0.0.0.0:8200 \
+            --cap-add IPC_LOCK openbao/openbao:2 server -dev
+          export BAO_TOKEN="$BAO_DEV_ROOT_TOKEN_ID"
+          bao() {
+            docker exec -e BAO_ADDR=http://127.0.0.1:8200 -e BAO_TOKEN bao bao "$@"
+          }
+          curl --retry 30 --retry-connrefused --retry-delay 1 -fsS \
+            http://127.0.0.1:8200/v1/sys/health >/dev/null
+          bao secrets enable transit
+          bao write -f transit/keys/signxline
+          echo "SIGNXLINE_TEST_BAO_TOKEN_FILE=$token_file" >> "$GITHUB_ENV"
       - run: node scripts/test-track.mjs ${{ matrix.track }}
 
   # The name that the rules of main require. It passes only if every part has.

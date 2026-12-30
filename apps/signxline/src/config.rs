@@ -196,6 +196,37 @@ fn without_password(url: &str) -> String {
 pub struct CryptoConfig {
     pub master_key: Option<Secret>,
     pub master_key_file: Option<PathBuf>,
+    pub wrapped_master_key_file: Option<PathBuf>,
+    pub kms: Option<KmsConfig>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KmsConfig {
+    pub vault: Option<VaultConfig>,
+    pub aws: Option<AwsConfig>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_server: Option<axum::Router>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultConfig {
+    pub url: String,
+    pub key: String,
+    pub mount: Option<String>,
+    pub token_file: PathBuf,
+    pub ca_file: Option<PathBuf>,
+    pub namespace: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsConfig {
+    pub region: String,
+    pub key_id: String,
+    pub endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,6 +326,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
             "set only one of crypto.master_key and crypto.master_key_file".into(),
         ));
     }
+    crate::bootstrap::kms::validate(&config.crypto).map_err(ConfigError::Invalid)?;
     // Host names are kept lower-case; `serve` checks them.
     for host in config
         .hosts

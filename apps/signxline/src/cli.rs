@@ -307,8 +307,18 @@ pub enum ConsentCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum KeysCommand {
-    /// Prints a new master key in base64.
-    GenerateMaster,
+    /// Prints a new master key in base64, or saves it wrapped without printing it.
+    GenerateMaster {
+        #[arg(long, value_name = "FILE")]
+        wrapped: Option<PathBuf>,
+    },
+    /// Wraps the configured plain master key in a new file.
+    WrapMaster {
+        #[arg(long, value_name = "FILE", alias = "wrapped")]
+        out: PathBuf,
+    },
+    /// Replaces the wrapped file after rotation at the KMS.
+    RewrapMaster,
     /// Makes a new live key and retires the old one; prints the new key's ID.
     Rotate {
         #[command(subcommand)]
@@ -433,7 +443,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             return Ok(());
         }
         Command::Keys {
-            command: KeysCommand::GenerateMaster,
+            command: KeysCommand::GenerateMaster { wrapped: None },
         } => {
             println!("{}", MasterKey::generate().to_base64());
             return Ok(());
@@ -461,6 +471,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
             return crate::healthcheck::check(&config.server)
                 .await
                 .map_err(|e| Failure::other(format!("{e:#}")));
+        }
+        if let Command::Keys { ref command } = cli.command {
+            use crate::bootstrap::kms;
+            match command {
+                KeysCommand::GenerateMaster {
+                    wrapped: Some(path),
+                } => {
+                    return kms::wrap(&config.crypto, MasterKey::generate(), path)
+                        .await
+                        .map_err(Failure::startup);
+                }
+                KeysCommand::WrapMaster { out } => {
+                    let key = crate::bootstrap::master_key(&config).map_err(Failure::startup)?;
+                    return kms::wrap(&config.crypto, key, out)
+                        .await
+                        .map_err(Failure::startup);
+                }
+                KeysCommand::RewrapMaster => {
+                    return kms::rewrap(&config.crypto).await.map_err(Failure::startup);
+                }
+                _ => {}
+            }
         }
         let boot = match cli.command {
             Command::Migrate => Boot::Migrate,
@@ -724,7 +756,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
             | Command::Dev { .. }
             | Command::RenderWorker { .. }
             | Command::Keys {
-                command: KeysCommand::GenerateMaster,
+                command:
+                    KeysCommand::GenerateMaster { .. }
+                    | KeysCommand::WrapMaster { .. }
+                    | KeysCommand::RewrapMaster,
             } => Ok(()),
         }
     })

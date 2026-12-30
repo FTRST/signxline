@@ -3991,6 +3991,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "nix",
+ "object_store",
  "png",
  "rcgen",
  "reqwest",
