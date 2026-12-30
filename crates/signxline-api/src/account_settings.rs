@@ -253,6 +253,8 @@ const fn days(path: &'static str) -> Property {
 
 /// Every property that is shown.
 const ROWS: &[Property] = &[
+    switch("canSelfBrandSend", "true"),
+    switch("canSelfBrandSign", "true"),
     // Spec §3.2. The signing page and the PDF read this one from its column.
     enforced(
         SIGN_DATE_FORMAT,
@@ -936,6 +938,15 @@ pub async fn set_dates(
         .await?;
     }
     Ok(true)
+}
+
+pub(crate) async fn can_brand(
+    tx: &mut dyn Tx,
+    state: &ApiState,
+    account: AccountId,
+) -> Result<bool, ApiError> {
+    let current = Current::read(tx, state, account).await?;
+    Ok(current.flag("canSelfBrandSign") || current.flag("canSelfBrandSend"))
 }
 
 #[cfg(test)]

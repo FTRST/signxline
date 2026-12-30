@@ -763,3 +763,13 @@ async fn closed_host() {
     let store = Arc::new(SqliteStore::open(&url).await.unwrap());
     storetest::closed_host(store).await;
 }
+
+#[tokio::test]
+async fn brand_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("brands.db").display()
+    );
+    storetest::brand_scope(Arc::new(SqliteStore::open(&url).await.unwrap())).await;
+}

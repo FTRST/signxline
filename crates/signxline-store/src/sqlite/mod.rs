@@ -202,6 +202,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "identity",
         sql: include_str!("../../migrations/sqlite/0029_identity.sql"),
     },
+    Migration {
+        version: 30,
+        name: "brands_groups",
+        sql: include_str!("../../migrations/sqlite/0030_brands_groups.sql"),
+    },
 ];
 
 /// Every write takes the database's write lock at once, so two writers
@@ -5161,5 +5166,6 @@ mod tests {
     }
 }
 crate::directory::directory_tx!(SqliteTx, Sqlite, millis, true);
+crate::brands::brand_tx!(SqliteTx);
 
 crate::identity::identity_tx!(SqliteTx, SqliteRow, millis, from_millis);

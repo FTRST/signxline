@@ -41,7 +41,7 @@ works on it now. The store decides in each transaction whether a session counts.
 ## Delivery
 
 One pull request, `Closes #19`, one commit or more per task. The migration takes its number
-at the merge; `0031_brands_groups.sql` until then (0030 is Plan 2.4's). It is one file that
+at the merge; `0030_brands_groups.sql` until Plan 2.4 (#124) takes 0030. It is one file that
 tasks 1, 3, 5, 7 and 8 add to.
 
 ## Review Focus
@@ -56,7 +56,7 @@ tasks 1, 3, 5, 7 and 8 add to.
 
 ### Task 1: Brands
 
-**Files:** create `crates/signxline-store/migrations/{sqlite,postgres}/0031_brands_groups.sql`,
+**Files:** create `crates/signxline-store/migrations/{sqlite,postgres}/0030_brands_groups.sql`,
 `crates/signxline-store/src/brands.rs` (types and the trait `BrandTx`),
 `crates/signxline-api/src/brands.rs`, `crates/signxline-api/tests/brands.rs`; modify both
 drivers, `storetest`, `account_settings.rs`, `access.rs`, `routes.rs`, the contract.

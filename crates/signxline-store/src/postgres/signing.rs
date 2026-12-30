@@ -231,6 +231,7 @@ pub(super) async fn delete_unused_blobs(
     for blob in blobs {
         sqlx::query(
             "DELETE FROM blob WHERE account_id = $1 AND id = $2
+               AND NOT EXISTS (SELECT 1 FROM brand WHERE $2 IN (primary_logo,secondary_logo,email_logo))
                AND NOT EXISTS (SELECT 1 FROM document WHERE blob_id = $2)
                AND NOT EXISTS (SELECT 1 FROM document WHERE source_blob_id = $2)
                AND NOT EXISTS (SELECT 1 FROM document WHERE working_blob_id = $2)

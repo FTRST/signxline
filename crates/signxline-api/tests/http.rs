@@ -27,6 +27,8 @@ use tower::ServiceExt;
 fn fill(path: &str) -> String {
     let guid = uuid_like();
     path.replace("{envelopeId}", &guid)
+        .replace("{logoType}", "email")
+        .replace("{resourceContentType}", "email")
         .replace("{folderId}", &uuid_like())
         .replace("{documentId}", "1")
         .replace("{recipientId}", "1")
@@ -71,10 +73,10 @@ fn routes_match_contract() {
         .collect();
     let theirs: BTreeSet<(String, String, String)> = contract.operations().into_iter().collect();
     assert_eq!(ours, theirs);
-    assert_eq!(ROUTES.len(), 143);
+    assert_eq!(ROUTES.len(), 159);
     // Each operation once.
     let ops: BTreeSet<&str> = ROUTES.iter().map(|(_, _, op)| op.operation_id()).collect();
-    assert_eq!(ops.len(), 143);
+    assert_eq!(ops.len(), 159);
 }
 
 #[tokio::test]
@@ -97,6 +99,10 @@ async fn every_route_is_served() {
         submitted_at: 0,
     };
     let mut tx = e.store.begin().await.unwrap();
+    let mut brand = signxline_store::Brand::new(common::t0());
+    brand.name = "Test".into();
+    let lock = tx.change_rights(e.a.id).await.unwrap();
+    tx.save_brand(&lock, &brand).await.unwrap();
     let group = tx.everyone_group(e.a.id).await.unwrap();
     let profile = tx.profiles(e.a.id).await.unwrap()[0].id;
     tx.insert_batch(&batch).await.unwrap();
@@ -104,6 +110,17 @@ async fn every_route_is_served() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    let admin = e.token_a(&e.admin_a).await;
+    let (status, _, _) = e
+        .send_bytes(
+            common::REST_HOST,
+            Method::PUT,
+            &account_path(e.a.id, &format!("/brands/{}/logos/email", brand.id.0)),
+            Some(&admin),
+            Some(("image/gif".into(), b"GIF89a\x01\0\x01\0\0\0\0".to_vec())),
+        )
+        .await;
+    assert_eq!(status, 200);
     // A missing template is `404` too (D-0217): the template routes name a
     // real one.
     let (status, _, made) = e
@@ -122,6 +139,7 @@ async fn every_route_is_served() {
             e.a.id,
             &fill(
                 &path
+                    .replace("{brandId}", &brand.id.0.to_string())
                     .replace("{templateId}", template)
                     .replace("{bulkSendBatchId}", &batch.id.to_string())
                     .replace("{userId}", &e.admin_a.id.to_string())

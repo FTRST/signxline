@@ -519,6 +519,17 @@ definitions:
       url:
         type: string
     type: object
+  GroupBrands:
+    properties:
+      brandOptions:
+        items:
+          $ref: '#/definitions/brand'
+        type: array
+      recipientBrandIdDefault:
+        type: string
+      senderBrandIdDefault:
+        type: string
+    type: object
   TemplateDocumentTabs:
     properties:
       approveTabs:
@@ -3877,6 +3888,11 @@ definitions:
       secondary:
         type: string
     type: object
+  brandRequest:
+    properties:
+      brandId:
+        type: string
+    type: object
   brandResourceUrls:
     properties:
       email:
@@ -3887,6 +3903,43 @@ definitions:
         type: string
       signingCaptive:
         type: string
+    type: object
+  brandResources:
+    properties:
+      createdByUserInfo:
+        $ref: '#/definitions/userInfo'
+      createdDate:
+        type: string
+      dataNotSavedNotInMaster:
+        items:
+          type: string
+        type: array
+      modifiedByUserInfo:
+        $ref: '#/definitions/userInfo'
+      modifiedDate:
+        type: string
+      modifiedTemplates:
+        items:
+          type: string
+        type: array
+      resourcesContentType:
+        type: string
+      resourcesContentUri:
+        type: string
+    type: object
+  brandResourcesList:
+    properties:
+      resourcesContentTypes:
+        items:
+          $ref: '#/definitions/brandResources'
+        type: array
+    type: object
+  brandsRequest:
+    properties:
+      brands:
+        items:
+          $ref: '#/definitions/brandRequest'
+        type: array
     type: object
   bulkEnvelope:
     properties:
@@ -19774,6 +19827,375 @@ paths:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json
           repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/brands:
+    delete:
+      operationId: Brands_DeleteBrands
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: brandsRequest
+        required: false
+        schema:
+          $ref: '#/definitions/brandsRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/AccountBrands'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/deletelist/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Brands_GetBrands
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: query
+        name: exclude_distributor_brand
+        required: false
+        type: string
+      - in: query
+        name: include_logos
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/AccountBrands'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/list/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    post:
+      operationId: Brands_PostBrands
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: body
+        name: brand
+        required: false
+        schema:
+          $ref: '#/definitions/brand'
+      responses:
+        '201':
+          schema:
+            $ref: '#/definitions/AccountBrands'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/create/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/brands/{brandId}:
+    delete:
+      operationId: Brand_DeleteBrand
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Brand_GetBrand
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: query
+        name: include_external_references
+        required: false
+        type: string
+      - in: query
+        name: include_logos
+        required: false
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/brand'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Brand_PutBrand
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: query
+        name: replace_brand
+        required: false
+        type: string
+      - in: body
+        name: brand
+        required: false
+        schema:
+          $ref: '#/definitions/brand'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/brand'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/brands/{brandId}/file:
+    get:
+      operationId: BrandExport_GetBrandExportFile
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/getexportfile/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/brands/{brandId}/logos/{logoType}:
+    delete:
+      operationId: BrandLogo_DeleteBrandLogo
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: path
+        name: logoType
+        required: true
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/deletelogo/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: BrandLogo_GetBrandLogo
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: path
+        name: logoType
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            type: file
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/getlogo/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: BrandLogo_PutBrandLogo
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: path
+        name: logoType
+        required: true
+        type: string
+      - in: body
+        name: logoFileBytes
+        required: true
+        schema:
+          format: binary
+          type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/updatelogo/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/brands/{brandId}/resources:
+    get:
+      operationId: BrandResources_GetBrandResourcesList
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/brandResourcesList'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/listresources/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/brands/{brandId}/resources/{resourceContentType}:
+    get:
+      operationId: BrandResources_GetBrandResources
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: path
+        name: resourceContentType
+        required: true
+        type: string
+      - in: query
+        name: langcode
+        required: false
+        type: string
+      - in: query
+        name: return_master
+        required: false
+        type: string
+      responses:
+        '200': {}
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/getresource/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: BrandResources_PutBrandResources
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: brandId
+        required: true
+        type: string
+      - in: path
+        name: resourceContentType
+        required: true
+        type: string
+      - in: formData
+        name: file.xml
+        required: true
+        type: file
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/brandResources'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/accounts/accountbrands/updateresource/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
   /v2.1/accounts/{accountId}/bulk_send_batch:
     get:
       operationId: BulkSendV2Batch_GetBulkSendBatches
@@ -22638,6 +23060,89 @@ paths:
             $ref: '#/definitions/errorDetails'
       x-source:
         docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groups/update/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+  /v2.1/accounts/{accountId}/groups/{groupId}/brands:
+    delete:
+      operationId: Brands_DeleteGroupBrands
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: body
+        name: brandsRequest
+        required: false
+        schema:
+          $ref: '#/definitions/brandsRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/GroupBrands'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupbrands/delete/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    get:
+      operationId: Brands_GetGroupBrands
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/GroupBrands'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupbrands/get/
+        spec:
+          commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
+          file: esignature.rest.swagger-v2.1.json
+          repository: https://github.com/docusign/OpenAPI-Specifications
+    put:
+      operationId: Brands_PutGroupBrands
+      parameters:
+      - in: path
+        name: accountId
+        required: true
+        type: string
+      - in: path
+        name: groupId
+        required: true
+        type: string
+      - in: body
+        name: brandsRequest
+        required: false
+        schema:
+          $ref: '#/definitions/brandsRequest'
+      responses:
+        '200':
+          schema:
+            $ref: '#/definitions/GroupBrands'
+        '400':
+          schema:
+            $ref: '#/definitions/errorDetails'
+      x-source:
+        docs: https://developers.docusign.com/docs/esign-rest-api/reference/usergroups/groupbrands/update/
         spec:
           commit: 858a3ae59b0edbc8beea4fa3a6d7fe803833dd68
           file: esignature.rest.swagger-v2.1.json

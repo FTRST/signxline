@@ -113,6 +113,10 @@ pub(crate) async fn json_body<S: Send + Sync>(req: Request, state: &S) -> Result
     if !is_json(req.headers()) {
         return Err(ApiError::UnsupportedMediaType);
     }
+    raw_body(req, state).await
+}
+
+pub(crate) async fn raw_body<S: Send + Sync>(req: Request, state: &S) -> Result<Bytes, ApiError> {
     Bytes::from_request(req, state)
         .await
         .map_err(|rejection| match rejection {

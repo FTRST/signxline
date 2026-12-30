@@ -201,6 +201,11 @@ pub static MIGRATIONS: &[Migration] = &[
         name: "identity",
         sql: include_str!("../../migrations/postgres/0029_identity.sql"),
     },
+    Migration {
+        version: 30,
+        name: "brands_groups",
+        sql: include_str!("../../migrations/postgres/0030_brands_groups.sql"),
+    },
 ];
 
 /// "SIGNXLIN": the advisory lock `migrate` holds, so two processes never
@@ -5273,5 +5278,6 @@ impl Tx for PgTx {
     }
 }
 crate::directory::directory_tx!(PgTx, Postgres, |at| at, false);
+crate::brands::brand_tx!(PgTx);
 
 crate::identity::identity_tx!(PgTx, PgRow, |at| at, Ok::<_, StoreError>);

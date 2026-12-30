@@ -2335,3 +2335,12 @@ console_expiry(request:[u8;32], pre:[u8;32]) -> Result<Option<OffsetDateTime>, S
 put_oidc_attempt(state:[u8;32], request:[u8;32], pre:[u8;32], until:OffsetDateTime) -> Result<(), StoreError>;
 take_oidc_attempt(state:[u8;32], pre:[u8;32], now:OffsetDateTime) -> Result<Option<[u8;32]>, StoreError>;
 }
+use signxline_store::{Brand, BrandDefaults, BrandId, BrandKind};
+forward_tx! {BrandTx,
+brands(account:AccountId)->Result<Vec<Brand>,StoreError>;
+brand(account:AccountId,id:BrandId)->Result<Option<Brand>,StoreError>;
+save_brand(lock:&RightsLock,b:&Brand)->Result<(),StoreError>;
+delete_brand(lock:&RightsLock,id:BrandId)->Result<(),StoreError>;
+brand_defaults(account:AccountId)->Result<BrandDefaults,StoreError>;
+set_brand_default(lock:&RightsLock,kind:BrandKind,id:Option<BrandId>)->Result<(),StoreError>;
+}

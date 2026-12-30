@@ -855,3 +855,12 @@ async fn closed_host() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn brand_scope() {
+    let Some((base, schema, url)) = new_schema().await else {
+        return;
+    };
+    storetest::brand_scope(Arc::new(PgStore::open(&url).await.unwrap())).await;
+    drop_schema(&base, &schema).await;
+}

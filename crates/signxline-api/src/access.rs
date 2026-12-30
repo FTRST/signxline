@@ -60,6 +60,16 @@ pub(crate) fn least(op: Operation) -> Need {
         | UsersGetUsers
         | UserGetUser
         | UserPutUser
+        | BrandsGetBrands
+        | BrandGetBrand
+        | BrandExportGetBrandExportFile
+        | BrandLogoGetBrandLogo
+        | BrandResourcesGetBrandResourcesList
+        | BrandResourcesGetBrandResources
+        | BrandResourcesPutBrandResources
+        | BrandsPutGroupBrands
+        | BrandsDeleteGroupBrands
+        | BrandsGetGroupBrands
         | GroupsGetGroups
         | GroupsGetGroupUsers
         | PermissionProfilesGetPermissionProfiles
@@ -141,6 +151,12 @@ pub(crate) fn least(op: Operation) -> Need {
         | UsersPostUsers
         | UsersPutUsers
         | UsersDeleteUsers
+        | BrandsPostBrands
+        | BrandsDeleteBrands
+        | BrandPutBrand
+        | BrandDeleteBrand
+        | BrandLogoPutBrandLogo
+        | BrandLogoDeleteBrandLogo
         | GroupsPostGroups
         | GroupsPutGroups
         | GroupsDeleteGroups
@@ -228,6 +244,16 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | UsersGetUsers
         | UserGetUser
         | UserPutUser
+        | BrandsGetBrands
+        | BrandGetBrand
+        | BrandExportGetBrandExportFile
+        | BrandLogoGetBrandLogo
+        | BrandResourcesGetBrandResourcesList
+        | BrandResourcesGetBrandResources
+        | BrandResourcesPutBrandResources
+        | BrandsPutGroupBrands
+        | BrandsDeleteGroupBrands
+        | BrandsGetGroupBrands
         | GroupsGetGroups
         | GroupsGetGroupUsers
         | PermissionProfilesGetPermissionProfiles
@@ -260,6 +286,12 @@ pub(crate) fn for_others(op: Operation) -> bool {
         | UsersPostUsers
         | UsersPutUsers
         | UsersDeleteUsers
+        | BrandsPostBrands
+        | BrandsDeleteBrands
+        | BrandPutBrand
+        | BrandDeleteBrand
+        | BrandLogoPutBrandLogo
+        | BrandLogoDeleteBrandLogo
         | GroupsPostGroups
         | GroupsPutGroups
         | GroupsDeleteGroups

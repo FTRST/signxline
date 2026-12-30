@@ -115,6 +115,8 @@ fn defaults() -> Value {
             "specialCharacterRequired": "false",
         },
         "allowBulkSend": "true",
+        "canSelfBrandSign": "true",
+        "canSelfBrandSend": "true",
         "inSessionEnabled": "true",
         "tabAccountSettings": {
             "textTabsEnabled": "true",
@@ -360,6 +362,8 @@ fn enforced() -> Value {
             "specialCharacterRequired": "true",
         },
         "allowBulkSend": "false",
+        "canSelfBrandSign": "false",
+        "canSelfBrandSend": "false",
         "inSessionEnabled": "false",
         "tabAccountSettings": {
             "textTabsEnabled": "false",

@@ -3,6 +3,8 @@
 
 mod account_settings;
 mod blobs;
+mod brands;
+pub use brands::*;
 mod bulk;
 mod completion;
 mod connect;
@@ -199,6 +201,7 @@ pub trait Store: Send + Sync {
 pub trait Tx:
     ProfileTx
     + DirectoryTx
+    + BrandTx
     + IdentityTx
     + RightsTx
     + ConnectTx

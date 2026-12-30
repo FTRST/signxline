@@ -2198,6 +2198,54 @@ fn case(op: Operation) -> Case {
         Operation::UserGetUser => Case::new(Method::GET, "/users/{userId}", SelfOnly),
         Operation::UserPutUser => Case::new(Method::PUT, "/users/{userId}", SelfOnly)
             .body(|_| json!({"userName":"Renamed"})),
+        Operation::BrandsGetBrands => Case::new(Method::GET, "/brands", AccountRead),
+        Operation::BrandsPostBrands => {
+            Case::new(Method::POST, "/brands", AdminOnly).body(|_| json!({"brandName":"Example"}))
+        }
+        Operation::BrandsDeleteBrands => Case::new(Method::DELETE, "/brands", AdminOnly)
+            .body(|id| json!({"brands":[{"brandId":id}]})),
+        Operation::BrandGetBrand => Case::new(Method::GET, "/brands/{brandId}", AccountRead),
+        Operation::BrandPutBrand => Case::new(Method::PUT, "/brands/{brandId}", AdminOnly)
+            .body(|_| json!({"brandCompany":"Example"})),
+        Operation::BrandDeleteBrand => Case::new(Method::DELETE, "/brands/{brandId}", AdminOnly),
+        Operation::BrandExportGetBrandExportFile => {
+            Case::new(Method::GET, "/brands/{brandId}/file", Kind::Refused)
+        }
+        Operation::BrandLogoGetBrandLogo => Case::new(
+            Method::GET,
+            "/brands/{brandId}/logos/{logoType}",
+            AccountRead,
+        ),
+        Operation::BrandLogoPutBrandLogo => {
+            Case::new(Method::PUT, "/brands/{brandId}/logos/{logoType}", AdminOnly)
+        }
+        Operation::BrandLogoDeleteBrandLogo => Case::new(
+            Method::DELETE,
+            "/brands/{brandId}/logos/{logoType}",
+            AdminOnly,
+        ),
+        Operation::BrandResourcesGetBrandResourcesList => {
+            Case::new(Method::GET, "/brands/{brandId}/resources", Kind::Refused)
+        }
+        Operation::BrandResourcesGetBrandResources => Case::new(
+            Method::GET,
+            "/brands/{brandId}/resources/{resourceContentType}",
+            Kind::Refused,
+        ),
+        Operation::BrandResourcesPutBrandResources => Case::new(
+            Method::PUT,
+            "/brands/{brandId}/resources/{resourceContentType}",
+            Kind::Refused,
+        ),
+        Operation::BrandsGetGroupBrands => {
+            Case::new(Method::GET, "/groups/{groupId}/brands", Kind::Refused)
+        }
+        Operation::BrandsPutGroupBrands => {
+            Case::new(Method::PUT, "/groups/{groupId}/brands", Kind::Refused)
+        }
+        Operation::BrandsDeleteGroupBrands => {
+            Case::new(Method::DELETE, "/groups/{groupId}/brands", Kind::Refused)
+        }
         Operation::GroupsGetGroups => Case::new(Method::GET, "/groups", AccountRead),
         Operation::GroupsPostGroups => Case::new(Method::POST, "/groups", AdminOnly)
             .body(|_| json!({"groups":[{"groupName":"Created"}]})),
@@ -2271,6 +2319,9 @@ fn fill(c: &Case, envelope: &str) -> String {
         .replace("{envelopeId}", envelope)
         .replace("{userId}", &c.user_id)
         .replace("{authorizationId}", &c.authorization_id)
+        .replace("{brandId}", envelope)
+        .replace("{logoType}", "email")
+        .replace("{resourceContentType}", "email")
         .replace("{groupId}", &c.group_id)
         .replace("{permissionProfileId}", &c.profile_id.to_string())
         .replace("{templateId}", envelope)
@@ -2313,6 +2364,9 @@ async fn call(e: &Env, c: &Case, account: AccountId, envelope: &str, token: &str
                 grant
             };
             Some(("application/json", serde_json::to_vec(&value).unwrap()))
+        }
+        Payload::Empty if c.template.contains("/logos/") && c.method == Method::PUT => {
+            Some(logo_bytes())
         }
         Payload::Empty => None,
         Payload::Json(make) => Some((
@@ -2574,6 +2628,10 @@ async fn seed_connect(app: &App, account: AccountId) {
     tx.commit().await.unwrap();
 }
 
+fn logo_bytes() -> (&'static str, Vec<u8>) {
+    ("image/gif", b"GIF89a\x01\0\x01\0\0\0\0".to_vec())
+}
+
 /// One operation: a fresh envelope `ea` in A by a1 and `eb` in B by b1; the
 /// refusals, which change nothing; then the same calls with the right
 /// tokens, which succeed. A success that spends what a refusal needs (a
@@ -2597,6 +2655,26 @@ async fn check_operation(x: &ApiEnv, t: &ApiTokens, op: Operation, c: &Case) {
     } else {
         (ea.clone(), eb.clone())
     };
+    if c.template.starts_with("/brands") {
+        let mut tx = e._app.store.begin().await.unwrap();
+        let lock = tx.change_rights(e.a).await.unwrap();
+        let mut brand = signxline_store::Brand::new(t0());
+        brand.name = name.into();
+        brand.id = signxline_store::BrandId(ea.parse().unwrap());
+        tx.save_brand(&lock, &brand).await.unwrap();
+        tx.commit().await.unwrap();
+        if c.template.contains("/logos/") {
+            let uri = rest_path(e.a, &fill(c, &ea));
+            assert_success(
+                &send(
+                    e,
+                    rest_req(Method::PUT, &uri, &t.admin_a, Some(logo_bytes())),
+                )
+                .await,
+                name,
+            );
+        }
+    }
     let mut before = snapshot(e, t, &ea, &eb).await;
     if matches!(c.kind, Kind::Template | Kind::TemplateList) {
         before.extend(template_snapshot(e, t, &ta, &tb).await);
